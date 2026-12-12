@@ -400,12 +400,18 @@ answers `unavailable` naming the variable, and an unknown name is `not_found`.
 `import_secret_definitions` creates one `vault` definition per key one level
 under a Vault KV v2 READ path (`<mount>/data/<path>`, anything else is
 `invalid_argument`), so a Vault tree becomes agent-visible secrets without
-typing each one. Each created definition exposes every field of its entry and
-takes its description from the entry's `custom_metadata.description`; a key
-that names a folder is skipped (the import is one level deep), and a name the
-caller already has is reported in `existing` and left untouched, so a second
-run is safe. The answer's `created`, `existing` and `skipped` lists account for
-every listed key. A daemon with no Vault configured answers `unavailable`.
+typing each one. Each created definition takes its description from the entry's
+`custom_metadata.description` and its field mapping from `custom_metadata.rafiki`
+(a JSON string `{"fields":{"<key>":"<ENV>"},"no_scrub":["<key>"]}`; an entry
+without it exposes every field); a key that names a folder is skipped (the import
+is one level deep), and a name the caller already has is reported in `existing`
+and left untouched, so a second run is safe. An empty `prefix` searches the
+daemon's roots, `<mount>/data/<you>/` and `<mount>/data/shared/`. Set `update`
+to rewrite existing definitions from their entry's metadata (reported in
+`updated`); with an empty `prefix` it also re-reads every vault definition the
+caller has, and an entry that is gone or unreadable is listed in `missing` and
+never deleted. The answer's lists account for every key the import looked at. A
+daemon with no Vault configured answers `unavailable`.
 
 ## Errors: nothing is retried
 

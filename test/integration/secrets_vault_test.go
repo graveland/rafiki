@@ -877,6 +877,81 @@ func TestSecretsVaultKVImportAndOwnerIsolation(t *testing.T) {
 		"the denied resolve must not carry the other owner's value either")
 }
 
+// TestSecretsVaultImportMetadataShapesAndUpdatesADefinition proves the metadata
+// half end to end through the CLI: a bare import finds the owner's entry, the
+// entry's "rafiki" metadata becomes the field mapping (a no_scrub key reaches a
+// child's output as itself, a scrubbed one as its marker), and a later
+// `import vault --update` rewrites the definition after the metadata changes.
+func TestSecretsVaultImportMetadataShapesAndUpdatesADefinition(t *testing.T) {
+	ck := assert.NewAborting(t)
+	dev, seed := startVaultServer(t, 0)
+	secretsKey := mcpOAuthSecretsKey(t)
+	h := bootVaultHarness(t, append(vaultEnv(dev, seed, secretsKey), "RAFIKI_VAULT_KV_MOUNT="+dev.KVPath)...)
+	pool := h.pool
+
+	owner, token := createRecallUser(t, pool, "vault-meta-"+uniqueSuffix(), false)
+	h.enrollOwnedExecutor(t, owner, map[string]string{"env": "home"})
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	client := h.control(t)
+
+	name := "meta-" + uniqueSuffix()
+	user := "viewer-" + uniqueSuffix()
+	password := "vault-password-" + uniqueSuffix()
+	dev.WriteKV(t, owner+"/"+name, map[string]string{"username": user, "password": password, "url": "https://x.test"})
+	dev.WriteKVMetadata(t, owner+"/"+name, map[string]string{
+		"description": "first words",
+		"rafiki":      `{"fields":{"username":"META_USER","password":"META_PASSWORD"},"no_scrub":["username"]}`,
+	})
+	dropVaultRows(t, pool, owner, nil)
+
+	configDir := t.TempDir()
+	writeCliProfile(t, configDir, h.socketPath)
+	writeProfileToken(t, configDir, token)
+	out, err := cliCmdIn(t, h.daemon, configDir, "secret", "import", "vault").CombinedOutput()
+	ck.NoError(err, "bare secret import vault failed: %s", out)
+	ck.StrContains(string(out), name, "the bare import did not create %q: %s", name, out)
+
+	script := writeVaultBashTurns(t, `printenv | grep '^META_' | sort`, []string{name})
+	child := h.spawnVaultChild(t, ctx, token, script)
+	dropVaultRows(t, pool, owner, []string{child})
+	waitForStatus(t, h.daemon, child, "idle", 30*time.Second)
+	h.promptVaultChild(t, ctx, child)
+	waitHistoryText(t, ctx, client, child, "META_USER="+user, 45*time.Second)
+	waitHistoryText(t, ctx, client, child, "[secret:"+name+".META_PASSWORD]", 45*time.Second)
+	ck.False(historyContainsValue(t, ctx, client, child, password),
+		"the scrubbed field's value must not reach the child's history")
+
+	// The metadata moves on: a new description and a different mapping. An import
+	// without --update leaves the stored definition alone; --update rewrites it.
+	dev.WriteKVMetadata(t, owner+"/"+name, map[string]string{
+		"description": "second words",
+		"rafiki":      `{"fields":{"password":"META_SECRET"}}`,
+	})
+	out, err = cliCmdIn(t, h.daemon, configDir, "secret", "import", "vault").CombinedOutput()
+	ck.NoError(err, "second import failed: %s", out)
+	list := func() *rafikiv1.SecretDefinition {
+		resp, err := client.ListSecretDefinitions(ctx, authorize(token, connect.NewRequest(&rafikiv1.ListSecretDefinitionsRequest{})))
+		ck.NoError(err, "ListSecretDefinitions")
+		for _, d := range resp.Msg.GetRows() {
+			if d.GetName() == name {
+				return d
+			}
+		}
+		t.Fatalf("definition %q not listed", name)
+		return nil
+	}
+	ck.Eq("first words", list().GetDescription(), "an import without --update must not rewrite")
+
+	out, err = cliCmdIn(t, h.daemon, configDir, "secret", "import", "vault", "--update").CombinedOutput()
+	ck.NoError(err, "secret import vault --update failed: %s", out)
+	ck.StrContains(string(out), "updated", "the update import did not report an update: %s", out)
+	got := list()
+	ck.Eq("second words", got.GetDescription(), "the description comes from the new metadata")
+	ck.Require().Eq(1, len(got.GetFields()), "the mapping is replaced, not merged")
+	ck.Eq("META_SECRET", got.GetFields()[0].GetEnv(), "the new env name")
+}
+
 // TestSecretsVaultDatabaseCredentialRenewsAcrossAKill proves the dynamic half.
 // A child starts a background job and goes idle waiting on it; the job uses a
 // leased database credential 20 s later, more than three token periods in, so

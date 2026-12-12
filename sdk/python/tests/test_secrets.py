@@ -182,6 +182,30 @@ def test_import_secret_definitions_carries_the_prefix():
     assert seen["request"].prefix == "secret/data/team/creds"
 
 
+def test_import_secret_definitions_carries_update_and_an_empty_prefix():
+    client, seen = _client()
+    client.import_secret_definitions(update=True)
+    assert seen["request"].update is True
+    assert seen["request"].prefix == ""
+
+
+def test_import_secret_definitions_defaults_to_no_update():
+    client, seen = _client()
+    client.import_secret_definitions("secret/data/team/creds")
+    assert seen["request"].update is False
+
+
+def test_import_secret_definitions_answers_updated_and_missing():
+    answer = control_pb.ImportSecretDefinitionsResponse(
+        updated=["omada"],
+        missing=[control_pb.ImportSkipped(key="gone", reason="no such entry in Vault")],
+    )
+    client, _ = _client(ImportSecretDefinitions=answer)
+    out = client.import_secret_definitions(update=True)
+    assert list(out.updated) == ["omada"]
+    assert [(m.key, m.reason) for m in out.missing] == [("gone", "no such entry in Vault")]
+
+
 def test_import_secret_definitions_answers_the_whole_outcome():
     answer = control_pb.ImportSecretDefinitionsResponse(
         created=["db"],

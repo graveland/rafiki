@@ -157,7 +157,7 @@ func newImportFixture(t *testing.T, f *importFakeVault) (*secretImporter, *vault
 	signer, err := vault.SignerFromSeed(seed)
 	c.NoError(err, "SignerFromSeed")
 	defs, owner, _ := importStore(t)
-	return newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", defs), signer, owner
+	return newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", "secret", defs), signer, owner
 }
 
 // TestSecretImportVaultCreatesSkipsAndKeepsExisting is the whole listing rule:
@@ -179,7 +179,7 @@ func TestSecretImportVaultCreatesSkipsAndKeepsExisting(t *testing.T) {
 	before, err := imp.defs.PutDefinition(context.Background(), owner, existing)
 	c.NoError(err, "seed the existing definition")
 
-	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 	c.NoError(err, "Import")
 	c.EqDeep([]string{"db", "long"}, res.Created, "created")
 	c.EqDeep([]string{"old"}, res.Existing, "existing")
@@ -242,7 +242,7 @@ func TestSecretImportVaultRevokesLoginOnListError(t *testing.T) {
 	f := &importFakeVault{listStatus: http.StatusForbidden}
 	imp, _, owner := newImportFixture(t, f)
 
-	_, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	_, err := imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 	c.Require().Error(err, "Import with a refused listing")
 
 	f.mu.Lock()
@@ -258,8 +258,8 @@ func TestSecretImportVaultRefusesNonKVv2Path(t *testing.T) {
 	f := &importFakeVault{}
 	imp, _, owner := newImportFixture(t, f)
 
-	for _, prefix := range []string{"", "secret/team", "team/creds", "secret/kv/team"} {
-		_, err := imp.Import(context.Background(), owner, prefix)
+	for _, prefix := range []string{"secret/team", "team/creds", "secret/kv/team"} {
+		_, err := imp.Import(context.Background(), owner, prefix, false)
 		c.Require().Error(err, "Import(%q)", prefix)
 		c.Eq(connectapi.ErrSecretImportPath, err, "Import(%q) error", prefix)
 	}
@@ -344,7 +344,7 @@ func TestSecretImportVaultMapsVaultFailures(t *testing.T) {
 			tc.mutate(f)
 			imp, _, owner := newImportFixture(t, f)
 
-			_, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+			_, err := imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 			c.Require().Error(err, "Import with %s", tc.name)
 			c.Eq(tc.want, connect.CodeOf(err), "%s code", tc.name)
 			var ce *connect.Error
@@ -365,10 +365,10 @@ func TestSecretImportVaultMapsATransportFailure(t *testing.T) {
 	c.NoError(err, "GenerateSeed")
 	signer, err := vault.SignerFromSeed(seed)
 	c.NoError(err, "SignerFromSeed")
-	imp := newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", defs)
+	imp := newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", "secret", defs)
 	c.Require().NotNil(imp, "newSecretImporter")
 
-	_, err = imp.Import(context.Background(), owner, "secret/data/team/creds")
+	_, err = imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 	c.Require().Error(err, "Import against an unreachable Vault")
 	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "transport failure code")
 	var ce *connect.Error
@@ -388,7 +388,7 @@ func TestSecretImportVaultRevokeFailureDoesNotFailTheImport(t *testing.T) {
 	}
 	imp, _, owner := newImportFixture(t, f)
 
-	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 	c.NoError(err, "Import with a failed revoke")
 	c.EqDeep([]string{"db"}, res.Created, "created")
 
@@ -413,7 +413,7 @@ func TestSecretImportVaultKeepsGoingWhenOneStoreWriteFails(t *testing.T) {
 		return realCreate(ctx, owner, d)
 	}
 
-	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 	c.NoError(err, "a per-key store failure must not fail the import")
 	c.EqDeep([]string{"db", "after"}, res.Created, "the keys around the failure are created")
 	c.Require().Eq(1, len(res.Skipped), "the failed key is skipped")
@@ -447,10 +447,10 @@ func TestSecretImportVaultSkipsKeysWhenTheStoreCannotAnswer(t *testing.T) {
 	pool, err := pgxpool.New(context.Background(), "postgres://import:test@127.0.0.1:1/import_test")
 	c.NoError(err, "pgxpool.New parses the DSN without dialling")
 	t.Cleanup(pool.Close)
-	imp := newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", secretsdb.New(pool, nil))
+	imp := newSecretImporter(client, signer, "rafiki-test", "rafiki-test-aud", "secret", secretsdb.New(pool, nil))
 	c.Require().NotNil(imp, "newSecretImporter")
 
-	res, err := imp.Import(context.Background(), "test-import-no-store", "secret/data/team/creds")
+	res, err := imp.Import(context.Background(), "test-import-no-store", "secret/data/team/creds", false)
 	c.NoError(err, "Import against an unreachable store")
 	c.Eq(0, len(res.Created), "nothing is created")
 	c.Require().Eq(2, len(res.Skipped), "every key is skipped")
@@ -477,7 +477,7 @@ func TestSecretImportVaultCleansHostileMetadataText(t *testing.T) {
 	}
 	imp, _, owner := newImportFixture(t, f)
 
-	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds")
+	res, err := imp.Import(context.Background(), owner, "secret/data/team/creds", false)
 	c.NoError(err, "Import")
 	c.EqDeep([]string{"db"}, res.Created, "the valid key is created")
 	c.Require().Eq(2, len(res.Skipped), "skipped")

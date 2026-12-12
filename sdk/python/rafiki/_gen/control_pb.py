@@ -10798,11 +10798,14 @@ class PutSecretValueResponse:
 @dataclasses.dataclass
 class ImportSecretDefinitionsRequest:
     prefix: str = ""
+    update: bool = False
 
     def to_dict(self) -> dict:
         out = {}
         if self.prefix != "":
             out["prefix"] = self.prefix
+        if self.update != False:
+            out["update"] = self.update
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ImportSecretDefinitionsRequest":
@@ -10810,6 +10813,9 @@ class ImportSecretDefinitionsRequest:
         _v = _d.get("prefix")
         if _v is not None:
             obj.prefix = _v
+        _v = _d.get("update")
+        if _v is not None:
+            obj.update = _v
         return obj
 
 @dataclasses.dataclass
@@ -10840,6 +10846,8 @@ class ImportSecretDefinitionsResponse:
     created: list[str] = dataclasses.field(default_factory=list)
     existing: list[str] = dataclasses.field(default_factory=list)
     skipped: list[ImportSkipped] = dataclasses.field(default_factory=list)
+    updated: list[str] = dataclasses.field(default_factory=list)
+    missing: list[ImportSkipped] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -10849,6 +10857,10 @@ class ImportSecretDefinitionsResponse:
             out["existing"] = [x for x in self.existing]
         if self.skipped:
             out["skipped"] = [x.to_dict() for x in self.skipped]
+        if self.updated:
+            out["updated"] = [x for x in self.updated]
+        if self.missing:
+            out["missing"] = [x.to_dict() for x in self.missing]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ImportSecretDefinitionsResponse":
@@ -10862,6 +10874,12 @@ class ImportSecretDefinitionsResponse:
         _v = _d.get("skipped")
         if _v is not None:
             obj.skipped = [ImportSkipped.from_dict(x) for x in _v]
+        _v = _d.get("updated")
+        if _v is not None:
+            obj.updated = [x for x in _v]
+        _v = _d.get("missing")
+        if _v is not None:
+            obj.missing = [ImportSkipped.from_dict(x) for x in _v]
         return obj
 
 

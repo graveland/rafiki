@@ -265,6 +265,7 @@ generates it.
 | `vault.role` | `RAFIKI_VAULT_ROLE` | rafiki | JWT auth role rafikid logs in with. |
 | `vault.audience` | `RAFIKI_VAULT_AUDIENCE` | rafiki | aud claim of the JWTs rafikid signs. |
 | `vault.issuer` | `RAFIKI_VAULT_ISSUER` | rafiki | iss claim of the JWTs rafikid signs. |
+| `vault.kv_mount` | `RAFIKI_VAULT_KV_MOUNT` | rafiki | KV v2 mount a bare `rafiki secret import vault` searches, under <mount>/data/<owner>/ and <mount>/data/shared/. |
 | `vault.ca_cert` | `RAFIKI_VAULT_CACERT` | system roots | Path to a PEM CA bundle for the Vault server. |
 
 ## Native TOML sections

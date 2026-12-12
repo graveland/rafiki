@@ -1019,7 +1019,7 @@ class Client:
         ).version
 
     def import_secret_definitions(
-        self, prefix: str
+        self, prefix: str = "", *, update: bool = False
     ) -> _gen.control_pb.ImportSecretDefinitionsResponse:
         """Create one ``vault`` definition for every key one level under a Vault
         KV v2 path and return the whole outcome.
@@ -1030,19 +1030,33 @@ class Client:
         mount's metadata endpoint, so Vault must allow list and read on the
         path.
 
-        Each created definition is named after the key, exposes every field
-        (every string key becomes ``SECRET_<NAME>_<KEY>``) and takes its
-        description from the entry's ``custom_metadata.description``. A key that
-        names a folder is skipped because the import is one level deep; a key
-        that is not a valid definition name is skipped with its reason; a name
-        the caller already has is reported in ``existing`` and never
-        overwritten. So a second run is safe. The answer's ``created``,
-        ``existing`` and ``skipped`` lists account for every listed key.
+        An empty ``prefix`` searches the daemon's roots, ``<mount>/data/<you>/``
+        and ``<mount>/data/shared/`` (its ``vault.kv_mount``).
+
+        Each created definition is named after the key and takes its description
+        from the entry's ``custom_metadata.description``. Its fields come from
+        ``custom_metadata.rafiki``, a JSON string
+        ``{"fields": {"<key>": "<ENV>"}, "no_scrub": ["<key>"]}``; an entry
+        without it exposes every field (every string key becomes
+        ``SECRET_<NAME>_<KEY>``), and metadata that does not parse or validate
+        skips that entry with its reason. A key that names a folder is skipped
+        because the import is one level deep; a key that is not a valid
+        definition name is skipped with its reason.
+
+        A name the caller already has is reported in ``existing`` and left
+        untouched, so a second run is safe. With ``update=True`` an existing
+        definition is rewritten from its entry's metadata, for the parts the
+        metadata states (an unchanged definition stays ``existing``), and these
+        land in ``updated``. With ``update=True`` and an empty ``prefix`` every
+        other vault definition the caller has is re-read from its own path too;
+        one whose entry is gone or unreadable is listed in ``missing`` (a list of
+        ``ImportSkipped``) and never deleted. The answer's lists account for
+        every key the import looked at.
 
         Needs a user credential with a durable user id, exactly like the other
         definition verbs. A daemon with no Vault configured answers
         unavailable."""
-        req = _gen.control_pb.ImportSecretDefinitionsRequest(prefix=prefix)
+        req = _gen.control_pb.ImportSecretDefinitionsRequest(prefix=prefix, update=update)
         return self._call(
             "ImportSecretDefinitions",
             req,

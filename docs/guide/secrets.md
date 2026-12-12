@@ -287,6 +287,7 @@ serves everything else. Turning the source on is setting `vault.addr` (or
 | `vault.role` | `RAFIKI_VAULT_ROLE` | `rafiki` | JWT auth role rafikid logs in with |
 | `vault.audience` | `RAFIKI_VAULT_AUDIENCE` | `rafiki` | `aud` claim of the signed JWT |
 | `vault.issuer` | `RAFIKI_VAULT_ISSUER` | `rafiki` | `iss` claim of the signed JWT |
+| `vault.kv_mount` | `RAFIKI_VAULT_KV_MOUNT` | `rafiki` | KV v2 mount a bare `rafiki secret import vault` searches |
 | `vault.ca_cert` | `RAFIKI_VAULT_CACERT` | system roots | PEM CA bundle for the Vault server |
 
 These live in `rafikid.toml`'s `[vault]` section as well; the values above are
@@ -458,19 +459,81 @@ resolve can reuse it; a token that cannot be revoked expires at its period.
 ### Importing KV entries
 
 ```
-rafiki secret import vault secret/data/<owner>/
+rafiki secret import vault rafiki/data/shared/       # one path
+rafiki secret import vault                            # your own and the shared roots
+rafiki secret import vault --update                   # also re-sync what you already have
 ```
 
-The import is ONE level deep and needs a KV v2 path (`<mount>/data/<path>`). Each
-key becomes a definition named after the entry, with `all_fields` on and the
-entry's `custom_metadata.description` as its description (best effort: a policy
-that allows list and read but not metadata leaves it blank rather than failing).
-An existing live definition is reported, never overwritten, because your edits
-(narrowed field mapping, pinned version) outrank whatever Vault's metadata says
-today. A key that names a folder is skipped (the import is one level, and a
-definition name has no `/`); a key that is not a valid definition name is
-skipped with the validation error; a per-key store failure is reported with a
-reason and the remaining keys still import.
+The import is ONE level deep and needs a KV v2 path (`<mount>/data/<path>`). With
+no path it searches `<mount>/data/<your user id>/` and `<mount>/data/shared/`,
+where the mount is `vault.kv_mount` (default `rafiki`); a root that does not
+exist is skipped quietly, and one your token cannot list is reported as
+`missing`. Each key becomes a definition named after the entry.
+
+**What an entry's metadata says.** The definition's shape is read from the
+entry's `custom_metadata`, so an entry can carry everything a teammate needs:
+
+| Key | Becomes |
+| --- | --- |
+| `description` | the description (cleaned, truncated to 200 characters) |
+| `rafiki` | the field mapping, a JSON string `{"fields":{"<key>":"<ENV>"},"no_scrub":["<key>"]}` |
+
+```
+vault kv put rafiki/shared/omada username=viewer password=... url=https://omada:8043
+vault kv metadata put \
+  -custom-metadata=description='Omada, read-only Viewer' \
+  -custom-metadata=rafiki='{"fields":{"username":"OMADA_USER","password":"OMADA_PASSWORD","url":"OMADA_URL"},"no_scrub":["username","url"]}' \
+  rafiki/shared/omada
+```
+
+`fields` maps an entry key to the environment variable it is exposed as, and
+`no_scrub` lists keys whose value is not secret (every other key is scrubbed). An
+entry with no `rafiki` value exposes every field as `SECRET_<NAME>_<KEY>`, all
+scrubbed. Metadata that does not parse, is over 4096 bytes, names a `no_scrub`
+key that is not in `fields`, or does not make a valid definition (a bad or
+duplicate env name) skips that one entry with the reason: the import never falls
+back to exposing every field, because that would scrub differently from what the
+entry's author wrote. A policy that allows list and read but not metadata leaves
+a new definition with no description and every field exposed rather than failing.
+Vault stores `custom_metadata` as strings, so the JSON is one string value.
+
+**Re-running.** Without `--update` an existing definition is reported, never
+overwritten, because your edits (narrowed field mapping, pinned version) outrank
+whatever Vault's metadata says today. A secret's VALUE needs no import to change:
+it is read from Vault on every call.
+
+`--update` says the metadata is the source of truth. A definition you already
+have for that entry (source `vault`, same path) is rewritten for the parts the
+metadata states, reported as `updated`:
+
+- a `description` key replaces the description;
+- a `rafiki` key replaces the field mapping and turns `all_fields` off;
+- a part the metadata does not state keeps its stored value, so an entry with no
+  metadata never wipes a mapping you wrote by hand;
+- a definition the metadata leaves unchanged is not written and stays
+  `existing`. This matters: every write bumps the version, and a version move
+  ends a leased (dynamic) credential.
+
+With `--update` and no path, every other vault definition you have is also
+re-read from its own path, wherever it points. An entry that is gone, or that
+your token cannot read, is reported as `missing` and the definition is never
+deleted; a path that is not a KV v2 read path (a dynamic credential such as
+`database/creds/readonly`) is `skipped`. A name you hold for a sealed source, or
+for a different path, is not that entry's definition and is left as it is.
+
+A key that names a folder is skipped (the import is one level, and a definition
+name has no `/`); a key that is not a valid definition name is skipped with the
+validation error; a per-key store failure is reported with a reason and the
+remaining keys still import.
+
+### Shared secrets
+
+`rafiki/data/shared/*` is readable by every owner's children through the
+`rafiki-owner` policy, so one entry can serve a whole team: each user runs
+`rafiki secret import vault` once and gets a definition of their own for it.
+Definitions stay per owner, so nobody sees a shared secret until they import it,
+and the policy is the only boundary: anything under `shared/` is readable by
+every rafiki user on the daemon. Writes are the operator's own Vault login.
 
 ## Scrubbing
 

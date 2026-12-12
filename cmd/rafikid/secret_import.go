@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,9 +43,15 @@ type secretImporter struct {
 	issuer   string
 	audience string
 	defs     *secretsdb.Store
+	// mount is the KV v2 mount a bare import (no prefix) searches, under
+	// <mount>/data/<owner>/ and <mount>/data/shared/.
+	mount string
 	// create is the importer's insert-only write, *secretsdb.Store's method in
 	// production. Tests substitute it to exercise a store failure for one key.
 	create func(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, bool, error)
+	// put rewrites an existing definition (an update import), *secretsdb.Store's
+	// PutDefinition in production.
+	put func(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, error)
 }
 
 // newSecretImporter builds the importer, or nil when the daemon has no usable
@@ -50,7 +59,7 @@ type secretImporter struct {
 // stored in a connectapi.SecretImporter would be a non-nil interface and defeat
 // the handler's Unavailable path, so the caller checks this return value and
 // wires nothing when it is nil.
-func newSecretImporter(client *vault.Client, signer *vault.Signer, issuer, audience string, defs *secretsdb.Store) *secretImporter {
+func newSecretImporter(client *vault.Client, signer *vault.Signer, issuer, audience, mount string, defs *secretsdb.Store) *secretImporter {
 	if client == nil || signer == nil || defs == nil {
 		return nil
 	}
@@ -60,8 +69,28 @@ func newSecretImporter(client *vault.Client, signer *vault.Signer, issuer, audie
 		issuer:   issuer,
 		audience: audience,
 		defs:     defs,
+		mount:    mount,
 		create:   defs.PutDefinitionIfAbsent,
+		put:      defs.PutDefinition,
 	}
+}
+
+// defaultImportMount is the KV v2 mount a bare import searches when the daemon
+// is not told another (vault.kv_mount).
+const defaultImportMount = "rafiki"
+
+// maxEntryMetaBytes bounds the custom_metadata "rafiki" value the importer will
+// parse. Vault caps a metadata value well below this; the bound only keeps a
+// misbehaving server from handing the decoder an unbounded string.
+const maxEntryMetaBytes = 4096
+
+// importRoot is one KV v2 directory an import lists: <mount>/data/<dir>.
+type importRoot struct {
+	mount, dir string
+	// derived marks a root the daemon chose, not the caller. A derived root that
+	// does not exist or is not readable is normal (an owner with no entries, a
+	// policy without a shared/ prefix), so it is reported, never an error.
+	derived bool
 }
 
 // Import lists one level under prefix and stores a definition for each key that
@@ -69,17 +98,40 @@ func newSecretImporter(client *vault.Client, signer *vault.Signer, issuer, audie
 // level deep: importing a tree would create a definition for every leaf, and a
 // name has no '/' in it, so nesting would have to be flattened anyway.
 //
-// An existing live definition is reported, never overwritten: the owner's
-// edits (a narrowed field mapping, a pinned version) outrank whatever Vault's
-// metadata happens to say today. The description comes from the entry's
-// custom_metadata.description and is best-effort: a policy that allows list and
-// read but not metadata leaves the definition without a description rather than
-// failing the whole import.
-func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (connectapi.SecretImportResult, error) {
+// An empty prefix searches the daemon's roots, <mount>/data/<owner>/ and
+// <mount>/data/shared/.
+//
+// An existing live definition is reported, never overwritten, unless update is
+// set: the owner's edits (a narrowed field mapping, a pinned version) outrank
+// whatever Vault's metadata happens to say today, and update is the owner
+// saying the metadata is the source of truth. With update and an empty prefix,
+// every other vault definition the owner has is also re-read from its own path.
+//
+// A definition's description and field mapping come from the entry's
+// custom_metadata: description, and "rafiki", a JSON string
+// {"fields":{<key>:<ENV>},"no_scrub":[<key>]}. Both are best-effort on create: a
+// policy that allows list and read but not metadata leaves the definition
+// without a description and with every field exposed rather than failing the
+// whole import. A "rafiki" value that does not parse or validate skips that one
+// entry with the reason; it never falls back to exposing every field.
+func (s *secretImporter) Import(ctx context.Context, owner, prefix string, update bool) (connectapi.SecretImportResult, error) {
 	var out connectapi.SecretImportResult
-	mount, dir, ok := splitKVv2Path(prefix)
-	if !ok {
-		return out, connectapi.ErrSecretImportPath
+	var roots []importRoot
+	if prefix == "" {
+		mount := s.mount
+		if mount == "" {
+			mount = defaultImportMount
+		}
+		roots = []importRoot{
+			{mount: mount, dir: owner, derived: true},
+			{mount: mount, dir: "shared", derived: true},
+		}
+	} else {
+		mount, dir, ok := splitKVv2Path(prefix)
+		if !ok {
+			return out, connectapi.ErrSecretImportPath
+		}
+		roots = []importRoot{{mount: mount, dir: dir}}
 	}
 	if owner == "" {
 		// The handler cannot produce this (it refuses a credential with no user
@@ -111,9 +163,38 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 		}
 	}()
 
-	keys, err := s.client.ListKV(ctx, tok.Value, mount, dir)
+	seen := map[string]bool{}
+	for _, root := range roots {
+		if err := s.importRoot(ctx, tok.Value, owner, root, update, seen, &out); err != nil {
+			return out, err
+		}
+	}
+	if update && prefix == "" {
+		if err := s.resyncDefinitions(ctx, tok.Value, owner, seen, &out); err != nil {
+			return out, err
+		}
+	}
+	return out, nil
+}
+
+// importRoot lists one directory and handles each key. seen records the read
+// path of every key it reached, so a later pass over the owner's existing
+// definitions does not handle the same entry twice.
+func (s *secretImporter) importRoot(ctx context.Context, token, owner string, root importRoot, update bool, seen map[string]bool, out *connectapi.SecretImportResult) error {
+	keys, err := s.client.ListKV(ctx, token, root.mount, root.dir)
 	if err != nil {
-		return out, importVaultError(owner, "list", err)
+		if root.derived {
+			var ve *vault.Error
+			if errors.As(err, &ve) && ve.Status == http.StatusNotFound {
+				return nil
+			}
+			slog.Warn("vault import: listing a default root failed", "owner", owner, "root", root.mount+"/data/"+root.dir, "error", err)
+			out.Missing = append(out.Missing, connectapi.SkippedSecret{
+				Key: root.mount + "/data/" + root.dir + "/", Reason: importVaultReason(err),
+			})
+			return nil
+		}
+		return importVaultError(owner, "list", err)
 	}
 
 	for _, key := range keys {
@@ -135,12 +216,23 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: echo, Reason: reason})
 			continue
 		}
-		_, liveErr := s.defs.GetLive(ctx, owner, key)
-		if liveErr == nil {
-			out.Existing = append(out.Existing, key)
-			continue
-		}
-		if !errors.Is(liveErr, secretsdb.ErrNotFound) {
+		path := vaultPath(root.mount, root.dir, key)
+		seen[path] = true
+
+		existing, liveErr := s.defs.GetLive(ctx, owner, key)
+		switch {
+		case liveErr == nil:
+			if !update || existing.Source != secrets.SourceVault || existing.Path != path {
+				// Without update an existing name is an answer. With it, a name
+				// the owner holds for another source or another path is still not
+				// this entry's definition, so it is left alone too.
+				out.Existing = append(out.Existing, key)
+				continue
+			}
+			s.refresh(ctx, token, owner, existing, root.mount, strings.Trim(root.dir+"/"+key, "/"), out)
+		case errors.Is(liveErr, secretsdb.ErrNotFound):
+			s.createEntry(ctx, token, owner, key, path, root, out)
+		default:
 			// The store, not Vault, failed for this key. The keys before it are
 			// already written and the ones after it may still succeed, so the
 			// import names this key and carries on rather than discarding a list
@@ -149,48 +241,228 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string) (conn
 			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
 				Key: key, Reason: "could not check for an existing definition: the daemon's secret store is unavailable",
 			})
+		}
+	}
+	return nil
+}
+
+// createEntry stores a new definition for one entry, shaped by its metadata.
+func (s *secretImporter) createEntry(ctx context.Context, token, owner, key, path string, root importRoot, out *connectapi.SecretImportResult) {
+	d := secrets.Definition{
+		Name:      key,
+		Source:    secrets.SourceVault,
+		Path:      path,
+		AllFields: true,
+	}
+	entry := strings.Trim(root.dir+"/"+key, "/")
+	// A metadata read that fails leaves the description empty and every field
+	// exposed: the listing and the entry's values are what the definition needs,
+	// and a policy that allows those but not metadata must not fail the import.
+	if raw, err := s.client.KVMetadata(ctx, token, root.mount, entry); err == nil {
+		m, perr := parseEntryMeta(raw)
+		if perr != nil {
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: key, Reason: perr.Error()})
+			return
+		}
+		d = m.apply(d)
+		if verr := d.Validate(); verr != nil {
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: key, Reason: metaRejected(verr)})
+			return
+		}
+	}
+	// The write is insert-only. A definition that appeared since the read
+	// above keeps its stored shape: the import reports it as existing rather
+	// than overwriting an edit nobody has seen. A concurrent create of the
+	// same name resolves the same way, so exactly one call creates it.
+	_, created, err := s.create(ctx, owner, d)
+	if err != nil {
+		// A per-key write failure does not discard the rest of the import:
+		// earlier keys are already stored, and the response reports this one
+		// with a reason the caller can act on. The cause is logged; the
+		// reason never forwards a driver's text, which can name the database.
+		slog.Warn("vault import: create definition failed", "owner", owner, "key", importKeyEcho(key), "error", err)
+		out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
+			Key: key, Reason: "could not create: the daemon's secret store refused the write",
+		})
+		return
+	}
+	if created {
+		out.Created = append(out.Created, key)
+	} else {
+		out.Existing = append(out.Existing, key)
+	}
+}
+
+// refresh rewrites one existing vault definition from its entry's metadata. A
+// part the metadata does not state is kept as stored, so an entry with no
+// "rafiki" value never wipes a hand-written field mapping. A definition the
+// metadata leaves unchanged is reported as existing and not rewritten: every
+// write bumps the version, and a version move ends a leased credential.
+func (s *secretImporter) refresh(ctx context.Context, token, owner string, d secrets.Definition, mount, entry string, out *connectapi.SecretImportResult) {
+	raw, err := s.client.KVMetadata(ctx, token, mount, entry)
+	if err != nil {
+		slog.Warn("vault import: reading entry metadata failed", "owner", owner, "key", importKeyEcho(d.Name), "error", err)
+		out.Missing = append(out.Missing, connectapi.SkippedSecret{Key: d.Name, Reason: importVaultReason(err)})
+		return
+	}
+	m, err := parseEntryMeta(raw)
+	if err != nil {
+		out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: d.Name, Reason: err.Error()})
+		return
+	}
+	next := m.apply(d)
+	if sameDefinitionShape(d, next) {
+		out.Existing = append(out.Existing, d.Name)
+		return
+	}
+	if err := next.Validate(); err != nil {
+		out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: d.Name, Reason: metaRejected(err)})
+		return
+	}
+	if _, err := s.put(ctx, owner, next); err != nil {
+		slog.Warn("vault import: update definition failed", "owner", owner, "key", importKeyEcho(d.Name), "error", err)
+		out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
+			Key: d.Name, Reason: "could not update: the daemon's secret store refused the write",
+		})
+		return
+	}
+	out.Updated = append(out.Updated, d.Name)
+}
+
+// resyncDefinitions re-reads every vault definition the owner has whose entry
+// the root listing did not already handle. A definition is deleted by nobody
+// here: one whose entry is gone, or that the owner's token cannot read, is
+// reported as missing.
+func (s *secretImporter) resyncDefinitions(ctx context.Context, token, owner string, seen map[string]bool, out *connectapi.SecretImportResult) error {
+	defs, err := s.defs.ListDefinitions(ctx, owner)
+	if err != nil {
+		slog.Warn("vault import: listing definitions failed", "owner", owner, "error", err)
+		return connect.NewError(connect.CodeUnavailable, errors.New("the daemon's secret store is unavailable"))
+	}
+	for _, d := range defs {
+		if d.Source != secrets.SourceVault || seen[d.Path] {
 			continue
 		}
-
-		d := secrets.Definition{
-			Name:      key,
-			Source:    secrets.SourceVault,
-			Path:      vaultPath(mount, dir, key),
-			AllFields: true,
-		}
-		entry := strings.Trim(dir+"/"+key, "/")
-		// A metadata read that fails leaves the description empty: the listing
-		// and the entry's values are what the definition needs, and a policy
-		// that allows those but not metadata must not fail the whole import.
-		if meta, err := s.client.KVMetadata(ctx, tok.Value, mount, entry); err == nil {
-			d.Description, err = importedDescription(meta["description"])
-			if err != nil {
-				return out, fmt.Errorf("secret %q: %w", key, err)
-			}
-		}
-		// The write is insert-only. A definition that appeared since the read
-		// above keeps its stored shape: the import reports it as existing rather
-		// than overwriting an edit nobody has seen. A concurrent create of the
-		// same name resolves the same way, so exactly one call creates it.
-		_, created, err := s.create(ctx, owner, d)
-		if err != nil {
-			// A per-key write failure does not discard the rest of the import:
-			// earlier keys are already stored, and the response reports this one
-			// with a reason the caller can act on. The cause is logged; the
-			// reason never forwards a driver's text, which can name the database.
-			slog.Warn("vault import: create definition failed", "owner", owner, "key", importKeyEcho(key), "error", err)
+		if !vault.IsKVv2Path(d.Path) {
 			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{
-				Key: key, Reason: "could not create: the daemon's secret store refused the write",
+				Key: d.Name, Reason: "not a KV v2 read path, so there is no entry metadata to sync",
 			})
 			continue
 		}
-		if created {
-			out.Created = append(out.Created, key)
-		} else {
-			out.Existing = append(out.Existing, key)
+		parts := strings.SplitN(strings.Trim(d.Path, "/"), "/", 3)
+		if len(parts) < 3 {
+			out.Skipped = append(out.Skipped, connectapi.SkippedSecret{Key: d.Name, Reason: "path names a mount, not an entry"})
+			continue
+		}
+		s.refresh(ctx, token, owner, d, parts[0], parts[2], out)
+	}
+	return nil
+}
+
+// entryMeta is what an entry's custom metadata says about its definition. A
+// part the entry does not state is absent, so applying it leaves that part of a
+// definition as it was.
+type entryMeta struct {
+	hasDescription bool
+	description    string
+	hasFields      bool
+	fields         []secrets.Field
+}
+
+// entryMetaSpec is the JSON the "rafiki" metadata key carries.
+type entryMetaSpec struct {
+	Fields  map[string]string `json:"fields"`
+	NoScrub []string          `json:"no_scrub"`
+}
+
+// parseEntryMeta reads the description and the "rafiki" field mapping out of an
+// entry's custom metadata. The error text is the skip reason shown to the
+// operator, so it never carries peer bytes beyond a bounded echo.
+func parseEntryMeta(meta map[string]string) (entryMeta, error) {
+	var m entryMeta
+	if raw, ok := meta["description"]; ok {
+		desc, err := importedDescription(raw)
+		if err != nil {
+			return entryMeta{}, errors.New("description is not usable: " + importKeyEcho(err.Error()))
+		}
+		m.hasDescription, m.description = true, desc
+	}
+	raw, ok := meta["rafiki"]
+	if !ok {
+		return m, nil
+	}
+	const form = `custom_metadata "rafiki" must be JSON of the form {"fields":{"<key>":"<ENV>"},"no_scrub":["<key>"]}`
+	if len(raw) > maxEntryMetaBytes {
+		return entryMeta{}, errors.New(form + ": value is too large")
+	}
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var spec entryMetaSpec
+	if err := dec.Decode(&spec); err != nil {
+		return entryMeta{}, errors.New(form)
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return entryMeta{}, errors.New(form + ": trailing data")
+	}
+	if len(spec.Fields) == 0 {
+		return entryMeta{}, errors.New(form + ": fields is empty")
+	}
+	for _, k := range spec.NoScrub {
+		if _, ok := spec.Fields[k]; !ok {
+			return entryMeta{}, fmt.Errorf("custom_metadata \"rafiki\": no_scrub names %q, which is not in fields", importKeyEcho(k))
 		}
 	}
-	return out, nil
+	keys := make([]string, 0, len(spec.Fields))
+	for k := range spec.Fields {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		m.fields = append(m.fields, secrets.Field{Key: k, Env: spec.Fields[k], Scrub: !slices.Contains(spec.NoScrub, k)})
+	}
+	m.hasFields = true
+	return m, nil
+}
+
+// apply returns d with the parts the metadata states. A field mapping replaces
+// all_fields, because a definition that names its fields exposes only those.
+func (m entryMeta) apply(d secrets.Definition) secrets.Definition {
+	if m.hasDescription {
+		d.Description = m.description
+	}
+	if m.hasFields {
+		d.Fields = slices.Clone(m.fields)
+		d.AllFields = false
+	}
+	return d
+}
+
+// sameDefinitionShape reports whether two definitions agree on everything an
+// import can change.
+func sameDefinitionShape(a, b secrets.Definition) bool {
+	return a.Description == b.Description && a.AllFields == b.AllFields && slices.Equal(a.Fields, b.Fields)
+}
+
+// metaRejected is the skip reason for metadata that parsed but does not make a
+// valid definition. The validator quotes names the peer chose, so the text is
+// bounded the same way a key echo is.
+func metaRejected(err error) string {
+	return "custom_metadata rejected: " + importKeyEcho(err.Error())
+}
+
+// importVaultReason is the token-free reason a Vault failure is reported with
+// for one entry. It never carries Vault's own error text.
+func importVaultReason(err error) string {
+	var ve *vault.Error
+	if errors.As(err, &ve) {
+		switch ve.Status {
+		case http.StatusForbidden:
+			return "denied by Vault"
+		case http.StatusNotFound:
+			return "no such entry in Vault"
+		}
+	}
+	return "Vault is unavailable"
 }
 
 // splitKVv2Path splits a KV v2 read path into its mount and the directory under

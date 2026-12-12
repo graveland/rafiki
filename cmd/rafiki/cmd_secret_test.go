@@ -360,7 +360,7 @@ func TestSecretImportVaultPrintsEveryPartOfTheOutcome(t *testing.T) {
 		Skipped:  []*rafikiv1.ImportSkipped{{Key: "github/", Reason: "folder (import is one level deep)"}},
 	}}
 
-	res, err := importSecretDefinitions(context.Background(), fake, "secret/data/team/creds")
+	res, err := importSecretDefinitions(context.Background(), fake, "secret/data/team/creds", false)
 	c.NoError(err, "importSecretDefinitions")
 	c.Eq("secret/data/team/creds", fake.req.GetPrefix(), "the prefix reaches the request")
 
@@ -407,4 +407,44 @@ func TestSecretImportVaultJSONIsTheResponse(t *testing.T) {
 	c.Require().Eq(1, len(decoded.Skipped), "skipped")
 	c.Eq("github/", decoded.Skipped[0].Key, "skipped key")
 	c.Eq("folder (import is one level deep)", decoded.Skipped[0].Reason, "skipped reason")
+}
+
+// TestSecretImportVaultUpdateAndMissingReachTheTable: the update flag reaches the
+// request, and updated and missing rows are in the table in the documented
+// order (created, updated, existing, skipped, missing).
+func TestSecretImportVaultUpdateAndMissingReachTheTable(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := &fakeSecretImport{res: &rafikiv1.ImportSecretDefinitionsResponse{
+		Created:  []string{"new"},
+		Updated:  []string{"omada"},
+		Existing: []string{"same"},
+		Skipped:  []*rafikiv1.ImportSkipped{{Key: "dyn", Reason: "not a KV v2 read path, so there is no entry metadata to sync"}},
+		Missing:  []*rafikiv1.ImportSkipped{{Key: "gone", Reason: "no such entry in Vault"}},
+	}}
+
+	res, err := importSecretDefinitions(context.Background(), fake, "", true)
+	c.NoError(err, "importSecretDefinitions")
+	c.True(fake.req.GetUpdate(), "update reaches the request")
+	c.Eq("", fake.req.GetPrefix(), "an empty prefix is sent as empty")
+
+	var out bytes.Buffer
+	c.NoError(emitSecretImport(&out, res, outputAuto, false), "emitSecretImport")
+	text := out.String()
+	idx := func(s string) int { return strings.Index(text, s) }
+	c.Require().True(idx("created") >= 0 && idx("updated") >= 0 && idx("existing") >= 0 &&
+		idx("skipped") >= 0 && idx("missing") >= 0, "every status is in the table:\n%s", text)
+	c.True(idx("created") < idx("updated") && idx("updated") < idx("existing") &&
+		idx("existing") < idx("skipped") && idx("skipped") < idx("missing"), "status order:\n%s", text)
+	c.StrContains(text, "no such entry in Vault", "the missing reason:\n")
+}
+
+// TestSecretImportVaultTakesAnOptionalPrefix: the prefix is optional now that a
+// bare import searches the daemon's roots, but two prefixes are still an error.
+func TestSecretImportVaultTakesAnOptionalPrefix(t *testing.T) {
+	c := assert.NewAborting(t)
+	cmd := newSecretImportVaultCmd()
+	c.NoError(cmd.Args(cmd, nil), "no prefix")
+	c.NoError(cmd.Args(cmd, []string{"secret/data/team"}), "one prefix")
+	c.Require().Error(cmd.Args(cmd, []string{"a", "b"}), "two prefixes")
+	c.NotNil(cmd.Flags().Lookup("update"), "--update flag")
 }

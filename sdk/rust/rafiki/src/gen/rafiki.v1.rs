@@ -5067,11 +5067,17 @@ pub struct PutSecretValueResponse {
 }
 /// ImportSecretDefinitionsRequest names the Vault KV v2 path to import. prefix
 /// must be <mount>/data/<path>, the form a KV v2 read path takes; the import is
-/// one level deep.
+/// one level deep. An empty prefix searches the daemon's roots instead
+/// (<mount>/data/<owner>/ and <mount>/data/shared/, mount from vault.kv_mount).
+/// update rewrites an existing definition from its entry's metadata; with an
+/// empty prefix it also re-reads every vault definition the owner has, wherever
+/// its path points.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ImportSecretDefinitionsRequest {
     #[prost(string, tag = "1")]
     pub prefix: ::prost::alloc::string::String,
+    #[prost(bool, tag = "2")]
+    pub update: bool,
 }
 /// ImportSkipped is one key that did not become a definition, with the reason
 /// in the wording the operator needs to fix it.
@@ -5082,9 +5088,12 @@ pub struct ImportSkipped {
     #[prost(string, tag = "2")]
     pub reason: ::prost::alloc::string::String,
 }
-/// ImportSecretDefinitionsResponse partitions every key the listing returned:
-/// created became a definition, existing already had one (never overwritten),
-/// and skipped carries its reason.
+/// ImportSecretDefinitionsResponse partitions every key the import looked at:
+/// created became a definition, updated was rewritten from its entry's metadata
+/// (update only), existing already had a definition and was left as it was, and
+/// skipped carries its reason. missing names a definition or root the import
+/// could not read (the entry is gone, or the owner's token is refused), with the
+/// reason; a missing definition is never deleted.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ImportSecretDefinitionsResponse {
     #[prost(string, repeated, tag = "1")]
@@ -5093,6 +5102,10 @@ pub struct ImportSecretDefinitionsResponse {
     pub existing: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "3")]
     pub skipped: ::prost::alloc::vec::Vec<ImportSkipped>,
+    #[prost(string, repeated, tag = "4")]
+    pub updated: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, repeated, tag = "5")]
+    pub missing: ::prost::alloc::vec::Vec<ImportSkipped>,
 }
 /// EventTier is the guarantee a subscriber asks for, not a storage detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

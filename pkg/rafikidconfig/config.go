@@ -158,6 +158,7 @@ type VaultConfig struct {
 	Role      *string `toml:"role"`
 	Audience  *string `toml:"audience"`
 	Issuer    *string `toml:"issuer"`
+	KVMount   *string `toml:"kv_mount"`
 	CACert    *string `toml:"ca_cert"`
 }
 

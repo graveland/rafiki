@@ -107,22 +107,27 @@ type SkippedSecret struct {
 }
 
 // SecretImportResult is what one import produced: the names it created, the
-// names whose owner already had a definition, and the keys it skipped. Names are
-// never overwritten by an import, so an existing one is an answer, not a
-// failure.
+// names it rewrote from their entry's metadata (an update import only), the
+// names whose owner already had a definition that was left as it was, the keys
+// it skipped, and the definitions or roots it could not read. Without update a
+// name is never overwritten, so an existing one is an answer, not a failure; a
+// missing definition is never deleted.
 type SecretImportResult struct {
 	Created  []string
+	Updated  []string
 	Existing []string
 	Skipped  []SkippedSecret
+	Missing  []SkippedSecret
 }
 
 // SecretImporter creates one vault definition per key under a Vault path. It
 // takes owner explicitly for the same reason SecretManager does: the handler
 // already holds the caller's own user id and must not let a second resolution
-// disagree with it. A prefix that is not a KV v2 path must be refused with
-// ErrSecretImportPath.
+// disagree with it. A non-empty prefix that is not a KV v2 path must be refused
+// with ErrSecretImportPath; an empty prefix means the importer's own roots.
+// update lets the import rewrite a definition that already exists.
 type SecretImporter interface {
-	Import(ctx context.Context, owner, prefix string) (SecretImportResult, error)
+	Import(ctx context.Context, owner, prefix string, update bool) (SecretImportResult, error)
 }
 
 // SetSecretImporter attaches the Vault import backend. A nil importer is
@@ -352,9 +357,11 @@ func (s *Server) PutSecretValue(
 
 // ImportSecretDefinitions creates a vault definition for every key one level
 // under a Vault KV v2 path. The owner is the caller's own user id, exactly as
-// for the other definition verbs, and the import never overwrites a definition
-// that already exists: a name the owner already has is reported as existing so
-// an operator can import a tree without losing an edit.
+// for the other definition verbs. Without update the import never overwrites a
+// definition that already exists: a name the owner already has is reported as
+// existing so an operator can import a tree without losing an edit. With update
+// it rewrites a definition from its entry's metadata, which is the operator
+// saying the metadata is the source of truth.
 func (s *Server) ImportSecretDefinitions(
 	ctx context.Context, req *connect.Request[rafikiv1.ImportSecretDefinitionsRequest],
 ) (*connect.Response[rafikiv1.ImportSecretDefinitionsResponse], error) {
@@ -366,16 +373,20 @@ func (s *Server) ImportSecretDefinitions(
 	if err != nil {
 		return nil, err
 	}
-	res, err := imp.Import(ctx, owner, req.Msg.GetPrefix())
+	res, err := imp.Import(ctx, owner, req.Msg.GetPrefix(), req.Msg.GetUpdate())
 	if err != nil {
 		return nil, secretError(err)
 	}
 	out := &rafikiv1.ImportSecretDefinitionsResponse{
 		Created:  append([]string{}, res.Created...),
+		Updated:  append([]string{}, res.Updated...),
 		Existing: append([]string{}, res.Existing...),
 	}
 	for _, sk := range res.Skipped {
 		out.Skipped = append(out.Skipped, &rafikiv1.ImportSkipped{Key: sk.Key, Reason: sk.Reason})
+	}
+	for _, m := range res.Missing {
+		out.Missing = append(out.Missing, &rafikiv1.ImportSkipped{Key: m.Key, Reason: m.Reason})
 	}
 	return connect.NewResponse(out), nil
 }

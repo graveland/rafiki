@@ -1056,7 +1056,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `DeleteSecretDefinition` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Tombstone one of the caller's definitions and delete its sealed values in the same transaction; an unknown name is `CodeNotFound`. Every child still holding the name then fails at use with the same refusal an ungranted name gets |
 | `ListSecretDefinitions` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | The caller's live definitions. Each row carries `name`, `description`, `source`, `path`, `kv_version`, `all_fields`, `fields`, `version`, `updated_at` and `has_value`, the field KEYS that carry a sealed value, never a value. There is no RPC on this plane that returns a value |
 | `PutSecretValue` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Seal one field value of a `rafiki`-source definition and answer the definition's version after the write. A value shorter than 8 bytes is `CodeInvalidArgument` unless the field is `no_scrub`; a `vault` definition refuses every value write; a daemon with no `RAFIKI_SECRETS_KEY` answers `CodeUnavailable` naming the variable; an unknown name is `CodeNotFound`. The value is never echoed in the response or in any error text, and never logged |
-| `ImportSecretDefinitions` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Create one `vault` definition for every key one level under a Vault KV v2 path. `prefix` must be `<mount>/data/<path>`; anything else is `CodeInvalidArgument` with `import needs a KV v2 path of the form <mount>/data/<path>`. Each created definition is named after the key, exposes every field (`all_fields`), and takes its description from the entry's `custom_metadata.description`, cleaned with control characters stripped and truncated to 200 characters. A folder key and an invalid name are reported in `skipped` with the reason (a folder says `folder (import is one level deep)`), never created; a name the owner already has is reported in `existing` and never overwritten. The lists cover every key, so a re-run is safe. A daemon with no `[vault]` section answers `CodeUnavailable` with `no Vault is configured on this daemon`; a Vault refusal maps with token-free text: 403 `CodePermissionDenied` (`import request denied by Vault`), 404 `CodeNotFound` (`no such path in Vault`), 400 `CodeInvalidArgument` (`import request refused by Vault`), and a 5xx or transport failure `CodeUnavailable` (`cannot use Vault: it is unavailable` / `cannot reach Vault`). See §"Secret definitions" |
+| `ImportSecretDefinitions` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Create one `vault` definition for every key one level under a Vault KV v2 path. A non-empty `prefix` must be `<mount>/data/<path>`; anything else is `CodeInvalidArgument` with `import needs a KV v2 path of the form <mount>/data/<path>`. An empty `prefix` searches `<mount>/data/<owner>/` and `<mount>/data/shared/` (`vault.kv_mount`, default `rafiki`). Each created definition is named after the key, takes its description from the entry's `custom_metadata.description` (cleaned and truncated to 200 characters) and its field mapping from `custom_metadata.rafiki`, a JSON string `{"fields":{"<key>":"<ENV>"},"no_scrub":["<key>"]}`; an entry without that key exposes every field (`all_fields`). A folder key and an invalid name are reported in `skipped` with the reason (a folder says `folder (import is one level deep)`), never created, and so is an entry whose `rafiki` metadata does not parse or validate; a name the owner already has is reported in `existing` and, unless `update` is set, never overwritten. `update` rewrites an existing definition whose source is `vault` and whose path is this entry, for the parts its metadata states, into `updated`; an unchanged one stays in `existing`. `update` with an empty `prefix` also re-reads every other vault definition the owner has from its own path; one whose entry is gone or denied is listed in `missing{key, reason}` and never deleted, and a path that is not a KV v2 read path is `skipped`. The lists cover every key, so a re-run is safe. A daemon with no `[vault]` section answers `CodeUnavailable` with `no Vault is configured on this daemon`; a Vault refusal maps with token-free text: 403 `CodePermissionDenied` (`import request denied by Vault`), 404 `CodeNotFound` (`no such path in Vault`), 400 `CodeInvalidArgument` (`import request refused by Vault`), and a 5xx or transport failure `CodeUnavailable` (`cannot use Vault: it is unavailable` / `cannot reach Vault`). See §"Secret definitions" |
 | `CreateSandbox` | unary · childScoped | exempt — sandboxCaller resolves the owner from the credential; the Controller enforces | Create a named sandbox — a container, created by a launcher executor's declared `docker` proxy, that runs `rafiki executor serve --launch script` and enrolls as an ordinary executor (it hosts fundi and script children, never claude). `spec` is a `SandboxSpec` (`name` required; `image` defaults to the daemon's `RAFIKI_SANDBOX_IMAGE`, else `ghcr.io/graveland/rafiki-sandbox:latest` and must be a plausible image reference; a `host_path` mount must sit under the launcher's `--sandbox-mount-root`; a child caller's memory/cpu/pids are bounded by `RAFIKI_SANDBOX_CHILD_MAX_*` — an omitted or 0 value takes the cap, an over-cap value is REFUSED). The owner is resolved from the credential — a per-child credential creates under its owner's NON-admin identity. Blocks until the sandbox's executor joins the pool (a 60 s budget) and returns the row; every failure rolls back. `CodeInvalidArgument` when no `docker` launcher is in scope, the owner's cap (`RAFIKI_SANDBOX_MAX_PER_OWNER`, which counts spawn blocks too) is reached, or the spec fails validation |
 | `ListSandboxes` | unary · ownerScoped | exempt — ownerScoped: answers the caller's owner's rows | The CALLER'S OWNER's live sandboxes — never an admin's whole fleet. The list is keyed on the owner's user id, so a local (unix-socket) caller, whose identity is empty, sees only the sandboxes owned by that local identity. `state` is one of `creating`/`ready`/`lost`/`removing`; a `ready` row whose executor is gone is reported `lost` when its launcher is live and confirms the container is missing (and that downgrade is persisted) |
 | `RemoveSandbox` | unary · childScoped | exempt — sandboxCaller resolves the owner from the credential; the Controller enforces | Remove one of the owner's live sandboxes by `ref` (name, then row id). An operator credential (`callerChild` empty) may remove any of the owner's rows; a per-child credential may remove only a row it created or one a descendant created (`CodePermissionDenied` otherwise, `childstore.IsDescendant`; once the creating descendant is gone from the in-memory store, only an operator or the TTL can remove it). Removal stops and removes the CONTAINER first (a deleted executor row would make the sandbox's `unless-stopped` policy restart it in a loop), then evicts and deletes the executor row, then tombstones the sandbox row; named volumes are never removed, and a launcher that is offline leaves the row `removing` until it returns — unless the launcher's executor ROW is gone too, in which case the row is tombstoned and the container is left to the orphan arm (see §Sandboxes) |
@@ -2964,22 +2964,48 @@ listing, on a detached bounded context; a revoke that itself fails is logged
 once at `WARN` with the owner and never turned into a failed import. For each key: a key ending in `/` is
 skipped as a folder (the import is one level deep), a name `pkg/secrets` refuses
 is skipped with that validation error, a live definition the owner already has
-is reported in `existing` and never touched, and anything else becomes a
-definition with `source=vault`, `path=<mount>/data/<path>/<key>`,
-`all_fields=true` and the entry's `custom_metadata.description` as its
-description (cleaned and truncated to 200 characters rather than refused; a
-metadata read that fails leaves the description empty and does not fail the
-import). The write is INSERT-ONLY (`secretsdb.Store.PutDefinitionIfAbsent`),
-so a definition that appears between the read and the write, including one a
-concurrent import created, is reported as `existing` and keeps the owner's
-stored shape. A per-key store failure is logged at `WARN` with the owner and the
+is reported in `existing` and, without `update`, never touched, and anything
+else becomes a definition with `source=vault`, `path=<mount>/data/<path>/<key>`
+and the entry's `custom_metadata`: `description` (cleaned and truncated to 200
+characters rather than refused) and `rafiki`, a JSON string
+`{"fields":{"<key>":"<ENV>"},"no_scrub":["<key>"]}` that becomes the field
+mapping (`Scrub` is false for exactly the `no_scrub` keys, and `all_fields` is
+off). An entry with no `rafiki` value exposes every field (`all_fields=true`).
+Metadata that is over 4096 bytes, is not JSON of that shape, names a `no_scrub`
+key that is not in `fields`, or does not make a valid definition (env name,
+duplicate env) skips THAT entry with the reason and never falls back to
+`all_fields`: exposing everything would scrub differently from what the entry's
+author wrote. A metadata read that fails on a CREATE leaves the description
+empty and `all_fields` on and does not fail the import. The create write is
+INSERT-ONLY (`secretsdb.Store.PutDefinitionIfAbsent`), so a definition that
+appears between the read and the write, including one a concurrent import
+created, is reported as `existing` and keeps the owner's stored shape.
+
+With `update`, a definition the owner already has for that entry (source
+`vault`, same path) is rewritten with `secretsdb.Store.PutDefinition` for the
+parts the metadata states: a `description` key replaces the description, a
+`rafiki` key replaces the field mapping and turns `all_fields` off, and a part
+the metadata does not state keeps its stored value, so an entry with no
+metadata never wipes a hand-written mapping. A definition the metadata leaves
+unchanged is not written (a write bumps the version, and a version move ends a
+leased credential) and is reported in `existing`; a rewrite is reported in
+`updated`. A name held for another source or another path is not this entry's
+and stays `existing`. An empty `prefix` means the daemon's roots; a root that
+does not exist is quiet, and one the owner's token cannot list is reported in
+`missing` with `denied by Vault` without failing the import. With `update` and
+an empty `prefix`, every vault definition whose entry the root listing did not
+handle is then re-read from its own path: an entry that is gone
+(`no such entry in Vault`), denied (`denied by Vault`) or unreachable is listed
+in `missing`, a path that is not a KV v2 read path (a dynamic credential) is
+`skipped`, and nothing is deleted. A per-key store failure is logged at `WARN` with the owner and the
 key, reported in `skipped` (`could not create: the daemon's secret store refused
 the write`, never a driver's text), and does not fail the RPC: earlier keys are
 already stored and the remaining keys are still processed. Only a bad prefix, a
 login failure or a list failure fails the whole import, and each is logged once
 at `WARN` with the owner and the operation before the token-free answer goes
-out. The response partitions every listed key into `created`, `existing` and
-`skipped{key, reason}`, so a re-run is safe. A daemon with no usable
+out. The response partitions every key the import looked at into `created`,
+`updated`, `existing`, `skipped{key, reason}` and `missing{key, reason}`, so a
+re-run is safe. A daemon with no usable
 `[vault]` section answers `CodeUnavailable` with
 `no Vault is configured on this daemon`.
 

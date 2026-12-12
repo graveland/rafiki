@@ -3394,8 +3394,15 @@ message PutSecretValueResponse { int64 version = 1; }
 
 // ImportSecretDefinitionsRequest names the Vault KV v2 path to import. prefix
 // must be <mount>/data/<path>, the form a KV v2 read path takes; the import is
-// one level deep.
-message ImportSecretDefinitionsRequest { string prefix = 1; }
+// one level deep. An empty prefix searches the daemon's roots instead
+// (<mount>/data/<owner>/ and <mount>/data/shared/, mount from vault.kv_mount).
+// update rewrites an existing definition from its entry's metadata; with an
+// empty prefix it also re-reads every vault definition the owner has, wherever
+// its path points.
+message ImportSecretDefinitionsRequest {
+  string prefix = 1;
+  bool update = 2;
+}
 
 // ImportSkipped is one key that did not become a definition, with the reason
 // in the wording the operator needs to fix it.
@@ -3404,11 +3411,16 @@ message ImportSkipped {
   string reason = 2;
 }
 
-// ImportSecretDefinitionsResponse partitions every key the listing returned:
-// created became a definition, existing already had one (never overwritten),
-// and skipped carries its reason.
+// ImportSecretDefinitionsResponse partitions every key the import looked at:
+// created became a definition, updated was rewritten from its entry's metadata
+// (update only), existing already had a definition and was left as it was, and
+// skipped carries its reason. missing names a definition or root the import
+// could not read (the entry is gone, or the owner's token is refused), with the
+// reason; a missing definition is never deleted.
 message ImportSecretDefinitionsResponse {
   repeated string created = 1;
   repeated string existing = 2;
   repeated ImportSkipped skipped = 3;
+  repeated string updated = 4;
+  repeated ImportSkipped missing = 5;
 }

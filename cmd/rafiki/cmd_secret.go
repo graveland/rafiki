@@ -185,35 +185,62 @@ func newSecretImportCmd() *cobra.Command {
 }
 
 func newSecretImportVaultCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:   "vault <prefix>",
-		Short: "Create one vault definition per key under a Vault KV v2 path",
+	cmd := &cobra.Command{
+		Use:   "vault [prefix]",
+		Short: "Create (or with --update, refresh) vault definitions from Vault KV v2 entries",
 		Long: `Create one vault definition for every key one level under a Vault KV v2
 path, so a Vault tree an operator already has becomes agent-visible secrets
 without typing each one.
 
   rafiki secret import vault secret/data/team/creds
+  rafiki secret import vault                  # your own and the shared roots
+  rafiki secret import vault --update         # also re-sync every vault definition
 
 prefix is the path a KV v2 READ takes: <mount>/data/<path>. The listing uses the
-mount's metadata endpoint, so the daemon needs list and read on the path.
+mount's metadata endpoint, so the daemon needs list and read on the path. With
+no prefix the daemon searches <mount>/data/<you>/ and <mount>/data/shared/
+(its vault.kv_mount, default "rafiki"); a root that does not exist is skipped
+quietly.
 
-Every definition the import creates exposes all fields (every string key in the
-entry becomes SECRET_<NAME>_<KEY>), takes its description from the entry's
-custom_metadata.description, and is named after the key. A key that names a
-folder is skipped because the import is one level deep; a key that is not a
-valid definition name is skipped with the reason; a name you already have is
-reported as existing and left untouched. The answer separates created, existing
-and skipped, so a re-run is safe.
+A definition is named after the key. Its description comes from the entry's
+custom_metadata.description, and its fields from custom_metadata.rafiki, a JSON
+string naming which keys to expose and under which environment variable:
+
+  {"fields":{"username":"OMADA_USER","password":"OMADA_PASSWORD"},"no_scrub":["username"]}
+
+no_scrub lists keys whose value is not secret; every other key is scrubbed. An
+entry with no "rafiki" metadata exposes all its fields (every string key becomes
+SECRET_<NAME>_<KEY>). Metadata that does not parse or validate skips that one
+entry with the reason; it never falls back to exposing everything. A key that
+names a folder is skipped because the import is one level deep; a key that is
+not a valid definition name is skipped with the reason.
+
+Without --update a name you already have is reported as existing and left
+untouched, so a re-run is safe. With --update an existing definition is
+rewritten from its entry's metadata, but only for what the metadata states: a
+definition whose entry has no description keeps its description, and one with no
+"rafiki" value keeps its field mapping. An unchanged definition is reported as
+existing and not rewritten. With --update and no prefix, every other vault
+definition you have is re-read from its own path too; one whose entry is gone or
+unreadable is reported as missing and never deleted.
 
 This needs a user credential, like the other secret verbs, and the daemon must
 have Vault configured.`,
-		Args: cobra.ExactArgs(1),
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			update, err := cmd.Flags().GetBool("update")
+			if err != nil {
+				return err
+			}
+			prefix := ""
+			if len(args) == 1 {
+				prefix = args[0]
+			}
 			ep, err := newConnectEndpoint(cmd)
 			if err != nil {
 				return err
 			}
-			resp, err := importSecretDefinitions(cmdCtx(cmd), ep.control(), args[0])
+			resp, err := importSecretDefinitions(cmdCtx(cmd), ep.control(), prefix, update)
 			if err != nil {
 				return err
 			}
@@ -224,15 +251,18 @@ have Vault configured.`,
 			return emitSecretImport(cmd.OutOrStdout(), resp, mode, useColor)
 		},
 	}
+	cmd.Flags().Bool("update", false,
+		"rewrite existing definitions from their entry's metadata (with no prefix, every vault definition you have)")
+	return cmd
 }
 
 // importSecretDefinitions sends one import. Split from the cobra wiring so a
 // test drives the request without an endpoint, the same shape secretSet uses.
 func importSecretDefinitions(
-	ctx context.Context, c secretImportClient, prefix string,
+	ctx context.Context, c secretImportClient, prefix string, update bool,
 ) (*rafikiv1.ImportSecretDefinitionsResponse, error) {
 	resp, err := c.ImportSecretDefinitions(ctx,
-		connect.NewRequest(&rafikiv1.ImportSecretDefinitionsRequest{Prefix: prefix}))
+		connect.NewRequest(&rafikiv1.ImportSecretDefinitionsRequest{Prefix: prefix, Update: update}))
 	if err != nil {
 		return nil, err
 	}
@@ -251,11 +281,17 @@ func emitSecretImport(w io.Writer, res *rafikiv1.ImportSecretDefinitionsResponse
 	for _, name := range res.GetCreated() {
 		tb.Row("created", name, "-")
 	}
+	for _, name := range res.GetUpdated() {
+		tb.Row("updated", name, "-")
+	}
 	for _, name := range res.GetExisting() {
 		tb.Row("existing", name, "-")
 	}
 	for _, skipped := range res.GetSkipped() {
 		tb.Row("skipped", skipped.GetKey(), skipped.GetReason())
+	}
+	for _, missing := range res.GetMissing() {
+		tb.Row("missing", missing.GetKey(), missing.GetReason())
 	}
 	return tb.Render()
 }

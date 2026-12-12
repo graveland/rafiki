@@ -178,10 +178,18 @@ rows = c.list_secret_definitions()                  # rows[0].has_value == ["tok
 c.delete_secret_definition("github")                # tombstone; values are deleted
 
 # Import a Vault tree: one vault definition per key one level under a KV v2
-# read path (<mount>/data/<path>). Each exposes every entry field, and a name
-# you already have is reported in existing and never overwritten.
+# read path (<mount>/data/<path>). The description and field mapping come from
+# the entry's custom_metadata (`description`, and `rafiki`: JSON
+# {"fields": {key: ENV}, "no_scrub": [key]}); an entry without a mapping exposes
+# every field. A name you already have is reported in existing and left alone.
 out = c.import_secret_definitions("secret/data/team/creds")
 print(out.created, out.existing, [(s.key, s.reason) for s in out.skipped])
+# No prefix searches <mount>/data/<you>/ and <mount>/data/shared/. update=True
+# rewrites existing definitions from their entry's metadata and, with no prefix,
+# re-reads every vault definition you have (an entry that is gone is in
+# out.missing, never deleted).
+out = c.import_secret_definitions(update=True)
+print(out.updated, [(m.key, m.reason) for m in out.missing])
 
 # `secrets` on a spawn is the child's secret set as patterns ("all", a name, or
 # a glob). None leaves it unset so the child inherits its spawner's set (none

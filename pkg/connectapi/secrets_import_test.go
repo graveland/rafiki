@@ -24,15 +24,16 @@ import (
 
 // fakeSecretImporter records what it was handed and answers canned results.
 type fakeSecretImporter struct {
-	res   connectapi.SecretImportResult
-	err   error
-	owner string
-	path  string
-	calls int
+	res    connectapi.SecretImportResult
+	err    error
+	owner  string
+	path   string
+	update bool
+	calls  int
 }
 
-func (f *fakeSecretImporter) Import(_ context.Context, owner, prefix string) (connectapi.SecretImportResult, error) {
-	f.owner, f.path, f.calls = owner, prefix, f.calls+1
+func (f *fakeSecretImporter) Import(_ context.Context, owner, prefix string, update bool) (connectapi.SecretImportResult, error) {
+	f.owner, f.path, f.update, f.calls = owner, prefix, update, f.calls+1
 	return f.res, f.err
 }
 
@@ -139,4 +140,26 @@ func TestSecretImportInvalidPathIsInvalidArgument(t *testing.T) {
 	}
 	var ce *connect.Error
 	c.True(errors.As(err, &ce), "want a *connect.Error")
+}
+
+// TestSecretImportHandlerCarriesUpdateAndMissing: update and an empty prefix
+// reach the importer, and updated and missing come back on the response.
+func TestSecretImportHandlerCarriesUpdateAndMissing(t *testing.T) {
+	c := assert.NewAborting(t)
+	imp := &fakeSecretImporter{res: connectapi.SecretImportResult{
+		Updated: []string{"omada"},
+		Missing: []connectapi.SkippedSecret{{Key: "gone", Reason: "no such entry in Vault"}},
+	}}
+	s := connectapi.NewServer(nil)
+	s.SetSecretImporter(imp)
+
+	resp, err := s.ImportSecretDefinitions(secretUserCtx(),
+		connect.NewRequest(&rafikiv1.ImportSecretDefinitionsRequest{Update: true}))
+	c.NoError(err, "ImportSecretDefinitions")
+	c.True(imp.update, "update reaches the importer")
+	c.Eq("", imp.path, "an empty prefix reaches the importer as empty")
+	c.EqDeep([]string{"omada"}, resp.Msg.GetUpdated(), "updated")
+	c.Require().Eq(1, len(resp.Msg.GetMissing()), "missing")
+	c.Eq("gone", resp.Msg.GetMissing()[0].GetKey(), "missing key")
+	c.Eq("no such entry in Vault", resp.Msg.GetMissing()[0].GetReason(), "missing reason")
 }

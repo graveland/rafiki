@@ -77,6 +77,7 @@ var registrySamples = []registrySample{
 	{"vault.role", "RAFIKI_VAULT_ROLE", "rafiki-agents", "rafiki-agents"},
 	{"vault.audience", "RAFIKI_VAULT_AUDIENCE", "rafiki-aud", "rafiki-aud"},
 	{"vault.issuer", "RAFIKI_VAULT_ISSUER", "rafiki-iss", "rafiki-iss"},
+	{"vault.kv_mount", "RAFIKI_VAULT_KV_MOUNT", "team-secrets", "team-secrets"},
 	{"vault.ca_cert", "RAFIKI_VAULT_CACERT", "/etc/rafiki/vault-ca.pem", "/etc/rafiki/vault-ca.pem"},
 }
 

@@ -130,7 +130,7 @@ func newVaultWiring(ctrl *Controller, pool *pgxpool.Pool, box *secretbox.Box, bo
 	ctrl.SetVault(rt)
 	ctrl.vaultLife = life
 	slog.Info("vault: secret source configured", "addr", addr, "role", role)
-	return &vaultWiring{importer: newSecretImporter(client, signer, issuer, audience, defs)}
+	return &vaultWiring{importer: newSecretImporter(client, signer, issuer, audience, vaultSetting("RAFIKI_VAULT_KV_MOUNT", defaultImportMount), defs)}
 }
 
 // vaultSetting reads one [vault] setting from the environment the config

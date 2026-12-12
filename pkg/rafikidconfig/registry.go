@@ -95,6 +95,7 @@ var Registry = []Setting{
 	{"vault.role", "RAFIKI_VAULT_ROLE", KindString, "rafiki", "JWT auth role rafikid logs in with.", renderString},
 	{"vault.audience", "RAFIKI_VAULT_AUDIENCE", KindString, "rafiki", "aud claim of the JWTs rafikid signs.", renderString},
 	{"vault.issuer", "RAFIKI_VAULT_ISSUER", KindString, "rafiki", "iss claim of the JWTs rafikid signs.", renderString},
+	{"vault.kv_mount", "RAFIKI_VAULT_KV_MOUNT", KindString, "rafiki", "KV v2 mount a bare `rafiki secret import vault` searches, under <mount>/data/<owner>/ and <mount>/data/shared/.", renderString},
 	{"vault.ca_cert", "RAFIKI_VAULT_CACERT", KindString, "system roots", "Path to a PEM CA bundle for the Vault server.", renderString},
 }
 
