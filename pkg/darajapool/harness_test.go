@@ -3,13 +3,13 @@
 package darajapool
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
 
 	"github.com/multigres/testkit/assert"
@@ -61,11 +61,10 @@ func connectFakeDaraja(t *testing.T, handler darajapbconnect.DarajaServiceHandle
 	path, h := darajapbconnect.NewDarajaServiceHandler(handler)
 	mux := http.NewServeMux()
 	mux.Handle(path, h)
-	h2s := &http2.Server{}
 	h2done := make(chan struct{})
 	go func() {
 		defer close(h2done)
-		h2s.ServeConn(upConn, &http2.ServeConnOpts{Handler: mux})
+		_ = h2conn.ServeConn(context.Background(), upConn, mux, nil)
 	}()
 
 	teardown = func() {

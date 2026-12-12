@@ -5,7 +5,6 @@ package executor
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,10 +21,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/paths"
 
 	"github.com/multigres/testkit/assert"
@@ -144,13 +143,10 @@ func newRemoteClient(t *testing.T, srv *Server) executorpbconnect.ExecutorServic
 	go func() { _ = httpSrv.Serve(ln) }()
 
 	return executorpbconnect.NewExecutorServiceClient(
-		&http.Client{Transport: &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "unix", sock)
-			},
-		}},
+		&http.Client{Transport: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		})},
 		"http://executor",
 	)
 }

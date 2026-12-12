@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"crypto/tls"
 	"fmt"
 	"io"
 	"log/slog"
@@ -20,11 +19,11 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/version"
@@ -204,12 +203,9 @@ func TestServeStdioWritesMarkerAfterUpgrade(t *testing.T) {
 			daemonErr <- err
 			return
 		}
-		tr := &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
-				return daemonConn, nil
-			},
-		}
+		tr := h2conn.Transport(func(context.Context) (net.Conn, error) {
+			return daemonConn, nil
+		})
 		defer tr.CloseIdleConnections()
 		daemon := executorpbconnect.NewExecutorServiceClient(&http.Client{Transport: tr}, "http://executor")
 		_, err = daemon.Describe(context.Background(), connect.NewRequest(&executorpb.DescribeRequest{}))

@@ -16,8 +16,9 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+
 	"go.graveland.dev/rafiki/pkg/darajapb"
-	"golang.org/x/net/http2"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 )
 
 type prefaceGateConn struct {
@@ -68,7 +69,7 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 	serverDone := make(chan struct{})
 	go func() {
 		defer close(serverDone)
-		(&http2.Server{}).ServeConn(peer, &http2.ServeConnOpts{Context: ctx, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = h2conn.ServeConn(ctx, peer, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
 			case "/relay":
 				close(firstActive)
@@ -84,7 +85,7 @@ func TestInvertedClientBindsSocketBeforeServingConcurrentCalls(t *testing.T) {
 				}
 			}
 			_, _ = io.WriteString(w, r.URL.Path)
-		})})
+		}), nil)
 	}()
 	t.Cleanup(func() { _ = nc.Close(); _ = peer.Close(); <-serverDone })
 	type built struct {

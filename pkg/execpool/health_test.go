@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
@@ -126,13 +125,17 @@ func TestTransportEnablesHTTP2Keepalive(t *testing.T) {
 	if !ok {
 		t.Fatalf("transport is %T, want *streamAdmission", client.Transport)
 	}
-	tr, ok := admission.next.(*http2.Transport)
+	tr, ok := admission.next.(*http.Transport)
 	if !ok {
-		t.Fatalf("underlying transport is %T, want *http2.Transport", admission.next)
+		t.Fatalf("underlying transport is %T, want *http.Transport", admission.next)
 	}
-	c.Greater(0, tr.ReadIdleTimeout, "ReadIdleTimeout unset: a black-holed connection is only detected "+
+	if tr.HTTP2 == nil {
+		t.Fatalf("the transport carries no HTTP/2 settings, so it sends no keepalive pings")
+	}
+	c.Greater(time.Duration(0), tr.HTTP2.SendPingTimeout, "SendPingTimeout unset: a black-holed connection is only detected "+
 		"when TCP retransmission gives up, roughly fifteen minutes later")
-	c.Greater(0, tr.PingTimeout, "PingTimeout unset: a PING that is never answered never fails the connection")
+	c.Greater(time.Duration(0), tr.HTTP2.PingTimeout, "PingTimeout unset: a PING that is never answered never fails the connection")
+	c.True(tr.HTTP2.StrictMaxConcurrentRequests, "without strict stream limits call #251 redials instead of waiting")
 }
 
 // ─── helpers ───────────────────────────────────────────────────────────────

@@ -97,7 +97,7 @@ func TestPoolNoExecutors(t *testing.T) {
 // executor connection: there is ONE connection per executor and the dial hook
 // refuses a second, so once the server's MaxConcurrentStreams is reached the
 // transport must make an additional caller WAIT for a free stream rather than
-// open a second connection. Without StrictMaxConcurrentStreams the transport
+// open a second connection. Without StrictMaxConcurrentRequests the transport
 // takes the latter path, the hook answers ErrRedialed, and the call fails.
 //
 // The server is built with the same construction as production

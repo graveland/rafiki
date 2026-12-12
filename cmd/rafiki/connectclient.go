@@ -5,7 +5,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,9 +17,9 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
@@ -39,13 +38,10 @@ const connectUDSBaseURL = "http://connect.rafiki.invalid"
 // speaks the current wire; newConnectEndpoint adds the bearer on top when the
 // profile has one.
 func connectHTTPClient(socketPath string) *http.Client {
-	return &http.Client{Transport: &bearerTransport{base: &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socketPath)
-		},
-	}}}
+	return &http.Client{Transport: &bearerTransport{base: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", socketPath)
+	})}}
 }
 
 // bearerTransport attaches the control-plane credential AND the protocol epoch

@@ -20,7 +20,6 @@ import (
 	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
@@ -375,18 +374,15 @@ func NewMessagesProxy(store *capture.CaptureStore, auth Authenticator, apiKey, u
 		Proxy:                 http.ProxyFromEnvironment,
 		ResponseHeaderTimeout: 60 * time.Second,
 	}
-	// h2 keepalive: without ReadIdleTimeout a silently dead upstream TCP
-	// connection (NAT/LB drop) leaves the stream-copy Read hanging forever —
+	// h2 keepalive: without SendPingTimeout a silently dead upstream TCP
+	// connection (NAT/LB drop) leaves the stream-copy Read hanging forever;
 	// the client sees a stalled stream with no error. With it, a quiet
-	// connection is pinged and torn down in ~40s, surfacing a real read error.
-	// Anthropic's SSE ping events reset the timer, so healthy long turns are
-	// unaffected.
-	if h2, err := http2.ConfigureTransports(transport); err == nil {
-		h2.ReadIdleTimeout = 30 * time.Second
-		h2.PingTimeout = 10 * time.Second
-	} else {
-		logger.Warn("proxy: h2 transport configure failed; no upstream keepalive pings", "error", err)
-	}
+	// connection is pinged and torn down in about 40s, surfacing a real read
+	// error. Anthropic's SSE ping events reset the timer, so healthy long turns
+	// are unaffected. ForceAttemptHTTP2 keeps HTTP/2 negotiated even if a dial
+	// or TLS hook is added to this transport later.
+	transport.ForceAttemptHTTP2 = true
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 10 * time.Second}
 	httpClient := &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: transport}
 	p := &MessagesProxy{auth: auth, apiKey: apiKey, upstreamURL: upstreamURL, defaultModel: defaultModel, catalog: catalog, httpClient: httpClient, logger: logger, tracer: noopTracer()}
 	if store != nil {

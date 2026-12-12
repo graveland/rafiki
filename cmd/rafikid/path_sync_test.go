@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -19,7 +18,6 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -28,6 +26,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/sandbox"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -54,13 +53,10 @@ func newTreeSyncExecutor(t *testing.T) (executorpbconnect.ExecutorServiceClient,
 	t.Cleanup(ts.Close)
 
 	client := executorpbconnect.NewExecutorServiceClient(
-		&http.Client{Transport: &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", ts.Listener.Addr().String())
-			},
-		}},
+		&http.Client{Transport: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", ts.Listener.Addr().String())
+		})},
 		ts.URL,
 	)
 	ck.True(ts.Listener.Addr().String() != "", "the executor server must be listening")
@@ -83,13 +79,10 @@ func newFakeExecutorServer(t *testing.T, handler executorpbconnect.ExecutorServi
 	t.Cleanup(ts.Close)
 
 	client := executorpbconnect.NewExecutorServiceClient(
-		&http.Client{Transport: &http2.Transport{
-			AllowHTTP: true,
-			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-				var d net.Dialer
-				return d.DialContext(ctx, "tcp", ts.Listener.Addr().String())
-			},
-		}},
+		&http.Client{Transport: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "tcp", ts.Listener.Addr().String())
+		})},
 		ts.URL,
 	)
 	assert.NewAborting(t).True(ts.Listener.Addr().String() != "", "the fake executor server must be listening")

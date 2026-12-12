@@ -4,7 +4,6 @@ package childsock
 
 import (
 	"context"
-	"crypto/tls"
 	"io"
 	"net"
 	"net/http"
@@ -17,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/h2conn"
 )
 
 // TestServeProxyInjectsSecretAndStripsCallerCredentials is the checkpoint
@@ -241,13 +240,10 @@ func TestServeHTTP11AndH2C(t *testing.T) {
 
 	// h2c: prior-knowledge HTTP/2 over cleartext — the same shape
 	// cmd/rafiki's Connect client uses against the daemon's control socket.
-	h2c := &http.Client{Transport: &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", srv.path)
-		},
-	}}
+	h2c := &http.Client{Transport: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", srv.path)
+	})}
 	req, err := http.NewRequest(http.MethodGet, "http://childsock.invalid/any", nil)
 	c.NoError(err, "build h2c request")
 	resp2, err := h2c.Do(req)

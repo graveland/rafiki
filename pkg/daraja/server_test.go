@@ -2,7 +2,6 @@ package daraja
 
 import (
 	"context"
-	"crypto/tls"
 	"net"
 	"net/http"
 	"strings"
@@ -10,11 +9,11 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -42,16 +41,14 @@ func newTestServer(t *testing.T, h *Host) (darajapbconnect.DarajaServiceClient, 
 		_ = httpSrv.Serve(ln)
 	}()
 
-	// A plain *http.Client speaks HTTP/1.1, and Relay is bidi — connect-go
-	// refuses bidi below HTTP/2 — so the client needs a real http2.Transport.
-	// h2c has no TLS, hence AllowHTTP and a DialTLSContext that dials plain TCP.
-	hc := &http.Client{Transport: &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, network, addr)
-		},
-	}}
+	// A plain *http.Client speaks HTTP/1.1, and Relay is bidi (connect-go
+	// refuses bidi below HTTP/2), so the client speaks prior-knowledge HTTP/2
+	// over plain TCP to the listener.
+	addr := ln.Addr().String()
+	hc := &http.Client{Transport: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "tcp", addr)
+	})}
 	return darajapbconnect.NewDarajaServiceClient(hc, "http://"+ln.Addr().String()), srv
 }
 

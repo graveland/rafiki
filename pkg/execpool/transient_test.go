@@ -7,10 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -116,8 +115,7 @@ func testH2Client(t *testing.T, executorID string) *executorClient {
 	_, handler := executorpbconnect.NewExecutorServiceHandler(
 		&stubHandler{executorID: executorID},
 	)
-	srv := &http2.Server{}
-	go srv.ServeConn(srvConn, &http2.ServeConnOpts{Handler: handler})
+	go func() { _ = h2conn.ServeConn(context.Background(), srvConn, handler, nil) }()
 
 	// Create an h2 transport on cliConn, the "daemon" side.
 	httpClient, err := ClientForConn(cliConn)

@@ -15,8 +15,8 @@ import (
 	"net/http"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
-	"golang.org/x/net/http2"
 )
 
 // ConnectOptions carries everything daraja needs to dial rafikid and serve
@@ -174,15 +174,11 @@ func dialDaemon(ctx context.Context, o ConnectOptions) (net.Conn, string, error)
 	return conn, sni, nil
 }
 
-// ServeInverted runs an HTTP/2 server on a connection this process DIALLED.
-// Mirrors execpool.ServeInverted exactly.
+// ServeInverted runs an HTTP/2 server on a connection this process DIALLED,
+// until the connection ends. The executor link's counterpart is
+// execpool.ServeInverted.
 func ServeInverted(conn net.Conn, handler http.Handler) error {
-	srv := &http2.Server{}
-	srv.ServeConn(conn, &http2.ServeConnOpts{
-		Handler: handler,
-		Context: context.Background(),
-	})
-	return nil
+	return h2conn.ServeConn(context.Background(), conn, handler, nil)
 }
 
 func pinVerify(wantHex string) func([][]byte, [][]*x509.Certificate) error {

@@ -5,7 +5,6 @@ package executor
 import (
 	"bytes"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,10 +16,10 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -62,9 +61,9 @@ func startStubServer(t *testing.T, handler http.Handler) executorpbconnect.Execu
 	}()
 
 	return executorpbconnect.NewExecutorServiceClient(
-		&http.Client{Transport: &http2.Transport{AllowHTTP: true, DialTLSContext: func(_ context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
+		&http.Client{Transport: h2conn.Transport(func(context.Context) (net.Conn, error) {
 			return net.Dial("unix", sockPath)
-		}}},
+		})},
 		"http://executor",
 	)
 }

@@ -14,7 +14,6 @@ package execpool
 
 import (
 	"context"
-	"crypto/tls"
 	"errors"
 	"net"
 	"net/http"
@@ -22,7 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/net/http2"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 )
 
 // ErrRedialed is returned by the dial hook when the HTTP/2 transport asks for
@@ -54,54 +53,31 @@ const maxExecutorStreams = 250
 // differently.
 var ALPNProtocols = []string{"http/1.1"}
 
-// newInvertedServer builds the HTTP/2 server side of the inverted transport.
+// newInvertedServer builds the HTTP/2 settings of the inverted transport's
+// server side.
 //
 // The stream limit is a parameter rather than baked in so a test can pin the
 // wait-rather-than-fail behaviour against a small limit while production passes
-// maxExecutorStreams.
-//
-// The explicit MaxConcurrentStreams names the number rather than changing
-// behaviour: http2.Server already defaults to 250 streams when the field is 0,
-// which is exactly maxExecutorStreams.
-func newInvertedServer(limit uint32) *http2.Server {
-	return &http2.Server{MaxConcurrentStreams: limit}
+// maxExecutorStreams. Naming it rather than leaving it zero changes nothing in
+// production: net/http's HTTP/2 server already defaults to 250 streams, which
+// is exactly maxExecutorStreams.
+func newInvertedServer(limit uint32) *http.HTTP2Config {
+	return &http.HTTP2Config{MaxConcurrentStreams: int(limit)}
 }
 
 // ServeInverted runs an HTTP/2 server on a connection this process DIALLED,
 // until ctx is done or the connection ends on its own. Executor side.
-//
-// Passing ctx as ServeConnOpts.Context is NOT enough by itself to make a
-// canceled ctx stop this: http2's serverConnBaseContext only threads that
-// context into per-REQUEST contexts (what a handler sees via r.Context()) —
-// the connection's own frame-processing loop in (*http2.Server).ServeConn
-// never selects on it, so ServeConn blocks on conn's reads regardless of ctx.
-// The goroutine below is what actually closes the loop: cancelling ctx closes
-// conn, which unblocks the pending Read with an error and lets ServeConn's
-// internal serve() return. Passing ctx through as Context too is still worth
-// doing — it cancels any in-flight handler that checks r.Context().Done().
+// Cancelling ctx closes conn, which is what stops the server's frame loop, and
+// it also cancels every in-flight handler's r.Context().
 func ServeInverted(ctx context.Context, conn net.Conn, handler http.Handler) error {
 	return serveInvertedOn(ctx, conn, handler, newInvertedServer(maxExecutorStreams))
 }
 
-// serveInvertedOn is ServeInverted with the HTTP/2 server supplied, so a test
+// serveInvertedOn is ServeInverted with the HTTP/2 settings supplied, so a test
 // can pin the stream-limit behaviour against a small MaxConcurrentStreams while
 // production passes maxExecutorStreams.
-func serveInvertedOn(ctx context.Context, conn net.Conn, handler http.Handler, srv *http2.Server) error {
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-ctx.Done():
-			conn.Close()
-		case <-done:
-		}
-	}()
-
-	srv.ServeConn(conn, &http2.ServeConnOpts{
-		Handler: handler,
-		Context: ctx,
-	})
-	return nil
+func serveInvertedOn(ctx context.Context, conn net.Conn, handler http.Handler, cfg *http.HTTP2Config) error {
+	return h2conn.ServeConn(ctx, conn, handler, cfg)
 }
 
 // goneConn reports the first failed Read on the wrapped connection. The
@@ -128,39 +104,33 @@ func (c *goneConn) Read(p []byte) (int, error) {
 
 // ClientForConn returns an http.Client that speaks HTTP/2 over exactly this
 // already-established connection. rafikid side.
-//
-// DialTLSContext is the hook even when conn carries no TLS: with
-// AllowHTTP: true the transport still routes an http:// URL through the TLS
-// dial hook. There is no plain DialContext on http2.Transport — looking for
-// one is a dead end that costs an afternoon.
 func ClientForConn(conn net.Conn) (*http.Client, error) {
 	var handedOver atomic.Bool
-	tr := &http2.Transport{
-		AllowHTTP: true,
+	tr := h2conn.Transport(func(context.Context) (net.Conn, error) {
+		if handedOver.Swap(true) {
+			return nil, ErrRedialed
+		}
+		return conn, nil
+	})
+	tr.HTTP2 = &http.HTTP2Config{
 		// One connection per executor, and the dial hook refuses a second:
 		// without this, call #251 tries to redial and fails. With it, the
 		// transport makes callers wait for a free stream (its documented
 		// behaviour).
-		StrictMaxConcurrentStreams: true,
-		DialTLSContext: func(context.Context, string, string, *tls.Config) (net.Conn, error) {
-			if handedOver.Swap(true) {
-				return nil, ErrRedialed
-			}
-			return conn, nil
-		},
+		StrictMaxConcurrentRequests: true,
 		// Keepalive, not tuning. This connection was DIALLED BY THE EXECUTOR,
 		// so when a laptop sleeps or a NAT drops its mapping there is no FIN
-		// and no RST — the socket stays open on our side and every write
+		// and no RST: the socket stays open on our side and every write
 		// disappears. Without a PING probe the failure surfaces only when TCP
 		// retransmission finally gives up, on the order of fifteen minutes,
 		// during which every Execute on that executor hangs.
 		//
 		// With these, an unreachable peer is detected in at most
-		// ReadIdleTimeout+PingTimeout and the transport closes the
+		// SendPingTimeout+PingTimeout and the transport closes the
 		// connection, which turns the next call into a prompt error and lets
 		// the health loop park the executor while its park window is still
 		// useful.
-		ReadIdleTimeout: h2ReadIdleTimeout,
+		SendPingTimeout: h2ReadIdleTimeout,
 		PingTimeout:     h2PingTimeout,
 	}
 	return &http.Client{Transport: &streamAdmission{

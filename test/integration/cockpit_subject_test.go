@@ -4,7 +4,6 @@ package integration_test
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -13,10 +12,10 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -36,13 +35,10 @@ func (t epochTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 // control plane is served as h2c. It must match cmd/rafiki/connectclient.go.
 func (d *daemon) connectClient() rafikiv1connect.ControlClient {
 	sock := d.socketPath
-	h := &http.Client{Transport: epochTransport{base: &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-			var dl net.Dialer
-			return dl.DialContext(ctx, "unix", sock)
-		},
-	}}}
+	h := &http.Client{Transport: epochTransport{base: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+		var dl net.Dialer
+		return dl.DialContext(ctx, "unix", sock)
+	})}}
 	return rafikiv1connect.NewControlClient(h, "http://connect.rafiki.invalid")
 }
 

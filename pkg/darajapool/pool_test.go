@@ -11,10 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"golang.org/x/net/http2"
-
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
 
 	"github.com/multigres/testkit/assert"
@@ -94,11 +93,10 @@ func serveTestDaraja(t *testing.T, upConn *upgradeconn.Conn) <-chan struct{} {
 	path, handler := darajapbconnect.NewDarajaServiceHandler(stubDaraja{})
 	mux := http.NewServeMux()
 	mux.Handle(path, handler)
-	h2s := &http2.Server{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h2s.ServeConn(upConn, &http2.ServeConnOpts{Handler: mux})
+		_ = h2conn.ServeConn(context.Background(), upConn, mux, nil)
 	}()
 	t.Cleanup(func() {
 		upConn.Close()

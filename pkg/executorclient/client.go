@@ -11,7 +11,6 @@ package executorclient
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -20,12 +19,12 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
 )
 
@@ -64,13 +63,10 @@ type Client struct {
 // Dial connects to the executor listening at socketPath and returns a Client
 // ready to dispatch tool calls.
 func Dial(socketPath string) (*Client, error) {
-	transport := &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", socketPath)
-		},
-	}
+	transport := h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", socketPath)
+	})
 	httpClient := &http.Client{Transport: transport}
 	inner := executorpbconnect.NewExecutorServiceClient(httpClient, "http://executor")
 	return &Client{inner: inner}, nil

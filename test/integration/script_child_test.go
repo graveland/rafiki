@@ -24,7 +24,6 @@ package integration_test
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,11 +40,11 @@ import (
 	"os/exec"
 
 	"connectrpc.com/connect"
-	"golang.org/x/net/http2"
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/h2conn"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -247,13 +246,10 @@ func faceClient(t *testing.T, d *daemon, token string) rafikiv1connect.ControlCl
 // (*daemon).connectClient uses against the daemon's control socket.
 func childConnectClient(t *testing.T, sockPath string) rafikiv1connect.ControlClient {
 	t.Helper()
-	h := &http.Client{Transport: epochTransport{base: &http2.Transport{
-		AllowHTTP: true,
-		DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
-			var dl net.Dialer
-			return dl.DialContext(ctx, "unix", sockPath)
-		},
-	}}}
+	h := &http.Client{Transport: epochTransport{base: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
+		var dl net.Dialer
+		return dl.DialContext(ctx, "unix", sockPath)
+	})}}
 	return rafikiv1connect.NewControlClient(h, "http://child.rafiki.invalid")
 }
 
