@@ -221,3 +221,92 @@ func TestForeignOwnerSeesNotFoundOnEveryMethod(t *testing.T) {
 	c.Eq(before.Rev, after.Rev, "a foreign write moved the revision")
 	c.Len(f.rows(t, f.asker), 0, "a foreign write delivered a row")
 }
+
+// insertEventDirect writes a thread entry straight into the table. It is the
+// only way to build a thread whose created_at order disagrees with seq: every
+// writer in the store takes now(), so a thread built through the store always
+// has the two orders agreeing and could not tell a seq-derived turn from a
+// timestamp-derived one.
+func (f *fixture) insertEventDirect(t *testing.T, id string, seq int64, authorKind questions.AuthorKind,
+	author string, kind questions.EventKind, rev int64, text string, createdAt time.Time) {
+	t.Helper()
+	_, err := f.pool.Exec(context.Background(), `INSERT INTO conversations.question_event
+		(question_id, seq, author_kind, author, kind, rev, text, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		id, seq, string(authorKind), author, string(kind), rev, text, createdAt)
+	assert.NewAborting(t).NoError(err, "insert event seq %d directly", seq)
+}
+
+// setRecordPosition moves the record's own counters to match events written
+// directly, so the row stays coherent for any later write.
+func (f *fixture) setRecordPosition(t *testing.T, id string, seq, rev int64) {
+	t.Helper()
+	_, err := f.pool.Exec(context.Background(),
+		`UPDATE conversations.question SET seq = $2, rev = $3 WHERE id = $1`, id, seq, rev)
+	assert.NewAborting(t).NoError(err, "move the record to seq %d rev %d", seq, rev)
+}
+
+// The turn is derived by seq, never by timestamp: the design says so, and the
+// store's SQL has to agree. A thread whose created_at order is inverted against
+// its seq is the only thread that can tell the two apart, so these subtests
+// build one directly in the table and check the three faces that derive a turn:
+// the returned record, List's turn filter and HasOpenOperatorTurn.
+func TestTurnFollowsSeqNotCreatedAt(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	t.Run("operator reply has the highest seq and the older timestamp", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newFixture(t)
+		q := f.create(t, f.input())
+
+		// seq 2: the asker's edit, written LATER than the operator's reply.
+		f.insertEventDirect(t, q.ID, 2, questions.AuthorAsker, f.asker, questions.EventEdit, 1, "", now.Add(time.Hour))
+		// seq 3: the operator's reply, written EARLIER than that edit.
+		f.insertEventDirect(t, q.ID, 3, questions.AuthorOperator, f.user, questions.EventReply, 2, "which case?", now.Add(-time.Hour))
+		f.setRecordPosition(t, q.ID, 3, 2)
+
+		got := f.get(t, q.ID)
+		c.Eq(questions.TurnAsker, got.Turn, "the turn must come from the highest seq, not the newest timestamp")
+
+		askerTurn, _, err := f.store.List(ctx, f.owner, questions.ListFilter{Turn: questions.TurnAsker})
+		c.NoError(err, "list asker turn")
+		c.EqDeep([]string{q.ID}, ids(askerTurn), "the turn filter must follow seq")
+
+		operatorTurn, _, err := f.store.List(ctx, f.owner, questions.ListFilter{Turn: questions.TurnOperator})
+		c.NoError(err, "list operator turn")
+		c.Eq(0, len(operatorTurn), "a question on the asker's turn must not match the operator filter")
+
+		waiting, _, err := f.store.HasOpenOperatorTurn(ctx, f.asker)
+		c.NoError(err, "has open operator turn")
+		c.False(waiting, "the question waits on the asker, not the operator")
+	})
+
+	t.Run("asker reply has the highest seq and the older timestamp", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := newFixture(t)
+		q := f.create(t, f.input())
+
+		// seq 2: the operator's reply, written LATER than the asker's reply.
+		f.insertEventDirect(t, q.ID, 2, questions.AuthorOperator, f.user, questions.EventReply, 1, "which case?", now.Add(time.Hour))
+		// seq 3: the asker's reply, written EARLIER than that operator reply.
+		f.insertEventDirect(t, q.ID, 3, questions.AuthorAsker, f.asker, questions.EventReply, 1, "the flag-off case", now.Add(-time.Hour))
+		f.setRecordPosition(t, q.ID, 3, 2)
+
+		got := f.get(t, q.ID)
+		c.Eq(questions.TurnOperator, got.Turn, "the turn must come from the highest seq, not the newest timestamp")
+
+		operatorTurn, _, err := f.store.List(ctx, f.owner, questions.ListFilter{Turn: questions.TurnOperator})
+		c.NoError(err, "list operator turn")
+		c.EqDeep([]string{q.ID}, ids(operatorTurn), "the turn filter must follow seq")
+
+		askerTurn, _, err := f.store.List(ctx, f.owner, questions.ListFilter{Turn: questions.TurnAsker})
+		c.NoError(err, "list asker turn")
+		c.Eq(0, len(askerTurn), "a question on the operator's turn must not match the asker filter")
+
+		waiting, title, err := f.store.HasOpenOperatorTurn(ctx, f.asker)
+		c.NoError(err, "has open operator turn")
+		c.True(waiting, "the asker's reply hands the question back to the operator")
+		c.Eq(q.Title, title, "the display line is the newest such question's title")
+	})
+}

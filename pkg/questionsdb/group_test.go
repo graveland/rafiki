@@ -8,6 +8,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/questions"
@@ -244,4 +245,73 @@ func TestAnswerGroupConcurrentOverlappingSets(t *testing.T) {
 		}
 	}
 	c.Eq(2, answered, "the shared member must be answered exactly once and the winner's exclusive member answered")
+}
+
+// Two callers submitting the SAME two members in opposite orders must not
+// deadlock: the rows are locked in id order, not in the order a caller listed
+// them, so the two transactions queue instead of each holding what the other
+// needs. Exactly one call wins whole and the other is refused whole.
+//
+// The overlap is both members on purpose. A single shared member cannot expose a
+// caller-dependent lock order: the first lock is always uncontended, so the
+// transactions never hold each other's row.
+func TestAnswerGroupOppositeOrdersDoNotDeadlock(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newFixture(t)
+
+	// Repeats because a wrong lock order only deadlocks when both transactions
+	// get their first row before either asks for the second; one round can
+	// serialize by luck.
+	for round := 0; round < 30; round++ {
+		groupID, members := f.group(t, 2)
+		forward := []questions.GroupItem{{ID: members[0].ID, Rev: 1}, {ID: members[1].ID, Rev: 1}}
+		backward := []questions.GroupItem{{ID: members[1].ID, Rev: 1}, {ID: members[0].ID, Rev: 1}}
+
+		start := make(chan struct{})
+		errs := make([]error, 2)
+		var wg sync.WaitGroup
+		for i, items := range [][]questions.GroupItem{forward, backward} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, _, err := f.store.AnswerGroup(ctx, f.owner, f.user, groupID, items)
+				errs[i] = err
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		winners := 0
+		for _, err := range errs {
+			var pgErr *pgconn.PgError
+			c.False(errors.As(err, &pgErr) && pgErr.Code == "40P01",
+				"round %d: opposite-order group calls deadlocked; the rows must be locked in id order", round)
+			switch {
+			case err == nil:
+				winners++
+			case errors.Is(err, questions.ErrNotOpen), errors.Is(err, questions.ErrStale):
+			default:
+				c.Fail("round %d: a group call failed with %v, not a whole refusal", round, err)
+			}
+		}
+		c.Eq(1, winners, "round %d: exactly one opposite-order call must win whole", round)
+
+		// Nothing was partially written: each member carries exactly one answer
+		// event and exactly one delivered row, whatever order the loser listed.
+		for _, m := range members {
+			got := f.get(t, m.ID)
+			c.Eq(questions.StateAnswered, got.State, "round %d: %s state", round, m.ID)
+			c.Eq(int64(2), got.Seq, "round %d: %s must have exactly one answer event", round, m.ID)
+			c.Len(got.Events, 2, "round %d: %s events", round, m.ID)
+			c.Eq("b", got.AnswerKey, "round %d: %s answer key", round, m.ID)
+		}
+		var delivered int
+		err := f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.agent_inbox
+			 WHERE child_id = $1 AND coalesce_key = ANY($2)`,
+			f.asker, []string{members[0].ID, members[1].ID}).Scan(&delivered)
+		c.NoError(err, "round %d: count delivered rows", round)
+		c.Eq(2, delivered, "round %d: one row per member, no duplicate from a partial write", round)
+	}
 }
