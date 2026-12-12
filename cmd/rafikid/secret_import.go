@@ -52,6 +52,10 @@ type secretImporter struct {
 	// put rewrites an existing definition (an update import), *secretsdb.Store's
 	// PutDefinition in production.
 	put func(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, error)
+	// onChange is told the owner after an import created or rewrote a
+	// definition, so the daemon can read its value into the scrub set. nil in a
+	// test that does not care.
+	onChange func(owner string)
 }
 
 // newSecretImporter builds the importer, or nil when the daemon has no usable
@@ -173,6 +177,9 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string, updat
 		if err := s.resyncDefinitions(ctx, tok.Value, owner, seen, &out); err != nil {
 			return out, err
 		}
+	}
+	if s.onChange != nil && len(out.Created)+len(out.Updated) > 0 {
+		s.onChange(owner)
 	}
 	return out, nil
 }

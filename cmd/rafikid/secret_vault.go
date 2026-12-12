@@ -314,6 +314,91 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 	return values, nil
 }
 
+// primeOwner teaches the owner's scrubber the current value of each static
+// (KV v2) Vault definition in defs, without any child having used it.
+//
+// A Vault value joins the scrub set when a resolution row holds it, and a row
+// is written only when a call attaches the definition. Until then the value is
+// unknown, so a file or a command that prints it (a .env, a config file) comes
+// back in the clear. The static row is owner-scoped, so it needs no child: the
+// login is the owner's own, exactly the JWT an import signs (no child, root or
+// preset), and the owner's own policy decides what it may read.
+//
+// Only a path that is a KV v2 read path is read. Any other path may be a
+// dynamic engine, and a read there would mint a lease that nothing tracks or
+// revokes just to learn a value. A KV path that answers with a lease anyway is
+// never stored, and the lease is revoked.
+//
+// One definition failing (denied, missing, a value too short to scrub) is
+// logged with local identifiers and does not stop the rest. The scrubber is
+// invalidated once, after every row is committed, so no output can carry a
+// value the scrubber was about to learn. The login token is revoked on every
+// exit path.
+func (v *vaultRuntime) primeOwner(ctx context.Context, owner string, defs []secrets.Definition) {
+	if v.invalidate == nil || owner == "" {
+		return
+	}
+	var kv []secrets.Definition
+	for _, d := range defs {
+		if d.Source == secrets.SourceVault && vault.IsKVv2Path(d.Path) {
+			kv = append(kv, d)
+		}
+	}
+	if len(kv) == 0 {
+		return
+	}
+	unlock, ok := v.resolves.lock(ctx, "prime|"+owner)
+	if !ok {
+		return
+	}
+	defer unlock()
+
+	jwt, err := v.signer.Sign(vault.Claims{Issuer: v.issuer, Audience: v.audience, Owner: owner}, time.Now())
+	if err != nil {
+		slog.Warn("vault prime: sign login JWT failed", "owner", owner, "error", err)
+		return
+	}
+	tok, err := v.client.Login(ctx, jwt)
+	if err != nil {
+		slog.Warn("vault prime: login failed", "owner", owner, "error", err)
+		return
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vaultOrphanRevokeTimeout)
+		defer cancel()
+		if rerr := v.client.RevokeSelf(rctx, tok.Value); rerr != nil {
+			slog.Warn("vault prime: revoke login token failed", "owner", owner, "error", rerr)
+		}
+	}()
+
+	wrote := false
+	for _, def := range kv {
+		sec, err := v.client.Read(ctx, tok.Value, def.Path, def.KVVersion)
+		if err != nil {
+			slog.Warn("vault prime: read failed", "owner", owner, "secret", def.Name, "error", err)
+			continue
+		}
+		if sec.LeaseID != "" {
+			slog.Warn("vault prime: a KV path answered with a lease; not stored", "owner", owner, "secret", def.Name)
+			v.revokeUnstoredLease(tok.Value, "prime", def.Name, sec.LeaseID)
+			continue
+		}
+		values, scrubbed, err := vaultFieldValues(def, sec.Data)
+		if err != nil {
+			slog.Warn("vault prime: definition does not match its entry", "owner", owner, "secret", def.Name, "error", err)
+			continue
+		}
+		if err := v.store.PutStatic(ctx, owner, def.ID, def.Version, values, scrubbed); err != nil {
+			slog.Warn("vault prime: storing the resolution failed", "owner", owner, "secret", def.Name, "error", err)
+			continue
+		}
+		wrote = true
+	}
+	if wrote {
+		v.invalidate(owner)
+	}
+}
+
 // endOlderLeases ends, and best-effort revokes, every live dynamic row of this
 // child for the same definition at an earlier version.
 //

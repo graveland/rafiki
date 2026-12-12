@@ -952,6 +952,67 @@ func TestSecretsVaultImportMetadataShapesAndUpdatesADefinition(t *testing.T) {
 	ck.Eq("META_SECRET", got.GetFields()[0].GetEnv(), "the new env name")
 }
 
+// TestSecretsVaultDefinedValueIsScrubbedBeforeFirstUse proves the daemon learns
+// a static Vault value when the definition is written, not when a call first
+// attaches it: a file holding the value, read by a call that attaches no secret
+// at all, comes back as the scrub marker.
+func TestSecretsVaultDefinedValueIsScrubbedBeforeFirstUse(t *testing.T) {
+	ck := assert.NewAborting(t)
+	dev, seed := startVaultServer(t, 0)
+	secretsKey := mcpOAuthSecretsKey(t)
+	h := bootVaultHarness(t, vaultEnv(dev, seed, secretsKey)...)
+	pool := h.pool
+
+	owner, token := createRecallUser(t, pool, "vault-prime-"+uniqueSuffix(), false)
+	h.enrollOwnedExecutor(t, owner, map[string]string{"env": "home"})
+	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+	defer cancel()
+	client := h.control(t)
+
+	name := "prime-" + uniqueSuffix()
+	value := "vault-value-" + uniqueSuffix()
+	dev.WriteKV(t, owner+"/"+name, map[string]string{"token": value})
+	dropVaultRows(t, pool, owner, nil)
+
+	_, err := client.PutSecretDefinition(ctx, authorize(token, connect.NewRequest(&rafikiv1.PutSecretDefinitionRequest{
+		Definition: &rafikiv1.SecretDefinition{
+			Name:   name,
+			Source: "vault",
+			Path:   "secret/data/" + owner + "/" + name,
+			Fields: []*rafikiv1.SecretField{{Key: "token", Env: "PRIME_TOKEN"}},
+		},
+	})))
+	ck.NoError(err, "PutSecretDefinition")
+
+	// The prime runs on the daemon's lifecycle loop, off the verb's path.
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var n int
+		ck.NoError(pool.QueryRow(ctx, `
+			SELECT count(*) FROM conversations.vault_resolution
+			WHERE owner = $1 AND child_id IS NULL AND ended_at IS NULL`, owner).Scan(&n), "count static rows")
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the daemon never read the new definition's value into the scrub set")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+
+	file := filepath.Join(t.TempDir(), "app.env")
+	ck.NoError(os.WriteFile(file, []byte("PRIME_TOKEN="+value+"\n"), 0o600), "write the env file")
+	script := writeVaultBashTurns(t, "cat "+file, nil)
+	child := h.spawnVaultChild(t, ctx, token, script)
+	dropVaultRows(t, pool, owner, []string{child})
+	waitForStatus(t, h.daemon, child, "idle", 30*time.Second)
+	h.promptVaultChild(t, ctx, child)
+
+	waitHistoryText(t, ctx, client, child, "PRIME_TOKEN=[secret:"+name+".PRIME_TOKEN]", 45*time.Second)
+	ck.False(historyContainsValue(t, ctx, client, child, value),
+		"a defined but never-attached value must still be scrubbed from a file the child read")
+}
+
 // TestSecretsVaultDatabaseCredentialRenewsAcrossAKill proves the dynamic half.
 // A child starts a background job and goes idle waiting on it; the job uses a
 // leased database credential 20 s later, more than three token periods in, so

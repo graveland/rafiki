@@ -437,6 +437,35 @@ func (s *Store) ListDefinitions(ctx context.Context, owner string) ([]secrets.De
 	return defs, nil
 }
 
+// ListVaultDefinitions returns every owner's live definition whose source is
+// vault, ordered by owner then name. It is the daemon's own sweep read, never a
+// verb: each definition carries its Owner, and a caller that groups by it acts
+// as that owner only.
+func (s *Store) ListVaultDefinitions(ctx context.Context) ([]secrets.Definition, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT `+definitionCols+`
+		FROM conversations.secret_definition
+		WHERE source = $1 AND deleted_at IS NULL
+		ORDER BY owner, name`, secrets.SourceVault)
+	if err != nil {
+		return nil, fmt.Errorf("secretsdb: list vault definitions: %w", err)
+	}
+	defer rows.Close()
+
+	defs := make([]secrets.Definition, 0)
+	for rows.Next() {
+		d, _, err := scanDefinition(rows)
+		if err != nil {
+			return nil, fmt.Errorf("secretsdb: scan definition: %w", err)
+		}
+		defs = append(defs, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("secretsdb: list vault definitions: %w", err)
+	}
+	return defs, nil
+}
+
 // ListRows returns the owner's live definitions with the field keys that carry
 // a sealed value and each row's last-change time, ordered by name. It is the
 // read a management surface shows; ListDefinitions stays the shape resolution

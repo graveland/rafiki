@@ -410,3 +410,25 @@ func TestSecretImportBareUpdateResyncsEveryVaultDefinition(t *testing.T) {
 	defer f.mu.Unlock()
 	c.Eq(1, f.revokes, fmt.Sprintf("the login token is revoked once, got %d", f.revokes))
 }
+
+// TestSecretImportTellsTheDaemonWhatChanged: an import that created or rewrote
+// a definition reports its owner once, so the value can be read into the scrub
+// set; an import that changed nothing reports nobody.
+func TestSecretImportTellsTheDaemonWhatChanged(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &metaFakeVault{
+		dirs: map[string][]string{"rafiki/team": {"db"}},
+		meta: map[string]map[string]string{"rafiki/team/db": {"description": "d"}},
+	}
+	imp, owner := newMetaFixture(t, f)
+	var told []string
+	imp.onChange = func(o string) { told = append(told, o) }
+
+	_, err := imp.Import(context.Background(), owner, "rafiki/data/team", false)
+	c.NoError(err, "first import")
+	c.EqDeep([]string{owner}, told, "a created definition is reported")
+
+	_, err = imp.Import(context.Background(), owner, "rafiki/data/team", false)
+	c.NoError(err, "second import")
+	c.EqDeep([]string{owner}, told, "an import that changed nothing is not reported")
+}

@@ -281,3 +281,27 @@ func TestSecretManagerRefusedEditIsInvalidArgument(t *testing.T) {
 	ck.StrContains(err.Error(), `definition "github"`, "the refusal names the definition")
 	ck.NotStrContains(err.Error(), "cannot switch to scrub:true", "the store's own message must not reach the caller")
 }
+
+// TestSecretManagerPutTellsTheDaemonAboutVaultDefinitions: a written Vault
+// definition is reported so its value can be read into the scrub set; a sealed
+// one is not, because its value is known the moment it is written.
+func TestSecretManagerPutTellsTheDaemonAboutVaultDefinitions(t *testing.T) {
+	c := assert.NewAborting(t)
+	var told []string
+	m := connectSecretManager{
+		st:            &fakeSecretStore{rows: map[string]secretsdb.DefinitionRow{}},
+		afterVaultPut: func(owner string) { told = append(told, owner) },
+	}
+
+	_, err := m.Put(context.Background(), "u1", secrets.Definition{
+		Name: "v", Source: secrets.SourceVault, Path: "secret/data/v", AllFields: true,
+	})
+	c.NoError(err, "put vault definition")
+	c.EqDeep([]string{"u1"}, told, "a vault definition write is reported with its owner")
+
+	_, err = m.Put(context.Background(), "u1", secrets.Definition{
+		Name: "s", Source: secrets.SourceRafiki, Fields: []secrets.Field{{Key: "k", Env: "S_K", Scrub: true}},
+	})
+	c.NoError(err, "put sealed definition")
+	c.EqDeep([]string{"u1"}, told, "a sealed definition write is not reported")
+}

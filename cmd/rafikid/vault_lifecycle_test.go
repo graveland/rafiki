@@ -255,6 +255,9 @@ func newVaultLifecycleFixture(t *testing.T) *vaultLifecycleFixture {
 	}
 	f.life = newVaultLifecycle(c, rt)
 	f.life.now = func() time.Time { return f.now }
+	// The periodic prime reads every owner's static definitions in the shared
+	// scratch database; these tests count Vault calls, so it stays off.
+	f.life.primeEvery = 0
 	c.vaultLife = f.life
 	t.Cleanup(func() {
 		ctx := context.Background()

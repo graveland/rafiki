@@ -41,6 +41,10 @@ var _ connectapi.SecretManager = connectSecretManager{}
 // here and reported with a fixed sentence too.
 type connectSecretManager struct {
 	st secretStore
+	// afterVaultPut is told the owner whenever a Vault definition was written,
+	// so the daemon can read its value into the scrub set ahead of any call.
+	// nil when the daemon has no Vault.
+	afterVaultPut func(owner string)
 }
 
 // Put upserts by name and returns the stored row, re-read because the write
@@ -61,6 +65,9 @@ func (m connectSecretManager) Put(ctx context.Context, owner string, d secrets.D
 	row, err := m.st.GetLiveRow(ctx, owner, d.Name)
 	if err != nil {
 		return connectapi.SecretDefinitionRow{}, secretStoreError("read definition", err, nil)
+	}
+	if row.Definition.Source == secrets.SourceVault && m.afterVaultPut != nil {
+		m.afterVaultPut(owner)
 	}
 	return secretRow(row), nil
 }

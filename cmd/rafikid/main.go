@@ -1204,7 +1204,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			// API is hidden by the very next tool result.
 			if secretStore != nil {
 				face.Control.SetSecretManager(scrubInvalidatingSecrets{
-					next:       connectSecretManager{st: secretStore},
+					next:       connectSecretManager{st: secretStore, afterVaultPut: ctrl.primeVaultOwner},
 					invalidate: ctrl.invalidateOwnerScrubber,
 				})
 			}

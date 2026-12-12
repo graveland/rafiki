@@ -557,3 +557,41 @@ func TestSecretsDBPutDefinitionIfAbsent(t *testing.T) {
 	c.Eq(before.Version, after.Version, "the definition was not rewritten")
 	c.EqDeep(before.Fields, after.Fields, "the field mapping is kept")
 }
+
+// TestSecretsDBListVaultDefinitions: the daemon's sweep read returns every
+// owner's live vault definitions, carrying their owner, and never a sealed one
+// or a tombstoned one. The shared database has other tests' rows in it, so the
+// assertions are about this test's owners only.
+func TestSecretsDBListVaultDefinitions(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	st := New(pool, newBox(t, 0x41))
+	ctx := context.Background()
+	a, b := uniqueOwner(t, pool), uniqueOwner(t, pool)
+
+	vaultDef := func(name string) secrets.Definition {
+		return secrets.Definition{Name: name, Source: secrets.SourceVault, Path: "secret/data/" + name, AllFields: true}
+	}
+	for owner, d := range map[string]secrets.Definition{
+		a: vaultDef("live-a"),
+		b: vaultDef("live-b"),
+	} {
+		_, err := st.PutDefinition(ctx, owner, d)
+		c.NoError(err, "put %s", d.Name)
+	}
+	_, err := st.PutDefinition(ctx, a, rafikiDef(a, "sealed", tokenField()))
+	c.NoError(err, "put sealed")
+	_, err = st.PutDefinition(ctx, a, vaultDef("gone"))
+	c.NoError(err, "put gone")
+	c.NoError(st.DeleteDefinition(ctx, a, "gone"), "tombstone gone")
+
+	defs, err := st.ListVaultDefinitions(ctx)
+	c.NoError(err, "ListVaultDefinitions")
+	got := map[string]string{}
+	for _, d := range defs {
+		if d.Owner == a || d.Owner == b {
+			got[d.Name] = d.Owner
+		}
+	}
+	c.EqDeep(map[string]string{"live-a": a, "live-b": b}, got, "only live vault definitions, each with its owner")
+}

@@ -19,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/secretsdb"
 	"go.graveland.dev/rafiki/pkg/vault"
 	"go.graveland.dev/rafiki/pkg/vaultdb"
@@ -30,10 +31,15 @@ import (
 // row's next renewal is sooner, so a short token_period is renewed inside its
 // own lifetime rather than at the next tick.
 const (
-	vaultLifecycleTick   = 15 * time.Second
-	vaultCallTimeout     = 10 * time.Second
-	vaultMinRenewWake    = 250 * time.Millisecond
-	vaultStaticEvery     = time.Hour
+	vaultLifecycleTick = 15 * time.Second
+	vaultCallTimeout   = 10 * time.Second
+	vaultMinRenewWake  = 250 * time.Millisecond
+	vaultStaticEvery   = time.Hour
+	// vaultPrimeEvery is how often the lifecycle re-reads every static Vault
+	// definition to keep its value in the owner's scrub set. It bounds how long
+	// a value rotated at its path stays unknown to the scrubber until a call
+	// uses it, and it also keeps a definition nobody has used from aging out.
+	vaultPrimeEvery      = 10 * time.Minute
 	vaultStaticRetention = 30 * 24 * time.Hour
 	// vaultPassBudget bounds how long one sweep spends starting renewals, so a
 	// fleet of slow rows cannot stretch a single pass without limit; whatever it
@@ -130,7 +136,11 @@ func newVaultWiring(ctrl *Controller, pool *pgxpool.Pool, box *secretbox.Box, bo
 	ctrl.SetVault(rt)
 	ctrl.vaultLife = life
 	slog.Info("vault: secret source configured", "addr", addr, "role", role)
-	return &vaultWiring{importer: newSecretImporter(client, signer, issuer, audience, vaultSetting("RAFIKI_VAULT_KV_MOUNT", defaultImportMount), defs)}
+	imp := newSecretImporter(client, signer, issuer, audience, vaultSetting("RAFIKI_VAULT_KV_MOUNT", defaultImportMount), defs)
+	if imp != nil {
+		imp.onChange = ctrl.primeVaultOwner
+	}
+	return &vaultWiring{importer: imp}
 }
 
 // vaultSetting reads one [vault] setting from the environment the config
@@ -157,6 +167,7 @@ type vaultLifecycle struct {
 	recoveryGrace   time.Duration
 	staticRetention time.Duration
 	staticEvery     time.Duration
+	primeEvery      time.Duration
 	now             func() time.Time
 
 	// mu guards lifetimes, staticAt, the pending end-of-use work and the
@@ -170,6 +181,11 @@ type vaultLifecycle struct {
 	// staticAt is when the static sweep last ran, so it runs hourly rather than
 	// on every tick.
 	staticAt time.Time
+	// primeAt is when every static definition was last re-read, and
+	// primeOwners the owners whose definitions changed since the last pass and
+	// are read ahead of the next full sweep.
+	primeAt     time.Time
+	primeOwners map[string]struct{}
 	// pendingEnds is the end-of-use work still owed: a child whose evaluation
 	// found a lifecycle operation in flight, or whose store call failed
 	// transiently. Each pass retries everything here; a successful evaluation
@@ -235,6 +251,7 @@ func newVaultLifecycle(ctrl *Controller, rt *vaultRuntime) *vaultLifecycle {
 		recoveryGrace:   vaultRecoveryRevokeGrace,
 		staticRetention: vaultStaticRetention,
 		staticEvery:     vaultStaticEvery,
+		primeEvery:      vaultPrimeEvery,
 		now:             time.Now,
 		wakeCh:          make(chan struct{}, 1),
 	}
@@ -343,6 +360,7 @@ func (l *vaultLifecycle) pass(parent context.Context) time.Duration {
 		next = wait
 	}
 	l.expireStatic(budget, now)
+	l.primeStatic(parent, now)
 
 	pendingBudget, pendingCancel := context.WithTimeout(parent, l.pendingBudget)
 	l.retryRevokeCleanups(pendingBudget)
@@ -919,6 +937,97 @@ func (l *vaultLifecycle) expireStatic(parent context.Context, now time.Time) {
 		// every owner's scrubber is rebuilt rather than guessing an owner.
 		l.ctrl.invalidateAllScrubbers()
 	}
+}
+
+// requestPrime asks the loop to read an owner's static Vault definitions now,
+// because one of them was just created or edited. The work happens on the loop,
+// so the verb that triggered it never waits on Vault.
+func (l *vaultLifecycle) requestPrime(owner string) {
+	if l == nil || owner == "" {
+		return
+	}
+	l.mu.Lock()
+	if l.primeOwners == nil {
+		l.primeOwners = map[string]struct{}{}
+	}
+	l.primeOwners[owner] = struct{}{}
+	l.mu.Unlock()
+	l.wake()
+}
+
+// primeStatic reads static Vault definitions into their owners' scrub sets: the
+// owners that changed a definition since the last pass, and every owner on the
+// first pass and every vaultPrimeEvery after it. A Vault value is otherwise
+// unknown to the scrubber until a call resolves it, so a .env that holds it
+// would print in the clear. A primeEvery of zero turns the periodic sweep off
+// (a test that counts Vault calls); a requested owner is still read. It runs
+// under its own budget, so slow renewals
+// cannot starve it and a slow Vault cannot hold the loop.
+func (l *vaultLifecycle) primeStatic(parent context.Context, now time.Time) {
+	l.mu.Lock()
+	all := l.primeEvery > 0 && (l.primeAt.IsZero() || now.Sub(l.primeAt) >= l.primeEvery)
+	if all {
+		l.primeAt = now
+	}
+	owners := l.primeOwners
+	l.primeOwners = nil
+	l.mu.Unlock()
+	if !all && len(owners) == 0 {
+		return
+	}
+	st := l.ctrl.secrets.store
+	if st == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, l.pendingBudget)
+	defer cancel()
+
+	byOwner := map[string][]secrets.Definition{}
+	var order []string
+	add := func(d secrets.Definition) {
+		if _, seen := byOwner[d.Owner]; !seen {
+			order = append(order, d.Owner)
+		}
+		byOwner[d.Owner] = append(byOwner[d.Owner], d)
+	}
+	if all {
+		defs, err := st.ListVaultDefinitions(ctx)
+		if err != nil {
+			slog.Warn("vault prime: listing definitions failed", "error", err)
+			return
+		}
+		for _, d := range defs {
+			add(d)
+		}
+	} else {
+		for owner := range owners {
+			defs, err := st.ListDefinitions(ctx, owner)
+			if err != nil {
+				slog.Warn("vault prime: listing an owner's definitions failed", "owner", owner, "error", err)
+				continue
+			}
+			for _, d := range defs {
+				if d.Source == secrets.SourceVault {
+					add(d)
+				}
+			}
+		}
+	}
+	for _, owner := range order {
+		if ctx.Err() != nil {
+			return
+		}
+		l.rt.primeOwner(ctx, owner, byOwner[owner])
+	}
+}
+
+// primeVaultOwner is the nil-safe entry the definition verbs call after they
+// write a Vault definition.
+func (c *Controller) primeVaultOwner(owner string) {
+	if c == nil || c.vaultLife == nil {
+		return
+	}
+	c.vaultLife.requestPrime(owner)
 }
 
 // invalidateAllScrubbers discards every cached owner scrubber, the fallback for

@@ -381,6 +381,19 @@ first 16 hex characters of the signing key's sha256.
   `secret/data/<owner>/github`. It is read on EVERY call, so a rotation at the
   path reaches the next call; the sealed copy exists only so the scrubber can
   hide the value. A static resolution ends 30 days after its last read.
+
+  The daemon also reads every static definition itself, so its value is in the
+  scrub set BEFORE any call attaches it: when the definition is written (a
+  `secret put` or an import, off the verb's path), when the daemon starts, and
+  every 10 minutes after that. Without this a value would be unknown to the
+  scrubber until its first use, and a file or command that printed it (a `.env`,
+  a config file) would come back in the clear. The read is the owner's own login
+  with no child, so the owner's Vault policy decides what it may read, and its
+  token is revoked when the read ends. A path that is not a KV v2 read path is
+  never read, because reading a leased engine would mint a credential nothing
+  tracks. Each read counts as a read, so a defined definition's row does not age
+  out while the definition exists; a rotation at the path is learned within the
+  interval, and the previous value stays hidden until its row ages out.
 - **A lease (dynamic)**, for example `database/creds/readonly`: one credential
   per `(child, definition version)`, reused by every call of that child until
   the lease ends, so a leased credential is minted once and not once per call.
@@ -624,6 +637,11 @@ theirs and memory is where they are allowed to keep it.
 
 Scrubbing is accident prevention, and this list is what it does not do:
 
+- a Vault value is in the set only once the daemon has read it: at definition
+  write, at start and every 10 minutes, or at a call. A value rotated at its path
+  is unknown for up to one interval, a definition whose path the owner's policy
+  denies is never learned, a Vault outage leaves the set as it was, and a
+  dynamic (leased) credential is learned only when a call mints it;
 - a value the model has seen and then writes into its own prose or into a tool
   argument is stored as written;
 - an MCP server on a claude child's launch host that rafiki neither runs nor
