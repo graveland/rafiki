@@ -140,6 +140,29 @@
   daemon — a child is handed a sender, not a credential — and `rafiki
   providers logout` revokes them. Without the key the daemon reports these
   providers as unavailable rather than failing a turn.
+- **Secrets an agent can use but never read.** A *secret definition* is a named
+  grant: the agent passes a name to a tool and the daemon puts the value in
+  that one call's environment. Values are scrubbed from everything rafiki
+  records (the LLM request, the conversation tree, recall, logs, telemetry),
+  never returned by any RPC, and only ever sent to an executor of the child's
+  own owner. A definition's values are sealed in Postgres or read from
+  HashiCorp Vault; see [agent secrets](secrets.md).
+- **Vault as a secret source, per child.** Every child gets its own short-lived
+  Vault token, from a JWT the daemon signs with the child's owner as a claim, so
+  one Vault policy templated on that claim confines each owner to its own path
+  prefix. The token renews while the child may use it, and is revoked when the
+  child has exited and no job it started is running (kill, close, workspace
+  release and daemon restart are all handled). A KV v2 path is read on every
+  call, so a rotation reaches the next call; a dynamic path such as
+  `database/creds/...` is leased once per child and renewed. Vault is never a
+  boot dependency.
+- **Define secrets by tagging the Vault entry.** `rafiki secret import vault`
+  turns KV v2 entries into definitions, reading each entry's
+  `custom_metadata` for the description and a field mapping (which keys, which
+  environment variables, which are not secret). With no path it searches
+  `<mount>/data/<you>/` and `<mount>/data/shared/`, so a team can share
+  entries; `--update` re-syncs existing definitions from their metadata and
+  reports entries that have gone missing instead of deleting anything.
 - **Claude Code integration** — `rafiki claude` launches Claude Code through
   the proxy with full capture, routing, and cost accounting, plus the injected
   agent-control surface described under subagent trees — and can bill your own Claude subscription
