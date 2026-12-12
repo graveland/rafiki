@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -58,6 +59,7 @@ func TestDefaultKeyMapBindsWhatTheFooterClaims(t *testing.T) {
 		{"toggleRail", "ctrl+b", k.ToggleRail},
 		{"help", "ctrl+g", k.Help},
 		{"send", "enter", k.Send},
+		{"queue", "alt+enter", k.Queue},
 		{"abort", "ctrl+x", k.Abort},
 		{"markRead", "a", k.MarkRead},
 		{"markAllRead", "A", k.MarkAllRead},
@@ -72,6 +74,22 @@ func TestDefaultKeyMapBindsWhatTheFooterClaims(t *testing.T) {
 		}
 		if !found {
 			t.Errorf("%s: %q not among %v", tc.name, tc.want, tc.b.Keys())
+		}
+	}
+}
+
+// TestKeysLeaveCtrlQUnbound pins that nothing in the keymap claims ctrl+q.
+// Queue moved to ⌥⏎ so the questions overlay can take the mnemonic chord; a
+// leftover binding would swallow the key before the overlay sees it (a global)
+// or make it a key you cannot type in the prompt (an input-pane binding).
+func TestKeysLeaveCtrlQUnbound(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	v := reflect.ValueOf(defaultKeyMap())
+	for i := 0; i < v.NumField(); i++ {
+		b, ok := v.Field(i).Interface().(key.Binding)
+		ck.Require().True(ok, "%s is not a key.Binding", v.Type().Field(i).Name)
+		for _, s := range b.Keys() {
+			ck.NotEq("ctrl+q", s, "%s claims ctrl+q", v.Type().Field(i).Name)
 		}
 	}
 }

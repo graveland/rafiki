@@ -16,6 +16,7 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	tea "charm.land/bubbletea/v2"
+	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 	"google.golang.org/protobuf/proto"
 
@@ -519,11 +520,13 @@ func TestSendModesAreDistinctKeys(t *testing.T) {
 		// running turn" or "run as the next turn" by itself, so the cockpit
 		// never has to guess from a status that may be a few events stale.
 		{tea.KeyPressMsg{Code: tea.KeyEnter}, "enter", rafikiv1.SendMode_SEND_MODE_STEER},
-		{tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl}, "ctrl+q", rafikiv1.SendMode_SEND_MODE_PROMPT},
+		{tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt}, "alt+enter", rafikiv1.SendMode_SEND_MODE_PROMPT},
 		// The return-key spelling of queue. Only a Kitty-protocol terminal
-		// reports it; elsewhere it arrives as CR (⏎) or LF (^J), which is why
-		// ^Q is the advertised one.
+		// reports it; elsewhere it arrives as CR (⏎) or LF (^J).
 		{tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModCtrl}, "ctrl+enter", rafikiv1.SendMode_SEND_MODE_PROMPT},
+		// ^Q queues nothing any more: the queue key moved to ⌥⏎ so the
+		// questions overlay can have the mnemonic chord.
+		{tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl}, "ctrl+q", rafikiv1.SendMode_SEND_MODE_UNSPECIFIED},
 		{tea.KeyPressMsg{Code: 'x', Mod: tea.ModCtrl}, "ctrl+x", rafikiv1.SendMode_SEND_MODE_ABORT},
 		// esc aborts: it is what muscle memory reaches for to stop a turn.
 		{tea.KeyPressMsg{Code: tea.KeyEscape}, "esc", rafikiv1.SendMode_SEND_MODE_ABORT},
@@ -536,13 +539,72 @@ func TestSendModesAreDistinctKeys(t *testing.T) {
 	// only the user can make: "join this turn" versus "run it when you are
 	// done". Neither is inferred from agent state.
 	ck.Require().NotEq(c.modeForKey(tea.KeyPressMsg{Code: tea.KeyEnter}),
-		c.modeForKey(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl}), "sending and queueing must not collapse onto one key")
+		c.modeForKey(tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt}), "sending and queueing must not collapse onto one key")
 
-	// The ADVERTISED queue key is ^Q, and the footer, the ^G page and
-	// `attach --help` all render Help().Key. ⌃⏎ is bound, but it is dead on
-	// every terminal without the Kitty keyboard protocol or modifyOtherKeys,
-	// so advertising it would promise a key most terminals never deliver.
-	ck.Eq("^Q", c.keys.Queue.Help().Key, "the advertised queue key must be one every terminal delivers")
+	// The ADVERTISED queue key is ⌥⏎, and the footer, the ^G page and
+	// `attach --help` all render Help().Key. It is not portable either: a
+	// terminal that composes Option sends a bare CR, which SENDS. That is
+	// accepted because Queue differs from ⏎ only for a fundi child mid-turn.
+	ck.Eq("⌥⏎", c.keys.Queue.Help().Key, "the advertised queue key")
+}
+
+// decodeKey feeds raw terminal bytes through the decoder bubbletea uses, so a
+// test pins what a terminal actually sends instead of what a KeyPressMsg
+// literal says it sends.
+func decodeKey(t *testing.T, raw string) tea.KeyPressMsg {
+	t.Helper()
+	var dec uv.EventDecoder
+	n, ev := dec.Decode([]byte(raw))
+	ck := assert.NewAborting(t)
+	ck.Eq(len(raw), n, "the decoder must consume %q whole", raw)
+	kp, ok := ev.(uv.KeyPressEvent)
+	ck.Require().True(ok, "%q decoded to %T, not a key press", raw, ev)
+	return tea.KeyPressMsg(kp)
+}
+
+// TestQueueKeyFromRawTerminalBytes pins the queue key at the byte level, the
+// way a terminal sends it. ⌥⏎ is ESC CR, and it queues only where Option is
+// sent as Meta; a terminal that composes Option sends a bare CR, which is ⏎
+// and SENDS. ^Q queues nothing any more.
+func TestQueueKeyFromRawTerminalBytes(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	sendRaw := func(raw string) *rafikiv1.SendRequest {
+		t.Helper()
+		c := newTestCockpit("c_1")
+		defer c.shutdown()
+		client := &sendClient{}
+		c.client = client
+		c.focus = focusInput
+		c.ta.SetValue("hello")
+
+		_, cmd := c.Update(decodeKey(t, raw))
+		ck.Require().NotNil(cmd, "%q did not send", raw)
+		cmd()
+		ck.Require().Len(client.sent, 1, "%q sends once", raw)
+		return client.sent[0]
+	}
+
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, sendRaw("\x1b\r").GetMode(), "ESC CR is ⌥⏎ and queues")
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_STEER, sendRaw("\r").GetMode(), "a bare CR is ⏎ and sends")
+	// ESC CR is what a terminal sends for ⌥⏎, so the decoded key must be the
+	// one Queue names: a binding spelled differently would leave the bytes
+	// arriving as something no key claims.
+	c := newTestCockpit("c_1")
+	defer c.shutdown()
+	ck.True(key.Matches(decodeKey(t, "\x1b\r"), c.keys.Queue), "the decoded ⌥⏎ does not match the Queue binding")
+
+	// ^Q is unbound: it is the questions overlay's key, and nothing may
+	// swallow it first.
+	client := &sendClient{}
+	c.client = client
+	c.ta.SetValue("hello")
+	_, cmd := c.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_UNSPECIFIED,
+		c.modeForKey(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl}), "ctrl+q must not queue")
+	if cmd != nil {
+		cmd()
+	}
+	ck.Len(client.sent, 0, "ctrl+q sent something")
 }
 
 // A slash command is a command to the daemon, not a message to the agent, and
@@ -560,7 +622,7 @@ func TestSlashCommandGoesAsAPromptFromEitherKey(t *testing.T) {
 	}{
 		{tea.KeyPressMsg{Code: tea.KeyEnter}, "enter /exit", "/exit", rafikiv1.SendMode_SEND_MODE_PROMPT},
 		{tea.KeyPressMsg{Code: tea.KeyEnter}, "enter /compact", "/compact be brief", rafikiv1.SendMode_SEND_MODE_PROMPT},
-		{tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl}, "ctrl+q /clear", "/clear", rafikiv1.SendMode_SEND_MODE_PROMPT},
+		{tea.KeyPressMsg{Code: tea.KeyEnter, Mod: tea.ModAlt}, "alt+enter /clear", "/clear", rafikiv1.SendMode_SEND_MODE_PROMPT},
 		// An unregistered /foo is ordinary text, so it keeps the key's mode.
 		{tea.KeyPressMsg{Code: tea.KeyEnter}, "enter /foo", "/foo", rafikiv1.SendMode_SEND_MODE_STEER},
 		// Prose that merely mentions a command is not a command either.

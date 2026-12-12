@@ -172,20 +172,29 @@ func defaultKeyMap() keyMap {
 		// separate steer key for the same reason: the mode is chosen by the
 		// key now, not inferred from state.
 		Send: key.NewBinding(key.WithKeys("enter"), key.WithHelp("⏎", "send · steers if busy")),
-		// ^Q queues instead: the message becomes the NEXT turn rather than
+		// ⌥⏎ queues instead: the message becomes the NEXT turn rather than
 		// joining this one. Against an idle agent it is the same as ⏎, and
 		// against a claude child it is the same too — a claude prompt and a
 		// claude steer encode to one stdin user message
 		// (ClaudeProvider.EncodeOutbound), so the distinction only exists for
 		// a fundi child mid-turn.
 		//
+		// A terminal sends ⌥⏎ as ESC CR, which decodes as alt+enter only when
+		// it sends Option as Meta: iTerm2 does it with Profiles > Keys >
+		// "Left Option key: Esc+", Terminal.app with "Use Option as Meta
+		// key". Where Option is composed instead, ⌥⏎ arrives as a bare CR,
+		// which is ⏎, and it SENDS.
+		//
 		// ⌃⏎ is the return-key spelling, and it is an ALIAS for the same
 		// reason ⇧⏎ is only half a binding: a terminal must speak the Kitty
 		// keyboard protocol (or xterm's modifyOtherKeys) before ⌃⏎ is
 		// reportable at all, and where it is not, ⌃⏎ arrives as a bare CR
-		// (SENDS) or an LF (which decodes as ^J, i.e. NEWLINE). Both are the
-		// wrong outcome for a queue key, so ^Q is the one advertised.
-		Queue: key.NewBinding(key.WithKeys("ctrl+q", "ctrl+enter"), key.WithHelp("^Q", "queue")),
+		// (SENDS) or an LF (which decodes as ^J, i.e. NEWLINE). Neither key is
+		// portable, and that is accepted: Queue differs from ⏎ only for a
+		// fundi child mid-turn.
+		//
+		// ^Q is deliberately unbound here. It is the questions key.
+		Queue: key.NewBinding(key.WithKeys("alt+enter", "ctrl+enter"), key.WithHelp("⌥⏎", "queue")),
 		// The textarea's own InsertNewline is bound to enter and ctrl+m --
 		// the SAME BYTE, and Send takes it -- so a send-on-⏎ input has no
 		// newline key at all unless one is given to it explicitly.

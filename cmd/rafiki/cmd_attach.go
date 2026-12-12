@@ -40,9 +40,11 @@ pick one from the rail. With an id or name it opens focused on that child and
 follows its delegation, so agents it spawns appear in the rail without
 resubscribing.
 
-⏎ sends — it joins the agent's running turn if it has one — ^Q queues the same
-text as the next turn instead (⌃⏎ where the terminal reports it), ⇧⏎ (or ^J)
-inserts a newline, esc (or ^X) aborts the turn.
+⏎ sends: it joins the agent's running turn if it has one. ⌥⏎ queues the same
+text as the next turn instead, ⇧⏎ (or ^J) inserts a newline, esc (or ^X) aborts
+the turn. ⌥⏎ needs a terminal that sends Option as Meta (iTerm2: Profiles > Keys
+> "Left Option key: Esc+"; Terminal.app: "Use Option as Meta key"); without that
+it arrives as a bare ⏎ and sends. ⌃⏎ also queues where the terminal reports it.
 ^O cycles the level of detail (tool arguments and thinking in full, then injected
 messages in full), ^T cycles the timing shown (periodic dividers and turn
 durations, a time on every message, none), ^L repaints the screen.

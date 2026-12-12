@@ -3648,7 +3648,7 @@ func (c *Cockpit) scrollFocused(msg tea.KeyPressMsg) tea.Cmd {
 // The KEY picks the mode; nothing infers one from agent state. ⏎ is a STEER,
 // which the daemon resolves into "inject into the running turn" or "run as the
 // next turn" (fundi.HandleSteerWithAttachments), so it means send-or-steer
-// without the client having to know which. ^Q is a PROMPT, which is queueing and
+// without the client having to know which. ⌥⏎ is a PROMPT, which is queueing and
 // nothing else.
 //
 // It used to be the other way round with a sendModeFor() in between: ⏎ sent a
@@ -4747,7 +4747,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.ClipboardPaste, "Paste from the system clipboard, including images. Pasting a file path attaches the image."},
 		entry{k.ClearInput, "Clear the line the cursor is on. On an empty line, remove the line above, so repeating it unrolls the input."},
 		entry{k.ClearAll, "Clear the whole input, pasted blocks and attachments included."},
-		entry{k.Queue, "Queue: run this as the next turn, once the current one ends, instead of joining it. Against an idle agent it is the same as ⏎. A claude child queues either way; ⌃⏎ works where the terminal reports it."},
+		entry{k.Queue, "Queue: run this as the next turn, once the current one ends, instead of joining it. Against an idle agent it is the same as ⏎. ⌃⏎ needs Kitty support; ⌥⏎ needs Option as Meta, else it is ⏎ and sends."},
 		entry{k.Abort, "Stop the turn in progress. The agent stays alive (^X also works)."},
 	)
 	right = append(right, group("agents  (the rail: ⇥ to enter)",
