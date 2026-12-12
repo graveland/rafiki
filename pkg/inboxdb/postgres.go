@@ -153,6 +153,38 @@ func (s *Store) AcceptPeer(ctx context.Context, in inbox.Inbound, daemonID strin
 	return s.accept(ctx, in, acceptPeerSQL, daemonID)
 }
 
+// AcceptQuestionTx inserts a question's notification row on the caller's
+// transaction, under the same predicate as AcceptPeer: the target child is not
+// closed and belongs to this daemon, checked and locked in the insert itself.
+//
+// It returns ok=false with no error when the predicate excludes the child,
+// which is not a failure: a question written for a closed asker, or one owned
+// by another daemon, commits its record alone. Because the row and the record
+// share the caller's transaction, everything commits or nothing does.
+func (s *Store) AcceptQuestionTx(ctx context.Context, tx pgx.Tx, in inbox.Inbound, daemonID string) (inbox.Inbound, bool, error) {
+	if in.ChildID == "" {
+		return inbox.Inbound{}, false, errors.New("inbox: ChildID is required")
+	}
+	id, err := inbox.NewID()
+	if err != nil {
+		return inbox.Inbound{}, false, err
+	}
+	in.ID = id
+	var acceptedAt time.Time
+	err = tx.QueryRow(ctx, acceptPeerSQL, in.ID, in.ChildID, in.Mode.String(), in.Source, in.Key,
+		in.Text, attachmentsJSON(in.Attachments), daemonID).Scan(&acceptedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return inbox.Inbound{}, false, nil
+	}
+	if err != nil {
+		// The insert may have succeeded with only its reply lost; the caller
+		// must roll back either way, so the offered id is all it needs.
+		return inbox.Inbound{ID: in.ID}, false, fmt.Errorf("inbox: accept question: %w", err)
+	}
+	in.AcceptedAt = acceptedAt.UTC()
+	return in, true, nil
+}
+
 func (s *Store) accept(ctx context.Context, in inbox.Inbound, sql string, extra ...any) (inbox.Inbound, error) {
 	if in.ChildID == "" {
 		return inbox.Inbound{}, errors.New("inbox: ChildID is required")

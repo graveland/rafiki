@@ -88,6 +88,12 @@ const (
 	// reply.
 	KindMessage Kind = "message"
 
+	// KindQuestion is an operator's reply, answer or withdrawal on a question
+	// the agent asked. The body is the question record as it now stands, so a
+	// delayed frame is still complete and the agent can check the state before
+	// acting on it.
+	KindQuestion Kind = "question"
+
 	// KindNotification is the FAMILY a third-party notification belongs to.
 	// Notifications are emitted under NotificationPrefix + their source
 	// ("notify:github"), because the source is also the coalescing group, so
@@ -270,6 +276,8 @@ func Label(k Kind) string {
 		return "harness reminder"
 	case KindCompactionSummary:
 		return "compaction summary"
+	case KindQuestion:
+		return "question"
 	}
 	return string(k)
 }
