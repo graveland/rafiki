@@ -299,6 +299,19 @@ var ownerIsolationTable = map[string]ownerIsolation{
 
 	"Notify": ownerExempt,
 
+	// Operator questions: the store scopes every read and write to the owner the
+	// handler resolves from the credential, so a foreign id and a missing one
+	// get the same NotFound before any row is touched.
+	"ListQuestions":    ownerExempt,
+	"GetQuestion":      ownerExempt,
+	"CreateQuestion":   ownerExempt,
+	"UpdateQuestion":   ownerExempt,
+	"WithdrawQuestion": ownerExempt,
+	"ReplyQuestion":    ownerExempt,
+	"AnswerQuestion":   ownerExempt,
+	"AnswerGroup":      ownerExempt,
+	"WatchQuestions":   ownerExempt,
+
 	"DarajaLaunch": ownerExempt,
 	"DarajaSend":   ownerExempt,
 	"DarajaWatch":  ownerExempt,
@@ -443,6 +456,16 @@ var ownerExemptReasons = map[string]string{
 	"RecallStatus":   "recall owner binding",
 
 	"Notify": "the owner is resolved from the connection identity; a user targets only its own top-level agents",
+
+	"ListQuestions":    "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"GetQuestion":      "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"CreateQuestion":   "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"UpdateQuestion":   "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"WithdrawQuestion": "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"ReplyQuestion":    "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"AnswerQuestion":   "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"AnswerGroup":      "question rows are owner-scoped in the store; the handler binds the caller's owner",
+	"WatchQuestions":   "question rows are owner-scoped in the store; the handler binds the caller's owner",
 
 	"DarajaLaunch": "daraja children carry no childstore row or owner; cross-user daraja isolation is a documented gap (out of scope)",
 	"DarajaSend":   "daraja children carry no childstore row or owner; cross-user daraja isolation is a documented gap (out of scope)",

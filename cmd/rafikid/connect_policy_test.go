@@ -312,7 +312,8 @@ func TestControlPolicyTableCoversEveryProcedure(t *testing.T) {
 			continue
 		}
 		switch policy {
-		case policyUserOnly, policyAnyCaller, policyChildScoped, policyOwnerScoped, policyNamedUser:
+		case policyUserOnly, policyAnyCaller, policyChildScoped, policyOwnerScoped, policyNamedUser,
+			policyNamedUserOrChildToken:
 		default:
 			t.Errorf("Control.%s has an out-of-range policy %d", name, policy)
 		}

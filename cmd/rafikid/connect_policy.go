@@ -85,6 +85,22 @@ const (
 
 	// policyNamedUser additionally refuses the anonymous UDS trust path.
 	policyNamedUser
+
+	// policyNamedUserOrChildToken admits a named user credential
+	// (id.IsUserCredential() && id.UserID != "") or a ProvenanceChildToken
+	// caller that names a child, and refuses the anonymous UDS (id == nil) and
+	// every other child credential (the per-boot secret with or without its
+	// session header, and a child token carrying no child id, which can never be
+	// the agent that asked a question).
+	//
+	// It is the question verbs' policy: a question is addressed to a PERSON, so
+	// the socket's local trust (which is nobody) is not a caller, while the
+	// agent that asked it must be able to revise, reply to and withdraw its own
+	// record. A row using this policy still resolves the child's eligibility at
+	// the handler (cmd/rafikid/questions.go's asking-capable check: registered,
+	// non-native, kind fundi or claude, top-level, with an owner), because a
+	// procedure name carries no child id for the gate to inspect.
+	policyNamedUserOrChildToken
 )
 
 // controlProcedurePrefix is the Connect procedure-path prefix of every
@@ -113,6 +129,12 @@ const controlProcedurePrefix = "/rafiki.v1.Control/"
 //	ModelInfo          per-model catalog lookup, the twin of ListModels
 //	ModelRoutes        per-model endpoint prices/eligibility, the twin of
 //	                   ListRoutes and ModelInfo: providers, not users
+//
+// Two policies are narrower than userOnly in one direction and wider in none:
+// policyNamedUser refuses the anonymous socket (the secret-definition and
+// question-answer verbs, where the owner must be a real person), and
+// policyNamedUserOrChildToken additionally admits the per-child secret (the
+// question verbs an asking agent owns).
 var controlPolicyTable = map[string]controlPolicy{
 	// childScoped: a per-child credential may call these on its own subtree;
 	// the per-verb subtree check lives in the handler behind
@@ -352,6 +374,25 @@ var controlPolicyTable = map[string]controlPolicy{
 	"ListSecretDefinitions":   policyNamedUser,
 	"PutSecretValue":          policyNamedUser,
 	"ImportSecretDefinitions": policyNamedUser,
+
+	// Operator questions. AnswerQuestion, AnswerGroup and WatchQuestions are
+	// namedUser: an answer is the person's decision and a child credential can
+	// never answer or watch. The other six are namedUserOrChildToken, because
+	// the agent that asked a question revises, replies to and withdraws its own
+	// record, and a named user reads the queue, replies and withdraws. Every one
+	// of the nine refuses the anonymous socket. The child's eligibility (a
+	// registered, non-native, top-level fundi or claude child with an owner) is
+	// resolved per call in cmd/rafikid/questions.go, and CreateQuestion and
+	// UpdateQuestion are refused to a named user there: only an agent asks.
+	"ListQuestions":    policyNamedUserOrChildToken,
+	"GetQuestion":      policyNamedUserOrChildToken,
+	"CreateQuestion":   policyNamedUserOrChildToken,
+	"UpdateQuestion":   policyNamedUserOrChildToken,
+	"WithdrawQuestion": policyNamedUserOrChildToken,
+	"ReplyQuestion":    policyNamedUserOrChildToken,
+	"AnswerQuestion":   policyNamedUser,
+	"AnswerGroup":      policyNamedUser,
+	"WatchQuestions":   policyNamedUser,
 }
 
 // policyFor resolves a Connect procedure path to its policy. A path that is
@@ -461,6 +502,18 @@ func authorizeControlProcedure(ctx context.Context, procedure string) error {
 		return connect.NewError(connect.CodePermissionDenied, errors.New("notify-scoped token may only call Notify"))
 	}
 	policy := policyFor(procedure)
+	if policy == policyNamedUserOrChildToken {
+		// A question is addressed to a person: a named user credential, or the
+		// per-child secret of the agent that asked it. The anonymous socket is
+		// refused here (unlike policyUserOnly) and so is every other child
+		// credential, which names no child with an owner.
+		if id != nil && ((id.IsUserCredential() && id.UserID != "") ||
+			(id.Via == server.ProvenanceChildToken && id.ChildID != "")) {
+			return nil
+		}
+		return connect.NewError(connect.CodePermissionDenied,
+			errors.New("procedure "+procedure+" requires a named user credential or a top-level agent's credential"))
+	}
 	if policy == policyNamedUser {
 		if id != nil && id.IsUserCredential() && id.UserID != "" {
 			return nil

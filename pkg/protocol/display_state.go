@@ -47,4 +47,8 @@ const (
 	WaitingOnChildren WaitingOn = "children"
 	// WaitingOnEvents means untriaged news is queued in the child's event buffer.
 	WaitingOnEvents WaitingOn = "events"
+	// WaitingOnQuestion means a top-level child has an open operator-turn
+	// question waiting on the operator. A budget halt is never reported as this
+	// one: a halted child waits on the operator, not on a question.
+	WaitingOnQuestion WaitingOn = "question"
 )

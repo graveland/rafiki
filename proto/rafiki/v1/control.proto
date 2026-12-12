@@ -1854,6 +1854,39 @@ service Control {
   // caller's own user id. A daemon with no Vault configured answers
   // Unavailable.
   rpc ImportSecretDefinitions(ImportSecretDefinitionsRequest) returns (ImportSecretDefinitionsResponse);
+
+  // ─── Operator questions ─────────────────────────────────────────────────
+  // A question is a record the operator opens, never a retelling: every client
+  // shows the record as it now stands, and an answer binds to the revision the
+  // operator selected it on. All nine verbs are owner-scoped in the store, so a
+  // foreign id and a missing one get the same refusal, and each is classified
+  // in connectPolicyTable:
+  //
+  //   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+  //   WithdrawQuestion, ReplyQuestion
+  //       a named user credential, or the per-child secret of an
+  //       asking-capable child: registered, not native, kind fundi or claude,
+  //       no parent, with an owner. CreateQuestion and UpdateQuestion are the
+  //       asking child's own verbs, so a named user has no asker and is
+  //       refused.
+  //   AnswerQuestion, AnswerGroup, WatchQuestions
+  //       a named user credential ONLY. A child credential can never answer
+  //       or watch.
+  //
+  // The anonymous local socket is refused on all nine: a question is addressed
+  // to a person, and the socket is nobody.
+  rpc ListQuestions(ListQuestionsRequest) returns (ListQuestionsResponse);
+  rpc GetQuestion(GetQuestionRequest) returns (GetQuestionResponse);
+  rpc CreateQuestion(CreateQuestionRequest) returns (CreateQuestionResponse);
+  rpc UpdateQuestion(UpdateQuestionRequest) returns (UpdateQuestionResponse);
+  rpc WithdrawQuestion(WithdrawQuestionRequest) returns (WithdrawQuestionResponse);
+  rpc ReplyQuestion(ReplyQuestionRequest) returns (ReplyQuestionResponse);
+  rpc AnswerQuestion(AnswerQuestionRequest) returns (AnswerQuestionResponse);
+  rpc AnswerGroup(AnswerGroupRequest) returns (AnswerGroupResponse);
+  // WatchQuestions streams the caller's open questions: a snapshot, then live
+  // changes. Daemon-local, like WatchTree: a question written through another
+  // daemon appears on the next reconnect. History is paged with ListQuestions.
+  rpc WatchQuestions(WatchQuestionsRequest) returns (stream QuestionChange);
 }
 
 // SkillFileInfo describes one supporting file of a skill without carrying it:
@@ -3212,6 +3245,199 @@ message DeleteMcpCredentialRequest {
   string resource = 3;
 }
 message DeleteMcpCredentialResponse {}
+
+// ─── Operator questions ───────────────────────────────────────────────────
+
+// QuestionOption is one answer a question offers. An empty options list means
+// the question wants free text.
+message QuestionOption {
+  // key is 1 to 8 lowercase letters or digits, unique within the question, so
+  // an answer can name it.
+  string key = 1;
+  // label is one line, 1 to 200 characters.
+  string label = 2;
+  // detail is markdown shown collapsed, at most 4096 bytes.
+  string detail = 3;
+}
+
+// QuestionEvent is one entry of a question's thread: the create, every edit,
+// reply, answer and withdrawal, in seq order.
+message QuestionEvent {
+  int64 seq = 1;
+  // author_kind is "operator" or "asker".
+  string author_kind = 2;
+  // author is the user id of the operator, or the child id of the asker.
+  string author = 3;
+  // kind is "create", "reply", "edit", "answer" or "withdraw".
+  string kind = 4;
+  // rev is the revision the action was taken against.
+  int64 rev = 5;
+  string text = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+// Question is one question as it stands: the record clients show, plus its
+// whole thread. Every read and write is scoped to the caller's own owner, so a
+// foreign question is simply absent.
+message Question {
+  string id = 1;
+  // owner is the asking child's owner.
+  string owner = 2;
+  string ledger = 3;
+  // group_id is empty unless the question is one of a round.
+  string group_id = 4;
+  string asked_by = 5;
+  string asked_by_name = 6;
+  string title = 7;
+  string body = 8;
+  repeated QuestionOption options = 9;
+  string recommended = 10;
+  string reason = 11;
+  // rev starts at 1 and is bumped by every asker edit and every asker reply.
+  int64 rev = 12;
+  // seq is the per-question event counter: every thread entry, edit and state
+  // change takes the next value. A watch client applies a change only when its
+  // seq is higher than the one it holds.
+  int64 seq = 13;
+  // delivered_seq is the highest operator event seq the asker has been given.
+  int64 delivered_seq = 14;
+  // state is "open", "answered" or "withdrawn". open is the only non-final
+  // state.
+  string state = 15;
+  string answer_key = 16;
+  string answer_text = 17;
+  // answered_rev and answered_at are absent until the question is answered.
+  optional int64 answered_rev = 18;
+  google.protobuf.Timestamp answered_at = 19;
+  string answered_by = 20;
+  google.protobuf.Timestamp created_at = 21;
+  google.protobuf.Timestamp updated_at = 22;
+  // turn is "operator" or "asker": whose move it is, derived from the thread by
+  // seq, never by timestamp. A final question carries "operator", which is
+  // what an unused turn reads as.
+  string turn = 23;
+  repeated QuestionEvent events = 24;
+  // asker_closed reports that the asking child's row is closed or unknown, so
+  // nothing delivered will reach it. The operator can still answer (the record
+  // keeps the decision) or withdraw, but not reply.
+  bool asker_closed = 25;
+}
+
+message ListQuestionsRequest {
+  // state filters to "open", "answered" or "withdrawn"; empty lists all.
+  string state = 1;
+  // turn filters to "operator" or "asker"; empty lists both.
+  string turn = 2;
+  string ledger = 3;
+  string group_id = 4;
+  string asked_by = 5;
+  // since keeps questions created at or after this time.
+  google.protobuf.Timestamp since = 6;
+  // page_token is a value a previous call returned.
+  string page_token = 7;
+  // limit is the page size; the daemon defaults and caps it.
+  int32 limit = 8;
+}
+message ListQuestionsResponse {
+  repeated Question questions = 1;
+  // next_page_token is empty on the last page.
+  string next_page_token = 2;
+}
+
+message GetQuestionRequest { string id = 1; }
+message GetQuestionResponse { Question question = 1; }
+
+// WatchQuestionsRequest names the ledger to watch. Empty watches every ledger
+// of the caller's owner.
+message WatchQuestionsRequest { string ledger = 1; }
+
+// QuestionChange is one change on the WatchQuestions stream: a question as it
+// now stands, a question that reached a final state and so leaves the open
+// view, or the end of the initial snapshot. A client applies a change only when
+// its seq is higher than the one it holds for that question, which is what
+// makes a change committed between the subscribe and the snapshot safe.
+message QuestionChange {
+  // seq is the question's event sequence. Zero on snapshot_end.
+  int64 seq = 1;
+  oneof change {
+    // upsert is the question as it now stands.
+    Question upsert = 2;
+    // removed_id names a question that reached a final state.
+    string removed_id = 3;
+    // snapshot_end marks the end of the initial snapshot, sent even when the
+    // snapshot was empty.
+    bool snapshot_end = 4;
+  }
+}
+
+message CreateQuestionRequest {
+  // ledger is a ledger path; empty defaults to the asker's own ledger.
+  string ledger = 1;
+  string title = 2;
+  string body = 3;
+  repeated QuestionOption options = 4;
+  string recommended = 5;
+  string reason = 6;
+  // group_id joins an existing round of the same owner, ledger and asker.
+  string group_id = 7;
+  // new_group mints a group id for this question. Give group_id or new_group,
+  // not both.
+  bool new_group = 8;
+}
+message CreateQuestionResponse { Question question = 1; }
+
+message UpdateQuestionRequest {
+  string id = 1;
+  // expect_rev is the revision the caller saw; a mismatch is refused
+  // FailedPrecondition and nothing is written.
+  int64 expect_rev = 2;
+  string title = 3;
+  string body = 4;
+  repeated QuestionOption options = 5;
+  string recommended = 6;
+  string reason = 7;
+}
+message UpdateQuestionResponse { Question question = 1; }
+
+message WithdrawQuestionRequest {
+  string id = 1;
+  int64 expect_rev = 2;
+}
+message WithdrawQuestionResponse { Question question = 1; }
+
+message ReplyQuestionRequest {
+  string id = 1;
+  int64 rev = 2;
+  // text is at most 8192 bytes.
+  string text = 3;
+}
+message ReplyQuestionResponse { Question question = 1; }
+
+message AnswerQuestionRequest {
+  string id = 1;
+  int64 rev = 2;
+  // key names one of the question's options and text carries the operator's
+  // own words; at least one is required.
+  string key = 3;
+  string text = 4;
+}
+message AnswerQuestionResponse { Question question = 1; }
+
+// QuestionRev names one question at the revision the caller saw.
+message QuestionRev {
+  string id = 1;
+  int64 rev = 2;
+}
+
+message AnswerGroupRequest {
+  string group_id = 1;
+  // items are exactly the questions to answer. Each must be in the group, open,
+  // waiting on the operator, at the listed revision and carrying a
+  // recommendation, or the whole call is refused; it never answers a question
+  // the caller did not list.
+  repeated QuestionRev items = 2;
+}
+message AnswerGroupResponse { repeated Question questions = 1; }
 
 // ─── OIDC login service ───────────────────────────────────────────────────
 

@@ -4805,6 +4805,315 @@ pub struct DeleteMcpCredentialRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteMcpCredentialResponse {}
+/// QuestionOption is one answer a question offers. An empty options list means
+/// the question wants free text.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QuestionOption {
+    /// key is 1 to 8 lowercase letters or digits, unique within the question, so
+    /// an answer can name it.
+    #[prost(string, tag = "1")]
+    pub key: ::prost::alloc::string::String,
+    /// label is one line, 1 to 200 characters.
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    /// detail is markdown shown collapsed, at most 4096 bytes.
+    #[prost(string, tag = "3")]
+    pub detail: ::prost::alloc::string::String,
+}
+/// QuestionEvent is one entry of a question's thread: the create, every edit,
+/// reply, answer and withdrawal, in seq order.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QuestionEvent {
+    #[prost(int64, tag = "1")]
+    pub seq: i64,
+    /// author_kind is "operator" or "asker".
+    #[prost(string, tag = "2")]
+    pub author_kind: ::prost::alloc::string::String,
+    /// author is the user id of the operator, or the child id of the asker.
+    #[prost(string, tag = "3")]
+    pub author: ::prost::alloc::string::String,
+    /// kind is "create", "reply", "edit", "answer" or "withdraw".
+    #[prost(string, tag = "4")]
+    pub kind: ::prost::alloc::string::String,
+    /// rev is the revision the action was taken against.
+    #[prost(int64, tag = "5")]
+    pub rev: i64,
+    #[prost(string, tag = "6")]
+    pub text: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "7")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+/// Question is one question as it stands: the record clients show, plus its
+/// whole thread. Every read and write is scoped to the caller's own owner, so a
+/// foreign question is simply absent.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Question {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// owner is the asking child's owner.
+    #[prost(string, tag = "2")]
+    pub owner: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub ledger: ::prost::alloc::string::String,
+    /// group_id is empty unless the question is one of a round.
+    #[prost(string, tag = "4")]
+    pub group_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub asked_by: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub asked_by_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub title: ::prost::alloc::string::String,
+    #[prost(string, tag = "8")]
+    pub body: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "9")]
+    pub options: ::prost::alloc::vec::Vec<QuestionOption>,
+    #[prost(string, tag = "10")]
+    pub recommended: ::prost::alloc::string::String,
+    #[prost(string, tag = "11")]
+    pub reason: ::prost::alloc::string::String,
+    /// rev starts at 1 and is bumped by every asker edit and every asker reply.
+    #[prost(int64, tag = "12")]
+    pub rev: i64,
+    /// seq is the per-question event counter: every thread entry, edit and state
+    /// change takes the next value. A watch client applies a change only when its
+    /// seq is higher than the one it holds.
+    #[prost(int64, tag = "13")]
+    pub seq: i64,
+    /// delivered_seq is the highest operator event seq the asker has been given.
+    #[prost(int64, tag = "14")]
+    pub delivered_seq: i64,
+    /// state is "open", "answered" or "withdrawn". open is the only non-final
+    /// state.
+    #[prost(string, tag = "15")]
+    pub state: ::prost::alloc::string::String,
+    #[prost(string, tag = "16")]
+    pub answer_key: ::prost::alloc::string::String,
+    #[prost(string, tag = "17")]
+    pub answer_text: ::prost::alloc::string::String,
+    /// answered_rev and answered_at are absent until the question is answered.
+    #[prost(int64, optional, tag = "18")]
+    pub answered_rev: ::core::option::Option<i64>,
+    #[prost(message, optional, tag = "19")]
+    pub answered_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(string, tag = "20")]
+    pub answered_by: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "21")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "22")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// turn is "operator" or "asker": whose move it is, derived from the thread by
+    /// seq, never by timestamp. A final question carries "operator", which is
+    /// what an unused turn reads as.
+    #[prost(string, tag = "23")]
+    pub turn: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "24")]
+    pub events: ::prost::alloc::vec::Vec<QuestionEvent>,
+    /// asker_closed reports that the asking child's row is closed or unknown, so
+    /// nothing delivered will reach it. The operator can still answer (the record
+    /// keeps the decision) or withdraw, but not reply.
+    #[prost(bool, tag = "25")]
+    pub asker_closed: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListQuestionsRequest {
+    /// state filters to "open", "answered" or "withdrawn"; empty lists all.
+    #[prost(string, tag = "1")]
+    pub state: ::prost::alloc::string::String,
+    /// turn filters to "operator" or "asker"; empty lists both.
+    #[prost(string, tag = "2")]
+    pub turn: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub group_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub asked_by: ::prost::alloc::string::String,
+    /// since keeps questions created at or after this time.
+    #[prost(message, optional, tag = "6")]
+    pub since: ::core::option::Option<::prost_types::Timestamp>,
+    /// page_token is a value a previous call returned.
+    #[prost(string, tag = "7")]
+    pub page_token: ::prost::alloc::string::String,
+    /// limit is the page size; the daemon defaults and caps it.
+    #[prost(int32, tag = "8")]
+    pub limit: i32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListQuestionsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub questions: ::prost::alloc::vec::Vec<Question>,
+    /// next_page_token is empty on the last page.
+    #[prost(string, tag = "2")]
+    pub next_page_token: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetQuestionRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetQuestionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub question: ::core::option::Option<Question>,
+}
+/// WatchQuestionsRequest names the ledger to watch. Empty watches every ledger
+/// of the caller's owner.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WatchQuestionsRequest {
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+}
+/// QuestionChange is one change on the WatchQuestions stream: a question as it
+/// now stands, a question that reached a final state and so leaves the open
+/// view, or the end of the initial snapshot. A client applies a change only when
+/// its seq is higher than the one it holds for that question, which is what
+/// makes a change committed between the subscribe and the snapshot safe.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QuestionChange {
+    /// seq is the question's event sequence. Zero on snapshot_end.
+    #[prost(int64, tag = "1")]
+    pub seq: i64,
+    #[prost(oneof = "question_change::Change", tags = "2, 3, 4")]
+    pub change: ::core::option::Option<question_change::Change>,
+}
+/// Nested message and enum types in `QuestionChange`.
+pub mod question_change {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Change {
+        /// upsert is the question as it now stands.
+        #[prost(message, tag = "2")]
+        Upsert(super::Question),
+        /// removed_id names a question that reached a final state.
+        #[prost(string, tag = "3")]
+        RemovedId(::prost::alloc::string::String),
+        /// snapshot_end marks the end of the initial snapshot, sent even when the
+        /// snapshot was empty.
+        #[prost(bool, tag = "4")]
+        SnapshotEnd(bool),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateQuestionRequest {
+    /// ledger is a ledger path; empty defaults to the asker's own ledger.
+    #[prost(string, tag = "1")]
+    pub ledger: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub title: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub body: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "4")]
+    pub options: ::prost::alloc::vec::Vec<QuestionOption>,
+    #[prost(string, tag = "5")]
+    pub recommended: ::prost::alloc::string::String,
+    #[prost(string, tag = "6")]
+    pub reason: ::prost::alloc::string::String,
+    /// group_id joins an existing round of the same owner, ledger and asker.
+    #[prost(string, tag = "7")]
+    pub group_id: ::prost::alloc::string::String,
+    /// new_group mints a group id for this question. Give group_id or new_group,
+    /// not both.
+    #[prost(bool, tag = "8")]
+    pub new_group: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CreateQuestionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub question: ::core::option::Option<Question>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateQuestionRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    /// expect_rev is the revision the caller saw; a mismatch is refused
+    /// FailedPrecondition and nothing is written.
+    #[prost(int64, tag = "2")]
+    pub expect_rev: i64,
+    #[prost(string, tag = "3")]
+    pub title: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub body: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "5")]
+    pub options: ::prost::alloc::vec::Vec<QuestionOption>,
+    #[prost(string, tag = "6")]
+    pub recommended: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct UpdateQuestionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub question: ::core::option::Option<Question>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WithdrawQuestionRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub expect_rev: i64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WithdrawQuestionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub question: ::core::option::Option<Question>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReplyQuestionRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub rev: i64,
+    /// text is at most 8192 bytes.
+    #[prost(string, tag = "3")]
+    pub text: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReplyQuestionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub question: ::core::option::Option<Question>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerQuestionRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub rev: i64,
+    /// key names one of the question's options and text carries the operator's
+    /// own words; at least one is required.
+    #[prost(string, tag = "3")]
+    pub key: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub text: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerQuestionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub question: ::core::option::Option<Question>,
+}
+/// QuestionRev names one question at the revision the caller saw.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QuestionRev {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub rev: i64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerGroupRequest {
+    #[prost(string, tag = "1")]
+    pub group_id: ::prost::alloc::string::String,
+    /// items are exactly the questions to answer. Each must be in the group, open,
+    /// waiting on the operator, at the listed revision and carrying a
+    /// recommendation, or the whole call is refused; it never answers a question
+    /// the caller did not list.
+    #[prost(message, repeated, tag = "2")]
+    pub items: ::prost::alloc::vec::Vec<QuestionRev>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AnswerGroupResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub questions: ::prost::alloc::vec::Vec<Question>,
+}
 /// redirect_port: the loopback port the client bound. client_host names the
 /// token ("login <client_host> <date>").
 #[derive(Clone, PartialEq, ::prost::Message)]

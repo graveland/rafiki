@@ -338,6 +338,25 @@ const (
 	// ControlImportSecretDefinitionsProcedure is the fully-qualified name of the Control's
 	// ImportSecretDefinitions RPC.
 	ControlImportSecretDefinitionsProcedure = "/rafiki.v1.Control/ImportSecretDefinitions"
+	// ControlListQuestionsProcedure is the fully-qualified name of the Control's ListQuestions RPC.
+	ControlListQuestionsProcedure = "/rafiki.v1.Control/ListQuestions"
+	// ControlGetQuestionProcedure is the fully-qualified name of the Control's GetQuestion RPC.
+	ControlGetQuestionProcedure = "/rafiki.v1.Control/GetQuestion"
+	// ControlCreateQuestionProcedure is the fully-qualified name of the Control's CreateQuestion RPC.
+	ControlCreateQuestionProcedure = "/rafiki.v1.Control/CreateQuestion"
+	// ControlUpdateQuestionProcedure is the fully-qualified name of the Control's UpdateQuestion RPC.
+	ControlUpdateQuestionProcedure = "/rafiki.v1.Control/UpdateQuestion"
+	// ControlWithdrawQuestionProcedure is the fully-qualified name of the Control's WithdrawQuestion
+	// RPC.
+	ControlWithdrawQuestionProcedure = "/rafiki.v1.Control/WithdrawQuestion"
+	// ControlReplyQuestionProcedure is the fully-qualified name of the Control's ReplyQuestion RPC.
+	ControlReplyQuestionProcedure = "/rafiki.v1.Control/ReplyQuestion"
+	// ControlAnswerQuestionProcedure is the fully-qualified name of the Control's AnswerQuestion RPC.
+	ControlAnswerQuestionProcedure = "/rafiki.v1.Control/AnswerQuestion"
+	// ControlAnswerGroupProcedure is the fully-qualified name of the Control's AnswerGroup RPC.
+	ControlAnswerGroupProcedure = "/rafiki.v1.Control/AnswerGroup"
+	// ControlWatchQuestionsProcedure is the fully-qualified name of the Control's WatchQuestions RPC.
+	ControlWatchQuestionsProcedure = "/rafiki.v1.Control/WatchQuestions"
 	// LoginBeginLoginProcedure is the fully-qualified name of the Login's BeginLogin RPC.
 	LoginBeginLoginProcedure = "/rafiki.v1.Login/BeginLogin"
 	// LoginCompleteLoginProcedure is the fully-qualified name of the Login's CompleteLogin RPC.
@@ -541,6 +560,38 @@ type ControlClient interface {
 	// caller's own user id. A daemon with no Vault configured answers
 	// Unavailable.
 	ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error)
+	// ─── Operator questions ─────────────────────────────────────────────────
+	// A question is a record the operator opens, never a retelling: every client
+	// shows the record as it now stands, and an answer binds to the revision the
+	// operator selected it on. All nine verbs are owner-scoped in the store, so a
+	// foreign id and a missing one get the same refusal, and each is classified
+	// in connectPolicyTable:
+	//
+	//   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+	//   WithdrawQuestion, ReplyQuestion
+	//       a named user credential, or the per-child secret of an
+	//       asking-capable child: registered, not native, kind fundi or claude,
+	//       no parent, with an owner. CreateQuestion and UpdateQuestion are the
+	//       asking child's own verbs, so a named user has no asker and is
+	//       refused.
+	//   AnswerQuestion, AnswerGroup, WatchQuestions
+	//       a named user credential ONLY. A child credential can never answer
+	//       or watch.
+	//
+	// The anonymous local socket is refused on all nine: a question is addressed
+	// to a person, and the socket is nobody.
+	ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error)
+	GetQuestion(context.Context, *connect.Request[v1.GetQuestionRequest]) (*connect.Response[v1.GetQuestionResponse], error)
+	CreateQuestion(context.Context, *connect.Request[v1.CreateQuestionRequest]) (*connect.Response[v1.CreateQuestionResponse], error)
+	UpdateQuestion(context.Context, *connect.Request[v1.UpdateQuestionRequest]) (*connect.Response[v1.UpdateQuestionResponse], error)
+	WithdrawQuestion(context.Context, *connect.Request[v1.WithdrawQuestionRequest]) (*connect.Response[v1.WithdrawQuestionResponse], error)
+	ReplyQuestion(context.Context, *connect.Request[v1.ReplyQuestionRequest]) (*connect.Response[v1.ReplyQuestionResponse], error)
+	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
+	AnswerGroup(context.Context, *connect.Request[v1.AnswerGroupRequest]) (*connect.Response[v1.AnswerGroupResponse], error)
+	// WatchQuestions streams the caller's open questions: a snapshot, then live
+	// changes. Daemon-local, like WatchTree: a question written through another
+	// daemon appears on the next reconnect. History is paged with ListQuestions.
+	WatchQuestions(context.Context, *connect.Request[v1.WatchQuestionsRequest]) (*connect.ServerStreamForClient[v1.QuestionChange], error)
 }
 
 // NewControlClient constructs a client for the rafiki.v1.Control service. By default, it uses the
@@ -1370,6 +1421,60 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("ImportSecretDefinitions")),
 			connect.WithClientOptions(opts...),
 		),
+		listQuestions: connect.NewClient[v1.ListQuestionsRequest, v1.ListQuestionsResponse](
+			httpClient,
+			baseURL+ControlListQuestionsProcedure,
+			connect.WithSchema(controlMethods.ByName("ListQuestions")),
+			connect.WithClientOptions(opts...),
+		),
+		getQuestion: connect.NewClient[v1.GetQuestionRequest, v1.GetQuestionResponse](
+			httpClient,
+			baseURL+ControlGetQuestionProcedure,
+			connect.WithSchema(controlMethods.ByName("GetQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		createQuestion: connect.NewClient[v1.CreateQuestionRequest, v1.CreateQuestionResponse](
+			httpClient,
+			baseURL+ControlCreateQuestionProcedure,
+			connect.WithSchema(controlMethods.ByName("CreateQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		updateQuestion: connect.NewClient[v1.UpdateQuestionRequest, v1.UpdateQuestionResponse](
+			httpClient,
+			baseURL+ControlUpdateQuestionProcedure,
+			connect.WithSchema(controlMethods.ByName("UpdateQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		withdrawQuestion: connect.NewClient[v1.WithdrawQuestionRequest, v1.WithdrawQuestionResponse](
+			httpClient,
+			baseURL+ControlWithdrawQuestionProcedure,
+			connect.WithSchema(controlMethods.ByName("WithdrawQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		replyQuestion: connect.NewClient[v1.ReplyQuestionRequest, v1.ReplyQuestionResponse](
+			httpClient,
+			baseURL+ControlReplyQuestionProcedure,
+			connect.WithSchema(controlMethods.ByName("ReplyQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		answerQuestion: connect.NewClient[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse](
+			httpClient,
+			baseURL+ControlAnswerQuestionProcedure,
+			connect.WithSchema(controlMethods.ByName("AnswerQuestion")),
+			connect.WithClientOptions(opts...),
+		),
+		answerGroup: connect.NewClient[v1.AnswerGroupRequest, v1.AnswerGroupResponse](
+			httpClient,
+			baseURL+ControlAnswerGroupProcedure,
+			connect.WithSchema(controlMethods.ByName("AnswerGroup")),
+			connect.WithClientOptions(opts...),
+		),
+		watchQuestions: connect.NewClient[v1.WatchQuestionsRequest, v1.QuestionChange](
+			httpClient,
+			baseURL+ControlWatchQuestionsProcedure,
+			connect.WithSchema(controlMethods.ByName("WatchQuestions")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
@@ -1511,6 +1616,15 @@ type controlClient struct {
 	listSecretDefinitions    *connect.Client[v1.ListSecretDefinitionsRequest, v1.ListSecretDefinitionsResponse]
 	putSecretValue           *connect.Client[v1.PutSecretValueRequest, v1.PutSecretValueResponse]
 	importSecretDefinitions  *connect.Client[v1.ImportSecretDefinitionsRequest, v1.ImportSecretDefinitionsResponse]
+	listQuestions            *connect.Client[v1.ListQuestionsRequest, v1.ListQuestionsResponse]
+	getQuestion              *connect.Client[v1.GetQuestionRequest, v1.GetQuestionResponse]
+	createQuestion           *connect.Client[v1.CreateQuestionRequest, v1.CreateQuestionResponse]
+	updateQuestion           *connect.Client[v1.UpdateQuestionRequest, v1.UpdateQuestionResponse]
+	withdrawQuestion         *connect.Client[v1.WithdrawQuestionRequest, v1.WithdrawQuestionResponse]
+	replyQuestion            *connect.Client[v1.ReplyQuestionRequest, v1.ReplyQuestionResponse]
+	answerQuestion           *connect.Client[v1.AnswerQuestionRequest, v1.AnswerQuestionResponse]
+	answerGroup              *connect.Client[v1.AnswerGroupRequest, v1.AnswerGroupResponse]
+	watchQuestions           *connect.Client[v1.WatchQuestionsRequest, v1.QuestionChange]
 }
 
 // GetHistory calls rafiki.v1.Control.GetHistory.
@@ -2193,6 +2307,51 @@ func (c *controlClient) ImportSecretDefinitions(ctx context.Context, req *connec
 	return c.importSecretDefinitions.CallUnary(ctx, req)
 }
 
+// ListQuestions calls rafiki.v1.Control.ListQuestions.
+func (c *controlClient) ListQuestions(ctx context.Context, req *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
+	return c.listQuestions.CallUnary(ctx, req)
+}
+
+// GetQuestion calls rafiki.v1.Control.GetQuestion.
+func (c *controlClient) GetQuestion(ctx context.Context, req *connect.Request[v1.GetQuestionRequest]) (*connect.Response[v1.GetQuestionResponse], error) {
+	return c.getQuestion.CallUnary(ctx, req)
+}
+
+// CreateQuestion calls rafiki.v1.Control.CreateQuestion.
+func (c *controlClient) CreateQuestion(ctx context.Context, req *connect.Request[v1.CreateQuestionRequest]) (*connect.Response[v1.CreateQuestionResponse], error) {
+	return c.createQuestion.CallUnary(ctx, req)
+}
+
+// UpdateQuestion calls rafiki.v1.Control.UpdateQuestion.
+func (c *controlClient) UpdateQuestion(ctx context.Context, req *connect.Request[v1.UpdateQuestionRequest]) (*connect.Response[v1.UpdateQuestionResponse], error) {
+	return c.updateQuestion.CallUnary(ctx, req)
+}
+
+// WithdrawQuestion calls rafiki.v1.Control.WithdrawQuestion.
+func (c *controlClient) WithdrawQuestion(ctx context.Context, req *connect.Request[v1.WithdrawQuestionRequest]) (*connect.Response[v1.WithdrawQuestionResponse], error) {
+	return c.withdrawQuestion.CallUnary(ctx, req)
+}
+
+// ReplyQuestion calls rafiki.v1.Control.ReplyQuestion.
+func (c *controlClient) ReplyQuestion(ctx context.Context, req *connect.Request[v1.ReplyQuestionRequest]) (*connect.Response[v1.ReplyQuestionResponse], error) {
+	return c.replyQuestion.CallUnary(ctx, req)
+}
+
+// AnswerQuestion calls rafiki.v1.Control.AnswerQuestion.
+func (c *controlClient) AnswerQuestion(ctx context.Context, req *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
+	return c.answerQuestion.CallUnary(ctx, req)
+}
+
+// AnswerGroup calls rafiki.v1.Control.AnswerGroup.
+func (c *controlClient) AnswerGroup(ctx context.Context, req *connect.Request[v1.AnswerGroupRequest]) (*connect.Response[v1.AnswerGroupResponse], error) {
+	return c.answerGroup.CallUnary(ctx, req)
+}
+
+// WatchQuestions calls rafiki.v1.Control.WatchQuestions.
+func (c *controlClient) WatchQuestions(ctx context.Context, req *connect.Request[v1.WatchQuestionsRequest]) (*connect.ServerStreamForClient[v1.QuestionChange], error) {
+	return c.watchQuestions.CallServerStream(ctx, req)
+}
+
 // ControlHandler is an implementation of the rafiki.v1.Control service.
 type ControlHandler interface {
 	GetHistory(context.Context, *connect.Request[v1.GetHistoryRequest]) (*connect.Response[v1.GetHistoryResponse], error)
@@ -2390,6 +2549,38 @@ type ControlHandler interface {
 	// caller's own user id. A daemon with no Vault configured answers
 	// Unavailable.
 	ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error)
+	// ─── Operator questions ─────────────────────────────────────────────────
+	// A question is a record the operator opens, never a retelling: every client
+	// shows the record as it now stands, and an answer binds to the revision the
+	// operator selected it on. All nine verbs are owner-scoped in the store, so a
+	// foreign id and a missing one get the same refusal, and each is classified
+	// in connectPolicyTable:
+	//
+	//   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+	//   WithdrawQuestion, ReplyQuestion
+	//       a named user credential, or the per-child secret of an
+	//       asking-capable child: registered, not native, kind fundi or claude,
+	//       no parent, with an owner. CreateQuestion and UpdateQuestion are the
+	//       asking child's own verbs, so a named user has no asker and is
+	//       refused.
+	//   AnswerQuestion, AnswerGroup, WatchQuestions
+	//       a named user credential ONLY. A child credential can never answer
+	//       or watch.
+	//
+	// The anonymous local socket is refused on all nine: a question is addressed
+	// to a person, and the socket is nobody.
+	ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error)
+	GetQuestion(context.Context, *connect.Request[v1.GetQuestionRequest]) (*connect.Response[v1.GetQuestionResponse], error)
+	CreateQuestion(context.Context, *connect.Request[v1.CreateQuestionRequest]) (*connect.Response[v1.CreateQuestionResponse], error)
+	UpdateQuestion(context.Context, *connect.Request[v1.UpdateQuestionRequest]) (*connect.Response[v1.UpdateQuestionResponse], error)
+	WithdrawQuestion(context.Context, *connect.Request[v1.WithdrawQuestionRequest]) (*connect.Response[v1.WithdrawQuestionResponse], error)
+	ReplyQuestion(context.Context, *connect.Request[v1.ReplyQuestionRequest]) (*connect.Response[v1.ReplyQuestionResponse], error)
+	AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error)
+	AnswerGroup(context.Context, *connect.Request[v1.AnswerGroupRequest]) (*connect.Response[v1.AnswerGroupResponse], error)
+	// WatchQuestions streams the caller's open questions: a snapshot, then live
+	// changes. Daemon-local, like WatchTree: a question written through another
+	// daemon appears on the next reconnect. History is paged with ListQuestions.
+	WatchQuestions(context.Context, *connect.Request[v1.WatchQuestionsRequest], *connect.ServerStream[v1.QuestionChange]) error
 }
 
 // NewControlHandler builds an HTTP handler from the service implementation. It returns the path on
@@ -3215,6 +3406,60 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("ImportSecretDefinitions")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlListQuestionsHandler := connect.NewUnaryHandler(
+		ControlListQuestionsProcedure,
+		svc.ListQuestions,
+		connect.WithSchema(controlMethods.ByName("ListQuestions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlGetQuestionHandler := connect.NewUnaryHandler(
+		ControlGetQuestionProcedure,
+		svc.GetQuestion,
+		connect.WithSchema(controlMethods.ByName("GetQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlCreateQuestionHandler := connect.NewUnaryHandler(
+		ControlCreateQuestionProcedure,
+		svc.CreateQuestion,
+		connect.WithSchema(controlMethods.ByName("CreateQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlUpdateQuestionHandler := connect.NewUnaryHandler(
+		ControlUpdateQuestionProcedure,
+		svc.UpdateQuestion,
+		connect.WithSchema(controlMethods.ByName("UpdateQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlWithdrawQuestionHandler := connect.NewUnaryHandler(
+		ControlWithdrawQuestionProcedure,
+		svc.WithdrawQuestion,
+		connect.WithSchema(controlMethods.ByName("WithdrawQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlReplyQuestionHandler := connect.NewUnaryHandler(
+		ControlReplyQuestionProcedure,
+		svc.ReplyQuestion,
+		connect.WithSchema(controlMethods.ByName("ReplyQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlAnswerQuestionHandler := connect.NewUnaryHandler(
+		ControlAnswerQuestionProcedure,
+		svc.AnswerQuestion,
+		connect.WithSchema(controlMethods.ByName("AnswerQuestion")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlAnswerGroupHandler := connect.NewUnaryHandler(
+		ControlAnswerGroupProcedure,
+		svc.AnswerGroup,
+		connect.WithSchema(controlMethods.ByName("AnswerGroup")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlWatchQuestionsHandler := connect.NewServerStreamHandler(
+		ControlWatchQuestionsProcedure,
+		svc.WatchQuestions,
+		connect.WithSchema(controlMethods.ByName("WatchQuestions")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.v1.Control/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case ControlGetHistoryProcedure:
@@ -3489,6 +3734,24 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlPutSecretValueHandler.ServeHTTP(w, r)
 		case ControlImportSecretDefinitionsProcedure:
 			controlImportSecretDefinitionsHandler.ServeHTTP(w, r)
+		case ControlListQuestionsProcedure:
+			controlListQuestionsHandler.ServeHTTP(w, r)
+		case ControlGetQuestionProcedure:
+			controlGetQuestionHandler.ServeHTTP(w, r)
+		case ControlCreateQuestionProcedure:
+			controlCreateQuestionHandler.ServeHTTP(w, r)
+		case ControlUpdateQuestionProcedure:
+			controlUpdateQuestionHandler.ServeHTTP(w, r)
+		case ControlWithdrawQuestionProcedure:
+			controlWithdrawQuestionHandler.ServeHTTP(w, r)
+		case ControlReplyQuestionProcedure:
+			controlReplyQuestionHandler.ServeHTTP(w, r)
+		case ControlAnswerQuestionProcedure:
+			controlAnswerQuestionHandler.ServeHTTP(w, r)
+		case ControlAnswerGroupProcedure:
+			controlAnswerGroupHandler.ServeHTTP(w, r)
+		case ControlWatchQuestionsProcedure:
+			controlWatchQuestionsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -4040,6 +4303,42 @@ func (UnimplementedControlHandler) PutSecretValue(context.Context, *connect.Requ
 
 func (UnimplementedControlHandler) ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ImportSecretDefinitions is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListQuestions is not implemented"))
+}
+
+func (UnimplementedControlHandler) GetQuestion(context.Context, *connect.Request[v1.GetQuestionRequest]) (*connect.Response[v1.GetQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.GetQuestion is not implemented"))
+}
+
+func (UnimplementedControlHandler) CreateQuestion(context.Context, *connect.Request[v1.CreateQuestionRequest]) (*connect.Response[v1.CreateQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.CreateQuestion is not implemented"))
+}
+
+func (UnimplementedControlHandler) UpdateQuestion(context.Context, *connect.Request[v1.UpdateQuestionRequest]) (*connect.Response[v1.UpdateQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.UpdateQuestion is not implemented"))
+}
+
+func (UnimplementedControlHandler) WithdrawQuestion(context.Context, *connect.Request[v1.WithdrawQuestionRequest]) (*connect.Response[v1.WithdrawQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.WithdrawQuestion is not implemented"))
+}
+
+func (UnimplementedControlHandler) ReplyQuestion(context.Context, *connect.Request[v1.ReplyQuestionRequest]) (*connect.Response[v1.ReplyQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ReplyQuestion is not implemented"))
+}
+
+func (UnimplementedControlHandler) AnswerQuestion(context.Context, *connect.Request[v1.AnswerQuestionRequest]) (*connect.Response[v1.AnswerQuestionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.AnswerQuestion is not implemented"))
+}
+
+func (UnimplementedControlHandler) AnswerGroup(context.Context, *connect.Request[v1.AnswerGroupRequest]) (*connect.Response[v1.AnswerGroupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.AnswerGroup is not implemented"))
+}
+
+func (UnimplementedControlHandler) WatchQuestions(context.Context, *connect.Request[v1.WatchQuestionsRequest], *connect.ServerStream[v1.QuestionChange]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.WatchQuestions is not implemented"))
 }
 
 // LoginClient is a client for the rafiki.v1.Login service.

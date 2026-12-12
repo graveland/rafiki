@@ -10075,6 +10075,767 @@ class DeleteMcpCredentialResponse:
         return obj
 
 @dataclasses.dataclass
+class QuestionOption:
+    key: str = ""
+    label: str = ""
+    detail: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.key != "":
+            out["key"] = self.key
+        if self.label != "":
+            out["label"] = self.label
+        if self.detail != "":
+            out["detail"] = self.detail
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "QuestionOption":
+        obj = cls()
+        _v = _d.get("key")
+        if _v is not None:
+            obj.key = _v
+        _v = _d.get("label")
+        if _v is not None:
+            obj.label = _v
+        _v = _d.get("detail")
+        if _v is not None:
+            obj.detail = _v
+        return obj
+
+@dataclasses.dataclass
+class QuestionEvent:
+    seq: int = 0
+    author_kind: str = ""
+    author: str = ""
+    kind: str = ""
+    rev: int = 0
+    text: str = ""
+    created_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.seq != 0:
+            out["seq"] = str(self.seq)
+        if self.author_kind != "":
+            out["authorKind"] = self.author_kind
+        if self.author != "":
+            out["author"] = self.author
+        if self.kind != "":
+            out["kind"] = self.kind
+        if self.rev != 0:
+            out["rev"] = str(self.rev)
+        if self.text != "":
+            out["text"] = self.text
+        if self.created_at is not None:
+            out["createdAt"] = _ts_out(self.created_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "QuestionEvent":
+        obj = cls()
+        _v = _d.get("seq")
+        if _v is not None:
+            obj.seq = _int_in(_v)
+        _v = _d.get("authorKind")
+        if _v is not None:
+            obj.author_kind = _v
+        _v = _d.get("author")
+        if _v is not None:
+            obj.author = _v
+        _v = _d.get("kind")
+        if _v is not None:
+            obj.kind = _v
+        _v = _d.get("rev")
+        if _v is not None:
+            obj.rev = _int_in(_v)
+        _v = _d.get("text")
+        if _v is not None:
+            obj.text = _v
+        _v = _d.get("createdAt")
+        if _v is not None:
+            obj.created_at = _ts_in(_v, "createdAt")
+        return obj
+
+@dataclasses.dataclass
+class Question:
+    id: str = ""
+    owner: str = ""
+    ledger: str = ""
+    group_id: str = ""
+    asked_by: str = ""
+    asked_by_name: str = ""
+    title: str = ""
+    body: str = ""
+    options: list[QuestionOption] = dataclasses.field(default_factory=list)
+    recommended: str = ""
+    reason: str = ""
+    rev: int = 0
+    seq: int = 0
+    delivered_seq: int = 0
+    state: str = ""
+    answer_key: str = ""
+    answer_text: str = ""
+    answered_rev: Optional[int] = None
+    answered_at: Optional[datetime.datetime] = None
+    answered_by: str = ""
+    created_at: Optional[datetime.datetime] = None
+    updated_at: Optional[datetime.datetime] = None
+    turn: str = ""
+    events: list[QuestionEvent] = dataclasses.field(default_factory=list)
+    asker_closed: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.owner != "":
+            out["owner"] = self.owner
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.group_id != "":
+            out["groupId"] = self.group_id
+        if self.asked_by != "":
+            out["askedBy"] = self.asked_by
+        if self.asked_by_name != "":
+            out["askedByName"] = self.asked_by_name
+        if self.title != "":
+            out["title"] = self.title
+        if self.body != "":
+            out["body"] = self.body
+        if self.options:
+            out["options"] = [x.to_dict() for x in self.options]
+        if self.recommended != "":
+            out["recommended"] = self.recommended
+        if self.reason != "":
+            out["reason"] = self.reason
+        if self.rev != 0:
+            out["rev"] = str(self.rev)
+        if self.seq != 0:
+            out["seq"] = str(self.seq)
+        if self.delivered_seq != 0:
+            out["deliveredSeq"] = str(self.delivered_seq)
+        if self.state != "":
+            out["state"] = self.state
+        if self.answer_key != "":
+            out["answerKey"] = self.answer_key
+        if self.answer_text != "":
+            out["answerText"] = self.answer_text
+        if self.answered_rev is not None:
+            out["answeredRev"] = str(self.answered_rev)
+        if self.answered_at is not None:
+            out["answeredAt"] = _ts_out(self.answered_at)
+        if self.answered_by != "":
+            out["answeredBy"] = self.answered_by
+        if self.created_at is not None:
+            out["createdAt"] = _ts_out(self.created_at)
+        if self.updated_at is not None:
+            out["updatedAt"] = _ts_out(self.updated_at)
+        if self.turn != "":
+            out["turn"] = self.turn
+        if self.events:
+            out["events"] = [x.to_dict() for x in self.events]
+        if self.asker_closed != False:
+            out["askerClosed"] = self.asker_closed
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "Question":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("owner")
+        if _v is not None:
+            obj.owner = _v
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("groupId")
+        if _v is not None:
+            obj.group_id = _v
+        _v = _d.get("askedBy")
+        if _v is not None:
+            obj.asked_by = _v
+        _v = _d.get("askedByName")
+        if _v is not None:
+            obj.asked_by_name = _v
+        _v = _d.get("title")
+        if _v is not None:
+            obj.title = _v
+        _v = _d.get("body")
+        if _v is not None:
+            obj.body = _v
+        _v = _d.get("options")
+        if _v is not None:
+            obj.options = [QuestionOption.from_dict(x) for x in _v]
+        _v = _d.get("recommended")
+        if _v is not None:
+            obj.recommended = _v
+        _v = _d.get("reason")
+        if _v is not None:
+            obj.reason = _v
+        _v = _d.get("rev")
+        if _v is not None:
+            obj.rev = _int_in(_v)
+        _v = _d.get("seq")
+        if _v is not None:
+            obj.seq = _int_in(_v)
+        _v = _d.get("deliveredSeq")
+        if _v is not None:
+            obj.delivered_seq = _int_in(_v)
+        _v = _d.get("state")
+        if _v is not None:
+            obj.state = _v
+        _v = _d.get("answerKey")
+        if _v is not None:
+            obj.answer_key = _v
+        _v = _d.get("answerText")
+        if _v is not None:
+            obj.answer_text = _v
+        _v = _d.get("answeredRev")
+        if _v is not None:
+            obj.answered_rev = _int_in(_v)
+        _v = _d.get("answeredAt")
+        if _v is not None:
+            obj.answered_at = _ts_in(_v, "answeredAt")
+        _v = _d.get("answeredBy")
+        if _v is not None:
+            obj.answered_by = _v
+        _v = _d.get("createdAt")
+        if _v is not None:
+            obj.created_at = _ts_in(_v, "createdAt")
+        _v = _d.get("updatedAt")
+        if _v is not None:
+            obj.updated_at = _ts_in(_v, "updatedAt")
+        _v = _d.get("turn")
+        if _v is not None:
+            obj.turn = _v
+        _v = _d.get("events")
+        if _v is not None:
+            obj.events = [QuestionEvent.from_dict(x) for x in _v]
+        _v = _d.get("askerClosed")
+        if _v is not None:
+            obj.asker_closed = _v
+        return obj
+
+@dataclasses.dataclass
+class ListQuestionsRequest:
+    state: str = ""
+    turn: str = ""
+    ledger: str = ""
+    group_id: str = ""
+    asked_by: str = ""
+    since: Optional[datetime.datetime] = None
+    page_token: str = ""
+    limit: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.state != "":
+            out["state"] = self.state
+        if self.turn != "":
+            out["turn"] = self.turn
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.group_id != "":
+            out["groupId"] = self.group_id
+        if self.asked_by != "":
+            out["askedBy"] = self.asked_by
+        if self.since is not None:
+            out["since"] = _ts_out(self.since)
+        if self.page_token != "":
+            out["pageToken"] = self.page_token
+        if self.limit != 0:
+            out["limit"] = self.limit
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListQuestionsRequest":
+        obj = cls()
+        _v = _d.get("state")
+        if _v is not None:
+            obj.state = _v
+        _v = _d.get("turn")
+        if _v is not None:
+            obj.turn = _v
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("groupId")
+        if _v is not None:
+            obj.group_id = _v
+        _v = _d.get("askedBy")
+        if _v is not None:
+            obj.asked_by = _v
+        _v = _d.get("since")
+        if _v is not None:
+            obj.since = _ts_in(_v, "since")
+        _v = _d.get("pageToken")
+        if _v is not None:
+            obj.page_token = _v
+        _v = _d.get("limit")
+        if _v is not None:
+            obj.limit = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class ListQuestionsResponse:
+    questions: list[Question] = dataclasses.field(default_factory=list)
+    next_page_token: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.questions:
+            out["questions"] = [x.to_dict() for x in self.questions]
+        if self.next_page_token != "":
+            out["nextPageToken"] = self.next_page_token
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListQuestionsResponse":
+        obj = cls()
+        _v = _d.get("questions")
+        if _v is not None:
+            obj.questions = [Question.from_dict(x) for x in _v]
+        _v = _d.get("nextPageToken")
+        if _v is not None:
+            obj.next_page_token = _v
+        return obj
+
+@dataclasses.dataclass
+class GetQuestionRequest:
+    id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "GetQuestionRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        return obj
+
+@dataclasses.dataclass
+class GetQuestionResponse:
+    question: Optional[Question] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.question is not None:
+            out["question"] = self.question.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "GetQuestionResponse":
+        obj = cls()
+        _v = _d.get("question")
+        if _v is not None:
+            obj.question = Question.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class WatchQuestionsRequest:
+    ledger: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "WatchQuestionsRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        return obj
+
+@dataclasses.dataclass
+class QuestionChange:
+    seq: int = 0
+    upsert: Optional[Question] = None
+    removed_id: Optional[str] = None
+    snapshot_end: Optional[bool] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.seq != 0:
+            out["seq"] = str(self.seq)
+        _set_change = [x for x in (self.upsert, self.removed_id, self.snapshot_end) if x is not None]
+        if len(_set_change) > 1:
+            raise ValueError("QuestionChange: at most one arm of oneof 'change' may be set")
+        if self.upsert is not None:
+            out["upsert"] = self.upsert.to_dict()
+        if self.removed_id is not None:
+            out["removedId"] = self.removed_id
+        if self.snapshot_end is not None:
+            out["snapshotEnd"] = self.snapshot_end
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "QuestionChange":
+        obj = cls()
+        _v = _d.get("seq")
+        if _v is not None:
+            obj.seq = _int_in(_v)
+        _v = _d.get("upsert")
+        if _v is not None:
+            obj.upsert = Question.from_dict(_v)
+        _v = _d.get("removedId")
+        if _v is not None:
+            obj.removed_id = _v
+        _v = _d.get("snapshotEnd")
+        if _v is not None:
+            obj.snapshot_end = _v
+        return obj
+
+@dataclasses.dataclass
+class CreateQuestionRequest:
+    ledger: str = ""
+    title: str = ""
+    body: str = ""
+    options: list[QuestionOption] = dataclasses.field(default_factory=list)
+    recommended: str = ""
+    reason: str = ""
+    group_id: str = ""
+    new_group: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ledger != "":
+            out["ledger"] = self.ledger
+        if self.title != "":
+            out["title"] = self.title
+        if self.body != "":
+            out["body"] = self.body
+        if self.options:
+            out["options"] = [x.to_dict() for x in self.options]
+        if self.recommended != "":
+            out["recommended"] = self.recommended
+        if self.reason != "":
+            out["reason"] = self.reason
+        if self.group_id != "":
+            out["groupId"] = self.group_id
+        if self.new_group != False:
+            out["newGroup"] = self.new_group
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "CreateQuestionRequest":
+        obj = cls()
+        _v = _d.get("ledger")
+        if _v is not None:
+            obj.ledger = _v
+        _v = _d.get("title")
+        if _v is not None:
+            obj.title = _v
+        _v = _d.get("body")
+        if _v is not None:
+            obj.body = _v
+        _v = _d.get("options")
+        if _v is not None:
+            obj.options = [QuestionOption.from_dict(x) for x in _v]
+        _v = _d.get("recommended")
+        if _v is not None:
+            obj.recommended = _v
+        _v = _d.get("reason")
+        if _v is not None:
+            obj.reason = _v
+        _v = _d.get("groupId")
+        if _v is not None:
+            obj.group_id = _v
+        _v = _d.get("newGroup")
+        if _v is not None:
+            obj.new_group = _v
+        return obj
+
+@dataclasses.dataclass
+class CreateQuestionResponse:
+    question: Optional[Question] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.question is not None:
+            out["question"] = self.question.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "CreateQuestionResponse":
+        obj = cls()
+        _v = _d.get("question")
+        if _v is not None:
+            obj.question = Question.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class UpdateQuestionRequest:
+    id: str = ""
+    expect_rev: int = 0
+    title: str = ""
+    body: str = ""
+    options: list[QuestionOption] = dataclasses.field(default_factory=list)
+    recommended: str = ""
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.expect_rev != 0:
+            out["expectRev"] = str(self.expect_rev)
+        if self.title != "":
+            out["title"] = self.title
+        if self.body != "":
+            out["body"] = self.body
+        if self.options:
+            out["options"] = [x.to_dict() for x in self.options]
+        if self.recommended != "":
+            out["recommended"] = self.recommended
+        if self.reason != "":
+            out["reason"] = self.reason
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "UpdateQuestionRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("expectRev")
+        if _v is not None:
+            obj.expect_rev = _int_in(_v)
+        _v = _d.get("title")
+        if _v is not None:
+            obj.title = _v
+        _v = _d.get("body")
+        if _v is not None:
+            obj.body = _v
+        _v = _d.get("options")
+        if _v is not None:
+            obj.options = [QuestionOption.from_dict(x) for x in _v]
+        _v = _d.get("recommended")
+        if _v is not None:
+            obj.recommended = _v
+        _v = _d.get("reason")
+        if _v is not None:
+            obj.reason = _v
+        return obj
+
+@dataclasses.dataclass
+class UpdateQuestionResponse:
+    question: Optional[Question] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.question is not None:
+            out["question"] = self.question.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "UpdateQuestionResponse":
+        obj = cls()
+        _v = _d.get("question")
+        if _v is not None:
+            obj.question = Question.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class WithdrawQuestionRequest:
+    id: str = ""
+    expect_rev: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.expect_rev != 0:
+            out["expectRev"] = str(self.expect_rev)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "WithdrawQuestionRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("expectRev")
+        if _v is not None:
+            obj.expect_rev = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class WithdrawQuestionResponse:
+    question: Optional[Question] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.question is not None:
+            out["question"] = self.question.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "WithdrawQuestionResponse":
+        obj = cls()
+        _v = _d.get("question")
+        if _v is not None:
+            obj.question = Question.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class ReplyQuestionRequest:
+    id: str = ""
+    rev: int = 0
+    text: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.rev != 0:
+            out["rev"] = str(self.rev)
+        if self.text != "":
+            out["text"] = self.text
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ReplyQuestionRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("rev")
+        if _v is not None:
+            obj.rev = _int_in(_v)
+        _v = _d.get("text")
+        if _v is not None:
+            obj.text = _v
+        return obj
+
+@dataclasses.dataclass
+class ReplyQuestionResponse:
+    question: Optional[Question] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.question is not None:
+            out["question"] = self.question.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ReplyQuestionResponse":
+        obj = cls()
+        _v = _d.get("question")
+        if _v is not None:
+            obj.question = Question.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class AnswerQuestionRequest:
+    id: str = ""
+    rev: int = 0
+    key: str = ""
+    text: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.rev != 0:
+            out["rev"] = str(self.rev)
+        if self.key != "":
+            out["key"] = self.key
+        if self.text != "":
+            out["text"] = self.text
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AnswerQuestionRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("rev")
+        if _v is not None:
+            obj.rev = _int_in(_v)
+        _v = _d.get("key")
+        if _v is not None:
+            obj.key = _v
+        _v = _d.get("text")
+        if _v is not None:
+            obj.text = _v
+        return obj
+
+@dataclasses.dataclass
+class AnswerQuestionResponse:
+    question: Optional[Question] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.question is not None:
+            out["question"] = self.question.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AnswerQuestionResponse":
+        obj = cls()
+        _v = _d.get("question")
+        if _v is not None:
+            obj.question = Question.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class QuestionRev:
+    id: str = ""
+    rev: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.rev != 0:
+            out["rev"] = str(self.rev)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "QuestionRev":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("rev")
+        if _v is not None:
+            obj.rev = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class AnswerGroupRequest:
+    group_id: str = ""
+    items: list[QuestionRev] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.group_id != "":
+            out["groupId"] = self.group_id
+        if self.items:
+            out["items"] = [x.to_dict() for x in self.items]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AnswerGroupRequest":
+        obj = cls()
+        _v = _d.get("groupId")
+        if _v is not None:
+            obj.group_id = _v
+        _v = _d.get("items")
+        if _v is not None:
+            obj.items = [QuestionRev.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class AnswerGroupResponse:
+    questions: list[Question] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.questions:
+            out["questions"] = [x.to_dict() for x in self.questions]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AnswerGroupResponse":
+        obj = cls()
+        _v = _d.get("questions")
+        if _v is not None:
+            obj.questions = [Question.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
 class BeginLoginRequest:
     redirect_port: int = 0
     client_host: str = ""
