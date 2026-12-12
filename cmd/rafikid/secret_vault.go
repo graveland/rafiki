@@ -158,7 +158,7 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		// so it is revoked now. A tombstone keeps its own refusal text.
 		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		if errors.Is(err, vaultdb.ErrTokenRevoked) {
-			return "", errors.New("Vault token is revoked for this child")
+			return "", errors.New("the child's Vault token is revoked")
 		}
 		return "", err
 	}

@@ -317,25 +317,25 @@ func TestSecretImportVaultMapsVaultFailures(t *testing.T) {
 			name:    "login denied",
 			mutate:  func(f *importFakeVault) { f.loginStatus = http.StatusForbidden },
 			want:    connect.CodePermissionDenied,
-			message: "Vault denied the import request",
+			message: "import request denied by Vault",
 		},
 		{
 			name:    "path missing",
 			mutate:  func(f *importFakeVault) { f.listStatus = http.StatusNotFound },
 			want:    connect.CodeNotFound,
-			message: "Vault has no such path",
+			message: "no such path in Vault",
 		},
 		{
 			name:    "request refused",
 			mutate:  func(f *importFakeVault) { f.listStatus = http.StatusBadRequest },
 			want:    connect.CodeInvalidArgument,
-			message: "Vault refused the import request",
+			message: "import request refused by Vault",
 		},
 		{
 			name:    "server error",
 			mutate:  func(f *importFakeVault) { f.listStatus = http.StatusInternalServerError },
 			want:    connect.CodeUnavailable,
-			message: "Vault is unavailable",
+			message: "cannot use Vault: it is unavailable",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -373,7 +373,7 @@ func TestSecretImportVaultMapsATransportFailure(t *testing.T) {
 	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "transport failure code")
 	var ce *connect.Error
 	c.Require().True(errors.As(err, &ce), "a transport failure is a *connect.Error")
-	c.Eq("Vault is unreachable", ce.Message(), "transport failure message")
+	c.Eq("cannot reach Vault", ce.Message(), "transport failure message")
 }
 
 // TestSecretImportVaultRevokeFailureDoesNotFailTheImport: the token that could

@@ -746,6 +746,7 @@ func TestVaultLifecycleIgnoresAnotherDaemonsToken(t *testing.T) {
 	f.life.pass(t.Context())
 	renews, _, revokes := f.fv.counts()
 	ck.Eq(0, renews, "another daemon's token is not renewed")
+	ck.Eq(0, revokes, "the renewal pass revokes nothing for another daemon's token")
 	ck.False(f.revoked(t, id), "another daemon's token row stays live")
 
 	f.c.maybeEndVault(id)

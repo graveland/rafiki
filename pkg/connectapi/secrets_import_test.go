@@ -105,7 +105,7 @@ func TestSecretImportUnwiredUnavailable(t *testing.T) {
 		connect.NewRequest(&rafikiv1.ImportSecretDefinitionsRequest{Prefix: "secret/data/team"}))
 	c.Require().Error(err, "ImportSecretDefinitions unwired")
 	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "unwired: want Unavailable")
-	c.StrContains(err.Error(), "Vault is not configured on this daemon", "unwired message")
+	c.StrContains(err.Error(), "no Vault is configured on this daemon", "unwired message")
 }
 
 // TestSetSecretImporterNilIsRefused pins the shared setter rule: a nil importer

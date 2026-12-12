@@ -897,7 +897,7 @@ func TestSecretVaultRevokedTokenIsNotRevived(t *testing.T) {
 
 	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
 	c.Require().Error(err, "a revoked child must not resolve")
-	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(),
+	c.Eq(`secret "app": the child's Vault token is revoked`, err.Error(),
 		"the refusal names the secret and says the token is revoked, never a token value")
 	c.NotStrContains(err.Error(), "vault-token", "no token rides the text")
 
@@ -960,7 +960,7 @@ func TestSecretVaultClearRevokedTokenResumes(t *testing.T) {
 
 	_, _, _, err = f.r.Resolve(ctx, "", []string{"app"})
 	c.Require().Error(err, "without the clear the resolve stays refused")
-	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(), "the refusal text")
+	c.Eq(`secret "app": the child's Vault token is revoked`, err.Error(), "the refusal text")
 
 	reopened, err = f.vr.ClearRevokedToken(ctx, "c_child")
 	c.Require().NoError(err, "ClearRevokedToken")
@@ -1013,7 +1013,7 @@ func TestSecretVaultRefusedLoginRevokeFailureIsLogged(t *testing.T) {
 
 	_, _, _, err := f.r.Resolve(ctx, "", []string{"app"})
 	c.Require().Error(err, "the resolve is still refused when the revoke fails")
-	c.Eq(`secret "app": Vault token is revoked for this child`, err.Error(), "the refusal text is unchanged")
+	c.Eq(`secret "app": the child's Vault token is revoked`, err.Error(), "the refusal text is unchanged")
 	c.StrContains(logged.String(), "could not be revoked", "the failure is logged")
 	c.NotStrContains(logged.String(), "vault-token", "the log carries no token")
 }

@@ -143,7 +143,7 @@ func (s *Server) secretImporter() (SecretImporter, error) {
 	p := s.secretImports.Load()
 	if p == nil {
 		return nil, connect.NewError(connect.CodeUnavailable,
-			errors.New("Vault is not configured on this daemon"))
+			errors.New("no Vault is configured on this daemon"))
 	}
 	return *p, nil
 }

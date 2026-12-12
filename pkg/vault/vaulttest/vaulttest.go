@@ -333,7 +333,7 @@ func waitHealthy(d *Dev, timeout time.Duration, stderr *syncBuffer) error {
 		cancel()
 		time.Sleep(50 * time.Millisecond)
 	}
-	return fmt.Errorf("Vault did not become healthy at %s: %v\n%s", d.Addr, last, stderr.tail(4096))
+	return fmt.Errorf("dev Vault did not become healthy at %s: %v\n%s", d.Addr, last, stderr.tail(4096))
 }
 
 // post performs one root-token request and fails the test on a non-2xx answer.

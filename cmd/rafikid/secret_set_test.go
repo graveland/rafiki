@@ -343,7 +343,7 @@ func TestSecretSetChainWalksClosedAncestors(t *testing.T) {
 	insertSecretChild(c, "c_mid", "c_root", "c_root", []string{"all"})
 	insertSecretChild(c, "c_leaf", "c_mid", "c_root", []string{"aws-*"})
 	c.st.SetStatus("c_root", protocol.StatusExited)
-	c.st.Update("c_leaf", func(s *childstore.Session) { s.OwnerUserID = "u-owner" })
+	assert.NewAborting(t).NoError(c.st.Update("c_leaf", func(s *childstore.Session) { s.OwnerUserID = "u-owner" }), "set the leaf's owner")
 
 	lineage := &fakeLineageSource{rows: []childstore.LineageRow{
 		{Member: childstore.LineageMember{ChildID: "c_root", Closed: true, SecretSet: []string{"prod.*"}},
@@ -375,7 +375,7 @@ func TestSecretSetChainRefusesAMissingAncestorRow(t *testing.T) {
 	insertSecretChild(c, "c_root", "", "c_root", []string{"prod.*"})
 	insertSecretChild(c, "c_mid", "c_root", "c_root", []string{"all"})
 	insertSecretChild(c, "c_leaf", "c_mid", "c_root", []string{"aws-*"})
-	c.st.Update("c_leaf", func(s *childstore.Session) { s.OwnerUserID = "u-owner" })
+	assert.NewAborting(t).NoError(c.st.Update("c_leaf", func(s *childstore.Session) { s.OwnerUserID = "u-owner" }), "set the leaf's owner")
 
 	// The read holds the root and the leaf, but not the middle row the leaf's
 	// parent label names.

@@ -264,14 +264,14 @@ func importVaultError(owner, operation string, err error) error {
 	if errors.As(err, &ve) {
 		switch ve.Status {
 		case http.StatusForbidden:
-			return connect.NewError(connect.CodePermissionDenied, errors.New("Vault denied the import request"))
+			return connect.NewError(connect.CodePermissionDenied, errors.New("import request denied by Vault"))
 		case http.StatusNotFound:
-			return connect.NewError(connect.CodeNotFound, errors.New("Vault has no such path"))
+			return connect.NewError(connect.CodeNotFound, errors.New("no such path in Vault"))
 		case http.StatusBadRequest:
-			return connect.NewError(connect.CodeInvalidArgument, errors.New("Vault refused the import request"))
+			return connect.NewError(connect.CodeInvalidArgument, errors.New("import request refused by Vault"))
 		default:
-			return connect.NewError(connect.CodeUnavailable, errors.New("Vault is unavailable"))
+			return connect.NewError(connect.CodeUnavailable, errors.New("cannot use Vault: it is unavailable"))
 		}
 	}
-	return connect.NewError(connect.CodeUnavailable, errors.New("Vault is unreachable"))
+	return connect.NewError(connect.CodeUnavailable, errors.New("cannot reach Vault"))
 }
