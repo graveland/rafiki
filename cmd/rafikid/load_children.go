@@ -386,6 +386,13 @@ func (c *Controller) loadChildren(ctx context.Context) {
 	// notice re-published — instead of the promise silently evaporating.
 	c.armRecoveredRateLimitResumes()
 
+	// Question catch-up for every child this daemon now holds: a question the
+	// operator answered while this daemon was down (or while another daemon
+	// owned the asker) has no inbox row yet, so it is inserted here and
+	// delivered by replayInbox when the child resumes. It runs after the walk
+	// because the walk is what decided which rows this daemon owns.
+	c.catchUpQuestions(ctx)
+
 	// Vault tokens of children this boot did NOT resume are revoked after a
 	// grace: an executor needs time to reconnect and replay its running jobs
 	// into c.jobRunning, and a job that reappears there keeps its credential.

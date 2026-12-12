@@ -978,6 +978,17 @@ func (c *Controller) replayInbox(ctx context.Context, childID string) {
 	if c.inbox == nil {
 		return
 	}
+	// Question catch-up runs BEFORE the delivery: an operator action taken while
+	// this child was down, or while another daemon owned it, is not in the inbox
+	// yet, so CatchUp inserts those rows here and the delivery below picks them
+	// up. A failure is logged, not fatal: the rows stay undelivered and the next
+	// resume or boot retries, which is the same posture as a failed delivery.
+	if c.questionStore != nil {
+		if _, err := c.questionStore.CatchUp(ctx, childID); err != nil {
+			slog.Warn("questions: catch-up on resume failed; rows stay pending",
+				"childId", childID, "error", err)
+		}
+	}
 	// Peer rows are not in DeliverAll's read; their own scheduler takes them.
 	defer c.kickPeerInbox(childID)
 	if err := c.inbox.DeliverAll(ctx, childID); err != nil {

@@ -1197,6 +1197,13 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			if ctrl.modelAliasStore != nil {
 				face.Control.SetModelAliasManager(connectModelAliases{c: ctrl})
 			}
+			// The question verbs: the record store built beside the pool, plus
+			// the in-process watch hub every committed write publishes into. A
+			// daemon with no database leaves all nine Unavailable rather than
+			// half-working, since a question is a durable record.
+			if ctrl.questionStore != nil {
+				face.Control.SetQuestionManager(&questionService{c: ctrl, store: ctrl.questionStore})
+			}
 			// Secret definitions: the Connect verbs need the store, not the
 			// Controller, and a daemon with no database leaves them Unavailable
 			// rather than half-working. The wrapper invalidates the owner's

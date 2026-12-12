@@ -49,6 +49,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/memwatch"
@@ -62,6 +63,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 	"go.graveland.dev/rafiki/pkg/pymodules"
+	"go.graveland.dev/rafiki/pkg/questions"
+	"go.graveland.dev/rafiki/pkg/questionsdb"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/repos"
@@ -373,6 +376,19 @@ type Controller struct {
 	// tasks is the task ledger, nil when there is no database pool (daemon
 	// with no database has no ledger to sweep). Populated in NewController.
 	tasks tasks.Store
+
+	// questionStore is the operator-question record store, nil when there is no
+	// database pool: a question is a durable record, so a daemon without a
+	// database serves none rather than pretending. Populated in NewController
+	// next to tasks, and read by questionService (the Connect verbs, and later
+	// the agent tools) and by catchUpQuestions.
+	questionStore questions.Store
+
+	// questionWatch fans committed question changes out to WatchQuestions
+	// subscribers. In memory and daemon-local: a restart drops the streams and
+	// every reconnect resnapshots. Built in NewController so a fixture that
+	// publishes has a hub.
+	questionWatch *questionHub
 
 	// evbuf coalesces externally-injected agent events (subagent settles,
 	// budget warnings, executor loss) into debounced frames so N events
@@ -1012,6 +1028,7 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		},
 
 		disableMemoryAutoload: memoryAutoloadDisabledAtStartup(),
+		questionWatch:         newQuestionHub(),
 	}
 	// After the literal: the queue's Validate and Deliver are methods on c.
 	c.inbox = c.newInboxQueue(inboxStore(pool))
@@ -1095,6 +1112,13 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 			}
 			return c.coster
 		})
+		// The question record store. Its inbox half inserts the asker's
+		// notification on the SAME transaction that writes the question, which
+		// is what makes "the record and the delivery commit together" true; the
+		// daemon id is the fence that denies a row for a child another daemon
+		// owns. A daemon with no pool keeps this nil, and the question verbs
+		// answer Unavailable.
+		c.questionStore = questionsdb.New(pool, inboxdb.New(pool), c.daemonID)
 	}
 	return c
 }
