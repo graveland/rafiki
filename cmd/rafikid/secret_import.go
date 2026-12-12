@@ -53,8 +53,11 @@ type secretImporter struct {
 	// PutDefinition in production.
 	put func(ctx context.Context, owner string, d secrets.Definition) (secrets.Definition, error)
 	// onChange is told the owner after an import created or rewrote a
-	// definition, so the daemon can read its value into the scrub set. nil in a
-	// test that does not care.
+	// definition, and after any update import, so the daemon can read the
+	// owner's static Vault values into the scrub set. An update import asks even
+	// when nothing changed: it is what an operator runs after rotating a value
+	// at its path, and a rotation changes no definition. nil in a test that does
+	// not care.
 	onChange func(owner string)
 }
 
@@ -178,7 +181,7 @@ func (s *secretImporter) Import(ctx context.Context, owner, prefix string, updat
 			return out, err
 		}
 	}
-	if s.onChange != nil && len(out.Created)+len(out.Updated) > 0 {
+	if s.onChange != nil && (update || len(out.Created)+len(out.Updated) > 0) {
 		s.onChange(owner)
 	}
 	return out, nil

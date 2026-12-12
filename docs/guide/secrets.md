@@ -515,6 +515,12 @@ overwritten, because your edits (narrowed field mapping, pinned version) outrank
 whatever Vault's metadata says today. A secret's VALUE needs no import to change:
 it is read from Vault on every call.
 
+After you rotate a value at its path, run `rafiki secret import vault --update`:
+besides re-syncing definitions, any update import asks the daemon to re-read
+every static Vault value you have into the scrub set within seconds, even when
+no definition changed. Without it a rotated value is unknown to the scrubber
+until the next 10-minute sweep, a definition edit, or a call that uses it.
+
 `--update` says the metadata is the source of truth. A definition you already
 have for that entry (source `vault`, same path) is rewritten for the parts the
 metadata states, reported as `updated`:

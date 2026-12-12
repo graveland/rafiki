@@ -195,6 +195,7 @@ without typing each one.
   rafiki secret import vault secret/data/team/creds
   rafiki secret import vault                  # your own and the shared roots
   rafiki secret import vault --update         # also re-sync every vault definition
+                                              # (run it after rotating a value)
 
 prefix is the path a KV v2 READ takes: <mount>/data/<path>. The listing uses the
 mount's metadata endpoint, so the daemon needs list and read on the path. With

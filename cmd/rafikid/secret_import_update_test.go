@@ -431,4 +431,12 @@ func TestSecretImportTellsTheDaemonWhatChanged(t *testing.T) {
 	_, err = imp.Import(context.Background(), owner, "rafiki/data/team", false)
 	c.NoError(err, "second import")
 	c.EqDeep([]string{owner}, told, "an import that changed nothing is not reported")
+
+	// An update import is what an operator runs after rotating a value at its
+	// path, and a rotation changes no definition, so it asks even when nothing
+	// changed.
+	res, err := imp.Import(context.Background(), owner, "rafiki/data/team", true)
+	c.NoError(err, "update import")
+	c.Eq(0, len(res.Created)+len(res.Updated), "the update changed no definition")
+	c.EqDeep([]string{owner, owner}, told, "an update import is reported even when it changed nothing")
 }
