@@ -196,6 +196,16 @@ var tierByTool = map[string]Tier{
 	"preset_put":    TierDaemon,
 	"preset_delete": TierDaemon,
 
+	// Daemon: the question verbs write and read the daemon's question store
+	// through the asking child's own binding. Nothing in the workspace is
+	// touched, and the answer the verb gives is the record the daemon owns.
+	"question_create":   TierDaemon,
+	"question_update":   TierDaemon,
+	"question_withdraw": TierDaemon,
+	"question_reply":    TierDaemon,
+	"question_list":     TierDaemon,
+	"question_get":      TierDaemon,
+
 	// Daemon — recall reads the daemon's captured conversations and the
 	// caller's own memories; nothing in the workspace is touched.
 	"recall":             TierDaemon,

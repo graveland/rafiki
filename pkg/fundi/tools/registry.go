@@ -488,6 +488,15 @@ type ToolOpts struct {
 	// tool argument can ever name a different owner.
 	Presets PresetStore
 
+	// Questions, when non-nil, gives this agent the question_create,
+	// question_update, question_withdraw, question_reply, question_list and
+	// question_get tools -- asking the operator a question and reading the
+	// answer back. nil declines all six: a child that may not ask (parented,
+	// script, native or ownerless) is offered no way to ask, which is the
+	// SkillBlueprint rule rather than the Tasks rule. Bound to ONE child at
+	// construction, so no tool argument can name a different asker or owner.
+	Questions QuestionService
+
 	// Recall, when non-nil, gives this agent the recall, recall_context and
 	// memory_* tools -- search over the conversation history its credential
 	// can see and over its own saved memories, plus putting, fetching and
