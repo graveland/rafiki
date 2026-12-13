@@ -607,6 +607,76 @@ it('ignores a digit typed into a text field', () => {
   expect(digitShortcut(press(button, '12'), button)).toBeNull()
 })
 
+it('keeps digits live while an option radio has focus', () => {
+  function press(node: Element, key: string): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true })
+    node.dispatchEvent(event)
+    return event
+  }
+
+  // Clicking or tabbing to an option leaves a radio focused, and a radio takes
+  // no typed text: digits must still answer. Only a text entry goes inert.
+  const radio = document.createElement('input')
+  radio.type = 'radio'
+  radio.checked = true
+  document.body.appendChild(radio)
+  try {
+    radio.focus()
+    expect(document.activeElement).toBe(radio)
+    expect(digitShortcut(press(radio, '2'), document.activeElement)).toBe(2)
+    expect(digitShortcut(press(radio, '0'), radio)).toBe(OTHER_NUMBER)
+  } finally {
+    radio.remove()
+  }
+
+  // Every other input type that takes no text behaves the same.
+  const noText = [
+    'checkbox',
+    'button',
+    'submit',
+    'reset',
+    'range',
+    'color',
+    'file',
+    'image',
+    'hidden',
+  ]
+  for (const type of noText) {
+    const control = document.createElement('input')
+    control.type = type
+    expect(digitShortcut(press(control, '1'), control)).toBe(1)
+  }
+
+  // A text input still swallows the digit, whatever its type.
+  const textTypes = [
+    'text',
+    'search',
+    'email',
+    'url',
+    'tel',
+    'password',
+    'number',
+    'date',
+    'datetime-local',
+    'time',
+    'month',
+    'week',
+  ]
+  for (const type of textTypes) {
+    const field = document.createElement('input')
+    field.type = type
+    expect(digitShortcut(press(field, '1'), field)).toBeNull()
+  }
+
+  // An input with no type is a text input, and so is one whose type the list
+  // has never heard of.
+  const plain = document.createElement('input')
+  expect(digitShortcut(press(plain, '1'), plain)).toBeNull()
+  const unknown = document.createElement('input')
+  unknown.setAttribute('type', 'some-new-type')
+  expect(digitShortcut(press(unknown, '1'), unknown)).toBeNull()
+})
+
 it('maps each thread event to a chat row or a system line, in seq order', () => {
   const q = question({
     id: 'q_1',

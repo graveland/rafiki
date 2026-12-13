@@ -606,13 +606,40 @@ export function mergeStaleDraft(
   return { draft, notice: staleNotice(from, current.rev) }
 }
 
-/** Whether a node takes typed text, so a digit pressed there is that text. */
+/**
+ * Input types that take no typed text. A digit pressed on one of these is a
+ * shortcut, not text, which is what keeps the option radios from going inert
+ * under the operator's fingers. Every other type (text, search, email, number,
+ * a date variant, or one this list has never heard of) is text entry.
+ */
+const NON_TEXT_INPUT_TYPES = new Set([
+  'radio',
+  'checkbox',
+  'button',
+  'submit',
+  'reset',
+  'range',
+  'color',
+  'file',
+  'image',
+  'hidden',
+])
+
+/**
+ * Whether a node takes typed text, so a digit pressed there is that text. An
+ * `<input>` counts only when its type takes text: a radio, a checkbox or a
+ * button takes none, so digits stay live while one of those has focus.
+ */
 export function isTextEntry(node: Element | null): boolean {
   if (node === null) {
     return false
   }
   const tag = node.tagName.toLowerCase()
-  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+  if (tag === 'input') {
+    const type = (node.getAttribute('type') ?? 'text').toLowerCase()
+    return !NON_TEXT_INPUT_TYPES.has(type)
+  }
+  if (tag === 'textarea' || tag === 'select') {
     return true
   }
   if ((node as HTMLElement).isContentEditable === true) {
