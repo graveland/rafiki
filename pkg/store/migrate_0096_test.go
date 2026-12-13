@@ -10,15 +10,15 @@ import (
 )
 
 func TestMigrate0096ChildPins(t *testing.T) {
-	testContextRelations(t, "0096_child_pins", "child_pin", "child_pin_live")
+	testContextRelations(t, 96, "0096_child_pins", "child_pin", "child_pin_live")
 }
 
-func testContextRelations(t *testing.T, name string, relations ...string) {
+func testContextRelations(t *testing.T, version int, name string, relations ...string) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	pool := testPool(t)
 	ctx := t.Context()
-	c.NoError(Migrate(ctx, pool))
+	c.NoError(migrateTo(ctx, pool, version))
 	check := func(want bool) {
 		for _, rel := range relations {
 			var exists bool

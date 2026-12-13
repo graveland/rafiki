@@ -5,7 +5,10 @@ package pinsdb
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -33,40 +36,102 @@ func newID() (string, error) {
 	return "pin_" + id.String(), nil
 }
 
-func (s *Store) Add(ctx context.Context, p pins.Pin) (pins.Pin, error) {
+func (s *Store) Add(ctx context.Context, p pins.Pin, policy pins.Policy) (pins.Pin, error) {
 	if p.ID == "" {
 		var err error
 		if p.ID, err = newID(); err != nil {
 			return pins.Pin{}, err
 		}
 	}
-	var createdAt any
-	if !p.CreatedAt.IsZero() {
-		createdAt = p.CreatedAt
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now()
 	}
-	err := s.pool.QueryRow(ctx, `INSERT INTO conversations.child_pin (`+columns+`)
- VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE($9::timestamptz, now()))
- RETURNING created_at`, p.ID, p.ChildID, p.OwnerUserID, p.Source, p.Kind, p.Body, p.Path, p.Why, createdAt).Scan(&p.CreatedAt)
-	if err != nil {
-		return pins.Pin{}, fmt.Errorf("pinsdb: add pin: %w", err)
+	p.CreatedAt = p.CreatedAt.UTC().Truncate(time.Microsecond)
+	if err := s.insert(ctx, p.ChildID, []pins.Pin{p}, policy); err != nil {
+		return pins.Pin{}, err
 	}
 	return p, nil
 }
 
+// Writers share a transaction-scoped advisory lock even before the child row
+// exists (spawn/fork). Hash collisions only serialize unrelated children.
+func lockChild(ctx context.Context, tx pgx.Tx, childID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 91996))`, childID)
+	return err
+}
+
+var errChanged = errors.New("pinsdb: live pins changed during admission")
+
+func (s *Store) insert(ctx context.Context, childID string, added []pins.Pin, policy pins.Policy) error {
+	if childID == "" {
+		return pins.ErrInvalid
+	}
+	for {
+		before, err := s.List(ctx, childID)
+		if err != nil {
+			return err
+		}
+		// Resolve/check outside the transaction: the policy may need the same
+		// pool, including a pool of size one. No admission decision is made
+		// until a fresh locked read proves this is still the exact pin set.
+		check := policy.Admit(ctx, before, added)
+		err = pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+			if err := lockChild(ctx, tx, childID); err != nil {
+				return err
+			}
+			current, err := list(ctx, tx, childID)
+			if err != nil {
+				return err
+			}
+			if !slices.Equal(before, current) {
+				return errChanged
+			}
+			if check != nil {
+				return check
+			}
+			batch := &pgx.Batch{}
+			for _, p := range added {
+				batch.Queue(`INSERT INTO conversations.child_pin (`+columns+`)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, p.ID, childID, p.OwnerUserID,
+					p.Source, p.Kind, p.Body, p.Path, p.Why, p.CreatedAt)
+			}
+			return tx.SendBatch(ctx, batch).Close()
+		})
+		if err == errChanged {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("pinsdb: insert pins: %w", err)
+		}
+		return nil
+	}
+}
+
 func (s *Store) Delete(ctx context.Context, childID, id string) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE conversations.child_pin SET deleted_at = now()
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		if err := lockChild(ctx, tx, childID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx, `UPDATE conversations.child_pin SET deleted_at = now()
  WHERE child_id = $1 AND id = $2 AND deleted_at IS NULL`, childID, id)
-	if err != nil {
-		return fmt.Errorf("pinsdb: delete pin: %w", err)
-	}
-	if tag.RowsAffected() == 0 {
-		return pins.ErrNotFound
-	}
-	return nil
+		if err != nil {
+			return fmt.Errorf("pinsdb: delete pin: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return pins.ErrNotFound
+		}
+		return nil
+	})
 }
 
 func (s *Store) List(ctx context.Context, childID string) ([]pins.Pin, error) {
-	rows, err := s.pool.Query(ctx, selectLive, childID)
+	return list(ctx, s.pool, childID)
+}
+
+func list(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, childID string) ([]pins.Pin, error) {
+	rows, err := q.Query(ctx, selectLive, childID)
 	if err != nil {
 		return nil, fmt.Errorf("pinsdb: list pins: %w", err)
 	}
@@ -77,37 +142,22 @@ func (s *Store) List(ctx context.Context, childID string) ([]pins.Pin, error) {
 	return ps, nil
 }
 
-func (s *Store) CopyTo(ctx context.Context, fromChildID, toChildID, owner string) (int, error) {
-	// Read one ordered snapshot, then insert it atomically with fresh IDs.
-	// The new rows share a creation time, and their UUIDv7 IDs preserve source order.
-	count := 0
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		rows, err := tx.Query(ctx, selectLive, fromChildID)
-		if err != nil {
-			return err
-		}
-		ps, err := pgx.CollectRows(rows, pgx.RowToStructByPos[pins.Pin])
-		if err != nil || len(ps) == 0 {
-			return err
-		}
-		batch := &pgx.Batch{}
-		for _, p := range ps {
-			id, err := newID()
-			if err != nil {
-				return err
-			}
-			batch.Queue(`INSERT INTO conversations.child_pin (`+columns+`)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())`, id, toChildID, owner,
-				p.Source, p.Kind, p.Body, p.Path, p.Why)
-		}
-		if err := tx.SendBatch(ctx, batch).Close(); err != nil {
-			return err
-		}
-		count = len(ps)
-		return nil
-	})
-	if err != nil {
-		return 0, fmt.Errorf("pinsdb: copy pins: %w", err)
+func (s *Store) CopyTo(ctx context.Context, fromChildID, toChildID, owner string, policy pins.Policy) (int, error) {
+	ps, err := s.List(ctx, fromChildID)
+	if err != nil || len(ps) == 0 {
+		return 0, err
 	}
-	return count, nil
+	// Copy one source snapshot with fresh, ordered IDs. Keep trust attribution.
+	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	for i := range ps {
+		id, err := newID()
+		if err != nil {
+			return 0, err
+		}
+		ps[i].ID, ps[i].ChildID, ps[i].OwnerUserID, ps[i].CreatedAt = id, toChildID, owner, stamp
+	}
+	if err := s.insert(ctx, toChildID, ps, policy); err != nil {
+		return 0, err
+	}
+	return len(ps), nil
 }

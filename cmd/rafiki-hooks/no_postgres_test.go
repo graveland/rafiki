@@ -45,6 +45,8 @@ func TestHooksDoesNotLinkPostgres(t *testing.T) {
 // never be a dependency of anything, so asserting on it (as this test once did)
 // is an assertion that cannot fail. Only importable packages can be linked.
 var daemonOnlyPackages = []string{
+	"go.graveland.dev/rafiki/pkg/compactopsdb",
+	"go.graveland.dev/rafiki/pkg/pinsdb",
 	"go.graveland.dev/rafiki/pkg/convlist",
 	"go.graveland.dev/rafiki/pkg/inbox",
 	"go.graveland.dev/rafiki/pkg/inboxdb",

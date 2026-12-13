@@ -31,9 +31,12 @@ func (p Phase) Unfinished() bool {
 }
 
 var (
-	ErrBusy     = errors.New("compactops: the child has an unfinished compaction")
-	ErrPhase    = errors.New("compactops: phase changed")
-	ErrNotFound = errors.New("compactops: no such operation")
+	ErrBusy       = errors.New("compactops: the child has an open compaction")
+	ErrIDConflict = errors.New("compactops: operation id already used")
+	ErrOwnership  = errors.New("compactops: child ownership lost")
+	ErrTimestamp  = errors.New("compactops: expected a nonzero transactional timestamp only for AdvanceTx")
+	ErrPhase      = errors.New("compactops: phase changed")
+	ErrNotFound   = errors.New("compactops: no such operation")
 )
 
 type Op struct {
@@ -44,21 +47,26 @@ type Op struct {
 	CreatedAt, UpdatedAt                              time.Time
 }
 
-// Fields updates only the non-nil metadata. UpdatedAt is used by AdvanceTx
-// only: capture it outside the retryable Finalize hook. Nil preserves the
-// previous timestamp in AdvanceTx; Store.Advance always uses database time.
+// Fields updates only non-nil metadata. UpdatedAt must be nonzero for
+// AdvanceTx (capture once outside Finalize) and must be nil for Advance.
 type Fields struct {
-	BoundaryNodeID, NewSessionID, Error, DaemonID *string
-	UpdatedAt                                     *time.Time
+	BoundaryNodeID, NewSessionID, Error *string
+	UpdatedAt                           *time.Time
 }
 
-// Store persists the operation. Callers enforce ownership and allowed phase
-// transitions; the store serializes admission and fences transitions by phase.
+// Store persists operations. Authorize callers and validate allowed phase
+// transitions above this layer; the DB fences writes against actual child ownership.
 type Store interface {
+	// Admit returns the existing op (including terminal phases) for the same
+	// supplied request ID and subject. ErrIDConflict is distinct from ErrBusy.
+	// Inspect Phase; replays are not authorization to re-run side effects.
 	Admit(ctx context.Context, op Op) (Op, error)
 	Get(ctx context.Context, id string) (Op, error)
-	Unfinished(ctx context.Context, childID string) (Op, bool, error)
-	Advance(ctx context.Context, id string, from, to Phase, set Fields) (Op, error)
-	CancelUnfinished(ctx context.Context, childID, reason string) (Op, bool, error)
-	ForDaemon(ctx context.Context, daemonID string) ([]Op, error)
+	Open(ctx context.Context, childID string) (Op, bool, error) // includes failed
+	Advance(ctx context.Context, id, daemonID string, from, to Phase, set Fields) (Op, error)
+	CancelOpen(ctx context.Context, childID, daemonID, reason string) (Op, bool, error)
+	ForDaemon(ctx context.Context, daemonID string) ([]Op, error) // current child ownership, including failed
+	// DoneBoundary reads the durable witness for an ambiguous append commit.
+	// Verify it in the child's conversation before treating the append as success.
+	DoneBoundary(ctx context.Context, id, daemonID string) (string, error)
 }
