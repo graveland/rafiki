@@ -48,8 +48,8 @@ func TestPinRenderBudgetNeverDropsOperatorPins(t *testing.T) {
 	c.True(len(Join(op, ag)) <= MaxRenderedBytes)
 	input[3].Body = strings.Repeat("o", MaxRenderedBytes)
 	op, _, _, err = Render(input)
-	c.NoError(err)
-	c.Eq(operatorHeading+separator+input[3].Body, op, "operator-only overflow is not truncated")
+	c.Eq(ErrLimit, err)
+	c.Eq("", op, "impossible legacy set must not return truncated operator text")
 }
 
 func TestPinRenderCountsBytesIncludingFraming(t *testing.T) {

@@ -47,13 +47,13 @@ func (s *Store) Add(ctx context.Context, p pins.Pin, policy pins.Policy) (pins.P
 		p.CreatedAt = time.Now()
 	}
 	p.CreatedAt = p.CreatedAt.UTC().Truncate(time.Microsecond)
-	if err := s.insert(ctx, p.ChildID, []pins.Pin{p}, policy); err != nil {
+	if err := s.insert(ctx, p.ChildID, []pins.AdmissionPin{{Pin: p, Origin: pins.OriginPin}}, policy); err != nil {
 		return pins.Pin{}, err
 	}
 	return p, nil
 }
 
-func (s *Store) AddAll(ctx context.Context, childID, owner string, ordered []pins.Pin, policy pins.Policy) ([]pins.Pin, error) {
+func (s *Store) AddAll(ctx context.Context, childID, owner string, ordered []pins.AdmissionPin, policy pins.Policy) ([]pins.Pin, error) {
 	if childID == "" {
 		return nil, pins.ErrInvalid
 	}
@@ -62,9 +62,14 @@ func (s *Store) AddAll(ctx context.Context, childID, owner string, ordered []pin
 		value string
 	}
 	seen := make(map[key]bool)
-	var added []pins.Pin
+	var added []pins.AdmissionPin
+	var previous pins.AdmissionOrigin
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
 	for _, input := range ordered {
+		if input.Origin < pins.OriginSpawn || input.Origin > pins.OriginFork || input.Origin < previous {
+			return nil, pins.ErrInvalid
+		}
+		previous = input.Origin
 		var k key
 		switch {
 		case input.Kind == pins.KindText && input.Body != "" && input.Path == "":
@@ -85,16 +90,20 @@ func (s *Store) AddAll(ctx context.Context, childID, owner string, ordered []pin
 		if err != nil {
 			return nil, err
 		}
-		added = append(added, pins.Pin{ID: id, ChildID: childID, OwnerUserID: owner,
+		added = append(added, pins.AdmissionPin{Origin: input.Origin, Pin: pins.Pin{ID: id, ChildID: childID, OwnerUserID: owner,
 			Source: pins.SourceOperator, Kind: input.Kind, Body: input.Body, Path: input.Path,
-			Why: input.Why, CreatedAt: stamp.Add(time.Duration(len(added)) * time.Microsecond)})
+			Why: input.Why, CreatedAt: stamp.Add(time.Duration(len(added)) * time.Microsecond)}})
 	}
 	if len(added) != 0 {
 		if err := s.insert(ctx, childID, added, policy); err != nil {
 			return nil, err
 		}
 	}
-	return added, nil
+	var rows []pins.Pin
+	for _, a := range added {
+		rows = append(rows, a.Pin)
+	}
+	return rows, nil
 }
 
 // Writers share a transaction-scoped advisory lock even before the child row
@@ -108,7 +117,7 @@ const admissionAttempts = 4
 
 var errChanged = errors.New("pinsdb: live pins changed during admission")
 
-func (s *Store) insert(ctx context.Context, childID string, added []pins.Pin, policy pins.Policy) error {
+func (s *Store) insert(ctx context.Context, childID string, added []pins.AdmissionPin, policy pins.Policy) error {
 	if childID == "" {
 		return pins.ErrInvalid
 	}
@@ -187,26 +196,4 @@ func list(ctx context.Context, q interface {
 		return nil, fmt.Errorf("pinsdb: read pins: %w", err)
 	}
 	return ps, nil
-}
-
-func (s *Store) CopyTo(ctx context.Context, fromChildID, toChildID, owner string, policy pins.Policy) (int, error) {
-	ps, err := s.List(ctx, fromChildID)
-	if err != nil || len(ps) == 0 {
-		return 0, err
-	}
-	// Fork pins are instructions for the destination, including pins the
-	// original child wrote as notes for itself. Keep the source rows intact.
-	stamp := time.Now().UTC().Truncate(time.Microsecond)
-	for i := range ps {
-		id, err := newID()
-		if err != nil {
-			return 0, err
-		}
-		ps[i].ID, ps[i].ChildID, ps[i].OwnerUserID, ps[i].CreatedAt = id, toChildID, owner, stamp
-		ps[i].Source = pins.SourceOperator
-	}
-	if err := s.insert(ctx, toChildID, ps, policy); err != nil {
-		return 0, err
-	}
-	return len(ps), nil
 }

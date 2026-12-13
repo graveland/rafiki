@@ -45,7 +45,7 @@ func TestPinSnapshotV1Literal(t *testing.T) {
 func TestPinHistoricalRecheck(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := t.Context()
-	policy := Policy{Check: func(context.Context, string) error { return nil }}
+	policy := Policy{CheckMemoryAccess: func(context.Context) error { return nil }, Check: func(context.Context, string) error { return nil }}
 	policy.ResolveMemory = func(context.Context, Pin) (string, string, error) { return "historical-value", "", nil }
 	launch, err := policy.BuildLaunch(ctx, []Pin{
 		{ID: "pin-sensitive", ChildID: "child", Source: SourceOperator, Kind: KindMemory, Path: "memory.sensitive", Why: "why-sensitive"},
@@ -87,4 +87,135 @@ func TestPinHistoricalRecheck(t *testing.T) {
 	safe, err = policy.Recheck(ctx, before)
 	c.True(errors.Is(err, outage))
 	c.EqDeep(Snapshot{}, safe)
+}
+
+func TestPinRelaunchDemotesNotesThenOperatorMemory(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	body := map[string]string{"old": "old body", "middle": "m", "new": "n"}
+	policy := Policy{
+		Check:             func(context.Context, string) error { return nil },
+		CheckMemoryAccess: func(context.Context) error { return nil },
+		ResolveMemory:     func(_ context.Context, p Pin) (string, string, error) { return body[p.Path], "", nil },
+	}
+	memory := func(id string) Pin {
+		return Pin{ID: id, ChildID: "child", Source: SourceOperator, Kind: KindMemory, Path: id}
+	}
+	fixed := Pin{ID: "text", ChildID: "child", Source: SourceOperator, Kind: KindText, Body: "  fixed ✓\n"}
+	old, middle, newest := memory("old"), memory("middle"), memory("new")
+	old.CreatedAt, middle.CreatedAt, newest.CreatedAt = time.Unix(1, 0), time.Unix(2, 0), time.Unix(3, 0)
+	a := Pin{ID: "a", ChildID: "child", Source: SourceAgent, Kind: KindText, Body: "a"}
+	b := a
+	b.ID = "b"
+	current := []Pin{fixed, newest, old, b, a, middle}
+	c.NoError(policy.Admit(ctx, current, nil))
+	body["middle"], body["new"] = strings.Repeat("m", MaxRenderedBytes), strings.Repeat("n", MaxRenderedBytes)
+	launch, err := policy.BuildLaunch(ctx, current)
+	c.NoError(err)
+	snap := launch.Snapshot()
+	c.EqDeep([]string{"b", "a", "new", "middle"}, snap.OverBudget)
+	c.True(strings.Contains(snap.Operator, fixed.Body))
+	c.True(strings.Contains(snap.Operator, body["old"]))
+	raw, err := EncodeLaunch(launch)
+	c.NoError(err)
+	decoded, err := DecodeSnapshot(raw, "child")
+	c.NoError(err)
+	c.EqDeep(snap.OverBudget, decoded.OverBudget)
+	for _, bad := range []string{`["b","a","middle","new"]`, `["b","a","new"]`, `["new","middle","b","a"]`} {
+		_, err := DecodeSnapshot([]byte(strings.Replace(string(raw), `["b","a","new","middle"]`, bad, 1)), "child")
+		c.True(errors.Is(err, ErrSnapshot), "accepted a malformed demotion list: %s", bad)
+	}
+	// Check both groups: an ID in the note block and the path of an
+	// operator memory entry become secrets after the original launch.
+	policy.Check = func(_ context.Context, value string) error {
+		if value == "b" || value == "middle" {
+			return ErrSecret
+		}
+		return nil
+	}
+	projection, err := policy.Recheck(ctx, decoded)
+	c.NoError(err)
+	c.EqDeep([]string{"a", "new"}, projection.OverBudget)
+	c.False(strings.Contains(projection.Section(), "[pin b:"))
+	c.False(strings.Contains(projection.Section(), "[pin middle:"))
+	c.EqDeep([]string{"b", "a", "new", "middle"}, decoded.OverBudget)
+}
+
+func TestPinAdmissionReservesWorstCaseFramingAtMaxCount(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	grown := false
+	policy := Policy{
+		Check:             func(context.Context, string) error { return nil },
+		CheckMemoryAccess: func(context.Context) error { return nil },
+		ResolveMemory: func(_ context.Context, p Pin) (string, string, error) {
+			if grown {
+				if p.ID == "unavailable" {
+					return "", strings.Repeat("[huge diagnostic]\n", MaxRenderedBytes), nil
+				}
+				return strings.Repeat("g", MaxRenderedBytes), "", nil
+			}
+			return "x", "", nil
+		},
+	}
+	fixed := Pin{ID: "fixed", Kind: KindText, Source: SourceOperator}
+	mem := Pin{ID: "mem", Kind: KindMemory, Path: "path", Source: SourceOperator}
+	unavailable := mem
+	unavailable.ID = "unavailable"
+	current := []Pin{mem, unavailable}
+	note := Pin{Kind: KindText, Source: SourceAgent, Body: "n"}
+	floor := len(operatorHeading) + len(agentHeading) + len(separator)*(MaxPins+1) + 2*diagnosticBytes
+	for i := range MaxPins - 3 {
+		note.ID = strings.Repeat("x", i) + "\r\n"
+		current = append(current, note)
+		floor += len(marker(note.ID, overBudgetReason))
+	}
+	fixed.Body = strings.Repeat("f", MaxRenderedBytes-floor)
+	c.NoError(policy.Admit(ctx, current, []AdmissionPin{{Pin: fixed, Origin: OriginSpawn}}))
+	tooBig := fixed
+	tooBig.Body += "f"
+	c.True(errors.Is(policy.Admit(ctx, current, []AdmissionPin{{Pin: tooBig, Origin: OriginSpawn}}), ErrLimit))
+	current = append(current, fixed)
+	grown = true
+	launch, err := policy.BuildLaunch(ctx, current)
+	c.NoError(err)
+	c.True(len(launch.Snapshot().Section()) <= MaxRenderedBytes)
+	c.True(strings.Contains(launch.Snapshot().Operator, fixed.Body))
+	c.True(strings.Contains(launch.Snapshot().Operator, unavailableReason))
+	c.Eq(MaxPins, len(launch.Snapshot().Entries))
+	_, err = policy.BuildLaunch(ctx, append(current, note))
+	c.True(errors.Is(err, ErrLimit), "out-of-contract legacy pin count")
+}
+
+func TestPinLegacyExactFitCannotGrowANonemptyMarker(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	body := "x"
+	policy := Policy{
+		Check:             func(context.Context, string) error { return nil },
+		CheckMemoryAccess: func(context.Context) error { return nil },
+		ResolveMemory:     func(context.Context, Pin) (string, string, error) { return body, "", nil },
+	}
+	fixed := Pin{ID: "fixed", Kind: KindText, Source: SourceOperator, Body: strings.Repeat("f", MaxRenderedBytes-len(operatorHeading)-2*len(separator)-1)}
+	memory := Pin{ID: "memory", Kind: KindMemory, Path: "path", Source: SourceOperator}
+	legacy := []Pin{fixed, memory}
+	// An exact-fit set that could previously be admitted leaves just one
+	// byte for memory's replacement; retaining every entry with a marker
+	// and preserving fixed text are incompatible for this legacy row set.
+	old, err := policy.BuildLaunch(ctx, legacy)
+	c.NoError(err)
+	c.Eq(MaxRenderedBytes, len(old.Snapshot().Section()))
+	c.True(errors.Is(policy.Admit(ctx, legacy, nil), ErrLimit))
+	body = strings.Repeat("x", MaxRenderedBytes)
+	_, err = policy.BuildLaunch(ctx, legacy)
+	c.True(errors.Is(err, ErrLimit))
+	policy.Check = func(_ context.Context, value string) error {
+		if value == "x" {
+			return ErrSecret
+		}
+		return nil
+	}
+	withheld, err := policy.Recheck(ctx, old.Snapshot())
+	c.True(errors.Is(err, ErrLimit))
+	c.EqDeep(Snapshot{}, withheld)
 }

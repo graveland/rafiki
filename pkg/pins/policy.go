@@ -23,13 +23,16 @@ var (
 )
 
 // Policy must be bound to the destination child's effective memory-read
-// capability, non-admin owner, and secret set. ResolveMemory returns a
+// capability, non-admin owner, and secret set. CheckMemoryAccess is required
+// before processing any memory pin, even if no body will be read or shown.
+// ResolveMemory must read as that owner, returning a
 // diagnostic marker for unavailable memory, but an error for denied access or
 // a backend failure. Check wraps refuseSecretInput, mapping secret matches to
 // ErrSecret (an infrastructure error must not masquerade as a marker).
 type Policy struct {
-	ResolveMemory func(context.Context, Pin) (body, marker string, err error)
-	Check         func(context.Context, string) error
+	CheckMemoryAccess func(context.Context) error
+	ResolveMemory     func(context.Context, Pin) (body, marker string, err error)
+	Check             func(context.Context, string) error
 }
 
 // RenderedPin is exactly what appeared in the launch, including substitutions.
@@ -69,7 +72,7 @@ func (l Launch) Snapshot() Snapshot {
 func (l Launch) Checked() bool { return l.checked }
 
 // BuildLaunch resolves each memory once and checks exactly the bytes returned
-// for launch. If replacement cannot make the section fit, fail the launch.
+// for launch. Admission guarantees the fallback fits for newly admitted sets.
 func (p Policy) BuildLaunch(ctx context.Context, current []Pin) (Launch, error) {
 	snap, err := p.prepare(ctx, current, nil, true)
 	if err != nil {
@@ -80,12 +83,12 @@ func (p Policy) BuildLaunch(ctx context.Context, current []Pin) (Launch, error) 
 
 // Admit checks the full prospective section without budget demotion. Newly
 // written pins containing secrets are refused, not persisted as markers.
-func (p Policy) Admit(ctx context.Context, current, added []Pin) error {
+func (p Policy) Admit(ctx context.Context, current []Pin, added []AdmissionPin) error {
 	_, err := p.prepare(ctx, current, added, false)
 	return err
 }
 
-func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) (Snapshot, error) {
+func (p Policy) prepare(ctx context.Context, current []Pin, added []AdmissionPin, launch bool) (Snapshot, error) {
 	if len(current)+len(added) > MaxPins {
 		return Snapshot{}, ErrLimit
 	}
@@ -93,13 +96,36 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 		return Snapshot{}, ErrPolicy
 	}
 	resolved := make([]Resolved, 0, len(current)+len(added))
-	for i, pin := range append(append([]Pin(nil), current...), added...) {
+	for i := range len(current) + len(added) {
+		var pin Pin
+		var origin AdmissionOrigin
+		fresh := i >= len(current)
+		if fresh {
+			a := added[i-len(current)]
+			pin, origin = a.Pin, a.Origin
+			if origin < OriginPin || origin > OriginFork {
+				return Snapshot{}, ErrInvalid
+			}
+		} else {
+			pin = current[i]
+		}
 		if pin.Source != SourceAgent && pin.Source != SourceOperator {
 			return Snapshot{}, ErrSource
 		}
-		fresh := i >= len(current)
+		if pin.Kind == KindMemory {
+			if p.CheckMemoryAccess == nil || p.ResolveMemory == nil {
+				return Snapshot{}, ErrPolicy
+			}
+			if err := p.CheckMemoryAccess(ctx); err != nil {
+				return Snapshot{}, err
+			}
+		}
+		// Child identity is structural and cannot be redacted in an artifact.
+		if _, err := p.checkFields(ctx, true, &pin.ChildID); err != nil {
+			return Snapshot{}, err
+		}
 		r := Resolved{Pin: pin}
-		marked, err := p.checkFields(ctx, fresh, &r.Pin.ID, &r.Pin.Path, &r.Pin.Why)
+		marked, err := p.checkFields(ctx, fresh, &r.Pin.ID, &r.Pin.Path, &r.Pin.Why, &r.Pin.OwnerUserID)
 		if err != nil {
 			return Snapshot{}, err
 		}
@@ -120,14 +146,11 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 			if pin.Body != "" || pin.Path == "" {
 				return Snapshot{}, ErrInvalid
 			}
-			if p.ResolveMemory == nil {
-				return Snapshot{}, ErrPolicy
-			}
 			body, marker, err := p.ResolveMemory(ctx, pin)
 			if err != nil {
 				return Snapshot{}, err
 			}
-			if fresh && marker != "" {
+			if (origin == OriginPin || origin == OriginSpawn) && marker != "" {
 				return Snapshot{}, ErrMemoryUnavailable
 			}
 			r.Body, r.Marker = body, marker
@@ -149,7 +172,16 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 			}
 			r.Marker = secretReason
 		}
+		if r.Marker != "" && r.Marker != secretReason &&
+			(r.Marker == overBudgetReason || len(r.Marker) > diagnosticBytes || len(marker(pin.ID, r.Marker)) > diagnosticBytes) {
+			// An unbounded resolver diagnostic cannot consume the budget.
+			// Keep the checked path in pin metadata for attribution.
+			r.Marker = unavailableReason
+		}
 		resolved = append(resolved, r)
+	}
+	if !launch && !fallbackFits(current, added) {
+		return Snapshot{}, ErrLimit
 	}
 	snap, err := render(resolved, launch)
 	if err != nil {
@@ -158,7 +190,49 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 	return p.checkSection(ctx, snap)
 }
 
-const secretReason = "contains a secret value"
+const (
+	secretReason      = "contains a secret value"
+	unavailableReason = "memory unavailable"
+	// Maximum rendered resolver diagnostic, including escaped characters and
+	// its ID. For an unusually long ID the fixed markers themselves set the floor.
+	diagnosticBytes = 256
+)
+
+// Reserve a complete worst-case fallback, not just the currently rendered
+// bytes. Even a short note can grow when replaced by a marker. Check both
+// headings, every separator, both kinds of markers and verbatim fixed text.
+func fallbackFits(current []Pin, added []AdmissionPin) bool {
+	var op, notes int
+	reserve := func(pin Pin) {
+		size := len(marker(pin.ID, secretReason))
+		if pin.Source == SourceOperator && pin.Kind == KindText {
+			size = max(size, len(pin.Body))
+		} else {
+			size = max(size, len(marker(pin.ID, overBudgetReason)))
+			if pin.Kind == KindMemory {
+				size = max(size, diagnosticBytes)
+			}
+		}
+		if pin.Source == SourceOperator {
+			if op == 0 {
+				op = len(operatorHeading)
+			}
+			op += len(separator) + size
+		} else {
+			if notes == 0 {
+				notes = len(agentHeading)
+			}
+			notes += len(separator) + size
+		}
+	}
+	for _, pin := range current {
+		reserve(pin)
+	}
+	for _, pin := range added {
+		reserve(pin.Pin)
+	}
+	return sectionBytes(op, notes) <= MaxRenderedBytes
+}
 
 func (p Policy) checkFields(ctx context.Context, fresh bool, fields ...*string) (marked bool, err error) {
 	for _, field := range fields {

@@ -25,10 +25,13 @@ type Resolved struct {
 
 // Render returns the operator and agent blocks and the IDs reduced to budget
 // markers (newest first). It neither resolves memory nor checks for secrets.
-// If all possible replacements still cannot fit, the caller must handle the
-// oversized result; operator pins and existing diagnostic markers stay intact.
+// Agent notes are demoted before operator memory. Operator text and existing
+// diagnostic markers stay intact. An impossible legacy set returns ErrLimit.
 func Render(input []Resolved) (operator, agent string, overBudget []string, err error) {
 	snap, err := render(input, true)
+	if err == nil && len(snap.Section()) > MaxRenderedBytes {
+		return "", "", nil, ErrLimit
+	}
 	return snap.Operator, snap.Agent, snap.OverBudget, err
 }
 
@@ -51,11 +54,6 @@ func render(pins []Resolved, demote bool) (Snapshot, error) {
 	})
 	var instructions, notes []string
 	var operatorEntries, noteEntries []RenderedPin
-	type candidate struct {
-		index int
-		id    string
-	}
-	var candidates []candidate
 	for _, p := range ordered {
 		body := p.Body
 		entry := RenderedPin{Pin: p.Pin, Marker: p.Marker}
@@ -69,40 +67,53 @@ func render(pins []Resolved, demote bool) (Snapshot, error) {
 			instructions = append(instructions, body)
 			operatorEntries = append(operatorEntries, entry)
 		case SourceAgent:
-			if p.Marker == "" {
-				candidates = append(candidates, candidate{len(notes), p.Pin.ID})
-			}
 			notes = append(notes, body)
 			noteEntries = append(noteEntries, entry)
 		default:
 			return Snapshot{}, ErrSource
 		}
 	}
+	size := sectionBytes(blockBytes(operatorHeading, instructions), blockBytes(agentHeading, notes))
+	demoteGroup := func(bodies []string, entries []RenderedPin, operator bool) {
+		for i, entry := range slices.Backward(entries) {
+			if !demote || size <= MaxRenderedBytes {
+				return
+			}
+			if entry.Marker != "" || (operator && entry.Pin.Kind != KindMemory) {
+				continue
+			}
+			replacement := marker(entry.Pin.ID, overBudgetReason)
+			size += len(replacement) - len(bodies[i])
+			bodies[i] = replacement
+			entries[i].Text = replacement
+			entries[i].Marker = overBudgetReason
+			snap.OverBudget = append(snap.OverBudget, entry.Pin.ID)
+		}
+	}
+	demoteGroup(notes, noteEntries, false)
+	demoteGroup(instructions, operatorEntries, true)
 	snap.Operator = block(operatorHeading, instructions)
-	size := len(snap.Operator)
-	if len(notes) != 0 {
-		if snap.Operator != "" {
-			size += len(separator)
-		}
-		size += len(agentHeading) + len(separator)*len(notes)
-		for _, note := range notes {
-			size += len(note)
-		}
-	}
-	for _, c := range slices.Backward(candidates) {
-		if !demote || size <= MaxRenderedBytes {
-			break
-		}
-		replacement := marker(c.id, overBudgetReason)
-		size += len(replacement) - len(notes[c.index])
-		notes[c.index] = replacement
-		noteEntries[c.index].Text = replacement
-		noteEntries[c.index].Marker = overBudgetReason
-		snap.OverBudget = append(snap.OverBudget, c.id)
-	}
 	snap.Agent = block(agentHeading, notes)
 	snap.Entries = append(operatorEntries, noteEntries...)
 	return snap, nil
+}
+
+func blockBytes(heading string, bodies []string) int {
+	if len(bodies) == 0 {
+		return 0
+	}
+	size := len(heading) + len(separator)*len(bodies)
+	for _, body := range bodies {
+		size += len(body)
+	}
+	return size
+}
+
+func sectionBytes(operator, agent int) int {
+	if operator != 0 && agent != 0 {
+		return operator + len(separator) + agent
+	}
+	return operator + agent
 }
 
 func block(heading string, bodies []string) string {

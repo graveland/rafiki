@@ -47,19 +47,32 @@ type Pin struct {
 	CreatedAt   time.Time `json:"created_at"`
 }
 
+// AdmissionOrigin is transient: it controls availability at admission, not
+// prompt authority. Do not populate it from caller-controlled provenance.
+type AdmissionOrigin uint8
+
+const (
+	OriginPin AdmissionOrigin = iota + 1
+	OriginSpawn
+	OriginPreset
+	OriginFork
+)
+
+type AdmissionPin struct {
+	Pin
+	Origin AdmissionOrigin
+}
+
 // Store persists pending pins and immutable launch artifacts. The caller owns
-// authorization; in particular CopyTo's resolver must use destination authority.
+// authorization and must bind policy to the destination child's authority.
 type Store interface {
 	Add(ctx context.Context, p Pin, policy Policy) (Pin, error)
 	// AddAll admits one ordered spawn, preset, then fork batch. First exact
 	// text or path wins within its kind. Destination identity, source, IDs and
 	// ordering are assigned by the store; input rows are never modified.
-	AddAll(ctx context.Context, childID, owner string, ordered []Pin, policy Policy) ([]Pin, error)
+	AddAll(ctx context.Context, childID, owner string, ordered []AdmissionPin, policy Policy) ([]Pin, error)
 	Delete(ctx context.Context, childID, id string) error
 	List(ctx context.Context, childID string) ([]Pin, error)
-	// CopyTo copies the source child’s live pins as destination instructions.
-	// It never changes the original child’s pin sources.
-	CopyTo(ctx context.Context, fromChildID, toChildID, owner string, policy Policy) (int, error)
 	// SaveLaunch stages exactly one immutable artifact before launch release.
 	// Retry a lost acknowledgement with the same bytes, not a fresh resolution.
 	SaveLaunch(ctx context.Context, childID, daemonID, launchID string, snapshot Launch) error
@@ -70,7 +83,8 @@ type Store interface {
 	// the lifecycle claim. The caller must prove EACH can no longer take
 	// effect, including on the relay. Never use age/order/absence as proof.
 	// A zero closedAt requires an open row and forbids retiring the confirmed
-	// ID. A nonzero closedAt requires that exact tombstone and positive stop
+	// ID. A nonzero closedAt must come from the actual database tombstone (not
+	// a timestamp sampled by the caller) and requires positive stop
 	// reconciliation; it may clear the confirmed pointer for a named ID.
 	// Do not reuse retired IDs or retry their old stage requests.
 	RetireLaunches(ctx context.Context, childID, daemonID string, closedAt time.Time, ids []string) (int, error)

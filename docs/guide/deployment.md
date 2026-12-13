@@ -267,6 +267,14 @@ empty launch: reads refuse it. Keep its generation until reconciliation proves
 it unreachable; build a new checked artifact for a new launch, not for an old
 runtime.
 
+Pin admission reserves space for the fixed text, both headings and all fallback
+markers. A legacy development pin set admitted without that reserve can still
+fail to render if fixed text and mandatory markers cannot fit together (or if
+it already exceeds the pin count). Reconcile pending pins explicitly before
+relaunch in that case; fixed instructions are never truncated or silently
+removed. Reconciliation of pending pins does not prove a staged generation is
+unreachable or authorize deleting its launch snapshot.
+
 ### Compacting stored request prefixes
 
 Stop every daemon sharing the database and any running compactor before

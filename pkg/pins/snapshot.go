@@ -48,7 +48,7 @@ func DecodeSnapshot(raw []byte, childID string) (Snapshot, error) {
 	if childID == "" || len(s.Entries) > MaxPins || len(s.Section()) > MaxRenderedBytes {
 		return Snapshot{}, ErrSnapshot
 	}
-	var op, notes, demoted []string
+	var op, notes, demotedOp, demotedNotes []string
 	seen := make(map[string]bool)
 	for _, e := range s.Entries {
 		if e.Pin.ChildID != childID || e.Pin.Body != "" || (e.Pin.ID == "" && e.Marker != secretReason) ||
@@ -67,16 +67,24 @@ func DecodeSnapshot(raw []byte, childID string) (Snapshot, error) {
 				return Snapshot{}, ErrSnapshot
 			}
 			op = append(op, e.Text)
+			if e.Marker == overBudgetReason {
+				if e.Pin.Kind != KindMemory {
+					return Snapshot{}, ErrSnapshot
+				}
+				demotedOp = append(demotedOp, e.Pin.ID)
+			}
 		case SourceAgent:
 			notes = append(notes, e.Text)
-			if e.Marker == overBudgetReason && slices.Contains(s.OverBudget, e.Pin.ID) {
-				demoted = append(demoted, e.Pin.ID)
+			if e.Marker == overBudgetReason {
+				demotedNotes = append(demotedNotes, e.Pin.ID)
 			}
 		default:
 			return Snapshot{}, ErrSnapshot
 		}
 	}
-	slices.Reverse(demoted)
+	slices.Reverse(demotedNotes)
+	slices.Reverse(demotedOp)
+	demoted := append(demotedNotes, demotedOp...)
 	if s.Operator != block(operatorHeading, op) || s.Agent != block(agentHeading, notes) || !slices.Equal(demoted, s.OverBudget) {
 		return Snapshot{}, ErrSnapshot
 	}
@@ -92,6 +100,7 @@ func (p Policy) Recheck(ctx context.Context, historical Snapshot) (Snapshot, err
 		return Snapshot{}, ErrPolicy
 	}
 	safe := Snapshot{Entries: slices.Clone(historical.Entries)}
+	retain := make(map[string]bool, len(historical.OverBudget))
 	var op, notes []string
 	for i := range safe.Entries {
 		e := &safe.Entries[i]
@@ -109,14 +118,18 @@ func (p Policy) Recheck(ctx context.Context, historical Snapshot) (Snapshot, err
 			op = append(op, e.Text)
 		case SourceAgent:
 			notes = append(notes, e.Text)
-			if !marked && slices.Contains(historical.OverBudget, e.Pin.ID) {
-				safe.OverBudget = append(safe.OverBudget, e.Pin.ID)
-			}
 		default:
 			return Snapshot{}, ErrSource
 		}
+		if !marked && e.Marker == overBudgetReason {
+			retain[e.Pin.ID] = true
+		}
 	}
-	slices.Reverse(safe.OverBudget)
+	for _, id := range historical.OverBudget {
+		if retain[id] {
+			safe.OverBudget = append(safe.OverBudget, id)
+		}
+	}
 	safe.Operator, safe.Agent = block(operatorHeading, op), block(agentHeading, notes)
 	return p.checkSection(ctx, safe)
 }

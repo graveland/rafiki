@@ -18,7 +18,7 @@ import (
 func lockLaunchOwner(ctx context.Context, tx pgx.Tx, childID, daemonID string, closedAt *time.Time) (string, error) {
 	var active string
 	err := tx.QueryRow(ctx, `SELECT coalesce(active_pin_launch_id,'') FROM conversations.child
- WHERE child_id=$1 AND coalesce(daemon_id,'')=$2 AND closed_at IS NOT DISTINCT FROM $3::timestamptz
+ WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NOT DISTINCT FROM $3::timestamptz
  FOR UPDATE`, childID, daemonID, closedAt).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", pins.ErrActiveConflict
@@ -27,7 +27,7 @@ func lockLaunchOwner(ctx context.Context, tx pgx.Tx, childID, daemonID string, c
 }
 
 func (s *Store) SaveLaunch(ctx context.Context, childID, daemonID, launchID string, launch pins.Launch) error {
-	if childID == "" || launchID == "" {
+	if childID == "" || daemonID == "" || launchID == "" {
 		return pins.ErrInvalid
 	}
 	raw, err := pins.EncodeLaunch(launch)
@@ -86,7 +86,7 @@ func loadLaunch(ctx context.Context, q interface {
 }
 
 func (s *Store) ActivateLaunch(ctx context.Context, childID, daemonID, prior, launchID string) error {
-	if childID == "" || launchID == "" {
+	if childID == "" || daemonID == "" || launchID == "" {
 		return pins.ErrInvalid
 	}
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -140,7 +140,7 @@ func (s *Store) ListLaunchIDs(ctx context.Context, childID, after string) ([]str
 }
 
 func (s *Store) RetireLaunches(ctx context.Context, childID, daemonID string, closedAt time.Time, ids []string) (int, error) {
-	if childID == "" || len(ids) > pins.MaxLaunches || slices.Contains(ids, "") {
+	if childID == "" || daemonID == "" || len(ids) > pins.MaxLaunches || slices.Contains(ids, "") {
 		return 0, pins.ErrInvalid
 	}
 	if len(ids) == 0 {

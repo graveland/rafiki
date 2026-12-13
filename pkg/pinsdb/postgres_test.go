@@ -23,7 +23,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/store"
 )
 
-var allowPolicy = pins.Policy{Check: func(context.Context, string) error { return nil },
+var allowPolicy = pins.Policy{CheckMemoryAccess: func(context.Context) error { return nil }, Check: func(context.Context, string) error { return nil },
 	ResolveMemory: func(context.Context, pins.Pin) (string, string, error) { return "resolved", "", nil }}
 
 func setup(t *testing.T) (*pgxpool.Pool, string, string) {
@@ -79,9 +79,11 @@ func TestPinStoreLifecycle(t *testing.T) {
 	got, err := s.List(ctx, from)
 	c.NoError(err)
 	c.EqDeep([]pins.Pin{first, second}, got)
-	count, err := s.CopyTo(ctx, from, to, "new-owner", allowPolicy)
+	batch, err := s.AddAll(ctx, to, "new-owner", []pins.AdmissionPin{
+		{Pin: first, Origin: pins.OriginFork}, {Pin: second, Origin: pins.OriginFork},
+	}, allowPolicy)
 	c.NoError(err)
-	c.Eq(2, count)
+	c.Eq(2, len(batch))
 	copied, err := s.List(ctx, to)
 	c.NoError(err)
 	c.Eq(2, len(copied))
@@ -108,7 +110,7 @@ func TestPinAdmissionSerializesCountAndRenderedBytes(t *testing.T) {
 			pool, child, _ := setup(t)
 			s := pinsdb.New(pool)
 			policy := allowPolicy
-			text := pins.Pin{ChildID: child, Source: pins.SourceAgent, Kind: pins.KindText, Body: "new"}
+			text := pins.Pin{ChildID: child, Source: pins.SourceAgent, Kind: pins.KindText, Body: strings.Repeat("n", 80)}
 			switch test {
 			case "count":
 				for range pins.MaxPins - 1 {
@@ -148,21 +150,21 @@ func TestPinAdmissionSerializesCountAndRenderedBytes(t *testing.T) {
 	}
 }
 
-func TestPinCopyCannotBypassLimit(t *testing.T) {
+func TestPinForkBatchCannotBypassLimit(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := t.Context()
 	pool, from, to := setup(t)
 	s := pinsdb.New(pool)
 	p := pins.Pin{ChildID: from, Source: pins.SourceAgent, Kind: pins.KindText, Body: "copy"}
-	_, err := s.Add(ctx, p, allowPolicy)
+	original, err := s.Add(ctx, p, allowPolicy)
 	c.NoError(err)
-	p.ChildID, p.Body = to, "x"
+	p.ChildID, p.Body, p.Source = to, "x", pins.SourceOperator
 	frame, err := allowPolicy.BuildLaunch(ctx, []pins.Pin{p})
 	c.NoError(err)
 	p.Body += strings.Repeat("x", pins.MaxRenderedBytes-len(frame.Snapshot().Section()))
 	_, err = s.Add(ctx, p, allowPolicy)
 	c.NoError(err)
-	_, err = s.CopyTo(ctx, from, to, "", allowPolicy)
+	_, err = s.AddAll(ctx, to, "", []pins.AdmissionPin{{Pin: original, Origin: pins.OriginFork}}, allowPolicy)
 	c.True(errors.Is(err, pins.ErrLimit))
 	rows, err := s.List(ctx, to)
 	c.NoError(err)
@@ -363,11 +365,15 @@ func TestPinMergedBatchAdmissionIsOrderedDeduplicatedAndAtomic(t *testing.T) {
 	ctx := t.Context()
 	pool, child, fork := setup(t)
 	s := pinsdb.New(pool)
-	text := func(body, why string) pins.Pin { return pins.Pin{Kind: pins.KindText, Body: body, Why: why} }
+	text := func(body, why string, origin pins.AdmissionOrigin) pins.AdmissionPin {
+		return pins.AdmissionPin{Pin: pins.Pin{Kind: pins.KindText, Body: body, Why: why}, Origin: origin}
+	}
 	mem := pins.Pin{Kind: pins.KindMemory, Path: "shared", Why: "preset"}
 	copied, err := s.Add(ctx, pins.Pin{ChildID: fork, Source: pins.SourceAgent, Kind: pins.KindText, Body: "fork-only", Why: "fork"}, allowPolicy)
 	c.NoError(err)
-	input := []pins.Pin{text("shared", "spawn"), text("shared", "preset"), mem, copied, {Kind: pins.KindMemory, Path: "shared", Why: "fork"}}
+	input := []pins.AdmissionPin{text("shared", "spawn", pins.OriginSpawn), text("shared", "preset", pins.OriginPreset),
+		{Pin: mem, Origin: pins.OriginPreset}, {Pin: copied, Origin: pins.OriginFork},
+		{Pin: pins.Pin{Kind: pins.KindMemory, Path: "shared", Why: "fork"}, Origin: pins.OriginFork}}
 	resolveCount := 0
 	policy := allowPolicy
 	policy.ResolveMemory = func(_ context.Context, p pins.Pin) (string, string, error) {
@@ -389,7 +395,7 @@ func TestPinMergedBatchAdmissionIsOrderedDeduplicatedAndAtomic(t *testing.T) {
 	c.NoError(err)
 	c.Eq(0, len(empty))
 	// A database rejection after the first INSERT must also roll back the batch.
-	_, err = s.AddAll(ctx, child, "new-owner", []pins.Pin{text("ok", ""), text("bad\x00", "none")}, policy)
+	_, err = s.AddAll(ctx, child, "new-owner", []pins.AdmissionPin{text("ok", "", pins.OriginSpawn), text("bad\x00", "none", pins.OriginSpawn)}, policy)
 	c.True(err != nil)
 	empty, err = s.List(ctx, child)
 	c.NoError(err)
@@ -580,4 +586,171 @@ func TestPinLaunchRetentionCapacityDoesNotEvictUnderRace(t *testing.T) {
 	page, err := s.ListLaunchIDs(ctx, child, ids[0])
 	c.NoError(err)
 	c.EqDeep(ids[1:], page)
+}
+
+func TestPinInheritedUnavailableAdmission(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool, child, _ := setup(t)
+	s := pinsdb.New(pool)
+	policy := allowPolicy
+	policy.ResolveMemory = func(_ context.Context, p pins.Pin) (string, string, error) {
+		return "", "memory " + p.Path + " is unavailable", nil
+	}
+	mem := pins.Pin{Kind: pins.KindMemory, Path: "memory.missing"}
+	batch := []pins.AdmissionPin{{Pin: mem, Origin: pins.OriginSpawn}, {Pin: mem, Origin: pins.OriginPreset}}
+	_, err := s.AddAll(ctx, child, "owner", batch, policy)
+	c.True(errors.Is(err, pins.ErrMemoryUnavailable))
+	_, err = s.AddAll(ctx, child, "owner", []pins.AdmissionPin{batch[1], batch[0]}, policy)
+	c.True(errors.Is(err, pins.ErrInvalid))
+	fork := mem
+	fork.Path = "memory.fork"
+	inherited := []pins.AdmissionPin{batch[1], {Pin: fork, Origin: pins.OriginFork}}
+	denied := policy
+	noAccess := errors.New("no memory capability")
+	denied.CheckMemoryAccess = func(context.Context) error { return noAccess }
+	denied.ResolveMemory = func(context.Context, pins.Pin) (string, string, error) {
+		t.Fatal("resolver ran without capability")
+		return "", "", nil
+	}
+	for _, candidate := range inherited {
+		_, err = s.AddAll(ctx, child, "owner", []pins.AdmissionPin{candidate}, denied)
+		c.True(errors.Is(err, noAccess))
+	}
+	secret := policy
+	secret.ResolveMemory = func(context.Context, pins.Pin) (string, string, error) {
+		return "secret-value", "unavailable", nil
+	}
+	secret.Check = func(_ context.Context, value string) error {
+		if strings.Contains(value, "secret-value") {
+			return pins.ErrSecret
+		}
+		return nil
+	}
+	_, err = s.AddAll(ctx, child, "owner", inherited, secret)
+	c.True(errors.Is(err, pins.ErrSecret))
+	got, err := s.List(ctx, child)
+	c.NoError(err)
+	c.Eq(0, len(got))
+	added, err := s.AddAll(ctx, child, "owner", inherited, policy)
+	c.NoError(err)
+	c.Eq(2, len(added))
+	launch, err := policy.BuildLaunch(ctx, added)
+	c.NoError(err)
+	c.True(strings.Contains(launch.Snapshot().Operator, "memory memory.missing is unavailable"))
+	c.True(strings.Contains(launch.Snapshot().Operator, "memory memory.fork is unavailable"))
+}
+
+func TestPinLaunchRequiresNonemptyDaemon(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool, child, _ := setup(t)
+	s := pinsdb.New(pool)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, spawned_at, status)
+ VALUES ($1,'claude',now(),'idle')`, child)
+	c.NoError(err)
+	launch, err := allowPolicy.BuildLaunch(ctx, nil)
+	c.NoError(err)
+	c.True(errors.Is(s.SaveLaunch(ctx, child, "", "unstaged", launch), pins.ErrInvalid))
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.child_pin_launch (child_id,launch_id,snapshot)
+ VALUES ($1,'staged','{"version":1,"operator":"","agent":"","entries":null,"over_budget":null}')`, child)
+	c.NoError(err)
+	c.True(errors.Is(s.ActivateLaunch(ctx, child, "", "", "staged"), pins.ErrInvalid))
+	_, err = s.RetireLaunches(ctx, child, "", time.Time{}, []string{"staged"})
+	c.True(errors.Is(err, pins.ErrInvalid))
+	_, err = s.RetireLaunches(ctx, child, "", time.Time{}, nil)
+	c.True(errors.Is(err, pins.ErrInvalid))
+	ids, err := s.ListLaunchIDs(ctx, child, "")
+	c.NoError(err)
+	c.EqDeep([]string{"staged"}, ids)
+	_, _, err = s.LoadActive(ctx, child)
+	c.True(errors.Is(err, pins.ErrNotFound))
+}
+
+func TestPinLaunchAdoptionFencesStagingAndActivation(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool, child, _ := setup(t)
+	s := pinsdb.New(pool)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id,kind,daemon_id,spawned_at,status)
+ VALUES ($1,'claude','old',now(),'idle')`, child)
+	c.NoError(err)
+	launch, err := allowPolicy.BuildLaunch(ctx, nil)
+	c.NoError(err)
+	c.NoError(s.SaveLaunch(ctx, child, "old", "staged", launch))
+	adoption, err := pool.Begin(ctx)
+	c.NoError(err)
+	defer func() { _ = adoption.Rollback(ctx) }()
+	var blocker int
+	c.NoError(adoption.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blocker))
+	_, err = adoption.Exec(ctx, `UPDATE conversations.child SET daemon_id='new' WHERE child_id=$1`, child)
+	c.NoError(err)
+	result := make(chan error, 2)
+	go func() { result <- s.SaveLaunch(ctx, child, "old", "unstaged", launch) }()
+	go func() { result <- s.ActivateLaunch(ctx, child, "old", "", "staged") }()
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	// The second stale writer may wait behind the first, not directly on adoption.
+	for {
+		var blocked int
+		c.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+ WHERE datname=current_database() AND query LIKE 'SELECT coalesce(active_pin_launch_id,%'
+ AND cardinality(pg_blocking_pids(pid)) > 0`).Scan(&blocked))
+		if blocked == 2 {
+			var adoptionBlocks bool
+			c.NoError(pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM pg_stat_activity
+ WHERE datname=current_database() AND $1=ANY(pg_blocking_pids(pid)))`, blocker).Scan(&adoptionBlocks))
+			c.True(adoptionBlocks)
+			break
+		}
+		select {
+		case err := <-result:
+			t.Fatalf("stale writer did not wait: %v", err)
+		case <-ctx.Done():
+			t.Fatal("both stale writers did not wait on the child row")
+		case <-tick.C:
+		}
+	}
+	c.NoError(adoption.Commit(ctx))
+	for range 2 {
+		select {
+		case err := <-result:
+			c.True(errors.Is(err, pins.ErrActiveConflict), "%v", err)
+		case <-ctx.Done():
+			t.Fatal("stale writer did not finish")
+		}
+	}
+	ids, err := s.ListLaunchIDs(ctx, child, "")
+	c.NoError(err)
+	c.EqDeep([]string{"staged"}, ids)
+	_, _, err = s.LoadActive(ctx, child)
+	c.True(errors.Is(err, pins.ErrNotFound))
+	c.NoError(s.ActivateLaunch(ctx, child, "new", "", "staged"))
+	c.NoError(s.SaveLaunch(ctx, child, "new", "unstaged", launch))
+}
+
+func TestPinLegacyArtifactCountsTowardCapAndCanRetire(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool, child, _ := setup(t)
+	s := pinsdb.New(pool)
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id,kind,daemon_id,spawned_at,status)
+ VALUES ($1,'claude','owner',now(),'idle')`, child)
+	c.NoError(err)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.child_pin_launch (child_id,launch_id,snapshot)
+ VALUES ($1,'legacy','{"Operator":"","Agent":"","Entries":null,"OverBudget":null}')`, child)
+	c.NoError(err)
+	launch, err := allowPolicy.BuildLaunch(ctx, nil)
+	c.NoError(err)
+	for i := range pins.MaxLaunches - 1 {
+		c.NoError(s.SaveLaunch(ctx, child, "owner", fmt.Sprint(i), launch))
+	}
+	_, err = s.LoadLaunch(ctx, child, "legacy")
+	c.True(errors.Is(err, pins.ErrSnapshot))
+	c.True(errors.Is(s.SaveLaunch(ctx, child, "owner", "new", launch), pins.ErrLaunchLimit))
+	retired, err := s.RetireLaunches(ctx, child, "owner", time.Time{}, []string{"legacy"})
+	c.NoError(err)
+	c.Eq(1, retired)
+	c.NoError(s.SaveLaunch(ctx, child, "owner", "new", launch))
 }
