@@ -216,6 +216,22 @@ func questionsType(c *Cockpit, text string) {
 	}
 }
 
+// openQuestionView presses Enter on the list's selection.
+func openQuestionView(t *testing.T, c *Cockpit) {
+	t.Helper()
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+}
+
+// questionCursorLine is the one screen row carrying the drawn option cursor.
+func questionCursorLine(screen string) string {
+	for _, line := range strings.Split(screen, "\n") {
+		if strings.Contains(line, "▸") {
+			return line
+		}
+	}
+	return ""
+}
+
 // ── the overlay's key ────────────────────────────────────────────────────────
 
 func TestCtrlQOpensAndClosesTheQuestionsOverlay(t *testing.T) {
@@ -238,134 +254,348 @@ func TestCtrlQOpensAndClosesTheQuestionsOverlay(t *testing.T) {
 	ck.Nil(c.questions, "esc closes it too")
 }
 
-// ── navigation and typing are separate modes ─────────────────────────────────
+// ── the list view ────────────────────────────────────────────────────────────
 
-func TestQuestionTypingSwallowsTheShortcutKeys(t *testing.T) {
+// Enter opens the full-width question view on the selected question.
+func TestEnterOpensTheQuestionView(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	q := questionRowFor("q_01", "work", 1, 1)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	ck.Eq(questionsModeList, c.questions.mode, "the overlay opens on the list")
+
+	openQuestionView(t, c)
+	ck.Eq(questionsModeQuestion, c.questions.mode, "⏎ opens the question view")
+	ck.Eq("q_01", c.questions.openID, "on the selected question")
+	ck.StrContains(ansi.Strip(c.View().Content), "0. Other (your own answer)", "the Other row is drawn")
+}
+
+// ── the drawn cursor ─────────────────────────────────────────────────────────
+
+// The cursor is rendered, and a down key moves the rendered line: the
+// selection is never invisible.
+func TestQuestionCursorIsRenderedAndMoves(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
+	openQuestionView(t, c)
+
+	before := questionCursorLine(ansi.Strip(c.View().Content))
+	ck.StrContains(before, "▸ 2. keep it", "the cursor starts on the recommended option and is drawn")
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyDown))
+	after := questionCursorLine(ansi.Strip(c.View().Content))
+	ck.NotEq(before, after, "a down key moved the drawn cursor")
+	ck.StrContains(after, "▸ 0. Other", "the cursor moved onto the Other row")
+}
+
+// ── answering ────────────────────────────────────────────────────────────────
+
+// Enter on an option answers with the cursor's key immediately: no confirm
+// step stands between the keystroke and the send.
+func TestQuestionEnterAnswersWithTheCursorKeyImmediately(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 3, 1, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})
 	c := questionsOverlayCockpit(t, q)
 	client := &questionsTestClient{}
 	c.client = client
-
-	runQuestionsCmd(c, questionsKey(c, 'r'))
-	ck.Eq(questionsTyping, c.questions.step, "r opens the reply input")
-
-	// "a" would answer, "w" would withdraw, "A" would accept the group and "h"
-	// would toggle history. While typing they are just characters.
-	questionsType(c, "aAw h")
-	ck.Eq(questionsTyping, c.questions.step, "a shortcut key ended the input")
-	ck.Eq("aAw h", c.questions.input.Value(), "the characters reached the reply")
+	openQuestionView(t, c)
 
 	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	ck.Require().Len(client.replies, 1, "⏎ submits the reply")
-	ck.Eq("aAw h", client.replies[0].GetText(), "the reply carries what was typed")
-	ck.Eq(int64(1), client.replies[0].GetRev(), "at the frozen rev")
+	ck.Require().Len(client.answers, 1, "the first ⏎ sends; there is no confirm step")
+	ck.Eq("b", client.answers[0].GetKey(), "the cursor's option key")
+	ck.Eq("", client.answers[0].GetText(), "no comment was typed")
+	ck.Eq(int64(3), client.answers[0].GetRev(), "at the frozen rev")
+	ck.Eq(questionsIdle, c.questions.step, "answering returns to the question view, not a confirm")
 }
 
-// ── answer: the frozen payload ───────────────────────────────────────────────
-
-func TestFreeTextAnswerSendsAnEmptyKeyAtTheFrozenRev(t *testing.T) {
+// A digit answers the list's selected question by number.
+func TestQuestionDigitAnswersFromTheListView(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
-	client := &questionsTestClient{}
-	c.client = client
-
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	ck.Eq(questionsTyping, c.questions.step, "a question with no options goes straight to text")
-	questionsType(c, "yes, send it to the metad volume")
-	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	ck.Eq(questionsConfirming, c.questions.step, "the payload is shown before it is sent")
-	ck.Len(client.answers, 0, "⏎ does not send; y does")
-	ck.StrContains(ansi.Strip(c.View().Content), "key (none)", "the frozen payload is on screen")
-
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-	ck.Require().Len(client.answers, 1, "y sends")
-	ck.Eq("", client.answers[0].GetKey(), "a free-text answer names no key")
-	ck.Eq("yes, send it to the metad volume", client.answers[0].GetText(), "the typed text")
-	ck.Eq(int64(1), client.answers[0].GetRev(), "at the frozen rev")
-	ck.Eq("q_01", client.answers[0].GetId(), "for the selected question")
-}
-
-func TestAnswerPicksAnOptionThenOptionalText(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	q := questionRowFor("q_01", "work", 2, 4, func(q *rafikiv1.Question) {
-		q.Recommended = "b"
-		q.Options = []*rafikiv1.QuestionOption{
-			{Key: "a", Label: "drop it", Detail: "**drop** the template condition"},
-			{Key: "b", Label: "keep it"},
-		}
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
 	})
 	c := questionsOverlayCockpit(t, q)
 	client := &questionsTestClient{}
 	c.client = client
 
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	ck.Eq(questionsPicking, c.questions.step, "options means pick a key first")
-	ck.Eq(1, c.questions.draft.option, "the recommendation is preselected")
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	ck.Eq(questionsTyping, c.questions.step, "the option's own key picks it")
-	ck.Eq("a", c.questions.draft.key, "picked key")
-	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-
-	ck.Require().Len(client.answers, 1)
-	ck.Eq("a", client.answers[0].GetKey(), "the chosen key")
-	ck.Eq("", client.answers[0].GetText(), "text stays optional")
-	ck.Eq(int64(2), client.answers[0].GetRev(), "frozen rev")
+	runQuestionsCmd(c, questionsKey(c, '2'))
+	ck.Require().Len(client.answers, 1, "2 answers the selected question")
+	ck.Eq("b", client.answers[0].GetKey(), "with the second option's key")
 }
 
-// A watch change arriving after the answer opened must not move the rev the
-// operator selected: the answer binds to the revision they read.
-func TestQuestionWatchChangeCannotMoveAFrozenAnswerRev(t *testing.T) {
+// A digit answers the open question by number too.
+func TestDigitAnswersFromTheQuestionView(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	q := questionRowFor("q_01", "work", 1, 1)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})
 	c := questionsOverlayCockpit(t, q)
 	client := &questionsTestClient{}
 	c.client = client
+	openQuestionView(t, c)
 
-	runQuestionsCmd(c, questionsKey(c, 'a'))
+	runQuestionsCmd(c, questionsKey(c, '1'))
+	ck.Require().Len(client.answers, 1, "1 answers with the first option")
+	ck.Eq("a", client.answers[0].GetKey())
+}
+
+// While an input is open every digit is a character, never a shortcut.
+func TestQuestionDigitIsInertWhileAnInputIsOpen(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, 'c'))
+	ck.Eq(questionsTyping, c.questions.step, "c opens the comment input")
+	questionsType(c, "10")
+	ck.Eq("10", c.questions.input.Value(), "the digits reached the input")
+	ck.Len(client.answers, 0, "a digit never answered while the input was open")
+}
+
+// 0 opens the Other input, whose text is the answer, sent with no key.
+func TestQuestionZeroOpensOtherAndSendsTheTypedAnswer(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	ck.Eq(questionsTyping, c.questions.step, "0 opens the Other input")
+	ck.Eq(questionOtherInput, c.questions.draft.input, "the Other input is focused")
+
+	questionsType(c, "yes, the metad volume")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.answers, 1, "⏎ sends the answer")
+	ck.Eq("", client.answers[0].GetKey(), "Other names no key")
+	ck.Eq("yes, the metad volume", client.answers[0].GetText(), "its text IS the answer")
+}
+
+// Other is required: an empty ⏎ says so and sends nothing.
+func TestQuestionEmptyOtherSendsNothing(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Len(client.answers, 0, "an empty Other sent nothing")
+	ck.Eq(questionsTyping, c.questions.step, "the input stays open")
+	ck.StrContains(c.questions.notice, "type your answer")
+}
+
+// c on an option opens a comment input whose ⏎ answers with the option and the
+// comment.
+func TestQuestionCommentSendsTheOptionAndTheComment(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 2, 1, func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyDown)) // cursor to b
+	runQuestionsCmd(c, questionsKey(c, 'c'))
+	ck.Eq(questionsTyping, c.questions.step, "c opens the comment input")
+	ck.StrContains(c.View().Content, "comment for 2:", "the input names the option by number")
+	questionsType(c, "keep the template")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+
+	ck.Require().Len(client.answers, 1, "⏎ sends")
+	ck.Eq("b", client.answers[0].GetKey(), "the option key")
+	ck.Eq("keep the template", client.answers[0].GetText(), "the comment")
+	ck.Eq(int64(2), client.answers[0].GetRev(), "at the frozen rev")
+}
+
+// A reply is append-only: sending it keeps the question view open and clears
+// the composer.
+func TestReplyKeepsTheQuestionViewOpen(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, 'r'))
+	ck.Eq(questionsTyping, c.questions.step, "r opens the reply composer")
+	questionsType(c, "one more detail")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+
+	ck.Require().Len(client.replies, 1, "⏎ sends the reply")
+	ck.Eq("one more detail", client.replies[0].GetText())
+	ck.Eq(questionsModeQuestion, c.questions.mode, "the question view stays open")
+	ck.Eq(questionsIdle, c.questions.step, "the composer is closed")
+	ck.Eq("", c.questions.input.Value(), "and cleared")
+	ck.Eq("q_01", c.questions.openID, "on the same question")
+}
+
+// Answering moves to the next open operator-turn question, and back to the
+// list when none follows.
+func TestQuestionAnswerAdvancesToTheNextOperatorQuestionThenList(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	opts := func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "yes"}, {Key: "b", Label: "no"}}
+	}
+	c := questionsOverlayCockpit(t,
+		questionRowFor("q_01", "work", 1, 1, opts),
+		questionRowFor("q_02", "work", 1, 2, opts),
+	)
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+	ck.Eq("q_01", c.questions.openID)
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.answers, 1)
+	ck.Eq(questionsModeQuestion, c.questions.mode, "the next question opens in the question view")
+	ck.Eq("q_02", c.questions.openID, "the next operator-turn question")
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.answers, 2)
+	ck.Eq(questionsModeList, c.questions.mode, "with none left the overlay returns to the list")
+	ck.Eq("", c.questions.openID)
+}
+
+// D dismisses the open question: WithdrawQuestion at the shown rev, no confirm.
+func TestQuestionDismissSendsWithdrawWithoutConfirm(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 4, 1))
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, 'D'))
+	ck.Require().Len(client.withdrawals, 1, "D sends the withdrawal on the first key")
+	ck.Eq("q_01", client.withdrawals[0].GetId())
+	ck.Eq(int64(4), client.withdrawals[0].GetExpectRev(), "at the shown rev")
+	ck.Eq(questionsModeList, c.questions.mode, "the dismissed question leaves the view")
+}
+
+// ── frozen revisions ─────────────────────────────────────────────────────────
+
+// A watch change arriving after an input opened must not move the rev the
+// operator selected: the answer binds to the revision they read.
+func TestQuestionWatchChangeCannotMoveAFrozenAnswerRev(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
 	ck.Eq(int64(1), c.questions.draft.rev, "frozen at open")
 
-	newer := questionRowFor("q_01", "work", 2, 5)
-	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 5, Change: &rafikiv1.QuestionChange_Upsert{Upsert: newer}})
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 5, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 5)}})
 	ck.Eq(int64(1), c.questions.draft.rev, "a watch upsert does not move the frozen rev")
-	ck.Eq(int64(2), c.questionView.get("q_01").GetRev(), "the view itself follows the change")
 
 	questionsType(c, "yes")
 	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	runQuestionsCmd(c, questionsKey(c, 'y'))
 	ck.Require().Len(client.answers, 1)
 	ck.Eq(int64(1), client.answers[0].GetRev(), "sent at the frozen rev, not the newest")
 }
 
-func TestStaleAnswerRefusalKeepsTheDraftAndNeverRetries(t *testing.T) {
+// A stale refusal keeps the cursor's option, the comment, the Other text and
+// the reply text, and says what changed.
+func TestQuestionStaleRefusalKeepsTheCursorCommentOtherAndReply(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
 	client := &questionsTestClient{answerErr: connect.NewError(connect.CodeFailedPrecondition, errors.New("question changed"))}
 	c.client = client
+	openQuestionView(t, c)
 
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	questionsType(c, "the answer I typed")
+	// A comment on the recommended option, cancelled: kept.
+	runQuestionsCmd(c, questionsKey(c, 'c'))
+	questionsType(c, "why not")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEscape))
+	// Other text, cancelled: kept.
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	questionsType(c, "my own answer")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEscape))
+	// Reply text, cancelled: kept.
+	runQuestionsCmd(c, questionsKey(c, 'r'))
+	questionsType(c, "a reply")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEscape))
+
+	// Back onto the recommended option, open the comment again and send it
+	// against a revision the watch has already moved past.
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyUp))
+	runQuestionsCmd(c, questionsKey(c, 'c'))
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 9, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 9, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})}})
 	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-	ck.Len(client.answers, 1, "one attempt")
+	ck.Require().Len(client.answers, 1, "one attempt")
 
-	ck.Eq(questionsIdle, c.questions.step, "a stale refusal drops back to navigation")
+	ck.Eq(questionsIdle, c.questions.step, "a stale refusal drops back to the question view")
 	ck.Nil(c.questions.draft, "no automatic retry holds the draft open")
-	ck.StrContains(ansi.Strip(c.View().Content), "this question changed; read it again", "the refusal is stated")
-	ck.Eq("the answer I typed", c.questions.drafts["q_01"].text, "what was typed is kept")
+	kept := c.questions.drafts["q_01"]
+	ck.Eq("b", kept.cursorKey, "the cursor's option is kept")
+	ck.Eq("why not", kept.commentText, "the comment is kept")
+	ck.Eq("my own answer", kept.otherText, "the Other text is kept")
+	ck.Eq("a reply", kept.replyText, "the reply is kept")
+	ck.StrContains(c.questions.notice, "question changed (rev 1 → 2)", "the refusal names both revisions")
+	ck.Eq(1, c.questions.optionCursor, "the cursor returns to the kept option")
 
-	// Reopening the draft restores the text, at a fresh revision.
-	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 6, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 6)}})
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	ck.Eq("the answer I typed", c.questions.input.Value(), "the draft text comes back")
-	ck.Eq(int64(2), c.questions.draft.rev, "against the revision now held")
+	// Reopening the comment restores its text.
+	runQuestionsCmd(c, questionsKey(c, 'c'))
+	ck.Eq("why not", c.questions.input.Value(), "the comment comes back")
 	ck.Len(client.answers, 1, "nothing was retried behind the operator's back")
+}
+
+// A reply's response is a record the client asked for, and a watch change that
+// landed while the call was in flight is newer: the response must not overwrite
+// it, or the overlay shows older text and freezes an older revision.
+func TestQuestionReplyResponseCannotOverwriteANewerWatchChange(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{reply: &rafikiv1.Question{
+		Id: "q_01", Rev: 1, Seq: 9, State: "open", Turn: "asker", Title: "the older copy",
+	}}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, 'r'))
+	questionsType(c, "a reply")
+	send := questionsSpecial(c, tea.KeyEnter)
+	ck.Require().NotNil(send, "the reply is on its way")
+
+	// The asker edits while the call is in flight.
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 12, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 3, 12, func(q *rafikiv1.Question) {
+		q.Title = "the newer copy"
+	})}})
+
+	runQuestionsCmd(c, send)
+	held := c.questionView.get("q_01")
+	ck.Require().NotNil(held)
+	ck.Eq(int64(3), held.GetRev(), "the newer record survives the older response")
+	ck.Eq("the newer copy", held.GetTitle(), "and so does its text")
+	ck.StrContains(ansi.Strip(c.View().Content), "the newer copy", "the pane shows the newest text")
 }
 
 // ── group accept ─────────────────────────────────────────────────────────────
 
-func TestGroupAcceptSendsExactlyThePreviewedList(t *testing.T) {
+// A sends immediately, exactly the frozen list: a question edited while the
+// call is in flight is answered at the revision the operator saw.
+func TestQuestionGroupAcceptSendsExactlyTheFrozenList(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	group := func(id string, rev, seq int64, turn, rec string) *rafikiv1.Question {
 		return questionRowFor(id, "work", rev, seq, func(q *rafikiv1.Question) {
@@ -384,38 +614,30 @@ func TestGroupAcceptSendsExactlyThePreviewedList(t *testing.T) {
 	client := &questionsTestClient{}
 	c.client = client
 
-	runQuestionsCmd(c, questionsKey(c, 'A'))
-	ck.Eq(questionsConfirming, c.questions.step, "A freezes the list and asks")
+	send := questionsKey(c, 'A')
+	ck.Require().NotNil(send, "A sends on the first key; there is no preview to confirm")
 	d := c.questions.draft
 	ck.Require().NotNil(d)
 	ck.Len(d.items, 2, "only operator-turn questions with a recommendation")
 	ck.Eq("q_01", d.items[0].GetId())
 	ck.Eq("q_03", d.items[1].GetId())
 
-	screen := ansi.Strip(c.View().Content)
-	for _, want := range []string{"q_01 rev 1 · b: keep q_01", "q_03 rev 1 · b: keep q_03"} {
-		ck.StrContains(screen, want, "the preview shows the exact payload")
-	}
-	ck.NotStrContains(screen, "q_02 rev 1", "a question the asker still owns is not previewed")
-
-	// The held view moves while the preview is up: q_01 is edited to a new
-	// revision and a fifth recommended question joins the group. A payload
-	// recomputed at send would answer the new revision and the question the
-	// operator never saw; the frozen list must not move.
+	// The held view moves while the call is in flight: the frozen list must not
+	// answer the new revision or the question the operator never saw.
 	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 20, Change: &rafikiv1.QuestionChange_Upsert{Upsert: group("q_01", 2, 20, "operator", "b")}})
 	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 21, Change: &rafikiv1.QuestionChange_Upsert{Upsert: group("q_05", 1, 21, "operator", "b")}})
 
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-	ck.Require().Len(client.groups, 1, "y sends")
+	runQuestionsCmd(c, send)
+	ck.Require().Len(client.groups, 1, "A sent")
 	ck.Eq("g_01", client.groups[0].GetGroupId(), "the group")
-	ck.Require().Len(client.groups[0].GetItems(), 2, "exactly the previewed list")
+	ck.Require().Len(client.groups[0].GetItems(), 2, "exactly the frozen list")
 	ck.Eq("q_01", client.groups[0].GetItems()[0].GetId())
-	ck.Eq(int64(1), client.groups[0].GetItems()[0].GetRev(), "the revision that was previewed, not the newer one")
+	ck.Eq(int64(1), client.groups[0].GetItems()[0].GetRev(), "the revision that was frozen, not the newer one")
 	ck.Eq("q_03", client.groups[0].GetItems()[1].GetId())
 	ck.Eq(int64(1), client.groups[0].GetItems()[1].GetRev())
 }
 
-func TestGroupAcceptRefusesAQuestionWithNoGroup(t *testing.T) {
+func TestQuestionGroupAcceptRefusesAQuestionWithNoGroup(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
 	c.client = &questionsTestClient{}
@@ -423,6 +645,141 @@ func TestGroupAcceptRefusesAQuestionWithNoGroup(t *testing.T) {
 	runQuestionsCmd(c, questionsKey(c, 'A'))
 	ck.Eq(questionsIdle, c.questions.step, "nothing to freeze")
 	ck.StrContains(c.questions.notice, "not part of a group")
+}
+
+// A group accept needs an OPEN question that is the operator's turn: a final
+// question has no decision left, and an asker-turn one is not the operator's to
+// answer yet.
+func TestQuestionGroupAcceptNeedsAnOpenOperatorTurnQuestion(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t)
+	c.client = &questionsTestClient{}
+	c.questions.history = []*rafikiv1.Question{questionRowFor("q_10", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.State = "answered"
+		q.GroupId = "g_01"
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "b", Label: "keep it"}}
+	})}
+	c.questions.historyLoaded = true
+	runQuestionsCmd(c, questionsKey(c, 'h'))
+	ck.Require().True(c.questions.showHistory, "the history is up")
+
+	runQuestionsCmd(c, questionsKey(c, 'A'))
+	ck.Eq(questionsIdle, c.questions.step, "a final question cannot accept a group")
+	ck.StrContains(c.questions.notice, "only an open question can be accepted")
+
+	c2 := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Turn = "asker"
+		q.GroupId = "g_01"
+		q.Recommended = "b"
+	}))
+	c2.client = &questionsTestClient{}
+	runQuestionsCmd(c2, questionsKey(c2, 'A'))
+	ck.Eq(questionsIdle, c2.questions.step, "the asker's move is not the operator's to accept")
+	ck.StrContains(c2.questions.notice, "asker's move")
+}
+
+// ── rendering ────────────────────────────────────────────────────────────────
+
+// The question view shows the whole record: numbered options with their
+// details expanded, the recommendation and reason, Other, and the thread.
+func TestQuestionViewShowsTheRecordAndItsThread(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 3, 7, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Reason = "the template is the only blocker"
+		q.Options = []*rafikiv1.QuestionOption{
+			{Key: "a", Label: "drop it", Detail: "removes the template condition"},
+			{Key: "b", Label: "keep it"},
+		}
+		q.Events = []*rafikiv1.QuestionEvent{
+			{Seq: 2, Kind: "reply", AuthorKind: "asker", Author: "c_12", Text: "it fails on found volumes"},
+			{Seq: 1, Kind: "create", AuthorKind: "asker", Author: "c_12", Rev: 1},
+		}
+	})
+	c := questionsOverlayCockpit(t, q)
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 80})
+	openQuestionView(t, c)
+
+	screen := ansi.Strip(c.View().Content)
+	ck.StrContains(screen, "title of q_01")
+	ck.StrContains(screen, "1. drop it", "options are numbered in the agent's order")
+	ck.StrContains(screen, "2. keep it (recommended)", "the recommendation is marked")
+	ck.StrContains(screen, "removes the template condition", "option detail is shown without expanding")
+	ck.StrContains(screen, "the template is the only blocker", "the reason is shown")
+	ck.StrContains(screen, "0. Other (your own answer)", "Other is the final numbered row")
+	ck.StrContains(screen, "it fails on found volumes", "the thread is shown")
+	ck.True(strings.Index(screen, "agent › asked (rev 1)") < strings.Index(screen, "agent › it fails on found volumes"),
+		"the thread is in seq order, whatever order it arrived in")
+}
+
+// Each event kind renders as the conversation line the design names.
+func TestQuestionConversationRendersEachEventKind(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 2, 1, func(q *rafikiv1.Question) {
+		q.Events = []*rafikiv1.QuestionEvent{
+			{Seq: 1, Kind: "create", AuthorKind: "asker", Rev: 1},
+			{Seq: 2, Kind: "reply", AuthorKind: "operator", Text: "first note"},
+			{Seq: 3, Kind: "reply", AuthorKind: "asker", Text: "second note"},
+			{Seq: 4, Kind: "edit", AuthorKind: "asker", Rev: 2},
+			{Seq: 5, Kind: "withdraw", AuthorKind: "asker", Rev: 2},
+			{Seq: 6, Kind: "withdraw", AuthorKind: "operator", Rev: 2},
+			{Seq: 7, Kind: "answer", AuthorKind: "operator", Text: "done", Rev: 2},
+		}
+	})
+	c := questionsOverlayCockpit(t, q)
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 80})
+	openQuestionView(t, c)
+
+	screen := ansi.Strip(c.View().Content)
+	for _, want := range []string{
+		"agent › asked (rev 1)",
+		"you › first note",
+		"agent › second note",
+		"· agent updated the question (rev 2)",
+		"· agent withdrew the question",
+		"· you dismissed the question",
+		"· answered: done",
+	} {
+		ck.StrContains(screen, want)
+	}
+}
+
+// ── free text and refusals the clients own ───────────────────────────────────
+
+func TestQuestionFreeTextAnswerSendsAnEmptyKeyAtTheFrozenRev(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	questionsType(c, "yes, send it to the metad volume")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.answers, 1, "the first ⏎ sends; there is no confirm step")
+	ck.Eq("", client.answers[0].GetKey(), "a free-text answer names no key")
+	ck.Eq("yes, send it to the metad volume", client.answers[0].GetText(), "the typed text")
+	ck.Eq(int64(1), client.answers[0].GetRev(), "at the frozen rev")
+	ck.Eq("q_01", client.answers[0].GetId(), "for the selected question")
+}
+
+func TestQuestionReplyIsRefusedOnAnAskerClosedQuestion(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) { q.AskerClosed = true })
+	c := questionsOverlayCockpit(t, q)
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, 'r'))
+	ck.Eq(questionsIdle, c.questions.step, "no reply box for a dead asker")
+	ck.StrContains(c.questions.notice, "delivered to nobody")
+
+	// Dismiss still works: the record keeps the decision.
+	runQuestionsCmd(c, questionsKey(c, 'D'))
+	ck.Require().Len(client.withdrawals, 1, "dismiss stays available")
+	ck.Len(c.questions.view.open, 0, "the question left the open view")
 }
 
 // ── seq ordering and reconnect ───────────────────────────────────────────────
@@ -568,37 +925,7 @@ func TestStatusLineCountsOpenOperatorTurnQuestions(t *testing.T) {
 	ck.NotStrContains(ansi.Strip(c.View().Content), "question · ^Q", "nothing is drawn at zero")
 }
 
-// ── the overlay's record view ────────────────────────────────────────────────
-
-func TestQuestionDetailShowsTheRecordAndItsThread(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	q := questionRowFor("q_01", "work", 3, 7, func(q *rafikiv1.Question) {
-		q.Recommended = "b"
-		q.Reason = "the template is the only blocker"
-		q.Options = []*rafikiv1.QuestionOption{
-			{Key: "a", Label: "drop it", Detail: "removes the template condition"},
-			{Key: "b", Label: "keep it"},
-		}
-		q.Events = []*rafikiv1.QuestionEvent{
-			{Seq: 2, Kind: "reply", AuthorKind: "asker", Author: "c_12", Text: "it fails on found volumes"},
-			{Seq: 1, Kind: "create", AuthorKind: "asker", Author: "c_12"},
-		}
-	})
-	c := questionsOverlayCockpit(t, q)
-
-	before := ansi.Strip(c.View().Content)
-	ck.StrContains(before, "title of q_01")
-	ck.StrContains(before, "b  keep it", "options show key and label")
-	ck.StrContains(before, "Recommended: b keep it")
-	ck.StrContains(before, "the template is the only blocker", "the reason is shown")
-	ck.NotStrContains(before, "removes the template condition", "option detail starts collapsed")
-	ck.StrContains(before, "it fails on found volumes", "the thread is shown")
-	ck.True(strings.Index(before, "1 create") < strings.Index(before, "2 reply"),
-		"the thread is in seq order, whatever order it arrived in")
-
-	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	ck.StrContains(ansi.Strip(c.View().Content), "removes the template condition", "⏎ expands the option detail")
-}
+// ── answered history ─────────────────────────────────────────────────────────
 
 func TestQuestionHistoryTogglesAndPages(t *testing.T) {
 	ck := assert.NewCollecting(t)
@@ -624,104 +951,6 @@ func TestQuestionHistoryTogglesAndPages(t *testing.T) {
 	runQuestionsCmd(c, questionsKey(c, 'h'))
 	ck.False(c.questions.showHistory, "h toggles back")
 	ck.StrContains(ansi.Strip(c.View().Content), "title of q_01", "the open view is back")
-}
-
-// A reply's response is a record the client asked for, and a watch change that
-// landed while the call was in flight is newer: the response must not overwrite
-// it, or the overlay shows older text and freezes an older revision.
-func TestReplyResponseCannotOverwriteANewerWatchChange(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
-	client := &questionsTestClient{reply: &rafikiv1.Question{
-		Id: "q_01", Rev: 1, Seq: 9, State: "open", Turn: "asker", Title: "the older copy",
-	}}
-	c.client = client
-
-	runQuestionsCmd(c, questionsKey(c, 'r'))
-	questionsType(c, "a reply")
-	send := questionsSpecial(c, tea.KeyEnter)
-	ck.Require().NotNil(send, "the reply is on its way")
-
-	// The asker edits while the call is in flight.
-	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 12, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 3, 12, func(q *rafikiv1.Question) {
-		q.Title = "the newer copy"
-	})}})
-
-	runQuestionsCmd(c, send)
-	held := c.questionView.get("q_01")
-	ck.Require().NotNil(held)
-	ck.Eq(int64(3), held.GetRev(), "the newer record survives the older response")
-	ck.Eq("the newer copy", held.GetTitle(), "and so does its text")
-	ck.StrContains(ansi.Strip(c.View().Content), "the newer copy", "the pane shows the newest text")
-}
-
-// A stale refusal keeps the WHOLE draft: the picked option key is offered again
-// as the starting selection, not silently reset to the recommendation.
-func TestStaleAnswerRefusalKeepsThePickedOptionKey(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
-		q.Recommended = "b"
-		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
-	})
-	c := questionsOverlayCockpit(t, q)
-	client := &questionsTestClient{answerErr: connect.NewError(connect.CodeFailedPrecondition, errors.New("question changed"))}
-	c.client = client
-
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	ck.Eq(questionsPicking, c.questions.step)
-	runQuestionsCmd(c, questionsKey(c, 'a')) // pick the option that is NOT recommended
-	questionsType(c, "and some words")
-	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-	ck.Len(client.answers, 1, "one attempt")
-
-	ck.Eq(questionsIdle, c.questions.step, "the stale refusal drops to navigation")
-	ck.Eq("a", c.questions.drafts["q_01"].key, "the picked key is kept")
-	ck.Eq("and some words", c.questions.drafts["q_01"].text, "and so is the text")
-
-	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 7, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 7, func(q *rafikiv1.Question) {
-		q.Recommended = "b"
-		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
-	})}})
-	runQuestionsCmd(c, questionsKey(c, 'a'))
-	ck.Eq(questionsPicking, c.questions.step)
-	ck.Eq("a", c.questions.draft.key, "the kept key comes back")
-	ck.Eq(0, c.questions.draft.option, "and it is the starting selection, not the recommendation")
-	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
-	ck.Eq("and some words", c.questions.input.Value(), "the text comes back too")
-	ck.Eq(int64(2), c.questions.draft.rev, "against the revision now held")
-}
-
-// A group accept needs an OPEN question that is the operator's turn: a final
-// question has no decision left, and an asker-turn one is not the operator's to
-// answer yet.
-func TestGroupAcceptNeedsAnOpenOperatorTurnQuestion(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	c := questionsOverlayCockpit(t)
-	c.client = &questionsTestClient{}
-	c.questions.history = []*rafikiv1.Question{questionRowFor("q_10", "work", 1, 1, func(q *rafikiv1.Question) {
-		q.State = "answered"
-		q.GroupId = "g_01"
-		q.Recommended = "b"
-		q.Options = []*rafikiv1.QuestionOption{{Key: "b", Label: "keep it"}}
-	})}
-	c.questions.historyLoaded = true
-	runQuestionsCmd(c, questionsKey(c, 'h'))
-	ck.Require().True(c.questions.showHistory, "the history is up")
-
-	runQuestionsCmd(c, questionsKey(c, 'A'))
-	ck.Eq(questionsIdle, c.questions.step, "a final question cannot accept a group")
-	ck.StrContains(c.questions.notice, "only an open question can be accepted")
-
-	c2 := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
-		q.Turn = "asker"
-		q.GroupId = "g_01"
-		q.Recommended = "b"
-	}))
-	c2.client = &questionsTestClient{}
-	runQuestionsCmd(c2, questionsKey(c2, 'A'))
-	ck.Eq(questionsIdle, c2.questions.step, "the asker's move is not the operator's to accept")
-	ck.StrContains(c2.questions.notice, "asker's move")
 }
 
 // ── the feed's lifetime ──────────────────────────────────────────────────────
@@ -845,37 +1074,4 @@ func TestCloneDoesNotWarnAboutTheSourcesQuestions(t *testing.T) {
 
 	_, _ = c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	ck.Nil(c.questionsAsk, "a clone closes nothing")
-}
-
-// ── refusals the clients own ─────────────────────────────────────────────────
-
-func TestReplyIsRefusedOnAnAskerClosedQuestion(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) { q.AskerClosed = true })
-	c := questionsOverlayCockpit(t, q)
-	c.client = &questionsTestClient{}
-
-	runQuestionsCmd(c, questionsKey(c, 'r'))
-	ck.Eq(questionsIdle, c.questions.step, "no reply box for a dead asker")
-	ck.StrContains(c.questions.notice, "delivered to nobody")
-
-	// Answer and withdraw still work: the record keeps the decision.
-	runQuestionsCmd(c, questionsKey(c, 'w'))
-	ck.Eq(questionsConfirming, c.questions.step, "withdraw stays available")
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-	ck.Require().Len(c.questions.view.open, 0, "the question left the open view")
-}
-
-func TestWithdrawSendsTheFrozenRevision(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 4, 1))
-	client := &questionsTestClient{}
-	c.client = client
-
-	runQuestionsCmd(c, questionsKey(c, 'w'))
-	ck.Eq(questionsConfirming, c.questions.step, "w asks first")
-	runQuestionsCmd(c, questionsKey(c, 'y'))
-	ck.Require().Len(client.withdrawals, 1)
-	ck.Eq("q_01", client.withdrawals[0].GetId())
-	ck.Eq(int64(4), client.withdrawals[0].GetExpectRev())
 }

@@ -21,9 +21,12 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 )
 
-// The questions overlay (^Q) is the operator's inbox of asker questions: a
-// left column of open questions grouped by ledger and a right column showing
-// the selected record whole, with its thread.
+// The questions overlay (^Q) is the operator's inbox of asker questions. The
+// list view groups the open questions by ledger and previews the selected one;
+// Enter opens the question view, which is the record full width: title, body,
+// the options numbered in the agent's order with their details shown, the
+// Other row, and the thread below. The option list carries a drawn cursor, and
+// answering is one keystroke: nothing is confirmed.
 //
 // The held state and the drawn overlay are separate on purpose. The
 // WatchQuestions feed lives as long as the cockpit, because the status line
@@ -195,16 +198,35 @@ func (a questionAction) String() string {
 	return [...]string{"reply", "answer", "withdraw", "group"}[a]
 }
 
-// questionsStep is where the active draft is in its flow. Typing and picking
-// own every key except the ones named here, which is what "shortcuts are
-// inactive while typing" means.
+// questionsStep is whether an input owns the keys. Typing owns every key
+// except the two that end it, which is what "shortcuts are inactive while
+// typing" means.
 type questionsStep int
 
 const (
 	questionsIdle questionsStep = iota
 	questionsTyping
-	questionsPicking
-	questionsConfirming
+)
+
+// questionsMode is which of the overlay's two screens is drawn: the grouped
+// list, or one question full width.
+type questionsMode int
+
+const (
+	questionsModeList questionsMode = iota
+	questionsModeQuestion
+)
+
+// questionInput names the input a typing step belongs to, because Enter means
+// something different for each: a reply appends, a comment answers with its
+// option, Other is the answer itself.
+type questionInput int
+
+const (
+	questionNoInput questionInput = iota
+	questionCommentInput
+	questionOtherInput
+	questionReplyInput
 )
 
 // questionDraft is the payload an answer, reply, withdrawal or group accept
@@ -217,13 +239,17 @@ type questionDraft struct {
 	group  string
 	key    string
 	text   string
-	// items is the group accept's frozen list and previews is the exact
-	// rendering shown for it, one per item, so the preview cannot drift from
-	// what is sent.
-	items    []*rafikiv1.QuestionRev
-	previews []string
-	// option is the option cursor while a key is being picked.
-	option int
+	input  questionInput
+	// items is the group accept's frozen list.
+	items []*rafikiv1.QuestionRev
+
+	// The rest is what a stale refusal keeps per question, so reopening costs
+	// the operator nothing they typed or selected.
+	cursorSet   bool
+	cursorKey   string
+	commentText string
+	otherText   string
+	replyText   string
 }
 
 type questionRow struct {
@@ -235,14 +261,17 @@ type questionRow struct {
 type questionsOverlay struct {
 	view *questionsView
 
-	rows      []questionRow
-	cursor    int
-	top       int
+	mode   questionsMode
+	openID string
+
+	rows   []questionRow
+	cursor int
+	top    int
+	// detailTop scrolls the question view and the list preview.
 	detailTop int
-	// expanded holds the questions whose option details are open. Enter is a
-	// toggle per question, so reading one option's detail does not hide the
-	// rest of the record.
-	expanded map[string]bool
+	// optionCursor is the drawn cursor over the option list: 0..len(options)-1
+	// name the options, len(options) is the Other row.
+	optionCursor int
 
 	showHistory   bool
 	history       []*rafikiv1.Question
@@ -256,7 +285,8 @@ type questionsOverlay struct {
 	input textinput.Model
 	// drafts keeps the payload of a cancelled or stale draft per question, so a
 	// refusal costs the operator a keystroke and not what they wrote: the
-	// picked option key and the typed text both come back, at a fresh revision.
+	// option under the cursor, the comment, the Other text and the reply all
+	// come back, at a fresh revision.
 	drafts map[string]questionDraft
 	notice string
 	busy   bool
@@ -268,14 +298,13 @@ func newQuestionsOverlay(v *questionsView) *questionsOverlay {
 	in.CharLimit = 8192
 	in.Focus()
 	return &questionsOverlay{
-		view:     v,
-		expanded: map[string]bool{},
-		drafts:   map[string]questionDraft{},
-		input:    in,
+		view:   v,
+		drafts: map[string]questionDraft{},
+		input:  in,
 	}
 }
 
-// current is the selected question as it NOW stands. The row is only a
+// current is the selected list question as it NOW stands. The row is only a
 // handle: a watch change replaces the record, and the reader must see the
 // newest text (and freeze the newest revision) rather than the copy the list
 // was built from. A history row is final and never in the open view, so it
@@ -294,6 +323,31 @@ func (o *questionsOverlay) current() *rafikiv1.Question {
 	return q
 }
 
+// viewed is the question the question view draws, as it now stands.
+func (o *questionsOverlay) viewed() *rafikiv1.Question {
+	if o.openID == "" {
+		return nil
+	}
+	if held := o.view.get(o.openID); held != nil {
+		return held
+	}
+	for _, row := range o.rows {
+		if row.q != nil && row.q.GetId() == o.openID {
+			return row.q
+		}
+	}
+	return nil
+}
+
+// activeQuestion is the question a verb acts on: the one open in the question
+// view, or the list selection.
+func (o *questionsOverlay) activeQuestion() *rafikiv1.Question {
+	if o.mode == questionsModeQuestion {
+		return o.viewed()
+	}
+	return o.current()
+}
+
 // source is the list the left column draws: the held open questions, or the
 // answered history when it is toggled on.
 func (o *questionsOverlay) source() []*rafikiv1.Question {
@@ -303,12 +357,25 @@ func (o *questionsOverlay) source() []*rafikiv1.Question {
 	return o.view.sorted()
 }
 
+// rowIndex finds the question's row, or -1.
+func (o *questionsOverlay) rowIndex(id string) int {
+	for i, row := range o.rows {
+		if row.q != nil && row.q.GetId() == id {
+			return i
+		}
+	}
+	return -1
+}
+
 // rebuild recomputes the row list from the source, grouping by ledger and
 // keeping the cursor on the question it was on whenever that question is
-// still there.
+// still there. In the question view the open question wins, and a question
+// that left the view drops back to the list rather than drawing a ghost.
 func (o *questionsOverlay) rebuild() {
 	prev := ""
-	if q := o.current(); q != nil {
+	if o.mode == questionsModeQuestion && o.openID != "" {
+		prev = o.openID
+	} else if q := o.current(); q != nil {
 		prev = q.GetId()
 	}
 	groups := map[string][]*rafikiv1.Question{}
@@ -340,6 +407,15 @@ func (o *questionsOverlay) rebuild() {
 	}
 	if o.cursor >= len(o.rows) || o.rows[o.cursor].header {
 		o.selectFirst()
+	}
+	if o.mode == questionsModeQuestion {
+		if i := o.rowIndex(o.openID); i >= 0 {
+			o.cursor = i
+		} else {
+			o.mode = questionsModeList
+			o.openID = ""
+			o.selectFirst()
+		}
 	}
 }
 
@@ -632,12 +708,24 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 		if connect.CodeOf(m.err) == connect.CodeFailedPrecondition {
 			// The question changed under the frozen revision. Never retry:
 			// the operator has to read the new text first. The whole draft is
-			// kept, so reopening it does not cost them the words or the option
-			// they picked.
+			// kept, so reopening it does not cost them the words, the option
+			// they picked or where the cursor was.
+			frozen := o.draft
 			o.keepDraft()
 			o.draft = nil
 			o.step = questionsIdle
-			o.notice = "this question changed; read it again"
+			if q := o.activeQuestion(); q != nil {
+				if o.mode == questionsModeQuestion {
+					o.resetOptionCursor(q)
+				}
+				rev := int64(0)
+				if frozen != nil {
+					rev = frozen.rev
+				}
+				o.notice = fmt.Sprintf("question changed (rev %d → %d)", rev, q.GetRev())
+			} else {
+				o.notice = "question changed"
+			}
 			return nil
 		}
 		o.notice = m.action.String() + " failed: " + trimRPCError(m.err)
@@ -647,14 +735,21 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 	delete(o.drafts, m.id)
 	o.draft = nil
 	o.step = questionsIdle
+	o.input.SetValue("")
 	o.notice = ""
+	// The next operator-turn question in list order, computed before this one
+	// leaves the view so "next" means the one after it.
+	var next string
+	if m.action == questionAnswer {
+		next = o.nextOperatorAfter(m.id)
+	}
 	switch m.action {
 	case questionReply:
 		// A reply is append-only and changes neither the decision nor a turn,
-		// so the question stays in the open view. The returned record is folded
-		// under the same seq rule as the stream: a watch change that arrived
-		// while this call was in flight is newer, and must not be overwritten
-		// by the older copy the response carries.
+		// so the question stays in the open view and the view stays open. The
+		// returned record is folded under the same seq rule as the stream: a
+		// watch change that arrived while this call was in flight is newer,
+		// and must not be overwritten by the older copy the response carries.
 		o.view.fold(m.q)
 		o.notice = "replied to " + m.id
 	case questionAnswer:
@@ -662,12 +757,12 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 		o.notice = "answered " + m.id
 	case questionWithdraw:
 		o.view.remove(m.id)
-		o.notice = "withdrew " + m.id
+		o.notice = "dismissed " + m.id
 	case questionGroup:
 		for _, id := range answered {
 			o.view.remove(id)
 		}
-		o.notice = fmt.Sprintf("answered %d questions in the group", m.answered)
+		o.notice = fmt.Sprintf("answered %d questions in the round", m.answered)
 	}
 	if o.showHistory {
 		// The answered set just changed, and the page is a snapshot: refetch
@@ -678,7 +773,38 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 		o.history = nil
 	}
 	o.rebuild()
+	if m.action == questionAnswer {
+		if next != "" {
+			if q := o.view.get(next); q != nil {
+				o.openQuestion(q)
+				return nil
+			}
+		}
+		o.mode = questionsModeList
+		o.openID = ""
+		o.detailTop = 0
+		o.rebuild()
+	}
 	return nil
+}
+
+// nextOperatorAfter names the next open operator-turn question after id in the
+// list order, or "" when none follows. It is read before id leaves the view.
+func (o *questionsOverlay) nextOperatorAfter(id string) string {
+	qs := o.view.sorted()
+	start := -1
+	for i, q := range qs {
+		if q.GetId() == id {
+			start = i
+			break
+		}
+	}
+	for i := start + 1; i < len(qs); i++ {
+		if qs[i].GetTurn() == "operator" {
+			return qs[i].GetId()
+		}
+	}
+	return ""
 }
 
 // itemIDs names every question a frozen group list will answer, so the local
@@ -694,15 +820,31 @@ func (d *questionDraft) itemIDs() []string {
 	return out
 }
 
-// keepDraft stores the payload under the question it was built for. A
-// withdrawal and a group accept carry nothing the operator typed, so only the
-// reply and answer drafts are kept.
+// keepDraft stores what a cancelled or stale draft had, under the question it
+// was built for. A withdrawal and a group accept carry nothing the operator
+// typed, so only the reply and answer drafts are kept.
 func (o *questionsOverlay) keepDraft() {
 	d := o.draft
-	if d == nil || d.id == "" || (d.action != questionReply && d.action != questionAnswer) {
+	if d == nil || d.id == "" {
 		return
 	}
-	o.drafts[d.id] = *d
+	kept := o.drafts[d.id]
+	switch d.action {
+	case questionReply:
+		kept.replyText = d.text
+	case questionAnswer:
+		kept.cursorSet = true
+		kept.cursorKey = d.key
+		switch d.input {
+		case questionOtherInput:
+			kept.otherText = d.text
+		case questionCommentInput:
+			kept.commentText = d.text
+		}
+	default:
+		return
+	}
+	o.drafts[d.id] = kept
 }
 
 // ── keys ─────────────────────────────────────────────────────────────────────
@@ -737,17 +879,22 @@ func (c *Cockpit) handleQuestionsKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	}
-	switch o.step {
-	case questionsTyping:
+	if o.step == questionsTyping {
 		return c.handleQuestionTyping(msg)
-	case questionsPicking:
-		return c.handleQuestionPick(msg)
-	case questionsConfirming:
-		return c.handleQuestionConfirm(msg)
 	}
 	if key.Matches(msg, c.keys.QuestionsToggle) {
 		return c.closeQuestions()
 	}
+	if o.mode == questionsModeQuestion {
+		return c.handleQuestionViewKey(msg)
+	}
+	return c.handleQuestionListKey(msg)
+}
+
+// handleQuestionListKey is the grouped list: j/k move, Enter opens the question
+// view, a digit acts on the selected question.
+func (c *Cockpit) handleQuestionListKey(msg tea.KeyPressMsg) tea.Cmd {
+	o := c.questions
 	switch msg.String() {
 	case "esc":
 		return c.closeQuestions()
@@ -756,6 +903,43 @@ func (c *Cockpit) handleQuestionsKey(msg tea.KeyPressMsg) tea.Cmd {
 		return c.maybePageHistory()
 	case "k", "up":
 		o.move(-1)
+	case "enter":
+		if q := o.current(); q != nil {
+			o.openQuestion(q)
+		}
+	case "h":
+		return c.toggleQuestionHistory()
+	case "A":
+		return c.acceptGroup()
+	default:
+		return c.handleQuestionDigit(msg)
+	}
+	return nil
+}
+
+// handleQuestionViewKey is one question full width: the option cursor moves,
+// Enter answers, digits answer by number, c comments, r replies, D dismisses.
+func (c *Cockpit) handleQuestionViewKey(msg tea.KeyPressMsg) tea.Cmd {
+	o := c.questions
+	q := o.viewed()
+	if q == nil {
+		o.mode = questionsModeList
+		o.openID = ""
+		o.rebuild()
+		return nil
+	}
+	opts := q.GetOptions()
+	switch k := msg.String(); k {
+	case "esc":
+		o.mode = questionsModeList
+		o.openID = ""
+		o.detailTop = 0
+		o.notice = ""
+		o.rebuild()
+	case "j", "down":
+		o.moveOption(1)
+	case "k", "up":
+		o.moveOption(-1)
 	case "pgdown":
 		o.detailTop += max(1, c.height-6)
 	case "pgup":
@@ -765,45 +949,199 @@ func (c *Cockpit) handleQuestionsKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "end":
 		o.detailTop = 1 << 20
 	case "enter":
-		if q := o.current(); q != nil {
-			o.expanded[q.GetId()] = !o.expanded[q.GetId()]
+		if o.optionCursor < len(opts) {
+			return c.answerOption(q, o.optionCursor)
 		}
-	case "h":
-		return c.toggleQuestionHistory()
-	case "r":
-		o.startReply()
-	case "a":
-		o.startAnswer()
-	case "w":
-		o.startWithdraw()
+		c.openOtherInput(q)
+	case "0":
+		c.openOtherInput(q)
+	case "c":
+		if o.optionCursor < len(opts) {
+			c.openCommentInput(q, o.optionCursor)
+		}
+	case "r", "shift+enter":
+		c.startReply(q)
 	case "A":
-		o.startGroup()
+		return c.acceptGroup()
+	case "D":
+		return c.dismissQuestion(q)
+	default:
+		if len(k) == 1 && k[0] >= '1' && k[0] <= '9' {
+			return c.answerOption(q, int(k[0]-'1'))
+		}
 	}
 	return nil
 }
 
-func (c *Cockpit) toggleQuestionHistory() tea.Cmd {
+// handleQuestionDigit answers the list's selected question by number: 1..9 pick
+// an option, 0 opens Other.
+func (c *Cockpit) handleQuestionDigit(msg tea.KeyPressMsg) tea.Cmd {
+	s := msg.String()
+	if len(s) != 1 || s[0] < '0' || s[0] > '9' {
+		return nil
+	}
 	o := c.questions
-	o.notice = ""
-	o.showHistory = !o.showHistory
-	if !o.showHistory {
-		o.rebuild()
+	q := o.current()
+	if q == nil {
 		return nil
 	}
-	if o.historyLoaded || o.historyBusy {
-		o.rebuild()
+	if s == "0" {
+		o.openQuestion(q)
+		c.openOtherInput(q)
 		return nil
 	}
-	o.historyBusy = true
-	// The list switches to the (still empty) answered set now, so it reads
-	// "loading" rather than leaving the open questions under a history header.
-	o.rebuild()
-	return c.questionsHistoryCmd(o, "", false)
+	return c.answerOption(q, int(s[0]-'1'))
 }
 
-// handleQuestionTyping routes keys while a reply or answer text is being
-// typed. Shortcuts are inactive here: every key belongs to the input except
-// the two that end it.
+// answerOption sends an answer naming the option at index, with no comment.
+func (c *Cockpit) answerOption(q *rafikiv1.Question, index int) tea.Cmd {
+	o := c.questions
+	opts := q.GetOptions()
+	if index < 0 || index >= len(opts) {
+		return nil
+	}
+	if q.GetState() != "open" {
+		o.notice = "this question is final; only a reply can still be added"
+		return nil
+	}
+	d := &questionDraft{
+		action: questionAnswer, id: q.GetId(), rev: q.GetRev(), key: opts[index].GetKey(),
+		input: questionNoInput, cursorSet: true, cursorKey: opts[index].GetKey(),
+	}
+	o.draft = d
+	o.notice = ""
+	o.busy = true
+	return c.questionSendCmd(o, *d)
+}
+
+// openOtherInput focuses the Other text area. Its text is required and IS the
+// answer, sent with no key.
+func (c *Cockpit) openOtherInput(q *rafikiv1.Question) {
+	o := c.questions
+	if q.GetState() != "open" {
+		o.notice = "this question is final; only a reply can still be added"
+		return
+	}
+	kept := o.drafts[q.GetId()]
+	o.draft = &questionDraft{
+		action: questionAnswer, id: q.GetId(), rev: q.GetRev(), text: kept.otherText,
+		input: questionOtherInput, cursorSet: true, cursorKey: "",
+	}
+	o.step = questionsTyping
+	o.optionCursor = len(q.GetOptions())
+	o.input.Placeholder = "your answer"
+	o.input.SetValue(o.draft.text)
+	o.input.Focus()
+	o.notice = ""
+}
+
+// openCommentInput focuses the one-line comment for the option at index. Its
+// Enter answers with that option and the comment.
+func (c *Cockpit) openCommentInput(q *rafikiv1.Question, index int) {
+	o := c.questions
+	opts := q.GetOptions()
+	if index < 0 || index >= len(opts) {
+		return
+	}
+	if q.GetState() != "open" {
+		o.notice = "this question is final; only a reply can still be added"
+		return
+	}
+	kept := o.drafts[q.GetId()]
+	o.draft = &questionDraft{
+		action: questionAnswer, id: q.GetId(), rev: q.GetRev(), key: opts[index].GetKey(),
+		text: kept.commentText, input: questionCommentInput,
+	}
+	o.step = questionsTyping
+	o.optionCursor = index
+	o.input.Placeholder = "comment"
+	o.input.SetValue(o.draft.text)
+	o.input.Focus()
+	o.notice = ""
+}
+
+// startReply opens the reply composer, keeping the view where it is.
+func (c *Cockpit) startReply(q *rafikiv1.Question) {
+	o := c.questions
+	if q == nil {
+		return
+	}
+	if q.GetAskerClosed() {
+		// The store accepts it, but it is delivered to nobody; the design's
+		// "cannot reply" lives in the clients.
+		o.notice = "the asker is closed; a reply would be delivered to nobody"
+		return
+	}
+	kept := o.drafts[q.GetId()]
+	o.draft = &questionDraft{
+		action: questionReply, id: q.GetId(), rev: q.GetRev(), text: kept.replyText,
+		input: questionReplyInput,
+	}
+	o.step = questionsTyping
+	o.input.Placeholder = "reply"
+	o.input.SetValue(o.draft.text)
+	o.input.Focus()
+	o.notice = ""
+}
+
+// dismissQuestion is the operator's withdrawal: WithdrawQuestion at the shown
+// revision, sent without confirmation.
+func (c *Cockpit) dismissQuestion(q *rafikiv1.Question) tea.Cmd {
+	o := c.questions
+	if q == nil {
+		return nil
+	}
+	if q.GetState() != "open" {
+		o.notice = "only an open question can be dismissed"
+		return nil
+	}
+	d := &questionDraft{action: questionWithdraw, id: q.GetId(), rev: q.GetRev()}
+	o.draft = d
+	o.notice = ""
+	o.busy = true
+	return c.questionSendCmd(o, *d)
+}
+
+// acceptGroup freezes the group accept: exactly the open operator-turn
+// questions in the selected question's group that carry a recommendation, at
+// the revisions held right now. It sends immediately.
+func (c *Cockpit) acceptGroup() tea.Cmd {
+	o := c.questions
+	q := o.activeQuestion()
+	if q == nil {
+		return nil
+	}
+	if q.GetState() != "open" {
+		o.notice = "only an open question can be accepted"
+		return nil
+	}
+	if q.GetTurn() != "operator" {
+		o.notice = "this question is the asker's move; there is nothing to accept"
+		return nil
+	}
+	group := q.GetGroupId()
+	if group == "" {
+		o.notice = "this question is not part of a group"
+		return nil
+	}
+	var items []*rafikiv1.QuestionRev
+	for _, g := range o.view.groupQuestions(group) {
+		items = append(items, &rafikiv1.QuestionRev{Id: g.GetId(), Rev: g.GetRev()})
+	}
+	if len(items) == 0 {
+		o.notice = "no question in this group has a recommendation"
+		return nil
+	}
+	d := &questionDraft{action: questionGroup, group: group, items: items}
+	o.draft = d
+	o.notice = ""
+	o.busy = true
+	return c.questionSendCmd(o, *d)
+}
+
+// handleQuestionTyping routes keys while a comment, Other answer or reply is
+// being typed. Shortcuts are inactive here: every key belongs to the input
+// except the two that end it.
 func (c *Cockpit) handleQuestionTyping(msg tea.KeyPressMsg) tea.Cmd {
 	o := c.questions
 	switch msg.String() {
@@ -820,206 +1158,112 @@ func (c *Cockpit) handleQuestionTyping(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		d.text = o.input.Value()
-		switch d.action {
-		case questionReply:
+		switch d.input {
+		case questionReplyInput:
 			if strings.TrimSpace(d.text) == "" {
 				o.notice = "a reply needs some text"
 				return nil
 			}
 			o.busy = true
 			return c.questionSendCmd(o, *d)
-		case questionAnswer:
-			if d.key == "" && strings.TrimSpace(d.text) == "" {
-				o.notice = "an answer needs a key or some text"
+		case questionOtherInput:
+			if strings.TrimSpace(d.text) == "" {
+				o.notice = "type your answer"
 				return nil
 			}
-			// The frozen payload is shown for confirmation; y is what sends.
-			o.step = questionsConfirming
-			return nil
+			o.busy = true
+			return c.questionSendCmd(o, *d)
+		case questionCommentInput:
+			// A comment is optional; Enter answers with the option either way.
+			o.busy = true
+			return c.questionSendCmd(o, *d)
 		}
 		return nil
 	}
 	var cmd tea.Cmd
 	o.input, cmd = o.input.Update(msg)
-	// The payload line tracks the text as it is typed; only id, rev and the
-	// chosen key are frozen.
 	if o.draft != nil {
 		o.draft.text = o.input.Value()
 	}
 	return cmd
 }
 
-func (c *Cockpit) handleQuestionPick(msg tea.KeyPressMsg) tea.Cmd {
+func (c *Cockpit) toggleQuestionHistory() tea.Cmd {
 	o := c.questions
-	d := o.draft
-	if d == nil {
-		o.step = questionsIdle
+	o.notice = ""
+	o.showHistory = !o.showHistory
+	if !o.showHistory {
+		o.mode = questionsModeList
+		o.openID = ""
+		o.detailTop = 0
+		o.rebuild()
 		return nil
 	}
-	q := o.view.get(d.id)
-	if q == nil {
-		o.step = questionsIdle
+	if o.historyLoaded || o.historyBusy {
+		o.rebuild()
 		return nil
+	}
+	o.historyBusy = true
+	// The list switches to the (still empty) answered set now, so it reads
+	// "loading" rather than leaving the open questions under a history header.
+	o.rebuild()
+	return c.questionsHistoryCmd(o, "", false)
+}
+
+// openQuestion switches to the full-width question view on q, putting the
+// option cursor where the operator left it (or on the recommendation).
+func (o *questionsOverlay) openQuestion(q *rafikiv1.Question) {
+	if q == nil {
+		return
+	}
+	o.mode = questionsModeQuestion
+	o.openID = q.GetId()
+	o.detailTop = 0
+	o.notice = ""
+	o.rebuild()
+	o.resetOptionCursor(o.viewed())
+}
+
+// resetOptionCursor puts the option cursor on the kept option key, else on the
+// recommended option, else on the first option (the Other row when there are
+// no options).
+func (o *questionsOverlay) resetOptionCursor(q *rafikiv1.Question) {
+	if q == nil {
+		o.optionCursor = 0
+		return
 	}
 	opts := q.GetOptions()
-	switch k := msg.String(); k {
-	case "esc":
-		o.draft = nil
-		o.step = questionsIdle
-	case "j", "down":
-		d.option = min(d.option+1, len(opts)-1)
-	case "k", "up":
-		d.option = max(d.option-1, 0)
-	case "enter":
-		if d.option >= 0 && d.option < len(opts) {
-			o.pickQuestionKey(opts[d.option].GetKey())
-		}
-	default:
-		// Pressing the option's own key is the fast path.
-		for _, opt := range opts {
-			if k == opt.GetKey() {
-				o.pickQuestionKey(k)
-				break
-			}
-		}
-	}
-	return nil
-}
-
-// pickQuestionKey freezes the chosen option and moves to the optional text.
-func (o *questionsOverlay) pickQuestionKey(key string) {
-	o.draft.key = key
-	o.step = questionsTyping
-	o.input.Placeholder = "answer text (optional; ⏎ for the payload)"
-	o.input.SetValue(o.draft.text)
-	o.input.Focus()
-}
-
-func (c *Cockpit) handleQuestionConfirm(msg tea.KeyPressMsg) tea.Cmd {
-	o := c.questions
-	d := o.draft
-	if d == nil {
-		o.step = questionsIdle
-		return nil
-	}
-	switch msg.String() {
-	case "y":
-		o.busy = true
-		return c.questionSendCmd(o, *d)
-	case "n", "esc":
-		// Backing out keeps what was typed: the draft is not the commitment,
-		// the y is.
-		o.keepDraft()
-		o.draft = nil
-		o.step = questionsIdle
-	}
-	return nil
-}
-
-func (o *questionsOverlay) startReply() {
-	q := o.current()
-	if q == nil {
-		return
-	}
-	if q.GetAskerClosed() {
-		// The store accepts it, but it is delivered to nobody; the design's
-		// "cannot reply" lives in the clients.
-		o.notice = "the asker is closed; a reply would be delivered to nobody"
-		return
-	}
-	o.notice = ""
-	kept := o.drafts[q.GetId()]
-	o.draft = &questionDraft{action: questionReply, id: q.GetId(), rev: q.GetRev(), text: kept.text}
-	o.step = questionsTyping
-	o.input.Placeholder = "reply"
-	o.input.SetValue(o.draft.text)
-	o.input.Focus()
-}
-
-func (o *questionsOverlay) startAnswer() {
-	q := o.current()
-	if q == nil {
-		return
-	}
-	if q.GetState() != "open" {
-		o.notice = "this question is final; only a reply can still be added"
-		return
-	}
-	o.notice = ""
-	// A stale refusal kept the whole payload, so the option the operator
-	// picked is the starting selection rather than the recommendation.
-	kept := o.drafts[q.GetId()]
-	d := &questionDraft{action: questionAnswer, id: q.GetId(), rev: q.GetRev(), key: kept.key, text: kept.text}
-	o.draft = d
-	if opts := q.GetOptions(); len(opts) > 0 {
-		for i, opt := range opts {
-			if opt.GetKey() == q.GetRecommended() {
-				d.option = i
-			}
+	if kept, ok := o.drafts[q.GetId()]; ok && kept.cursorSet {
+		if kept.cursorKey == "" {
+			o.optionCursor = len(opts)
+			return
 		}
 		for i, opt := range opts {
-			if kept.key != "" && opt.GetKey() == kept.key {
-				d.option = i
+			if opt.GetKey() == kept.cursorKey {
+				o.optionCursor = i
+				return
 			}
 		}
-		o.step = questionsPicking
-		return
 	}
-	o.step = questionsTyping
-	o.input.Placeholder = "answer"
-	o.input.SetValue(d.text)
-	o.input.Focus()
+	if rec := q.GetRecommended(); rec != "" {
+		for i, opt := range opts {
+			if opt.GetKey() == rec {
+				o.optionCursor = i
+				return
+			}
+		}
+	}
+	o.optionCursor = 0
 }
 
-func (o *questionsOverlay) startWithdraw() {
-	q := o.current()
+// moveOption steps the option cursor over the options and the Other row.
+func (o *questionsOverlay) moveOption(delta int) {
+	q := o.viewed()
 	if q == nil {
 		return
 	}
-	if q.GetState() != "open" {
-		o.notice = "only an open question can be withdrawn"
-		return
-	}
-	o.notice = ""
-	o.draft = &questionDraft{action: questionWithdraw, id: q.GetId(), rev: q.GetRev()}
-	o.step = questionsConfirming
-}
-
-// startGroup freezes the group accept: exactly the open operator-turn
-// questions in the selected question's group that carry a recommendation, at
-// the revisions held right now.
-func (o *questionsOverlay) startGroup() {
-	q := o.current()
-	if q == nil {
-		return
-	}
-	if q.GetState() != "open" {
-		o.notice = "only an open question can be accepted"
-		return
-	}
-	if q.GetTurn() != "operator" {
-		o.notice = "this question is the asker's move; there is nothing to accept"
-		return
-	}
-	group := q.GetGroupId()
-	if group == "" {
-		o.notice = "this question is not part of a group"
-		return
-	}
-	var items []*rafikiv1.QuestionRev
-	var previews []string
-	for _, g := range o.view.groupQuestions(group) {
-		key := g.GetRecommended()
-		items = append(items, &rafikiv1.QuestionRev{Id: g.GetId(), Rev: g.GetRev()})
-		previews = append(previews, fmt.Sprintf("%s rev %d · %s: %s", g.GetId(), g.GetRev(), key, optionLabel(g, key)))
-	}
-	if len(items) == 0 {
-		o.notice = "no question in this group has a recommendation"
-		return
-	}
-	o.notice = ""
-	o.draft = &questionDraft{action: questionGroup, group: group, items: items, previews: previews}
-	o.step = questionsConfirming
+	n := len(q.GetOptions()) + 1
+	o.optionCursor = max(0, min(o.optionCursor+delta, n-1))
 }
 
 // optionLabel names an option's label, or the key itself when it is unknown.
@@ -1081,13 +1325,17 @@ func (c *Cockpit) questionsViewText() string {
 	bodyHeight := max(0, height-1-len(footer))
 	lines := []string{styleFocusBadge.Render(clip(sanitizeControlChars(header), width))}
 	if bodyHeight > 0 {
-		listWidth := o.listWidth(width)
-		right := o.detailView(max(1, width-listWidth-1), bodyHeight)
-		left := o.listView(listWidth, bodyHeight)
-		if listWidth == 0 {
-			right = left
+		if o.mode == questionsModeQuestion {
+			lines = append(lines, o.questionView(width, bodyHeight))
+		} else {
+			listWidth := o.listWidth(width)
+			right := o.previewView(max(1, width-listWidth-1), bodyHeight)
+			left := o.listView(listWidth, bodyHeight)
+			if listWidth == 0 {
+				right = left
+			}
+			lines = append(lines, joinColumns(left, right, listWidth, max(1, width-listWidth-1), bodyHeight, true))
 		}
-		lines = append(lines, joinColumns(left, right, listWidth, max(1, width-listWidth-1), bodyHeight, true))
 	}
 	for _, line := range footer[:min(len(footer), max(0, height-1))] {
 		lines = append(lines, clip(line, width))
@@ -1167,7 +1415,9 @@ func (o *questionsOverlay) listView(width, height int) string {
 	return strings.Join(rows, "\n")
 }
 
-func (o *questionsOverlay) detailView(width, height int) string {
+// previewView is the list's right column: the selected question whole, with
+// the thread, so the operator can tell which one to open.
+func (o *questionsOverlay) previewView(width, height int) string {
 	q := o.current()
 	if q == nil {
 		switch {
@@ -1179,13 +1429,12 @@ func (o *questionsOverlay) detailView(width, height int) string {
 			return "Select a question."
 		}
 	}
-	expanded := o.expanded[q.GetId()]
 	var rows []string
 	head := q.GetId()
 	if ledger := q.GetLedger(); ledger != "" {
 		head = ledger + " · " + head
 	}
-	rows = append(rows, head)
+	rows = append(rows, clip(sanitizeControlChars(head), max(1, width)))
 	meta := fmt.Sprintf("rev %d · %s · %s turn", q.GetRev(), q.GetState(), q.GetTurn())
 	if q.GetGroupId() != "" {
 		meta += " · group " + q.GetGroupId()
@@ -1196,33 +1445,21 @@ func (o *questionsOverlay) detailView(width, height int) string {
 	if q.GetAskerClosed() {
 		meta += " · asker closed"
 	}
-	rows = append(rows, meta, "")
+	rows = append(rows, clip(styleMeta.Render(sanitizeControlChars(meta)), max(1, width)), "")
 	rows = append(rows, sanitizeControlChars(q.GetTitle()))
 	rows = append(rows, proseLines(q.GetBody(), width)...)
-
 	if opts := q.GetOptions(); len(opts) > 0 {
 		rows = append(rows, "", "Options")
-		for _, opt := range opts {
-			mark := " "
+		for i, opt := range opts {
+			rec := ""
 			if opt.GetKey() == q.GetRecommended() {
-				mark = "*"
+				rec = " (recommended)"
 			}
-			rows = append(rows, fmt.Sprintf(" %s %s  %s", mark, opt.GetKey(), sanitizeControlChars(opt.GetLabel())))
-			if expanded && opt.GetDetail() != "" {
-				for _, line := range proseLines(opt.GetDetail(), max(8, width-6)) {
-					rows = append(rows, "     "+line)
-				}
-			}
+			rows = append(rows, clip(fmt.Sprintf(" %d. %s%s", i+1, sanitizeControlChars(opt.GetLabel()), rec), max(1, width)))
 		}
-		if !expanded {
-			rows = append(rows, styleMeta.Render(" ⏎ shows each option's detail"))
-		}
-	}
-	if rec := q.GetRecommended(); rec != "" {
-		rows = append(rows, "", "Recommended: "+rec+" "+sanitizeControlChars(optionLabel(q, rec)))
 	}
 	if reason := q.GetReason(); reason != "" {
-		rows = append(rows, "Reason:")
+		rows = append(rows, "", "Reason:")
 		rows = append(rows, proseLines(reason, width)...)
 	}
 	if answer := q.GetAnswerKey(); answer != "" || q.GetAnswerText() != "" {
@@ -1235,27 +1472,140 @@ func (o *questionsOverlay) detailView(width, height int) string {
 		}
 		rows = append(rows, "", sanitizeControlChars(line))
 	}
-	if events := q.GetEvents(); len(events) > 0 {
-		rows = append(rows, "", "Thread")
-		// Seq order, oldest first: the thread reads the way it was written.
-		// The daemon sends it sorted; sorting again costs one question's
-		// thread and makes the order true whatever arrived.
-		sorted := make([]*rafikiv1.QuestionEvent, len(events))
-		copy(sorted, events)
-		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].GetSeq() < sorted[j].GetSeq() })
-		for _, e := range sorted {
-			head := fmt.Sprintf(" %d %s · %s", e.GetSeq(), e.GetKind(), e.GetAuthorKind())
-			if author := e.GetAuthor(); author != "" {
-				head += " " + author
+	rows = append(rows, o.conversationLines(q, width)...)
+	return clampTo(rows, o.detailTop, height)
+}
+
+// questionView is the full-width record: title, body, the numbered options
+// with their details, the drawn option cursor, the Other row, and the thread.
+func (o *questionsOverlay) questionView(width, height int) string {
+	q := o.viewed()
+	if q == nil {
+		return "Select a question."
+	}
+	opts := q.GetOptions()
+	var rows []string
+	head := q.GetTitle()
+	if ledger := q.GetLedger(); ledger != "" {
+		head = ledger + " · " + head
+	}
+	rows = append(rows, clip(sanitizeControlChars(head), max(1, width)))
+	meta := fmt.Sprintf("rev %d · %s · %s turn", q.GetRev(), q.GetState(), q.GetTurn())
+	if q.GetAskedByName() != "" {
+		meta += " · asked by " + q.GetAskedByName()
+	}
+	if q.GetAskerClosed() {
+		meta += " · asker closed"
+	}
+	rows = append(rows, clip(styleMeta.Render(sanitizeControlChars(meta)), max(1, width)), "")
+	rows = append(rows, proseLines(q.GetBody(), width)...)
+	rows = append(rows, "")
+	for i, opt := range opts {
+		marker := "  "
+		if i == o.optionCursor {
+			marker = "▸ "
+		}
+		rec := ""
+		if opt.GetKey() == q.GetRecommended() {
+			rec = " (recommended)"
+		}
+		rows = append(rows, clip(marker+fmt.Sprintf("%d. ", i+1)+sanitizeControlChars(opt.GetLabel())+rec, width))
+		if detail := opt.GetDetail(); detail != "" {
+			for _, line := range proseLines(detail, max(8, width-4)) {
+				rows = append(rows, "    "+line)
 			}
-			rows = append(rows, sanitizeControlChars(head))
-			if text := strings.TrimSpace(e.GetText()); text != "" {
-				rows = append(rows, wrapTo("    ", sanitizeControlChars(text), width)...)
+		}
+		if opt.GetKey() == q.GetRecommended() {
+			if reason := q.GetReason(); reason != "" {
+				for _, line := range proseLines(reason, max(8, width-4)) {
+					rows = append(rows, "    "+styleMeta.Render(line))
+				}
 			}
 		}
 	}
-	o.detailTop = max(0, min(o.detailTop, len(rows)-height))
-	out := rows[o.detailTop:min(o.detailTop+height, len(rows))]
+	marker := "  "
+	if o.optionCursor >= len(opts) {
+		marker = "▸ "
+	}
+	rows = append(rows, clip(marker+"0. Other (your own answer)", width))
+	if len(opts) == 0 {
+		if reason := q.GetReason(); reason != "" {
+			rows = append(rows, "")
+			rows = append(rows, proseLines("Reason: "+reason, width)...)
+		}
+	}
+	if q.GetState() != "open" && (q.GetAnswerKey() != "" || q.GetAnswerText() != "") {
+		line := "Answered: " + q.GetAnswerKey()
+		if text := strings.TrimSpace(q.GetAnswerText()); text != "" {
+			if line != "Answered: " {
+				line += " · "
+			}
+			line += text
+		}
+		rows = append(rows, "", sanitizeControlChars(line))
+	}
+	rows = append(rows, o.conversationLines(q, width)...)
+	return clampTo(rows, o.detailTop, height)
+}
+
+// conversationLines renders the question's thread as chat lines, oldest first.
+func (o *questionsOverlay) conversationLines(q *rafikiv1.Question, width int) []string {
+	events := q.GetEvents()
+	if len(events) == 0 {
+		return nil
+	}
+	sorted := make([]*rafikiv1.QuestionEvent, len(events))
+	copy(sorted, events)
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].GetSeq() < sorted[j].GetSeq() })
+	rows := []string{"", "Conversation"}
+	for _, e := range sorted {
+		line := conversationLine(q, e)
+		if line == "" {
+			continue
+		}
+		rows = append(rows, wrapTo("  ", sanitizeControlChars(line), max(8, width))...)
+	}
+	return rows
+}
+
+// conversationLine is one thread entry as the operator reads it: the operator's
+// replies on one side, the asker's on the other, and every state change as a
+// system line.
+func conversationLine(q *rafikiv1.Question, e *rafikiv1.QuestionEvent) string {
+	switch e.GetKind() {
+	case "create":
+		return fmt.Sprintf("agent › asked (rev %d)", e.GetRev())
+	case "reply":
+		text := strings.TrimSpace(e.GetText())
+		if e.GetAuthorKind() == "operator" {
+			return "you › " + text
+		}
+		return "agent › " + text
+	case "edit":
+		return fmt.Sprintf("· agent updated the question (rev %d)", e.GetRev())
+	case "withdraw":
+		if e.GetAuthorKind() == "operator" {
+			return "· you dismissed the question"
+		}
+		return "· agent withdrew the question"
+	case "answer":
+		text := strings.TrimSpace(e.GetText())
+		if text == "" {
+			if key := q.GetAnswerKey(); key != "" {
+				text = optionLabel(q, key)
+			} else {
+				text = strings.TrimSpace(q.GetAnswerText())
+			}
+		}
+		return "· answered: " + text
+	}
+	return ""
+}
+
+// clampTo scrolls rows to the detail window and pads to height.
+func clampTo(rows []string, top, height int) string {
+	top = max(0, min(top, len(rows)-height))
+	out := rows[top:min(top+height, len(rows))]
 	for len(out) < height {
 		out = append(out, "")
 	}
@@ -1272,33 +1622,23 @@ func (c *Cockpit) questionsFooter() []string {
 	if o.historyErr != "" && o.showHistory {
 		status = o.historyErr
 	}
-	if d := o.draft; d != nil {
-		lines = append(lines, styleWarn.Render(sanitizeControlChars(d.payload())))
-	}
-	switch o.step {
-	case questionsTyping:
-		o.input.SetWidth(max(20, min(c.width-2, 100)))
-		lines = append(lines, o.input.View())
-		verb := "show the payload"
-		if o.draft != nil && o.draft.action == questionReply {
-			verb = "send"
-		}
-		lines = append(lines, styleMeta.Render("⏎ "+verb+" · esc cancel (the draft is kept)"))
-	case questionsPicking:
-		lines = append(lines, styleMeta.Render("pick an option: its key or ↑/↓ then ⏎ · esc cancel"))
-	case questionsConfirming:
-		lines = append(lines, styleWarn.Render("y sends · n/esc goes back (the draft is kept)"))
+	if o.step == questionsTyping && o.draft != nil {
+		label := o.draft.inputLabel(o.activeQuestion())
+		o.input.SetWidth(max(20, min(c.width-2-len(label), 100)))
+		lines = append(lines, styleWarn.Render(label)+o.input.View())
+		lines = append(lines, styleMeta.Render("⏎ send · esc cancel (the draft is kept)"))
 	}
 	if o.busy {
 		lines = append(lines, styleMeta.Render("Working…"))
 	}
 	switch {
+	case o.step == questionsTyping:
 	case o.showHistory:
-		lines = append(lines, "j/k move  ⏎ detail  r reply  h open questions  PgUp/PgDn read  esc/"+c.keys.QuestionsToggle.Help().Key+" close")
-	case o.draft != nil || o.busy:
+		lines = append(lines, "j/k move  ⏎ open  h open questions  esc close")
+	case o.mode == questionsModeQuestion:
+		lines = append(lines, "↑/↓ choose  ⏎ answer  c comment  0 other  r/⇧⏎ reply  1-9 answer  D dismiss  esc back")
 	default:
-		lines = append(lines, "j/k move  ⏎ detail  r reply  a answer  w withdraw  A accept group  h history")
-		lines = append(lines, "PgUp/PgDn read  esc/"+c.keys.QuestionsToggle.Help().Key+" close")
+		lines = append(lines, "j/k move  ⏎ open  1-9 answer  0 other  A accept round  h history  esc close")
 	}
 	for _, text := range strings.Split(sanitizeControlChars(status), "\n") {
 		if text == "" {
@@ -1311,34 +1651,23 @@ func (c *Cockpit) questionsFooter() []string {
 	return lines
 }
 
-// payload is the frozen thing the operator is about to send, shown verbatim so
-// the confirmation is of the bytes and not of a memory of them.
-func (d *questionDraft) payload() string {
-	switch d.action {
-	case questionGroup:
-		var b strings.Builder
-		fmt.Fprintf(&b, "accept recommended for %d questions in %s:", len(d.items), d.group)
-		for _, p := range d.previews {
-			b.WriteString("\n  " + p)
+// inputLabel names the input being typed, so a comment says which option it is
+// for.
+func (d *questionDraft) inputLabel(q *rafikiv1.Question) string {
+	switch d.input {
+	case questionCommentInput:
+		if q != nil {
+			for i, opt := range q.GetOptions() {
+				if opt.GetKey() == d.key {
+					return fmt.Sprintf("comment for %d: ", i+1)
+				}
+			}
 		}
-		return b.String()
-	case questionWithdraw:
-		return fmt.Sprintf("withdraw %s (rev %d)", d.id, d.rev)
-	case questionReply:
-		return fmt.Sprintf("reply to %s (rev %d): %s", d.id, d.rev, oneLine(d.text))
-	default:
-		text := oneLine(d.text)
-		if text == "" {
-			text = "(no text)"
-		}
-		key := d.key
-		if key == "" {
-			key = "(none)"
-		}
-		return fmt.Sprintf("answer %s (rev %d): key %s · %s", d.id, d.rev, key, text)
+		return "comment: "
+	case questionOtherInput:
+		return "your answer: "
+	case questionReplyInput:
+		return "reply: "
 	}
-}
-
-func oneLine(s string) string {
-	return strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	return ""
 }

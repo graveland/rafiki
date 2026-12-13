@@ -88,7 +88,7 @@ Two focus targets — the input box and the agent rail — toggled with `⇥`.
 | `^Y` | Toggle image thumbnails (Kitty-graphics terminals only) |
 | `^T` | Cycle the transcript's timing: periodic dividers and turn durations (default), a time on every message, none (see below) |
 | `^Z` | Open the memory tree browser |
-| `^Q` | Open the questions your agents have asked you: reply, answer, withdraw, or accept a group's recommendations (see below) |
+| `^Q` | Open the questions your agents have asked you: reply, answer, dismiss, or accept a round's recommendations (see below) |
 | `^C`/`^D` | Quit — asks first; the question stays until you answer (the same key or `y` confirms, any other key cancels). Children keep running; reattach any time |
 
 **Input pane**
@@ -408,18 +408,36 @@ is not a snapshot of which memories are in the subtree.
 
 Press `^Q` to open the questions an agent has asked you. The left column lists
 the open ones grouped by ledger, oldest first, each marked `operator`, `asker`
-or `asker closed`; the right column shows the selected question whole: its
-title, its body rendered as markdown, its options with their keys, the
-recommendation and the asker's reason, and the thread in seq order. The status
-line carries a count of the questions that are yours to answer, and hides at
-zero.
+or `asker closed`, and the right column previews the selected question with its
+thread. The status line carries a count of the questions that are yours to
+answer, and hides at zero.
+
+`⏎` opens the question view: the record full width, with the title, the body
+rendered as markdown, the options numbered in the agent's order with every
+detail shown, the recommendation marked and the asker's reason beneath it, and
+the thread below as chat lines (`you ›`, `agent ›`, and system lines for edits,
+withdrawals and the answer). A `▸` cursor sits on the option list and starts on
+the recommended option. The last row, always numbered `0`, is **Other**: its
+text is required and is the answer itself, sent with no option key.
+
+Nothing is confirmed. `⏎` on an option answers with it at once, `c` opens a
+one-line comment for that option and its `⏎` answers with the option and the
+comment, `0` (or `⏎` on Other) opens the Other text, and `1`-`9` answer by
+number. After an answer the next open question waiting on you opens, and the
+list returns when there is none. `D` dismisses the question (the RPC is still
+`WithdrawQuestion`). `A` accepts the recommended option for every open
+operator-turn question in the selected question's group that has one, and
+sends exactly that frozen list. `r` opens the reply composer, whose `⏎` sends a
+reply and keeps the question view open; `⇧⏎` is the same where the terminal
+speaks the Kitty keyboard protocol. Digits and letters go to an open input,
+never to a shortcut.
 
 The record you see is always the latest one the daemon pushed. An answer binds
 to the revision you opened it on, so a change that lands while you are typing
-is applied to the view and never to the payload: if the daemon refuses the
-answer because the question changed, the draft is kept (the text and the option
-you picked) and the overlay says "this question changed; read it again".
-Nothing is retried for you.
+is applied to the view and never to the payload. If the daemon refuses the
+answer because the question changed, the cursor's option, the comment, the
+Other text and the reply text are all kept and the overlay says
+`question changed (rev N → M)`. Nothing is retried for you.
 
 The feed reconnects with backoff when the connection drops, and replaces what
 it holds with a fresh snapshot. A refusal a retry cannot fix (a bad credential,
@@ -428,15 +446,17 @@ the questions are unavailable.
 
 | Key | Action |
 |---|---|
-| `↑` / `↓`, `k` / `j` | Move the selection |
-| `⏎` | Show or hide each option's detail |
-| `r` | Reply. Typing, so the shortcuts below are inactive until it ends; `⏎` sends, `esc` cancels and keeps the draft. Not offered when the asker has closed: a reply would be delivered to nobody |
-| `a` | Answer. With options, pick a key (its letter, or `↑`/`↓` then `⏎`) then optional text; without options, type the text. `⏎` shows the frozen payload, `y` sends it |
-| `w` | Withdraw the selected question; `y` confirms |
-| `A` | Accept the recommended option for every open operator-turn question in the selected question's group that has one. It previews the exact list of ids, revisions and recommended options, and `y` sends exactly that |
+| `j` / `k`, `↑` / `↓` | Move the list selection, or the option cursor in the question view |
+| `⏎` | Open the question view from the list; on an option, answer with it; on Other, open its text |
+| `1`-`9` | Answer with that option, from the list or the question view |
+| `0` | Open the Other text (required; its text is the answer) |
+| `c` | Open a one-line comment for the cursor's option; its `⏎` answers with option and comment |
+| `r`, `⇧⏎` | Reply. `⏎` sends and keeps the question view open, `esc` cancels and keeps the draft. Not offered when the asker has closed: a reply would be delivered to nobody |
+| `A` | Accept the recommended option for every open operator-turn question in the selected question's group that has one |
+| `D` | Dismiss the question (sent as `WithdrawQuestion`) |
 | `h` | Toggle the answered history (`ListQuestions state=answered`), which pages as you reach the bottom |
-| `PgUp` / `PgDn`, `home` / `end` | Scroll the record |
-| `esc`, `^Q`, `^C` / `^D` | Close the overlay (esc cancels the draft you are in, keeping what you typed) |
+| `PgUp` / `PgDn`, `home` / `end` | Scroll the question view |
+| `esc` | Back out one level: input, then the question view, then the list; from the list it closes the overlay |
 
 A model switch closes the source child, so the create form asks first when that
 child still has open questions: answering them afterwards is possible, but
