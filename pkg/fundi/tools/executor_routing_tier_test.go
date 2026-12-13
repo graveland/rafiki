@@ -193,3 +193,12 @@ func TestTiersPartitionEveryTool(t *testing.T) {
 	got := len(namesInTier(TierDaemon)) + len(namesInTier(TierWorkspace))
 	assert.NewCollecting(t).Eq(len(tierByTool), got, "TierDaemon + TierWorkspace cover")
 }
+
+func TestContextToolsAreDaemonTier(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, name := range []string{"pin", "unpin", "pins", "context_usage", "compact"} {
+		tier, ok := TierOf(name)
+		c.True(ok, "%s has no tier", name)
+		c.Eq(TierDaemon, tier, "%s tier", name)
+	}
+}

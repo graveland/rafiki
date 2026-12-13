@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -95,6 +94,8 @@ type Events struct {
 	// return ends the turn the same way hitting MaxIterations does: pending
 	// tool calls are NOT executed; see drive's wrapUp.
 	ShouldStop func() (stop bool, reason string)
+	// ExclusiveTools names tools that must be the only call in a response.
+	ExclusiveTools map[string]bool
 }
 
 func (e *Events) text(t string) {
@@ -205,6 +206,7 @@ type Result struct {
 	Stats        Stats
 	LimitReached bool
 	LimitReason  string
+	EndedByTool  bool
 }
 
 // Run drives a fresh tool-use loop: append userContent, then iterate
@@ -459,8 +461,25 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 			}
 
 			stats.ToolCalls += len(toolUses)
-			if err := executeBatch(ctx, conv, tools, ev, toolUses); err != nil {
+			if exclusiveBatch(ev, toolUses) {
+				for _, tu := range toolUses {
+					result := msg.ToolResult{
+						ToolUseID: tu.id,
+						Content:   []msg.Block{msg.Text{Text: "compact must be the only tool call in its response; nothing in this response was run. Call it again on its own."}},
+						IsError:   true,
+					}
+					if _, err := conv.AppendUser(ctx, []msg.Block{result}); err != nil {
+						return &Result{Stats: stats}, fmt.Errorf("agentloop: persist exclusive tool refusal: %w", err)
+					}
+				}
+				continue
+			}
+			endTurn, err := executeBatch(ctx, conv, tools, ev, toolUses)
+			if err != nil {
 				return &Result{Stats: stats}, fmt.Errorf("agentloop: persist tool result: %w", err)
+			}
+			if endTurn {
+				return &Result{Text: "", Stats: stats, EndedByTool: true}, nil
 			}
 			if ev != nil && ev.PendingUser != nil {
 				if extra := ev.PendingUser(); len(extra) > 0 {
@@ -597,6 +616,18 @@ func firstText(content []msg.Block) (string, bool) {
 	return "", false
 }
 
+func exclusiveBatch(ev *Events, uses []toolUse) bool {
+	if ev == nil || len(uses) < 2 {
+		return false
+	}
+	for _, use := range uses {
+		if ev.ExclusiveTools[use.name] {
+			return true
+		}
+	}
+	return false
+}
+
 // executeBatch runs the requested tools (bounded concurrency) and persists one
 // tool_result row per request IN REQUEST ORDER — order matters for
 // prompt-cache stability of the next turn. Each row is inserted, then reported
@@ -610,8 +641,9 @@ func firstText(content []msg.Block) (string, bool) {
 // an empty name, and forwarding them to the API would cause a 400 rejection).
 // Instead, an is_error result is fabricated so the model sees the error and can
 // self-correct.
-func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Events, uses []toolUse) error {
+func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Events, uses []toolUse) (bool, error) {
 	results := make([]msg.Block, len(uses))
+	terminal := make([]bool, len(uses))
 	done := make([]chan struct{}, len(uses))
 	for i := range done {
 		done[i] = make(chan struct{})
@@ -648,7 +680,11 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 				}
 				// Only the TEXT is size-capped: an image is already bounded by the
 				// tool that produced it, and clipping an image is not meaningful.
-				result.Text = truncateToolResult(result.Text, toolmeta.MaxToolResultSize)
+				// The registry already clipped the body before appending a notice.
+				if !result.HasNotice {
+					result.Text = toolmeta.ClipText(result.Text)
+				}
+				terminal[i] = result.EndTurn
 
 				emitMu.Lock()
 				ev.toolResult(use.name, result, err)
@@ -661,9 +697,11 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 		}
 	}()
 
+	var endTurn bool
 	var persistErr error
 	for i := range uses {
 		<-done[i]
+		endTurn = endTurn || terminal[i]
 		content := []msg.Block{results[i]}
 		row, err := conv.AppendUser(ctx, content)
 		if err != nil {
@@ -677,7 +715,7 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 	}
 	<-launched
 	_ = g.Wait() // tools never return a group error; this only joins them
-	return persistErr
+	return endTurn, persistErr
 }
 
 // toolResultBlock builds the tool_result content block sent back to the model.
@@ -696,17 +734,4 @@ func toolResultBlock(id string, r toolmeta.Result, isErr bool) msg.Block {
 	}
 	content = append(content, msg.Text{Text: r.Text})
 	return msg.ToolResult{ToolUseID: id, Content: content, IsError: isErr}
-}
-
-// truncateToolResult bounds one tool result, breaking at a newline near the
-// limit (ported from sc's diagnose loop).
-func truncateToolResult(result string, maxSize int) string {
-	if len(result) <= maxSize {
-		return result
-	}
-	truncateAt := maxSize - 100 // room for the truncation note
-	if idx := strings.LastIndex(result[:truncateAt], "\n"); idx > truncateAt/2 {
-		truncateAt = idx
-	}
-	return result[:truncateAt] + fmt.Sprintf("\n... (truncated, %d bytes omitted)", len(result)-truncateAt)
 }

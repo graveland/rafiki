@@ -12,6 +12,7 @@ import (
 
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/toolmeta"
 )
 
 func TestToolResultContentBlocksFromText(t *testing.T) {
@@ -232,4 +233,48 @@ func TestExecuteContainsAPanicFromConcurrentTools(t *testing.T) {
 	for i, err := range errs {
 		assert.NewCollecting(t).Error(err, "concurrent call %d: nil error, want the contained panic", i)
 	}
+}
+
+func TestNoticeAppendedOnlyToSuccess(t *testing.T) {
+	c := assert.NewAborting(t)
+	notice := "daemon notice"
+	calls := 0
+	r := DefaultBlueprint.MaterializeAll(ToolOpts{Notices: func() string { calls++; return notice }})
+	r.Register(fineTool{})
+	r.Register(panickingTool{msg: "panic-test"})
+	ctx := context.Background()
+	got, err := r.Execute(ctx, "fine", nil)
+	c.NoError(err)
+	c.Eq("still here\n\ndaemon notice", got.Text)
+	c.Eq(1, calls)
+	_, err = r.Execute(ctx, "panic-test", nil)
+	c.StrContains(contextToolErrorText(err), "panicked")
+	_, err = r.Execute(ctx, "missing-tool", nil)
+	c.StrContains(contextToolErrorText(err), "unknown tool")
+	r.Register(&unpinTool{})
+	_, err = r.Execute(ctx, "unpin", json.RawMessage(`{}`))
+	c.Eq("unpin: id is required", contextToolErrorText(err))
+	c.Eq(1, calls)
+	notice = ""
+	got, err = r.Execute(ctx, "fine", nil)
+	c.NoError(err)
+	c.EqDeep(toolmeta.Result{Text: "still here"}, got)
+	c.Eq(2, calls)
+}
+
+func TestNoticeAppendedAfterScrubAndClip(t *testing.T) {
+	c := assert.NewAborting(t)
+	scrubbed := false
+	raw := strings.Repeat("sensitive-value", toolmeta.MaxToolResultSize)
+	safe := strings.ReplaceAll(raw, "sensitive-value", "[hidden]")
+	notice := strings.Repeat("n", 1024)
+	r := DefaultBlueprint.MaterializeOnly(ToolOpts{
+		Context: fakeContextService{text: raw},
+		Scrub:   func(s string) string { c.Eq(raw, s); scrubbed = true; return safe },
+		Notices: func() string { c.True(scrubbed); return notice },
+	}, []string{"context_usage"})
+	got, err := r.Execute(context.Background(), "context_usage", json.RawMessage(`{}`))
+	c.NoError(err)
+	c.True(got.HasNotice)
+	c.Eq(toolmeta.ClipText(safe)+"\n\n"+notice, got.Text)
 }

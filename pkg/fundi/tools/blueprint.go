@@ -68,7 +68,7 @@ func BuildDef(t Tool) msg.ToolDef {
 // opts does not carry (SkillBlueprint with zero skills) keeps itself out of
 // the model's tools[] instead of advertising an operation that can only fail.
 func (br *BlueprintRegistry) MaterializeAll(opts ToolOpts) *Registry {
-	r := NewRegistry()
+	r := newRegistry(opts)
 	for _, bp := range br.All() {
 		var t Tool
 		if m, ok := bp.(Materializer); ok {
@@ -158,7 +158,7 @@ func (br *BlueprintRegistry) MaterializeOnly(opts ToolOpts, names []string) *Reg
 	for _, n := range names {
 		want[n] = true
 	}
-	r := NewRegistry()
+	r := newRegistry(opts)
 	for _, bp := range br.All() {
 		if !want[bp.Name()] {
 			continue

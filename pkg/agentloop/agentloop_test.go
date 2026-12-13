@@ -434,9 +434,9 @@ func TestInterruptedToolResultShape(t *testing.T) {
 func TestTruncateToolResult(t *testing.T) {
 	c := assert.NewCollecting(t)
 	small := "short"
-	c.Eq(small, truncateToolResult(small, toolmeta.MaxToolResultSize), "small result must pass through")
+	c.Eq(small, toolmeta.ClipText(small), "small result must pass through")
 	big := strings.Repeat("line\n", 20*1024)
-	got := truncateToolResult(big, toolmeta.MaxToolResultSize)
+	got := toolmeta.ClipText(big)
 	c.LessOrEqual(toolmeta.MaxToolResultSize+64, len(got), "truncated result too big")
 	c.StrContains(got, "truncated,", "missing truncation note")
 }
@@ -1071,4 +1071,99 @@ func TestOversizedFirstPromptRetractsTheUserRow(t *testing.T) {
 	ck.Require().NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_message
 		WHERE conversation_id=$1::uuid`, conv.ID).Scan(&rows), "count rows")
 	ck.Eq(1, rows, "the retracted row must survive")
+}
+
+const respCompactAlone = `{"id":"msg_c","type":"message","role":"assistant","model":"m",
+ "content":[{"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"state"}}],
+ "stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":8}}`
+
+const respCompactAndBash = `{"id":"msg_c","type":"message","role":"assistant","model":"m",
+ "content":[{"type":"tool_use","id":"toolu_bash","name":"bash","input":{}},
+            {"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"state"}}],
+ "stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":8}}`
+
+func TestExclusiveToolInAMixedBatchRunsNothing(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	sender := &scriptedSender{scripts: []string{respCompactAndBash, respEndTurn}}
+	tools := &fakeTools{}
+	conv := newConv(t, pool, sender)
+	result, err := Run(context.Background(), conv, tools, &Events{ExclusiveTools: map[string]bool{"compact": true}}, llm.UserText("go"))
+	c.NoError(err)
+	c.Len(tools.executedNames(), 0)
+	c.Eq(2, sender.calls)
+	c.Eq("final analysis", result.Text)
+	rows := messageRows(t, pool, conv.ID)
+	c.Len(rows, 5)
+	for i, id := range []string{"toolu_bash", "toolu_compact"} {
+		var blocks []struct {
+			Type      string `json:"type"`
+			ToolUseID string `json:"tool_use_id"`
+			IsError   bool   `json:"is_error"`
+			Content   []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		c.True(strings.HasPrefix(rows[2+i], "user:"))
+		c.NoError(json.Unmarshal([]byte(strings.TrimPrefix(rows[2+i], "user:")), &blocks))
+		c.Len(blocks, 1)
+		c.Eq("tool_result", blocks[0].Type)
+		c.Eq(id, blocks[0].ToolUseID)
+		c.True(blocks[0].IsError)
+		c.Len(blocks[0].Content, 1)
+		c.Eq("compact must be the only tool call in its response; nothing in this response was run. Call it again on its own.", blocks[0].Content[0].Text)
+	}
+}
+
+func TestExclusiveToolAloneRuns(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	sender := &scriptedSender{scripts: []string{respCompactAlone, respEndTurn}}
+	tools := &fakeTools{}
+	conv := newConv(t, pool, sender)
+	result, err := Run(context.Background(), conv, tools, &Events{ExclusiveTools: map[string]bool{"compact": true}}, llm.UserText("go"))
+	c.NoError(err)
+	c.EqDeep([]string{"compact"}, tools.executedNames())
+	c.False(result.EndedByTool)
+	c.Eq(2, sender.calls)
+}
+
+type oneCallSender struct {
+	scriptedSender
+	t *testing.T
+}
+
+func (s *oneCallSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {
+	s.t.Helper()
+	if s.calls != 0 {
+		s.t.Fatal("terminal tool issued a second model call")
+	}
+	return s.scriptedSender.Send(ctx, req, opts)
+}
+
+type terminalTools struct{ fakeTools }
+
+func (f *terminalTools) Execute(ctx context.Context, name string, input json.RawMessage) (toolmeta.Result, error) {
+	result, err := f.fakeTools.Execute(ctx, name, input)
+	result.EndTurn = true
+	return result, err
+}
+
+func TestEndsTurnMakesNoFurtherModelCall(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	sender := &oneCallSender{scriptedSender: scriptedSender{scripts: []string{respCompactAlone}}, t: t}
+	tools := &terminalTools{}
+	conv := newConv(t, pool, sender)
+	result, err := Run(context.Background(), conv, tools, nil, llm.UserText("go"))
+	c.NoError(err)
+	c.True(result.EndedByTool)
+	c.Eq("", result.Text)
+	c.Eq(1, result.Stats.Iterations)
+	c.Eq(1, sender.calls)
+	c.EqDeep([]string{"compact"}, tools.executedNames())
+	rows := messageRows(t, pool, conv.ID)
+	c.Len(rows, 3)
+	c.StrContains(rows[2], "toolu_compact")
+	c.StrContains(rows[2], "result of compact")
 }

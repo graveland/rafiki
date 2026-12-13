@@ -55,6 +55,7 @@ type ToolResult struct {
 	Text        string
 	Blocks      []ContentBlock
 	PromotedJob string
+	EndTurn     bool
 }
 
 // IsEmpty reports whether this result carries no text.
@@ -89,7 +90,7 @@ func (r ToolResult) ContentBlocks() []ContentBlock {
 // into the shape the agent loop — and through it the model request, the
 // persisted message row, and the event log — actually carries.
 func (r ToolResult) toToolmeta() toolmeta.Result {
-	out := toolmeta.Result{PromotedJob: r.PromotedJob}
+	out := toolmeta.Result{PromotedJob: r.PromotedJob, EndTurn: r.EndTurn}
 	var images []toolmeta.Image
 	for _, b := range r.ContentBlocks() {
 		switch v := b.(type) {
@@ -507,6 +508,16 @@ type ToolOpts struct {
 
 	// Watches binds memory watch tools to this child. Nil omits the tools.
 	Watches WatchBinding
+
+	// These services are bound to the calling child. A nil service omits its tools.
+	Pins    PinService
+	Context ContextService
+	Compact CompactService
+
+	// Notices, when non-nil, is called after every successful execution. A
+	// non-empty notice is appended after one blank line, without waking the child.
+	// Tool calls can complete concurrently, so the hook must be safe to call concurrently.
+	Notices func() string
 }
 
 // ConversationIDKey is the context key for the conversation ID injected by the
@@ -546,14 +557,21 @@ type Registry struct {
 	// scrub hides the owner's secret values in text this registry logs on a
 	// tool's behalf. Guarded by mu because SetScrub runs at build time while
 	// tool calls are already possible.
-	scrub func(string) string
+	scrub   func(string) string
+	notices func() string // immutable after construction
 }
 
 // NewRegistry returns an empty Registry.
 func NewRegistry() *Registry {
+	return newRegistry(ToolOpts{})
+}
+
+func newRegistry(opts ToolOpts) *Registry {
 	return &Registry{
-		defs: make(map[string]msg.ToolDef),
-		fns:  make(map[string]func(context.Context, json.RawMessage) (toolmeta.Result, error)),
+		scrub:   opts.Scrub,
+		notices: opts.Notices,
+		defs:    make(map[string]msg.ToolDef),
+		fns:     make(map[string]func(context.Context, json.RawMessage) (toolmeta.Result, error)),
 	}
 }
 
@@ -699,7 +717,15 @@ func (r *Registry) Execute(ctx context.Context, name string, input json.RawMessa
 			err = fmt.Errorf("tool %q panicked: %s", name, text)
 		}
 	}()
-	return fn(ctx, input)
+	result, err = fn(ctx, input)
+	if err == nil && r.notices != nil {
+		text := toolmeta.ClipText(r.scrubText(result.Text))
+		if notice := r.notices(); notice != "" {
+			result.Text = text + "\n\n" + notice
+			result.HasNotice = true
+		}
+	}
+	return result, err
 }
 
 // notifyFileChanged tells a language server that path was rewritten.

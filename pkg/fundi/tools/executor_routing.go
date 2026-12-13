@@ -139,6 +139,12 @@ var tierByTool = map[string]Tier{
 	"lsp_symbols":        TierWorkspace,
 
 	// Daemon — network, database, and the agent tree.
+	"pin":           TierDaemon,
+	"unpin":         TierDaemon,
+	"pins":          TierDaemon,
+	"context_usage": TierDaemon,
+	"compact":       TierDaemon,
+
 	"webfetch":         TierDaemon,
 	"websearch":        TierDaemon,
 	"task_frontier":    TierDaemon,

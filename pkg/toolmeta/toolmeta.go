@@ -12,7 +12,11 @@
 // pkg/agentloop instead.
 package toolmeta
 
-import "context"
+import (
+	"context"
+	"fmt"
+	"strings"
+)
 
 // Result is what a tool hands back to the agent loop. Text is the common case;
 // Images ride alongside the text in the SAME tool_result block — a `read` of a
@@ -22,13 +26,17 @@ import "context"
 //
 // It lives here, not in pkg/fundi/tools, for the same dependency reason this
 // package exists: the loop and the tools must agree on the shape, and neither
-// may import the other. Keep it a plain data type — no methods that need an
-// import beyond context.
+// may import the other.
 type Result struct {
 	Text   string
 	Images []Image
 	// PromotedJob is the handle of the bash job described by Text, if any.
 	PromotedJob string
+	// EndTurn ends the turn after this batch's results are persisted, without another model call.
+	EndTurn bool
+	// HasNotice means Text already contains a clipped tool body followed by a
+	// daemon notice. Do not clip again: that would cut the notice off the tail.
+	HasNotice bool
 }
 
 // Image is one image content block riding a tool result. MediaType is an IANA
@@ -39,14 +47,26 @@ type Image struct {
 	Data      []byte
 }
 
-// MaxToolResultSize is the blind, content-agnostic cap applied to every tool
-// result by the agent loop.
+// MaxToolResultSize is the blind, content-agnostic cap on a tool result
+// body, before any daemon notice is appended.
 //
 // A tool that budgets its own output must reserve headroom BELOW this number:
 // the clip cuts from the tail, so a tool whose own budget equals this one gets
 // its trailing "here is how to get the rest" hint silently removed — exactly
 // the failure the per-tool budgets exist to prevent.
 const MaxToolResultSize = 50 * 1024
+
+// ClipText caps the tool body, breaking at a newline near the limit.
+func ClipText(text string) string {
+	if len(text) <= MaxToolResultSize {
+		return text
+	}
+	cut := MaxToolResultSize - 100 // room for the truncation note
+	if idx := strings.LastIndex(text[:cut], "\n"); idx > cut/2 {
+		cut = idx
+	}
+	return text[:cut] + fmt.Sprintf("\n... (truncated, %d bytes omitted)", len(text)-cut)
+}
 
 type toolCallIDKey struct{}
 
