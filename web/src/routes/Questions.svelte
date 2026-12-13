@@ -142,8 +142,10 @@
 
   async function sendReply(): Promise<void> {
     const target = replyTarget
-    const text = replyDraft.trim()
-    if (target === null || text === '' || replyRefused || busy) {
+    // The reply is the operator's bytes verbatim: `trim()` decides only whether
+    // there is anything to send, it never rewrites the text.
+    const text = replyDraft
+    if (target === null || text.trim() === '' || replyRefused || busy) {
       return
     }
     busy = true

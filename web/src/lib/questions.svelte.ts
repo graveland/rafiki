@@ -398,6 +398,10 @@ export function operatorTurnCount(view: Iterable<Question> = openQuestions.value
  * A frozen answer: the exact payload the operator confirmed. It is captured
  * when Answer opens and never re-read from the live question, so a push that
  * lands while the confirmation is on screen cannot change what is sent.
+ *
+ * `text` is the operator's words VERBATIM, never trimmed: `answer_text` is
+ * stored as they wrote it (design §3), and leading/trailing whitespace or
+ * newlines can be meaningful markdown (an indented code block, a blank line).
  */
 export interface FrozenAnswer {
   id: string
@@ -415,15 +419,20 @@ export function freezeAnswer(question: Question, key: string, text: string): Fro
     id: question.id,
     rev: question.rev,
     key,
-    text: text.trim(),
+    // Verbatim: the bytes the operator confirmed are the bytes that are sent.
+    text,
     title: question.title,
     label: option?.label ?? '',
   }
 }
 
-/** An answer is sendable when it names an option or carries the operator's words. */
+/**
+ * An answer is sendable when it names an option or carries the operator's
+ * words. `trim()` decides EMPTINESS only (whitespace alone is no words); it
+ * never rewrites what is sent.
+ */
 export function answerIsSendable(frozen: FrozenAnswer | null): frozen is FrozenAnswer {
-  return frozen !== null && (frozen.key !== '' || frozen.text !== '')
+  return frozen !== null && (frozen.key !== '' || frozen.text.trim() !== '')
 }
 
 /** One row of the "accept recommended for group" preview. */

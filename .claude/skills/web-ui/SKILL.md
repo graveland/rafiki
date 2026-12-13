@@ -78,7 +78,12 @@ Same discipline as CLAUDE.md: rule + where it's enforced, no incident narration.
   changed": the draft is kept, the refusal is shown, and nothing is retried
   (the refused payload or dialog cannot be re-confirmed; a reply re-binds to
   the current text on the next edit). A reply is never offered for an
-  asker-closed question; an answer still is.
+  asker-closed question; an answer still is. Answer and reply text are the
+  operator's bytes VERBATIM (`answer_text` is stored as written, design §3), so
+  neither `freezeAnswer` nor `sendReply` trims: `trim()` decides emptiness only
+  (`answerIsSendable`, the disabled states), and a whitespace-only answer with a
+  chosen key is still sendable. Pinned by the byte-for-byte cases in
+  `questions.test.ts` and `Questions.test.ts`.
 - **The transcript join rules** (`transcript.svelte.ts`, `Conversation`): read
   the child's latest event ordinal from `getChild` → fold `getHistory` →
   `StreamEvents {child, tier ALL}` from cursor `after = latest`. `latest` is

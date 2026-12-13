@@ -27,6 +27,7 @@ import {
   STATE_OPEN,
   TURN_ASKER,
   TURN_OPERATOR,
+  answerIsSendable,
   answerQuestion,
   applyUpsert,
   freezeAnswer,
@@ -408,9 +409,46 @@ it('sends the frozen answer, not the question a later push replaced', async () =
   expect(fake.answerReqs[0].id).toBe('q_1')
   expect(fake.answerReqs[0].rev).toBe(2n)
   expect(fake.answerReqs[0].key).toBe('a')
-  expect(fake.answerReqs[0].text).toBe('looks good')
+  // Verbatim, never trimmed: leading/trailing whitespace and newlines are the
+  // operator's markdown and every other face preserves them.
+  expect(fake.answerReqs[0].text).toBe('  looks good  ')
   // The answered record leaves the open view at once.
   expect(openQuestions.has('q_1')).toBe(false)
+})
+
+it('sends the answer text byte for byte, newlines and indentation included', async () => {
+  const original = question({ id: 'q_1', rev: 2n, seq: 2n, options: [{ key: 'a', label: 'A' }] })
+  const words = '\n  keep it\n\n  ```\n  indented code\n  ```\n\n'
+
+  await answerQuestion(freezeAnswer(original, '', words))
+
+  expect(fake.answerReqs[0].text).toBe(words)
+})
+
+it('sends the reply text byte for byte, newlines and indentation included', async () => {
+  const words = '  first line\n\n    indented\nsecond line  \n'
+
+  await replyToQuestion('q_1', 2n, words)
+
+  expect(fake.replyReqs[0].text).toBe(words)
+})
+
+it('treats whitespace alone as empty only when there is no key', () => {
+  const free = question({ id: 'q_1', options: [] })
+  const keyed = question({ id: 'q_1', options: [{ key: 'a', label: 'A' }] })
+
+  // Nothing to say: not sendable, and the payload is still the typed bytes.
+  const blank = freezeAnswer(free, '', ' \n\t ')
+  expect(answerIsSendable(blank)).toBe(false)
+  expect(blank.text).toBe(' \n\t ')
+
+  // A chosen option is the answer; the words ride along verbatim.
+  const withKey = freezeAnswer(keyed, 'a', ' \n\t ')
+  expect(answerIsSendable(withKey)).toBe(true)
+  expect(withKey.text).toBe(' \n\t ')
+
+  expect(answerIsSendable(freezeAnswer(free, '', '  words  '))).toBe(true)
+  expect(answerIsSendable(null)).toBe(false)
 })
 
 it('sends exactly the previewed group list, even after a later revision push', async () => {

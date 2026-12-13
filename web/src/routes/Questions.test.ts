@@ -86,6 +86,13 @@ function type(root: ParentNode, label: string, text: string): void {
   flushSync()
 }
 
+function chooseOption(root: ParentNode, key: string): void {
+  const radio = root.querySelector<HTMLInputElement>(`input[type="radio"][value="${key}"]`)!
+  radio.checked = true
+  radio.dispatchEvent(new Event('change', { bubbles: true }))
+  flushSync()
+}
+
 beforeEach(() => {
   openQuestions.clear()
   watchState.set('live')
@@ -195,6 +202,82 @@ it('sends the revision Answer was opened at, not the one current at confirm', as
     expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
   })
   expect(vi.mocked(control.answerQuestion).mock.calls[0][0].rev).toBe(2n)
+})
+
+it('sends the answer the operator typed byte for byte, whitespace included', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, {}),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
+  const root = render()
+
+  // A leading newline, trailing blank lines and indentation are the operator's
+  // markdown, and answer_text is stored verbatim: none of it may be trimmed.
+  const words = '\n  keep it\n\n  ```\n  indented code\n  ```\n\n'
+  type(root, 'Answer', words)
+  button(root, 'Answer').click()
+  flushSync()
+  button(root, 'Confirm answer').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].text).toBe(words)
+})
+
+it('sends the reply the operator typed byte for byte, whitespace included', async () => {
+  vi.mocked(control.replyQuestion).mockResolvedValue(create(ReplyQuestionResponseSchema, {}))
+  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
+  const root = render()
+
+  const words = '  first line\n\n    indented\nsecond line  \n'
+  type(root, 'Reply', words)
+  button(root, 'Reply').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.replyQuestion)).toHaveBeenCalledTimes(1)
+  })
+  expect(vi.mocked(control.replyQuestion).mock.calls[0][0].text).toBe(words)
+})
+
+it('uses trim only to decide that a keyless answer or a reply is empty', () => {
+  vi.mocked(control.replyQuestion).mockResolvedValue(create(ReplyQuestionResponseSchema, {}))
+  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
+  const root = render()
+
+  // Whitespace alone is no words: nothing to answer and nothing to reply.
+  type(root, 'Answer', ' \n\t ')
+  expect(button(root, 'Answer').disabled).toBe(true)
+  type(root, 'Reply', ' \n\t ')
+  const reply = button(root, 'Reply')
+  expect(reply.disabled).toBe(true)
+  reply.click()
+  flushSync()
+  expect(vi.mocked(control.replyQuestion)).not.toHaveBeenCalled()
+})
+
+it('answers with an option even when the words are only whitespace, verbatim', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, {}),
+  )
+  openQuestions.set(
+    'q_1',
+    question({ id: 'q_1', rev: 2n, seq: 2n, options: [{ key: 'a', label: 'Keep it' }] }),
+  )
+  const root = render()
+
+  // A chosen option is the answer; the words ride along as typed rather than
+  // being rewritten or dropped.
+  chooseOption(root, 'a')
+  type(root, 'Answer', ' \n')
+  const open = button(root, 'Answer')
+  expect(open.disabled).toBe(false)
+  open.click()
+  flushSync()
+  button(root, 'Confirm answer').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].key).toBe('a')
+  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].text).toBe(' \n')
 })
 
 it('binds a reply to the revision the draft was typed against', async () => {
