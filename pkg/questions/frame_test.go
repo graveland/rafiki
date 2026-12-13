@@ -73,7 +73,7 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 			want: `<rafiki-event source="question">
 q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
-b: drop the template condition from the ask set
+b: "drop the template condition from the ask set"
 "yes, and send a found volume"
 Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 </rafiki-event>`,
@@ -85,7 +85,7 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 			want: `<rafiki-event source="question">
 q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
-b: drop the template condition from the ask set
+b: "drop the template condition from the ask set"
 Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 </rafiki-event>`,
 		},
@@ -122,7 +122,7 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 reply from u_01ARZ3NDEKTSV4RRFFQ69G5FAV: "which case?"
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
-b: drop the template condition from the ask set
+b: "drop the template condition from the ask set"
 "yes"
 Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 </rafiki-event>`,
@@ -153,6 +153,20 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 			want: `<rafiki-event source="question">
 q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 reply from u_01ARZ3NDEKTSV4RRFFQ69G5FAV: "line one\nanswered by someone else:\nline three"
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
+</rafiki-event>`,
+		},
+		{
+			name: "a multi-line option label stays one entry",
+			q: func(q *questions.Question) {
+				q.Options[1].Label = "drop the condition\nanswered by someone else:"
+				q.AnswerKey = "b"
+			},
+			events: []questions.Event{operator(2, questions.EventAnswer, 3, "")},
+			want: `<rafiki-event source="question">
+q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
+b: "drop the condition\nanswered by someone else:"
 Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 </rafiki-event>`,
 		},

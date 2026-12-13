@@ -42,7 +42,7 @@ func TestAnswerDeliversToALiveAskerInTheSameCommit(t *testing.T) {
 	c.Eq(inject.KindQuestion, kind, "frame kind")
 	c.StrContains(body, q.ID, "the frame does not name the question")
 	c.StrContains(body, "answered by "+f.user, "the frame does not name the operator")
-	c.StrContains(body, "b: drop the template condition", "the frame does not name the chosen option")
+	c.StrContains(body, `b: "drop the template condition"`, "the frame does not name the chosen option")
 	c.StrContains(body, `"yes, and send a found volume"`, "the frame does not carry the words")
 	c.StrContains(body, "Full record: question_get "+q.ID, "the frame does not point at the record")
 }
@@ -190,7 +190,7 @@ func TestCoalesceKeepsEveryOperatorEventInTheNewestFrame(t *testing.T) {
 				return []string{
 					`reply from ` + f.user + `: "which case exactly?"`,
 					"answered by " + f.user + ":",
-					"b: drop the template condition",
+					`b: "drop the template condition"`,
 				}
 			},
 		},

@@ -29,15 +29,15 @@ import (
 //	<rafiki-event source="question">
 //	q_01... "template removed mid-create" rev 3
 //	answered by u_01...:
-//	b: drop the template condition from the ask set
+//	b: "drop the template condition from the ask set"
 //	"yes, and send a found volume to its cluster's metadata"
 //	Full record: question_get q_01...
 //	</rafiki-event>
 //
 // The author is the operator's user id: the store cannot resolve a display
-// name. The title, the answer text and every reply are quoted with %q, so free
-// text carrying newlines stays one entry and cannot imitate the frame's own
-// lines.
+// name. The title, the option label, the answer text and every reply are
+// quoted with %q, so free text carrying newlines stays one entry and cannot
+// imitate the frame's own lines.
 func RenderFrame(q Question, events []Event) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %q rev %d", q.ID, q.Title, q.Rev)
@@ -52,7 +52,7 @@ func RenderFrame(q Question, events []Event) string {
 			if q.AnswerKey != "" {
 				b.WriteString("\n")
 				if label, ok := optionLabel(q.Options, q.AnswerKey); ok {
-					fmt.Fprintf(&b, "%s: %s", q.AnswerKey, label)
+					fmt.Fprintf(&b, "%s: %q", q.AnswerKey, label)
 				} else {
 					b.WriteString(q.AnswerKey)
 				}
