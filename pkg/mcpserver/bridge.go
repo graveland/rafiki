@@ -51,6 +51,10 @@ type Options struct {
 	// identity-free.
 	ServerOptions *mcp.ServerOptions
 
+	// DecorateSuccess may attach a notice at the caller's transport boundary.
+	// It runs once after successful, nonterminal execution, never on tool errors.
+	DecorateSuccess func(context.Context, *mcp.CallToolRequest, *mcp.CallToolResult)
+
 	Version string
 }
 
@@ -79,7 +83,7 @@ func New(opts Options) *mcp.Server {
 			Name:        tool.Name(),
 			Description: desc,
 			InputSchema: schema,
-		}, handlerFor(tool, opts.ResolveConversationID, opts.RegisterSession))
+		}, handlerFor(tool, opts.ResolveConversationID, opts.RegisterSession, opts.DecorateSuccess))
 	}
 	return srv
 }
@@ -106,7 +110,7 @@ func acceptableSchema(t tools.Tool) (json.RawMessage, bool) {
 // an isError result carrying the diagnostic, with a nil Go error — never a
 // JSON-RPC transport error, and never a successful result carrying the
 // diagnostic as text.
-func handlerFor(t tools.Tool, resolve func(context.Context) (string, error), register func(*mcp.ServerSession)) mcp.ToolHandler {
+func handlerFor(t tools.Tool, resolve func(context.Context) (string, error), register func(*mcp.ServerSession), decorate func(context.Context, *mcp.CallToolRequest, *mcp.CallToolResult)) mcp.ToolHandler {
 	return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		if register != nil && req != nil && req.Session != nil {
 			register(req.Session)
@@ -134,7 +138,11 @@ func handlerFor(t tools.Tool, resolve func(context.Context) (string, error), reg
 		if err != nil {
 			return errorResult(err), nil
 		}
-		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: res.Text}}}, nil
+		result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: res.Text}}}
+		if decorate != nil && !res.EndTurn {
+			decorate(ctx, req, result)
+		}
+		return result, nil
 	}
 }
 

@@ -311,6 +311,13 @@ func (t toolSetWithConvID) Execute(ctx context.Context, name string, input json.
 	return t.ToolSet.Execute(ctx, name, input)
 }
 
+func (t toolSetWithConvID) PrepareToolNotice(ctx context.Context, text string) (string, func(bool)) {
+	if source, ok := t.ToolSet.(toolmeta.NoticePreparer); ok {
+		return source.PrepareToolNotice(ctx, text)
+	}
+	return text, nil
+}
+
 // NewEngine creates the engine's conversation and starts its turn worker
 // goroutine. The worker blocks on the start gate until Start() closes it —
 // every constructor path that relies on the worker running (BuildEngine,

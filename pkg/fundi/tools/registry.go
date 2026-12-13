@@ -514,10 +514,8 @@ type ToolOpts struct {
 	Context ContextService
 	Compact CompactService
 
-	// Notices, when non-nil, is called after every successful execution. A
-	// non-empty notice is appended after one blank line, without waking the child.
-	// Tool calls can complete concurrently, so the hook must be safe to call concurrently.
-	Notices func() string
+	// Notices reserves a notice for a successful nonterminal result at delivery.
+	Notices toolmeta.NoticeSource
 }
 
 // ConversationIDKey is the context key for the conversation ID injected by the
@@ -555,10 +553,11 @@ type Registry struct {
 	defs map[string]msg.ToolDef
 	fns  map[string]func(context.Context, json.RawMessage) (toolmeta.Result, error)
 	// scrub hides the owner's secret values in text this registry logs on a
-	// tool's behalf. Guarded by mu because SetScrub runs at build time while
+	// tool's behalf and in a result that carries a notice. Guarded by mu
+	// because SetScrub runs at build time while
 	// tool calls are already possible.
 	scrub   func(string) string
-	notices func() string // immutable after construction
+	notices toolmeta.NoticeSource // immutable after construction
 }
 
 // NewRegistry returns an empty Registry.
@@ -717,15 +716,14 @@ func (r *Registry) Execute(ctx context.Context, name string, input json.RawMessa
 			err = fmt.Errorf("tool %q panicked: %s", name, text)
 		}
 	}()
-	result, err = fn(ctx, input)
-	if err == nil && r.notices != nil {
-		text := toolmeta.ClipText(r.scrubText(result.Text))
-		if notice := r.notices(); notice != "" {
-			result.Text = text + "\n\n" + notice
-			result.HasNotice = true
-		}
-	}
-	return result, err
+	return fn(ctx, input)
+}
+
+// PrepareToolNotice is called only by the agent loop, immediately before
+// persisting a successful, nonterminal result. Other Execute callers have no
+// persistence boundary and must not claim notices.
+func (r *Registry) PrepareToolNotice(ctx context.Context, text string) (string, func(bool)) {
+	return toolmeta.PrepareNotice(ctx, text, r.notices, r.scrubText)
 }
 
 // notifyFileChanged tells a language server that path was rewritten.

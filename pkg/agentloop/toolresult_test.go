@@ -14,13 +14,11 @@ import (
 // live request, the persisted message row, the event log — inherits this shape.
 func TestToolResultBlockCarriesImages(t *testing.T) {
 	c := assert.NewAborting(t)
-	block := toolResultBlock("tu_1", toolmeta.Result{
+	tr := toolResultBlock("tu_1", toolmeta.Result{
 		Text:   "label",
 		Images: []toolmeta.Image{{MediaType: "image/png", Data: []byte{1, 2, 3}}},
 	}, false)
 
-	tr, ok := block.(msg.ToolResult)
-	c.Require().True(ok, "want a tool_result block, got %T", block)
 	c.Eq("tu_1", tr.ToolUseID, "tool use id")
 	c.Require().Len(tr.Content, 2, "want an image block then a text block")
 	img, ok := tr.Content[0].(msg.Image)
@@ -32,9 +30,7 @@ func TestToolResultBlockCarriesImages(t *testing.T) {
 	c.Eq("label", text.Text, "text")
 
 	// A text-only result still yields exactly one text content block.
-	plainBlock := toolResultBlock("tu_2", toolmeta.Result{Text: "hi"}, true)
-	plain, ok := plainBlock.(msg.ToolResult)
-	c.Require().True(ok, "want a tool_result block, got %T", plainBlock)
+	plain := toolResultBlock("tu_2", toolmeta.Result{Text: "hi"}, true)
 	c.Require().Len(plain.Content, 1, "want one text block")
 	plainText, ok := plain.Content[0].(msg.Text)
 	c.Require().True(ok, "want a text block, got %T", plain.Content[0])

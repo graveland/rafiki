@@ -22,7 +22,7 @@ const (
 	// readTrailerReserve is headroom left below toolmeta.MaxToolResultSize
 	// for read's continuation trailer. The trailer is appended *after* the
 	// byte budget is spent, so a budget equal to the outer cap pushes the
-	// result over it, and truncateToolResult — which cuts from the tail —
+	// result over it, and toolmeta.ClipText — which cuts from the tail —
 	// removes the trailer and the last line or two with it. The model then
 	// gets a silently short file and no offset to resume from, which is the
 	// precise defect these budgets were added to fix. 1 KiB is ~14x the

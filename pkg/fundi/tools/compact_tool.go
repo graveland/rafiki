@@ -10,7 +10,8 @@ import (
 // CompactService admits a compaction for the child bound by the daemon.
 type CompactService interface {
 	// Compact returns the admission result. EndTurn is true when the caller's
-	// turn must end after this result without another model call (fundi).
+	// turn must end after this result. Fundi stops the model loop; on the
+	// MCP face the flag keeps this old-session result from claiming a notice.
 	Compact(ctx context.Context, handover, file, memory string) (text string, endTurn bool, err error)
 }
 

@@ -641,8 +641,8 @@ func exclusiveBatch(ev *Events, uses []toolUse) bool {
 // an empty name, and forwarding them to the API would cause a 400 rejection).
 // Instead, an is_error result is fabricated so the model sees the error and can
 // self-correct.
-func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Events, uses []toolUse) (bool, error) {
-	results := make([]msg.Block, len(uses))
+func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *Events, uses []toolUse) (bool, error) {
+	results := make([]msg.ToolResult, len(uses))
 	terminal := make([]bool, len(uses))
 	done := make([]chan struct{}, len(uses))
 	for i := range done {
@@ -680,10 +680,9 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 				}
 				// Only the TEXT is size-capped: an image is already bounded by the
 				// tool that produced it, and clipping an image is not meaningful.
-				// The registry already clipped the body before appending a notice.
-				if !result.HasNotice {
-					result.Text = toolmeta.ClipText(result.Text)
-				}
+				// Keep the original for delivery so scrubbing precedes clipping.
+				delivery := result
+				result.Text = toolmeta.ClipText(result.Text)
 				terminal[i] = result.EndTurn
 
 				emitMu.Lock()
@@ -691,7 +690,7 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 				ev.toolEnd(use.id, use.name, result, err)
 				emitMu.Unlock()
 
-				results[i] = toolResultBlock(use.id, result, err != nil)
+				results[i] = toolResultBlock(use.id, delivery, err != nil)
 				return nil // a failed tool is a marked result, never a group error
 			})
 		}
@@ -702,8 +701,7 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 	for i := range uses {
 		<-done[i]
 		endTurn = endTurn || terminal[i]
-		content := []msg.Block{results[i]}
-		row, err := conv.AppendUser(ctx, content)
+		content, row, err := persistToolResult(ctx, conv, tools, results[i], !terminal[i])
 		if err != nil {
 			persistErr = err
 			cancel()
@@ -718,13 +716,39 @@ func executeBatch(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev
 	return endTurn, persistErr
 }
 
+type userRowAppender interface {
+	AppendUser(context.Context, []msg.Block) (store.Appended, error)
+}
+
+// Reserve at the ordered write boundary: no later batch member can hold a
+// claim when an earlier write fails. The observer gets the committed text.
+func persistToolResult(ctx context.Context, conv userRowAppender, tools ToolSet, result msg.ToolResult, nonterminal bool) ([]msg.Block, store.Appended, error) {
+	last := len(result.Content) - 1 // toolResultBlock always adds a final text block
+	text := result.Content[last].(msg.Text)
+	var finish func(bool)
+	if source, ok := tools.(toolmeta.NoticePreparer); ok && nonterminal && !result.IsError {
+		text.Text, finish = source.PrepareToolNotice(ctx, text.Text)
+	}
+	delivered := false
+	if finish == nil {
+		text.Text = toolmeta.ClipText(text.Text)
+	} else {
+		defer func() { finish(delivered) }()
+	}
+	result.Content[last] = text
+	content := []msg.Block{result}
+	row, err := conv.AppendUser(ctx, content)
+	delivered = err == nil
+	return content, row, err
+}
+
 // toolResultBlock builds the tool_result content block sent back to the model.
 // Images come first, mirroring llm.UserContent's block order; the text block
 // is always present (even when empty) so a text-free image-only result still
 // has the shape every consumer expects. This is the only place a tool's images
 // are turned into message content, so a change here is what the live request,
 // the persisted message row, and the event log all inherit.
-func toolResultBlock(id string, r toolmeta.Result, isErr bool) msg.Block {
+func toolResultBlock(id string, r toolmeta.Result, isErr bool) msg.ToolResult {
 	content := make([]msg.Block, 0, len(r.Images)+1)
 	for _, img := range r.Images {
 		if len(img.Data) == 0 {

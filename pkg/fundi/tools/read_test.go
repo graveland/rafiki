@@ -368,7 +368,7 @@ func TestReadToolRoundTripContinueOffset(t *testing.T) {
 // enforcing that they agree — the same duplication hazard CLAUDE.md flags
 // for APP_NAME. When they were equal, read filled its budget to just under
 // the cap and *then* appended the continuation trailer, pushing the result
-// over; truncateToolResult cuts from the tail, so it removed the trailer
+// over; toolmeta.ClipText cuts from the tail, so it removed the trailer
 // and the last line with it. The model received a short file and no offset
 // to resume from: the exact defect per-tool budgets were introduced to fix,
 // invisible to every test that called Execute directly.
@@ -391,7 +391,7 @@ func TestReadBudgetLeavesRoomForTrailer(t *testing.T) {
 	c.NoError(err)
 
 	// The property that matters: the complete result, trailer included, is
-	// under the outer cap, so truncateToolResult never fires on a read.
+	// under the outer cap, so toolmeta.ClipText never fires on a read.
 	c.LessOrEqual(toolmeta.MaxToolResultSize, len(res.Text), "read result is")
 	c.StrContains(res.Text, "offset=", "byte-capped read must carry a continuation offset")
 }

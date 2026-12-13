@@ -70,7 +70,7 @@ func pyRunProgressFixture(t *testing.T, delay time.Duration) (*httptest.Server, 
 	sdk := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpSrv }, nil)
 	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
-			posts.serve(sdk, w, r, "c-child", time.Now())
+			posts.serve(sdk, w, r, "c-child", time.Now(), false)
 			return
 		}
 		sdk.ServeHTTP(w, r)

@@ -56,6 +56,7 @@ type mcpBashPost struct {
 	ctx     context.Context
 	arrived time.Time
 	childID string
+	notices *mcpNoticeWriter
 }
 
 type mcpBashPosts struct {
@@ -67,11 +68,17 @@ type mcpBashPosts struct {
 // headers but not the POST context, so correlate the two at the face. The
 // key is overwritten after auth and session ownership checks, never accepted
 // from the client. Keep the entry only while the SDK serves the POST.
-func (p *mcpBashPosts) serve(sdk http.Handler, w http.ResponseWriter, r *http.Request, childID string, arrived time.Time) {
+func (p *mcpBashPosts) serve(sdk http.Handler, w http.ResponseWriter, r *http.Request, childID string, arrived time.Time, trackNotices bool) {
 	key := strconv.FormatUint(p.seq.Add(1), 10)
 	r = r.Clone(r.Context())
 	r.Header.Set(mcpBashPostHeader, key)
-	p.posts.Store(key, mcpBashPost{ctx: r.Context(), arrived: arrived, childID: childID})
+	post := mcpBashPost{ctx: r.Context(), arrived: arrived, childID: childID}
+	if trackNotices {
+		post.notices = &mcpNoticeWriter{ResponseWriter: w, ctx: post.ctx}
+		w = post.notices
+		defer post.notices.close()
+	}
+	p.posts.Store(key, post)
 	defer p.posts.Delete(key)
 	sdk.ServeHTTP(w, r)
 }

@@ -18,6 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/quota"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/toolmeta"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -76,6 +77,8 @@ type mcpFace struct {
 	// holds no caller state.
 	versionProbe *mcp.Server
 	bashPosts    mcpBashPosts
+	// Optional per-child notice source, captured when building the child server.
+	noticesForChild func(string) toolmeta.NoticeSource
 }
 
 // principal identifies the caller a session is bound to. UserID alone is not
@@ -179,7 +182,7 @@ func (f *mcpFace) Routes() (string, http.Handler) {
 		}
 		endRequest := f.beginRequest(sid)
 		if isChildPost := p.ChildID != "" && r.Method == http.MethodPost; isChildPost {
-			f.bashPosts.serve(sdk, w, r, p.ChildID, arrived)
+			f.bashPosts.serve(sdk, w, r, p.ChildID, arrived, f.noticesForChild != nil)
 		} else {
 			sdk.ServeHTTP(w, r)
 		}
@@ -497,6 +500,9 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	if isChild {
 		opts.Parent = newParentReporter(ctrl, id.ChildID)
 		opts.ChildID = id.ChildID
+		if f.noticesForChild != nil {
+			opts.Notices = f.noticesForChild(id.ChildID)
+		}
 		// The schedule tools, bound to THIS child like Parent above — the
 		// tool methods take no child id. The budget gate earlier in this
 		// function already wraps them.
@@ -665,6 +671,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 
 	srv := mcpserver.New(mcpserver.Options{
 		Tools:           toolset,
+		DecorateSuccess: f.bashPosts.noticeDecorator(id.ChildID, opts.Notices, opts.Scrub),
 		Descriptions:    mcpToolDescriptions,
 		ServerOptions:   settlementHooksFor(owner, track),
 		RegisterSession: settlementRegistrationFor(owner, track),

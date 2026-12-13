@@ -235,46 +235,38 @@ func TestExecuteContainsAPanicFromConcurrentTools(t *testing.T) {
 	}
 }
 
-func TestNoticeAppendedOnlyToSuccess(t *testing.T) {
+func TestNoticeRegistryReservesOnlyAtWriteBoundary(t *testing.T) {
 	c := assert.NewAborting(t)
-	notice := "daemon notice"
-	calls := 0
-	r := DefaultBlueprint.MaterializeAll(ToolOpts{Notices: func() string { calls++; return notice }})
+	var calls int
+	r := DefaultBlueprint.MaterializeAll(ToolOpts{Notices: func(context.Context, int) (string, func(bool)) {
+		calls++
+		return "daemon notice", func(bool) {}
+	}})
 	r.Register(fineTool{})
-	r.Register(panickingTool{msg: "panic-test"})
-	ctx := context.Background()
-	got, err := r.Execute(ctx, "fine", nil)
+	got, err := r.Execute(context.Background(), "fine", nil)
 	c.NoError(err)
-	c.Eq("still here\n\ndaemon notice", got.Text)
+	c.Eq("still here", got.Text)
+	c.Eq(0, calls)
+	text, finish := r.PrepareToolNotice(context.Background(), got.Text)
+	c.Eq("still here\n\ndaemon notice", text)
 	c.Eq(1, calls)
-	_, err = r.Execute(ctx, "panic-test", nil)
-	c.StrContains(contextToolErrorText(err), "panicked")
-	_, err = r.Execute(ctx, "missing-tool", nil)
-	c.StrContains(contextToolErrorText(err), "unknown tool")
-	r.Register(&unpinTool{})
-	_, err = r.Execute(ctx, "unpin", json.RawMessage(`{}`))
-	c.Eq("unpin: id is required", contextToolErrorText(err))
-	c.Eq(1, calls)
-	notice = ""
-	got, err = r.Execute(ctx, "fine", nil)
-	c.NoError(err)
-	c.EqDeep(toolmeta.Result{Text: "still here"}, got)
-	c.Eq(2, calls)
+	finish(true)
 }
 
-func TestNoticeAppendedAfterScrubAndClip(t *testing.T) {
+func TestNoticeRegistryMaterializeOnlyScrubsBeforeClipping(t *testing.T) {
 	c := assert.NewAborting(t)
-	scrubbed := false
-	raw := strings.Repeat("sensitive-value", toolmeta.MaxToolResultSize)
-	safe := strings.ReplaceAll(raw, "sensitive-value", "[hidden]")
-	notice := strings.Repeat("n", 1024)
+	raw := "sensitive-value " + strings.Repeat("body", toolmeta.MaxToolResultSize)
+	notice := "sensitive-value notice"
 	r := DefaultBlueprint.MaterializeOnly(ToolOpts{
 		Context: fakeContextService{text: raw},
-		Scrub:   func(s string) string { c.Eq(raw, s); scrubbed = true; return safe },
-		Notices: func() string { c.True(scrubbed); return notice },
+		Scrub:   func(s string) string { return strings.ReplaceAll(s, "sensitive-value", "[hidden]") },
+		Notices: func(context.Context, int) (string, func(bool)) { return notice, func(bool) {} },
 	}, []string{"context_usage"})
 	got, err := r.Execute(context.Background(), "context_usage", json.RawMessage(`{}`))
 	c.NoError(err)
-	c.True(got.HasNotice)
-	c.Eq(toolmeta.ClipText(safe)+"\n\n"+notice, got.Text)
+	text, finish := r.PrepareToolNotice(context.Background(), got.Text)
+	c.True(strings.HasPrefix(text, "[hidden] body"))
+	c.True(strings.HasSuffix(text, "\n\n[hidden] notice"))
+	c.True(len(text) <= toolmeta.MaxToolResultSize)
+	finish(true)
 }

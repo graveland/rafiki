@@ -233,7 +233,7 @@ func TestBridgeAbsentArgumentsBecomeEmptyObject(t *testing.T) {
 		got = string(input)
 		return tools.NewTextResult("ok"), nil
 	}}
-	handler := handlerFor(probe, nil, nil)
+	handler := handlerFor(probe, nil, nil, nil)
 	if _, err := handler(context.Background(), &mcp.CallToolRequest{Params: &mcp.CallToolParamsRaw{Name: "probe"}}); err != nil {
 		t.Fatalf("handler: %v", err)
 	}
@@ -281,4 +281,18 @@ func TestBridgeRegisterSessionFiresWithTheCallingSession(t *testing.T) {
 	plain := bridgeSession(t, Options{Tools: []tools.Tool{probe}})
 	_, err := plain.CallTool(t.Context(), &mcp.CallToolParams{Name: "probe"})
 	c.NoError(err, "call with no hook")
+}
+
+func TestBridgeNoticeSkipsTerminalSuccess(t *testing.T) {
+	c := assert.NewAborting(t)
+	probe := &fakeTool{name: "compact", desc: "terminal", schema: objSchema, exec: func(context.Context, tools.ToolInput) (tools.ToolResult, error) {
+		return tools.ToolResult{Text: "compacting", EndTurn: true}, nil
+	}}
+	cs := bridgeSession(t, Options{Tools: []tools.Tool{probe}, DecorateSuccess: func(_ context.Context, _ *mcp.CallToolRequest, r *mcp.CallToolResult) {
+		r.Content[0].(*mcp.TextContent).Text = "unexpected notice"
+	}})
+	got, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "compact"})
+	c.NoError(err)
+	c.False(got.IsError)
+	c.Eq("compacting", resultText(t, got))
 }

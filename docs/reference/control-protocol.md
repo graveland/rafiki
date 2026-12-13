@@ -4828,6 +4828,15 @@ The shared TLS listener advertises `http/1.1` only in ALPN
 HTTP/2; streamable HTTP works over it, needing neither an Upgrade nor h2 —
 only the flush.
 
+**Tool-result notices.** When a child has a daemon notice source, the next
+successful nonterminal tool result may carry a notice after a blank line.
+A decorated result has `_meta["rafiki/notice-delivery"]: true`. The POST
+acknowledges the claimed notice only after a full write and flush of that
+SSE result, not when the tool handler returns. A failed send releases the
+claim for another tool result; it never retries the tool. A flush is not an
+end-to-end client receipt. The combined text is capped at 50 KiB; only the
+tool body is clipped. An oversized notice is retained, not partially sent.
+
 **Where it is mounted.** Inside the proxy face, via `pkg/server.Handler`'s
 `MCPPath`/`MCP` and `h.Mount` — the same tree as `/v1/messages` and the Connect
 routes, under the same `UserTokenAuth` wrap. It is deliberately NOT mounted in

@@ -235,7 +235,7 @@ func (t *webfetchTool) Execute(ctx context.Context, input ToolInput) (ToolResult
 	// limit. The old Budget{MaxBytes: 100KB} could never fire, because
 	// LimitReader had already capped the body at exactly that — so a 60 KB
 	// page skipped the spill entirely and was instead tail-clipped by
-	// truncateToolResult with no spill file, leaving the model no way to
+	// toolmeta.ClipText with no spill file, leaving the model no way to
 	// reach the rest.
 	content = t.p.ClipBudget(fenceUntrusted(in.URL, content), spillName,
 		Budget{MaxBytes: toolmeta.MaxToolResultSize - webfetchTrailerReserve})

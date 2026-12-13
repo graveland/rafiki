@@ -1,21 +1,13 @@
-// Package toolmeta holds the two things the agent loop and the tools it runs
-// must agree on: the id of the tool call currently executing, carried in
-// context, and the largest result a tool may return.
-//
-// It is a leaf package rather than part of pkg/agentloop for a dependency
-// reason. pkg/fundi/tools needs both symbols, and importing pkg/agentloop to get
-// them pulled the entire agent runtime — pkg/llm, pkg/store, and through them
-// pgx — into every binary that merely runs tools, the executor included. The
-// whole edge was a context accessor and a constant.
-//
-// Nothing here may grow a dependency. If something needs one, it belongs in
-// pkg/agentloop instead.
+// Package toolmeta holds the common result and call metadata shared by the
+// tool and agent loop packages. It stays stdlib-only so binaries that run tools
+// do not pull in the conversation runtime or its database dependencies.
 package toolmeta
 
 import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // Result is what a tool hands back to the agent loop. Text is the common case;
@@ -34,9 +26,6 @@ type Result struct {
 	PromotedJob string
 	// EndTurn ends the turn after this batch's results are persisted, without another model call.
 	EndTurn bool
-	// HasNotice means Text already contains a clipped tool body followed by a
-	// daemon notice. Do not clip again: that would cut the notice off the tail.
-	HasNotice bool
 }
 
 // Image is one image content block riding a tool result. MediaType is an IANA
@@ -47,8 +36,7 @@ type Image struct {
 	Data      []byte
 }
 
-// MaxToolResultSize is the blind, content-agnostic cap on a tool result
-// body, before any daemon notice is appended.
+// MaxToolResultSize caps tool result text, including any attached notice.
 //
 // A tool that budgets its own output must reserve headroom BELOW this number:
 // the clip cuts from the tail, so a tool whose own budget equals this one gets
@@ -58,12 +46,19 @@ const MaxToolResultSize = 50 * 1024
 
 // ClipText caps the tool body, breaking at a newline near the limit.
 func ClipText(text string) string {
-	if len(text) <= MaxToolResultSize {
+	return clipText(text, MaxToolResultSize)
+}
+
+func clipText(text string, limit int) string {
+	if len(text) <= limit {
 		return text
 	}
-	cut := MaxToolResultSize - 100 // room for the truncation note
+	cut := limit - 100 // room for the truncation note
 	if idx := strings.LastIndex(text[:cut], "\n"); idx > cut/2 {
 		cut = idx
+	}
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
 	}
 	return text[:cut] + fmt.Sprintf("\n... (truncated, %d bytes omitted)", len(text)-cut)
 }
