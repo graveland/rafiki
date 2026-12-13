@@ -410,7 +410,7 @@ func (s *Session) ApplyHistory(ev *rafikiv1.Event) {
 
 func (s *Session) applyPayload(ev *rafikiv1.Event) {
 	// An unset ts, or the epoch an older row decodes to, means "unknown".
-	if ts := ev.GetTs(); ts != nil && ts.AsTime().Unix() > 0 {
+	if ts := ev.GetTs(); ts != nil && ts.IsValid() && ts.AsTime().Unix() > 0 {
 		s.evAt = ts.AsTime()
 	}
 	defer func() { s.evAt = time.Time{} }()
@@ -676,7 +676,13 @@ func (s *Session) applyUserMessage(um *rafikiv1.UserMessage) {
 		if reopened {
 			s.Finalized = i
 		}
+		// Keep the receipt's position, but not its local clock when the
+		// captured row has a timestamp. Stored scrollback cuts on that
+		// timestamp, and the prompt may share it with the captured reply.
 		at := s.Blocks[i].At
+		if !s.evAt.IsZero() {
+			at = s.evAt
+		}
 		if text == "" && len(images) == 0 {
 			s.Blocks = slices.Delete(s.Blocks, i, i+1)
 		} else {
@@ -767,21 +773,35 @@ func (s *Session) attachToolResult(tr *rafikiv1.ToolResultBlock) {
 			if s.Blocks[i].ToolCalls[j].ID != tr.GetToolUseId() {
 				continue
 			}
-			s.Blocks[i].ToolCalls[j].Result = TextFromContent(tr.GetContent())
-			s.Blocks[i].ToolCalls[j].HasResult = true
-			s.Blocks[i].ToolCalls[j].Images = imagesFrom(tr.GetContent())
-			// Never DOWNGRADE a failure. tool_execution_end may already have
-			// said this call failed, and it is the more direct witness — it
-			// carries the tool's own error. A stored tool_result block whose
-			// is_error is absent or false would otherwise turn a ✗ back into a
-			// ✓, which is the one direction that must never happen silently.
-			if tr.GetIsError() {
-				s.Blocks[i].ToolCalls[j].IsError = true
-			}
-			s.Blocks[i].ToolCalls[j].Running = false
+			applyToolResult(&s.Blocks[i].ToolCalls[j], tr)
 			return
 		}
 	}
+}
+
+// FinishHistoryPage completes a read-only scrollback page. Results on newer
+// pages still belong to the tool call here, but no live events can edit this
+// page. A genuinely unanswered call must not stall its renderer's cache.
+func (s *Session) FinishHistoryPage(newer map[string]*rafikiv1.ToolResultBlock) {
+	for i := range s.Blocks {
+		for j := range s.Blocks[i].ToolCalls {
+			call := &s.Blocks[i].ToolCalls[j]
+			if tr := newer[call.ID]; tr != nil {
+				applyToolResult(call, tr)
+			}
+		}
+	}
+	s.settleAll()
+}
+
+func applyToolResult(call *ToolCall, tr *rafikiv1.ToolResultBlock) {
+	call.Result = TextFromContent(tr.GetContent())
+	call.HasResult = true
+	call.Images = imagesFrom(tr.GetContent())
+	// A stored result must not downgrade a failure already witnessed by a
+	// tool_execution_end event.
+	call.IsError = call.IsError || tr.GetIsError()
+	call.Running = false
 }
 
 func (s *Session) applyAssistantMessage(am *rafikiv1.AssistantMessage) {

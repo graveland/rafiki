@@ -21,8 +21,10 @@ import (
 // This is view state, deliberately not on session.Session, which is a pure
 // event state machine.
 type paneState struct {
-	renderer *renderer
-	vp       viewport.Model
+	renderer   *renderer
+	vp         viewport.Model
+	scrollback *scrollback
+	topOnFill  bool
 	// atBottom drives the follow-mode decision and the position readout.
 	atBottom bool
 	// contentLines is the transcript's REAL length, before the blank rows
@@ -168,6 +170,9 @@ func (p *paneState) invalidate() {
 	p.renderer.cachedUpTo = 0
 	p.renderer.lastFP = ""
 	p.renderer.liveOut = nil
+	if p.scrollback != nil && p.scrollback.reader != nil {
+		p.scrollback.reader.invalidate()
+	}
 }
 
 // pane returns childID's pane state, creating it on first use.
@@ -177,19 +182,24 @@ func (c *Cockpit) pane(childID string) *paneState {
 	}
 	p := c.panes[childID]
 	if p == nil {
-		vp := viewport.New()
-		// SoftWrap stays OFF and the RENDERER wraps instead. The viewport
-		// re-wraps every line on every Update and every View — 10.9ms and
-		// 10.6ms on a 6933-line transcript, against 2.4µs and 167µs without —
-		// so a held arrow key outran the screen. Wrapping in the renderer is
-		// cached with the rest of the block and repeats the gutter on
-		// continuation rows, which soft wrap left bare.
-		p = &paneState{renderer: newRenderer(), vp: vp, atBottom: true}
-		// The renderer shares the cockpit's ONE image store, so the same bytes
-		// seen from two panes are thumbnailed once and share one Kitty id.
-		p.renderer.images = c.images
+		p = c.newPane()
 		c.panes[childID] = p
 	}
+	return p
+}
+
+func (c *Cockpit) newPane() *paneState {
+	vp := viewport.New()
+	// SoftWrap stays OFF and the RENDERER wraps instead. The viewport
+	// re-wraps every line on every Update and every View — 10.9ms and
+	// 10.6ms on a 6933-line transcript, against 2.4µs and 167µs without —
+	// so a held arrow key outran the screen. Wrapping in the renderer is
+	// cached with the rest of the block and repeats the gutter on
+	// continuation rows, which soft wrap left bare.
+	p := &paneState{renderer: newRenderer(), vp: vp, atBottom: true}
+	// The renderer shares the cockpit's ONE image store, so the same bytes
+	// seen from two panes are thumbnailed once and share one Kitty id.
+	p.renderer.images = c.images
 	return p
 }
 

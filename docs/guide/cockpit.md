@@ -104,6 +104,20 @@ Two focus targets — the input box and the agent rail — toggled with `⇥`.
 | `PgUp`/`PgDn`, `home`/`end` | Scroll the transcript without leaving the input box |
 | `↑` / `↓` | Move the cursor; with nowhere to move, scroll the transcript |
 
+The transcript opens on the newest page (normally 128 stored events). At the
+oldest line of a page, press `PgUp` again to load the previous page, including
+history from before a compaction. At the bottom of an older page, press `PgDn`
+again to move toward newer messages, or `End` to return to the newest view.
+This also works when reading a conversation from search. Only the current
+page is laid out; the client retains a few nearby pages and fetches evicted
+pages again if you revisit them.
+
+While you follow a growing live conversation, the client can release old
+settled content once it finds where the live transcript overlaps the saved
+one. This does not pause the stream or delete anything from history. Older
+pages show the stored transcript, not transient live diagnostics. If the
+client cannot confirm the overlap, it keeps the live content.
+
 The key picks the mode; nothing is inferred from agent state. `⏎` sends a
 `STEER`, and the daemon resolves it — inject into the turn that is running, or
 run it as the next turn when none is (`fundi.HandleSteerWithAttachments`). That

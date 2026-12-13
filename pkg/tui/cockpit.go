@@ -1382,7 +1382,15 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// and the task box shows viewing()'s ledger.
 			cmd = c.fetchTasks(c.viewing())
 		}
-		return c, tea.Batch(waitForEvent(c.focusCh), c.maybeReseed(cmd), c.syncOSC())
+		return c, tea.Batch(waitForEvent(c.focusCh), c.maybeReseed(cmd), c.syncOSC(), c.maybeRollHistory())
+
+	case rollHistoryMsg:
+		c.applyHistoryRoll(msg)
+		return c, nil
+
+	case olderHistoryMsg:
+		c.applyOlderHistory(msg)
+		return c, nil
 
 	case historyMsg:
 		delete(c.historyInFlight, msg.childID)
@@ -1416,6 +1424,7 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, ev := range msg.events {
 			s.ApplyHistory(ev)
 		}
+		c.seedScrollback(msg.childID, false, s, msg.events)
 		// The message may have been persisted while this child was not being
 		// streamed, in which case the history is the acknowledgement. Only a
 		// fundi row is retired here: a fetched transcript cannot say whether a
@@ -1643,6 +1652,9 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			return c, nil
 		}
+		if p := c.panes[msg.convID]; p != nil && p.scrollback != nil && (p.scrollback.page != 0 || p.scrollback.inFlight) {
+			return c, nil // a refresh must not displace the reader or invalidate its request
+		}
 		// A fresh session per response: GetHistory is the conversation as it
 		// stands now, and ApplyHistory appends rather than reconciling, so
 		// folding a second read into the first session would render every
@@ -1652,6 +1664,8 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		for _, ev := range msg.events {
 			s.ApplyHistory(ev)
 		}
+		c.pane(msg.convID).invalidate()
+		c.seedScrollback(msg.convID, true, s, msg.events)
 		c.sessions[msg.convID] = s
 		c.touch(msg.convID)
 		// A search session has no stream to resume, so no cursor is set.
@@ -2150,11 +2164,9 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		// all: with PgUp/PgDn reading from here, nobody tabbed away, and a key
 		// that only works in a pane you never visit is a key that does not
 		// work. ^A/^E keep line-start/line-end for editing.
-		c.jumpScroll(true)
-		return c, nil
+		return c, c.jumpTranscriptScroll(c.focused(), true)
 	case key.Matches(msg, k.ScrollBottom):
-		c.jumpScroll(false)
-		return c, nil
+		return c, c.jumpTranscriptScroll(c.focused(), false)
 	case key.Matches(msg, k.ScrollPageUp), key.Matches(msg, k.ScrollPageDown):
 		// Outright: a three-line box has no pages, so paging it is meaningless
 		// and the transcript is what was meant.
@@ -2194,9 +2206,7 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			// You just spoke; you want the reply. Pin to the bottom even if you
 			// had scrolled up to re-read something before sending.
 			if f := c.focused(); f != "" {
-				p := c.pane(f)
-				p.vp.GotoBottom()
-				p.atBottom = true
+				_ = c.jumpTranscriptScroll(f, false)
 			}
 			return c, c.sendWith(mode, text, images)
 		}
@@ -2595,7 +2605,7 @@ func (c *Cockpit) handleTreeKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "up", "down", "pgup", "pgdown":
 			return c.scrollTranscript(id, msg)
 		case "home", "end":
-			c.jumpTranscriptScroll(id, k == "home")
+			return c.jumpTranscriptScroll(id, k == "home")
 		}
 		return nil
 	}
@@ -3085,8 +3095,7 @@ func (c *Cockpit) handleSearchReadKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, 
 		key.Matches(msg, k.ScrollLineUp), key.Matches(msg, k.ScrollLineDown):
 		return c, c.scrollSearch(msg), true
 	case key.Matches(msg, k.ScrollTop), key.Matches(msg, k.ScrollBottom):
-		c.jumpSearchScroll(key.Matches(msg, k.ScrollTop))
-		return c, nil, true
+		return c, c.jumpTranscriptScroll(c.searchConv, key.Matches(msg, k.ScrollTop)), true
 	case key.Matches(msg, k.NextAttention), key.Matches(msg, k.PrevAttention),
 		key.Matches(msg, k.HopPrev), key.Matches(msg, k.HopNext):
 		return c, nil, true
@@ -3105,43 +3114,43 @@ func (c *Cockpit) scrollTranscript(id string, msg tea.KeyPressMsg) tea.Cmd {
 	if id == "" {
 		return nil
 	}
-	p := c.pane(id)
+	p := c.pane(id).displayPane()
+	switch {
+	case p.vp.AtTop() && key.Matches(msg, c.keys.ScrollLineUp, c.keys.ScrollPageUp):
+		return c.pageTranscript(id, true)
+	case p.vp.AtBottom() && key.Matches(msg, c.keys.ScrollLineDown, c.keys.ScrollPageDown):
+		return c.pageTranscript(id, false)
+	}
 	var cmd tea.Cmd
 	p.vp, cmd = p.vp.Update(msg)
 	p.atBottom = p.vp.AtBottom()
 	return cmd
 }
 
-// jumpSearchScroll sends the browsed transcript to the top or the bottom. The
-// viewport binds neither home nor end itself.
-func (c *Cockpit) jumpSearchScroll(top bool) {
-	c.jumpTranscriptScroll(c.searchConv, top)
-}
-
-func (c *Cockpit) jumpTranscriptScroll(id string, top bool) {
+func (c *Cockpit) jumpTranscriptScroll(id string, top bool) tea.Cmd {
 	if id == "" {
-		return
+		return nil
 	}
-	p := c.pane(id)
+	root := c.pane(id)
 	if top {
+		p := root.displayPane()
+		if p.vp.AtTop() {
+			return c.pageTranscript(id, true)
+		}
 		p.vp.GotoTop()
+		p.atBottom = p.vp.AtBottom()
 	} else {
-		p.vp.GotoBottom()
+		if b := root.scrollback; b != nil {
+			b.navigation++ // an in-flight read must not pull End back into history
+			b.page, b.reader = 0, nil
+			b.trim()
+		}
+		root.vp.GotoBottom()
+		root.atBottom = true
 	}
-	p.atBottom = p.vp.AtBottom()
+	return nil
 }
 
-// openSearch switches the rail column to the conversation search. The agent
-// rail's own state is left untouched (cursor, folds, scroll), so closing
-// search restores it exactly; the focus pane search was entered from is
-// remembered for the way back. A rail reopened on its previous results shows
-// them again with no round trip; an empty one fetches its first top-level
-// page now, undebounced, because the open is the deliberate act.
-//
-// The open is also a REST on the row under the cursor, so its transcript is
-// fetched again: a preview armed before the rail closed died with the previous
-// seq, and reopening on the same row must not leave the pane reading "No
-// messages yet" until the cursor moves.
 func (c *Cockpit) openSearch() tea.Cmd {
 	if c.search == nil {
 		c.search = newSearchRail()
@@ -3334,18 +3343,12 @@ func (c *Cockpit) searchPreviewSettle(seq int) tea.Cmd {
 // searchHistoryCmd loads a conversation's transcript by its own id, the way
 // the search rail reads: conversation-keyed, so a conversation whose linked
 // agent is closed, and which therefore names no child the cockpit knows,
-// still reads whole. The events carry no child identity on this path, which
+// can still be read. The events carry no child identity on this path, which
 // is what lets them apply into a session keyed by the conversation.
 func (c *Cockpit) searchHistoryCmd(convID string) tea.Cmd {
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		resp, err := c.client.GetHistory(ctx,
-			connect.NewRequest(&rafikiv1.GetHistoryRequest{ConversationId: convID}))
-		if err != nil {
-			return searchHistoryMsg{convID: convID, err: err}
-		}
-		return searchHistoryMsg{convID: convID, events: resp.Msg.GetEvents()}
+		events, err := c.getTranscriptPage(convID, true, time.Time{})
+		return searchHistoryMsg{convID: convID, events: events, err: err}
 	}
 }
 
@@ -3426,8 +3429,9 @@ func (c *Cockpit) readonlyTranscript(id string, width, height int) string {
 		}
 		return styleMeta.Render("No messages yet.")
 	}
-	p := c.pane(id)
-	lines := p.linesFor(s, width, height, renderOpts{
+	root := c.pane(id)
+	p := root.displayPane()
+	lines := p.linesFor(root.displaySession(s), width, height, renderOpts{
 		expandArgs:     c.expandArgs,
 		drawImages:     c.drawImages(),
 		smallIDs:       c.caps.smallIDs(),
@@ -3439,6 +3443,9 @@ func (c *Cockpit) readonlyTranscript(id string, width, height int) string {
 	}
 	conv := p.vp.View()
 	if strings.TrimSpace(ansi.Strip(conv)) == "" {
+		if root.displaySession(s) != s {
+			return styleMeta.Render("No displayable messages on this history page.")
+		}
 		conv = styleMeta.Render("No messages yet; this conversation has no recorded turns.")
 	}
 	return conv
@@ -3657,38 +3664,8 @@ func (c *Cockpit) expandPastes(text string) string {
 	return text
 }
 
-// scrollFocused forwards a key to the focused child's viewport.
-//
-// The viewport keeps its DEFAULT keymap here — ↑/↓, j/k, space, PgUp/PgDn —
-// which is safe precisely because typing is inactive while this pane holds
-// focus. That is the payoff of the focus ring; with a permanently-focused
-// textarea none of those keys were available.
-// jumpScroll sends the focused pane to the top or the bottom. The viewport's
-// default keymap binds neither home nor end.
-func (c *Cockpit) jumpScroll(top bool) {
-	f := c.focused()
-	if f == "" {
-		return
-	}
-	p := c.pane(f)
-	if top {
-		p.vp.GotoTop()
-	} else {
-		p.vp.GotoBottom()
-	}
-	p.atBottom = p.vp.AtBottom()
-}
-
 func (c *Cockpit) scrollFocused(msg tea.KeyPressMsg) tea.Cmd {
-	f := c.focused()
-	if f == "" {
-		return nil
-	}
-	p := c.pane(f)
-	var cmd tea.Cmd
-	p.vp, cmd = p.vp.Update(msg)
-	p.atBottom = p.vp.AtBottom()
-	return cmd
+	return c.scrollTranscript(c.focused(), msg)
 }
 
 // modeForKey maps an input-pane keystroke to a send mode.
@@ -3911,24 +3888,8 @@ func (c *Cockpit) historyCmd(childID string) tea.Cmd {
 		after = n.Latest
 	}
 	return func() tea.Msg {
-		// GetHistory is one unpaginated query over the WHOLE conversation
-		// (pkg/store/messages.go's Load has no LIMIT), converted and marshaled
-		// in one response. 30s was tight enough that a genuinely large
-		// conversation could time out here and fall through to historyMsg's
-		// err branch, which replays the entire durable event log instead --
-		// strictly more data than this query reads, and over the visibly
-		// sequential fallback path to boot. Generous rather than tight: a
-		// slow-but-alive daemon should get the chance to finish the query
-		// that is provably cheaper than the fallback it would otherwise
-		// trigger.
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-		defer cancel()
-		resp, err := c.client.GetHistory(ctx,
-			connect.NewRequest(&rafikiv1.GetHistoryRequest{ChildId: childID}))
-		if err != nil {
-			return historyMsg{childID: childID, after: after, err: err}
-		}
-		return historyMsg{childID: childID, events: resp.Msg.GetEvents(), after: after}
+		events, err := c.getTranscriptPage(childID, false, time.Time{})
+		return historyMsg{childID: childID, after: after, events: events, err: err}
 	}
 }
 
@@ -4505,7 +4466,8 @@ func (c *Cockpit) convWidth() int {
 // it avoids a join/split every frame, and when log-backed paging lands the
 // YOffset shift after a prepend is exactly len(prepended).
 func (c *Cockpit) syncViewport(p *paneState, lines []string) {
-	wasAtBottom := p.vp.AtBottom()
+	wasAtBottom := p.vp.AtBottom() && !p.topOnFill
+	p.topOnFill = false
 	prev := p.vp.YOffset()
 
 	h := c.transcriptHeight()
@@ -4682,8 +4644,25 @@ func (c *Cockpit) scrollPosition() string {
 	if f == "" {
 		return ""
 	}
-	p := c.panes[f]
-	if p == nil || p.contentLines == 0 || p.atBottom {
+	root := c.panes[f]
+	if root == nil {
+		return ""
+	}
+	if b := root.scrollback; b != nil {
+		if b.inFlight {
+			return "loading history…"
+		}
+		if b.page > 0 {
+			return "history page " + itoa(int64(b.page+1)) + " · End: newest"
+		}
+		if !b.before.IsZero() || len(b.pages) > 0 {
+			if root.vp.AtTop() {
+				return "↑ older history"
+			}
+		}
+	}
+	p := root.displayPane()
+	if p.contentLines == 0 || p.atBottom {
 		return ""
 	}
 	total := p.contentLines
@@ -4971,14 +4950,19 @@ func (c *Cockpit) View() tea.View {
 		conv = styleMeta.Render("Pick an agent — ↑/↓ to browse, ⏎ to open.")
 	case c.sessions[f] != nil:
 		s := c.sessions[f]
-		p := c.pane(f)
-		lines := p.linesFor(s, convWidth, c.transcriptHeight(), renderOpts{
+		root := c.pane(f)
+		p := root.displayPane()
+		ov := overlay{}
+		if p == root {
+			ov = c.overlayFor(f)
+		}
+		lines := p.linesFor(root.displaySession(s), convWidth, c.transcriptHeight(), renderOpts{
 			expandArgs:     c.expandArgs,
 			drawImages:     c.drawImages(),
 			smallIDs:       c.caps.smallIDs(),
 			expandInjected: c.expandInjected,
 			timeMode:       c.timeMode,
-		}, c.overlayFor(f))
+		}, ov)
 		// An empty transcript is a real, STEADY state -- a child whose event
 		// log holds nothing but its lifecycle events, which is every freshly
 		// created agent until it is asked something. The renderer used to
@@ -4998,6 +4982,8 @@ func (c *Cockpit) View() tea.View {
 			// transcript. The only honest non-empty case left is a fetch that
 			// has not landed.
 			switch {
+			case p != root:
+				conv = styleMeta.Render("No displayable messages on this history page.")
 			case !c.historyInFlight[f]:
 				// Blank while a fetch is in flight: the blocks are on their
 				// way, and the pane should not describe a conversation it has
