@@ -30,13 +30,13 @@ var (
 // Store is the question record's storage contract.
 //
 // Every method that names an owner filters by it before anything else, so a
-// foreign id answers exactly like a missing one. The three methods that name
-// only an asker (OpenForAsker, HasOpenOperatorTurn, CatchUp) are scoped by that
-// child instead: a child id is unique across owners, and the daemon resolves it
-// from its own child row. Every write is one transaction, and every write that
-// can deliver returns whether it inserted the asker's inbox row, so the caller
-// can kick delivery after the commit. The question it returns names the asker
-// (AskedBy), which is the child to kick.
+// foreign id answers exactly like a missing one. The four methods that name
+// only an asker (OpenForAsker, HasOpenOperatorTurn, CatchUp, ClosedAskers) are
+// scoped by that child instead: a child id is unique across owners. Every write
+// is one transaction, and every write that can deliver returns whether it
+// inserted the asker's inbox row, so the caller can kick delivery after the
+// commit. The question it returns names the asker (AskedBy), which is the child
+// to kick.
 //
 // Every returned Question carries its Events in seq order. A write that
 // delivered also carries the advanced DeliveredSeq, so a caller publishing the
@@ -82,6 +82,14 @@ type Store interface {
 	// HasOpenOperatorTurn reports whether the asker has an open question
 	// waiting on the operator, and the newest such question's title.
 	HasOpenOperatorTurn(ctx context.Context, askedBy string) (bool, string, error)
+
+	// ClosedAskers reports which of the given askers have a DURABLY closed
+	// child row (conversations.child.closed_at set). A row that does not exist,
+	// or exists and is not closed, is absent from the result: an asker owned by
+	// another daemon and absent from this daemon's live store is still
+	// reachable, so a client must not disable reply for it. Closure is durable
+	// state, never a question of which daemon holds the child in memory.
+	ClosedAskers(ctx context.Context, askedBy []string) (map[string]bool, error)
 
 	// CatchUp delivers everything an asker has not been given yet, one
 	// transaction per question, and reports whether it inserted any inbox row.

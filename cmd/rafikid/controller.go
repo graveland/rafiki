@@ -4686,6 +4686,11 @@ func (c *Controller) Close(childID string) error {
 		if err := c.tombstoneChild(childID); err != nil {
 			return err
 		}
+		// The tombstone is what makes the asker durably closed, so republish its
+		// open questions now: a watcher holding one keeps the reply box until it
+		// hears the new state, and a reply to a closed asker is delivered to
+		// nobody (design §5.4).
+		c.publishClosedAskerQuestions(childID)
 	}
 
 	// The child's Vault token goes with the row. Run the end-of-use check

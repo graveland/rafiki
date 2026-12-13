@@ -129,11 +129,12 @@ func TestQuestionBindingCarriesTheResolvedCaller(t *testing.T) {
 	ck.Eq("c_fundi", store.gotAsker, "an update is attributed to the same asker")
 }
 
-// TestQuestionBindingListTreatsEmptyAsUnfiltered pins the adapter's half of the
-// tool conventions: question_list sends State="" for state=all, and empty Turn,
-// Ledger, GroupID and Since are unfiltered too. A zero ListFilter is the
-// store's own "no filter", so passing them through unchanged is the contract.
-func TestQuestionBindingListTreatsEmptyAsUnfiltered(t *testing.T) {
+// TestQuestionBindingListIsTheCallersOwn pins the adapter's half of the tool
+// conventions: question_list sends State="" for state=all, empty Turn, Ledger,
+// GroupID and Since are unfiltered, and AskedBy is the BINDING's child. Design
+// §4 makes question_list "the caller's open questions", so an agent never reads
+// another top-level agent's questions (or its answers) of the same owner.
+func TestQuestionBindingListIsTheCallersOwn(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := questionCallerFixture(t)
 	store := &fakeQuestionStore{}
@@ -143,10 +144,12 @@ func TestQuestionBindingListTreatsEmptyAsUnfiltered(t *testing.T) {
 	if _, err := svc.List(context.Background(), tools.QuestionFilter{}); err != nil {
 		t.Fatalf("List: %v", err)
 	}
-	ck.EqDeep(questions.ListFilter{}, store.gotFilter, "empty tool fields must reach the store as no filter")
+	ck.EqDeep(questions.ListFilter{AskedBy: "c_fundi"}, store.gotFilter,
+		"empty tool fields reach the store as no filter except the caller's own asker")
 	ck.Eq("u1", store.gotOwner, "a list is scoped to the child's owner")
 
-	// A named filter survives the conversion, Since included.
+	// A named filter survives the conversion, Since included, and the asker
+	// stays the caller's.
 	if _, err := svc.List(context.Background(), tools.QuestionFilter{
 		State: "answered", Turn: "operator", Ledger: "proj", GroupID: "g_1",
 		Since: "2026-12-12T00:00:00Z", Limit: 7,
@@ -158,6 +161,7 @@ func TestQuestionBindingListTreatsEmptyAsUnfiltered(t *testing.T) {
 	ck.Eq(questions.TurnOperator, f.Turn)
 	ck.Eq("proj", f.Ledger)
 	ck.Eq("g_1", f.GroupID)
+	ck.Eq("c_fundi", f.AskedBy, "question_list is the caller's own questions")
 	ck.Eq(7, f.Limit)
 	ck.False(f.Since.IsZero(), "Since must be parsed from the tool's RFC3339 string")
 
@@ -237,26 +241,30 @@ func TestChildQuestionBindingSatisfiesTheToolsInterface(t *testing.T) {
 	ck.NotNil(svc)
 }
 
-// TestQuestionBindingResolvesTheAskerClosedFact pins the one field the record
-// does not carry: whether the asker can still be reached, which the service
-// resolves from the live store so a client can show "asker closed".
-func TestQuestionBindingResolvesTheAskerClosedFact(t *testing.T) {
+// TestQuestionBindingAskerClosedComesFromTheDurableRow pins the one field the
+// record does not carry: whether the asker is DURABLY closed. Local presence is
+// not closure, so a child spawned later by another daemon (absent from this
+// daemon's store, its row open) stays reply-capable, and a closed row reads
+// closed even while this daemon still holds it.
+func TestQuestionBindingAskerClosedComesFromTheDurableRow(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := questionCallerFixture(t)
-	store := &fakeQuestionStore{question: questions.Question{ID: "q_1", AskedBy: "c_fundi"}}
+	store := &fakeQuestionStore{question: questions.Question{ID: "q_1", AskedBy: "c_elsewhere"}}
 	c.questionStore = store
 	svc := c.questionServiceForChild("c_fundi")
 
 	view, err := svc.Get(context.Background(), "q_1")
 	ck.Require().NoError(err, "Get")
-	ck.False(view.AskerClosed, "a live asker is not closed")
+	ck.False(view.AskerClosed,
+		"an asker absent from this daemon's store but open in the database is reachable")
 
-	// The same question whose asker this daemon does not hold live state for.
-	ck.Require().NoError(c.st.Update("c_fundi", func(*childstore.Session) {}))
-	store.question.AskedBy = "c_elsewhere"
+	// The same question whose asker row is durably closed, even though this
+	// daemon still holds a live snapshot for it.
+	store.question.AskedBy = "c_fundi"
+	store.closedAskers = map[string]bool{"c_fundi": true}
 	view, err = svc.Get(context.Background(), "q_1")
 	ck.Require().NoError(err, "Get")
-	ck.True(view.AskerClosed, "an asker with no live row reads closed")
+	ck.True(view.AskerClosed, "a durably closed asker reads closed")
 }
 
 // TestCommittedQuestionMarksTheAskerForWake pins the other end of the notify

@@ -46,6 +46,13 @@ type fakeQuestionStore struct {
 	// test can drive the derived waiting_on=question fact without a database.
 	openTurn  bool
 	openTitle string
+	// openForAsker is OpenForAsker's answer, so a close test can drive the
+	// republish of the closed asker's questions.
+	openForAsker []questions.Question
+	// closedAskers is ClosedAskers' answer: the askers whose DURABLE child row
+	// is closed. An asker absent from it is open, whatever this daemon's live
+	// store holds.
+	closedAskers map[string]bool
 	// The arguments of the last write/read, so a binding test can assert that
 	// the caller the adapter carries is the one the store was called with (and
 	// that no tool argument widened it).
@@ -124,9 +131,26 @@ func (f *fakeQuestionStore) List(_ context.Context, owner string, filter questio
 	return f.listed, f.nextPage, nil
 }
 
-func (f *fakeQuestionStore) OpenForAsker(context.Context, string) ([]questions.Question, error) {
+func (f *fakeQuestionStore) OpenForAsker(_ context.Context, askedBy string) ([]questions.Question, error) {
 	f.record("OpenForAsker")
-	return nil, f.err
+	f.mu.Lock()
+	f.gotAskedBy = askedBy
+	f.mu.Unlock()
+	return f.openForAsker, f.err
+}
+
+func (f *fakeQuestionStore) ClosedAskers(_ context.Context, askedBy []string) (map[string]bool, error) {
+	f.record("ClosedAskers")
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make(map[string]bool, len(askedBy))
+	for _, id := range askedBy {
+		if f.closedAskers[id] {
+			out[id] = true
+		}
+	}
+	return out, nil
 }
 
 func (f *fakeQuestionStore) HasOpenOperatorTurn(_ context.Context, askedBy string) (bool, string, error) {
@@ -364,6 +388,68 @@ func TestQuestionWritesRefuseASecretInEveryField(t *testing.T) {
 	check("a reply carrying the base64 value", err)
 }
 
+// TestQuestionCreateRefusesAnInvalidLedger pins design §3's "explicit and
+// validated, defaulting the way task_add defaults": a ledger no task could use
+// is refused before any row is written, naming the field, so a question never
+// sits under a path the task ledger cannot.
+func TestQuestionCreateRefusesAnInvalidLedger(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := questionCallerFixture(t)
+	store := &fakeQuestionStore{}
+	c.questionStore = store
+	svc := &questionService{c: c, store: store}
+	child := callerContext(&server.Identity{Via: server.ProvenanceChildToken, ChildID: "c_fundi"})
+
+	for _, ledger := range []string{
+		"projects.rafiki.auto-load",            // auto-load is for memories only
+		"shared.projects",                      // the reserved shared prefix
+		"projects." + strings.Repeat("a", 257), // a label over the 256-character cap
+	} {
+		_, err := svc.CreateQuestion(child, questions.CreateInput{Ledger: ledger, Title: "t", Body: "b"})
+		ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "ledger %q must be refused", ledger)
+		ck.StrContains(err.Error(), "ledger", "the refusal names the field")
+	}
+	ck.Eq(0, len(store.called()), "a refused ledger writes no row, got %v", store.called())
+
+	// An empty ledger is not refused here: the store defaults it to the asker's
+	// own child ledger, the way task_add defaults.
+	store.question = questions.Question{ID: "q_1", AskedBy: "c_fundi"}
+	_, err := svc.CreateQuestion(child, questions.CreateInput{Title: "t", Body: "b"})
+	ck.Require().NoError(err, "an empty ledger must reach the store and default there")
+}
+
+// TestQuestionCloseRepublishesTheAskerClosedState pins the close path's half of
+// design §5.4: when the asker closes, every watching client must be told, or it
+// keeps the reply box and an operator reply is delivered to nobody. The close
+// republishes each of the child's open questions with the new state.
+func TestQuestionCloseRepublishesTheAskerClosedState(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_asker", Kind: protocol.KindFundi, Status: protocol.StatusExited,
+		Cwd: t.TempDir(), StartedAt: time.Now(), LastActivity: time.Now(),
+	})
+	q := questions.Question{ID: "q_1", Owner: "u1", Ledger: "p", AskedBy: "c_asker",
+		State: questions.StateOpen, Rev: 1, Seq: 3}
+	ctrl.questionStore = &fakeQuestionStore{
+		openForAsker: []questions.Question{q},
+		closedAskers: map[string]bool{"c_asker": true},
+	}
+	sub := ctrl.questionWatch.subscribe("u1", "")
+	defer sub.Cancel()
+
+	ck.Require().NoError(ctrl.Close("c_asker"), "Close")
+
+	select {
+	case ch := <-sub.Changes:
+		ck.Require().NotNil(ch.Question, "the open question is republished as an upsert")
+		ck.Eq("q_1", ch.Question.ID)
+		ck.True(ch.Question.AskerClosed, "the republished state says the asker is closed")
+	case <-time.After(2 * time.Second):
+		t.Fatal("closing the asker published nothing: every watcher would keep the reply box")
+	}
+}
+
 // TestQuestionStoreErrorMapping pins the code and the sentence each store
 // refusal becomes. A foreign id, a missing id and a non-asker answer the same
 // NotFound: which one it was is not the caller's business.
@@ -435,17 +521,25 @@ func TestQuestionServicePublishesOnlyACommittedWrite(t *testing.T) {
 	}
 }
 
-// TestQuestionRowReportsAClosedAsker pins asker_closed: a question whose asker
-// this daemon holds no live row for is closed or unknown, and both mean nothing
-// delivered will reach it.
+// TestQuestionRowReportsAClosedAsker pins asker_closed to DURABLE closure: a
+// row that does not exist, or exists and is not closed, is not closed. An asker
+// owned by another daemon is absent from this daemon's live store and is still
+// reachable; a closed row is closed even while this daemon still holds it.
 func TestQuestionRowReportsAClosedAsker(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := questionCallerFixture(t)
-	svc := &questionService{c: c}
-	ck.False(svc.row(questions.Question{ID: "q_1", AskedBy: "c_fundi"}).AskerClosed,
-		"a live asker is not closed")
-	ck.True(svc.row(questions.Question{ID: "q_1", AskedBy: "c_gone"}).AskerClosed,
-		"an unknown asker is closed")
+	store := &fakeQuestionStore{}
+	svc := &questionService{c: c, store: store}
+
+	row, err := svc.row(context.Background(), questions.Question{ID: "q_1", AskedBy: "c_elsewhere"})
+	ck.Require().NoError(err, "row")
+	ck.False(row.AskerClosed,
+		"an asker this daemon does not hold but whose row is open is reachable")
+
+	store.closedAskers = map[string]bool{"c_fundi": true}
+	row, err = svc.row(context.Background(), questions.Question{ID: "q_1", AskedBy: "c_fundi"})
+	ck.Require().NoError(err, "row")
+	ck.True(row.AskerClosed, "a durably closed asker reads closed")
 }
 
 // TestQuestionHubPublishesPerOwnerAndLedger pins the fan-out: only the owner's
@@ -507,6 +601,38 @@ func TestQuestionHubPublishesPerOwnerAndLedger(t *testing.T) {
 		ck.True(ch.Question == nil)
 	case <-time.After(2 * time.Second):
 		t.Fatal("the removal was not published")
+	}
+}
+
+// TestQuestionHubDropsAnOlderChange pins the hub's per-question ordering: a row
+// lock orders the commits by seq, but each writer publishes after its own
+// commit, so a removal at seq 5 can reach the hub before an older upsert at seq
+// 4. The clients cannot recover from that (the removal deletes the held copy,
+// and the late upsert then inserts a ghost open question), so the hub drops a
+// change whose seq is not higher.
+func TestQuestionHubDropsAnOlderChange(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newQuestionHub()
+	sub := h.subscribe("u1", "")
+	defer sub.Cancel()
+
+	removal := questions.Question{ID: "q_1", Owner: "u1", Ledger: "p", State: questions.StateAnswered, Seq: 5}
+	h.publish(connectapi.QuestionRow{Question: removal})
+	late := questions.Question{ID: "q_1", Owner: "u1", Ledger: "p", State: questions.StateOpen, Seq: 4}
+	h.publish(connectapi.QuestionRow{Question: late})
+
+	select {
+	case ch := <-sub.Changes:
+		ck.Eq("q_1", ch.RemovedID, "the removal is the change that arrives")
+		ck.Eq(int64(5), ch.Seq)
+		ck.True(ch.Question == nil, "a removal carries no question")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the removal was not published")
+	}
+	select {
+	case ch := <-sub.Changes:
+		t.Fatalf("an older seq was published after a newer one, so a client would re-insert a ghost: %+v", ch)
+	default:
 	}
 }
 
@@ -588,6 +714,38 @@ func TestReplayInboxCatchesUpQuestions(t *testing.T) {
 	c.replayInbox(context.Background(), "c_1")
 	ck.Eq(1, len(store.caughtUp), "replayInbox must catch up questions for the child")
 	ck.Eq("c_1", store.caughtUp[0])
+}
+
+// TestCatchUpQuestionsKicksDeliveryWhenItInserts pins the boot half of design
+// §5's "after commit, if the asker is live, the daemon calls its ordinary inbox
+// delivery": a row boot catch-up inserts for a child already live must be
+// delivered now, not wait for an unrelated delivery. A catch-up that inserted
+// nothing kicks nothing.
+func TestCatchUpQuestionsKicksDeliveryWhenItInserts(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := questionCallerFixture(t)
+	mem := inbox.NewMemory()
+	_, err := mem.Accept(context.Background(), inbox.Inbound{
+		ChildID: "c_fundi", Mode: inbox.ModeSteer, Text: "the operator's answer",
+	})
+	ck.Require().NoError(err, "seed a pending inbox row")
+	deliveries := 0
+	c.inbox = inbox.NewQueue(inbox.QueueConfig{
+		Store: mem,
+		Deliver: func(context.Context, inbox.Batch) (bool, error) {
+			deliveries++
+			return true, nil
+		},
+	})
+	store := &fakeQuestionStore{inserted: false}
+	c.questionStore = store
+
+	c.catchUpQuestions(context.Background())
+	ck.Eq(0, deliveries, "a catch-up that inserted no row kicks no delivery")
+
+	store.inserted = true
+	c.catchUpQuestions(context.Background())
+	ck.Eq(1, deliveries, "an inserted catch-up row must be delivered to its live asker")
 }
 
 // TestQuestionProceduresPolicyGate pins the GATE and the TABLE, not the

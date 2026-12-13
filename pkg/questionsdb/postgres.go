@@ -328,6 +328,36 @@ func (s *Store) HasOpenOperatorTurn(ctx context.Context, askedBy string) (bool, 
 	return true, title, nil
 }
 
+// ClosedAskers reports which of askedBy have a child row whose closed_at is
+// set. A row that does not exist, or exists and is not closed, is absent from
+// the result, so a caller reads it as not closed: an asker owned by another
+// daemon is reachable even though this daemon holds no live state for it, and
+// its question must keep its reply box.
+func (s *Store) ClosedAskers(ctx context.Context, askedBy []string) (map[string]bool, error) {
+	out := make(map[string]bool, len(askedBy))
+	if len(askedBy) == 0 {
+		return out, nil
+	}
+	rows, err := s.pool.Query(ctx, `SELECT c.child_id
+	  FROM conversations.child c
+	 WHERE c.child_id = ANY($1) AND c.closed_at IS NOT NULL`, askedBy)
+	if err != nil {
+		return nil, fmt.Errorf("questions: closed askers: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("questions: closed askers: %w", err)
+		}
+		out[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("questions: closed askers: %w", err)
+	}
+	return out, nil
+}
+
 // deliver inserts the asker's inbox row for what the record now says, on the
 // caller's transaction, and advances delivered_seq only when a row was really
 // inserted. through is the highest operator event seq the frame covers, so a

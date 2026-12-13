@@ -175,8 +175,12 @@ func (b childQuestionBinding) Reply(ctx context.Context, id string, rev int64, t
 
 // List passes the filter through with the tool's own conventions: an empty
 // State is NO filter (question_list sends "" for state=all), and an empty Turn,
-// Ledger, GroupID or Since is unfiltered too. The store refuses an unrecognised
-// state or turn, so a bad value is still the caller's error.
+// Ledger, GroupID or Since is unfiltered too. AskedBy is the BINDING's child,
+// not a tool argument: design §4 makes question_list "the caller's open
+// questions", so an agent never reads another top-level agent's questions of the
+// same owner. The Connect ListQuestions stays owner-wide (its caller table says
+// so); only the tool face narrows. The store refuses an unrecognised state or
+// turn, so a bad value is still the caller's error.
 func (b childQuestionBinding) List(ctx context.Context, f tools.QuestionFilter) ([]tools.QuestionView, error) {
 	var since time.Time
 	if f.Since != "" {
@@ -195,6 +199,7 @@ func (b childQuestionBinding) List(ctx context.Context, f tools.QuestionFilter) 
 		Turn:    questions.Turn(f.Turn),
 		Ledger:  f.Ledger,
 		GroupID: f.GroupID,
+		AskedBy: caller.child,
 		Since:   since,
 		Limit:   f.Limit,
 	})

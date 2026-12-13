@@ -23,6 +23,15 @@ import (
 type questionHub struct {
 	mu     sync.Mutex
 	owners map[string]map[*questionSub]struct{}
+	// lastSeq is the highest seq published per question id. A row lock orders
+	// the COMMITS by seq, but each writer publishes after its own commit, so a
+	// removal at seq 5 can reach this map before an older upsert at seq 4. The
+	// clients' own rule (apply only a higher seq) cannot save them: the removal
+	// deletes the held copy, and the late upsert then finds nothing held and
+	// INSERTS it as an open question. Dropping a change whose seq is not higher
+	// keeps the order the commits had. A final state keeps its entry; the map is
+	// bounded by the questions touched since boot.
+	lastSeq map[string]int64
 }
 
 // questionWatchBuffer bounds one subscriber's backlog. A change is a whole
@@ -39,7 +48,10 @@ type questionSub struct {
 }
 
 func newQuestionHub() *questionHub {
-	return &questionHub{owners: make(map[string]map[*questionSub]struct{})}
+	return &questionHub{
+		owners:  make(map[string]map[*questionSub]struct{}),
+		lastSeq: make(map[string]int64),
+	}
 }
 
 // subscribe registers a watcher for one owner, optionally narrowed to one
@@ -78,11 +90,23 @@ func (h *questionHub) remove(sub *questionSub) {
 // publish sends one committed question to the owner's watchers. A question in a
 // final state is sent as a removal: it leaves the open view, and the change's
 // seq still orders it against what a client holds.
+//
+// A change whose seq is not higher than the last one published for that id is
+// DROPPED: writers publish after their own commits, so an older seq can arrive
+// after a newer one, and a late upsert after a removal would re-insert a ghost
+// open question in every client. The per-question high-water mark is what holds
+// the order the commits had.
 func (h *questionHub) publish(row connectapi.QuestionRow) {
 	q := row.Question
 	if q.Owner == "" {
 		return
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if last, ok := h.lastSeq[q.ID]; ok && q.Seq <= last {
+		return
+	}
+	h.lastSeq[q.ID] = q.Seq
 	ch := connectapi.QuestionChange{Seq: q.Seq}
 	if q.State.Final() {
 		ch.RemovedID = q.ID
@@ -90,8 +114,6 @@ func (h *questionHub) publish(row connectapi.QuestionRow) {
 		rec := row
 		ch.Question = &rec
 	}
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	for sub := range h.owners[q.Owner] {
 		if sub.ledger != "" && sub.ledger != q.Ledger {
 			continue

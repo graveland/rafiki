@@ -3864,7 +3864,7 @@ Every event payload is classified into a tier:
 | `Error` | durable | Turn or engine level error event. Code `capture_not_persisted` marks a claude turn whose rows could not be stored, `turn_failed` one that failed upstream with capture intact (see "Message events"), `claude_launch_failed` a claude child that died at LAUNCH — before establishing a session (or, on resume, on a binary that rejected a flag) — carrying its own stderr tail, or `(the process printed nothing on stderr)` when it printed none. A launch failure publishes this because `child_exited` carries only a code; the process's own words are the diagnosis, and they reach the daemon from an executor-hosted child too (`pkg/daraja/host.go` relays stderr for every hosted kind) |
 | `CompactionBoundary` | durable | Claude Code or fundi compacted this child's context (trigger, optional pre/post token counts, summary text) |
 | `ScriptOutput` | durable | One coalesced chunk of a script child's stdout or stderr. Fields: `stream` (`"stdout"`/`"stderr"`) and `text` — the newline-terminated lines or split pieces carried verbatim. Produced by the daemon's per-child coalescer (`cmd/rafikid/script_output.go`); see "Script output" below |
-| `OperatorState` | durable | The operator-facing display state of a child changed (see "Operator display state" below). Fields: `display_state` (working/waiting/failed/idle/exited), `waiting_on` (set only when `display_state` is `waiting`: operator/schedule/job/children/events) and `msg` (the human sentence). Server-derived and deduplicated: published only when the (state, waiting_on, msg) tuple differs from the last published one. `AgentStatus` remains the machine status and is unchanged |
+| `OperatorState` | durable | The operator-facing display state of a child changed (see "Operator display state" below). Fields: `display_state` (working/waiting/failed/idle/exited), `waiting_on` (set only when `display_state` is `waiting`: operator/question/schedule/job/children/events) and `msg` (the human sentence). Server-derived and deduplicated: published only when the (state, waiting_on, msg) tuple differs from the last published one. `AgentStatus` remains the machine status and is unchanged |
 | `ChildRenamed` | durable | A live child was renamed (`Control.Rename`). Field: `name`, the new trimmed name. Published after the child record and its conversations are updated; the rail stream carries it, so every open cockpit and web tab converges without a reseed |
 | `TasksChanged` | durable | The task ledger OWNED by this event's `child_id` changed. `kind` is one of `added`, `updated`, `dropped`, `assigned`, `orphaned` (a string, like `AgentStatus.state`, so a new kind needs no wire change); `tasks` are the rows the change touched as they read after it: `handle`, `content`, `active_form`, `status`, `assignee`, `drop_reason`; a `dropped` notice carries only subtree rows reading `dropped`, so a completed or failed descendant the drop left alone is not reported. Published only after the store mutation commits (`tasks.Notifying` wraps the ledger, `pkg/tasks/notify.go`; the one publisher is `Controller.publishTasksChanged`, `cmd/rafikid/task_ledger.go`), and silent on an error or a no-op mutation, so a consumer can never replay a change the ledger does not have. `assigned` (a spawned child's `task` handle) publishes on the SPAWNER's ledger (`Controller.Spawn`'s post-admission `Assign`) and `orphaned` (a dead child's unfinished rows) on each affected child ledger's bus (`Controller.handleChildExit`'s sweep); in both the event names whichever child owns that ledger |
 | `ContentBlockDelta` | ephemeral | Live token/text streaming delta |
@@ -4007,9 +4007,11 @@ still complete, and bounded well below `protocol.MaxFrameBytes` by the field
 caps:
 
 ```
-<rafiki-event source="question">q_01... "template removed mid-create" rev 3, answered by brent:
-b: drop the template condition from the ask set
-"yes, and send a found volume to its cluster's metad"
+<rafiki-event source="question">
+q_01... "template removed mid-create" rev 3
+answered by u_01...:
+b: "drop the template condition from the ask set"
+"yes, and send a found volume to its cluster's metadata"
 Full record: question_get q_01...
 </rafiki-event>
 ```
@@ -4066,7 +4068,7 @@ epoch bump.
 | Field | Meaning |
 |---|---|
 | `display_state` | One of `working`, `waiting`, `failed`, `idle`, `exited`. A string, not an enum, so the set may grow without regenerating clients — the same rule `status` follows. Empty is never a value: a server that cannot derive a state omits it |
-| `waiting_on` | The reason a child is `waiting`: `operator`, `schedule`, `job`, `children` or `events` (the set may grow). Set only when `display_state == "waiting"`; empty means "not waiting" |
+| `waiting_on` | The reason a child is `waiting`: `operator`, `question`, `schedule`, `job`, `children` or `events` (the set may grow). Set only when `display_state == "waiting"`; empty means "not waiting" |
 | `display_msg` | The human sentence explaining the state, rendered verbatim. Empty when there is nothing to say |
 
 The derivation is one function's answer, consumed by `list`, the rail and the

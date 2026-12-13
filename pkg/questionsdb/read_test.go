@@ -310,3 +310,32 @@ func TestTurnFollowsSeqNotCreatedAt(t *testing.T) {
 		c.Eq(q.Title, title, "the display line is the newest such question's title")
 	})
 }
+
+// TestClosedAskersReadsTheDurableRow pins asker_closed's source: durable child
+// closure, never this daemon's in-memory presence. A row owned by ANOTHER
+// daemon and still open is reachable (the old local-presence rule called it
+// closed and disabled reply); a row with closed_at set is closed; a row that
+// does not exist is not closed.
+func TestClosedAskersReadsTheDurableRow(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newFixture(t)
+
+	elsewhere := f.prefix + "elsewhere"
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.child
+		(child_id, kind, status, spawned_at, daemon_id, closed_at)
+		VALUES ($1, 'fundi', 'running', now(), $2, NULL)`, elsewhere, f.prefix+"other-daemon")
+	c.NoError(err, "insert another daemon's open child")
+
+	missing := f.prefix + "missing"
+	got, err := f.store.ClosedAskers(ctx, []string{f.asker, f.closed, elsewhere, missing})
+	c.NoError(err, "closed askers")
+	c.True(got[f.closed], "a row with closed_at set is closed")
+	c.False(got[f.asker], "an open row is not closed")
+	c.False(got[elsewhere], "another daemon's open row is not closed")
+	c.False(got[missing], "a row that does not exist is not closed")
+
+	empty, err := f.store.ClosedAskers(ctx, nil)
+	c.NoError(err, "closed askers with no ids")
+	c.Len(empty, 0, "no ids means no closure")
+}
