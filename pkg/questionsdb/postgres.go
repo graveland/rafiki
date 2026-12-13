@@ -331,7 +331,13 @@ func (s *Store) HasOpenOperatorTurn(ctx context.Context, askedBy string) (bool, 
 // deliver inserts the asker's inbox row for what the record now says, on the
 // caller's transaction, and advances delivered_seq only when a row was really
 // inserted. through is the highest operator event seq the frame covers, so a
-// catch-up that renders several missed events advances past all of them.
+// catch-up that covers several missed events advances past all of them.
+//
+// The frame is always the whole operator side (see questions.RenderFrame), not
+// the events after DeliveredSeq: every pending row for a question coalesces on
+// the question id, inbox.Coalesce keeps only the newest text per key, and a
+// delta frame would therefore drop an earlier operator reply whenever a second
+// action landed while the first row was still pending.
 func (s *Store) deliver(ctx context.Context, tx pgx.Tx, q questions.Question, through int64) (bool, error) {
 	if s.inbox == nil || q.AskedBy == "" {
 		return false, nil
@@ -341,7 +347,7 @@ func (s *Store) deliver(ctx context.Context, tx pgx.Tx, q questions.Question, th
 		Mode:    inbox.ModeSteer,
 		Source:  string(inject.KindQuestion),
 		Key:     q.ID,
-		Text:    questions.RenderFrame(q, q.Events, q.DeliveredSeq),
+		Text:    questions.RenderFrame(q, q.Events),
 	}
 	_, ok, err := s.inbox.AcceptQuestionTx(ctx, tx, in, s.daemonID)
 	if err != nil {

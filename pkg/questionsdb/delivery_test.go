@@ -148,8 +148,8 @@ func TestCatchUpDeliversOneFrameForThreeMissedEvents(t *testing.T) {
 	kind, body, ok := inject.Classify(rows[0].Text)
 	c.True(ok, "the catch-up frame is not an injected frame")
 	c.Eq(inject.KindQuestion, kind, "frame kind")
-	c.StrContains(body, "reply from "+f.user+": which case exactly?", "the first reply is missing")
-	c.StrContains(body, "reply from "+f.user+": the flag-off case, say", "the second reply is missing")
+	c.StrContains(body, `reply from `+f.user+`: "which case exactly?"`, "the first reply is missing")
+	c.StrContains(body, `reply from `+f.user+`: "the flag-off case, say"`, "the second reply is missing")
 	c.StrContains(body, "withdrawn by "+f.user, "the withdrawal is missing")
 	c.Eq(1, strings.Count(body, "Full record:"), "the frame repeats its footer")
 
@@ -160,6 +160,104 @@ func TestCatchUpDeliversOneFrameForThreeMissedEvents(t *testing.T) {
 	c.NoError(err, "second catch up")
 	c.False(inserted, "a second catch-up inserted a row")
 	c.Len(f.rows(t, f.closed), 1, "a second catch-up inserted a row")
+}
+
+// Two operator actions on one question can leave two pending inbox rows at
+// once (the asker is mid-delivery, budget-held, or between claude turns), and
+// every row for a question shares one coalesce key. inbox.Coalesce keeps only
+// the NEWEST text per key, so each frame is rendered from the whole operator
+// side: the newest pending frame must still carry every earlier operator
+// event. A delta frame loses the earlier reply for good, because the later
+// write advanced delivered_seq past it and neither delivery nor catch-up ever
+// resends it.
+func TestCoalesceKeepsEveryOperatorEventInTheNewestFrame(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		act  func(t *testing.T, f *fixture, id string)
+		want func(f *fixture) []string
+	}{
+		{
+			name: "reply then answer",
+			act: func(t *testing.T, f *fixture, id string) {
+				ctx := context.Background()
+				c := assert.NewAborting(t)
+				_, _, err := f.store.Reply(ctx, f.owner, operatorActor(f), id, 1, "which case exactly?")
+				c.NoError(err, "operator reply")
+				_, _, err = f.store.Answer(ctx, f.owner, f.user, id, 1, "b", "")
+				c.NoError(err, "operator answer")
+			},
+			want: func(f *fixture) []string {
+				return []string{
+					`reply from ` + f.user + `: "which case exactly?"`,
+					"answered by " + f.user + ":",
+					"b: drop the template condition",
+				}
+			},
+		},
+		{
+			name: "two replies",
+			act: func(t *testing.T, f *fixture, id string) {
+				ctx := context.Background()
+				c := assert.NewAborting(t)
+				_, _, err := f.store.Reply(ctx, f.owner, operatorActor(f), id, 1, "which case exactly?")
+				c.NoError(err, "first operator reply")
+				_, _, err = f.store.Reply(ctx, f.owner, operatorActor(f), id, 1, "the flag-off case, say")
+				c.NoError(err, "second operator reply")
+			},
+			want: func(f *fixture) []string {
+				return []string{
+					`reply from ` + f.user + `: "which case exactly?"`,
+					`reply from ` + f.user + `: "the flag-off case, say"`,
+				}
+			},
+		},
+		{
+			name: "reply then withdrawal",
+			act: func(t *testing.T, f *fixture, id string) {
+				ctx := context.Background()
+				c := assert.NewAborting(t)
+				_, _, err := f.store.Reply(ctx, f.owner, operatorActor(f), id, 1, "which case exactly?")
+				c.NoError(err, "operator reply")
+				_, _, err = f.store.Withdraw(ctx, f.owner, operatorActor(f), id, 1)
+				c.NoError(err, "operator withdrawal")
+			},
+			want: func(f *fixture) []string {
+				return []string{
+					`reply from ` + f.user + `: "which case exactly?"`,
+					"withdrawn by " + f.user,
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newFixture(t)
+			q := f.create(t, f.input())
+			tc.act(t, f, q.ID)
+
+			rows := f.rows(t, f.asker)
+			c.Len(rows, 2, "each operator action must leave its own pending row")
+			c.Eq(q.ID, rows[0].Key, "coalesce key of the first row")
+			c.Eq(q.ID, rows[1].Key, "coalesce key of the second row")
+
+			batches := inbox.Coalesce(rows, inbox.BatchConfig{})
+			c.Len(batches, 1, "two rows on one key must coalesce to one batch")
+			c.Len(batches[0].Frags, 1, "two rows on one key must coalesce to one fragment")
+			c.Len(batches[0].IDs, 2, "the coalesced batch must account for both rows")
+
+			kind, body, ok := inject.Classify(batches[0].Frags[0])
+			c.True(ok, "the delivered text is not an injected frame")
+			c.Eq(inject.KindQuestion, kind, "frame kind")
+			for _, want := range tc.want(f) {
+				c.StrContains(body, want, "the surviving frame lost an operator event")
+			}
+			c.Eq(1, strings.Count(body, "Full record:"), "the frame repeats its footer")
+
+			// The cursor moved past the earlier event, so catch-up will never
+			// resend it: the newest frame had to carry it.
+			c.Eq(int64(3), f.get(t, q.ID).DeliveredSeq, "delivered_seq must reach the newest operator event")
+		})
+	}
 }
 
 // The daemon-id fence is what makes a catch-up walk over a live child set safe:
