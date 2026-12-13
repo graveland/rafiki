@@ -541,10 +541,10 @@ class Client:
         set AND every ancestor's, so a child can narrow but never widen. A
         bare string raises ``TypeError``.
 
-        ``pins`` is a list of operator pins. Each dict (or generated
+        ``pins`` is a list of pinned instructions. Each dict (or generated
         ``PinSpec``) sets exactly one of ``text`` and ``memory_path``, and can
-        include ``why``. Memory paths are checked against the new child's
-        access. Pins are rendered at each launch; a fork also copies its
+        include ``why``. The new child must be allowed to read any named
+        memory. Pins are rendered at each launch; a fork also copies its
         source's pins.
 
         ``home_executor`` names (machine label or id) the executor where

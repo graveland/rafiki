@@ -197,7 +197,7 @@ patterns and never expanded at spawn, and checked at use against the child's
 set AND every ancestor's, so a child can narrow what it was given but never
 widen it.
 
-Set `SpawnRequest.pins` to supply operator instructions rendered into the
+Set `SpawnRequest.pins` to supply pinned instructions rendered into the
 child's system prompt at each launch. Each `pb::PinSpec` sets exactly one of
 `text` or `memory_path`, and may include `why`. The new child must be allowed
 to read the named memory. `PresetRow.pins` takes the same list.

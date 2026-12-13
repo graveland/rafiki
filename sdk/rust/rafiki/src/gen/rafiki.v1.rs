@@ -1278,8 +1278,9 @@ pub struct SpawnRequest {
     /// widens nothing a spawn of that preset does not.
     #[prost(bool, tag = "39")]
     pub preset_kind_override: bool,
-    /// Operator pins for the new child, rendered into its system prompt at every
-    /// launch. A fork also copies its source's pins.
+    /// Pinned instructions for the new child, rendered into its system prompt
+    /// at every launch. Child-allowed with the same authority as the spawn
+    /// prompt. A fork also copies its source's pins.
     #[prost(message, repeated, tag = "40")]
     pub pins: ::prost::alloc::vec::Vec<PinSpec>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
@@ -3125,7 +3126,7 @@ pub struct PresetRow {
     /// (a spawn inherits), present-and-empty = none, non-empty = those patterns.
     #[prost(message, optional, tag = "25")]
     pub secrets: ::core::option::Option<StringList>,
-    /// Operator pins applied when spawning from this preset.
+    /// Pinned instructions applied when spawning from this preset.
     #[prost(message, repeated, tag = "26")]
     pub pins: ::prost::alloc::vec::Vec<PinSpec>,
 }

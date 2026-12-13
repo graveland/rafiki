@@ -1066,11 +1066,15 @@ func formatCompactionBoundary(cb *rafikiv1.CompactionBoundary) string {
 	case cb.Trigger == "clear":
 		return divider + " context cleared " + divider
 	case cb.Trigger == "compact":
+		label := "context compacted by the agent"
 		if cb.HandoverBytes != nil {
-			return fmt.Sprintf("%s context compacted by the agent (hand-over %d bytes, from %s) %s",
-				divider, *cb.HandoverBytes, cb.HandoverSource, divider)
+			detail := fmt.Sprintf("hand-over %d bytes", *cb.HandoverBytes)
+			if cb.HandoverSource != "" {
+				detail += ", from " + cb.HandoverSource
+			}
+			label += " (" + detail + ")"
 		}
-		return divider + " context compacted by the agent " + divider
+		return divider + " " + label + " " + divider
 	case pre != nil && post != nil:
 		return fmt.Sprintf("— context compacted · %dk → %dk tokens —", *pre/1000, *post/1000)
 	case pre != nil:

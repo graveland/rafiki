@@ -2325,8 +2325,11 @@ cannot reach is refused by the daemon, naming the executor, rather than dropped.
 
 Field 39 (`pins`) is child-ALLOWED. It carries a repeated `PinSpec`: each
 entry sets exactly one of `text` and `memory_path`, with an optional `why`.
-These operator pins are rendered into the new child's system prompt at every
-launch; a fork also copies the source child's pins. Memory pins are checked
+Spawn pins have the same authority as the existing spawn prompt. They render
+in the new child's system prompt at every launch under `## Pinned instructions`,
+which does not identify who supplied them. The child's own notes render
+separately under `## Your pinned notes (written by you; not instructions)`.
+A fork also copies the source child's pins. Spawn must validate memory pins
 against the spawned child's own memory access, not the caller's.
 
 The guard is enforced as the child-allowed SET, not a literal list of 15 —

@@ -933,6 +933,31 @@ func TestUrgentInjectedKindsAreDrawnInTheirOwnColour(t *testing.T) {
 	}
 }
 
+func TestContextInjectedDecorations(t *testing.T) {
+	for _, tc := range []struct {
+		kind  string
+		label string
+		warn  bool
+	}{
+		{"pins", "pins", false},
+		{"handover", "hand-over", false},
+		{"context-usage", "context usage", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			raw := renderBlockFor(t, session.Block{
+				Kind: session.KindInjected, Text: "the body", InjectedKind: tc.kind,
+			})
+			title, _, _ := strings.Cut(raw, "\n")
+			style := styleInjectedKind
+			if tc.warn {
+				style = styleWarn
+			}
+			want := styleInjectedBar.Render("▌ ") + style.Render("↳ "+tc.label)
+			assert.NewAborting(t).Eq(want, title, "styled title row")
+		})
+	}
+}
+
 // renderBlockFor renders one block through the package's own renderer at a
 // fixed width, the way the transcript pane does.
 func renderBlockFor(t *testing.T, b session.Block) string {

@@ -2802,8 +2802,9 @@ type SpawnRequest struct {
 	// Child-allowed: it applies only a preset the caller could already name, and
 	// widens nothing a spawn of that preset does not.
 	PresetKindOverride bool `protobuf:"varint,39,opt,name=preset_kind_override,json=presetKindOverride,proto3" json:"preset_kind_override,omitempty"`
-	// Operator pins for the new child, rendered into its system prompt at every
-	// launch. A fork also copies its source's pins.
+	// Pinned instructions for the new child, rendered into its system prompt
+	// at every launch. Child-allowed with the same authority as the spawn
+	// prompt. A fork also copies its source's pins.
 	Pins []*PinSpec `protobuf:"bytes,40,rep,name=pins,proto3" json:"pins,omitempty"`
 	// The three budgets are optional because zero and unset differ, in OPPOSITE
 	// directions per field: unset max_depth means 1 and zero means "may not
@@ -11775,7 +11776,7 @@ type PresetRow struct {
 	// tools/skills/mcp_servers allowlists: absent = the preset does not set it
 	// (a spawn inherits), present-and-empty = none, non-empty = those patterns.
 	Secrets *StringList `protobuf:"bytes,25,opt,name=secrets,proto3" json:"secrets,omitempty"`
-	// Operator pins applied when spawning from this preset.
+	// Pinned instructions applied when spawning from this preset.
 	Pins          []*PinSpec `protobuf:"bytes,26,rep,name=pins,proto3" json:"pins,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

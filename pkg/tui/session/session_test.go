@@ -517,13 +517,15 @@ func TestCompactionBoundarySummaryIsAnInjectedBlock(t *testing.T) {
 
 func TestCompactionBoundaryShowsAgentHandover(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		bytes *int32
-		want  string
+		name   string
+		bytes  *int32
+		source string
+		want   string
 	}{
-		{"present", i32(128), "\u2014 context compacted by the agent (hand-over 128 bytes, from memory) \u2014"},
-		{"zero", i32(0), "\u2014 context compacted by the agent (hand-over 0 bytes, from memory) \u2014"},
-		{"absent", nil, "\u2014 context compacted by the agent \u2014"},
+		{"present", i32(128), "memory", "\u2014 context compacted by the agent (hand-over 128 bytes, from memory) \u2014"},
+		{"zero", i32(0), "memory", "\u2014 context compacted by the agent (hand-over 0 bytes, from memory) \u2014"},
+		{"absent", nil, "memory", "\u2014 context compacted by the agent \u2014"},
+		{"missing_source", i32(128), "", "\u2014 context compacted by the agent (hand-over 128 bytes) \u2014"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
@@ -532,7 +534,7 @@ func TestCompactionBoundaryShowsAgentHandover(t *testing.T) {
 			cb := ev.GetCompactionBoundary()
 			cb.Trigger = "compact"
 			cb.HandoverBytes = tc.bytes
-			cb.HandoverSource = "memory"
+			cb.HandoverSource = tc.source
 			s.Apply(ev)
 			c.Require().Len(s.Blocks, 1, "divider only")
 			c.Eq(session.KindSystem, s.Blocks[0].Kind, "divider kind")

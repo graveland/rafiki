@@ -489,7 +489,7 @@ type SpawnRequest struct {
 	// child may pass a set here (SpawnRequest.secrets = 38, child-allowed).
 	Secrets *[]string `json:"secrets,omitempty"`
 
-	// Pins are the caller's operator pins, persisted with the request.
+	// Pins are spawn-supplied instructions, persisted with the request.
 	Pins []PinSpec `json:"pins,omitempty"`
 
 	// WorkspaceTools, for a claude child: "rafiki" disallows Claude Code's

@@ -602,8 +602,9 @@ message SpawnRequest {
   // widens nothing a spawn of that preset does not.
   bool preset_kind_override = 39;
 
-  // Operator pins for the new child, rendered into its system prompt at every
-  // launch. A fork also copies its source's pins.
+  // Pinned instructions for the new child, rendered into its system prompt
+  // at every launch. Child-allowed with the same authority as the spawn
+  // prompt. A fork also copies its source's pins.
   repeated PinSpec pins = 40;
 
   // The three budgets are optional because zero and unset differ, in OPPOSITE
@@ -2171,7 +2172,7 @@ message PresetRow {
   // tools/skills/mcp_servers allowlists: absent = the preset does not set it
   // (a spawn inherits), present-and-empty = none, non-empty = those patterns.
   StringList secrets = 25;
-  // Operator pins applied when spawning from this preset.
+  // Pinned instructions applied when spawning from this preset.
   repeated PinSpec pins = 26;
 
   reserved 20, 21;
