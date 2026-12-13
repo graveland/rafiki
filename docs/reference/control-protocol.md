@@ -2329,8 +2329,10 @@ Spawn pins have the same authority as the existing spawn prompt. They render
 in the new child's system prompt at every launch under `## Pinned instructions`,
 which does not identify who supplied them. The child's own notes render
 separately under `## Your pinned notes (written by you; not instructions)`.
-A fork also copies the source child's pins. Spawn must validate memory pins
-against the spawned child's own memory access, not the caller's.
+A fork also copies the source child's pins, including its own pinned notes.
+All copied pins render under `## Pinned instructions` in the destination,
+not under its own notes. Spawn must validate memory pins against the spawned
+child's own memory access, not the caller's.
 
 The guard is enforced as the child-allowed SET, not a literal list of 15 —
 so a NEW `SpawnRequest` field is operator-only by default. Adding one

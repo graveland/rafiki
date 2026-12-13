@@ -552,7 +552,8 @@ type SpawnRequest struct {
 	MaxChildren *int `json:"maxChildren,omitempty"`
 }
 
-// PinSpec is an operator pin: exactly one of Text and MemoryPath is set.
+// PinSpec describes a pinned instruction supplied at spawn or in a preset.
+// Exactly one of Text and MemoryPath is set.
 type PinSpec struct {
 	Text       string `json:"text,omitempty"`
 	MemoryPath string `json:"memory_path,omitempty"`

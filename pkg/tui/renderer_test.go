@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
@@ -934,25 +935,26 @@ func TestUrgentInjectedKindsAreDrawnInTheirOwnColour(t *testing.T) {
 }
 
 func TestContextInjectedDecorations(t *testing.T) {
+	// Specify the expected palette and weight independently of the renderer's
+	// shared styles, without depending on the order of ANSI escape codes.
+	bar := lipgloss.NewStyle().Foreground(lipgloss.Color("8")).Render("▌ ")
+	routine := lipgloss.NewStyle().Foreground(lipgloss.Color("5")).Bold(true)
+	warning := lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
 	for _, tc := range []struct {
 		kind  string
-		label string
-		warn  bool
+		title string
+		style lipgloss.Style
 	}{
-		{"pins", "pins", false},
-		{"handover", "hand-over", false},
-		{"context-usage", "context usage", true},
+		{"pins", "↳ pins", routine},
+		{"handover", "↳ hand-over", routine},
+		{"context-usage", "↳ context usage", warning},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			raw := renderBlockFor(t, session.Block{
 				Kind: session.KindInjected, Text: "the body", InjectedKind: tc.kind,
 			})
 			title, _, _ := strings.Cut(raw, "\n")
-			style := styleInjectedKind
-			if tc.warn {
-				style = styleWarn
-			}
-			want := styleInjectedBar.Render("▌ ") + style.Render("↳ "+tc.label)
+			want := bar + tc.style.Render(tc.title)
 			assert.NewAborting(t).Eq(want, title, "styled title row")
 		})
 	}
