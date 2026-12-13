@@ -65,14 +65,20 @@ Same discipline as CLAUDE.md: rule + where it's enforced, no incident narration.
   keep its stale copy forever. Every change is applied only when its `seq` is
   higher than the copy held (equal is ignored: a buffered change can also be in
   the snapshot); a final-state change is a `removed_id`. A stream failure
-  reconnects with the rail's jittered backoff and resnapshots. The view is the
-  OPEN view: an RPC's final-state response removes the question at once rather
+  reconnects with the rail's jittered backoff and resnapshots. The store
+  exports `watchState` (`live`/`reconnecting`/`stopped`) and the screen says so
+  in a banner, because a queue that stopped updating must never look current.
+  The view is the OPEN view: an RPC's final-state response removes the question at once rather
   than waiting for the watch. An answer is FROZEN when the confirmation opens
   (`freezeAnswer`) and that payload is what is sent, so a push cannot change it;
   a group accept is previewed the same way (`previewGroupAccept`, exactly the
-  ids/revisions it will send). A `FailedPrecondition` is "the question changed":
-  the draft is kept, the refusal is shown, and nothing is retried. A reply is
-  never offered for an asker-closed question; an answer still is.
+  ids/revisions it will send). A reply freezes its revision on the first
+  keystroke and a withdraw freezes it when the dialog opens, so neither sends a
+  revision the operator never read. A `FailedPrecondition` is "the question
+  changed": the draft is kept, the refusal is shown, and nothing is retried
+  (the refused payload or dialog cannot be re-confirmed; a reply re-binds to
+  the current text on the next edit). A reply is never offered for an
+  asker-closed question; an answer still is.
 - **The transcript join rules** (`transcript.svelte.ts`, `Conversation`): read
   the child's latest event ordinal from `getChild` → fold `getHistory` →
   `StreamEvents {child, tier ALL}` from cursor `after = latest`. `latest` is

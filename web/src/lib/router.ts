@@ -17,14 +17,20 @@ export interface Route {
 export const MAX_TRANSCRIPT_PANES = 3
 
 /**
- * The tab's live-stream accounting. A browser allows about six HTTP/1.1
- * connections per origin, and one must stay free for the unary calls every
- * screen makes. The shell spends one on the rail (`rail.svelte.ts`, Agents
- * only), one on the questions watch (`questions.svelte.ts`, app-wide and
- * paused while the document is hidden) and at most MAX_TRANSCRIPT_PANES on
- * transcript panes, so no more than five are ever accounted for. Rail and
- * panes are never live together (each route starts and stops its own), which
- * is why the tab tops out at four. See the web-ui skill's connection budget.
+ * The browser's per-origin HTTP/1.1 connection limit, which is what the live
+ * streams compete for. Every unary call a screen makes (ListChildren, the
+ * question actions) needs one of these too, so the streams must leave room.
+ */
+export const MAX_ORIGIN_CONNECTIONS = 6
+
+/**
+ * The live streams one tab accounts for, against MAX_ORIGIN_CONNECTIONS: one
+ * rail (Agents route only), up to MAX_TRANSCRIPT_PANES transcript panes
+ * (Transcript route only) and the one app-wide questions watch. Rail and panes
+ * are never mounted together, so at most four are live at once; the sum below
+ * is the worst case of the SLOTS, and the test in questions.test.ts pins it
+ * against the router's real pane cap and the connection limit. See the web-ui
+ * skill's connection budget.
  */
 export const MAX_LIVE_STREAMS = 1 + MAX_TRANSCRIPT_PANES + 1
 

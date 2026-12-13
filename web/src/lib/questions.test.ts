@@ -1,4 +1,5 @@
 import { create } from '@bufbuild/protobuf'
+import { get } from 'svelte/store'
 import { timestampFromDate } from '@bufbuild/protobuf/wkt'
 import { Code, ConnectError } from '@connectrpc/connect'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -16,7 +17,12 @@ import type {
   WatchQuestionsRequest,
   WithdrawQuestionRequest,
 } from '../gen/rafiki/v1/control_pb'
-import { MAX_LIVE_STREAMS, MAX_TRANSCRIPT_PANES } from './router'
+import {
+  MAX_LIVE_STREAMS,
+  MAX_ORIGIN_CONNECTIONS,
+  MAX_TRANSCRIPT_PANES,
+  transcriptPanes,
+} from './router'
 import {
   STATE_OPEN,
   TURN_ASKER,
@@ -35,6 +41,7 @@ import {
   setControlForTest,
   startQuestions,
   stopQuestions,
+  watchState,
   withdrawQuestion,
   type ControlClient,
 } from './questions.svelte'
@@ -46,6 +53,7 @@ interface StreamScript {
 
 class FakeControl {
   watchReqs: WatchQuestionsRequest[] = []
+  signals: AbortSignal[] = []
   scripts: StreamScript[] = []
   answerReqs: AnswerQuestionRequest[] = []
   groupReqs: AnswerGroupRequest[] = []
@@ -62,9 +70,15 @@ class FakeControl {
   replyResult: Question | undefined
   withdrawResult: Question | undefined
 
-  watchQuestions(request: WatchQuestionsRequest): AsyncIterable<QuestionChange> {
+  watchQuestions(
+    request: WatchQuestionsRequest,
+    options?: { signal?: AbortSignal },
+  ): AsyncIterable<QuestionChange> {
     const script = this.scripts[this.watchReqs.length] ?? { changes: [] }
     this.watchReqs.push(request)
+    if (options?.signal !== undefined) {
+      this.signals.push(options.signal)
+    }
     return (async function* generate() {
       for (const change of script.changes ?? []) {
         yield change
@@ -306,9 +320,10 @@ it('stops on a terminal stream error instead of reconnecting', async () => {
   await vi.advanceTimersByTimeAsync(60_000)
 
   expect(fake.watchReqs.length).toBe(1)
+  expect(get(watchState)).toBe('stopped')
 })
 
-it('pauses while the document is hidden and resnapshots on return', async () => {
+it('aborts the stream while the document is hidden and resnapshots on return', async () => {
   fake.scripts = [
     { changes: [snapshotEnd(), upsert(question({ id: 'q_1', seq: 2n, title: 'old' }))] },
     { changes: [snapshotEnd(), upsert(question({ id: 'q_1', seq: 5n, title: 'new' }))] },
@@ -317,8 +332,11 @@ it('pauses while the document is hidden and resnapshots on return', async () => 
   startQuestions()
   await flush()
   expect(openQuestions.get('q_1')?.title).toBe('old')
+  expect(fake.signals[0].aborted).toBe(false)
 
   hideTab()
+  // Pausing is a budget property, not a flag: the connection must be closed.
+  expect(fake.signals[0].aborted).toBe(true)
   expect(fake.watchReqs.length).toBe(1)
   // Nothing reconnects while hidden, however long the tab stays away.
   await vi.advanceTimersByTimeAsync(120_000)
@@ -327,7 +345,30 @@ it('pauses while the document is hidden and resnapshots on return', async () => 
   showTab()
   await flush()
   expect(fake.watchReqs.length).toBe(2)
+  expect(fake.signals[1].aborted).toBe(false)
   expect(openQuestions.get('q_1')?.title).toBe('new')
+})
+
+it('reports its connection state so a stale queue never looks current', async () => {
+  fake.scripts = [
+    {
+      changes: [snapshotEnd(), upsert(question({ id: 'q_1', seq: 2n }))],
+      error: new ConnectError('fell behind', Code.ResourceExhausted),
+    },
+  ]
+  const seen: string[] = []
+  const unsubscribe = watchState.subscribe((state) => seen.push(state))
+
+  try {
+    startQuestions()
+    await flush()
+  } finally {
+    unsubscribe()
+  }
+
+  // A delivered change means the queue on screen is current; the stream then
+  // failed and a retry is scheduled, which the screen must say.
+  expect(seen).toEqual(['stopped', 'reconnecting', 'live', 'reconnecting'])
 })
 
 it('spends exactly one stream, however many times the shell asks for it', async () => {
@@ -336,10 +377,17 @@ it('spends exactly one stream, however many times the shell asks for it', async 
   await flush()
 
   expect(fake.watchReqs.length).toBe(1)
-  // The tab's accounting: rail + panes + questions stays under the browser's
-  // per-origin connection limit, leaving one for unary calls.
-  expect(MAX_LIVE_STREAMS).toBe(1 + MAX_TRANSCRIPT_PANES + 1)
-  expect(MAX_LIVE_STREAMS).toBeLessThan(6)
+})
+
+it('accounts for every live stream within the browser connection budget', () => {
+  // The pane count the router actually renders, not the constant restated:
+  // raising the cap without updating the accounting fails here.
+  const panes = transcriptPanes(['a', 'b', 'c', 'd']).shown.length
+  expect(panes).toBe(MAX_TRANSCRIPT_PANES)
+  // One rail + the panes + the questions watch, and one connection left for
+  // the unary calls every screen makes.
+  expect(MAX_LIVE_STREAMS).toBe(1 + panes + 1)
+  expect(MAX_LIVE_STREAMS).toBeLessThan(MAX_ORIGIN_CONNECTIONS)
 })
 
 it('sends the frozen answer, not the question a later push replaced', async () => {

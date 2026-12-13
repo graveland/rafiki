@@ -18,15 +18,29 @@
     previewGroupAccept,
     refreshQuestions,
     replyToQuestion,
+    restartQuestions,
     sendGroupAccept,
+    watchState,
     withdrawQuestion,
     type FrozenAnswer,
     type GroupPreview,
   } from '../lib/questions.svelte'
   import { pushToast } from '../lib/toasts'
 
+  interface FrozenRef {
+    id: string
+    rev: bigint
+    title: string
+  }
+
   let selectedId = $state('')
   let replyDraft = $state('')
+  // The reply and withdraw bind to the revision the operator opened them
+  // against, exactly as the answer payload does: a watch push while a draft is
+  // open must not turn into a reply to text they never read.
+  let replyTarget = $state<FrozenRef | null>(null)
+  let replyRefused = $state(false)
+  let withdrawTarget = $state<FrozenRef | null>(null)
   let answerKey = $state('')
   let answerText = $state('')
   // The frozen answer is captured when Answer opens and is what Confirm sends:
@@ -69,6 +83,9 @@
     }
     draftedFor = selectedId
     replyDraft = ''
+    replyTarget = null
+    replyRefused = false
+    withdrawTarget = null
     answerKey = ''
     answerText = ''
     frozen = null
@@ -108,20 +125,37 @@
     }
   }
 
-  async function sendReply(): Promise<void> {
+  // The first keystroke freezes the reply against the revision on screen. After
+  // a stale refusal the draft is kept but bound to nothing: editing it again
+  // re-freezes against the current text, which is when the operator has re-read
+  // the question.
+  function noteReplyInput(): void {
     const question = selected
+    if (question === undefined) {
+      return
+    }
+    if (replyTarget === null || replyRefused) {
+      replyTarget = { id: question.id, rev: question.rev, title: question.title }
+      replyRefused = false
+    }
+  }
+
+  async function sendReply(): Promise<void> {
+    const target = replyTarget
     const text = replyDraft.trim()
-    if (question === undefined || text === '' || busy) {
+    if (target === null || text === '' || replyRefused || busy) {
       return
     }
     busy = true
     try {
-      await replyToQuestion(question.id, question.rev, text)
+      await replyToQuestion(target.id, target.rev, text)
       replyDraft = ''
+      replyTarget = null
       notice = ''
       pushToast({ kind: 'info', text: 'Reply sent' })
     } catch (error) {
       if (isStaleRefusal(error)) {
+        replyRefused = true
         stale()
       } else {
         pushToast({ kind: 'error', text: `reply failed: ${errorMessage(error)}` })
@@ -214,19 +248,38 @@
     }
   }
 
-  async function confirmWithdraw(): Promise<void> {
+  // The dialog freezes the question it was raised against: the confirm is sent
+  // at that revision, not at whatever the watch has pushed since.
+  function openWithdraw(): void {
     const question = selected
-    withdrawing = false
     if (question === undefined || busy) {
+      return
+    }
+    withdrawTarget = { id: question.id, rev: question.rev, title: question.title }
+    withdrawing = true
+  }
+
+  function cancelWithdraw(): void {
+    withdrawing = false
+    withdrawTarget = null
+  }
+
+  async function confirmWithdraw(): Promise<void> {
+    const target = withdrawTarget
+    withdrawing = false
+    withdrawTarget = null
+    if (target === null || busy) {
       return
     }
     busy = true
     try {
-      await withdrawQuestion(question.id, question.rev)
+      await withdrawQuestion(target.id, target.rev)
       notice = ''
       pushToast({ kind: 'info', text: 'Question withdrawn' })
     } catch (error) {
       if (isStaleRefusal(error)) {
+        // Nothing to keep for a withdrawal, and the old revision must not be
+        // re-sent: the operator re-opens the dialog against the current text.
         stale()
       } else {
         pushToast({ kind: 'error', text: `withdraw failed: ${errorMessage(error)}` })
@@ -254,6 +307,22 @@
       {refreshing ? 'Refreshing' : 'Refresh'}
     </button>
   </header>
+
+  {#if $watchState !== 'live'}
+    <div
+      class="alert {$watchState === 'stopped' ? 'alert-error' : 'alert-warning'} m-2 text-sm"
+      role="status"
+    >
+      {#if $watchState === 'stopped'}
+        <span>Questions are not updating: the watch stopped.</span>
+        <button type="button" class="btn btn-xs ml-2" onclick={() => restartQuestions()}>
+          Retry
+        </button>
+      {:else}
+        <span>Questions disconnected; reconnecting.</span>
+      {/if}
+    </div>
+  {/if}
 
   <div class="flex min-h-0 flex-1">
     <nav class="w-80 shrink-0 overflow-auto border-r border-base-300 p-2" aria-label="Question queue">
@@ -399,15 +468,26 @@
                 aria-label="Reply"
                 placeholder="Reply to the asker, or ask for a correction"
                 bind:value={replyDraft}
+                oninput={noteReplyInput}
               ></textarea>
-              <button
-                type="button"
-                class="btn btn-sm"
-                disabled={busy || replyDraft.trim() === ''}
-                onclick={() => void sendReply()}
-              >
-                Reply
-              </button>
+              <div class="flex items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busy || replyDraft.trim() === '' || replyTarget === null || replyRefused}
+                  onclick={() => void sendReply()}
+                >
+                  Reply
+                </button>
+                {#if replyTarget !== null}
+                  <span class="text-xs opacity-60">against rev {replyTarget.rev}</span>
+                {/if}
+              </div>
+              {#if replyRefused}
+                <p class="text-xs opacity-70">
+                  Edit the reply to bind it to the current text before sending it again.
+                </p>
+              {/if}
             {/if}
           </div>
 
@@ -536,7 +616,7 @@
               type="button"
               class="btn btn-sm btn-error"
               disabled={busy}
-              onclick={() => (withdrawing = true)}
+              onclick={openWithdraw}
             >
               Withdraw
             </button>
@@ -577,6 +657,6 @@
     confirmLabel="Withdraw"
     danger
     onconfirm={() => void confirmWithdraw()}
-    oncancel={() => (withdrawing = false)}
+    oncancel={cancelWithdraw}
   />
 {/if}

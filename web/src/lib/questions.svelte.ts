@@ -2,6 +2,7 @@ import { create } from '@bufbuild/protobuf'
 import type { Client } from '@connectrpc/connect'
 import { Code, ConnectError } from '@connectrpc/connect'
 import { SvelteMap } from 'svelte/reactivity'
+import { writable } from 'svelte/store'
 import type {
   Control,
   Question,
@@ -28,6 +29,21 @@ export const TURN_ASKER = 'asker'
  * component that reads it in a `$derived` re-renders on every applied change.
  */
 export const openQuestions = new SvelteMap<string, Question>()
+
+/**
+ * The watch's connection state. A screen that cannot say its queue is stale
+ * shows an old question as the current one, which is exactly what the record
+ * is meant to prevent, so the state is exported and rendered.
+ *
+ *   live          the stream is connected (its snapshot has begun)
+ *   reconnecting  the stream ended or failed and a retry is scheduled, or the
+ *                 tab just came back from being hidden and is resnapshotting
+ *   stopped       nothing is retrying: never started, stopped, or refused
+ *                 authentication (authState owns that banner)
+ */
+export type WatchState = 'live' | 'reconnecting' | 'stopped'
+
+export const watchState = writable<WatchState>('stopped')
 
 /** One page of ListQuestions is not enough for a large queue; bound the walk. */
 const MAX_LIST_PAGES = 10
@@ -67,6 +83,7 @@ export function startQuestions(): void {
   running = true
   generation++
   backoffAttempt = 0
+  watchState.set('reconnecting')
   bindVisibility()
   // A tab opened in the background spends no stream until it is shown.
   if (document.visibilityState === 'hidden') {
@@ -85,6 +102,7 @@ export function stopQuestions(): void {
   running = false
   paused = false
   generation++
+  watchState.set('stopped')
   clearReconnect()
   controller?.abort()
   controller = null
@@ -110,6 +128,7 @@ export function restartQuestions(): void {
   controller?.abort()
   controller = null
   backoffAttempt = 0
+  watchState.set('reconnecting')
   // A hidden tab stays paused through a restart; the resume resnapshots.
   if (document.visibilityState === 'hidden') {
     paused = true
@@ -143,6 +162,7 @@ export function resumeQuestions(): void {
   paused = false
   generation++
   backoffAttempt = 0
+  watchState.set('reconnecting')
   void run(generation)
 }
 
@@ -190,8 +210,9 @@ async function run(gen: number): Promise<void> {
       if (!received) {
         received = true
         // A stream that delivered a change was healthy: the next reconnect
-        // starts from a clean backoff.
+        // starts from a clean backoff, and the queue on screen is current.
         backoffAttempt = 0
+        watchState.set('live')
       }
       applyChange(change)
     }
@@ -207,6 +228,7 @@ async function run(gen: number): Promise<void> {
       // Unauthenticated or a gate refusal: authState owns the response; the
       // watch stops rather than hammering a wall.
       running = false
+      watchState.set('stopped')
       return
     }
     scheduleReconnect(gen)
@@ -272,6 +294,7 @@ function scheduleReconnect(gen: number): void {
   if (gen !== generation) {
     return
   }
+  watchState.set('reconnecting')
   const delay = backoffDelay(backoffAttempt)
   backoffAttempt++
   reconnectTimer = setTimeout(() => {
