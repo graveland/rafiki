@@ -98,6 +98,11 @@ type Config struct {
 	// Outcome emits the reporting section: the child has agent_result, so its
 	// turn end is something a watching parent needs to be told.
 	Outcome bool
+	// Questions emits the asking-the-operator section: the child has the
+	// question tools, so how to ask (and how to fall back when it cannot) is
+	// worth saying. A child without them is told nothing, because naming a
+	// tool it does not have is worse than silence.
+	Questions bool
 	// Cwd is reported in the system prompt's environment block.
 	Cwd string
 
@@ -497,6 +502,7 @@ func (c Config) systemPromptConfig() SysPromptConfig {
 		Recall:          c.Recall,
 		Wait:            c.Wait,
 		Outcome:         c.Outcome,
+		Questions:       c.Questions,
 		Cwd:             c.Cwd,
 		ModelID:         c.Model,
 		Workspace:       c.Workspace,

@@ -120,3 +120,33 @@ func TestMCPBudgetGateWiredForChildCallersOnly(t *testing.T) {
 	ck.False(res.IsError, "a user credential is never budget-gated: %s", mcpToolResultText(t, res))
 	ck.StrContains(mcpToolResultText(t, res), "c-child", "agent_list must include the breached child")
 }
+
+// TestMCPBudgetGateExemptsTheQuestionTools pins the design's §4 exemption: a
+// halted child may still ask the operator what to do, so all six question tools
+// pass the gate exactly as agent_report and agent_result do. A child that is
+// halted because its budget ran out is precisely the child whose operator has to
+// decide whether to raise it.
+func TestMCPBudgetGateExemptsTheQuestionTools(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var stubs []*gateStubTool
+	var ts []tools.Tool
+	for _, name := range questionToolNames {
+		s := &gateStubTool{name: name}
+		stubs = append(stubs, s)
+		ts = append(ts, s)
+	}
+	// A gated tool in the same set proves the gate is really on.
+	gatedTool := &gateStubTool{name: "agent_spawn"}
+	ts = append(ts, gatedTool)
+
+	gated := gateToolsOnBudget(ts, func() (string, bool) { return "c_root", true })
+	for i, s := range stubs {
+		res, err := gated[i].Execute(context.Background(), tools.ToolInput(`{}`))
+		ck.NoError(err, "%s must stay callable while halted", s.name)
+		ck.Eq("ran "+s.name, res.Text, s.name)
+		ck.Eq(1, s.calls, "%s must reach the tool", s.name)
+	}
+	_, err := gated[len(ts)-1].Execute(context.Background(), tools.ToolInput(`{}`))
+	ck.Require().Error(err, "agent_spawn must still be refused")
+	ck.Eq(0, gatedTool.calls, "agent_spawn must be refused before reaching the tool")
+}

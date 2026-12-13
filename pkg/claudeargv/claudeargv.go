@@ -65,6 +65,7 @@ const CoordinationPrompt = "You are running under rafiki, which exposes its agen
 	coordinationRecall +
 	" For work due at a TIME — a reminder, a daily job — use rafiki's CronCreate, CronDelete, CronList and ScheduleWakeup tools: their jobs persist with this conversation and survive daemon restarts. Never use them to wait for something that will tell you when it is done." +
 	coordinationWaiting +
+	coordinationQuestions +
 	coordinationInstall
 
 // coordinationMessaging states who a claude child can message and how a message
@@ -115,6 +116,26 @@ const coordinationWaiting = " Waiting: a subagent you spawn is not announced on 
 // child's other standing policy lives.
 const coordinationInstall = " executor_install puts a rafiki executor on any machine your executors can ssh to, " +
 	"and agents you spawn can then use it by name."
+
+// coordinationQuestions is the root agent's way to reach the operator. It is
+// CONDITIONAL on the tool being listed, because a parented claude child is not
+// asking-capable: it asks its coordinator with agent_report, and a prompt that
+// told it to open a question record would name a tool it does not have. The
+// fallback sentence covers both the parented child and a refusal (a secret in
+// the body, a stale revision).
+//
+// It carries the Evidence rule and the question_get habit for the reason
+// pkg/fundi's questionsSection does: the operator may be answering from a phone,
+// where an executor-local path is unreadable, and an answer acted on without the
+// record is a retelling again.
+const coordinationQuestions = " If the question tools are listed (mcp__rafiki__question_create and its " +
+	"question_* siblings), a decision that is the operator's goes there rather than into your " +
+	"reply: it opens a record they answer from their queue, and the answer arrives as a new " +
+	"turn. The body must be answerable on its own: quote what the decision depends on, because " +
+	"the operator may be on a phone and a file path is not readable there; options with keys " +
+	"plus a recommendation are what make it answerable in one tap. Read the record with " +
+	"question_get before acting on an answer whose detail is no longer in your context. If they " +
+	"are not listed, or the call is refused, state the question in your reply instead."
 
 // ReplayUserMessages makes claude echo every user message it ACCEPTS back onto
 // stdout as `{"type":"user","isReplay":true,"uuid":"<the uuid we sent>"}`.

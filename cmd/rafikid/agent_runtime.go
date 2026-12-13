@@ -818,6 +818,14 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			ro.Presets = b
 		}
 	}
+	// Questions: the same nil-means-decline family and the same fresh-spawn
+	// problem as Presets above (the row may not be stored yet), so the REQUEST
+	// decides on a spawn and the stored row decides on a resume or a recovery.
+	// A parented child is never asking-capable (it asks its coordinator with
+	// agent_report), which is what questionServiceForSpawn encodes; this is also
+	// the fundi half of "a child credential on Connect gets exactly what the MCP
+	// face gives it", whose other half is mcp_face.go.
+	ro.Questions = c.questionServiceForSpawn(req, childID, ownerUserID)
 	// Recall: same nil-means-decline family. The decline is daemon-wide
 	// (c.recall == nil), but newRecallBinding itself returns a nil INTERFACE on
 	// it, so the guard lives HERE: assigning that typed-nil to ro.Recall would

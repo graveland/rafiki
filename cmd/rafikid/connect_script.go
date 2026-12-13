@@ -113,6 +113,24 @@ func (h scriptHub) Report(ctx context.Context, callerID, kind, dataJSON string) 
 			fmt.Errorf("unknown child %q", callerID))
 	}
 	parent, hasParent := h.c.st.ParentOf(callerID)
+	// A question from a TOP-LEVEL, non-script child is refused HERE, before the
+	// script_report below is published and before anything is recorded. Such a
+	// child has no parent to answer it, and a question is a RECORD now
+	// (question_create, pkg/questions), not a stored note: it reaches the
+	// operator through that record, and the display state derives
+	// waiting_on=question from it. The message says which way to ask, because
+	// only an asking-capable child has the tools to do it. A script child keeps
+	// the event-only behaviour (it has no turns and no question tools), and a
+	// parented child's question still goes to its parent, which decides whether
+	// the operator needs to see it.
+	if kind == "question" && snap.Kind != protocol.KindScript && (!hasParent || parent == "") {
+		if askingCapable(snap) {
+			return connect.NewError(connect.CodeInvalidArgument,
+				errors.New("a top-level agent has no parent; ask the operator with question_create"))
+		}
+		return connect.NewError(connect.CodeInvalidArgument,
+			errors.New("a top-level agent has no parent; state the question in your reply"))
+	}
 	if hasParent && parent != "" && h.c.evbuf != nil {
 		// A progress report is a tick on work the parent already knows is
 		// running: keyed on the caller, each new tick supersedes the last, so a
@@ -137,37 +155,6 @@ func (h scriptHub) Report(ctx context.Context, callerID, kind, dataJSON string) 
 			DataJson: dataJSON,
 		}},
 	})
-	// A top-level, non-script child's `question` is the operator-facing
-	// escalation: it has no parent to answer, so the note is recorded on the
-	// child's own row as the stored pending question the operator display
-	// state reads (waiting_on=operator). Only a top-level NON-SCRIPT child
-	// sets it: a parented child's question was pushed to its parent above, and
-	// a script child has no turns to clear the field on.
-	if kind == "question" && snap.Kind != protocol.KindScript && (!hasParent || parent == "") {
-		// An empty rendered question is not a question: a degenerate `""` (or a
-		// payload renderJSONPayload cannot decode) must not CLEAR a question
-		// already stored on the row, so the write is skipped entirely and the
-		// stored value survives. The durable script_report above published
-		// either way.
-		if q := renderJSONPayload(dataJSON); q != "" {
-			if err := h.c.st.Update(callerID, func(s *childstore.Session) {
-				s.PendingQuestion = q
-			}); err != nil {
-				if errors.Is(err, childstore.ErrNotFound) {
-					return connect.NewError(connect.CodeNotFound,
-						fmt.Errorf("unknown child %q", callerID))
-				}
-				return connect.NewError(connect.CodeInternal,
-					fmt.Errorf("store question: %w", err))
-			}
-			if err := h.c.writeRecord(callerID); err != nil {
-				// The session holds the question; the row write is the durability
-				// half. Warn, don't fail: the next ordinary writeRecord carries it.
-				slog.Warn("persist pending question", "childId", callerID, "error", err)
-			}
-			h.c.refreshDisplayState(callerID)
-		}
-	}
 	return nil
 }
 

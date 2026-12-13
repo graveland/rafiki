@@ -31,33 +31,37 @@ func quietSnap(mutate func(*childstore.Snapshot)) childstore.Snapshot {
 }
 
 func TestWakesSpawnerDefaultPolicyAlwaysWakes(t *testing.T) {
-	assert.NewAborting(t).True(wakesSpawner(childstore.Snapshot{}, false, false),
+	assert.NewAborting(t).True(wakesSpawner(childstore.Snapshot{}, false, false, false),
 		"a default-policy child must wake its spawner on every turn end")
 }
 
 func TestWakesSpawnerQuietDropsPlainTurnEnd(t *testing.T) {
-	assert.NewAborting(t).False(wakesSpawner(quietSnap(nil), false, false),
+	assert.NewAborting(t).False(wakesSpawner(quietSnap(nil), false, false, false),
 		"a quiet child with nothing recorded must not wake its spawner")
 }
 
 func TestWakesSpawnerQuietWakesOnResult(t *testing.T) {
-	assert.NewAborting(t).True(wakesSpawner(quietSnap(func(s *childstore.Snapshot) { s.Result = `"x"` }), false, false))
+	assert.NewAborting(t).True(wakesSpawner(quietSnap(func(s *childstore.Snapshot) { s.Result = `"x"` }), false, false, false))
 }
 
-func TestWakesSpawnerQuietWakesOnPendingQuestion(t *testing.T) {
-	assert.NewAborting(t).True(wakesSpawner(quietSnap(func(s *childstore.Snapshot) { s.PendingQuestion = "which?" }), false, false))
+// TestWakesSpawnerQuietWakesOnNewQuestion pins the replacement for the stored
+// pending question: the wake is a fact about the TURN (a question asked or
+// revised since the last settle), not about the row, so an open question that
+// was already reported wakes nobody.
+func TestWakesSpawnerQuietWakesOnNewQuestion(t *testing.T) {
+	assert.NewAborting(t).True(wakesSpawner(quietSnap(nil), false, false, true))
 }
 
 func TestWakesSpawnerQuietWakesOnLastTurnError(t *testing.T) {
-	assert.NewAborting(t).True(wakesSpawner(quietSnap(func(s *childstore.Snapshot) { s.LastTurnError = "boom" }), false, false))
+	assert.NewAborting(t).True(wakesSpawner(quietSnap(func(s *childstore.Snapshot) { s.LastTurnError = "boom" }), false, false, false))
 }
 
 func TestWakesSpawnerQuietWakesOnUncleanTurnOutcome(t *testing.T) {
-	assert.NewAborting(t).True(wakesSpawner(quietSnap(nil), true, false))
+	assert.NewAborting(t).True(wakesSpawner(quietSnap(nil), true, false, false))
 }
 
 func TestWakesSpawnerQuietWakesOnOwnCapBreach(t *testing.T) {
-	assert.NewAborting(t).True(wakesSpawner(quietSnap(nil), false, true))
+	assert.NewAborting(t).True(wakesSpawner(quietSnap(nil), false, true, false))
 }
 
 // quietFixture is the settle fixture with c_w1 made quiet.
@@ -176,7 +180,7 @@ func TestNotifyTurnEndMissingRowStillDelivers(t *testing.T) {
 
 	_, left := c.turnOutcomes.take("c_absent")
 	ck.False(left, "the settle must consume the stored outcome")
-	ck.True(wakesSpawner(childstore.Snapshot{}, false, false), "the zero Snapshot a miss yields must wake the spawner")
+	ck.True(wakesSpawner(childstore.Snapshot{}, false, false, false), "the zero Snapshot a miss yields must wake the spawner")
 }
 
 // TestQuietChildExitSettleIsNeverGated drives the real exit path: a short-lived
@@ -254,8 +258,8 @@ func TestQuietChildSettleSeesRowFieldsAtIdleTransition(t *testing.T) {
 		{"result", func(c *Controller) {
 			_ = c.st.Update("c_w1", func(s *childstore.Session) { s.Result = `"r"` })
 		}},
-		{"pending question", func(c *Controller) {
-			_ = c.st.Update("c_w1", func(s *childstore.Session) { s.PendingQuestion = "which?" })
+		{"new question", func(c *Controller) {
+			c.noteQuestionAsked("c_w1")
 		}},
 		{"unclean outcome", func(c *Controller) {
 			c.recordTurnOutcome("c_w1", fundi.TurnOutcome{Err: errors.New("boom")})
@@ -359,4 +363,32 @@ func TestNotifyTurnEndQuietBreachMarkedAfterIdleWakesOnNextSettle(t *testing.T) 
 	c.notifyTurnEnd("c_w1")
 	clk.Advance(6 * time.Second)
 	ck.Len(coordBatches(cap), 1, "the settle after the breach was marked must wake the spawner")
+}
+
+// TestNotifyTurnEndQuietQuestionWakesOnce pins the question half of the wake
+// policy end to end through the Controller: a question asked since the last
+// settle wakes a quiet spawner, the SAME open question does not wake it again on
+// the next unrelated settle, and a new ask (a revision, a second question) does.
+// That is what keeps a coordinator asleep while it thinks, which a stored
+// pending question could not do.
+func TestNotifyTurnEndQuietQuestionWakesOnce(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := quietFixture(t)
+
+	c.noteQuestionAsked("c_w1")
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+	ck.Len(coordBatches(cap), 1, "a question asked since the last settle must wake the spawner")
+
+	// The question is still open, but it was already reported: an unrelated
+	// settle wakes nobody.
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+	ck.Len(coordBatches(cap), 1, "a still-open question must not re-wake the spawner")
+
+	// A revision (or a second question) is news again.
+	c.noteQuestionAsked("c_w1")
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+	ck.Len(coordBatches(cap), 2, "a new question revision must wake the spawner again")
 }

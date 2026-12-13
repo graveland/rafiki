@@ -10,8 +10,21 @@ import (
 )
 
 // budgetGateExempt are the tools a halted child may still call: how a
-// subagent hands back its results.
-var budgetGateExempt = map[string]bool{"agent_report": true, "agent_result": true}
+// subagent hands back its results, and how it asks the operator what to do next.
+// The six question tools are here for the second reason: a child that stopped
+// because its budget ran out is exactly the child whose operator needs to be
+// asked whether to raise it, and a question is refused before anything is
+// stored or delivered if the gate blocked it.
+var budgetGateExempt = map[string]bool{
+	"agent_report":      true,
+	"agent_result":      true,
+	"question_create":   true,
+	"question_update":   true,
+	"question_withdraw": true,
+	"question_reply":    true,
+	"question_list":     true,
+	"question_get":      true,
+}
 
 // budgetGated wraps t so Execute refuses while halted reports true.
 type budgetGated struct {

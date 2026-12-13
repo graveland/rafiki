@@ -503,6 +503,13 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		if ctrl.schedules != nil {
 			opts.Schedules = newScheduleBinding(ctrl, id.ChildID)
 		}
+		// The question tools, bound to THIS child by the SAME one-snapshot
+		// asking-capable check the Connect face runs (questionServiceForChild),
+		// so a child credential gets exactly what Connect admits it: a
+		// parented, native, script or ownerless child is offered none, and a
+		// user credential is offered none either (a question is asked by an
+		// agent, never by the operator).
+		opts.Questions = ctrl.questionServiceForChild(id.ChildID)
 	}
 	opts.Tasks = ctrl.tasksFor(opts.ChildID)
 	opts.TaskUserAssignee = taskUserAssignee(id)
@@ -848,6 +855,17 @@ var mcpBlueprints = append(append(append([]tools.Tool{
 	&tools.PresetDeleteBlueprint{},
 	&tools.RecallBlueprint{},
 	&tools.RecallContextBlueprint{},
+	// The operator questions: the six tools an asking-capable child uses to
+	// open a question record and read the answer back. They decline for every
+	// caller that may not ask (getServer's questionServiceForChild: parented,
+	// native, script or ownerless), which is the same one-snapshot check the
+	// Connect verbs run.
+	&tools.QuestionCreateBlueprint{},
+	&tools.QuestionUpdateBlueprint{},
+	&tools.QuestionWithdrawBlueprint{},
+	&tools.QuestionReplyBlueprint{},
+	&tools.QuestionListBlueprint{},
+	&tools.QuestionGetBlueprint{},
 	// The ssh pair: a claude child's native tools run on the host it launched
 	// on, while executor-routed tools reach an installed executor, so installing
 	// a machine is how a claude child gains one to address. Both decline when the daemon has no

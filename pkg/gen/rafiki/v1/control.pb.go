@@ -2751,10 +2751,12 @@ type SpawnRequest struct {
 	FromTag string `protobuf:"bytes,33,opt,name=from_tag,json=fromTag,proto3" json:"from_tag,omitempty"`
 	// notify says when this child's settles and heartbeats wake its spawner.
 	// Empty and "all" are today's behaviour. "result" wakes the spawner only
-	// when a turn ends with a recorded result, a pending question or a turn
-	// error, when the child's own budget cap is breached, or when the child
-	// exits or fails; plain turn ends and heartbeats are dropped. Any other
-	// value is InvalidArgument. Child-allowed: it only reduces notifications.
+	// when a turn ends with a recorded result, a question the child asked or
+	// revised in that turn, or a turn error, when the child's own budget cap is
+	// breached, or when the child exits or fails; plain turn ends and heartbeats
+	// are dropped, and a question that was already open wakes the spawner once
+	// rather than on every later settle. Any other value is InvalidArgument.
+	// Child-allowed: it only reduces notifications.
 	Notify string `protobuf:"bytes,34,opt,name=notify,proto3" json:"notify,omitempty"`
 	// home_executor names (machine label or id) the executor where cwd applies
 	// and project context (CLAUDE.md/AGENTS.md) and project skills are read

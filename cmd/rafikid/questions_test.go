@@ -42,6 +42,18 @@ type fakeQuestionStore struct {
 	// (and stop at the last page) rather than paging forever.
 	listed   []questions.Question
 	nextPage string
+	// openTurn and openTitle are HasOpenOperatorTurn's answer, so a display
+	// test can drive the derived waiting_on=question fact without a database.
+	openTurn  bool
+	openTitle string
+	// The arguments of the last write/read, so a binding test can assert that
+	// the caller the adapter carries is the one the store was called with (and
+	// that no tool argument widened it).
+	gotOwner  string
+	gotAsker  string
+	gotFilter questions.ListFilter
+	gotCreate questions.CreateInput
+	gotUpdate questions.UpdateInput
 }
 
 func (f *fakeQuestionStore) record(name string) {
@@ -56,13 +68,19 @@ func (f *fakeQuestionStore) called() []string {
 	return append([]string(nil), f.calls...)
 }
 
-func (f *fakeQuestionStore) Create(context.Context, string, string, string, questions.CreateInput) (questions.Question, error) {
+func (f *fakeQuestionStore) Create(_ context.Context, owner, asker, _ string, in questions.CreateInput) (questions.Question, error) {
 	f.record("Create")
+	f.mu.Lock()
+	f.gotOwner, f.gotAsker, f.gotCreate = owner, asker, in
+	f.mu.Unlock()
 	return f.question, f.err
 }
 
-func (f *fakeQuestionStore) Update(context.Context, string, string, string, int64, questions.UpdateInput) (questions.Question, error) {
+func (f *fakeQuestionStore) Update(_ context.Context, owner, asker, _ string, _ int64, in questions.UpdateInput) (questions.Question, error) {
 	f.record("Update")
+	f.mu.Lock()
+	f.gotOwner, f.gotAsker, f.gotUpdate = owner, asker, in
+	f.mu.Unlock()
 	return f.question, f.err
 }
 
@@ -94,8 +112,11 @@ func (f *fakeQuestionStore) Get(context.Context, string, string) (questions.Ques
 	return f.question, f.err
 }
 
-func (f *fakeQuestionStore) List(context.Context, string, questions.ListFilter) ([]questions.Question, string, error) {
+func (f *fakeQuestionStore) List(_ context.Context, owner string, filter questions.ListFilter) ([]questions.Question, string, error) {
 	f.record("List")
+	f.mu.Lock()
+	f.gotOwner, f.gotFilter = owner, filter
+	f.mu.Unlock()
 	if f.err != nil {
 		return nil, "", f.err
 	}
@@ -109,7 +130,7 @@ func (f *fakeQuestionStore) OpenForAsker(context.Context, string) ([]questions.Q
 
 func (f *fakeQuestionStore) HasOpenOperatorTurn(context.Context, string) (bool, string, error) {
 	f.record("HasOpenOperatorTurn")
-	return false, "", f.err
+	return f.openTurn, f.openTitle, f.err
 }
 
 func (f *fakeQuestionStore) CatchUp(_ context.Context, askedBy string) (bool, error) {

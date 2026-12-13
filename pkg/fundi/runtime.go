@@ -411,6 +411,15 @@ type RuntimeOptions struct {
 	// Watches binds memory subscriptions to this child.
 	Watches tools.WatchBinding
 
+	// Questions, when non-nil, gives this child the question_create,
+	// question_update, question_withdraw, question_reply, question_list and
+	// question_get tools -- asking the operator a question and reading the
+	// answer back. Supplied by the daemon as a per-child adapter bound to this
+	// child; nil for a child that may not ask (parented, script, native or
+	// ownerless), which is what declines all six, and for the standalone
+	// `rafikid fundi` process, which has no question store behind it.
+	Questions tools.QuestionService
+
 	// Executor, when non-nil, runs the filesystem and shell tools in a
 	// separate process. nil means no workspace tier at all: the workspace
 	// tools are not registered, so the child reasons over the daemon tier
@@ -929,6 +938,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		PyModules:          opts.PyModules,
 		PyModulesInventory: opts.PyModulesInventory,
 		Presets:            opts.Presets,
+		Questions:          opts.Questions,
 		Recall:             opts.Recall,
 		Watches:            opts.Watches,
 		Executor:           opts.Executor,
@@ -1034,6 +1044,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Recall:                 recallGuidance,
 		Wait:                   canWait(registry),
 		Outcome:                canReport(registry),
+		Questions:              opts.Questions != nil,
 		Cwd:                    opts.Cwd,
 		Workspace:              opts.Workspace,
 		Ref:                    opts.Ref,

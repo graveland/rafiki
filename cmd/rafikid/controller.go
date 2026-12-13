@@ -390,6 +390,19 @@ type Controller struct {
 	// publishes has a hub.
 	questionWatch *questionHub
 
+	// questionAskedMu guards askedSinceSettle, the in-memory set of children
+	// that have asked or revised a question since their last turn-end settle.
+	// notifyTurnEnd takes and clears an entry (takeQuestionAsked), so a quiet
+	// (notify=result) spawner wakes on a NEW question rather than on every
+	// unrelated settle while one question stays open: that is why this is a
+	// transient set and not a row, since a persistent open question must not
+	// re-wake the spawner turn after turn. Losing the set on a restart costs at
+	// most one missed wake; the question itself is durable and the spawner reads
+	// it with question_list. noteQuestionAsked initializes the map, so a
+	// hand-built Controller needs no constructor work.
+	questionAskedMu  sync.Mutex
+	askedSinceSettle map[string]bool
+
 	// evbuf coalesces externally-injected agent events (subagent settles,
 	// budget warnings, executor loss) into debounced frames so N events
 	// cost one model turn instead of N. Nil means the buffer is disabled.
@@ -5662,16 +5675,14 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	if ok && !isWorkingStatus(storePrev) && isWorkingStatus(newStatus) && newStatus != protocol.StatusCompacting {
 		if err := c.st.Update(childID, func(s *childstore.Session) {
 			// A new turn consumes whatever the previous turn left for the
-			// operator — a pending question and the last turn's error go with
-			// the result — for EVERY kind, so a fundi/claude/script child all
-			// clear on turn start. Only mutate when something is present, so
-			// ordinary status churn costs no extra row write; the script-exempt
-			// Result clear keeps its own guard.
-			if (s.Kind != protocol.KindScript && s.Result != "") || s.PendingQuestion != "" || s.LastTurnError != "" {
+			// operator: the last turn's error goes with the result, for EVERY
+			// kind, so a fundi/claude/script child all clear on turn start. Only
+			// mutate when something is present, so ordinary status churn costs no
+			// extra row write; the script-exempt Result clear keeps its own guard.
+			if (s.Kind != protocol.KindScript && s.Result != "") || s.LastTurnError != "" {
 				if s.Kind != protocol.KindScript {
 					s.Result = ""
 				}
-				s.PendingQuestion = ""
 				s.LastTurnError = ""
 			}
 		}); err != nil {

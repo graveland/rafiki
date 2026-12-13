@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"google.golang.org/protobuf/encoding/protojson"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -18,62 +19,77 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// questionSentence is the exact sentence the plan appends to the agent_report
-// description on BOTH faces (fundi blueprint and MCP surface). The two must
-// agree; this is the string both tests look for.
-const questionSentence = ` With no parent, your note reaches the operator instead; there, kind "question" means you are stopping until they answer, so send it and end your turn.`
+// questionOperatorSentence is the exact sentence the agent_report description
+// carries on BOTH faces (the fundi blueprint and the MCP surface, which is
+// composed from it). It is the wording that tells a top-level agent its
+// question goes to question_create now.
+const questionOperatorSentence = ` With no parent, your note still reaches the operator, but kind "question" from a TOP-LEVEL agent is refused`
 
-// scriptReports drains a subscription channel of the script_report payloads
-// currently queued for it.
-func scriptReports(ch <-chan *rafikiv1.Event) []*rafikiv1.ScriptReport {
-	var out []*rafikiv1.ScriptReport
-	for {
-		select {
-		case ev := <-ch:
-			if sr := ev.GetScriptReport(); sr != nil {
-				out = append(out, sr)
-			}
-		default:
-			return out
+// logReports reads the durable script_report events stored for childID.
+func logReports(t *testing.T, elog eventlog.Store, childID string) []*rafikiv1.ScriptReport {
+	t.Helper()
+	recs, err := elog.Read(context.Background(), childID, -1, 100)
+	assert.NewAborting(t).NoError(err, "event log read")
+	out := make([]*rafikiv1.ScriptReport, 0, len(recs))
+	for _, rec := range recs {
+		var ev rafikiv1.Event
+		if err := protojson.Unmarshal(rec.Payload, &ev); err != nil {
+			t.Fatalf("unmarshal payload: %v", err)
+		}
+		if sr := ev.GetScriptReport(); sr != nil {
+			out = append(out, sr)
 		}
 	}
+	return out
 }
 
-// TestReportQuestionTopLevelSetsFieldAndPublishes: a top-level fundi child's
-// `question` sets the stored PendingQuestion (decoded from the JSON string),
-// publishes the existing script_report event, and drives the display state to
-// waiting/operator once the refresh worker drains.
-func TestReportQuestionTopLevelSetsFieldAndPublishes(t *testing.T) {
+// TestReportQuestionTopLevelAskingChildRefused pins the design's §4 rule at its
+// strictest: a top-level, non-script child that COULD ask with the tools is
+// refused `InvalidArgument` naming question_create, and the refusal happens
+// BEFORE the script_report event is published, so a refused question leaves no
+// trace on the child's log and no display change.
+func TestReportQuestionTopLevelAskingChildRefused(t *testing.T) {
 	ck := assert.NewAborting(t)
-	c := displayServiceController(t)
-	insertDisplayChild(c.st, "c_top", "", "", protocol.StatusIdle)
-
-	ch, cancel := c.native.Subscribe("c_top")
-	defer cancel()
+	c, _, elog, _ := scriptHubFixture(t)
+	// Owned and top-level: exactly the shape that has the question tools.
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_top", Name: "top", Status: protocol.StatusStreaming,
+		Kind: protocol.KindFundi, OwnerUserID: "u1", StartedAt: time.Now(),
+	})
 
 	hub := c.connectScriptHub()
-	ck.NoError(hub.Report(context.Background(), "c_top", "question", `"should I proceed?"`), "Report")
+	err := hub.Report(context.Background(), "c_top", "question", `"should I proceed?"`)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "a top-level question must be refused")
+	ck.StrContains(err.Error(), "question_create", "the refusal must name the tool that asks")
 
-	snap, ok := c.st.Get("c_top")
-	ck.Require().True(ok, "child vanished")
-	ck.Eq("should I proceed?", snap.PendingQuestion, "PendingQuestion must be the decoded note")
-
-	reports := scriptReports(ch)
-	ck.Len(reports, 1, "exactly one script_report event publishes")
-	ck.Eq("question", reports[0].GetKind(), "script_report kind")
-	ck.Eq(`"should I proceed?"`, reports[0].GetDataJson(), "script_report carries the raw JSON")
-
-	c.drainDisplayRefresh()
-	last, ok := displayLastOf(c, "c_top")
-	ck.Require().True(ok, "an operator state was published")
-	ck.Eq(protocol.DisplayWaiting, last.state, "a top-level question is waiting")
-	ck.Eq(protocol.WaitingOnOperator, last.on, "waiting on the operator")
+	ck.Len(logReports(t, elog, "c_top"), 0,
+		"the refusal must come before the script_report is published")
 }
 
-// TestReportQuestionParentedChildSetsNothing: a child WITH a parent pushes its
-// question to the parent's event buffer (its existing path) and must NOT set
-// the stored field.
-func TestReportQuestionParentedChildSetsNothing(t *testing.T) {
+// TestReportQuestionTopLevelOwnerlessChildRefused: an ownerless top-level child
+// has no question tools (design §4: a question needs a named profile), so the
+// refusal tells it to put the question in its reply instead. Nothing is
+// published either way.
+func TestReportQuestionTopLevelOwnerlessChildRefused(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, elog, _ := scriptHubFixture(t)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_top", Name: "top", Status: protocol.StatusStreaming,
+		Kind: protocol.KindFundi, StartedAt: time.Now(),
+	})
+
+	hub := c.connectScriptHub()
+	err := hub.Report(context.Background(), "c_top", "question", `"should I proceed?"`)
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "a top-level question must be refused")
+	ck.StrContains(err.Error(), "state the question in your reply", "an ownerless child has no question tools")
+
+	ck.Len(logReports(t, elog, "c_top"), 0, "the refusal publishes nothing")
+}
+
+// TestReportQuestionParentedChildStillReachesTheParent: a child WITH a parent
+// is unchanged: its question goes to the parent's event buffer, which decides
+// whether the operator needs to see it.
+func TestReportQuestionParentedChildStillReachesTheParent(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c, cap, _, clk := scriptHubFixture(t)
 	c.st.Insert(&childstore.Session{
@@ -92,9 +108,6 @@ func TestReportQuestionParentedChildSetsNothing(t *testing.T) {
 	hub := c.connectScriptHub()
 	ck.NoError(hub.Report(context.Background(), "c_kid", "question", `"help?"`), "Report")
 
-	snap, _ := c.st.Get("c_kid")
-	ck.Eq("", snap.PendingQuestion, "a parented child's question must not set the field")
-
 	clk.Advance(6 * time.Second)
 	batches := cap.batches()
 	ck.False(len(batches) != 1 || len(batches[0].fragments) != 1, "want 1 batch of 1 fragment, got %+v", batches)
@@ -102,10 +115,10 @@ func TestReportQuestionParentedChildSetsNothing(t *testing.T) {
 	ck.StrContains(batches[0].fragments[0], "question", "the parent's fragment names the kind")
 }
 
-// TestReportQuestionScriptChildSetsNothing: a top-level SCRIPT child publishes
-// the script_report (its durable record) and sets nothing — a script has no
-// turns to clear the field.
-func TestReportQuestionScriptChildSetsNothing(t *testing.T) {
+// TestReportQuestionScriptChildUnchanged: a top-level SCRIPT child keeps its
+// current behaviour: the script_report event only. A script has no turns and
+// no question tools, so the operator-facing refusal would strand it.
+func TestReportQuestionScriptChildUnchanged(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c, _, elog, _ := scriptHubFixture(t)
 	c.st.Insert(&childstore.Session{
@@ -116,54 +129,37 @@ func TestReportQuestionScriptChildSetsNothing(t *testing.T) {
 	hub := c.connectScriptHub()
 	ck.NoError(hub.Report(context.Background(), "c_script", "question", `"which branch?"`), "Report")
 
-	snap, _ := c.st.Get("c_script")
-	ck.Eq("", snap.PendingQuestion, "a script child's question must not set the field")
-
-	recs, err := elog.Read(context.Background(), "c_script", -1, 10)
-	ck.NoError(err, "event log read")
-	ck.Len(recs, 1, "the script_report is still published")
-	var ev rafikiv1.Event
-	ck.NoError(protojson.Unmarshal(recs[0].Payload, &ev), "unmarshal payload")
-	ck.Eq("question", ev.GetScriptReport().GetKind(), "script_report kind")
+	reports := logReports(t, elog, "c_script")
+	ck.Len(reports, 1, "the script_report is still published")
+	ck.Eq("question", reports[0].GetKind(), "script_report kind")
+	ck.Eq(`"which branch?"`, reports[0].GetDataJson(), "script_report carries the raw JSON")
 }
 
-// TestReportQuestionOtherKindsDoNotSet: only `question` sets the field; every
-// other kind on a top-level fundi child leaves it empty.
-func TestReportQuestionOtherKindsDoNotSet(t *testing.T) {
+// TestReportOtherKindsFromATopLevelChildStillPublish: only `question` is
+// refused; a top-level child's other kinds are the same durable script_report
+// they always were.
+func TestReportOtherKindsFromATopLevelChildStillPublish(t *testing.T) {
 	ck := assert.NewAborting(t)
-	c, _, _, _ := scriptHubFixture(t)
+	c, _, elog, _ := scriptHubFixture(t)
 	c.st.Insert(&childstore.Session{
 		ChildID: "c_top", Name: "top", Status: protocol.StatusStreaming,
-		Kind: protocol.KindFundi, StartedAt: time.Now(),
+		Kind: protocol.KindFundi, OwnerUserID: "u1", StartedAt: time.Now(),
 	})
 
 	hub := c.connectScriptHub()
 	ctx := context.Background()
 	for _, kind := range []string{"warning", "message", "progress"} {
 		ck.NoError(hub.Report(ctx, "c_top", kind, `"a note"`), "Report(%s)", kind)
-		snap, _ := c.st.Get("c_top")
-		ck.Eq("", snap.PendingQuestion, "kind %s must not set the field", kind)
 	}
+	reports := logReports(t, elog, "c_top")
+	ck.Len(reports, 3, "every non-question kind still publishes")
 }
 
-// TestAgentReportDescriptionMentionsOperatorOnMCPSurface: the MCP surface text
-// for agent_report is built from the fundi blueprint, so it inherits the exact
-// sentence the plan appends — both faces agree.
-func TestAgentReportDescriptionMentionsOperatorOnMCPSurface(t *testing.T) {
-	ck := assert.NewAborting(t)
-	desc := mcpToolDescriptions["agent_report"]
-	ck.True(desc != "", "the MCP surface overrides agent_report")
-	ck.True(strings.Contains(desc, questionSentence),
-		"the MCP agent_report text must carry the operator sentence; got %q", desc)
-}
-
-// TestReportQuestionParentedChildWithoutBufferSetsNothing pins the LOAD-BEARING
-// parent clause of the guard. A PARENTED fundi child whose controller has no
-// event buffer falls through to the script_report publish (the nil-buffer
-// fallback), so `(!hasParent || parent == "")` is the ONLY thing keeping it from
-// setting the field on that path. Assert the field stays empty AND the report
-// still publishes durably.
-func TestReportQuestionParentedChildWithoutBufferSetsNothing(t *testing.T) {
+// TestReportQuestionParentedChildWithoutBufferStillPublishes pins the nil-buffer
+// fallback: a parented child whose controller has no event buffer publishes its
+// question durably rather than dropping it, and the parent clause of the
+// refusal is what keeps it out of the top-level branch.
+func TestReportQuestionParentedChildWithoutBufferStillPublishes(t *testing.T) {
 	ck := assert.NewAborting(t)
 	elog := eventlog.NewMemory()
 	c := &Controller{st: childstore.New(), cm: newChildManager(), evlog: elog}
@@ -183,32 +179,16 @@ func TestReportQuestionParentedChildWithoutBufferSetsNothing(t *testing.T) {
 	hub := c.connectScriptHub()
 	ck.NoError(hub.Report(context.Background(), "c_kid", "question", `"help?"`), "Report")
 
-	snap, _ := c.st.Get("c_kid")
-	ck.Eq("", snap.PendingQuestion, "a parented child with no buffer must not set the field")
-
-	recs, err := elog.Read(context.Background(), "c_kid", -1, 10)
-	ck.NoError(err, "event log read")
-	ck.Len(recs, 1, "the script_report is still published")
+	ck.Len(logReports(t, elog, "c_kid"), 1, "the script_report is still published")
 }
 
-// TestReportQuestionEmptyPayloadKeepsStoredQuestion: an empty rendered question
-// is not a question — it must not CLEAR a pending question already on the row.
-// The durable script_report still publishes either way.
-func TestReportQuestionEmptyPayloadKeepsStoredQuestion(t *testing.T) {
+// TestAgentReportDescriptionMentionsQuestionTools: the MCP surface text for
+// agent_report is built from the fundi blueprint, so it inherits the exact
+// sentence, so both faces agree that a top-level question is refused.
+func TestAgentReportDescriptionMentionsQuestionTools(t *testing.T) {
 	ck := assert.NewAborting(t)
-	c, _, _, _ := scriptHubFixture(t)
-	c.st.Insert(&childstore.Session{
-		ChildID: "c_top", Name: "top", Status: protocol.StatusStreaming,
-		Kind: protocol.KindFundi, StartedAt: time.Now(),
-	})
-
-	hub := c.connectScriptHub()
-	ctx := context.Background()
-	ck.NoError(hub.Report(ctx, "c_top", "question", `"are you there?"`), "first question")
-	snap, _ := c.st.Get("c_top")
-	ck.Eq("are you there?", snap.PendingQuestion, "the first question is stored")
-
-	ck.NoError(hub.Report(ctx, "c_top", "question", `""`), "empty question")
-	snap, _ = c.st.Get("c_top")
-	ck.Eq("are you there?", snap.PendingQuestion, "an empty question must not clear the stored one")
+	desc := mcpToolDescriptions["agent_report"]
+	ck.True(desc != "", "the MCP surface overrides agent_report")
+	ck.True(strings.Contains(desc, questionOperatorSentence),
+		"the MCP agent_report text must carry the top-level question sentence; got %q", desc)
 }

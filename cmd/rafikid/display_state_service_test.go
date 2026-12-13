@@ -42,6 +42,16 @@ func mustUpdate(t *testing.T, c *Controller, childID string, fn func(*childstore
 	}
 }
 
+// withOpenQuestion attaches a question store answering "one open operator-turn
+// question" (or none) to c, the way a DB-backed daemon has one. The display
+// state reads it on every refresh, so a test toggles the store's fields to
+// model an edit, a reply or an answer.
+func withOpenQuestion(c *Controller, open bool, title string) *fakeQuestionStore {
+	store := &fakeQuestionStore{openTurn: open, openTitle: title}
+	c.questionStore = store
+	return store
+}
+
 // displayServiceController builds a Controller through NewController so the
 // display-state refresh worker is running and the native bus is wired. The
 // pool is nil, so the event log is in memory.
@@ -256,20 +266,22 @@ func TestRefreshDisplayStatePublishesOnlyOnChange(t *testing.T) {
 	a := assert.NewCollecting(t)
 	c := displayServiceController(t)
 	insertDisplayChild(c.st, "c_1", "", "", protocol.StatusIdle)
-	mustUpdate(t, c, "c_1", func(s *childstore.Session) { s.PendingQuestion = "proceed?" })
+	store := withOpenQuestion(c, true, "proceed?")
 
 	ch, cancel := c.native.Subscribe("c_1")
 	defer cancel()
 
 	c.refreshDisplayState("c_1")
 	c.drainDisplayRefresh()
-	a.Len(operatorStates(ch), 1, "the first refresh publishes the waiting/operator state")
+	a.Len(operatorStates(ch), 1, "the first refresh publishes the waiting/question state")
 
 	c.refreshDisplayState("c_1")
 	c.drainDisplayRefresh()
 	a.Len(operatorStates(ch), 0, "an unchanged tuple republishes nothing")
 
-	mustUpdate(t, c, "c_1", func(s *childstore.Session) { s.PendingQuestion = "" })
+	// The operator answers: the store reports no open operator-turn question,
+	// and the next refresh clears the wait.
+	store.openTurn, store.openTitle = false, ""
 	c.refreshDisplayState("c_1")
 	c.drainDisplayRefresh()
 	a.Len(operatorStates(ch), 1, "a changed tuple publishes once more")
@@ -347,7 +359,7 @@ func TestRefreshDisplayStateDoesNotBlockTheCaller(t *testing.T) {
 	a := assert.NewCollecting(t)
 	c := displayServiceController(t)
 	insertDisplayChild(c.st, "c_1", "", "", protocol.StatusIdle)
-	mustUpdate(t, c, "c_1", func(s *childstore.Session) { s.PendingQuestion = "proceed?" })
+	withOpenQuestion(c, true, "proceed?")
 
 	bl := &blockingEventLog{entered: make(chan struct{}, 1), release: make(chan struct{})}
 	defer close(bl.release)
@@ -371,7 +383,7 @@ func TestRefreshDisplayStateCoalesces(t *testing.T) {
 	a := assert.NewCollecting(t)
 	c := displayServiceController(t)
 	insertDisplayChild(c.st, "c_1", "", "", protocol.StatusIdle)
-	mustUpdate(t, c, "c_1", func(s *childstore.Session) { s.PendingQuestion = "proceed?" })
+	withOpenQuestion(c, true, "proceed?")
 
 	ch, cancel := c.native.Subscribe("c_1")
 	defer cancel()
@@ -385,46 +397,50 @@ func TestRefreshDisplayStateCoalesces(t *testing.T) {
 
 // ─── turn-start clear ─────────────────────────────────────────────────────────
 
-// TestTurnStartClearsPendingQuestionAndLastTurnError: a new turn clears the
-// pending question and the last turn's error; a manual /compact from idle
-// (not a turn) keeps them.
-func TestTurnStartClearsPendingQuestionAndLastTurnError(t *testing.T) {
+// TestTurnStartClearsLastTurnError: a new turn clears the last turn's error; a
+// manual /compact from idle (not a turn) keeps it. The pending question that
+// used to be cleared beside it is gone (migration 0095): a question is a record
+// in conversations.question, which no turn boundary touches.
+func TestTurnStartClearsLastTurnError(t *testing.T) {
 	a := assert.NewCollecting(t)
 	c := &Controller{st: childstore.New(), cm: newChildManager()}
 	c.st.Insert(&childstore.Session{
 		ChildID: "c_1", Status: protocol.StatusIdle, Kind: protocol.KindFundi,
-		PendingQuestion: "proceed?", LastTurnError: "boom", StartedAt: time.Now(),
+		LastTurnError: "boom", StartedAt: time.Now(),
 	})
 
 	c.handleStatusChange("c_1", protocol.StatusStreaming, protocol.StatusIdle)
 	snap, _ := c.st.Get("c_1")
-	a.Eq("", snap.PendingQuestion, "a new turn clears the pending question")
 	a.Eq("", snap.LastTurnError, "a new turn clears the last turn's error")
 
-	// A manual /compact from idle is not a turn: the fields survive.
+	// A manual /compact from idle is not a turn: the field survives.
 	c.st.SetStatus("c_1", protocol.StatusIdle)
 	mustUpdate(t, c, "c_1", func(s *childstore.Session) {
-		s.PendingQuestion = "which one?"
 		s.LastTurnError = "still here"
 	})
 	c.handleStatusChange("c_1", protocol.StatusCompacting, protocol.StatusIdle)
 	snap, _ = c.st.Get("c_1")
-	a.Eq("which one?", snap.PendingQuestion, "a manual /compact keeps the pending question")
 	a.Eq("still here", snap.LastTurnError, "a manual /compact keeps the last turn's error")
 }
 
-// TestTurnStartClearsNothingWithinTheDeclaringTurn: a question set while the
-// turn is running survives the turn's own end (working -> idle is not a turn
-// start).
+// TestTurnStartClearsNothingWithinTheDeclaringTurn: a value set while the turn
+// is running survives the turn's own end (working -> idle is not a turn start);
+// the NEXT turn start clears it.
 func TestTurnStartClearsNothingWithinTheDeclaringTurn(t *testing.T) {
 	a := assert.NewCollecting(t)
 	c := &Controller{st: childstore.New(), cm: newChildManager()}
 	c.st.Insert(&childstore.Session{ChildID: "c_1", Status: protocol.StatusIdle, Kind: protocol.KindFundi, StartedAt: time.Now()})
 
 	c.handleStatusChange("c_1", protocol.StatusStreaming, protocol.StatusIdle)
-	mustUpdate(t, c, "c_1", func(s *childstore.Session) { s.PendingQuestion = "asked mid-turn" })
+	mustUpdate(t, c, "c_1", func(s *childstore.Session) { s.LastTurnError = "failed mid-turn" })
 
+	// The turn's own end is working -> idle, which is not a turn start.
 	c.handleStatusChange("c_1", protocol.StatusIdle, protocol.StatusStreaming)
 	snap, _ := c.st.Get("c_1")
-	a.Eq("asked mid-turn", snap.PendingQuestion, "a question set mid-turn survives the turn's end")
+	a.Eq("failed mid-turn", snap.LastTurnError, "the turn's own end keeps what it left")
+
+	// The next turn start does clear it.
+	c.handleStatusChange("c_1", protocol.StatusStreaming, protocol.StatusIdle)
+	snap, _ = c.st.Get("c_1")
+	a.Eq("", snap.LastTurnError, "the next turn start clears a value set mid-turn")
 }

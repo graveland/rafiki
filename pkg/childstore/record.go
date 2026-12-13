@@ -102,10 +102,6 @@ type ChildRecord struct {
 	// empty when unset. See childstore.Session.Result for the per-turn rule.
 	Result string
 
-	// PendingQuestion is the operator-facing question the child is blocked on.
-	// Empty when unset (stored as SQL NULL). See childstore.Session.PendingQuestion.
-	PendingQuestion string
-
 	// LastTurnError is why the child's last turn failed. Empty when unset
 	// (stored as SQL NULL). See childstore.Session.LastTurnError.
 	LastTurnError string
@@ -292,9 +288,8 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 		WorkspaceProject: snap.WorkspaceProject,
 		Labels:           snap.Labels,
 
-		Result:          snap.Result,
-		PendingQuestion: snap.PendingQuestion,
-		LastTurnError:   snap.LastTurnError,
+		Result:        snap.Result,
+		LastTurnError: snap.LastTurnError,
 	}
 }
 
@@ -372,8 +367,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 
 		Labels: rec.Labels,
 
-		Result:          rec.Result,
-		PendingQuestion: rec.PendingQuestion,
-		LastTurnError:   rec.LastTurnError,
+		Result:        rec.Result,
+		LastTurnError: rec.LastTurnError,
 	}
 }

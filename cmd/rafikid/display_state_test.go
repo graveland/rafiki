@@ -11,18 +11,18 @@ import (
 )
 
 // TestComputeDisplayStateExited: an exited child reads as exited even when it
-// has an outstanding operator question — the process is gone, nothing can
-// answer it.
+// has an open operator question: the process is gone, nothing can answer it.
 func TestComputeDisplayStateExited(t *testing.T) {
 	a := assert.NewCollecting(t)
 	f := displayFacts{
-		Status:          protocol.StatusExited,
-		TopLevel:        true,
-		PendingQuestion: "should I proceed?",
-		BudgetHalted:    true,
+		Status:        protocol.StatusExited,
+		TopLevel:      true,
+		OpenQuestion:  true,
+		QuestionTitle: "should I proceed?",
+		BudgetHalted:  true,
 	}
 	ds, on := computeDisplayState(f)
-	a.Eq(protocol.DisplayExited, ds, "exited wins over a pending question")
+	a.Eq(protocol.DisplayExited, ds, "exited wins over an open question")
 	a.Eq(protocol.WaitingOn(""), on, "exited is not waiting")
 }
 
@@ -50,7 +50,8 @@ func TestComputeDisplayStateNotIdleIsWorking(t *testing.T) {
 			f := displayFacts{
 				Status:          st,
 				TopLevel:        true,
-				PendingQuestion: "are you there?",
+				OpenQuestion:    true,
+				QuestionTitle:   "are you there?",
 				BudgetHalted:    true,
 				LastTurnError:   "boom",
 				OpenSchedules:   1,
@@ -65,15 +66,17 @@ func TestComputeDisplayStateNotIdleIsWorking(t *testing.T) {
 	}
 }
 
-// TestComputeDisplayStateOperatorNeedsTopLevel: a pending question on a child
-// that has a parent is NOT the operator's to answer. It must not read as
-// operator; with nothing else set it falls through to idle.
-func TestComputeDisplayStateOperatorNeedsTopLevel(t *testing.T) {
+// TestComputeDisplayStateQuestionNeedsTopLevel: an open question on a child that
+// has a parent is NOT the operator's to answer; a mid-tree child asks its
+// coordinator. It must not read as waiting on the operator; with nothing else
+// set it falls through to idle.
+func TestComputeDisplayStateQuestionNeedsTopLevel(t *testing.T) {
 	a := assert.NewCollecting(t)
 	f := displayFacts{
-		Status:          protocol.StatusIdle,
-		TopLevel:        false,
-		PendingQuestion: "which approach?",
+		Status:        protocol.StatusIdle,
+		TopLevel:      false,
+		OpenQuestion:  true,
+		QuestionTitle: "which approach?",
 	}
 	ds, on := computeDisplayState(f)
 	a.NotEq(protocol.DisplayWaiting, ds, "a non-top-level question is not operator-waiting")
@@ -114,9 +117,23 @@ func TestComputeDisplayStatePrecedence(t *testing.T) {
 		{
 			name:   "operator over rate-limit resume",
 			lower:  func(f *displayFacts) { f.RateLimitResumeAt = time.Now().Add(time.Hour) },
-			higher: func(f *displayFacts) { f.TopLevel, f.PendingQuestion = true, "proceed?" },
+			higher: func(f *displayFacts) { f.TopLevel, f.BudgetHalted = true, true },
 			wantD:  protocol.DisplayWaiting,
 			wantO:  protocol.WaitingOnOperator,
+		},
+		{
+			name:   "operator over question",
+			lower:  func(f *displayFacts) { f.TopLevel, f.OpenQuestion, f.QuestionTitle = true, true, "proceed?" },
+			higher: func(f *displayFacts) { f.BudgetHalted = true },
+			wantD:  protocol.DisplayWaiting,
+			wantO:  protocol.WaitingOnOperator,
+		},
+		{
+			name:   "question over rate-limit resume",
+			lower:  func(f *displayFacts) { f.RateLimitResumeAt = time.Now().Add(time.Hour) },
+			higher: func(f *displayFacts) { f.TopLevel, f.OpenQuestion, f.QuestionTitle = true, true, "proceed?" },
+			wantD:  protocol.DisplayWaiting,
+			wantO:  protocol.WaitingOnQuestion,
 		},
 		{
 			name:   "rate-limit resume over failed",
@@ -126,11 +143,11 @@ func TestComputeDisplayStatePrecedence(t *testing.T) {
 			wantO:  protocol.WaitingOnSchedule,
 		},
 		{
-			name:   "operator over failed",
+			name:   "question over failed",
 			lower:  func(f *displayFacts) { f.LastTurnError = "boom" },
-			higher: func(f *displayFacts) { f.TopLevel, f.PendingQuestion = true, "proceed?" },
+			higher: func(f *displayFacts) { f.TopLevel, f.OpenQuestion, f.QuestionTitle = true, true, "proceed?" },
 			wantD:  protocol.DisplayWaiting,
-			wantO:  protocol.WaitingOnOperator,
+			wantO:  protocol.WaitingOnQuestion,
 		},
 		{
 			name:   "failed over children",
@@ -226,7 +243,7 @@ func TestComputeDisplayStateNeverEmpty(t *testing.T) {
 	}
 	factSets := []func(f *displayFacts){
 		func(f *displayFacts) {},
-		func(f *displayFacts) { f.TopLevel, f.PendingQuestion = true, "q" },
+		func(f *displayFacts) { f.TopLevel, f.OpenQuestion, f.QuestionTitle = true, true, "q" },
 		func(f *displayFacts) { f.LastTurnError = "e" },
 		func(f *displayFacts) { f.BudgetHalted = true },
 		func(f *displayFacts) {
@@ -252,13 +269,15 @@ func TestDisplayMessage(t *testing.T) {
 	a := assert.NewCollecting(t)
 
 	// First-line extraction: only the first line, trimmed.
-	f := displayFacts{Status: protocol.StatusIdle, TopLevel: true, PendingQuestion: "  first line  \nsecond line"}
+	f := displayFacts{Status: protocol.StatusIdle, TopLevel: true, OpenQuestion: true,
+		QuestionTitle: "  first line  \nsecond line"}
 	ds, on := computeDisplayState(f)
+	a.Eq(protocol.WaitingOnQuestion, on, "an open question waits on the operator's answer")
 	a.Eq("first line", displayMessage(f, ds, on), "first line, trimmed")
 
 	// Truncation to 200 runes on a multi-byte string.
 	long := strings.Repeat("é", 250)
-	f = displayFacts{Status: protocol.StatusIdle, TopLevel: true, PendingQuestion: long}
+	f = displayFacts{Status: protocol.StatusIdle, TopLevel: true, OpenQuestion: true, QuestionTitle: long}
 	ds, on = computeDisplayState(f)
 	got := displayMessage(f, ds, on)
 	a.Eq(200, len([]rune(got)), "truncated to 200 runes")

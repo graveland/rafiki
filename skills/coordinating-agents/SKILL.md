@@ -43,6 +43,34 @@ A long reply is cut on `agent_view`'s page — read it whole with
 `entry=<cursor>`, or locate something with `find=`, instead of concluding the
 agent stopped there.
 
+## Asking the operator
+
+A question for the operator is a RECORD, not a line in your reply: it stays put
+while the next settle arrives, the operator answers it from a queue on a phone
+or in the TUI, and the answer binds to the version they read.
+
+- **A top-level agent asks with `question_create`.** `agent_report
+  kind=question` from a top-level agent is refused with `InvalidArgument`: there
+  is no parent to carry it. From a SUBAGENT it is unchanged, and reaches you.
+- **The body must be answerable on its own.** Quote the design statement, the
+  case and the cost the decision depends on. A file path is a pointer for
+  further reading, never a substitute, because the operator may be on a phone
+  where your executor's paths do not exist.
+- **Options and a recommendation** (`key`, `label`, `detail`, `recommended`,
+  `reason`) are what make it answerable in one tap. `new_group` starts a round
+  of related questions; pass its `group_id` to the rest.
+- **Read it back before acting.** `question_get` is the authoritative decision;
+  use it when the answer's detail is no longer in your context, and check the
+  state before acting on a delayed reply. `question_update` revises an open
+  question (and bumps its `rev`), `question_reply` adds to the thread.
+- **End your turn after asking.** The answer arrives as a new turn. Do not poll
+  `question_list` in a loop.
+- **If the question tools are unavailable or refuse** (an ownerless agent has
+  none), state the question in your reply instead.
+
+A coordinator spawned with `notify: "result"` is woken by a question its worker
+asks or revises, so a worker that stops to ask still reaches you.
+
 ## Quiet coordinators
 
 Every settle and heartbeat of a default child wakes you, and each wake costs
@@ -55,9 +83,10 @@ babysit, pass `notify: "result"` to `agent_spawn`.
   is invisible to the dispatcher." Add `agent_report kind=question` only if you
   need a decision before it continues. A paraphrased reminder is what gets
   dropped when the prompt's last paragraph is about something else.
-- A `result` agent wakes you for a result, a pending question, a turn error,
-  its own budget cap, or exit/failure. Plain turn ends and heartbeats are
-  dropped.
+- A `result` agent wakes you for a result, a question it asked or revised since
+  its last settle, a turn error, its own budget cap, or exit/failure. Plain turn
+  ends and heartbeats are dropped, and so is a question that was already open
+  last time: it wakes you once, not on every settle while it stays open.
 - Keep the default (`all`) for short workers whose settle you act on. A worker
   under a quiet coordinator also stays on `all`, so it can wake that
   coordinator.

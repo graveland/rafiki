@@ -12,10 +12,17 @@ import (
 // outstanding work; computeDisplayState folds them into a single
 // (DisplayState, WaitingOn) pair.
 type displayFacts struct {
-	Status          protocol.Status
-	TopLevel        bool // no parent
-	PendingQuestion string
-	LastTurnError   string
+	Status   protocol.Status
+	TopLevel bool // no parent
+	// OpenQuestion reports that the child has at least one OPEN question
+	// waiting on the operator, and QuestionTitle is the newest such question's
+	// title. Both come from the question record (questions.Store.
+	// HasOpenOperatorTurn), never from a per-child string: a question is a
+	// record the operator opens, and an edit or an answer is visible here the
+	// moment it commits.
+	OpenQuestion  bool
+	QuestionTitle string
+	LastTurnError string
 	// RateLimitResumeAt is the fire instant of an armed claude rate-limit
 	// auto-resume (the child row's rateLimitResumeLabel); zero when none is
 	// owed. It outranks LastTurnError: the 429 that set the error is the very
@@ -37,8 +44,12 @@ type displayFacts struct {
 //     unrecognised or empty status; the test is "not idle and not exited",
 //     not a membership check, so a new status never silently reads as idle.
 //  3. idle: the child is settled, and what (if anything) it waits on is
-//     decided by precedence operator > rate-limit resume (schedule) > failed >
-//     children > events > job > schedule > idle.
+//     decided by precedence operator > question > rate-limit resume (schedule)
+//     > failed > children > events > job > schedule > idle.
+//
+// A budget halt stays waiting_on=operator and never becomes a question: the
+// halt is the reason no further work happens, so it outranks a question the
+// child asked before it.
 //
 // It always returns a non-empty DisplayState; DisplayState("") is never
 // returned. WaitingOn is non-empty exactly when the state is DisplayWaiting.
@@ -49,8 +60,11 @@ func computeDisplayState(f displayFacts) (protocol.DisplayState, protocol.Waitin
 	if f.Status != protocol.StatusIdle {
 		return protocol.DisplayWorking, ""
 	}
-	if f.TopLevel && (f.PendingQuestion != "" || f.BudgetHalted) {
+	if f.TopLevel && f.BudgetHalted {
 		return protocol.DisplayWaiting, protocol.WaitingOnOperator
+	}
+	if f.TopLevel && f.OpenQuestion {
+		return protocol.DisplayWaiting, protocol.WaitingOnQuestion
 	}
 	if !f.RateLimitResumeAt.IsZero() {
 		return protocol.DisplayWaiting, protocol.WaitingOnSchedule
@@ -76,21 +90,20 @@ func computeDisplayState(f displayFacts) (protocol.DisplayState, protocol.Waitin
 // displayMessage is the human-facing one-liner for a computed display state,
 // or "" when there is nothing useful to say (idle, working, exited).
 //
-// The operator message is the child's own pending question when it has one,
-// and only otherwise the budget-halt sentence; a rate-limit resume names its
-// fire instant (UTC — the daemon's zone is arbitrary); a failure message is the
-// last turn's error. Both question and error are single lines: the first line is
+// A question shows the newest open question's title; a budget halt shows the
+// fixed sentence and nothing else (the halt is why the child is not working, so
+// a question title there would read as the reason). A rate-limit resume names
+// its fire instant (UTC, because the daemon's zone is arbitrary); a failure
+// message is the last turn's error. Every message is one line: the first line is
 // taken, trimmed, and truncated to 200 runes.
 func displayMessage(f displayFacts, ds protocol.DisplayState, on protocol.WaitingOn) string {
 	switch ds {
 	case protocol.DisplayWaiting:
-		if on == protocol.WaitingOnOperator {
-			if f.PendingQuestion != "" {
-				return firstLineTruncated(f.PendingQuestion)
-			}
-			if f.BudgetHalted {
-				return "over budget: raise the cap to continue"
-			}
+		if on == protocol.WaitingOnOperator && f.BudgetHalted {
+			return "over budget: raise the cap to continue"
+		}
+		if on == protocol.WaitingOnQuestion {
+			return firstLineTruncated(f.QuestionTitle)
 		}
 		if on == protocol.WaitingOnSchedule && !f.RateLimitResumeAt.IsZero() {
 			return "rate limited (HTTP 429); auto-resume at " + f.RateLimitResumeAt.UTC().Format(time.RFC3339)

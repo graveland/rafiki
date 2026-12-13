@@ -74,9 +74,7 @@ func (s *questionService) caller(ctx context.Context) (questionCaller, error) {
 			errors.New("questions require a named user credential or a top-level agent's credential"))
 	}
 	snap, ok := s.c.st.Get(id.ChildID)
-	if !ok || snap.Native || snap.OwnerUserID == "" ||
-		(snap.Kind != protocol.KindFundi && snap.Kind != protocol.KindClaude) ||
-		snap.Labels[childstore.LabelParent] != "" {
+	if !ok || !askingCapable(snap) {
 		return questionCaller{}, connect.NewError(connect.CodePermissionDenied,
 			errors.New("questions are for top-level agents with an owner"))
 	}
@@ -86,6 +84,21 @@ func (s *questionService) caller(ctx context.Context) (questionCaller, error) {
 		child:     id.ChildID,
 		childName: snap.Name,
 	}, nil
+}
+
+// askingCapable is the one asking-capable rule, applied to ONE snapshot of a
+// child row: registered, non-native, kind fundi or claude, top-level (no
+// rafiki/parent label) and owned. Every face that asks evaluates it here (the
+// Connect verbs through caller, the agent tools through questionServiceForChild
+// and questionServiceForSpawn), so no face can widen it.
+//
+// It is deliberately a snapshot test and not a live-state walk: the design
+// makes it per call, from the caller's current row, because a child that gains
+// a parent or loses its owner must lose the ability on its next call.
+func askingCapable(snap childstore.Snapshot) bool {
+	return !snap.Native && snap.OwnerUserID != "" &&
+		(snap.Kind == protocol.KindFundi || snap.Kind == protocol.KindClaude) &&
+		snap.Labels[childstore.LabelParent] == ""
 }
 
 // requireAsker refuses a named user on the two verbs only the asking child owns:
@@ -117,6 +130,10 @@ func (s *questionService) ListQuestions(ctx context.Context, f questions.ListFil
 	if err != nil {
 		return nil, "", err
 	}
+	return s.listQuestions(ctx, caller, f)
+}
+
+func (s *questionService) listQuestions(ctx context.Context, caller questionCaller, f questions.ListFilter) ([]connectapi.QuestionRow, string, error) {
 	rows, next, err := s.store.List(ctx, caller.owner, f)
 	if err != nil {
 		return nil, "", questionStoreError(err)
@@ -129,6 +146,10 @@ func (s *questionService) GetQuestion(ctx context.Context, id string) (connectap
 	if err != nil {
 		return connectapi.QuestionRow{}, err
 	}
+	return s.getQuestion(ctx, caller, id)
+}
+
+func (s *questionService) getQuestion(ctx context.Context, caller questionCaller, id string) (connectapi.QuestionRow, error) {
 	q, err := s.store.Get(ctx, caller.owner, id)
 	if err != nil {
 		return connectapi.QuestionRow{}, questionStoreError(err)
@@ -141,6 +162,15 @@ func (s *questionService) CreateQuestion(ctx context.Context, in questions.Creat
 	if err != nil {
 		return connectapi.QuestionRow{}, err
 	}
+	return s.createQuestion(ctx, caller, in)
+}
+
+// createQuestion is CreateQuestion for an ALREADY-RESOLVED caller. The agent
+// tool face binds its own caller (questionServiceForChild), because a tool
+// argument can never name a different asker or owner and there is no request
+// context to resolve one from. Every authority and secret check runs here, so
+// both faces are one rule.
+func (s *questionService) createQuestion(ctx context.Context, caller questionCaller, in questions.CreateInput) (connectapi.QuestionRow, error) {
 	if err := s.requireAsker(caller); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
@@ -152,6 +182,7 @@ func (s *questionService) CreateQuestion(ctx context.Context, in questions.Creat
 		return connectapi.QuestionRow{}, questionStoreError(err)
 	}
 	s.committed(q)
+	s.c.noteQuestionAsked(q.AskedBy)
 	return s.row(q), nil
 }
 
@@ -160,6 +191,12 @@ func (s *questionService) UpdateQuestion(ctx context.Context, id string, expectR
 	if err != nil {
 		return connectapi.QuestionRow{}, err
 	}
+	return s.updateQuestion(ctx, caller, id, expectRev, in)
+}
+
+// updateQuestion is UpdateQuestion for an already-resolved caller; see
+// createQuestion.
+func (s *questionService) updateQuestion(ctx context.Context, caller questionCaller, id string, expectRev int64, in questions.UpdateInput) (connectapi.QuestionRow, error) {
 	if err := s.requireAsker(caller); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
@@ -171,6 +208,7 @@ func (s *questionService) UpdateQuestion(ctx context.Context, id string, expectR
 		return connectapi.QuestionRow{}, questionStoreError(err)
 	}
 	s.committed(q)
+	s.c.noteQuestionAsked(q.AskedBy)
 	return s.row(q), nil
 }
 
@@ -179,6 +217,10 @@ func (s *questionService) WithdrawQuestion(ctx context.Context, id string, expec
 	if err != nil {
 		return connectapi.QuestionRow{}, err
 	}
+	return s.withdrawQuestion(ctx, caller, id, expectRev)
+}
+
+func (s *questionService) withdrawQuestion(ctx context.Context, caller questionCaller, id string, expectRev int64) (connectapi.QuestionRow, error) {
 	q, inserted, err := s.store.Withdraw(ctx, caller.owner, caller.actor, id, expectRev)
 	if err != nil {
 		return connectapi.QuestionRow{}, questionStoreError(err)
@@ -192,6 +234,10 @@ func (s *questionService) ReplyQuestion(ctx context.Context, id string, rev int6
 	if err != nil {
 		return connectapi.QuestionRow{}, err
 	}
+	return s.replyQuestion(ctx, caller, id, rev, text)
+}
+
+func (s *questionService) replyQuestion(ctx context.Context, caller questionCaller, id string, rev int64, text string) (connectapi.QuestionRow, error) {
 	if err := s.refuseSecretInputs(caller.owner, text); err != nil {
 		return connectapi.QuestionRow{}, err
 	}

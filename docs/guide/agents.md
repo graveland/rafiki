@@ -195,10 +195,14 @@ refusal whether it is unknown, foreign or ownerless, so a sender cannot probe
 for an agent it may not read. A send never resumes an exited agent, and
 messaging an agent grants no authority to kill, route or budget it.
 
-Use `agent_report` for non-blocking status, a question or a result to your
-own spawner. Use `agent_send` to give a worker more context or a correction,
-or to coordinate directly with another readable agent, for example two
-coordinators working in one checkout warning each other.
+Use `agent_report` for non-blocking status or a question to your own
+spawner, and `agent_result` for the verdict it reads when your turn ends. A
+question for the OPERATOR is different: a top-level agent asks it with
+`question_create`, and `agent_report kind=question` from a top-level agent is
+refused (there is no parent to carry it). Use `agent_send` to give a worker
+more context or a correction, or to coordinate directly with another readable
+agent, for example two coordinators working in one checkout warning each
+other.
 
 The message arrives as a `STEER` whose text is an injected `message` block:
 `from c_<id> ("<name>"): <text>`, or `from c_<id>: <text>` for an unnamed
@@ -279,18 +283,20 @@ not being watched pays a turn for each one. Spawn it with `notify: "result"`
 woken only when something needs it:
 
 - the turn ended with a result recorded (`agent_result`);
-- the agent has a pending question (a top-level agent's stored question; a child
-  with a parent sends `agent_report kind=question` as its own report, not through
-  the settle);
+- the agent asked or revised a question since its last settle (a top-level
+  agent asks with `question_create`; a child with a parent sends
+  `agent_report kind=question` as its own report, not through the settle). A
+  question that stays open wakes the spawner once, not on every later settle;
 - the turn failed;
 - the child's own budget cap is breached;
 - the child exited or failed, including after a daemon restart.
 
 A plain turn-end settle and the heartbeats are dropped. The coordinator must
-therefore end its work with `agent_result` (or ask with `agent_report
-kind=question`): an ending with neither wakes nobody, and a quiet agent that
-went idle without a result looks stalled, so check `agent_list` and
-`agent_view` before assuming it hung. The policy is fixed at spawn and not
+therefore end its work with `agent_result` (or ask the operator with
+`question_create`; a top-level `agent_report kind=question` is refused): an
+ending with neither wakes nobody, and a quiet agent that went idle without a
+result looks stalled, so check `agent_list` and `agent_view` before assuming it
+hung. The policy is fixed at spawn and not
 inherited: workers under a quiet coordinator stay on the default `all` so
 their settles still wake that coordinator. Budget, executor and job
 notifications go to the agents they concern whatever the policy, and the

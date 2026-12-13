@@ -139,8 +139,9 @@ client.delete_model_alias(&pb::DeleteModelAliasRequest { name: "ds".into() }).aw
 
 `SpawnRequest.notify` is the child's wake policy for its spawner: empty or
 `"all"` wakes it on every settle and heartbeat, `"result"` only for a recorded
-result, a pending question, a turn error, the child's own budget cap, or
-exit/failure. Anything else is refused `invalid_argument`. Set `notify` on the
+result, a question the child asked or revised since its last settle, a turn
+error, the child's own budget cap, or exit/failure. Anything else is refused
+`invalid_argument`. Set `notify` on the
 generated `SpawnRequest` (`notify: "result".into()`); no wrapper is added.
 
 `SpawnRequest.workspace_tools` picks where a claude child's file and shell work

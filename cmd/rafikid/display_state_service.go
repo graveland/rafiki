@@ -23,9 +23,9 @@ type displayValue struct {
 	msg   string
 }
 
-// displayStateScheduleTimeout bounds the one database round trip displayFacts
-// makes (the open-schedule count). A display fact must not hold up the refresh
-// worker on a slow store.
+// displayStateScheduleTimeout bounds the database round trips displayFacts
+// makes (the open-schedule count and the open-question read). A display fact
+// must not hold up the refresh worker on a slow store.
 const displayStateScheduleTimeout = 2 * time.Second
 
 // displayFacts assembles the fact set computeDisplayState folds into a child's
@@ -74,9 +74,8 @@ func (c *Controller) displayFactsWith(childID string, batch *displayBatch) (disp
 		return displayFacts{}, false
 	}
 	f := displayFacts{
-		Status:          snap.Status,
-		PendingQuestion: snap.PendingQuestion,
-		LastTurnError:   snap.LastTurnError,
+		Status:        snap.Status,
+		LastTurnError: snap.LastTurnError,
 	}
 	if raw := snap.Labels[rateLimitResumeLabel]; raw != "" {
 		if at, err := time.Parse(time.RFC3339, raw); err == nil {
@@ -93,6 +92,9 @@ func (c *Controller) displayFactsWith(childID string, batch *displayBatch) (disp
 	f.TopLevel = !hasParent || parent == ""
 	if f.TopLevel {
 		_, f.BudgetHalted = c.budgetHalted(childID)
+		// Only a top-level child can be waiting on the operator, so only a
+		// top-level child pays for the question read.
+		f.OpenQuestion, f.QuestionTitle = c.openOperatorQuestion(childID)
 	}
 	switch {
 	case batch != nil && batch.openSchedules != nil:
@@ -121,6 +123,27 @@ func (c *Controller) displayFactsWith(childID string, batch *displayBatch) (disp
 	}
 	f.PendingEvents = c.evbuf != nil && c.evbuf.Pending(childID)
 	return f, true
+}
+
+// openOperatorQuestion reports whether childID has an open question waiting on
+// the operator, and the newest such question's title. A daemon with no question
+// store (or one whose read fails) answers none: a display fact is an
+// observation, and a store that cannot answer must not hold the refresh worker.
+//
+// It is scoped by the ASKER, not by an owner: the child id comes from the
+// daemon's own live store, and a question's asker is unique across owners.
+func (c *Controller) openOperatorQuestion(childID string) (bool, string) {
+	if c.questionStore == nil {
+		return false, ""
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), displayStateScheduleTimeout)
+	defer cancel()
+	waiting, title, err := c.questionStore.HasOpenOperatorTurn(ctx, childID)
+	if err != nil {
+		slog.Warn("display state: open operator question", "childId", childID, "error", err)
+		return false, ""
+	}
+	return waiting, title
 }
 
 // runningJobsFor counts the jobs the daemon believes are running for childID

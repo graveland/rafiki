@@ -53,6 +53,26 @@ const outcomeSection = "## Reporting back\n\n" +
 	"invisible to it, however complete the answer looked to you. Use agent_report only for a " +
 	"mid-flight note that changes what your parent should do next, never for your final summary."
 
+// questionsSection tells a top-level agent how to reach the operator. It is
+// emitted only when the child actually has the question tools
+// (SysPromptConfig.Questions): a parented child asks its coordinator with
+// agent_report, and a child with no tools at all must not be told to use them.
+//
+// It carries the Evidence rule and the question_get habit because both are what
+// a phone-answered question depends on: a body that points at an executor-local
+// path cannot be answered, and an answer read without the record is a retelling
+// again. The last sentence is the fallback for a refusal (a secret in the body,
+// a stale revision) or a daemon without the tools.
+const questionsSection = "## Asking the operator\n\n" +
+	"When a decision is the operator's, ask with question_create rather than guessing or " +
+	"stopping: it opens a record they answer from their queue, on a phone or in the TUI, and " +
+	"the answer comes back to you as a new turn. The body must be answerable on its own: quote " +
+	"the design statement, the case and the cost the decision depends on, because a file path " +
+	"is a pointer for further reading and never a substitute. Offer options with keys when the " +
+	"answer is a choice, and a recommendation with its reason. Read the record with " +
+	"question_get before acting on an answer whose detail is no longer in your context. If the " +
+	"question tools are unavailable or refuse, state the question in your reply instead."
+
 // WorkspaceInfo describes where a child actually landed. Every field is
 // resolved by the daemon at spawn; none of it is asked of the model.
 type WorkspaceInfo struct {
@@ -81,7 +101,10 @@ type SysPromptConfig struct {
 	Wait bool
 	// Outcome, when true, emits the reporting section: the child has agent_result,
 	// so how its turn ends is something its parent is watching (canReport).
-	Outcome      bool
+	Outcome bool
+	// Questions, when true, emits the asking-the-operator section: the child has
+	// the question tools, so it can open a record the operator answers.
+	Questions    bool
 	Cwd, ModelID string
 	// Workspace, when non-nil and Isolation != "none", appends a per-child
 	// machine block to the environment section. It varies BETWEEN children, so
@@ -96,7 +119,7 @@ type SysPromptConfig struct {
 // per-turn environment block (which includes today's date) goes last:
 //
 //	base (Override if set, else Base) -> Append -> MemoryBlock or Recall -> Wait -> Outcome ->
-//	ContextFiles -> SkillsInventory -> environment block
+//	Questions -> ContextFiles -> SkillsInventory -> environment block
 //
 // Empty optional sections are omitted entirely - no stray blank sections or
 // doubled separators.
@@ -115,6 +138,9 @@ func BuildSystemPrompt(c SysPromptConfig) string {
 	}
 	if c.Outcome {
 		optional = append(optional, outcomeSection)
+	}
+	if c.Questions {
+		optional = append(optional, questionsSection)
 	}
 	optional = append(optional, c.ContextFiles, c.SkillsInventory)
 

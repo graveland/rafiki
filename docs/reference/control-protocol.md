@@ -607,9 +607,10 @@ text blocks nobody typed — Claude Code's `<system-reminder>` context and its
 compaction summary, and the messages rafiki's own daemon injects. They are
 split out of `content` with the wrapper removed, and each carries
 `injected_kind` (pkg/inject's vocabulary: `jobs`, `daemon-restart`,
-`subagents`, `budget`, `memory`, `message`, `worker-silence`,
+`subagents`, `budget`, `memory`, `message`, `question`, `worker-silence`,
 `claude-reminder`, `compaction-summary`, `notify:<source>`, ...; `message` is
-an agent message, and the legacy `note` kind still appears in stored
+an agent message, `question` is the operator's reply, answer or withdrawal on
+a question the agent asked, and the legacy `note` kind still appears in stored
 transcripts though nothing writes it), which
 is what lets a client draw a restart differently from a job exit. The split is
 additive — new fields, no protocol epoch bump — so a client that ignores them
@@ -1019,9 +1020,18 @@ call at all — and is described under "Owner isolation between users" below.
 | `ListModelAliases` | unary · anyCaller | exempt — model aliases resolve against the connection's owner | The connection owner's model aliases: slash-free `name` → `target` (`provider/id`, optionally with a `[routing spec]`), ordered by name, each with `created_at`/`updated_at` (`Timestamp`s). Open to any caller, a child included — the child reads its OWNER's aliases, resolved from the credential, never from a request field (§"Model aliases") |
 | `PutModelAlias` | unary · userOnly | exempt — model aliases resolve against the connection's owner | Create or replace one alias of the connection's owner: `name` must match `^[a-z0-9][a-z0-9._-]*$` (no `/`, no `[`, ≤64 bytes) and `target` must parse with `routing.ParseModel` with a `/` in its base — so a target can never chain to another alias. A replace keeps `created_at` and moves `updated_at`. Empty `name`/`target` is `CodeInvalidArgument`; a user credential (or the anonymous unix socket) only — every child credential is refused `CodePermissionDenied` by the policy table AND again by the adapter (`connectapi.ErrModelAliasAuthoring`) |
 | `DeleteModelAlias` | unary · userOnly | exempt — model aliases resolve against the connection's owner | Remove one of the connection owner's aliases by `name` (`CodeNotFound` when it has none). Same authority rule as `PutModelAlias` |
-| `Report` | unary · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | Publishes one progress report from the CALLER to the CALLER'S OWN PARENT's event buffer, where it coalesces and defers exactly like a subagent settle (`scriptEventSource` — five reports between the parent's turns cost one injected frame, not five). Any child credential may call it, not only a script: an LLM child reaches it through its `agent_report` tool. A `progress` report is keyed on the caller's own id, so it REPLACES the caller's previous undelivered progress note (last write wins), while every other kind accumulates. A top-level child has no parent to push to, so its report is appended to its OWN durable event log instead as a `script_report` event. A top-level NON-SCRIPT child's `question` additionally records the note as that child's stored pending question — the `waiting_on=operator` display fact — while a parented child's `question` still goes to its parent and a script's sets nothing (a script has no turns to clear it). `kind` is the caller's discriminator (required, ≤64 bytes, no control characters — it is rendered verbatim inside the injected frame) and `data_json` the payload, required to parse as a complete JSON value — after trimming surrounding whitespace; the trimmed value is what is stored — and capped at 4 KiB (`connectapi.MaxReportDataBytes`); oversized or malformed data is refused with `CodeInvalidArgument`, never truncated. The caller's position is resolved from its credential, never from a request field — the request carries no address to authorize against |
+| `Report` | unary · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | Publishes one progress report from the CALLER to the CALLER'S OWN PARENT's event buffer, where it coalesces and defers exactly like a subagent settle (`scriptEventSource` — five reports between the parent's turns cost one injected frame, not five). Any child credential may call it, not only a script: an LLM child reaches it through its `agent_report` tool. A `progress` report is keyed on the caller's own id, so it REPLACES the caller's previous undelivered progress note (last write wins), while every other kind accumulates. A top-level child has no parent to push to, so its report is appended to its OWN durable event log instead as a `script_report` event. A top-level NON-SCRIPT child's `question` is REFUSED `CodeInvalidArgument` before that event is published, naming `question_create` when the child is asking-capable and "state the question in your reply" when it is not (an ownerless agent has no question tools): a question is a record now, not a stored note. A parented child's `question` still goes to its parent, and a top-level SCRIPT's keeps its event-only behaviour (a script has no turns and no question tools). `kind` is the caller's discriminator (required, ≤64 bytes, no control characters — it is rendered verbatim inside the injected frame) and `data_json` the payload, required to parse as a complete JSON value — after trimming surrounding whitespace; the trimmed value is what is stored — and capped at 4 KiB (`connectapi.MaxReportDataBytes`); oversized or malformed data is refused with `CodeInvalidArgument`, never truncated. The caller's position is resolved from its credential, never from a request field — the request carries no address to authorize against |
 | `Receive` | server-streaming · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | The calling script child's inbox, streamed: everything addressed to it from now on arrives as a `ScriptMessage.Text` (text, `PROMPT`/`STEER` mode, the durable inbox row id on `message_ids` (one row per message today; the field is repeated so a future batching change needs no wire change), attachments), and the lifecycle news a script must react to arrives as the `Stop` variant — an inbox abort row ("abort requested"), the child entering `shutting_down` ("stopping"), or its exit ("child exited"); each stop ENDS the stream, and the text rows ahead of an abort row in the same pulled batch are delivered before its stop (work first, stop last; rows behind it are discarded). Delivery is at-most-once, in the same family as the claude children's contract but slightly weaker: a claude child's failed frame write leaves its rows pending for the idle-drain retry, while a stream that dies between pull and wire has nothing left to retry, because the rows were consumed at the pull — the stream does retain and deliver every row of a batch it has pulled, and the per-child lock still means a row is never handed to two consumers. `child_id` in the request is a SELF-CHECK, not an address: empty means the caller's own inbox, and anything else must equal the caller's own id (`CodePermissionDenied` — this is the one childScoped verb whose check is identity, not subtree, so it cannot go through `ChildScope.Authorize`, which refuses the caller's own id) |
 | `SetResult` | unary · childScoped | exempt — identity-position verbs: a user credential names no child and the handler refuses by construction | Stores the calling child's structured final result — any child credential, script or LLM (an LLM child reaches it through its `agent_result` tool): verbatim JSON, required to parse as a complete JSON value — after trimming surrounding whitespace; the trimmed value is what is stored — and capped at 4 KiB (`connectapi.MaxResultBytes`), refused with `CodeInvalidArgument` otherwise. Last write wins: every call replaces the stored value (`conversations.child.result`, migration 0039 — nullable TEXT so the bytes the caller wrote are the bytes every reader gets), and the value present when the child settles rides the settle fragment injected into the parent's event buffer and `GetChild`'s `ChildSummary.result`. For a NON-SCRIPT child the stored result is per turn: when its next turn starts the turn transition clears it, so a result from an earlier turn never rides a later settle fragment; a script child's result is the work product of its whole run and is never cleared this way. Self-only: the caller's own row, resolved from the credential |
+| `ListQuestions` | unary · namedUserOrChildToken | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | The operator's question queue: questions ordered by `created_at` then `id`, paged by an opaque `next_page_token`. Filters are `state` (`open`/`answered`/`withdrawn`, empty = every state), `turn` (`operator` = waiting on the operator, `asker` = waiting on the agent), `ledger`, `group_id`, `asked_by` and `since` (a `Timestamp`); an unrecognised `state` or `turn` is `CodeInvalidArgument`. A named user reads its own corpus; an asking-capable child reads its owner's, with no `asked_by` filter unless it asks for one. See "Operator questions" |
+| `GetQuestion` | unary · namedUserOrChildToken | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | One question as it now stands, with its whole thread in `seq` order: the authoritative decision. An unknown, foreign or someone-else's-as-asker id all answer the same `CodeNotFound` |
+| `CreateQuestion` | unary · namedUserOrChildToken | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | Ask the operator a question: `ledger` (defaults to the asker's own agent ledger, the way `task_add` defaults), `title`, `body`, `options` (at most 10, keys unique and `^[a-z0-9]{1,8}$`, empty = free text), `recommended` + `reason`, and `group_id` (join a round) or `new_group` (mint one). `asked_by` is the calling child, resolved from the credential, never a field. A named user is refused `CodePermissionDenied` here: only an agent asks. A secret value in any stored field is refused before anything is written |
+| `UpdateQuestion` | unary · namedUserOrChildToken | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | Rewrite an open question the caller asked, whole rather than patched: `title`, `body`, `options`, `recommended`, `reason` are the question as it should now read, so an omitted option or recommendation is CLEARED. `expect_rev` is the revision the caller saw; a mismatch is `CodeFailedPrecondition` and nothing is written. An edit bumps `rev` and every edit is a thread event. A named user is refused here too |
+| `WithdrawQuestion` | unary · namedUserOrChildToken | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | Close an open question without an answer (`expect_rev` as for an update; `CodeFailedPrecondition` when it is final). The operator's withdrawal is delivered to the asker; the asker's own is not (it already knows). A closed asker's withdrawal commits with no delivery |
+| `ReplyQuestion` | unary · namedUserOrChildToken | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | Append to a question's thread at `rev`. An OPERATOR reply does not bump `rev`; an ASKER reply does, because a reply can correct the question and an answer begun on the old revision must be refused so the operator rereads. Replies stay allowed on a final question: they are delivered and shown, and change neither the decision nor any turn |
+| `AnswerQuestion` | unary · namedUser | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | The operator's final decision, at `rev`: `key` (an existing option) and/or `text`, at least one non-empty. A stale revision is `CodeFailedPrecondition`. One transaction writes the event, the question's new state and the asker's inbox row (`delivered_seq` advances with it), so a crash leaves neither half. A child credential can never answer |
+| `AnswerGroup` | unary · namedUser | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | Accept the recommended option for exactly the listed `{id, rev}` pairs of one `group_id`. It locks the rows in id order and refuses the WHOLE call `CodeFailedPrecondition` unless every id is distinct, in the group, open, operator-turn, at the listed `rev`, and carries a `recommended` key; it never answers a question the caller did not list. All answers and their deliveries commit in one transaction. A child credential can never answer |
+| `WatchQuestions` | server-streaming · namedUser | exempt: question rows are owner-scoped in the store, and the handler binds the caller's owner | The operator's live question view, optionally narrowed to one `ledger`: a consistent snapshot of the open questions, a `snapshot_end` marker (sent even when empty), then every committed change with the question's `seq`. A client applies a change only when its `seq` is higher than the one it holds; a change to a final state arrives as a removal. Daemon-local, like `WatchTree`: a question written through another daemon is seen on the next reconnect, and every reconnect resnapshots. A slow subscriber's bounded buffer ends the stream with a reason instead of dropping changes. A child credential can never watch |
 | `Resume` | unary · userOnly | ownerGuarded | Re-spawn an exited child from its persisted state record. `child_id` is required (`CodeInvalidArgument`); `api_key` is used at spawn time only and never persisted, so a child originally spawned with a per-call key must re-supply it here. Returns the same child id and any non-fatal relaunch `warnings` (§3). `not_resumable` when the child is not exited, has been tombstoned, or has a lifecycle operation in progress; a script child is never resumable ("spawn it again"); a Claude Code Task subagent's child row is refused `invalid_argument` (reason `native_subagent`) — it comes back when its parent does, and a parent re-entering the thread re-idles the same row |
 | `CloseAllExited` | unary · userOnly | ownerFiltered | Finalize every exited child, optionally only those older than `older_than` (a `Duration`; unset or zero = all exited entries). Skips children that have resumed, are still finishing exit, or have a lifecycle operation in progress. Returns the closed child ids in close order, so a consumer can record exactly what was closed |
 | `Tag` | unary · childScoped | ownerGuarded — the node a tag names lives in some child's conversation, so `child_id` is authorized before the node is resolved | Create a tag (a named, scoped handle to a node another child may fork from) or move one. `name` + `scope` + `child_id` + `cursor` create; `tag_id` + `expect_node_id` move, with `name`/`scope`/`replace` then unset. Answers the stored `TagRow`. Only a user credential may `replace` (tombstone the live holder of the name first), and a move whose `expect_node_id` is stale fails `CodeFailedPrecondition`. See §"Forks and tags" below |
@@ -1811,7 +1821,8 @@ store and is refused.
 | Policy | Meaning | Procedures |
 |---|---|---|
 | `userOnly` (the default) | Requires a real user credential; or no identity at all (the unix socket's local trust). One departure: `Notify` ALSO admits a `{notify}` token (`ProvenanceNotify`), by a branch ahead of this table; see "The gate distinguishes four credential shapes" | `Rename`, `Notify`, `ListExecutors`, `ListSkills`, `GetSkill`, `DeleteSkill`, `SetSkillEnabled`, `AddRepo`, `ListRepos`, `RefreshRepo`, `SetRepo`, `RemoveRepo`, `RecallBackfill`, `RecallStatus`, `RenderMemory`, `ConversationReview`, `ConversationFindings`, `DarajaLaunch`, `DarajaSend`, `DarajaWatch`, `BanProvider`, `UnbanProvider`, `SetRoute`, `DeleteRoute`, `PutModelAlias`, `DeleteModelAlias`, `Resume`, `CloseAllExited`, `SetLabels`, `Status`, `Search`, `ShutdownDaemon`, `ModelInfo` (no; see `anyCaller`), `ConversationStats`, `EnrollExecutor`, `CreateExecutor`, `LabelExecutor`, `DisableExecutor`, `EnableExecutor`, `DeleteExecutor`, `ExecutorSession`, `CreateUser`, `ListUsers`, `RemoveUser`, `UpdateUser`, `MintToken`, `ListTokens`, `RevokeToken`, `BeginProviderLogin`, `CompleteProviderLogin`, `DeleteProviderCredential`, `GetStreams`, `SendFrame`, `AddTasks`, `UpdateTasks`, `DropTask`, `ClaimTask`, `ReleaseTask`, `SetTaskBlockedBy`, `SetTaskName`, `SetTaskContent`, `TaskFrontier`, `ListLedgers` |
-| `namedUser` | Requires a real user credential with a durable user ID, even on UDS. Admin authority never widens the owner scope. | `ListPendingMemories`, `ApproveMemory`, `RejectMemory`, `PutProjectIdentity`, `ListMemoryTrash`, `RestoreMemory`, `PutSecretDefinition`, `DeleteSecretDefinition`, `ListSecretDefinitions`, `PutSecretValue`, `ImportSecretDefinitions` |
+| `namedUser` | Requires a real user credential with a durable user ID, even on UDS. Admin authority never widens the owner scope. | `ListPendingMemories`, `ApproveMemory`, `RejectMemory`, `PutProjectIdentity`, `ListMemoryTrash`, `RestoreMemory`, `PutSecretDefinition`, `DeleteSecretDefinition`, `ListSecretDefinitions`, `PutSecretValue`, `ImportSecretDefinitions`, `AnswerQuestion`, `AnswerGroup`, `WatchQuestions` |
+| `namedUserOrChildToken` | A real user credential, OR a per-child credential the daemon's own asking-capable check admits: registered, non-native, kind `fundi` or `claude`, no `rafiki/parent` label, non-empty owner, all from ONE snapshot of the caller's child row per call (`askingCapable`, `cmd/rafikid/questions.go`). The anonymous socket, the per-boot secrets and a `{notify}` token are refused. The handler refuses a named user on the two asker-only verbs (only an agent asks), and the same check gates the MCP face's six question tools, so the two faces admit the same children | `ListQuestions`, `GetQuestion`, `CreateQuestion`, `UpdateQuestion`, `WithdrawQuestion`, `ReplyQuestion` |
 | `anyCaller` | Read-only, non-scoped; child credentials included | `ListModels`, `ListPresets`, `GetPreset`, `GetRateLimitStatus`, `ListProviderBans`, `ListRoutes`, `ListModelAliases` (the caller's OWNER's rows), `ModelInfo`, `ModelRoutes` |
 | `childScoped` | A per-child credential may call these on its own subtree (acts) or within its owner (reads): the gate admits `ProvenanceChildToken` only, and the handler bounds it; ACTS through `ChildScope.Authorize`'s strict stored parent chain via `childstore.IsDescendant` (`connectapi.Server.SetChildScopeSource`, implemented in `cmd/rafikid/connect_childscope.go`), the caller itself refused (a child is not a descendant of its own id), unknown ids refused with the same answer; READS through `AuthorizeRead` (`canReadChild`, `cmd/rafikid/owner_read.go`: the caller's subtree OR another agent of the same non-empty owner, one identical refusal for a foreign owner, an unknown id and an ownerless lineage, and an ownerless caller keeps subtree-only reads). `Send` goes through `ChildScope.AuthorizeSend`: a caller whose stored kind is `fundi` or `claude` follows the agent-message rules (any readable agent but itself, no `ABORT`, no `where=child` step; "Agent messages" below), a registered `script` child uses `Authorize`, and any other sender is refused. `Spawn` forces `ParentChildID` to the caller's own id; the child-spawn admission, whose depth/children/budget checks read the parent's grant through it; and a credential that names no child cannot spawn at all, since an empty forced parent would be the top-level spawn shape. `ListChildren` answers the subtree, or with `scope=OWNER` the caller's owner's readable agents too (`OwnedChildren`, each row's `in_subtree` set); `StreamEvents` refuses the `All` subject and any non-descendant subject; `ListTasks` admits `ledger` or `scope_under` in the caller's own owner namespace. A per-child secret without a user owner is refused by authentication. Legacy `conversation_id` and `owner_child_id` stay bounded to self or descendants; an unfiltered child request is refused. The source never resolves nil (the operator path) for a child-shaped credential; the empty-ChildID and vanished-row shapes resolve an always-refusing scope; and the daemon wiring is pinned end to end by `TestConnectChildScopedOnTheConnectPlane` (`test/integration`). The three script-hub verbs (`Report`/`Receive`/`SetResult`) resolve the caller's position from the credential rather than authorizing a target, and `Report`/`SetResult` admit ANY child credential; script or LLM, the LLM kinds reaching them through the `agent_report`/`agent_result` tools: `Report` acts outward on the caller's own parent (a top-level child appends to its own event log), `Receive` and `SetResult` are strictly self-only; `Receive`'s `child_id` is an identity self-check, not a subtree call, and both verbs refuse any caller that resolves to no child scope (a user credential has no position in the tree for a self-position verb to act on). `SetBudget` from a per-child credential is NOT operator authority: after the subtree check it applies `agent_set_budget`'s rule (`Controller.SetChildBudget`; direct parentage, bounded by the caller's own remaining grant). `SetRouting` from a per-child credential is bounded to `prefer`/`sort`/`quant`/`exclude`: `Controller.SetChildRouting` refuses `only=` from child provenance (it bypasses provider bans) and never clears an operator's `only`/`exclude`/`nodata`/`zdr`. The conversation reads `ConversationSearch`/`ConversationExport`/`ConversationQuery` answer a per-child credential from its OWNER's whole conversation corpus when its lineage has an owner (`insights.ScopeOwner`; a child of an admin reads that admin's own conversations, never the daemon's), and from its own subtree (`insights.ScopeSubtree`, the MCP face's `conversation_*` boundary) when it has no owner; a conversation outside it answers not-found. `ListPymodules`/`GetPymodule`/`PutPymodule`/`DeletePymodule` read and write the owner's corpus, exactly as the MCP face's pymodule tools do. `PutPreset`/`DeletePreset` admit only a TOP-LEVEL child (no parent; the operator's own session); a parented or unknown child is refused `CodePermissionDenied` by `connectPresets.authoringChild`. `CreateSandbox`/`RemoveSandbox` admit a per-child credential on its OWN containers: creates are clamped and bounded by the launcher's declared mount roots, and a remove is bounded to a row the caller or a descendant created (`childstore.IsDescendant`); the Controller enforces both, since the gate admits by credential kind alone and a sandbox ref carries no subtree to check. `SyncPath`/`SyncRepo` bound a per-child credential to the executors it can REACH: its effective executor set, plus the sandboxes it or a descendant created, one it owns, or a subtree-scoped one owned by an ancestor. A SANDBOX executor is reachable only through a permitted sandbox row; never by selection; and each named endpoint is resolved across every lookup pass (sandbox name/id, exact machine label, exact id, trailing id fragment), deduped by executor id and REFUSED as AMBIGUOUS when more than one distinct executor matches, so a sandbox named like a machine label makes that label ambiguous rather than letting it capture a request. `overwrite` is allowed only when the destination row says `isolation=container`. `InstallExecutor`/`UninstallExecutor` bound a per-child credential to what it can already reach: an install goes only through a LAUNCHER in the caller's effective executor set (the gate admits by credential kind; `Controller.resolveInstallLauncher` intersects the launcher with `binder.Reachable` and fails closed on an unreadable reach), and an uninstall only removes a recipe whose installer is the caller or an ANCESTOR of it (`installedByLineage`); a sibling's or a descendant's install is refused with the same text as a foreign row. `Tag`/`Untag`/`ListTags` bound a per-child credential through the Controller's tag authority, not the gate: it sees the tags `tags.InScope` admits (lineage tags whose scope root is the caller, one of its ancestors, or one of its descendants; its tree's tree-scope tags; its owner's owner-scope tags), may fork from those, and may move or untag only a tag it or an ancestor created; while the tag store is owner-keyed, so a foreign tag id is not found rather than forbidden | `GetHistory`, `StreamEvents`, `Send`, `ListChildren`, `GetChild`, `Spawn`, `Kill`, `Close`, `SetBudget`, `SetRouting`, `ListTasks`, `Report`, `Receive`, `SetResult`, `ConversationSearch`, `ConversationExport`, `ConversationQuery`, `ListPymodules`, `GetPymodule`, `PutPymodule`, `DeletePymodule`, `PutPreset`, `DeletePreset`, `CreateSandbox`, `RemoveSandbox`, `SyncPath`, `SyncRepo`, `InstallExecutor`, `UninstallExecutor`, `Tag`, `Untag`, `ListTags` |
 | `ownerScoped` | A per-child credential may call these as its OWNER: the gate admits `ProvenanceChildToken` only (the per-boot shapes stay refused); the handler resolves the owner's NON-admin identity (`recallOwner`, `cmd/rafikid/recall.go`), so conversation-derived reads cover only the owner's rows, never `Scope{All: true}`, even for an admin's child, and memories are the owner's own. The surface a fundi child's `recall`/`memory_*` tools already have, and what the MCP face gives a claude child. `ListSandboxes` answers the caller's owner's live sandboxes the same way, keyed on the owner's user id, so a local (unix-socket) caller, whose identity is empty, sees only that local identity's sandboxes, never an admin's whole fleet. No subtree check | `Recall`, `RecallContext`, `GetMemory`, `MemoryTree`, `WatchTree`, `PutMemory`, `PutMemoryGuarded`, `DeleteMemory`, `EditMemory`, `AppendMemory`, `VerifyMemory`, `MemoryPaths`, `MoveMemory`, `CopyMemory`, `DeleteMemoryTree`, `DeleteMemories`, `MoveMemoryTree`, `ListSandboxes` |
@@ -2218,9 +2229,11 @@ anything starts. The policy is stored on the child row
 (`childstore.Session.NotifyPolicy`), resolved once at spawn, never inherited
 by a child's own children and kept across resume and a daemon restart. For a
 `result` child the spawner is woken only when the turn ended with a recorded
-`Result`, a `PendingQuestion` or a `LastTurnError`, when the child's own
-budget cap is breached, or when it exits or fails (including "failed (daemon
-restarted)"); a plain turn-end settle and the periodic heartbeats are dropped.
+`Result`, a question the child asked or revised since its last settle, or a
+`LastTurnError`, when the child's own budget cap is breached, or when it exits
+or fails (including "failed (daemon restarted)"); a plain turn-end settle and
+the periodic heartbeats are dropped, and a question that was already open wakes
+the spawner once rather than on every later settle.
 A claude child's `LastTurnError` is the proxy's: a main-thread request that
 failed upstream or mid-stream and was not followed by a successful one (see
 "A claude turn's failure" below).
@@ -3933,6 +3946,113 @@ Pinned by `TestWorkspaceToolsDefaultsToRafikiWhereServable`,
 `TestWorkspaceToolsRafikiClaudeChildReportsTheModeItSpawnedWith`
 (`test/integration`, which also resumes a served rafiki-mode child).
 
+### Operator questions
+
+A question is a RECORD the operator opens, never a retelling: it stays put
+while the next settle arrives, the operator answers it from a queue on a phone
+or in the TUI, and an answer binds to the revision they read. The design is
+`docs/plans/2026-12-12-questions-design.md`; the storage is
+`conversations.question` plus its `conversations.question_event` thread
+(migration `0094`), owned by the asking child's owner.
+
+**Who asks.** The asking-capable check is ONE snapshot of the caller's child
+row, evaluated per call: registered, non-native, kind `fundi` or `claude`, no
+`rafiki/parent` label, non-empty owner (`askingCapable`,
+`cmd/rafikid/questions.go`). A parented child asks its coordinator with
+`agent_report`; a script, a native Task subagent and an ownerless agent have no
+question tools at all. The Connect verbs and the agent tools run the SAME
+service (`questionService`), so a refusal is identical whatever face a call
+arrives on. The six mixed verbs are `namedUserOrChildToken`; `AnswerQuestion`,
+`AnswerGroup` and `WatchQuestions` are `namedUser`: a child credential can
+never answer or watch.
+
+**The agent tools.** `question_create`, `question_update`,
+`question_withdraw`, `question_reply`, `question_list`, `question_get` are
+registered for an asking-capable child on the fundi tool set
+(`tools.ToolOpts.Questions`, bound by `Controller.questionServiceForChild` /
+`questionServiceForSpawn`) and on the MCP face, and they are exempt from the
+budget gate exactly as `agent_report` is: a halted child is precisely the child
+whose operator must decide whether to raise the cap. The binding carries the
+resolved caller, so no tool argument can name another asker or owner.
+`question_list` defaults to the open questions and treats an empty state, turn,
+ledger, group or since as NO filter; `question_update` carries only the content
+fields, so it never moves a question between ledgers or groups.
+
+**`agent_report kind=question`.** From a parented child: unchanged, it goes to
+the parent, which decides whether the operator needs to see it. From a
+top-level non-script child: refused `CodeInvalidArgument` BEFORE the
+`script_report` event is published, with "a top-level agent has no parent; ask
+the operator with question_create" when the child is asking-capable and "...;
+state the question in your reply" when it is not. A top-level script's
+`question` keeps its event-only behaviour. The stored
+`conversations.child.pending_question` column is gone (migration `0095`); the
+display state derives `waiting_on=question` from the records instead (see
+"Operator display state").
+
+**Delivery to the asker.** The question record is the outbox: `delivered_seq`
+says how much of it the asker has been given. An operator action writes the
+event, the question's new state and the asker's inbox row in ONE transaction
+(`inboxdb.AcceptQuestionTx`, fenced on the child row's daemon and tombstone),
+advancing `delivered_seq` with the row. The row is an ordinary notification, not
+a peer one: source `"question"` (`inject.KindQuestion`), mode `STEER`, coalesced
+on the question id, never interpreted as a slash command. After the commit the
+daemon kicks the asker's delivery when it is live; a killed or exited asker's
+row waits for `replayInbox` on resume, and a boot-time catch-up
+(`catchUpQuestions`) covers a question answered while another daemon owned the
+asker. A CLOSED asker never gets a row: the record still commits with
+`delivered_seq` behind.
+
+**The frame.** Self-contained, built from the whole record so a delayed frame is
+still complete, and bounded well below `protocol.MaxFrameBytes` by the field
+caps:
+
+```
+<rafiki-event source="question">q_01... "template removed mid-create" rev 3, answered by brent:
+b: drop the template condition from the ask set
+"yes, and send a found volume to its cluster's metad"
+Full record: question_get q_01...
+</rafiki-event>
+```
+
+A reply frame carries the reply text and the question's current `rev`; a
+withdrawal frame says so. Agents are told to read the record (`question_get`)
+before acting on a delayed reply and to check its state.
+
+**`WatchQuestions`.** A dedicated owner-filtered server stream, not
+`WatchTree`: (1) subscribe to the owner's question changes, buffering; (2) send
+a consistent snapshot of the open questions with their events, then a
+`snapshot_end` marker, sent even when the snapshot is empty; (3) send buffered
+and live changes, each carrying the question's `seq`, so a client applies a
+change only when its `seq` is higher than the one it holds, so a write committed
+between the subscribe and the snapshot is therefore not lost, and an older
+`seq` never overwrites a newer state; a change to a final state arrives as a
+removal from the open view; (4) a slow subscriber's bounded buffer ends the
+stream with a reason, and every reconnect starts again at step 1, replacing the
+client's view. Changes are daemon-local like `WatchTree`; history (final
+questions) is paged with `ListQuestions`.
+
+**Secrets.** Every string a question stores or delivers (title, body, option
+fields, recommendation, reason, ledger, group id, reply and answer text) is
+checked against the owner's known secret values before any write or
+publication, on every face. A refusal writes no row, delivers nothing and does
+not echo the value.
+
+**Deploying migration `0095`.** The migration drops
+`conversations.child.pending_question`, a column every older daemon reads and
+writes on ordinary child persistence, so **stop every daemon before
+migrating**. Rolling back to a daemon that predates the questions change is the
+peer-inbox shape: the older daemon reads the `question`-source inbox rows as
+ordinary notifications, so drain them first and downgrade only when none is
+left:
+
+```sql
+SELECT count(*) AS undrained_question_rows
+FROM conversations.agent_inbox
+WHERE source = 'question' AND state IN ('pending', 'sent');
+```
+
+Never mark rows consumed or delete them to pass the check.
+
 ### Operator display state
 
 `GetChild` and `ListChildren` report three SERVER-DERIVED display fields on
@@ -3970,24 +4090,34 @@ OSC emitter — no consumer re-derives it:
 
 | `waiting_on` | Set when |
 |---|---|
-| `operator` | The child asked a question and is waiting on the operator, or it is budget-halted. Only a TOP-LEVEL child ever becomes `waiting_on: operator` — a mid-tree question goes to its parent and sets nothing |
+| `operator` | The child is budget-halted: raising the cap is the operator's call, and it outranks a question the child asked before the halt. Only a TOP-LEVEL child ever becomes `waiting_on: operator` |
+| `question` | The child has at least one OPEN question waiting on the operator (`waiting_on: question`, design §7). Derived from the question records (`questions.Store.HasOpenOperatorTurn`), never from a stored string, so an edit changes the title the moment it commits and an answer clears it. Only a TOP-LEVEL child ever becomes `waiting_on: question`; a mid-tree child asks its coordinator with `agent_report` |
 | `schedule` | A pending wakeup or cron job, or a claude child owed a rate-limit auto-resume (its row carries `rafiki/rate-limit-resume-at`). The rate-limit case outranks `failed` — the 429 that failed the turn is what the resume retries — and its `display_msg` is `rate limited (HTTP 429); auto-resume at <RFC3339 UTC>`. When the resume is delivered, cancelled by a success, or abandoned at its attempt cap, the label clears and a still-stored turn error reads `failed` again |
 | `events` | News is queued in the event buffer and not yet delivered (a settle fragment held for its debounce) |
 | `job` | A background job is running |
 | `children` | A descendant (any depth, script children included) is not idle/exited. A descendant's own wait does not propagate upward |
 
-Precedence when several hold: `operator` > rate-limit resume (`schedule`) >
-`failed` > `children` > `events` > `job` > `schedule`. `working` outranks all of them, and `waiting` only ever
-applies to a child whose machine status is `idle`.
+Precedence when several hold: `operator` > `question` > rate-limit resume
+(`schedule`) > `failed` > `children` > `events` > `job` > `schedule`. `working`
+outranks all of them, and `waiting` only ever applies to a child whose machine
+status is `idle`.
 
-`operator` and `failed` are carried by two per-child stored facts
-(`conversations.child.pending_question` and `last_turn_error`). They are
-per-turn: when a new turn starts the daemon clears both — and, for a non-script
-child, the stored `result` — so a question or failure from an earlier turn
-never rides a later turn's display. An ordinary status transition with nothing
-to clear costs no extra row write. A manual `/compact` from idle is not a turn
-and keeps all three; a script child's `result` is the work product of its whole
-run and is never cleared this way.
+`failed` is carried by one per-child stored fact
+(`conversations.child.last_turn_error`), per turn: when a new turn starts the
+daemon clears it, and for a non-script child the stored `result`, so a
+failure from an earlier turn never rides a later turn's display. An ordinary
+status transition with nothing to clear costs no extra row write. A manual
+`/compact` from idle is not a turn and keeps both; a script child's `result` is
+the work product of its whole run and is never cleared this way.
+
+`question` is NOT stored on the child: it is read from the question records on
+every display computation (a bounded read, `displayStateScheduleTimeout`), so it
+survives a daemon restart, a child restart, and a turn boundary, and it is
+refreshed on every question commit (`questionService.committed`). A daemon with
+no question store never shows it. The `display_msg` is the newest open
+operator-turn question's title, first line only, truncated to 200 runes; a
+budget halt shows its fixed sentence and no question title, because the halt is
+why the child is not working.
 
 `done` is NOT a daemon state: a finished child is `idle`, and "unseen" is a
 viewer property (a front-end concern, not the wire).
@@ -4758,9 +4888,9 @@ the budget of the top-level agent that owns the subtree. A child caller's own
 spawns are already parented, so the same refusal reaches it from the other
 side.
 
-**Tools.** Thirty-seven, materialized per caller: thirty-four come from the
-same registered blueprints the fundi registry serves (`DefaultBlueprint` — a
-fundi child gets the same thirty-four, subject to the same per-caller declines;
+**Tools.** Forty-three, materialized per caller: forty come from the same
+registered blueprints the fundi registry serves (`DefaultBlueprint` — a fundi
+child gets the same forty, subject to the same per-caller declines;
 `pymodule_start` is one of them, which a fundi child with a spawner
 materializes from its own registry), and three (`pymodule_list`,
 `pymodule_run`, and the face's own `pymodule_start` wrapper over that registry
@@ -4818,6 +4948,12 @@ transport error, and never a successful result carrying the text.
 | `preset_get` | Read one preset — version stamp and full spec (kind, model, tools, prompts, budget) as JSON; `history` returns every past version, deleted ones included. What a spawn with that preset will get |
 | `preset_put` | Create a preset or save a new version of one — each save is a new version, nothing already saved is ever overwritten. The spec's fields fix what `agent_spawn`'s `preset` gives a spawned worker. Only the operator authors presets: a user credential or a TOP-LEVEL child (stamped as the writer); a parented child is refused, since it would shadow — latest-live-wins — what the operator's next spawn resolves |
 | `preset_delete` | Delete one preset by name — every live version is stamped deleted and the history is kept; a later `preset_put` under the same name starts a new version line |
+| `question_create` | Ask the operator a question they answer from their queue, by phone or TUI: `title`, `body`, `options` (key/label/detail), `recommended` + `reason`, `ledger`, and `new_group` or `group_id` for a round. The body must be answerable on its own (quote the design statement, the case, the cost; a path is a pointer). Offered only to an asking-capable child: a parented, native, script or ownerless caller has no question tool at all, and a user credential has none either. Exempt from the budget gate, like `agent_report` |
+| `question_update` | Revise an open question the caller asked, whole rather than patched (`expect_rev` refuses a stale revision; an omitted option or recommendation is cleared). It cannot move the question between ledgers or groups, and every edit bumps `rev` |
+| `question_withdraw` | Close an open question the caller asked without an answer (`expect_rev`) |
+| `question_reply` | Add to the thread of a question the caller asked, e.g. answering the operator's request for detail (`rev` is the revision last seen; a reply bumps `rev`) |
+| `question_list` | The caller's questions: default the open ones, filtered by `state` (`open`/`answered`/`withdrawn`/`all`), `turn` (`operator` = waiting on the operator, `asker` = waiting on you), `ledger`, `group_id`, `since` and `limit` |
+| `question_get` | One question with its full thread and answer: the authoritative decision to read before acting on an answer whose detail is no longer in context, and the state to check before acting on a delayed reply |
 | `recall` | Search past conversations and saved memories by keyword and meaning. Returns one line per hit (`m:` memory, `s:` summary, `w:` window). `meta`, `verified_since` (RFC3339), and `exclude_expired` filter only memory hits. Conversation results cover what the credential can see; memories are always the caller's own. Child callers use the owner's non-admin identity for this tool group. The whole group declines when there is no recall store |
 | `recall_context` | Expand one recall hit: a window returns the surrounding messages (tool results collapsed to size markers), a summary its full text and conversation id, a memory its full body |
 | `memory_put` | Replace a memory at its full `path` and return its version. Omit `expect_version` for an unconditional put; `0` requires absence and a positive value must match the current version. Identical body, meta and `valid_until` only refresh verification. Omitting `valid_until` clears any expiry |

@@ -101,10 +101,16 @@ var mcpToolNames = append(slices.Clone(mcpSharedToolNames), "memory_move_tree")
 // Children get the shared owner-bound recall and memory tools, not the bulk
 // move. Reporting, notes, schedules and watches bind to a child caller.
 // Task tools are listed for both callers, but task_claim requires a child ID.
+// The six question tools are here and NOT in the shared set: the child in this
+// test is top-level and owned, so it may ask the operator; a user credential may
+// not ask at all, and a parented, native, script or ownerless child is offered
+// none (test/integration/questions_tools_test.go pins that half).
 var mcpChildToolNames = append(slices.Clone(mcpSharedToolNames),
 	"agent_report", "agent_result",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
-	"memory_watch", "memory_unwatch", "memory_watches")
+	"memory_watch", "memory_unwatch", "memory_watches",
+	"question_create", "question_update", "question_withdraw",
+	"question_reply", "question_list", "question_get")
 
 // ─── harness: daemon with a known proxy port ─────────────────────────────────
 
