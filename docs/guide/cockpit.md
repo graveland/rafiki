@@ -417,8 +417,14 @@ zero.
 The record you see is always the latest one the daemon pushed. An answer binds
 to the revision you opened it on, so a change that lands while you are typing
 is applied to the view and never to the payload: if the daemon refuses the
-answer because the question changed, the draft is kept and the overlay says
-"this question changed; read it again". Nothing is retried for you.
+answer because the question changed, the draft is kept (the text and the option
+you picked) and the overlay says "this question changed; read it again".
+Nothing is retried for you.
+
+The feed reconnects with backoff when the connection drops, and replaces what
+it holds with a fresh snapshot. A refusal a retry cannot fix (a bad credential,
+or a daemon too old to serve the stream) stops it instead, and the overlay says
+the questions are unavailable.
 
 | Key | Action |
 |---|---|

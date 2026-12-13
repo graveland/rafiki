@@ -48,8 +48,12 @@ type questionsView struct {
 	// rather than merging into it.
 	snapshotting bool
 	retry        time.Duration
-	ctx          context.Context
-	cancel       context.CancelFunc
+	// stopped is the terminal refusal that ended the feed (a bad credential, a
+	// daemon that does not serve the stream). Empty while the feed is live or
+	// retrying: a terminal error is not worth another attempt.
+	stopped string
+	ctx     context.Context
+	cancel  context.CancelFunc
 }
 
 func newQuestionsView() questionsView {
@@ -89,11 +93,18 @@ func (v *questionsView) apply(ch *rafikiv1.QuestionChange) {
 		delete(target, id)
 		return
 	}
-	q := ch.GetUpsert()
+	foldInto(target, ch.GetUpsert(), ch.GetSeq())
+}
+
+// foldInto installs q into target unless target already holds something at
+// least as new. It is the ONE seq rule: the stream applies changes with it, and
+// a response the client asked for (a reply's record) folds in with it too, so
+// an older record can never overwrite a newer one whichever path it took.
+func foldInto(target map[string]*rafikiv1.Question, q *rafikiv1.Question, seq int64) {
 	if q == nil || q.GetId() == "" {
 		return
 	}
-	if held, ok := target[q.GetId()]; ok && ch.GetSeq() <= held.GetSeq() {
+	if held, ok := target[q.GetId()]; ok && seq <= held.GetSeq() {
 		return
 	}
 	if q.GetState() != "" && q.GetState() != "open" {
@@ -103,6 +114,11 @@ func (v *questionsView) apply(ch *rafikiv1.QuestionChange) {
 		return
 	}
 	target[q.GetId()] = q
+}
+
+// fold installs a record the client already has in hand under the same rule.
+func (v *questionsView) fold(q *rafikiv1.Question) {
+	foldInto(v.open, q, q.GetSeq())
 }
 
 // sorted returns the open questions oldest first: the order an inbox is read
@@ -233,9 +249,10 @@ type questionsOverlay struct {
 	draft *questionDraft
 	step  questionsStep
 	input textinput.Model
-	// drafts keeps the text of a cancelled or stale draft per question, so a
-	// refusal costs the operator a keystroke and not what they wrote.
-	drafts map[string]string
+	// drafts keeps the payload of a cancelled or stale draft per question, so a
+	// refusal costs the operator a keystroke and not what they wrote: the
+	// picked option key and the typed text both come back, at a fresh revision.
+	drafts map[string]questionDraft
 	notice string
 	busy   bool
 }
@@ -248,7 +265,7 @@ func newQuestionsOverlay(v *questionsView) *questionsOverlay {
 	return &questionsOverlay{
 		view:     v,
 		expanded: map[string]bool{},
-		drafts:   map[string]string{},
+		drafts:   map[string]questionDraft{},
 		input:    in,
 	}
 }
@@ -404,9 +421,10 @@ func (c *Cockpit) applyQuestionsWatchOpen(msg questionsWatchOpened) tea.Cmd {
 		return nil
 	}
 	if msg.err != nil {
-		return c.retryQuestionsWatch(msg.err)
+		return c.handleQuestionsWatchErr(msg.err)
 	}
 	c.questionView.retry = 0
+	c.questionView.stopped = ""
 	c.questionView.beginSnapshot()
 	return waitQuestionChange(msg)
 }
@@ -419,11 +437,36 @@ func (c *Cockpit) applyQuestionsWatchEvent(msg questionsWatchEvent) tea.Cmd {
 		return nil
 	}
 	if msg.err != nil {
-		return c.retryQuestionsWatch(msg.err)
+		return c.handleQuestionsWatchErr(msg.err)
 	}
 	c.questionView.apply(msg.change)
 	c.refreshQuestions()
 	return waitQuestionChange(msg.questionsWatchOpened)
+}
+
+// questionsWatchTerminal reports a refusal a retry cannot fix: the credential
+// is wrong, or the daemon does not serve the stream at all. Everything else (a
+// refused subscription, a connection that dropped, a slow client the hub
+// dropped) is worth another attempt with backoff.
+func questionsWatchTerminal(err error) bool {
+	switch connect.CodeOf(err) {
+	case connect.CodeUnauthenticated, connect.CodePermissionDenied,
+		connect.CodeUnimplemented, connect.CodeInvalidArgument:
+		return true
+	}
+	return false
+}
+
+// handleQuestionsWatchErr either stops the feed on a terminal refusal or arms
+// the next attempt.
+func (c *Cockpit) handleQuestionsWatchErr(err error) tea.Cmd {
+	if questionsWatchTerminal(err) {
+		v := &c.questionView
+		v.retry, v.stopped = 0, trimRPCError(err)
+		c.setAlert("Questions unavailable: " + v.stopped)
+		return nil
+	}
+	return c.retryQuestionsWatch(err)
 }
 
 func (c *Cockpit) retryQuestionsWatch(err error) tea.Cmd {
@@ -583,9 +626,10 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 	if m.err != nil {
 		if connect.CodeOf(m.err) == connect.CodeFailedPrecondition {
 			// The question changed under the frozen revision. Never retry:
-			// the operator has to read the new text first. What they typed is
-			// kept, so reopening the draft does not cost them the words.
-			o.keepDraftText()
+			// the operator has to read the new text first. The whole draft is
+			// kept, so reopening it does not cost them the words or the option
+			// they picked.
+			o.keepDraft()
 			o.draft = nil
 			o.step = questionsIdle
 			o.notice = "this question changed; read it again"
@@ -602,10 +646,11 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 	switch m.action {
 	case questionReply:
 		// A reply is append-only and changes neither the decision nor a turn,
-		// so the question stays in the open view; fold the returned record.
-		if q := m.q; q != nil && q.GetState() == "open" {
-			o.view.open[q.GetId()] = q
-		}
+		// so the question stays in the open view. The returned record is folded
+		// under the same seq rule as the stream: a watch change that arrived
+		// while this call was in flight is newer, and must not be overwritten
+		// by the older copy the response carries.
+		o.view.fold(m.q)
 		o.notice = "replied to " + m.id
 	case questionAnswer:
 		o.view.remove(m.id)
@@ -644,14 +689,15 @@ func (d *questionDraft) itemIDs() []string {
 	return out
 }
 
-// keepDraftText stores what was typed under the question it was typed for.
-func (o *questionsOverlay) keepDraftText() {
-	if o.draft == nil {
+// keepDraft stores the payload under the question it was built for. A
+// withdrawal and a group accept carry nothing the operator typed, so only the
+// reply and answer drafts are kept.
+func (o *questionsOverlay) keepDraft() {
+	d := o.draft
+	if d == nil || d.id == "" || (d.action != questionReply && d.action != questionAnswer) {
 		return
 	}
-	if o.draft.id != "" && o.draft.text != "" {
-		o.drafts[o.draft.id] = o.draft.text
-	}
+	o.drafts[d.id] = *d
 }
 
 // ── keys ─────────────────────────────────────────────────────────────────────
@@ -757,7 +803,7 @@ func (c *Cockpit) handleQuestionTyping(msg tea.KeyPressMsg) tea.Cmd {
 	o := c.questions
 	switch msg.String() {
 	case "esc":
-		o.keepDraftText()
+		o.keepDraft()
 		o.draft = nil
 		o.step = questionsIdle
 		o.notice = ""
@@ -858,7 +904,7 @@ func (c *Cockpit) handleQuestionConfirm(msg tea.KeyPressMsg) tea.Cmd {
 	case "n", "esc":
 		// Backing out keeps what was typed: the draft is not the commitment,
 		// the y is.
-		o.keepDraftText()
+		o.keepDraft()
 		o.draft = nil
 		o.step = questionsIdle
 	}
@@ -877,7 +923,8 @@ func (o *questionsOverlay) startReply() {
 		return
 	}
 	o.notice = ""
-	o.draft = &questionDraft{action: questionReply, id: q.GetId(), rev: q.GetRev(), text: o.drafts[q.GetId()]}
+	kept := o.drafts[q.GetId()]
+	o.draft = &questionDraft{action: questionReply, id: q.GetId(), rev: q.GetRev(), text: kept.text}
 	o.step = questionsTyping
 	o.input.Placeholder = "reply"
 	o.input.SetValue(o.draft.text)
@@ -894,11 +941,19 @@ func (o *questionsOverlay) startAnswer() {
 		return
 	}
 	o.notice = ""
-	d := &questionDraft{action: questionAnswer, id: q.GetId(), rev: q.GetRev(), text: o.drafts[q.GetId()]}
+	// A stale refusal kept the whole payload, so the option the operator
+	// picked is the starting selection rather than the recommendation.
+	kept := o.drafts[q.GetId()]
+	d := &questionDraft{action: questionAnswer, id: q.GetId(), rev: q.GetRev(), key: kept.key, text: kept.text}
 	o.draft = d
 	if opts := q.GetOptions(); len(opts) > 0 {
 		for i, opt := range opts {
 			if opt.GetKey() == q.GetRecommended() {
+				d.option = i
+			}
+		}
+		for i, opt := range opts {
+			if kept.key != "" && opt.GetKey() == kept.key {
 				d.option = i
 			}
 		}
@@ -931,6 +986,14 @@ func (o *questionsOverlay) startWithdraw() {
 func (o *questionsOverlay) startGroup() {
 	q := o.current()
 	if q == nil {
+		return
+	}
+	if q.GetState() != "open" {
+		o.notice = "only an open question can be accepted"
+		return
+	}
+	if q.GetTurn() != "operator" {
+		o.notice = "this question is the asker's move; there is nothing to accept"
 		return
 	}
 	group := q.GetGroupId()
@@ -1006,6 +1069,9 @@ func (c *Cockpit) questionsViewText() string {
 	if o.view.retry != 0 {
 		header += " | reconnecting"
 	}
+	if o.view.stopped != "" {
+		header += " | unavailable"
+	}
 	footer := c.questionsFooter()
 	bodyHeight := max(0, height-1-len(footer))
 	lines := []string{styleFocusBadge.Render(clip(sanitizeControlChars(header), width))}
@@ -1060,6 +1126,8 @@ func (o *questionsOverlay) listView(width, height int) string {
 			return sanitizeControlChars(o.historyErr)
 		case o.showHistory:
 			return "No answered questions"
+		case o.view.stopped != "" && len(o.view.open) == 0:
+			return sanitizeControlChars("Questions unavailable: " + o.view.stopped)
 		case !o.view.snapshotting && len(o.view.open) == 0:
 			return "No open questions"
 		default:

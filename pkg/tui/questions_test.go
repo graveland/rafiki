@@ -30,6 +30,10 @@ type questionsTestControl struct {
 
 	watched chan struct{}
 	changes chan *rafikiv1.QuestionChange
+	// done closes when the handler returns, which is how a test sees that the
+	// client's context ended the subscription.
+	done chan struct{}
+	once sync.Once
 }
 
 func newQuestionsTestControl() *questionsTestControl {
@@ -39,10 +43,12 @@ func newQuestionsTestControl() *questionsTestControl {
 		// the first message is what flushes the response headers, so the open
 		// call cannot return until the server has one to send.
 		changes: make(chan *rafikiv1.QuestionChange, 8),
+		done:    make(chan struct{}),
 	}
 }
 
 func (s *questionsTestControl) WatchQuestions(ctx context.Context, _ *connect.Request[rafikiv1.WatchQuestionsRequest], stream *connect.ServerStream[rafikiv1.QuestionChange]) error {
+	defer s.once.Do(func() { close(s.done) })
 	select {
 	case s.watched <- struct{}{}:
 	default:
@@ -77,6 +83,8 @@ type questionsTestClient struct {
 	answered    [][]*rafikiv1.Question
 	answerErr   error
 	groupErr    error
+	// reply, when set, is the record ReplyQuestion answers with.
+	reply *rafikiv1.Question
 }
 
 func (f *questionsTestClient) ListQuestions(_ context.Context, req *connect.Request[rafikiv1.ListQuestionsRequest]) (*connect.Response[rafikiv1.ListQuestionsResponse], error) {
@@ -104,9 +112,11 @@ func (f *questionsTestClient) ReplyQuestion(_ context.Context, req *connect.Requ
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.replies = append(f.replies, req.Msg)
-	return connect.NewResponse(&rafikiv1.ReplyQuestionResponse{Question: &rafikiv1.Question{
-		Id: req.Msg.GetId(), Rev: req.Msg.GetRev(), State: "open", Turn: "asker", Seq: 9,
-	}}), nil
+	q := f.reply
+	if q == nil {
+		q = &rafikiv1.Question{Id: req.Msg.GetId(), Rev: req.Msg.GetRev(), State: "open", Turn: "asker", Seq: 9}
+	}
+	return connect.NewResponse(&rafikiv1.ReplyQuestionResponse{Question: q}), nil
 }
 
 func (f *questionsTestClient) AnswerQuestion(_ context.Context, req *connect.Request[rafikiv1.AnswerQuestionRequest]) (*connect.Response[rafikiv1.AnswerQuestionResponse], error) {
@@ -343,7 +353,7 @@ func TestStaleAnswerRefusalKeepsTheDraftAndNeverRetries(t *testing.T) {
 	ck.Eq(questionsIdle, c.questions.step, "a stale refusal drops back to navigation")
 	ck.Nil(c.questions.draft, "no automatic retry holds the draft open")
 	ck.StrContains(ansi.Strip(c.View().Content), "this question changed; read it again", "the refusal is stated")
-	ck.Eq("the answer I typed", c.questions.drafts["q_01"], "what was typed is kept")
+	ck.Eq("the answer I typed", c.questions.drafts["q_01"].text, "what was typed is kept")
 
 	// Reopening the draft restores the text, at a fresh revision.
 	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 6, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 6)}})
@@ -357,8 +367,8 @@ func TestStaleAnswerRefusalKeepsTheDraftAndNeverRetries(t *testing.T) {
 
 func TestGroupAcceptSendsExactlyThePreviewedList(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	group := func(id string, seq int64, turn, rec string) *rafikiv1.Question {
-		return questionRowFor(id, "work", 1, seq, func(q *rafikiv1.Question) {
+	group := func(id string, rev, seq int64, turn, rec string) *rafikiv1.Question {
+		return questionRowFor(id, "work", rev, seq, func(q *rafikiv1.Question) {
 			q.GroupId = "g_01"
 			q.Turn = turn
 			q.Recommended = rec
@@ -366,10 +376,10 @@ func TestGroupAcceptSendsExactlyThePreviewedList(t *testing.T) {
 		})
 	}
 	c := questionsOverlayCockpit(t,
-		group("q_01", 1, "operator", "b"),
-		group("q_02", 2, "asker", "b"), // the asker's move: not ours to answer
-		group("q_03", 3, "operator", "b"),
-		group("q_04", 4, "operator", ""), // no recommendation
+		group("q_01", 1, 1, "operator", "b"),
+		group("q_02", 1, 2, "asker", "b"), // the asker's move: not ours to answer
+		group("q_03", 1, 3, "operator", "b"),
+		group("q_04", 1, 4, "operator", ""), // no recommendation
 	)
 	client := &questionsTestClient{}
 	c.client = client
@@ -388,13 +398,21 @@ func TestGroupAcceptSendsExactlyThePreviewedList(t *testing.T) {
 	}
 	ck.NotStrContains(screen, "q_02 rev 1", "a question the asker still owns is not previewed")
 
+	// The held view moves while the preview is up: q_01 is edited to a new
+	// revision and a fifth recommended question joins the group. A payload
+	// recomputed at send would answer the new revision and the question the
+	// operator never saw; the frozen list must not move.
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 20, Change: &rafikiv1.QuestionChange_Upsert{Upsert: group("q_01", 2, 20, "operator", "b")}})
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 21, Change: &rafikiv1.QuestionChange_Upsert{Upsert: group("q_05", 1, 21, "operator", "b")}})
+
 	runQuestionsCmd(c, questionsKey(c, 'y'))
 	ck.Require().Len(client.groups, 1, "y sends")
 	ck.Eq("g_01", client.groups[0].GetGroupId(), "the group")
 	ck.Require().Len(client.groups[0].GetItems(), 2, "exactly the previewed list")
 	ck.Eq("q_01", client.groups[0].GetItems()[0].GetId())
-	ck.Eq(int64(1), client.groups[0].GetItems()[0].GetRev())
+	ck.Eq(int64(1), client.groups[0].GetItems()[0].GetRev(), "the revision that was previewed, not the newer one")
 	ck.Eq("q_03", client.groups[0].GetItems()[1].GetId())
+	ck.Eq(int64(1), client.groups[0].GetItems()[1].GetRev())
 }
 
 func TestGroupAcceptRefusesAQuestionWithNoGroup(t *testing.T) {
@@ -564,6 +582,176 @@ func TestQuestionHistoryTogglesAndPages(t *testing.T) {
 	runQuestionsCmd(c, questionsKey(c, 'h'))
 	ck.False(c.questions.showHistory, "h toggles back")
 	ck.StrContains(ansi.Strip(c.View().Content), "title of q_01", "the open view is back")
+}
+
+// A reply's response is a record the client asked for, and a watch change that
+// landed while the call was in flight is newer: the response must not overwrite
+// it, or the overlay shows older text and freezes an older revision.
+func TestReplyResponseCannotOverwriteANewerWatchChange(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{reply: &rafikiv1.Question{
+		Id: "q_01", Rev: 1, Seq: 9, State: "open", Turn: "asker", Title: "the older copy",
+	}}
+	c.client = client
+
+	runQuestionsCmd(c, questionsKey(c, 'r'))
+	questionsType(c, "a reply")
+	send := questionsSpecial(c, tea.KeyEnter)
+	ck.Require().NotNil(send, "the reply is on its way")
+
+	// The asker edits while the call is in flight.
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 12, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 3, 12, func(q *rafikiv1.Question) {
+		q.Title = "the newer copy"
+	})}})
+
+	runQuestionsCmd(c, send)
+	held := c.questionView.get("q_01")
+	ck.Require().NotNil(held)
+	ck.Eq(int64(3), held.GetRev(), "the newer record survives the older response")
+	ck.Eq("the newer copy", held.GetTitle(), "and so does its text")
+	ck.StrContains(ansi.Strip(c.View().Content), "the newer copy", "the pane shows the newest text")
+}
+
+// A stale refusal keeps the WHOLE draft: the picked option key is offered again
+// as the starting selection, not silently reset to the recommendation.
+func TestStaleAnswerRefusalKeepsThePickedOptionKey(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
+	client := &questionsTestClient{answerErr: connect.NewError(connect.CodeFailedPrecondition, errors.New("question changed"))}
+	c.client = client
+
+	runQuestionsCmd(c, questionsKey(c, 'a'))
+	ck.Eq(questionsPicking, c.questions.step)
+	runQuestionsCmd(c, questionsKey(c, 'a')) // pick the option that is NOT recommended
+	questionsType(c, "and some words")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	runQuestionsCmd(c, questionsKey(c, 'y'))
+	ck.Len(client.answers, 1, "one attempt")
+
+	ck.Eq(questionsIdle, c.questions.step, "the stale refusal drops to navigation")
+	ck.Eq("a", c.questions.drafts["q_01"].key, "the picked key is kept")
+	ck.Eq("and some words", c.questions.drafts["q_01"].text, "and so is the text")
+
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 7, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 7, func(q *rafikiv1.Question) {
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}, {Key: "b", Label: "keep it"}}
+	})}})
+	runQuestionsCmd(c, questionsKey(c, 'a'))
+	ck.Eq(questionsPicking, c.questions.step)
+	ck.Eq("a", c.questions.draft.key, "the kept key comes back")
+	ck.Eq(0, c.questions.draft.option, "and it is the starting selection, not the recommendation")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Eq("and some words", c.questions.input.Value(), "the text comes back too")
+	ck.Eq(int64(2), c.questions.draft.rev, "against the revision now held")
+}
+
+// A group accept needs an OPEN question that is the operator's turn: a final
+// question has no decision left, and an asker-turn one is not the operator's to
+// answer yet.
+func TestGroupAcceptNeedsAnOpenOperatorTurnQuestion(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t)
+	c.client = &questionsTestClient{}
+	c.questions.history = []*rafikiv1.Question{questionRowFor("q_10", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.State = "answered"
+		q.GroupId = "g_01"
+		q.Recommended = "b"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "b", Label: "keep it"}}
+	})}
+	c.questions.historyLoaded = true
+	runQuestionsCmd(c, questionsKey(c, 'h'))
+	ck.Require().True(c.questions.showHistory, "the history is up")
+
+	runQuestionsCmd(c, questionsKey(c, 'A'))
+	ck.Eq(questionsIdle, c.questions.step, "a final question cannot accept a group")
+	ck.StrContains(c.questions.notice, "only an open question can be accepted")
+
+	c2 := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Turn = "asker"
+		q.GroupId = "g_01"
+		q.Recommended = "b"
+	}))
+	c2.client = &questionsTestClient{}
+	runQuestionsCmd(c2, questionsKey(c2, 'A'))
+	ck.Eq(questionsIdle, c2.questions.step, "the asker's move is not the operator's to accept")
+	ck.StrContains(c2.questions.notice, "asker's move")
+}
+
+// ── the feed's lifetime ──────────────────────────────────────────────────────
+
+func TestQuestionsWatchIsCancelledWithTheCockpit(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	s := newQuestionsTestControl()
+	_, handler := rafikiv1connect.NewControlHandler(s)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	c := NewCockpit(Options{BaseURL: server.URL})
+	// Registered after server.Close, so it runs first: a failing run must not
+	// leave the handler's stream open, which would block the server's shutdown
+	// and turn one failed assertion into a hung suite.
+	t.Cleanup(c.questionView.cancel)
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+
+	// The first message is what flushes the headers, so the open call returns.
+	s.changes <- &rafikiv1.QuestionChange{Seq: 1, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 1, 1)}}
+	opened, ok := c.openQuestionsWatch(0)().(questionsWatchOpened)
+	ck.Require().True(ok)
+	ck.Require().Nil(opened.err)
+	_ = c.applyQuestionsWatchOpen(opened)
+	select {
+	case <-s.watched:
+	case <-time.After(3 * time.Second):
+		ck.True(false, "no WatchQuestions subscription")
+	}
+
+	c.shutdown()
+	select {
+	case <-s.done:
+	case <-time.After(3 * time.Second):
+		ck.True(false, "shutdown did not cancel the watch")
+	}
+}
+
+func TestQuestionsWatchRetriesWhatCanSucceedAndStopsOnATerminalError(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("")
+	t.Cleanup(c.questionView.cancel)
+	c.client = &questionsTestClient{}
+
+	// A refused subscription, a dropped connection and an unclassified failure
+	// are all worth another attempt, on the same capped schedule the event
+	// streams use.
+	for i, want := range []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second} {
+		cmd := c.applyQuestionsWatchOpen(questionsWatchOpened{err: connect.NewError(connect.CodeUnavailable, errors.New("daemon down"))})
+		ck.Require().NotNil(cmd, "attempt %d arms a retry", i)
+		ck.Eq(want, c.questionView.retry, "backoff after attempt %d", i)
+	}
+	ck.StrContains(c.notice, "Questions disconnected; retrying")
+	cmd := c.applyQuestionsWatchEvent(questionsWatchEvent{questionsWatchOpened: questionsWatchOpened{err: errors.New("stream ended")}})
+	ck.NotNil(cmd, "a dropped stream retries too")
+	ck.Eq(30*time.Second, c.questionView.retry, "capped")
+
+	// A bad credential or a daemon that does not serve the stream can never
+	// succeed: the feed stops and says why, instead of dialling every 30s.
+	for _, code := range []connect.Code{connect.CodeUnauthenticated, connect.CodeUnimplemented} {
+		c.questionView.retry, c.questionView.stopped, c.notice = 5*time.Second, "", ""
+		cmd := c.applyQuestionsWatchOpen(questionsWatchOpened{err: connect.NewError(code, errors.New("refused"))})
+		ck.Nil(cmd, "%v must not retry", code)
+		ck.Eq(time.Duration(0), c.questionView.retry, "%v clears the backoff", code)
+		ck.StrContains(c.questionView.stopped, "refused", "%v is reported", code)
+		ck.StrContains(c.notice, "Questions unavailable", "%v is reported on the status line", code)
+	}
+	cmd = c.applyQuestionsWatchEvent(questionsWatchEvent{questionsWatchOpened: questionsWatchOpened{err: connect.NewError(connect.CodePermissionDenied, errors.New("no"))}})
+	ck.Nil(cmd, "the event path stops on a terminal error too")
+
+	// A successful open is recovery: the reason is cleared.
+	c.applyQuestionsWatchOpen(questionsWatchOpened{})
+	ck.Eq("", c.questionView.stopped, "a live feed clears the terminal reason")
 }
 
 // ── the switch warning ───────────────────────────────────────────────────────
