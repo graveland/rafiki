@@ -446,6 +446,48 @@ func TestQuestionChangeWithALowerSeqIsIgnored(t *testing.T) {
 	ck.Nil(v.get("q_01"), "a newer removal drops it from the open view")
 }
 
+// TestQuestionsViewIgnoresHeartbeat pins the heartbeat's contract on the TUI: it
+// changes nothing, and it never ends a snapshot in progress.
+func TestQuestionsViewIgnoresHeartbeat(t *testing.T) {
+	ck := assert.NewCollecting(t)
+
+	// The same two upserts, one stream carrying a heartbeat between them and one
+	// without, must leave the same view.
+	quiet := newQuestionsView()
+	defer quiet.cancel()
+	noisy := newQuestionsView()
+	defer noisy.cancel()
+	for _, v := range []*questionsView{&quiet, &noisy} {
+		v.beginSnapshot()
+		v.apply(&rafikiv1.QuestionChange{Seq: 1, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 1, 1)}})
+	}
+	noisy.apply(&rafikiv1.QuestionChange{Change: &rafikiv1.QuestionChange_Heartbeat{Heartbeat: true}})
+	for _, v := range []*questionsView{&quiet, &noisy} {
+		v.apply(&rafikiv1.QuestionChange{Change: &rafikiv1.QuestionChange_SnapshotEnd{SnapshotEnd: true}})
+		v.apply(&rafikiv1.QuestionChange{Seq: 2, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_02", "work", 1, 2)}})
+	}
+	ck.Len(noisy.open, len(quiet.open), "a heartbeat changes nothing")
+	for id, held := range quiet.open {
+		got := noisy.get(id)
+		ck.NotNil(got, "the heartbeat did not drop %s", id)
+		if got != nil {
+			ck.Eq(held.GetRev(), got.GetRev(), "the heartbeat did not change %s", id)
+			ck.Eq(held.GetSeq(), got.GetSeq(), "the heartbeat did not change %s", id)
+		}
+	}
+
+	// During a snapshot a heartbeat is not the end marker: the snapshot keeps
+	// building into pending and nothing is published yet.
+	v := newQuestionsView()
+	defer v.cancel()
+	v.beginSnapshot()
+	v.apply(&rafikiv1.QuestionChange{Change: &rafikiv1.QuestionChange_Heartbeat{Heartbeat: true}})
+	ck.True(v.snapshotting, "a heartbeat does not end the snapshot")
+	v.apply(&rafikiv1.QuestionChange{Seq: 3, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_03", "work", 1, 3)}})
+	ck.Len(v.open, 0, "nothing is published before the snapshot ends")
+	ck.Len(v.pending, 1, "the snapshot still builds into pending")
+}
+
 func TestQuestionSnapshotAfterReconnectReplacesTheView(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := questionsOverlayCockpit(t)

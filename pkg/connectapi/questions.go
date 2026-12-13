@@ -5,6 +5,7 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"time"
 
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -12,6 +13,10 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/questions"
 )
+
+// questionHeartbeatInterval is how often a live WatchQuestions stream sends a
+// heartbeat. It is a var so a test can shorten it.
+var questionHeartbeatInterval = 15 * time.Second
 
 // QuestionRow is one question as a face sees it: the stored record, plus the
 // one fact the store does not carry, whether the asking child can still be
@@ -334,6 +339,11 @@ func (s *Server) AnswerGroup(
 //
 // A slow client is bounded by the producer's buffer; on overflow the stream ends
 // ResourceExhausted and every reconnect starts again at the snapshot.
+//
+// After the snapshot the live loop also sends a heartbeat every
+// questionHeartbeatInterval. It carries nothing: it is what proves the daemon
+// and the path to it are alive, so a client's idle window measures liveness
+// rather than quiet.
 func (s *Server) WatchQuestions(
 	ctx context.Context,
 	req *connect.Request[rafikiv1.WatchQuestionsRequest],
@@ -379,6 +389,10 @@ func (s *Server) WatchQuestions(
 		return connect.NewError(connect.CodeResourceExhausted,
 			errors.New("watch fell behind; reconnect"))
 	}
+	// A heartbeat proves the stream and the path to it are alive while nothing
+	// changes.
+	heartbeat := time.NewTicker(questionHeartbeatInterval)
+	defer heartbeat.Stop()
 	for {
 		select {
 		case <-sub.Dropped:
@@ -390,6 +404,12 @@ func (s *Server) WatchQuestions(
 			return ctx.Err()
 		case <-sub.Dropped:
 			return overflow()
+		case <-heartbeat.C:
+			if err := stream.Send(&rafikiv1.QuestionChange{
+				Change: &rafikiv1.QuestionChange_Heartbeat{Heartbeat: true},
+			}); err != nil {
+				return err
+			}
 		case ch, ok := <-sub.Changes:
 			if !ok {
 				return nil

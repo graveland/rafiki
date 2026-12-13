@@ -70,8 +70,13 @@ func (v *questionsView) beginSnapshot() {
 
 // apply folds one change, honouring the wire's ordering rule: a change is
 // applied only when its seq is higher than the one held for that question.
+// A heartbeat carries nothing and changes nothing; it only proves the stream is
+// alive.
 func (v *questionsView) apply(ch *rafikiv1.QuestionChange) {
 	if ch == nil {
+		return
+	}
+	if ch.GetHeartbeat() {
 		return
 	}
 	if ch.GetSnapshotEnd() {

@@ -184,6 +184,10 @@ function snapshotEnd(): QuestionChange {
   return create(QuestionChangeSchema, { change: { case: 'snapshotEnd', value: true } })
 }
 
+function heartbeat(): QuestionChange {
+  return create(QuestionChangeSchema, { change: { case: 'heartbeat', value: true } })
+}
+
 let fake: FakeControl
 
 async function flush(): Promise<void> {
@@ -251,6 +255,43 @@ it('replaces the view with the snapshot instead of merging into it', async () =>
 
   expect([...openQuestions.keys()]).toEqual(['q_1'])
   expect(openQuestions.get('q_1')?.title).toBe('fresh')
+})
+
+it('ignores a heartbeat, mid-stream and mid-snapshot', async () => {
+  // The same two upserts, one stream carrying a heartbeat between them and one
+  // without, must leave the same view.
+  const script = (withHeartbeat: boolean): QuestionChange[] => [
+    snapshotEnd(),
+    upsert(question({ id: 'q_1', seq: 2n, title: 'one' })),
+    ...(withHeartbeat ? [heartbeat()] : []),
+    upsert(question({ id: 'q_2', seq: 3n, title: 'two' })),
+  ]
+  fake.scripts = [
+    { changes: script(false) },
+    { changes: script(true) },
+    // A lone heartbeat, so the stream ends while the snapshot is still open.
+    { changes: [heartbeat()] },
+  ]
+
+  startQuestions()
+  await flush()
+  const quiet = [...openQuestions.entries()].map(([id, q]) => [id, q.title, q.seq])
+
+  stopQuestions()
+  openQuestions.clear()
+  startQuestions()
+  await flush()
+  const noisy = [...openQuestions.entries()].map(([id, q]) => [id, q.title, q.seq])
+  expect(noisy).toEqual(quiet)
+
+  // A heartbeat during the snapshot is not the snapshot-end marker: the view
+  // held before the reconnect survives until the real marker replaces it.
+  stopQuestions()
+  openQuestions.clear()
+  openQuestions.set('q_seed', question({ id: 'q_seed', seq: 1n }))
+  startQuestions()
+  await flush()
+  expect(openQuestions.has('q_seed')).toBe(true)
 })
 
 it('applies a removal buffered before the snapshot end only when it is newer', async () => {

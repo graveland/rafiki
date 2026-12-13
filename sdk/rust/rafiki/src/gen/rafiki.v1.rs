@@ -4981,7 +4981,7 @@ pub struct QuestionChange {
     /// seq is the question's event sequence. Zero on snapshot_end.
     #[prost(int64, tag = "1")]
     pub seq: i64,
-    #[prost(oneof = "question_change::Change", tags = "2, 3, 4")]
+    #[prost(oneof = "question_change::Change", tags = "2, 3, 4, 5")]
     pub change: ::core::option::Option<question_change::Change>,
 }
 /// Nested message and enum types in `QuestionChange`.
@@ -4998,6 +4998,11 @@ pub mod question_change {
         /// snapshot was empty.
         #[prost(bool, tag = "4")]
         SnapshotEnd(bool),
+        /// heartbeat is sent every 15 seconds while the stream is open and carries
+        /// nothing: it proves the daemon and the path to it are alive, so a client's
+        /// idle window measures liveness. seq is zero.
+        #[prost(bool, tag = "5")]
+        Heartbeat(bool),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

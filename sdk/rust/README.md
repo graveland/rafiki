@@ -488,6 +488,7 @@ while let Some(change) = watch.next().await {
         Some(pb::question_change::Change::SnapshotEnd(_)) => {} // the view is complete
         Some(pb::question_change::Change::RemovedId(_id)) => {} // drop it from the view
         Some(pb::question_change::Change::Upsert(_q)) => {}     // apply only if seq is higher
+        Some(pb::question_change::Change::Heartbeat(_)) => {}    // liveness only: ignore
         None => {}
     }
 }
@@ -532,9 +533,12 @@ replaces the view: clear what is held, apply the snapshot's upserts, and treat
 the set as complete at the marker, which is also how a question removed while
 the caller was away disappears. The watch is daemon-local, so a question written
 through another daemon appears on the next re-open, and final questions are
-paged with `list_questions`, never streamed. A quiet stream ends with
-`is_idle()`, a client that fell behind ends with `resource_exhausted`, and
-`watch_questions` re-opens neither: the caller re-opens for a fresh snapshot.
+paged with `list_questions`, never streamed. The daemon sends a heartbeat every
+15 seconds while the stream is open, so an `idle` window of 45 seconds or more
+ends the stream only when the daemon or the path to it has stopped; ignore
+`Change::Heartbeat`. A client that fell behind ends with `resource_exhausted`,
+and `watch_questions` re-opens neither: the caller re-opens for a fresh
+snapshot.
 
 Caps are refused with `invalid_argument` and never truncated: a title of one
 line and 1 to 200 characters, a body of 1 to 16384 bytes, at most 10 options

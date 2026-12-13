@@ -193,7 +193,7 @@ func TestWatchQuestionsSubscribesBeforeTheSnapshot(t *testing.T) {
 	fake := &fakeQuestions{}
 	snapshot := openQuestion("q_1", 3)
 	newer := openQuestion("q_1", 5)
-	newer.Question.Title = "which way, revised"
+	newer.Title = "which way, revised"
 	changes := make(chan QuestionChange, 4)
 	changes <- QuestionChange{Seq: 5, Question: &newer}
 	fake.watch = func(ledger string) (QuestionSubscription, error) {
@@ -292,4 +292,46 @@ func TestQuestionChangeProtoCarriesOneArm(t *testing.T) {
 	end := questionChangeProto(QuestionChange{SnapshotEnd: true})
 	ck.True(end.GetSnapshotEnd())
 	ck.True(end.GetUpsert() == nil && end.GetRemovedId() == "")
+}
+
+// TestWatchQuestionsSendsHeartbeatsWhileQuiet pins the liveness signal: once
+// the snapshot has ended and nothing changes, the stream still sends a
+// heartbeat, so a client's idle window measures the daemon rather than quiet.
+// Without the ticker arm the read below blocks until the test's own timeout.
+func TestWatchQuestionsSendsHeartbeatsWhileQuiet(t *testing.T) {
+	ck := assert.NewAborting(t)
+	prev := questionHeartbeatInterval
+	questionHeartbeatInterval = 20 * time.Millisecond
+	t.Cleanup(func() { questionHeartbeatInterval = prev })
+
+	s := NewServer(nil)
+	s.SetQuestionManager(&fakeQuestions{list: func(questions.ListFilter) ([]QuestionRow, string, error) {
+		return nil, "", nil
+	}})
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream, err := watchClient(t, s).WatchQuestions(ctx, connect.NewRequest(&rafikiv1.WatchQuestionsRequest{}))
+	ck.NoError(err, "WatchQuestions")
+	defer func() { _ = stream.Close() }()
+
+	ck.True(stream.Receive(), "want the snapshot-end marker, got %v", stream.Err())
+	ck.True(stream.Msg().GetSnapshotEnd(), "the first message on an empty snapshot is the marker")
+
+	type received struct {
+		msg *rafikiv1.QuestionChange
+		ok  bool
+	}
+	got := make(chan received, 1)
+	go func() {
+		ok := stream.Receive()
+		got <- received{msg: stream.Msg(), ok: ok}
+	}()
+	select {
+	case r := <-got:
+		ck.True(r.ok, "want a heartbeat, got %v", stream.Err())
+		ck.True(r.msg.GetHeartbeat(), "a quiet stream sends a heartbeat")
+		ck.Eq(int64(0), r.msg.GetSeq(), "a heartbeat carries seq 0")
+	case <-time.After(2 * time.Second):
+		ck.True(false, "no heartbeat within 2s: a quiet stream must not go silent")
+	}
 }

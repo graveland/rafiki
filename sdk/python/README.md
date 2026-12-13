@@ -435,6 +435,8 @@ c.answer_group("g_1", [(q.id, q.rev)])                    # accept the recommend
 for change in c.watch_questions():
     if change.snapshot_end:        # the snapshot so far is complete
         ...
+    elif change.heartbeat:         # liveness only (every 15s): ignore it
+        ...
     elif change.removed_id:        # reached a final state: drop it from the view
         ...
     else:                          # apply only when change.seq is higher than held
@@ -480,9 +482,11 @@ replaces your view: clear what you hold, apply the snapshot's upserts, and treat
 the set as complete at `snapshot_end`, which is also how a question removed
 while you were away disappears. The watch is daemon-local, so a question written
 through another daemon appears on the next reconnect, and final questions are
-paged with `list_questions`, never streamed. A client that falls behind is ended
-with `resource_exhausted`; re-open the generator to resnapshot. Closing it
-cancels the stream.
+paged with `list_questions`, never streamed. Once the snapshot has ended the
+daemon sends a heartbeat every 15 seconds (`change.heartbeat`, `seq` 0); it
+carries nothing, so ignore it. A client that falls behind is ended with
+`resource_exhausted`; re-open the generator to resnapshot. Closing it cancels
+the stream.
 
 Caps are refused with `invalid_argument` and never truncated: a title of one
 line and 1 to 200 characters, a body of 1 to 16384 bytes, at most 10 options

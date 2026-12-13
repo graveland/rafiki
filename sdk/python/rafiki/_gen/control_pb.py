@@ -10456,12 +10456,13 @@ class QuestionChange:
     upsert: Optional[Question] = None
     removed_id: Optional[str] = None
     snapshot_end: Optional[bool] = None
+    heartbeat: Optional[bool] = None
 
     def to_dict(self) -> dict:
         out = {}
         if self.seq != 0:
             out["seq"] = str(self.seq)
-        _set_change = [x for x in (self.upsert, self.removed_id, self.snapshot_end) if x is not None]
+        _set_change = [x for x in (self.upsert, self.removed_id, self.snapshot_end, self.heartbeat) if x is not None]
         if len(_set_change) > 1:
             raise ValueError("QuestionChange: at most one arm of oneof 'change' may be set")
         if self.upsert is not None:
@@ -10470,6 +10471,8 @@ class QuestionChange:
             out["removedId"] = self.removed_id
         if self.snapshot_end is not None:
             out["snapshotEnd"] = self.snapshot_end
+        if self.heartbeat is not None:
+            out["heartbeat"] = self.heartbeat
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "QuestionChange":
@@ -10486,6 +10489,9 @@ class QuestionChange:
         _v = _d.get("snapshotEnd")
         if _v is not None:
             obj.snapshot_end = _v
+        _v = _d.get("heartbeat")
+        if _v is not None:
+            obj.heartbeat = _v
         return obj
 
 @dataclasses.dataclass

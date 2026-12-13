@@ -22062,6 +22062,7 @@ type QuestionChange struct {
 	//	*QuestionChange_Upsert
 	//	*QuestionChange_RemovedId
 	//	*QuestionChange_SnapshotEnd
+	//	*QuestionChange_Heartbeat
 	Change        isQuestionChange_Change `protobuf_oneof:"change"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -22138,6 +22139,15 @@ func (x *QuestionChange) GetSnapshotEnd() bool {
 	return false
 }
 
+func (x *QuestionChange) GetHeartbeat() bool {
+	if x != nil {
+		if x, ok := x.Change.(*QuestionChange_Heartbeat); ok {
+			return x.Heartbeat
+		}
+	}
+	return false
+}
+
 type isQuestionChange_Change interface {
 	isQuestionChange_Change()
 }
@@ -22158,11 +22168,20 @@ type QuestionChange_SnapshotEnd struct {
 	SnapshotEnd bool `protobuf:"varint,4,opt,name=snapshot_end,json=snapshotEnd,proto3,oneof"`
 }
 
+type QuestionChange_Heartbeat struct {
+	// heartbeat is sent every 15 seconds while the stream is open and carries
+	// nothing: it proves the daemon and the path to it are alive, so a client's
+	// idle window measures liveness. seq is zero.
+	Heartbeat bool `protobuf:"varint,5,opt,name=heartbeat,proto3,oneof"`
+}
+
 func (*QuestionChange_Upsert) isQuestionChange_Change() {}
 
 func (*QuestionChange_RemovedId) isQuestionChange_Change() {}
 
 func (*QuestionChange_SnapshotEnd) isQuestionChange_Change() {}
+
+func (*QuestionChange_Heartbeat) isQuestionChange_Change() {}
 
 type CreateQuestionRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -26990,13 +27009,14 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x13GetQuestionResponse\x12/\n" +
 	"\bquestion\x18\x01 \x01(\v2\x13.rafiki.v1.QuestionR\bquestion\"/\n" +
 	"\x15WatchQuestionsRequest\x12\x16\n" +
-	"\x06ledger\x18\x01 \x01(\tR\x06ledger\"\xa1\x01\n" +
+	"\x06ledger\x18\x01 \x01(\tR\x06ledger\"\xc1\x01\n" +
 	"\x0eQuestionChange\x12\x10\n" +
 	"\x03seq\x18\x01 \x01(\x03R\x03seq\x12-\n" +
 	"\x06upsert\x18\x02 \x01(\v2\x13.rafiki.v1.QuestionH\x00R\x06upsert\x12\x1f\n" +
 	"\n" +
 	"removed_id\x18\x03 \x01(\tH\x00R\tremovedId\x12#\n" +
-	"\fsnapshot_end\x18\x04 \x01(\bH\x00R\vsnapshotEndB\b\n" +
+	"\fsnapshot_end\x18\x04 \x01(\bH\x00R\vsnapshotEnd\x12\x1e\n" +
+	"\theartbeat\x18\x05 \x01(\bH\x00R\theartbeatB\b\n" +
 	"\x06change\"\x80\x02\n" +
 	"\x15CreateQuestionRequest\x12\x16\n" +
 	"\x06ledger\x18\x01 \x01(\tR\x06ledger\x12\x14\n" +
@@ -28496,6 +28516,7 @@ func file_rafiki_v1_control_proto_init() {
 		(*QuestionChange_Upsert)(nil),
 		(*QuestionChange_RemovedId)(nil),
 		(*QuestionChange_SnapshotEnd)(nil),
+		(*QuestionChange_Heartbeat)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

@@ -237,6 +237,10 @@ async function run(gen: number): Promise<void> {
 
 function applyChange(change: QuestionChange): void {
   switch (change.change.case) {
+    case 'heartbeat':
+      // A heartbeat carries nothing and changes nothing; it only proves the
+      // stream is alive. It is never the snapshot-end marker.
+      return
     case 'snapshotEnd':
       finishSnapshot()
       return

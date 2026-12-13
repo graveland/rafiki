@@ -778,9 +778,12 @@ impl Client {
     /// on the next re-open, and history is paged with `list_questions`, never
     /// streamed.
     ///
-    /// A quiet stream ends with [`Error::is_idle`], and a client that fell
-    /// behind is ended with `resource_exhausted`. Nothing re-opens this one; the
-    /// caller re-opens for a fresh snapshot.
+    /// The daemon sends a heartbeat every 15 seconds while the stream is open,
+    /// so an `idle` window of 45 seconds or more ends the stream only when the
+    /// daemon or the path to it has stopped. IGNORE HEARTBEAT CHANGES: they
+    /// carry nothing and change nothing. A client that fell behind is ended
+    /// with `resource_exhausted`. Nothing re-opens this one; the caller re-opens
+    /// for a fresh snapshot.
     pub async fn watch_questions(
         &self,
         req: &pb::WatchQuestionsRequest,

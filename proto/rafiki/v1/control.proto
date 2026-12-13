@@ -3374,6 +3374,10 @@ message QuestionChange {
     // snapshot_end marks the end of the initial snapshot, sent even when the
     // snapshot was empty.
     bool snapshot_end = 4;
+    // heartbeat is sent every 15 seconds while the stream is open and carries
+    // nothing: it proves the daemon and the path to it are alive, so a client's
+    // idle window measures liveness. seq is zero.
+    bool heartbeat = 5;
   }
 }
 

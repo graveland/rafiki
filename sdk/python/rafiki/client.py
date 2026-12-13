@@ -1871,8 +1871,10 @@ class Client:
         and the second copy is the one the rule discards. ``upsert`` is the
         question as it now stands, ``removed_id`` names a question that reached
         a final state (``answered`` or ``withdrawn``) and so leaves the open
-        view, and ``snapshot_end`` (with ``seq`` 0) marks the end of the
-        initial snapshot, sent even when it was empty.
+        view, ``snapshot_end`` (with ``seq`` 0) marks the end of the initial
+        snapshot, sent even when it was empty, and ``heartbeat`` (also ``seq``
+        0) is sent every 15 seconds while the stream is open. A heartbeat
+        carries nothing: ignore it.
 
         EVERY RECONNECT STARTS A FRESH SNAPSHOT and replaces your view: clear
         the open questions you hold, apply the snapshot's upserts, and treat
