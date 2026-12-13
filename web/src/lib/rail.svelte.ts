@@ -1,7 +1,6 @@
 import type { MessageInitShape } from '@bufbuild/protobuf'
 import { timestampDate, timestampFromDate } from '@bufbuild/protobuf/wkt'
 import type { Client } from '@connectrpc/connect'
-import { Code, ConnectError } from '@connectrpc/connect'
 import { SvelteMap } from 'svelte/reactivity'
 import {
   Control,
@@ -11,6 +10,7 @@ import {
 import type { ChildSummary } from '../gen/rafiki/v1/control_pb'
 import type { Event } from '../gen/rafiki/v1/event_pb'
 import { control as defaultControl } from './client'
+import { isTerminalStreamError } from './streamError'
 
 export type ControlClient = Client<typeof Control>
 
@@ -126,7 +126,7 @@ async function run(gen: number): Promise<void> {
     if (gen !== generation) {
       return
     }
-    if (isTerminal(error)) {
+    if (isTerminalStreamError(error)) {
       running = false
       return
     }
@@ -246,7 +246,7 @@ async function openStream(gen: number): Promise<void> {
     if (gen !== generation || signal.aborted) {
       return
     }
-    if (isTerminal(error)) {
+    if (isTerminalStreamError(error)) {
       // Unauthenticated or a gate refusal: authState owns the response; the
       // rail stops rather than hammering a wall.
       running = false
@@ -338,7 +338,7 @@ async function fetchChild(id: string): Promise<void> {
     }
   } catch (error) {
     // The provisional row stands; only a terminal error is worth stopping for.
-    if (isTerminal(error)) {
+    if (isTerminalStreamError(error)) {
       running = false
     }
   }
@@ -388,14 +388,4 @@ function scheduleReconnect(gen: number, reseed = false): void {
 function backoffDelay(attempt: number): number {
   const base = Math.min(MAX_BACKOFF_MS, BASE_BACKOFF_MS * 2 ** attempt)
   return base * (0.5 + Math.random() / 2)
-}
-
-function isTerminal(error: unknown): boolean {
-  if (!(error instanceof ConnectError)) {
-    return false
-  }
-  if (error.metadata.get('rafiki-web-gate') === 'refused') {
-    return true
-  }
-  return error.code === Code.Unauthenticated
 }

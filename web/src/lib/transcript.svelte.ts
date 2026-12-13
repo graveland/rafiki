@@ -1,6 +1,5 @@
 import { toJson } from '@bufbuild/protobuf'
 import type { Client } from '@connectrpc/connect'
-import { Code, ConnectError } from '@connectrpc/connect'
 import type { Duration } from '@bufbuild/protobuf/wkt'
 import type { ChildSummary, Control } from '../gen/rafiki/v1/control_pb'
 import { EventTier } from '../gen/rafiki/v1/control_pb'
@@ -12,6 +11,7 @@ import type {
   TurnEnd,
 } from '../gen/rafiki/v1/event_pb'
 import { ContentBlockSchema } from '../gen/rafiki/v1/event_pb'
+import { isTerminalStreamError } from './streamError'
 
 /** The real Connect client. Tests pass a structural stand-in cast to this. */
 export type ControlClient = Client<typeof Control>
@@ -95,19 +95,6 @@ function errorMessage(err: unknown): string {
     return err.message
   }
   return String(err)
-}
-
-/** A terminal stream failure: reconnecting would only repeat it. */
-function isTerminal(err: unknown): boolean {
-  if (err instanceof ConnectError) {
-    if (err.code === Code.Unauthenticated) {
-      return true
-    }
-    if (err.metadata.get('rafiki-web-gate') === 'refused') {
-      return true
-    }
-  }
-  return false
 }
 
 /**
@@ -297,7 +284,7 @@ export class Conversation {
         if (signal.aborted) {
           return
         }
-        if (isTerminal(err)) {
+        if (isTerminalStreamError(err)) {
           this.error = errorMessage(err)
           return
         }

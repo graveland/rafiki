@@ -48,12 +48,31 @@ Same discipline as CLAUDE.md: rule + where it's enforced, no incident narration.
   login-complete — the channel is origin-scoped: the token is saved and the
   upstream swapped, so a reload recovers, but its banner sticks.
 - **The connection budget.** Browsers allow ~6 HTTP/1.1 connections per origin.
-  Spend it deliberately: **1 rail stream + ≤3 live conversation streams per
-  tab** (`router.transcriptPanes`, `MAX_TRANSCRIPT_PANES = 3`; the overflow ids
-  stay in the route and a banner says so). A hidden pane pauses — closes its
-  stream and KEEPS its cursor, resuming by replay (`TranscriptPane`'s
-  visibility listener). A second tab shares the origin's budget; the shell warns
+  Spend it deliberately: **1 rail stream + ≤3 live conversation streams + 1
+  questions watch per tab** (`router.transcriptPanes`,
+  `MAX_TRANSCRIPT_PANES = 3`; the overflow ids stay in the route and a banner
+  says so; `MAX_LIVE_STREAMS` is the total the shell accounts for). A hidden
+  pane pauses: it closes its stream and KEEPS its cursor, resuming by replay
+  (`TranscriptPane`'s visibility listener). The questions watch is started by
+  `App`, not by the route, because the nav link carries the operator-turn
+  count on every screen; it pauses while the document is hidden and resnapshots
+  on return. A second tab shares the origin's budget; the shell warns
   (`otherTabs`).
+- **The questions screen** (`questions.svelte.ts`, `routes/Questions.svelte`).
+  `WatchQuestions` sends a snapshot then live changes; the client BUFFERS until
+  `snapshot_end` and then REPLACES the view, because a question answered while
+  the tab was disconnected is absent from the new snapshot and merging would
+  keep its stale copy forever. Every change is applied only when its `seq` is
+  higher than the copy held (equal is ignored: a buffered change can also be in
+  the snapshot); a final-state change is a `removed_id`. A stream failure
+  reconnects with the rail's jittered backoff and resnapshots. The view is the
+  OPEN view: an RPC's final-state response removes the question at once rather
+  than waiting for the watch. An answer is FROZEN when the confirmation opens
+  (`freezeAnswer`) and that payload is what is sent, so a push cannot change it;
+  a group accept is previewed the same way (`previewGroupAccept`, exactly the
+  ids/revisions it will send). A `FailedPrecondition` is "the question changed":
+  the draft is kept, the refusal is shown, and nothing is retried. A reply is
+  never offered for an asker-closed question; an answer still is.
 - **The transcript join rules** (`transcript.svelte.ts`, `Conversation`): read
   the child's latest event ordinal from `getChild` → fold `getHistory` →
   `StreamEvents {child, tier ALL}` from cursor `after = latest`. `latest` is

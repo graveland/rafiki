@@ -1,6 +1,12 @@
 import { writable } from 'svelte/store'
 
-export type RouteName = 'agents' | 'transcript' | 'search' | 'spend' | 'login-done'
+export type RouteName =
+  | 'agents'
+  | 'transcript'
+  | 'questions'
+  | 'search'
+  | 'spend'
+  | 'login-done'
 
 export interface Route {
   name: RouteName
@@ -9,6 +15,18 @@ export interface Route {
 
 /** The at-most-3-live-panes budget the transcript renders; see transcriptPanes. */
 export const MAX_TRANSCRIPT_PANES = 3
+
+/**
+ * The tab's live-stream accounting. A browser allows about six HTTP/1.1
+ * connections per origin, and one must stay free for the unary calls every
+ * screen makes. The shell spends one on the rail (`rail.svelte.ts`, Agents
+ * only), one on the questions watch (`questions.svelte.ts`, app-wide and
+ * paused while the document is hidden) and at most MAX_TRANSCRIPT_PANES on
+ * transcript panes, so no more than five are ever accounted for. Rail and
+ * panes are never live together (each route starts and stops its own), which
+ * is why the tab tops out at four. See the web-ui skill's connection budget.
+ */
+export const MAX_LIVE_STREAMS = 1 + MAX_TRANSCRIPT_PANES + 1
 
 /**
  * The id charset allowed in a route id. Ids come off the URL fragment — typed at
@@ -62,6 +80,8 @@ export function parseRoute(hash: string): Route {
     }
     case 'search':
       return { name: 'search', ids: [] }
+    case 'questions':
+      return { name: 'questions', ids: [] }
     case 'spend':
       return { name: 'spend', ids: [] }
     case 'login-done':
