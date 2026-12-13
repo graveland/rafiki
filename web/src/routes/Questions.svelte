@@ -9,7 +9,9 @@
     TURN_OPERATOR,
     answerPayload,
     answerQuestion,
-    chooseNumber,
+    choiceUnavailable,
+    chooseKey,
+    chooseOther,
     digitShortcut,
     emptyQuestionDraft,
     errorMessage,
@@ -32,6 +34,7 @@
     withdrawQuestion,
     type AnswerPayload,
     type GroupPreview,
+    type OptionRow,
     type QuestionDraft,
   } from '../lib/questions.svelte'
   import { pushToast } from '../lib/toasts'
@@ -45,14 +48,23 @@
   let busy = $state(false)
   let refreshing = $state(false)
   let otherField = $state<HTMLTextAreaElement>()
+  let actionsMenu = $state<HTMLDetailsElement>()
 
   const groups = $derived(groupByLedger(openQuestions.values()))
   const operator = $derived(operatorTurnQuestions())
   const selected = $derived(openQuestions.get(selectedId))
   const rows = $derived(selected === undefined ? [] : optionRows(selected))
   const answer = $derived(selected === undefined ? null : answerPayload(selected, draft.answer))
+  const otherChosen = $derived(draft.answer.choice.kind === 'other')
+  // A stale refusal can swap in a revision that no longer offers the chosen
+  // option: it stays chosen, Answer stays disabled and the operator is told.
+  const unavailable = $derived(selected !== undefined && choiceUnavailable(selected, draft.answer))
   const thread = $derived(selected === undefined ? [] : threadRows(selected))
   const group = $derived(groupPreview(selected))
+
+  function isChosen(row: OptionRow): boolean {
+    return draft.answer.choice.kind === 'option' && draft.answer.choice.key === row.key
+  }
 
   function groupPreview(question: Question | undefined): GroupPreview | null {
     if (question === undefined || question.groupId === '') {
@@ -188,15 +200,20 @@
     if (question === undefined) {
       return
     }
+    closeActions()
     void answerWith(question, answerPayload(question, draft.answer))
   }
 
-  function choose(number: number): void {
-    draft.answer = chooseNumber(draft.answer, number)
+  function choose(key: string): void {
+    draft.answer = chooseKey(draft.answer, key)
+  }
+
+  function chooseOtherRow(): void {
+    draft.answer = chooseOther(draft.answer)
   }
 
   function focusOther(): void {
-    choose(OTHER_NUMBER)
+    chooseOtherRow()
     otherField?.focus()
   }
 
@@ -210,15 +227,22 @@
       return
     }
     event.preventDefault()
-    void answerWith(question, answerPayload(question, chooseNumber(draft.answer, OTHER_NUMBER)))
+    void answerWith(question, answerPayload(question, chooseOther(draft.answer)))
   }
 
   /**
-   * Digits act on the selected question while no text field has focus: 1..9
-   * answer with that option, 0 selects Other and focuses its textarea. The
-   * agent's key never appears here; only the display number does.
+   * Digits act on the selected question while no text field has focus and the
+   * actions menu is closed: 1..9 answer with that option, 0 selects Other and
+   * focuses its textarea. The agent's key never appears here; only the display
+   * number does.
    */
   function onKeydown(event: KeyboardEvent): void {
+    // The Dismiss menu is open in front of the form: a digit belongs to the
+    // menu, and answering behind it would act on a screen the operator is not
+    // looking at.
+    if (actionsMenu?.open === true) {
+      return
+    }
     const digit = digitShortcut(event, document.activeElement)
     if (digit === null) {
       return
@@ -298,8 +322,16 @@
     }
   }
 
+  /** Closes the secondary actions menu, so an action never leaves it hanging. */
+  function closeActions(): void {
+    if (actionsMenu !== undefined) {
+      actionsMenu.open = false
+    }
+  }
+
   /** Dismiss is the operator's withdraw: it closes the question without an answer. */
   async function dismiss(): Promise<void> {
+    closeActions()
     const question = selected
     if (question === undefined || busy) {
       return
@@ -426,9 +458,15 @@
             <div class="space-y-2">
               <h3 class="text-xs font-semibold uppercase opacity-60">Answer</h3>
 
+              {#if unavailable}
+                <div class="alert alert-warning text-sm" role="status">
+                  The option you chose is not in this revision. Choose an option again.
+                </div>
+              {/if}
+
               {#each rows as row (row.number)}
                 <div
-                  class="rounded-lg border p-2 {draft.answer.number === row.number
+                  class="rounded-lg border p-2 {isChosen(row)
                     ? 'border-primary bg-base-200'
                     : 'border-base-300'}"
                 >
@@ -438,8 +476,8 @@
                       class="radio radio-sm"
                       name="answer-number"
                       value={row.number}
-                      checked={draft.answer.number === row.number}
-                      onchange={() => choose(row.number)}
+                      checked={isChosen(row)}
+                      onchange={() => choose(row.key)}
                     />
                     <span class="min-w-0 flex-1">
                       <span class="block text-sm font-medium">
@@ -460,7 +498,7 @@
                       {/if}
                     </span>
                   </label>
-                  {#if draft.answer.number === row.number}
+                  {#if isChosen(row)}
                     <textarea
                       class="textarea textarea-bordered mt-2 w-full"
                       rows="2"
@@ -473,7 +511,7 @@
               {/each}
 
               <div
-                class="rounded-lg border p-2 {draft.answer.number === OTHER_NUMBER
+                class="rounded-lg border p-2 {otherChosen
                   ? 'border-primary bg-base-200'
                   : 'border-base-300'}"
               >
@@ -483,8 +521,8 @@
                     class="radio radio-sm"
                     name="answer-number"
                     value={OTHER_NUMBER}
-                    checked={draft.answer.number === OTHER_NUMBER}
-                    onchange={() => choose(OTHER_NUMBER)}
+                    checked={otherChosen}
+                    onchange={() => chooseOtherRow()}
                   />
                   <span class="min-w-0 flex-1">
                     <span class="block text-sm font-medium">0. Other</span>
@@ -501,7 +539,7 @@
                   value={draft.answer.other}
                   oninput={(event) => {
                     draft.answer.other = event.currentTarget.value
-                    choose(OTHER_NUMBER)
+                    chooseOtherRow()
                   }}
                   onkeydown={onOtherKeydown}
                 ></textarea>
@@ -526,7 +564,7 @@
                     Accept recommended for group
                   </button>
                 {/if}
-                <details class="dropdown dropdown-end ml-auto">
+                <details class="dropdown dropdown-end ml-auto" bind:this={actionsMenu}>
                   <summary class="btn btn-sm btn-ghost" aria-label="More actions">⋯</summary>
                   <ul class="dropdown-content menu z-10 w-40 rounded-box bg-base-100 p-2 shadow">
                     <li>

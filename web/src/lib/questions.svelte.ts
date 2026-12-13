@@ -427,42 +427,107 @@ export function optionRows(question: Question): OptionRow[] {
 }
 
 /**
+ * The chosen answer row, held by the agent's KEY and never by a display number.
+ * A revision can reorder, insert or remove options, and a number would then
+ * silently point at a different option: the key is the only identity that
+ * survives the change. `none` is nothing chosen yet; `other` is the Other row,
+ * whose own text is the answer.
+ */
+export type AnswerChoice =
+  | { kind: 'none' }
+  | { kind: 'other' }
+  | { kind: 'option'; key: string }
+
+/**
  * The row the form opens on: the recommended option when one is named, Other
  * when the question offers no options at all, and nothing otherwise (the
  * operator picks, and Answer stays disabled until they do).
  */
+export function initialChoice(question: Question | undefined): AnswerChoice {
+  if (question === undefined) {
+    return { kind: 'none' }
+  }
+  const recommended = question.options.find(
+    (option) => question.recommended !== '' && option.key === question.recommended,
+  )
+  if (recommended !== undefined) {
+    return { kind: 'option', key: recommended.key }
+  }
+  return question.options.length === 0 ? { kind: 'other' } : { kind: 'none' }
+}
+
+/**
+ * Where the draft's choice sits in the CURRENT revision: an option's 1-based
+ * number, OTHER_NUMBER for Other, and null when nothing is chosen or when the
+ * revision no longer offers the chosen option (`choiceUnavailable` tells those
+ * two apart). The number is derived, never stored, so a reordered revision
+ * moves the selection with its option instead of re-pointing it.
+ */
+export function choiceNumber(question: Question, draft: AnswerDraft): number | null {
+  const choice = draft.choice
+  switch (choice.kind) {
+    case 'none':
+      return null
+    case 'other':
+      return OTHER_NUMBER
+    case 'option': {
+      const at = question.options.findIndex((option) => option.key === choice.key)
+      return at < 0 ? null : at + 1
+    }
+  }
+}
+
+/** The display number the form opens on: 1..n, 0 for Other, null for nothing. */
 export function initialNumber(question: Question | undefined): number | null {
   if (question === undefined) {
     return null
   }
-  const rows = optionRows(question)
-  const recommended = rows.find((row) => row.recommended)
-  if (recommended !== undefined) {
-    return recommended.number
-  }
-  return rows.length === 0 ? OTHER_NUMBER : null
+  return choiceNumber(question, initialAnswerDraft(question))
 }
 
 /**
- * The operator's answer form. `number` is a display number: 1..n is an option,
- * 0 is Other, and null is nothing chosen yet.
+ * The operator's answer form. `choice` is the selected row held by agent key,
+ * so a revision that reorders, inserts or removes options keeps the same option
+ * chosen (or keeps it chosen and unavailable once it is gone).
  *
  * `comment` and `other` are the operator's words VERBATIM, never trimmed:
  * `answer_text` is stored as written (design §3), and leading/trailing
- * whitespace or newlines can be meaningful markdown.
+ * whitespace or newlines can be meaningful markdown. A comment belongs to the
+ * option it was typed for, so choosing another option drops it.
  */
 export interface AnswerDraft {
-  number: number | null
+  choice: AnswerChoice
   comment: string
   other: string
 }
 
 export function initialAnswerDraft(question: Question | undefined): AnswerDraft {
-  return { number: initialNumber(question), comment: '', other: '' }
+  return { choice: initialChoice(question), comment: '', other: '' }
 }
 
-export function chooseNumber(draft: AnswerDraft, number: number): AnswerDraft {
-  return { ...draft, number }
+/** Chooses an option by agent key, dropping a comment typed for another one. */
+export function chooseKey(draft: AnswerDraft, key: string): AnswerDraft {
+  if (draft.choice.kind === 'option' && draft.choice.key === key) {
+    return draft
+  }
+  return { ...draft, choice: { kind: 'option', key }, comment: '' }
+}
+
+/** Chooses the Other row, keeping its own text; a comment belongs to no option. */
+export function chooseOther(draft: AnswerDraft): AnswerDraft {
+  if (draft.choice.kind === 'other') {
+    return draft
+  }
+  return { ...draft, choice: { kind: 'other' }, comment: '' }
+}
+
+/** Whether the draft chose an option this revision no longer offers. */
+export function choiceUnavailable(question: Question, draft: AnswerDraft): boolean {
+  const choice = draft.choice
+  if (choice.kind !== 'option') {
+    return false
+  }
+  return !question.options.some((option) => option.key === choice.key)
 }
 
 /** What Answer sends: the agent's key plus an optional comment, or Other's text. */
@@ -473,30 +538,43 @@ export interface AnswerPayload {
 
 /**
  * answerPayload is what the Answer button sends, or null when there is nothing
- * to send: no row chosen, or Other chosen with no words. Other's text IS the
- * answer, so it goes with no key and a blank Other is never sendable. `trim()`
- * decides emptiness only; it never rewrites what is sent.
+ * to send: no row chosen, Other chosen with no words, or an option the current
+ * revision no longer offers (that one is kept chosen and unavailable, never
+ * silently swapped for whichever option now sits at the old position). Other's
+ * text IS the answer, so it goes with no key and a blank Other is never
+ * sendable. `trim()` decides emptiness only; it never rewrites what is sent.
  */
 export function answerPayload(question: Question, draft: AnswerDraft): AnswerPayload | null {
-  if (draft.number === OTHER_NUMBER) {
-    if (draft.other.trim() === '') {
+  const choice = draft.choice
+  switch (choice.kind) {
+    case 'none':
       return null
+    case 'other':
+      if (draft.other.trim() === '') {
+        return null
+      }
+      return { key: '', text: draft.other }
+    case 'option': {
+      const row = optionRows(question).find((candidate) => candidate.key === choice.key)
+      if (row === undefined) {
+        return null
+      }
+      return { key: row.key, text: draft.comment }
     }
-    return { key: '', text: draft.other }
   }
-  if (draft.number === null) {
-    return null
-  }
-  const row = optionRows(question).find((candidate) => candidate.number === draft.number)
-  if (row === undefined) {
-    return null
-  }
-  return { key: row.key, text: draft.comment }
 }
 
 /** The payload a digit answers with: that option alone, never a comment. */
 export function shortcutPayload(question: Question, number: number): AnswerPayload | null {
-  return answerPayload(question, { number, comment: '', other: '' })
+  const empty: AnswerDraft = { choice: { kind: 'none' }, comment: '', other: '' }
+  if (number === OTHER_NUMBER) {
+    return answerPayload(question, { ...empty, choice: { kind: 'other' } })
+  }
+  const row = optionRows(question).find((candidate) => candidate.number === number)
+  if (row === undefined) {
+    return null
+  }
+  return answerPayload(question, { ...empty, choice: { kind: 'option', key: row.key } })
 }
 
 /** The open questions in the order the screen lists them: ledger, then queue order. */
@@ -541,6 +619,24 @@ export function threadRows(question: Question): ThreadRow[] {
     .map((event) => eventRow(event, question))
 }
 
+/**
+ * The words of an answered question: the event's own answer text when it has
+ * any (Other's words, or the comment that rode with an option), else the option
+ * the record names, by its label and falling back to the key. Empty only for a
+ * record that carries neither, which the answer line then states plainly.
+ */
+function answerLabel(event: QuestionEvent, question: Question): string {
+  const text = event.text.trim()
+  if (text !== '') {
+    return text
+  }
+  if (question.answerKey === '') {
+    return ''
+  }
+  const option = question.options.find((candidate) => candidate.key === question.answerKey)
+  return option?.label ?? question.answerKey
+}
+
 export function eventRow(event: QuestionEvent, question: Question): ThreadRow {
   const base = { seq: event.seq, author: event.author, at: event.createdAt }
   switch (event.kind) {
@@ -554,8 +650,14 @@ export function eventRow(event: QuestionEvent, question: Question): ThreadRow {
       }
     case 'edit':
       return { ...base, side: 'system', text: `agent updated the question (rev ${event.rev + 1n})` }
-    case 'answer':
-      return { ...base, side: 'system', text: 'you answered the question' }
+    case 'answer': {
+      const label = answerLabel(event, question)
+      return {
+        ...base,
+        side: 'system',
+        text: label === '' ? 'you answered the question' : `Answered: ${label}`,
+      }
+    }
     case 'withdraw':
       return {
         ...base,
@@ -595,8 +697,14 @@ export function emptyQuestionDraft(question: Question | undefined): QuestionDraf
 
 /**
  * A stale refusal swaps in the current question and keeps every draft: the
- * selection, the comment, the Other text and the reply. The draft comes back
- * untouched and the notice names both revisions. Nothing is retried.
+ * chosen option, the comment, the Other text and the reply. The draft comes
+ * back untouched and the notice names both revisions. Nothing is retried.
+ *
+ * The choice needs no remap: it is held by the agent's key, so an option list
+ * that was reordered, shifted or shortened by the revision shows the same
+ * option at the number it now sits at. An option the revision dropped stays
+ * chosen and unavailable (answerPayload is null and choiceUnavailable says so)
+ * rather than silently becoming whichever option now sits at the old position.
  */
 export function mergeStaleDraft(
   draft: QuestionDraft,

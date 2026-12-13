@@ -291,6 +291,123 @@ it('keeps every draft and says the question changed when the answer is refused s
   expect(field(root, 'Reply').value).toBe('my reply')
 })
 
+it('keeps the chosen option by key when a stale revision reorders the options', async () => {
+  vi.mocked(control.answerQuestion)
+    .mockRejectedValueOnce(new ConnectError('question changed', Code.FailedPrecondition))
+    .mockResolvedValueOnce(
+      create(AnswerQuestionResponseSchema, { question: answered('q_1', 4n) }),
+    )
+  // The refusal re-lists, and the asker has reordered the options: the chosen
+  // one now sits last.
+  vi.mocked(control.listQuestions).mockResolvedValue(
+    create(ListQuestionsResponseSchema, {
+      questions: [
+        question({
+          id: 'q_1',
+          rev: 3n,
+          seq: 9n,
+          options: [
+            { key: 'beta', label: 'Beta' },
+            { key: 'alpha', label: 'Alpha' },
+          ],
+        }),
+      ],
+      nextPageToken: '',
+    }),
+  )
+  openQuestions.set(
+    'q_1',
+    question({
+      id: 'q_1',
+      rev: 2n,
+      options: [
+        { key: 'alpha', label: 'Alpha' },
+        { key: 'beta', label: 'Beta' },
+      ],
+    }),
+  )
+  const root = render()
+
+  chooseOption(root, 1)
+  type(root, 'Comment on option 1', 'my comment')
+  button(root, 'Answer').click()
+
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('question changed (rev 2 → 3)')
+  })
+  // The same option is chosen, at the number it now sits at, with the comment
+  // that was typed for it.
+  expect(root.querySelector<HTMLInputElement>('input[type="radio"]:checked')!.value).toBe('2')
+  expect(field(root, 'Comment on option 2').value).toBe('my comment')
+  expect(root.querySelector('textarea[aria-label="Comment on option 1"]')).toBeNull()
+  expect(button(root, 'Answer').disabled).toBe(false)
+
+  // Answering now sends the option the operator chose, not whichever option
+  // moved into its old place.
+  button(root, 'Answer').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(2)
+  })
+  const sent = vi.mocked(control.answerQuestion).mock.calls[1][0]
+  expect(sent.rev).toBe(3n)
+  expect(sent.key).toBe('alpha')
+  expect(sent.text).toBe('my comment')
+})
+
+it('keeps a removed option chosen and unavailable instead of picking another', async () => {
+  vi.mocked(control.answerQuestion).mockRejectedValue(
+    new ConnectError('question changed', Code.FailedPrecondition),
+  )
+  // The asker dropped the option the operator chose; the one that remains now
+  // sits where it used to.
+  vi.mocked(control.listQuestions).mockResolvedValue(
+    create(ListQuestionsResponseSchema, {
+      questions: [
+        question({
+          id: 'q_1',
+          rev: 3n,
+          seq: 9n,
+          options: [{ key: 'beta', label: 'Beta' }],
+        }),
+      ],
+      nextPageToken: '',
+    }),
+  )
+  openQuestions.set(
+    'q_1',
+    question({
+      id: 'q_1',
+      rev: 2n,
+      options: [
+        { key: 'alpha', label: 'Alpha' },
+        { key: 'beta', label: 'Beta' },
+      ],
+    }),
+  )
+  const root = render()
+
+  chooseOption(root, 1)
+  type(root, 'Comment on option 1', 'my comment')
+  type(root, 'Other answer', 'my own words')
+  type(root, 'Reply', 'my reply')
+  // Typing Other selects it, so choose the option again before answering.
+  chooseOption(root, 1)
+  button(root, 'Answer').click()
+
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('question changed (rev 2 → 3)')
+  })
+  // Nothing is silently selected, Answer is disabled, and the operator is told
+  // to choose again.
+  expect(root.querySelector('input[type="radio"]:checked')).toBeNull()
+  expect(button(root, 'Answer').disabled).toBe(true)
+  expect(root.textContent).toContain('The option you chose is not in this revision')
+  // Every word the operator typed survives the swap.
+  expect(field(root, 'Other answer').value).toBe('my own words')
+  expect(field(root, 'Reply').value).toBe('my reply')
+  expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+})
+
 it('sends a reply on Enter and leaves the question open', async () => {
   vi.mocked(control.replyQuestion).mockResolvedValue(
     create(ReplyQuestionResponseSchema, { question: question({ id: 'q_1', rev: 3n, seq: 9n }) }),
@@ -371,6 +488,30 @@ it('dismisses from the secondary menu without a confirmation', async () => {
   expect(vi.mocked(control.withdrawQuestion).mock.calls[0][0].expectRev).toBe(2n)
   expect(root.querySelector('.modal')).toBeNull()
   expect(root.textContent).not.toContain('Withdraw')
+})
+
+it('ignores digits while the actions menu is open and closes it on action', async () => {
+  vi.mocked(control.withdrawQuestion).mockResolvedValue(
+    create(WithdrawQuestionResponseSchema, { question: question({ id: 'q_1', rev: 3n }) }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, options: [{ key: 'keep', label: 'Keep it' }] }))
+  const root = render()
+
+  const menu = root.querySelector<HTMLDetailsElement>('details.dropdown')!
+  expect(menu).not.toBeNull()
+
+  // A digit behind an open menu belongs to the menu, not to the answer.
+  menu.open = true
+  flushSync()
+  press(document.body, '1')
+  expect(vi.mocked(control.answerQuestion)).not.toHaveBeenCalled()
+
+  // The menu's own action closes it instead of leaving it hanging.
+  button(root, 'Dismiss').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.withdrawQuestion)).toHaveBeenCalledTimes(1)
+  })
+  expect(menu.open).toBe(false)
 })
 
 it('answers with a digit and moves to the next question waiting on the operator', async () => {

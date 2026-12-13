@@ -32,11 +32,15 @@ import {
   answerPayload,
   answerQuestion,
   applyUpsert,
-  chooseNumber,
+  choiceNumber,
+  choiceUnavailable,
+  chooseKey,
+  chooseOther,
   digitShortcut,
   emptyQuestionDraft,
   groupByLedger,
   initialAnswerDraft,
+  initialChoice,
   initialNumber,
   mergeStaleDraft,
   nextOperatorQuestion,
@@ -57,6 +61,7 @@ import {
   stopQuestions,
   watchState,
   withdrawQuestion,
+  type AnswerDraft,
   type ControlClient,
   type QuestionDraft,
 } from './questions.svelte'
@@ -501,12 +506,23 @@ it('marks the recommended option and opens the form on it', () => {
   expect(optionRows(recommended).map((row) => row.recommended)).toEqual([false, true])
   expect(optionRows(recommended)[1].detail).toBe('the detail')
   expect(initialNumber(recommended)).toBe(2)
-  expect(initialAnswerDraft(recommended)).toEqual({ number: 2, comment: '', other: '' })
+  // The form opens on the recommended option held by its KEY, and the number is
+  // only the position it sits at.
+  expect(initialChoice(recommended)).toEqual({ kind: 'option', key: 'alpha' })
+  expect(initialAnswerDraft(recommended)).toEqual({
+    choice: { kind: 'option', key: 'alpha' },
+    comment: '',
+    other: '',
+  })
 
   // No recommendation: nothing is chosen, and Answer stays disabled until the
   // operator picks. No options at all: Other is the only row, so it is chosen.
   expect(initialNumber(question({ id: 'q_2', options: [{ key: 'a', label: 'A' }] }))).toBeNull()
+  expect(initialChoice(question({ id: 'q_2', options: [{ key: 'a', label: 'A' }] }))).toEqual({
+    kind: 'none',
+  })
   expect(initialNumber(question({ id: 'q_3', options: [] }))).toBe(OTHER_NUMBER)
+  expect(initialChoice(question({ id: 'q_3', options: [] }))).toEqual({ kind: 'other' })
 })
 
 it('sends the option key with an optional comment', () => {
@@ -519,15 +535,18 @@ it('sends the option key with an optional comment', () => {
   })
 
   // No comment: the key alone.
-  expect(answerPayload(q, { number: 1, comment: '', other: '' })).toEqual({ key: 'keep', text: '' })
+  expect(answerPayload(q, { choice: { kind: 'option', key: 'keep' }, comment: '', other: '' })).toEqual(
+    { key: 'keep', text: '' },
+  )
   // The comment rides along verbatim, whitespace and all.
-  expect(answerPayload(q, { number: 2, comment: '  if cheap  ', other: '' })).toEqual({
-    key: 'drop',
-    text: '  if cheap  ',
-  })
-  // Nothing chosen, or a number with no row: nothing to send.
-  expect(answerPayload(q, { number: null, comment: '', other: '' })).toBeNull()
-  expect(answerPayload(q, { number: 7, comment: '', other: '' })).toBeNull()
+  expect(
+    answerPayload(q, { choice: { kind: 'option', key: 'drop' }, comment: '  if cheap  ', other: '' }),
+  ).toEqual({ key: 'drop', text: '  if cheap  ' })
+  // Nothing chosen, or a key this revision does not offer: nothing to send.
+  expect(answerPayload(q, { choice: { kind: 'none' }, comment: '', other: '' })).toBeNull()
+  expect(
+    answerPayload(q, { choice: { kind: 'option', key: 'gone' }, comment: '', other: '' }),
+  ).toBeNull()
 })
 
 it('sends Other as the whole answer with no key', () => {
@@ -535,10 +554,9 @@ it('sends Other as the whole answer with no key', () => {
   const words = '\n  my own words\n\n  ```\n  code\n  ```\n'
 
   // Other's text IS the answer: no key, and any comment belongs to no option.
-  expect(answerPayload(q, { number: OTHER_NUMBER, comment: 'ignored', other: words })).toEqual({
-    key: '',
-    text: words,
-  })
+  expect(
+    answerPayload(q, { choice: { kind: 'other' }, comment: 'ignored', other: words }),
+  ).toEqual({ key: '', text: words })
 })
 
 it('refuses to send Other with no words', () => {
@@ -546,8 +564,10 @@ it('refuses to send Other with no words', () => {
 
   // Whitespace alone is no words; `trim()` decides emptiness only and never
   // rewrites the text that is sent.
-  expect(answerPayload(q, { number: OTHER_NUMBER, comment: '', other: ' \n\t ' })).toBeNull()
-  expect(answerPayload(q, { number: OTHER_NUMBER, comment: 'a comment', other: '' })).toBeNull()
+  expect(answerPayload(q, { choice: { kind: 'other' }, comment: '', other: ' \n\t ' })).toBeNull()
+  expect(
+    answerPayload(q, { choice: { kind: 'other' }, comment: 'a comment', other: '' }),
+  ).toBeNull()
   expect(shortcutPayload(q, OTHER_NUMBER)).toBeNull()
 })
 
@@ -701,29 +721,226 @@ it('maps each thread event to a chat row or a system line, in seq order', () => 
     // produced.
     [4n, 'system', 'agent updated the question (rev 3)'],
     [5n, 'system', 'you dismissed the question'],
+    // An answer with no text and no option named still says what happened.
     [6n, 'system', 'you answered the question'],
     [7n, 'system', 'agent withdrew the question'],
   ])
 })
 
+it('names the answer in the thread: the operator text, else the option label', () => {
+  const options = [
+    { key: 'keep', label: 'Keep it' },
+    { key: 'drop', label: 'Drop it' },
+  ]
+
+  // Other's words ride the event, so they are the answer's text.
+  const other = question({
+    id: 'q_1',
+    options,
+    events: [{ seq: 2n, kind: 'answer', authorKind: TURN_OPERATOR, text: 'my own words' }],
+  })
+  expect(threadRows(other).map((row) => row.text)).toEqual(['Answered: my own words'])
+
+  // An option plus a comment: the comment is the event's text, verbatim.
+  const commented = question({
+    id: 'q_1',
+    options,
+    events: [{ seq: 2n, kind: 'answer', authorKind: TURN_OPERATOR, text: '  if cheap  ' }],
+  })
+  commented.answerKey = 'drop'
+  expect(threadRows(commented).map((row) => row.text)).toEqual(['Answered: if cheap'])
+
+  // An option alone has no event text: the record's key is resolved to the
+  // option's label, never shown as a raw key.
+  const bare = question({
+    id: 'q_1',
+    options,
+    events: [{ seq: 2n, kind: 'answer', authorKind: TURN_OPERATOR }],
+  })
+  bare.answerKey = 'keep'
+  expect(threadRows(bare).map((row) => row.text)).toEqual(['Answered: Keep it'])
+
+  // A key the revision no longer names falls back to the key itself.
+  const stale = question({
+    id: 'q_1',
+    options,
+    events: [{ seq: 2n, kind: 'answer', authorKind: TURN_OPERATOR }],
+  })
+  stale.answerKey = 'gone'
+  expect(threadRows(stale).map((row) => row.text)).toEqual(['Answered: gone'])
+})
+
 it('keeps every draft when a stale refusal swaps in the current question', () => {
   const draft: QuestionDraft = {
-    answer: { number: 2, comment: 'keep me', other: 'and me' },
+    answer: { choice: { kind: 'option', key: 'keep' }, comment: 'keep me', other: 'and me' },
     reply: 'my reply',
   }
-  const current = question({ id: 'q_1', rev: 3n })
+  const current = question({
+    id: 'q_1',
+    rev: 3n,
+    options: [
+      { key: 'drop', label: 'Drop' },
+      { key: 'keep', label: 'Keep' },
+    ],
+  })
 
   const merged = mergeStaleDraft(draft, 2n, current)
 
-  // Nothing the operator typed is lost; only the notice moves.
+  // Nothing the operator typed is lost; only the notice moves. The choice is
+  // held by key, so it is the same option even though it now sits at 2.
   expect(merged.draft).toBe(draft)
-  expect(merged.draft.answer).toEqual({ number: 2, comment: 'keep me', other: 'and me' })
+  expect(merged.draft.answer).toEqual({
+    choice: { kind: 'option', key: 'keep' },
+    comment: 'keep me',
+    other: 'and me',
+  })
   expect(merged.draft.reply).toBe('my reply')
+  expect(choiceNumber(current, merged.draft.answer)).toBe(2)
+  expect(answerPayload(current, merged.draft.answer)).toEqual({ key: 'keep', text: 'keep me' })
   expect(merged.notice).toBe('question changed (rev 2 → 3)')
 
   // A refusal that did not move the revision (a group answer refused for
   // another question) names no revisions rather than inventing them.
   expect(staleNotice(2n, 2n)).toBe('question changed')
+})
+
+it('keeps the chosen option through a reordered stale revision', () => {
+  const before = question({
+    id: 'q_1',
+    rev: 1n,
+    options: [
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'beta', label: 'Beta' },
+      { key: 'gamma', label: 'Gamma' },
+    ],
+  })
+  const draft: QuestionDraft = {
+    answer: chooseKey(initialAnswerDraft(before), 'beta'),
+    reply: '',
+  }
+  expect(choiceNumber(before, draft.answer)).toBe(2)
+
+  // The asker reorders: beta is now last, and a display number would answer
+  // with gamma instead.
+  const after = question({
+    id: 'q_1',
+    rev: 2n,
+    options: [
+      { key: 'gamma', label: 'Gamma' },
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'beta', label: 'Beta' },
+    ],
+  })
+  const merged = mergeStaleDraft(draft, 1n, after)
+
+  expect(choiceNumber(after, merged.draft.answer)).toBe(3)
+  expect(choiceUnavailable(after, merged.draft.answer)).toBe(false)
+  expect(answerPayload(after, merged.draft.answer)).toEqual({ key: 'beta', text: '' })
+})
+
+it('keeps the chosen option through a stale revision that inserts one', () => {
+  const before = question({
+    id: 'q_1',
+    rev: 1n,
+    options: [
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'beta', label: 'Beta' },
+    ],
+  })
+  const draft: QuestionDraft = {
+    answer: chooseKey(initialAnswerDraft(before), 'beta'),
+    reply: '',
+  }
+
+  const after = question({
+    id: 'q_1',
+    rev: 2n,
+    options: [
+      { key: 'new', label: 'New' },
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'beta', label: 'Beta' },
+    ],
+  })
+  const merged = mergeStaleDraft(draft, 1n, after)
+
+  expect(choiceNumber(after, merged.draft.answer)).toBe(3)
+  expect(answerPayload(after, merged.draft.answer)).toEqual({ key: 'beta', text: '' })
+})
+
+it('keeps the chosen option through a stale revision that removes another one', () => {
+  const before = question({
+    id: 'q_1',
+    rev: 1n,
+    options: [
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'beta', label: 'Beta' },
+      { key: 'gamma', label: 'Gamma' },
+    ],
+  })
+  const draft: QuestionDraft = {
+    answer: chooseKey(initialAnswerDraft(before), 'gamma'),
+    reply: 'my reply',
+  }
+
+  const after = question({
+    id: 'q_1',
+    rev: 2n,
+    options: [
+      { key: 'beta', label: 'Beta' },
+      { key: 'gamma', label: 'Gamma' },
+    ],
+  })
+  const merged = mergeStaleDraft(draft, 1n, after)
+
+  expect(choiceNumber(after, merged.draft.answer)).toBe(2)
+  expect(answerPayload(after, merged.draft.answer)).toEqual({ key: 'gamma', text: '' })
+})
+
+it('keeps a removed option chosen and unavailable rather than selecting another', () => {
+  const before = question({
+    id: 'q_1',
+    rev: 1n,
+    options: [
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'beta', label: 'Beta' },
+      { key: 'gamma', label: 'Gamma' },
+    ],
+  })
+  const draft: QuestionDraft = {
+    answer: {
+      ...chooseKey(initialAnswerDraft(before), 'beta'),
+      comment: 'my comment',
+      other: 'my words',
+    },
+    reply: 'my reply',
+  }
+
+  // beta is gone; gamma now sits where beta used to. Nothing may be sent, and
+  // nothing may be silently re-pointed at gamma.
+  const after = question({
+    id: 'q_1',
+    rev: 2n,
+    options: [
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'gamma', label: 'Gamma' },
+    ],
+  })
+  const merged = mergeStaleDraft(draft, 1n, after)
+
+  expect(merged.draft.answer.choice).toEqual({ kind: 'option', key: 'beta' })
+  expect(choiceNumber(after, merged.draft.answer)).toBeNull()
+  expect(choiceUnavailable(after, merged.draft.answer)).toBe(true)
+  expect(answerPayload(after, merged.draft.answer)).toBeNull()
+  // Every word the operator typed survives the swap.
+  expect(merged.draft.answer.comment).toBe('my comment')
+  expect(merged.draft.answer.other).toBe('my words')
+  expect(merged.draft.reply).toBe('my reply')
+  // Other is still selectable, and still carries its own words as the answer.
+  expect(answerPayload(after, chooseOther(merged.draft.answer))).toEqual({
+    key: '',
+    text: 'my words',
+  })
+  expect(answerPayload(after, chooseOther({ ...merged.draft.answer, other: ' ' }))).toBeNull()
 })
 
 it('sends the answer at the revision on screen when it is pressed', async () => {
@@ -736,7 +953,11 @@ it('sends the answer at the revision on screen when it is pressed', async () => 
   fake.answerResult = question({ id: 'q_1', rev: 3n, seq: 9n, state: 'answered' })
   openQuestions.set('q_1', original)
 
-  const payload = answerPayload(original, { number: 1, comment: '  looks good  ', other: '' })
+  const payload = answerPayload(original, {
+    choice: { kind: 'option', key: 'a' },
+    comment: '  looks good  ',
+    other: '',
+  })
   await answerQuestion(original.id, original.rev, payload!)
 
   expect(fake.answerReqs[0].id).toBe('q_1')
@@ -766,19 +987,39 @@ it('sends the reply text byte for byte, newlines and indentation included', asyn
   expect(fake.replyReqs[0].text).toBe(words)
 })
 
-it('choosing a number keeps the typed comment and Other text', () => {
-  const draft = { number: 1, comment: 'my comment', other: 'my words' }
+it('choosing an option keeps the Other text and drops a comment typed for another one', () => {
+  const draft: AnswerDraft = {
+    choice: { kind: 'option', key: 'alpha' },
+    comment: 'my comment',
+    other: 'my words',
+  }
 
-  expect(chooseNumber(draft, 2)).toEqual({ number: 2, comment: 'my comment', other: 'my words' })
-  expect(chooseNumber(draft, OTHER_NUMBER).number).toBe(OTHER_NUMBER)
+  // A comment belongs to the option it was typed for: switching options drops
+  // it rather than sending option 2's words with option 3.
+  expect(chooseKey(draft, 'beta')).toEqual({
+    choice: { kind: 'option', key: 'beta' },
+    comment: '',
+    other: 'my words',
+  })
+  // Re-choosing the option already chosen changes nothing, comment included.
+  expect(chooseKey(draft, 'alpha')).toBe(draft)
+  // Other keeps its own words, which ARE the answer, and drops the comment.
+  expect(chooseOther(draft)).toEqual({ choice: { kind: 'other' }, comment: '', other: 'my words' })
+  expect(chooseOther({ ...draft, choice: { kind: 'other' } })).toEqual({
+    choice: { kind: 'other' },
+    comment: 'my comment',
+    other: 'my words',
+  })
 })
 
 it('starts a question with empty drafts', () => {
   expect(emptyQuestionDraft(undefined)).toEqual({
-    answer: { number: null, comment: '', other: '' },
+    answer: { choice: { kind: 'none' }, comment: '', other: '' },
     reply: '',
   })
-  expect(emptyQuestionDraft(question({ id: 'q_1', options: [] })).answer.number).toBe(OTHER_NUMBER)
+  expect(emptyQuestionDraft(question({ id: 'q_1', options: [] })).answer.choice).toEqual({
+    kind: 'other',
+  })
 })
 
 it('sends exactly the previewed group list, even after a later revision push', async () => {

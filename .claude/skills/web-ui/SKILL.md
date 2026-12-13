@@ -75,26 +75,38 @@ Same discipline as CLAUDE.md: rule + where it's enforced, no incident narration.
   order, shows every `detail` expanded and marks the recommended one with its
   `reason`; the last row is always `0. Other`, whose text IS the answer (sent as
   `AnswerQuestion{text}` with no key) and which is never sendable while blank.
-  The agent's key goes on the wire and is never displayed. The conversation is
+  The agent's key goes on the wire and is never displayed: the draft holds the
+  choice BY KEY (`AnswerChoice`, `chooseKey`/`chooseOther`) and the `1..n`
+  number is derived from the current revision (`choiceNumber`), so a reordered
+  option list moves the selection with its option. A comment belongs to the
+  option it was typed for, so choosing another row drops it. The conversation is
   always beside (wide) or under (narrow) the question, built from `events` as
   chat rows (operator one side, asker the other) with edits, answers and
-  withdrawals as centred system lines; its composer sends on Enter and inserts
-  a newline on Shift+Enter, and a reply never closes the question. Dismiss is
-  the operator's label for the `WithdrawQuestion` RPC and sits in a secondary
-  menu. Digits `1`-`9` answer the selected question with that option and move
-  to the next open operator-turn question in list order, `0` selects Other and
-  focuses its textarea, and the walk ends on the list; digits are inert while a
-  text field has focus. The decisions are pure functions in
-  `questions.svelte.ts` (`optionRows`/`initialNumber` for numbering,
+  withdrawals as centred system lines; an answer line names what was answered
+  (`Answered: <answer text, else the option label>`, falling back to the key),
+  its composer sends on Enter and inserts a newline on Shift+Enter, and a reply
+  never closes the question. Dismiss is the operator's label for the
+  `WithdrawQuestion` RPC and sits in a secondary menu, which closes when an
+  action is taken. Digits `1`-`9` answer the selected question with that option
+  and move to the next open operator-turn question in list order, `0` selects
+  Other and focuses its textarea, and the walk ends on the list; digits are
+  inert while a text field has focus or the secondary menu is open. The
+  decisions are pure functions in `questions.svelte.ts`
+  (`optionRows`/`initialChoice`/`choiceNumber` for numbering,
   `answerPayload`/`shortcutPayload` for the wire payload, `nextOperatorQuestion`
   for the walk, `threadRows`/`eventRow` for the conversation,
   `mergeStaleDraft`/`staleNotice` for a refusal, `digitShortcut` for the guard),
   pinned by `questions.test.ts` and `Questions.test.ts`.
 - **A stale answer or reply is refused, not retried.** A `FailedPrecondition` is
   "the question changed": the current question is re-listed and swapped in, the
-  selection, comment, Other text and reply draft are all kept
+  chosen option, comment, Other text and reply draft are all kept
   (`mergeStaleDraft`), the notice names both revisions (`question changed (rev N
-  → M)`), and exactly one call was made. A reply is never offered for an
+  → M)`), and exactly one call was made. Because the choice is held by key, a
+  revision that reorders, inserts or removes options keeps the same option
+  chosen at whatever number it now sits at; an option the revision DROPPED stays
+  chosen and unavailable (`choiceUnavailable`) rather than silently becoming
+  whichever option now occupies the old position: Answer is disabled and the
+  operator is told to choose again. A reply is never offered for an
   asker-closed question; an answer still is. Answer and reply text are the
   operator's bytes VERBATIM (`answer_text` is stored as written, design §3), so
   `answerPayload` and `sendReply` never trim: `trim()` decides emptiness only,
