@@ -88,6 +88,7 @@ Two focus targets — the input box and the agent rail — toggled with `⇥`.
 | `^Y` | Toggle image thumbnails (Kitty-graphics terminals only) |
 | `^T` | Cycle the transcript's timing: periodic dividers and turn durations (default), a time on every message, none (see below) |
 | `^Z` | Open the memory tree browser |
+| `^Q` | Open the questions your agents have asked you: reply, answer, withdraw, or accept a group's recommendations (see below) |
 | `^C`/`^D` | Quit — asks first; the question stays until you answer (the same key or `y` confirms, any other key cancels). Children keep running; reattach any time |
 
 **Input pane**
@@ -111,8 +112,8 @@ status can turn it into a queued message instead. `⌥⏎` sends a `PROMPT`, whi
 is queueing and nothing else. Neither queue key is portable: `⌥⏎` queues where
 the terminal sends Option as Meta or speaks the Kitty keyboard protocol
 (otherwise it is a bare `⏎` and sends), and `⌃⏎` needs that protocol. That is
-accepted because the distinction only exists for a fundi child mid-turn, and
-`^Q` is left free for the questions overlay.
+accepted because the distinction only exists for a fundi child mid-turn. `^Q`
+is the questions overlay, which is why the queue key moved off it.
 
 The distinction is real for a **fundi** child mid-turn, and only there. A
 `claude` child's prompt and steer both encode to the same stdin user message
@@ -402,6 +403,38 @@ for the entire subtree, not just loaded or filtered matches. The owner root
 is not deletable. If the count changed, nothing is deleted. The browser shows the
 current count and waits for a new `y`, even if the new count is zero. The count
 is not a snapshot of which memories are in the subtree.
+
+## Answering questions
+
+Press `^Q` to open the questions an agent has asked you. The left column lists
+the open ones grouped by ledger, oldest first, each marked `operator`, `asker`
+or `asker closed`; the right column shows the selected question whole: its
+title, its body rendered as markdown, its options with their keys, the
+recommendation and the asker's reason, and the thread in seq order. The status
+line carries a count of the questions that are yours to answer, and hides at
+zero.
+
+The record you see is always the latest one the daemon pushed. An answer binds
+to the revision you opened it on, so a change that lands while you are typing
+is applied to the view and never to the payload: if the daemon refuses the
+answer because the question changed, the draft is kept and the overlay says
+"this question changed; read it again". Nothing is retried for you.
+
+| Key | Action |
+|---|---|
+| `↑` / `↓`, `k` / `j` | Move the selection |
+| `⏎` | Show or hide each option's detail |
+| `r` | Reply. Typing, so the shortcuts below are inactive until it ends; `⏎` sends, `esc` cancels and keeps the draft. Not offered when the asker has closed: a reply would be delivered to nobody |
+| `a` | Answer. With options, pick a key (its letter, or `↑`/`↓` then `⏎`) then optional text; without options, type the text. `⏎` shows the frozen payload, `y` sends it |
+| `w` | Withdraw the selected question; `y` confirms |
+| `A` | Accept the recommended option for every open operator-turn question in the selected question's group that has one. It previews the exact list of ids, revisions and recommended options, and `y` sends exactly that |
+| `h` | Toggle the answered history (`ListQuestions state=answered`), which pages as you reach the bottom |
+| `PgUp` / `PgDn`, `home` / `end` | Scroll the record |
+| `esc`, `^Q`, `^C` / `^D` | Close the overlay (esc cancels the draft you are in, keeping what you typed) |
+
+A model switch closes the source child, so the create form asks first when that
+child still has open questions: answering them afterwards is possible, but
+nothing you send reaches a closed asker.
 
 ## Secret definitions
 

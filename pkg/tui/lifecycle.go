@@ -977,6 +977,90 @@ func (c *Cockpit) answerEndAsk(key string) tea.Cmd {
 // cancels it.
 const compactAskKey = "y"
 
+// questionsSwitchAsk is the question a model SWITCH poses when the child it is
+// about to close has open questions. A switch closes the source, which makes
+// its open questions unanswerable-to-anybody: the record keeps the decision,
+// but nothing is delivered to the asker. It is raised BY the form, like
+// compactAsk, so the form stays open behind the notice and a cancel leaves
+// every field as the operator set it.
+type questionsSwitchAsk struct {
+	source string
+	name   string
+	count  int
+	params spawnParams
+}
+
+// questionsSwitchAskPrompt words the question. The count is named because the
+// operator is deciding whether the questions still matter, and "some" is not
+// a number they can weigh.
+func questionsSwitchAskPrompt(ask *questionsSwitchAsk) string {
+	noun := "questions"
+	if ask.count == 1 {
+		noun = "question"
+	}
+	return ask.name + " has " + strconv.Itoa(ask.count) + " open " + noun +
+		"; a switch closes it and nothing you answer reaches the asker; " +
+		compactAskKey + " = switch anyway, any other key cancels"
+}
+
+// answerQuestionsSwitchAsk consumes the key that answers the pending
+// questionsSwitchAsk. A cancel drops the question and nothing else: the form is
+// still open with every field the user set.
+func (c *Cockpit) answerQuestionsSwitchAsk(keyPress string) tea.Cmd {
+	ask := c.questionsAsk
+	c.questionsAsk = nil
+	if keyPress != compactAskKey {
+		c.setNotice("cancelled: nothing was created")
+		return nil
+	}
+	return c.submitSpawn(ask.params)
+}
+
+// openQuestionsFor counts the open questions a child asked. A switch closes
+// that child, so anything still open would be answered into a dead asker.
+func (c *Cockpit) openQuestionsFor(childID string) int {
+	if childID == "" {
+		return 0
+	}
+	n := 0
+	for _, q := range c.questionView.open {
+		if q.GetAskedBy() == childID {
+			n++
+		}
+	}
+	return n
+}
+
+// submitSpawn is the tail of the create form's submit: the questions that must
+// be answered first, then the spawn itself. It is a function rather than
+// inline so the switch warning's affirmative runs exactly what ⏎ would have.
+func (c *Cockpit) submitSpawn(p spawnParams) tea.Cmd {
+	f := c.form
+	if f == nil {
+		return nil
+	}
+	// An oversized fork is a question, not a refusal: the history can be
+	// compacted first, on the source's own model, and the fork made from the
+	// result. Asked AFTER the executor resolution because that step can open
+	// the executor picker and return, and a compact question raised before it
+	// would be answered into a form that still has no machine chosen.
+	if ask := c.compactAskFor(p); ask != nil {
+		c.compactAsk = ask
+		c.notice = ""
+		return nil
+	}
+	f.busy, f.err = true, ""
+	// Keep exactly what went on the wire: applySpawned records the kind and
+	// budget from this, not from fields the user could edit mid-flight.
+	f.submitted, f.hasSubmitted = p, true
+	if p.switchSource != "" {
+		// A model SWITCH: spawn the fork, then the follow-up closes the source
+		// and renames this child into its place.
+		return c.switchSpawnCmd(p)
+	}
+	return c.spawnCmd(p)
+}
+
 // compactAskPrompt words the question for ask. Both numbers are named because
 // the question is how much does not fit, and the source's model is named
 // because that is where the compaction's spend lands — the intermediate child
@@ -1000,7 +1084,7 @@ func (c *Cockpit) answerCompactAsk(key string) tea.Cmd {
 	ask := c.compactAsk
 	c.compactAsk = nil
 	if key != compactAskKey {
-		c.setNotice("cancelled — nothing was created")
+		c.setNotice("cancelled: nothing was created")
 		return nil
 	}
 	// The form stays up until the outcome lands (applySpawned closes it), and

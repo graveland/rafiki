@@ -586,6 +586,11 @@ func TestQueueKeyFromRawTerminalBytes(t *testing.T) {
 	}
 
 	ck.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, sendRaw("\x1b\r").GetMode(), "ESC CR is ⌥⏎ and queues")
+	// The Kitty keyboard protocol reports the Alt modifier ON the return key
+	// rather than as an ESC prefix, so the same key arrives as CSI-u. Both
+	// spellings must reach the Queue binding: a terminal that speaks the
+	// protocol never sends ESC CR.
+	ck.Eq(rafikiv1.SendMode_SEND_MODE_PROMPT, sendRaw("\x1b[13;3u").GetMode(), "the Kitty encoding of ⌥⏎ queues")
 	ck.Eq(rafikiv1.SendMode_SEND_MODE_STEER, sendRaw("\r").GetMode(), "a bare CR is ⏎ and sends")
 	// ESC CR is what a terminal sends for ⌥⏎, so the decoded key must be the
 	// one Queue names: a binding spelled differently would leave the bytes
@@ -594,8 +599,8 @@ func TestQueueKeyFromRawTerminalBytes(t *testing.T) {
 	defer c.shutdown()
 	ck.True(key.Matches(decodeKey(t, "\x1b\r"), c.keys.Queue), "the decoded ⌥⏎ does not match the Queue binding")
 
-	// ^Q is unbound: it is the questions overlay's key, and nothing may
-	// swallow it first.
+	// ^Q is the questions overlay's key, not a queue key: it opens the
+	// overlay and sends nothing.
 	client := &sendClient{}
 	c.client = client
 	c.ta.SetValue("hello")
@@ -606,6 +611,7 @@ func TestQueueKeyFromRawTerminalBytes(t *testing.T) {
 		cmd()
 	}
 	ck.Len(client.sent, 0, "ctrl+q sent something")
+	ck.NotNil(c.questions, "ctrl+q opens the questions overlay")
 }
 
 // A slash command is a command to the daemon, not a message to the agent, and

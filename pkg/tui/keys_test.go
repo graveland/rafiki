@@ -61,6 +61,7 @@ func TestDefaultKeyMapBindsWhatTheFooterClaims(t *testing.T) {
 		{"help", "ctrl+g", k.Help},
 		{"send", "enter", k.Send},
 		{"queue", "alt+enter", k.Queue},
+		{"questions", "ctrl+q", k.QuestionsToggle},
 		{"abort", "ctrl+x", k.Abort},
 		{"markRead", "a", k.MarkRead},
 		{"markAllRead", "A", k.MarkAllRead},
@@ -79,24 +80,46 @@ func TestDefaultKeyMapBindsWhatTheFooterClaims(t *testing.T) {
 	}
 }
 
-// TestKeysLeaveCtrlQUnbound pins that no keymap the cockpit reads claims
-// ctrl+q. Queue moved to ⌥⏎ so the questions overlay can take the mnemonic
-// chord; a leftover binding would swallow the key before the overlay sees it (a
-// cockpit global) or make it a key you cannot type in the prompt (the input
-// textarea's own keymap).
+// TestCtrlQBelongsToTheQuestionsOverlay pins the whole key's ownership: the
+// cockpit claims it exactly once, on the questions toggle, and nothing else
+// does. Queue moved to ⌥⏎ to free it, so a leftover queue binding, or any other
+// global, would swallow the key before the overlay sees it.
 //
-// It walks every surface a keystroke can be claimed by before the overlay: the
-// cockpit keymap, the live input textarea's keymap (so a per-mode override is
-// caught too) and bubbles' default textarea keymap, which every other textarea
-// in this package installs. A future mode that grows its own binding struct is
-// not covered, so add it to this walk with the mode.
-func TestKeysLeaveCtrlQUnbound(t *testing.T) {
+// It walks every surface a keystroke can be claimed by: the cockpit keymap, the
+// live input textarea's keymap (so a per-mode override is caught too) and
+// bubbles' default textarea keymap, which every other textarea in this package
+// installs. A future mode that grows its own binding struct is not covered, so
+// add it to this walk with the mode.
+func TestCtrlQBelongsToTheQuestionsOverlay(t *testing.T) {
 	c := newTestCockpit("c_a")
+	ck := assert.NewCollecting(t)
+
+	k := defaultKeyMap()
+	ck.EqDeep([]string{"ctrl+q"}, k.QuestionsToggle.Keys(), "the questions overlay is ^Q")
+	for name, b := range map[string]key.Binding{
+		"Queue": k.Queue, "Send": k.Send, "Help": k.Help,
+		"TreeToggle": k.TreeToggle, "SearchToggle": k.SearchToggle,
+	} {
+		for _, s := range b.Keys() {
+			ck.NotEq("ctrl+q", s, "%s must not claim the questions key", name)
+		}
+	}
+	claims := 0
+	for i := 0; i < reflect.ValueOf(k).NumField(); i++ {
+		for _, s := range reflect.ValueOf(k).Field(i).Interface().(key.Binding).Keys() {
+			if s == "ctrl+q" {
+				claims++
+			}
+		}
+	}
+	ck.Eq(1, claims, "exactly one cockpit binding claims ctrl+q")
+
+	// A textarea that claimed it would make ^Q a character you cannot type in
+	// the prompt, and the cockpit global could not save it.
 	for _, surface := range []struct {
 		name string
 		v    reflect.Value
 	}{
-		{"cockpit keymap", reflect.ValueOf(defaultKeyMap())},
 		{"input textarea keymap", reflect.ValueOf(c.ta.KeyMap)},
 		{"default textarea keymap", reflect.ValueOf(textarea.DefaultKeyMap())},
 	} {
@@ -221,4 +244,5 @@ func TestTreeBrowserKeys(t *testing.T) {
 	ck.Eq(0, len(k.globalConflicts()), "global bindings do not steal textarea keys")
 	c := newTestCockpit("")
 	ck.StrContains(strings.Join(c.helpLines(120), "\n"), "Open the memory tree browser", "help advertises the browser")
+	ck.StrContains(strings.Join(c.helpLines(120), "\n"), "Open the questions", "help advertises the questions overlay")
 }

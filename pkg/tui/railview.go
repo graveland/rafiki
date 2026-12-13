@@ -13,6 +13,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/clientstate"
 	"go.graveland.dev/rafiki/pkg/costfmt"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tui/rail"
 )
 
@@ -64,6 +65,18 @@ func kidsTag(n rail.Node) string {
 		return ""
 	}
 	return " (" + strconv.Itoa(n.Kids) + ")"
+}
+
+// waitTag spells out a question wait. A rail row carries the machine state on
+// its glyph and no status word, and the glyph for waiting is shared with jobs,
+// schedules and children -- but "answer the agent" is a different action from
+// "wait for a job", and it is the one thing on the row the operator can act on
+// from the cockpit.
+func waitTag(n rail.Node) string {
+	if n.DisplayState != string(protocol.DisplayWaiting) || n.WaitingOn != string(protocol.WaitingOnQuestion) {
+		return ""
+	}
+	return " · waiting · question"
 }
 
 // renderRail draws the tree.
@@ -155,7 +168,7 @@ func renderRail(nodes []rail.Node, focused, selected string, width int, paneFocu
 		if n.Folded {
 			fold = "+ "
 		}
-		left := strings.Repeat("  ", n.Depth) + cursor + fold + rail.AnimatedGlyph(n, tick) + " " + nativeTag(n) + name + kindTag(n.Kind) + kidsTag(n) + badge
+		left := strings.Repeat("  ", n.Depth) + cursor + fold + rail.AnimatedGlyph(n, tick) + " " + nativeTag(n) + name + kindTag(n.Kind) + kidsTag(n) + waitTag(n) + badge
 		cost := fmtCost(n.TotalCost(), cur)
 		row := clip(left, width)
 		if cost != "" {

@@ -1181,26 +1181,21 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 		// dispatched: see spawnParams.home. It must not be resolved inside the
 		// tea.Cmd closure below, which runs off Update.
 		p = c.sealHome(p)
-		// An oversized fork is a question, not a refusal: the history can be
-		// compacted first, on the source's own model, and the fork made from
-		// the result. Asked AFTER the executor resolution because that step can
-		// open the executor picker and return — a compact question raised before
-		// it would be answered into a form that still has no machine chosen.
-		if ask := c.compactAskFor(p); ask != nil {
-			c.compactAsk = ask
+		// A switch CLOSES the source, so any question it still has open would
+		// be answered into a dead asker. Warn before anything is spent: this
+		// runs ahead of the compact question for that reason, and its
+		// affirmative re-enters the same tail, which may raise the compact
+		// question afterwards.
+		if n := c.openQuestionsFor(p.switchSource); n > 0 && !p.keepSource {
+			name := p.switchSource
+			if node, ok := c.rail.Get(p.switchSource); ok && node.Name != "" {
+				name = node.Name
+			}
+			c.questionsAsk = &questionsSwitchAsk{source: p.switchSource, name: name, count: n, params: p}
 			c.notice = ""
 			return c, nil
 		}
-		f.busy, f.err = true, ""
-		// Keep exactly what went on the wire: applySpawned records the kind and
-		// budget from this, not from fields the user could edit mid-flight.
-		f.submitted, f.hasSubmitted = p, true
-		if p.switchSource != "" {
-			// A model SWITCH: spawn the fork, then the follow-up closes the
-			// source and renames this child into its place.
-			return c, c.switchSpawnCmd(p)
-		}
-		return c, c.spawnCmd(p)
+		return c, c.submitSpawn(p)
 	}
 
 	before := f.inputs[fieldModel].Value()

@@ -25,6 +25,8 @@ var styleAskBanner = lipgloss.NewStyle().
 // swallowing keys.
 func (c *Cockpit) askPrompt() string {
 	switch {
+	case c.questionsAsk != nil:
+		return questionsSwitchAskPrompt(c.questionsAsk)
 	case c.compactAsk != nil:
 		return compactAskPrompt(c.compactAsk)
 	case c.endAsk != nil:

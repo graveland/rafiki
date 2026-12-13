@@ -247,3 +247,20 @@ func TestRailIndentsCursorAndReservesFoldSlot(t *testing.T) {
 		ck.EqDeep([]string{"    " + glyph + " parent", "      " + glyph + " leaf", "  ▶ " + fold + glyph + " branch (2)"}, rows, "folded=%t", folded)
 	}
 }
+
+// A child waiting on a question says so. The glyph for a wait is shared with
+// jobs, schedules and children, and the row carries no other state word, so
+// the one wait the operator can act on from the cockpit is spelled out.
+func TestRailRowShowsAQuestionWait(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	nodes := []rail.Node{
+		{ChildID: "c_1", Name: "scout", Status: "idle", DisplayState: "waiting", WaitingOn: "question"},
+		{ChildID: "c_2", Name: "worker", Status: "idle", DisplayState: "waiting", WaitingOn: "job"},
+		{ChildID: "c_3", Name: "idler", Status: "idle", DisplayState: "idle"},
+	}
+	out := ansi.Strip(renderRail(nodes, "", "", 80, false, nil, 0))
+	lines := strings.Split(out, "\n")
+	ck.StrContains(lines[0], "waiting · question", "the question wait is spelled out")
+	ck.NotStrContains(lines[1], "waiting · question", "a job wait is not a question wait")
+	ck.NotStrContains(lines[2], "waiting · question", "an idle row says nothing")
+}

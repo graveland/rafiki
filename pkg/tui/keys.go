@@ -62,6 +62,10 @@ type keyMap struct {
 	// never meet, the same coexistence ^R already has with the form.
 	SearchToggle key.Binding
 	TreeToggle   key.Binding
+	// QuestionsToggle opens the operator's question inbox. ^Q is the mnemonic
+	// ("questions") and it is free: not in textareaKeys, bound by nothing else
+	// in the cockpit, and freed by moving Queue to ⌥⏎.
+	QuestionsToggle key.Binding
 
 	// Input pane.
 	Send           key.Binding
@@ -162,6 +166,11 @@ func defaultKeyMap() keyMap {
 		// trade the grandfathered keys already made and not one to repeat.
 		SearchToggle: key.NewBinding(key.WithKeys("ctrl+s"), key.WithHelp("^S", "search")),
 		TreeToggle:   key.NewBinding(key.WithKeys("ctrl+z"), key.WithHelp("^Z", "memory")),
+		// ^Q for questions. Queue used to live here and moved to ⌥⏎ so the
+		// mnemonic chord could come back: the operator answers questions far
+		// more often than they queue, and Queue differs from ⏎ only for a fundi
+		// child mid-turn.
+		QuestionsToggle: key.NewBinding(key.WithKeys("ctrl+q"), key.WithHelp("^Q", "questions")),
 
 		// ⏎ is a STEER, always: the daemon injects it into a turn that is
 		// running and enqueues it as the next turn when none is
@@ -195,7 +204,8 @@ func defaultKeyMap() keyMap {
 		// queues where its terminal reports it; neither is portable, and that
 		// is accepted: Queue differs from ⏎ only for a fundi child mid-turn.
 		//
-		// ^Q is deliberately unbound here. It is the questions key.
+		// ^Q is not a queue key any more: it opens the questions overlay
+		// (QuestionsToggle), which is why Queue had to move here.
 		Queue: key.NewBinding(key.WithKeys("alt+enter", "ctrl+enter"), key.WithHelp("⌥⏎", "queue")),
 		// The textarea's own InsertNewline is bound to enter and ctrl+m --
 		// the SAME BYTE, and Send takes it -- so a send-on-⏎ input has no
@@ -368,10 +378,11 @@ func (k keyMap) globalConflicts() []string {
 		"HopPrev": k.HopPrev, "HopNext": k.HopNext,
 		"ToggleRail": k.ToggleRail, "Help": k.Help,
 		"ExpandArgs": k.ExpandArgs, "ToggleImages": k.ToggleImages,
-		"ToggleTime":   k.ToggleTime,
-		"SearchToggle": k.SearchToggle,
-		"TreeToggle":   k.TreeToggle,
-		"Redraw":       k.Redraw, "Abort": k.Abort,
+		"ToggleTime":      k.ToggleTime,
+		"SearchToggle":    k.SearchToggle,
+		"TreeToggle":      k.TreeToggle,
+		"QuestionsToggle": k.QuestionsToggle,
+		"Redraw":          k.Redraw, "Abort": k.Abort,
 	}
 	var out []string
 	for name, b := range globals {

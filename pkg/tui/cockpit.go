@@ -517,6 +517,13 @@ type Cockpit struct {
 	treeDraft   treeDraftState
 	treeBusy    bool
 
+	// questions is the ^Q overlay, nil while it is closed. questionView is the
+	// WatchQuestions feed's held state and lives as long as the cockpit: the
+	// status line counts open operator-turn questions with the overlay shut,
+	// and closing it must never cost the count.
+	questions    *questionsOverlay
+	questionView questionsView
+
 	// search is the conversation-search model (searchrail.go), and searchOpen
 	// says the rail column is showing it instead of the agent list. The agent
 	// rail's own state (cursor, folds, scroll) is never touched while search
@@ -644,6 +651,10 @@ type Cockpit struct {
 	// nil when none. It is raised BY the create form, so it outranks the form
 	// in handleKey rather than following it.
 	compactAsk *compactAsk
+	// questionsAsk is the "this switch closes a child with open questions"
+	// warning, raised by the create form and answered like compactAsk. Nil
+	// when none.
+	questionsAsk *questionsSwitchAsk
 
 	// currency is the display conversion loaded once at construction, the
 	// same way modelView is -- a `rafiki config set` takes effect on the
@@ -737,6 +748,7 @@ func NewCockpit(opts Options) *Cockpit {
 		showProfileBadge:         opts.ShowProfileBadge,
 		lastSecrets:              opts.LastSecrets,
 		historyInFlight:          make(map[string]bool),
+		questionView:             newQuestionsView(),
 		searchHistInFlight:       make(map[string]bool),
 		optimistic:               newOptimisticLedger(time.Now),
 		caps:                     newTermCaps(opts.Images, os.Getenv),
@@ -894,7 +906,7 @@ func (c *Cockpit) setAlert(s string) {
 
 // Init seeds the rail from ListChildren and starts the event pump.
 func (c *Cockpit) Init() tea.Cmd {
-	cmds := []tea.Cmd{c.seedCmd(), waitForRailEvent(c.railCh), waitForEvent(c.focusCh), tick(), textarea.Blink, c.fetchQuotaCmd(), quotaTick(), reseedTick()}
+	cmds := []tea.Cmd{c.seedCmd(), waitForRailEvent(c.railCh), waitForEvent(c.focusCh), tick(), textarea.Blink, c.fetchQuotaCmd(), quotaTick(), reseedTick(), c.openQuestionsWatch(0)}
 	// The capability queries must go out before anything is drawn, or the
 	// answers — and with them this session's images — are guesses. Raw: these
 	// are queries for the terminal, not cells for the grid.
@@ -1691,6 +1703,16 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case treeEditorResult:
 		return c, c.applyTreeEditor(msg)
 
+	case questionsWatchOpened:
+		return c, c.applyQuestionsWatchOpen(msg)
+	case questionsWatchEvent:
+		return c, c.applyQuestionsWatchEvent(msg)
+	case questionsHistoryMsg:
+		c.applyQuestionsHistory(msg)
+		return c, nil
+	case questionDoneMsg:
+		return c, c.applyQuestionDone(msg)
+
 	case tea.PasteMsg:
 		if cmd, owned := c.pasteToModal(msg.Content); owned {
 			return c, cmd
@@ -1903,6 +1925,11 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if c.tree != nil {
 		return c, c.handleTreeKey(msg)
 	}
+	// The questions overlay draws its own screen and owns every key while it
+	// is up, exactly like the memory browser.
+	if c.questions != nil {
+		return c, c.handleQuestionsKey(msg)
+	}
 	// The definitions pane draws its own screen and owns every key, the same
 	// way the memory browser does.
 	if c.secrets != nil {
@@ -1931,6 +1958,13 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	// question rather than edit the field that was last focused.
 	if c.compactAsk != nil {
 		return c, c.answerCompactAsk(msg.String())
+	}
+	// The switch warning is raised by the same form and outranks it for the
+	// same reason: a key the form saw first could never answer it. It comes
+	// before the compact question because it is asked before anything is spent
+	// on a compaction.
+	if c.questionsAsk != nil {
+		return c, c.answerQuestionsSwitchAsk(msg.String())
 	}
 	if c.form != nil {
 		return c.handleFormKey(msg, c.form.suggestWindow(c.bodyHeight(), c.query))
@@ -2231,6 +2265,11 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 	case key.Matches(msg, k.TreeToggle):
 		c.tree = newTreeBrowser()
 		return c, tea.Batch(c.treeReadCmd(c.tree.refresh()), c.openTreeWatch(0), c.refreshMemoryPending(false)), true
+	case key.Matches(msg, k.QuestionsToggle):
+		if c.questions != nil {
+			return c, c.closeQuestions(), true
+		}
+		return c, c.openQuestions(), true
 	case key.Matches(msg, k.SearchToggle):
 		// The rail column's second face. Pressed again (or esc, or ^R) while
 		// search is up, it hands the rail back to the agent list exactly as
@@ -3493,6 +3532,15 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return nil, false
 	}
 	switch {
+	case c.questions != nil:
+		if c.questions.step == questionsTyping {
+			var cmd tea.Cmd
+			c.questions.input, cmd = c.questions.input.Update(tea.PasteMsg{Content: content})
+			return cmd, true
+		}
+		return nil, true
+	case c.questionsAsk != nil:
+		return nil, true
 	case c.tree != nil:
 		if c.treePrompt != nil {
 			return c.treePrompt.update(tea.PasteMsg{Content: content}), true
@@ -4231,6 +4279,7 @@ func (c *Cockpit) shutdown() {
 		c.stopRail()
 		c.stopRail = nil
 	}
+	c.questionView.cancel()
 	// The optimistic overlay goes with the process: nothing will ever
 	// acknowledge a send this cockpit issued, and keeping it would only make
 	// an exit look like a partial one.
@@ -4400,6 +4449,20 @@ func (c *Cockpit) displayStatus() string {
 	// No readable row under the cursor (pre-seed, or the row just closed):
 	// the focused child's own status is the honest fallback.
 	return c.status
+}
+
+// questionStatus is the status line's question count, "" when none is the
+// operator's to answer. It counts what the WatchQuestions feed holds, so it is
+// right with the overlay shut and costs no round trip.
+func (c *Cockpit) questionStatus() string {
+	switch n := c.questionView.operatorCount(); n {
+	case 0:
+		return ""
+	case 1:
+		return "1 question · " + c.keys.QuestionsToggle.Help().Key
+	default:
+		return strconv.Itoa(n) + " questions · " + c.keys.QuestionsToggle.Help().Key
+	}
 }
 
 // workingLabel is the transcript tail spinner's text for a busy status.
@@ -4676,6 +4739,7 @@ func (c *Cockpit) footerHints() string {
 		c.keys.ToggleRail.Help().Key+" rail",
 		c.keys.SearchToggle.Help().Key+" search",
 		c.keys.TreeToggle.Help().Key+" memory",
+		c.keys.QuestionsToggle.Help().Key+" "+c.keys.QuestionsToggle.Help().Desc,
 		c.keys.Help.Help().Key+" help",
 		// The two expansion keys sit together: a collapsed injected message
 		// says "[+N lines]" and a folded tool call says "[omitted N lines]",
@@ -4734,6 +4798,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		// Keep detail and memory above the longer search entry on short screens.
 		entry{k.ExpandArgs, "Cycle the level of detail: collapsed, then tool-call arguments and results in full, then the notices the daemon and the agent's harness inject in full as well."},
 		entry{k.TreeToggle, "Open the memory tree browser. Browse paths, open memories, and edit or manage them; esc or ^Z goes back."},
+		entry{k.QuestionsToggle, "Open the questions an agent has asked you: reply, answer, withdraw, or accept a group's recommendations. esc or ^Q goes back."},
 		entry{k.SearchToggle, "Switch the rail between the agent list and the conversation search. Type to search; esc stops typing, then plain keys are row verbs (f forks the row's conversation) and / types again. Move as in the agent rail, ⏎ to switch to the conversation (a closed one opens read-only), tab to cycle the sort; esc or ^S again goes back."},
 		entry{k.Help, "Show or hide this page."},
 		entry{k.ToggleTime, "Cycle the timing shown in the transcript: a divider at least five minutes after the last divider plus each turn's duration, then a time on every message in place of the dividers, then none."},
@@ -4836,6 +4901,11 @@ func (c *Cockpit) View() tea.View {
 	}
 	if c.secrets != nil {
 		v := tea.NewView(c.secrets.view(max(1, c.width), max(1, c.height), c.secretDefsErr))
+		v.AltScreen = true
+		return v
+	}
+	if c.questions != nil {
+		v := tea.NewView(c.questionsViewText())
 		v.AltScreen = true
 		return v
 	}
@@ -4956,6 +5026,16 @@ func (c *Cockpit) View() tea.View {
 	statusLine := c.displayStatus()
 	if c.notice != "" {
 		statusLine = c.notice
+	}
+	// The question count rides on the status line whatever else it says: an
+	// open question is a decision the operator owes somebody, and a notice
+	// that hid it for six seconds would be a notice that lost the work.
+	if label := c.questionStatus(); label != "" {
+		if statusLine == "" {
+			statusLine = label
+		} else {
+			statusLine += "  " + label
+		}
 	}
 	id := c.agentIdentity()
 	if q := c.quotaReadout(); q != "" {
