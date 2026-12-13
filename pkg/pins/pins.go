@@ -26,24 +26,35 @@ const (
 )
 
 const (
-	MaxPins          = 32
+	MaxPins = 32
+	// MaxLaunches bounds stored memory copies; staging refuses at capacity
+	// rather than evicting any unresolved generation.
+	MaxLaunches      = 8
 	MaxRenderedBytes = 32 * 1024
 )
 
 var ErrNotFound = errors.New("pins: no such pin")
 
 type Pin struct {
-	ID, ChildID, OwnerUserID string
-	Source                   Source
-	Kind                     Kind
-	Body, Path, Why          string
-	CreatedAt                time.Time
+	ID          string    `json:"id"`
+	ChildID     string    `json:"child_id"`
+	OwnerUserID string    `json:"owner_user_id"`
+	Source      Source    `json:"source"`
+	Kind        Kind      `json:"kind"`
+	Body        string    `json:"body"`
+	Path        string    `json:"path"`
+	Why         string    `json:"why"`
+	CreatedAt   time.Time `json:"created_at"`
 }
 
 // Store persists pending pins and immutable launch artifacts. The caller owns
 // authorization; in particular CopyTo's resolver must use destination authority.
 type Store interface {
 	Add(ctx context.Context, p Pin, policy Policy) (Pin, error)
+	// AddAll admits one ordered spawn, preset, then fork batch. First exact
+	// text or path wins within its kind. Destination identity, source, IDs and
+	// ordering are assigned by the store; input rows are never modified.
+	AddAll(ctx context.Context, childID, owner string, ordered []Pin, policy Policy) ([]Pin, error)
 	Delete(ctx context.Context, childID, id string) error
 	List(ctx context.Context, childID string) ([]Pin, error)
 	// CopyTo copies the source child’s live pins as destination instructions.
@@ -51,7 +62,18 @@ type Store interface {
 	CopyTo(ctx context.Context, fromChildID, toChildID, owner string, policy Policy) (int, error)
 	// SaveLaunch stages exactly one immutable artifact before launch release.
 	// Retry a lost acknowledgement with the same bytes, not a fresh resolution.
-	SaveLaunch(ctx context.Context, childID, launchID string, snapshot Launch) error
+	SaveLaunch(ctx context.Context, childID, daemonID, launchID string, snapshot Launch) error
+	// ListLaunchIDs returns at most MaxLaunches IDs after the given exclusive
+	// cursor, without reading any snapshot bodies. IDs alone are not evidence.
+	ListLaunchIDs(ctx context.Context, childID, after string) ([]string, error)
+	// RetireLaunches removes only the named generations, all or none, under
+	// the lifecycle claim. The caller must prove EACH can no longer take
+	// effect, including on the relay. Never use age/order/absence as proof.
+	// A zero closedAt requires an open row and forbids retiring the confirmed
+	// ID. A nonzero closedAt requires that exact tombstone and positive stop
+	// reconciliation; it may clear the confirmed pointer for a named ID.
+	// Do not reuse retired IDs or retry their old stage requests.
+	RetireLaunches(ctx context.Context, childID, daemonID string, closedAt time.Time, ids []string) (int, error)
 	// LoadLaunch looks up only the witnessed runtime generation, never the newest intent.
 	LoadLaunch(ctx context.Context, childID, launchID string) (Snapshot, error)
 	// ActivateLaunch records a positively witnessed, staged generation. Pass

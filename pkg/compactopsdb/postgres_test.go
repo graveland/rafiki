@@ -361,3 +361,85 @@ func TestCompactOpAmbiguousCommitUsesOriginalBoundary(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx, `SELECT head_id::text FROM conversations.conversation WHERE id=$1`, convID).Scan(&head))
 	c.Eq(first.Nodes[1].ID, head)
 }
+
+func TestCompactOpConcurrentAdoptionFencesStaleWriters(t *testing.T) {
+	for _, action := range []string{"advance", "advance-tx", "cancel"} {
+		t.Run(action, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			pool, s, input := fixture(t)
+			op, err := s.Admit(ctx, input)
+			c.NoError(err)
+			adoption, err := pool.Begin(ctx)
+			c.NoError(err)
+			defer func() { _ = adoption.Rollback(ctx) }()
+			var blocker int
+			c.NoError(adoption.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&blocker))
+			next := uuid.NewString()
+			// Execute the adoption UPDATE but withhold its commit while the stale
+			// statement starts. A plain ownership read sees the previous daemon.
+			_, err = adoption.Exec(ctx, `UPDATE conversations.child SET daemon_id=$2,
+ labels=labels || jsonb_build_object('rafiki/daemon',$2::text),updated_at=now()
+ WHERE child_id=$1 AND closed_at IS NULL`, input.ChildID, next)
+			c.NoError(err)
+			type outcome struct {
+				err       error
+				cancelled bool
+			}
+			result := make(chan outcome, 1)
+			go func() {
+				switch action {
+				case "advance":
+					_, err := s.Advance(ctx, op.ID, input.DaemonID, compactops.PhaseAdmitted, compactops.PhaseDraining, compactops.Fields{})
+					result <- outcome{err: err}
+				case "advance-tx":
+					err := pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+						return compactopsdb.AdvanceTx(ctx, txExec{tx}, op.ID, input.DaemonID, compactops.PhaseAdmitted, compactops.PhaseDraining, compactops.Fields{UpdatedAt: &op.UpdatedAt})
+					})
+					result <- outcome{err: err}
+				case "cancel":
+					_, ok, err := s.CancelOpen(ctx, input.ChildID, input.DaemonID, "stale cancellation")
+					result <- outcome{err: err, cancelled: ok}
+				}
+			}()
+			// Observe an actual PostgreSQL row-lock wait, not a timing assumption.
+			tick := time.NewTicker(5 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				var blocked bool
+				c.NoError(pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+ AND query LIKE 'WITH owned_child AS MATERIALIZED (%' AND $1=ANY(pg_blocking_pids(pid)))`, blocker).Scan(&blocked))
+				if blocked {
+					break
+				}
+				select {
+				case got := <-result:
+					t.Fatalf("stale writer completed before adoption committed: %+v", got)
+				case <-ctx.Done():
+					t.Fatal("stale writer never waited for adoption")
+				case <-tick.C:
+				}
+			}
+			c.NoError(adoption.Commit(ctx))
+			select {
+			case got := <-result:
+				if action == "cancel" {
+					c.NoError(got.err)
+					c.False(got.cancelled)
+				} else {
+					c.True(errors.Is(got.err, compactops.ErrPhase), "%v", got.err)
+				}
+			case <-ctx.Done():
+				t.Fatal("stale writer did not complete")
+			}
+			still, ok, err := s.Open(ctx, input.ChildID)
+			c.NoError(err)
+			c.True(ok)
+			c.EqDeep(op, still)
+			_, ok, err = s.CancelOpen(ctx, input.ChildID, next, "new owner")
+			c.NoError(err)
+			c.True(ok)
+		})
+	}
+}

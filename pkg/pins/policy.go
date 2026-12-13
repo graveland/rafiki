@@ -9,13 +9,17 @@ import (
 )
 
 var (
-	ErrLimit          = errors.New("pins: pin count or rendered byte budget exceeded")
-	ErrSource         = errors.New("pins: invalid source")
-	ErrInvalid        = errors.New("pins: invalid pin")
-	ErrPolicy         = errors.New("pins: missing pin policy or unchecked snapshot")
-	ErrSecret         = errors.New("pins: secret value in pin")
-	ErrActiveConflict = errors.New("pins: launch activation lost ownership or generation CAS")
-	ErrLaunchConflict = errors.New("pins: launch ID already bound to a different snapshot")
+	ErrMemoryUnavailable = errors.New("pins: memory unavailable")
+	ErrLaunchLimit       = errors.New("pins: launch retention limit; reconcile outstanding generations")
+	ErrAdmissionConflict = errors.New("pins: live pins changed during admission; retry")
+	ErrSnapshot          = errors.New("pins: malformed or unsupported launch snapshot")
+	ErrLimit             = errors.New("pins: pin count or rendered byte budget exceeded")
+	ErrSource            = errors.New("pins: invalid source")
+	ErrInvalid           = errors.New("pins: invalid pin")
+	ErrPolicy            = errors.New("pins: missing pin policy or unchecked snapshot")
+	ErrSecret            = errors.New("pins: secret value in pin")
+	ErrActiveConflict    = errors.New("pins: launch activation lost ownership or generation CAS")
+	ErrLaunchConflict    = errors.New("pins: launch ID already bound to a different snapshot")
 )
 
 // Policy must be bound to the destination child's effective memory-read
@@ -31,17 +35,19 @@ type Policy struct {
 // RenderedPin is exactly what appeared in the launch, including substitutions.
 // Pin.Body is always empty; Text is the emitted body or diagnostic line.
 type RenderedPin struct {
-	Pin          Pin
-	Text, Marker string
+	Pin    Pin    `json:"pin"`
+	Text   string `json:"text"`
+	Marker string `json:"marker"`
 }
 
 // Snapshot holds an exact checked prompt section and its per-pin membership.
 // BuildLaunch creates a saveable Launch from checked bytes. An empty snapshot is
 // meaningful and distinct from a missing artifact.
 type Snapshot struct {
-	Operator, Agent string
-	Entries         []RenderedPin
-	OverBudget      []string
+	Operator   string        `json:"operator"`
+	Agent      string        `json:"agent"`
+	Entries    []RenderedPin `json:"entries"`
+	OverBudget []string      `json:"over_budget"`
 }
 
 func (s Snapshot) Section() string { return Join(s.Operator, s.Agent) }
@@ -92,16 +98,18 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 			return Snapshot{}, ErrSource
 		}
 		fresh := i >= len(current)
-		// Metadata is also persisted/displayed; never write or expose a secret in it.
-		for _, field := range []string{pin.ID, pin.Path, pin.Why} {
-			if !utf8.ValidString(field) {
-				return Snapshot{}, ErrInvalid
-			}
-			if err := p.Check(ctx, field); err != nil {
-				return Snapshot{}, err
-			}
-		}
 		r := Resolved{Pin: pin}
+		marked, err := p.checkFields(ctx, fresh, &r.Pin.ID, &r.Pin.Path, &r.Pin.Why)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if marked {
+			// Do not ask the resolver to read an already redacted path or include
+			// any of its diagnostic text in the stored artifact.
+			r.Marker = secretReason
+			resolved = append(resolved, r)
+			continue
+		}
 		switch pin.Kind {
 		case KindText:
 			if pin.Body == "" || pin.Path != "" {
@@ -119,6 +127,9 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 			if err != nil {
 				return Snapshot{}, err
 			}
+			if fresh && marker != "" {
+				return Snapshot{}, ErrMemoryUnavailable
+			}
 			r.Body, r.Marker = body, marker
 		default:
 			return Snapshot{}, ErrInvalid
@@ -130,16 +141,51 @@ func (p Policy) prepare(ctx context.Context, current, added []Pin, launch bool) 
 			if fresh || !errors.Is(err, ErrSecret) {
 				return Snapshot{}, err
 			}
-			r.Marker = "contains a secret value"
+			r.Marker = secretReason
 		}
 		if err := p.Check(ctx, r.Marker); err != nil {
-			return Snapshot{}, err
+			if fresh || !errors.Is(err, ErrSecret) {
+				return Snapshot{}, err
+			}
+			r.Marker = secretReason
 		}
 		resolved = append(resolved, r)
 	}
 	snap, err := render(resolved, launch)
 	if err != nil {
 		return Snapshot{}, err
+	}
+	return p.checkSection(ctx, snap)
+}
+
+const secretReason = "contains a secret value"
+
+func (p Policy) checkFields(ctx context.Context, fresh bool, fields ...*string) (marked bool, err error) {
+	for _, field := range fields {
+		if !utf8.ValidString(*field) {
+			return false, ErrInvalid
+		}
+		if err := p.Check(ctx, *field); err != nil {
+			if !errors.Is(err, ErrSecret) {
+				return false, err
+			}
+			if fresh {
+				return false, ErrSecret
+			}
+			*field = ""
+			marked = true
+		}
+	}
+	return marked, nil
+}
+
+func (p Policy) checkSection(ctx context.Context, snap Snapshot) (Snapshot, error) {
+	for _, entry := range snap.Entries {
+		if entry.Marker != "" {
+			if err := p.Check(ctx, entry.Marker); err != nil {
+				return Snapshot{}, err
+			}
+		}
 	}
 	section := snap.Section()
 	if len(section) > MaxRenderedBytes {

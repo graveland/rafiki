@@ -113,6 +113,9 @@ func block(heading string, bodies []string) string {
 }
 
 func marker(id, reason string) string {
+	if id == "" {
+		return "[pin: " + reason + "]"
+	}
 	singleLine := strings.NewReplacer("\r", `\r`, "\n", `\n`)
 	return "[pin " + singleLine.Replace(id) + ": " + singleLine.Replace(reason) + "]"
 }

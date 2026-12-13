@@ -53,6 +53,50 @@ func (s *Store) Add(ctx context.Context, p pins.Pin, policy pins.Policy) (pins.P
 	return p, nil
 }
 
+func (s *Store) AddAll(ctx context.Context, childID, owner string, ordered []pins.Pin, policy pins.Policy) ([]pins.Pin, error) {
+	if childID == "" {
+		return nil, pins.ErrInvalid
+	}
+	type key struct {
+		kind  pins.Kind
+		value string
+	}
+	seen := make(map[key]bool)
+	var added []pins.Pin
+	stamp := time.Now().UTC().Truncate(time.Microsecond)
+	for _, input := range ordered {
+		var k key
+		switch {
+		case input.Kind == pins.KindText && input.Body != "" && input.Path == "":
+			k = key{input.Kind, input.Body}
+		case input.Kind == pins.KindMemory && input.Path != "" && input.Body == "":
+			k = key{input.Kind, input.Path}
+		default:
+			return nil, pins.ErrInvalid
+		}
+		if seen[k] {
+			continue
+		}
+		if len(added) == pins.MaxPins {
+			return nil, pins.ErrLimit
+		}
+		seen[k] = true
+		id, err := newID()
+		if err != nil {
+			return nil, err
+		}
+		added = append(added, pins.Pin{ID: id, ChildID: childID, OwnerUserID: owner,
+			Source: pins.SourceOperator, Kind: input.Kind, Body: input.Body, Path: input.Path,
+			Why: input.Why, CreatedAt: stamp.Add(time.Duration(len(added)) * time.Microsecond)})
+	}
+	if len(added) != 0 {
+		if err := s.insert(ctx, childID, added, policy); err != nil {
+			return nil, err
+		}
+	}
+	return added, nil
+}
+
 // Writers share a transaction-scoped advisory lock even before the child row
 // exists (spawn/fork). Hash collisions only serialize unrelated children.
 func lockChild(ctx context.Context, tx pgx.Tx, childID string) error {
@@ -60,13 +104,15 @@ func lockChild(ctx context.Context, tx pgx.Tx, childID string) error {
 	return err
 }
 
+const admissionAttempts = 4
+
 var errChanged = errors.New("pinsdb: live pins changed during admission")
 
 func (s *Store) insert(ctx context.Context, childID string, added []pins.Pin, policy pins.Policy) error {
 	if childID == "" {
 		return pins.ErrInvalid
 	}
-	for {
+	for range admissionAttempts {
 		before, err := s.List(ctx, childID)
 		if err != nil {
 			return err
@@ -97,7 +143,7 @@ func (s *Store) insert(ctx context.Context, childID string, added []pins.Pin, po
 			}
 			return tx.SendBatch(ctx, batch).Close()
 		})
-		if err == errChanged {
+		if errors.Is(err, errChanged) {
 			continue
 		}
 		if err != nil {
@@ -105,6 +151,7 @@ func (s *Store) insert(ctx context.Context, childID string, added []pins.Pin, po
 		}
 		return nil
 	}
+	return pins.ErrAdmissionConflict
 }
 
 func (s *Store) Delete(ctx context.Context, childID, id string) error {
