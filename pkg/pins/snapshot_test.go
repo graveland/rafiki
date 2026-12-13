@@ -80,8 +80,8 @@ func TestPinHistoricalRecheck(t *testing.T) {
 		return nil
 	}
 	safe, err = policy.Recheck(ctx, before)
-	c.True(errors.Is(err, ErrSecret))
-	c.EqDeep(Snapshot{}, safe)
+	c.NoError(err)
+	c.EqDeep(Snapshot{Operator: withheldSection, Withheld: true}, safe)
 	outage := errors.New("check backend unavailable")
 	policy.Check = func(context.Context, string) error { return outage }
 	safe, err = policy.Recheck(ctx, before)
@@ -144,31 +144,43 @@ func TestPinRelaunchDemotesNotesThenOperatorMemory(t *testing.T) {
 func TestPinAdmissionReservesWorstCaseFramingAtMaxCount(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := t.Context()
-	grown := false
+	var diagnosticSize int
+	shortSecret := false
 	policy := Policy{
-		Check:             func(context.Context, string) error { return nil },
+		Check: func(_ context.Context, value string) error {
+			// Model a policy that flags a one-byte value; the production
+			// scrubber ignores forms shorter than eight bytes.
+			if shortSecret && value == "s" {
+				return ErrSecret
+			}
+			return nil
+		},
 		CheckMemoryAccess: func(context.Context) error { return nil },
 		ResolveMemory: func(_ context.Context, p Pin) (string, string, error) {
-			if grown {
+			if diagnosticSize != 0 {
+				size := 256
 				if p.ID == "unavailable" {
-					return "", strings.Repeat("[huge diagnostic]\n", MaxRenderedBytes), nil
+					size = diagnosticSize
 				}
-				return strings.Repeat("g", MaxRenderedBytes), "", nil
+				return "", strings.Repeat("d", size-len("[pin "+p.ID+": ]")), nil
 			}
 			return "x", "", nil
 		},
 	}
 	fixed := Pin{ID: "fixed", Kind: KindText, Source: SourceOperator}
+	short := Pin{ID: "short", Kind: KindText, Source: SourceOperator, Body: "s"}
 	mem := Pin{ID: "mem", Kind: KindMemory, Path: "path", Source: SourceOperator}
 	unavailable := mem
 	unavailable.ID = "unavailable"
-	current := []Pin{mem, unavailable}
+	current := []Pin{mem, unavailable, short}
 	note := Pin{Kind: KindText, Source: SourceAgent, Body: "n"}
-	floor := len(operatorHeading) + len(agentHeading) + len(separator)*(MaxPins+1) + 2*diagnosticBytes
-	for i := range MaxPins - 3 {
+	floor := len(operatorHeading) + len(agentHeading) + len(separator)*(MaxPins+1) + 2*256 + len(marker(short.ID, secretReason))
+	for i := range MaxPins - 4 {
 		note.ID = strings.Repeat("x", i) + "\r\n"
+		size := len(marker(note.ID, overBudgetReason))
+		note.Body = strings.Repeat("n", size)
 		current = append(current, note)
-		floor += len(marker(note.ID, overBudgetReason))
+		floor += size
 	}
 	fixed.Body = strings.Repeat("f", MaxRenderedBytes-floor)
 	c.NoError(policy.Admit(ctx, current, []AdmissionPin{{Pin: fixed, Origin: OriginSpawn}}))
@@ -176,14 +188,31 @@ func TestPinAdmissionReservesWorstCaseFramingAtMaxCount(t *testing.T) {
 	tooBig.Body += "f"
 	c.True(errors.Is(policy.Admit(ctx, current, []AdmissionPin{{Pin: tooBig, Origin: OriginSpawn}}), ErrLimit))
 	current = append(current, fixed)
-	grown = true
-	launch, err := policy.BuildLaunch(ctx, current)
-	c.NoError(err)
-	c.True(len(launch.Snapshot().Section()) <= MaxRenderedBytes)
-	c.True(strings.Contains(launch.Snapshot().Operator, fixed.Body))
-	c.True(strings.Contains(launch.Snapshot().Operator, unavailableReason))
-	c.Eq(MaxPins, len(launch.Snapshot().Entries))
-	_, err = policy.BuildLaunch(ctx, append(current, note))
+	// The notes are already as long as their demotions. Both exact-size
+	// diagnostics and the new secret marker consume the full reservation.
+	shortSecret = true
+	for _, size := range []int{256, 257, MaxRenderedBytes} {
+		diagnosticSize = size
+		launch, err := policy.BuildLaunch(ctx, current)
+		c.NoError(err)
+		snap := launch.Snapshot()
+		c.True(len(snap.Section()) <= MaxRenderedBytes)
+		c.True(strings.Contains(snap.Operator, fixed.Body))
+		c.True(strings.Contains(snap.Operator, marker(short.ID, secretReason)))
+		c.Eq(MaxPins, len(snap.Entries))
+		for _, e := range snap.Entries {
+			if e.Pin.ID != unavailable.ID {
+				continue
+			}
+			if size == 256 {
+				c.Eq(MaxRenderedBytes, len(snap.Section()))
+				c.Eq(256, len(e.Text))
+			} else {
+				c.Eq(unavailableReason, e.Marker)
+			}
+		}
+	}
+	_, err := policy.BuildLaunch(ctx, append(current, note))
 	c.True(errors.Is(err, ErrLimit), "out-of-contract legacy pin count")
 }
 

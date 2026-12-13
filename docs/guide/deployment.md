@@ -272,8 +272,16 @@ markers. A legacy development pin set admitted without that reserve can still
 fail to render if fixed text and mandatory markers cannot fit together (or if
 it already exceeds the pin count). Reconcile pending pins explicitly before
 relaunch in that case; fixed instructions are never truncated or silently
-removed. Reconciliation of pending pins does not prove a staged generation is
-unreachable or authorize deleting its launch snapshot.
+removed. Batch admission may demote oversized resolved memory to an over-budget
+marker; explicitly supplied spawn memory must still resolve. Reconciliation of
+pending pins does not prove a staged generation is unreachable or authorize
+deleting its launch snapshot.
+
+A newly secret value that spans the rendered pin section can cause that section
+to be replaced with a checked withheld marker. This is distinct from an empty
+launch. A child ID that now matches a secret is omitted from new pin snapshots
+but remains the internal routing key. Older snapshots are not rewritten;
+recheck them before display or re-delivery.
 
 ### Compacting stored request prefixes
 

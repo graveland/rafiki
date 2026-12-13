@@ -51,6 +51,8 @@ type Snapshot struct {
 	Agent      string        `json:"agent"`
 	Entries    []RenderedPin `json:"entries"`
 	OverBudget []string      `json:"over_budget"`
+	// Withheld means no individual pin was shown, not a confirmed empty set.
+	Withheld bool `json:"withheld,omitzero"`
 }
 
 func (s Snapshot) Section() string { return Join(s.Operator, s.Agent) }
@@ -59,6 +61,7 @@ func (s Snapshot) Section() string { return Join(s.Operator, s.Agent) }
 // Snapshot returns a copy so the caller cannot alter what was checked.
 type Launch struct {
 	snapshot Snapshot
+	childID  string // internal staging binding, never encoded or projected
 	checked  bool
 }
 
@@ -74,21 +77,37 @@ func (l Launch) Checked() bool { return l.checked }
 // BuildLaunch resolves each memory once and checks exactly the bytes returned
 // for launch. Admission guarantees the fallback fits for newly admitted sets.
 func (p Policy) BuildLaunch(ctx context.Context, current []Pin) (Launch, error) {
-	snap, err := p.prepare(ctx, current, nil, true)
+	var childID string
+	if len(current) != 0 {
+		childID = current[0].ChildID
+		for _, pin := range current[1:] {
+			if pin.ChildID != childID {
+				return Launch{}, ErrInvalid
+			}
+		}
+	}
+	snap, err := p.prepare(ctx, current, nil, true, true)
 	if err != nil {
 		return Launch{}, err
 	}
-	return Launch{snap, true}, nil
+	return Launch{snapshot: snap, childID: childID, checked: true}, nil
 }
 
-// Admit checks the full prospective section without budget demotion. Newly
-// written pins containing secrets are refused, not persisted as markers.
+// Admit checks the fallback reserve and the prospective render. A spawn batch
+// can demote; the individual pin tool may insist on the undemoted size.
+// Fresh secret input and a composed secret at admission are always refused.
 func (p Policy) Admit(ctx context.Context, current []Pin, added []AdmissionPin) error {
-	_, err := p.prepare(ctx, current, added, false)
+	demote := len(added) != 0
+	for _, a := range added {
+		if a.Origin == OriginPin {
+			demote = false
+		}
+	}
+	_, err := p.prepare(ctx, current, added, false, demote)
 	return err
 }
 
-func (p Policy) prepare(ctx context.Context, current []Pin, added []AdmissionPin, launch bool) (Snapshot, error) {
+func (p Policy) prepare(ctx context.Context, current []Pin, added []AdmissionPin, launch, demote bool) (Snapshot, error) {
 	if len(current)+len(added) > MaxPins {
 		return Snapshot{}, ErrLimit
 	}
@@ -120,11 +139,11 @@ func (p Policy) prepare(ctx context.Context, current []Pin, added []AdmissionPin
 				return Snapshot{}, err
 			}
 		}
-		// Child identity is structural and cannot be redacted in an artifact.
-		if _, err := p.checkFields(ctx, true, &pin.ChildID); err != nil {
+		r := Resolved{Pin: pin}
+		// Redact only the copy. Resolution and staging use the actual identity.
+		if _, err := p.checkFields(ctx, fresh, &r.Pin.ChildID); err != nil {
 			return Snapshot{}, err
 		}
-		r := Resolved{Pin: pin}
 		marked, err := p.checkFields(ctx, fresh, &r.Pin.ID, &r.Pin.Path, &r.Pin.Why, &r.Pin.OwnerUserID)
 		if err != nil {
 			return Snapshot{}, err
@@ -183,14 +202,15 @@ func (p Policy) prepare(ctx context.Context, current []Pin, added []AdmissionPin
 	if !launch && !fallbackFits(current, added) {
 		return Snapshot{}, ErrLimit
 	}
-	snap, err := render(resolved, launch)
+	snap, err := render(resolved, demote)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	return p.checkSection(ctx, snap)
+	return p.checkSection(ctx, snap, launch)
 }
 
 const (
+	withheldSection   = "[pin section withheld: contains a secret value]"
 	secretReason      = "contains a secret value"
 	unavailableReason = "memory unavailable"
 	// Maximum rendered resolver diagnostic, including escaped characters and
@@ -253,20 +273,30 @@ func (p Policy) checkFields(ctx context.Context, fresh bool, fields ...*string) 
 	return marked, nil
 }
 
-func (p Policy) checkSection(ctx context.Context, snap Snapshot) (Snapshot, error) {
-	for _, entry := range snap.Entries {
-		if entry.Marker != "" {
-			if err := p.Check(ctx, entry.Marker); err != nil {
-				return Snapshot{}, err
-			}
-		}
-	}
+func (p Policy) checkSection(ctx context.Context, snap Snapshot, allowWithhold bool) (Snapshot, error) {
 	section := snap.Section()
 	if len(section) > MaxRenderedBytes {
 		return Snapshot{}, ErrLimit
 	}
+	for _, entry := range snap.Entries {
+		if entry.Marker != "" {
+			if err := p.Check(ctx, entry.Marker); err != nil {
+				return p.sectionRefusal(ctx, err, allowWithhold)
+			}
+		}
+	}
 	if err := p.Check(ctx, section); err != nil {
-		return Snapshot{}, err
+		return p.sectionRefusal(ctx, err, allowWithhold)
 	}
 	return snap, nil
+}
+
+func (p Policy) sectionRefusal(ctx context.Context, err error, allowWithhold bool) (Snapshot, error) {
+	if !allowWithhold || !errors.Is(err, ErrSecret) {
+		return Snapshot{}, err
+	}
+	if err := p.Check(ctx, withheldSection); err != nil {
+		return Snapshot{}, err
+	}
+	return Snapshot{Operator: withheldSection, Withheld: true}, nil
 }

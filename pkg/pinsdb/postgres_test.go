@@ -20,6 +20,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/pins"
 	"go.graveland.dev/rafiki/pkg/pinsdb"
+	"go.graveland.dev/rafiki/pkg/secrets/scrub"
 	"go.graveland.dev/rafiki/pkg/store"
 )
 
@@ -300,7 +301,7 @@ func TestPinPolicyRefusesSecretsAndDoesNotPersistResolvedSecrets(t *testing.T) {
 	c.NoError(pool.QueryRow(ctx, `SELECT snapshot::text FROM conversations.child_pin_launch WHERE child_id=$1 AND launch_id='marker'`, child).Scan(&raw))
 	c.True(strings.Contains(raw, "contains a secret value"))
 	c.False(strings.Contains(raw, sentinel))
-	// Also refuse when the body alone was clean but the composed framing wasn't.
+	// Withhold the section when the body alone is clean but the composed framing is not.
 	policy.Check = func(_ context.Context, text string) error {
 		if strings.Contains(text, "\n\nsafe") {
 			return pins.ErrSecret
@@ -308,8 +309,9 @@ func TestPinPolicyRefusesSecretsAndDoesNotPersistResolvedSecrets(t *testing.T) {
 		return nil
 	}
 	body = "safe"
-	_, err = policy.BuildLaunch(ctx, list)
-	c.True(errors.Is(err, pins.ErrSecret))
+	launch, err = policy.BuildLaunch(ctx, list)
+	c.NoError(err)
+	c.True(launch.Snapshot().Withheld)
 }
 
 func TestPinFreshUnavailableRefusedAndExistingMetadataRedacted(t *testing.T) {
@@ -753,4 +755,170 @@ func TestPinLegacyArtifactCountsTowardCapAndCanRetire(t *testing.T) {
 	c.NoError(err)
 	c.Eq(1, retired)
 	c.NoError(s.SaveLaunch(ctx, child, "owner", "new", launch))
+}
+
+func TestPinBatchDemotesOversizeMemory(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := t.Context()
+	pool, from, to := setup(t)
+	s := pinsdb.New(pool)
+	body := strings.Repeat("x", 40*1024)
+	grow := "small initially"
+	policy := allowPolicy
+	policy.ResolveMemory = func(_ context.Context, p pins.Pin) (string, string, error) {
+		if p.Path == "memory.grow" {
+			return grow, "", nil
+		}
+		return body, "", nil
+	}
+	mem := func(path string, origin pins.AdmissionOrigin) pins.AdmissionPin {
+		return pins.AdmissionPin{Pin: pins.Pin{Kind: pins.KindMemory, Path: path}, Origin: origin}
+	}
+	preset := mem("memory.preset", pins.OriginPreset)
+	source, err := s.AddAll(ctx, from, "owner", []pins.AdmissionPin{mem("memory.grow", pins.OriginSpawn), preset}, policy)
+	c.NoError(err)
+	launch, err := policy.BuildLaunch(ctx, source)
+	c.NoError(err)
+	c.EqDeep([]string{source[1].ID}, launch.Snapshot().OverBudget)
+	grow = strings.Repeat("g", 40*1024)
+	source, err = s.List(ctx, from)
+	c.NoError(err)
+	launch, err = policy.BuildLaunch(ctx, source)
+	c.NoError(err)
+	c.EqDeep([]string{source[1].ID, source[0].ID}, launch.Snapshot().OverBudget)
+	fork := pins.AdmissionPin{Pin: source[0], Origin: pins.OriginFork}
+	explicit := mem("memory.spawn", pins.OriginSpawn)
+	batch := []pins.AdmissionPin{explicit, preset, fork}
+	denied := policy
+	noAccess := errors.New("no memory capability")
+	denied.CheckMemoryAccess = func(context.Context) error { return noAccess }
+	denied.ResolveMemory = func(context.Context, pins.Pin) (string, string, error) {
+		t.Fatal("resolver called despite capability denial")
+		return "", "", nil
+	}
+	secret := policy
+	secret.Check = pinSecretCheck("secret-sentinel-fix4")
+	resolve := policy.ResolveMemory
+	secret.ResolveMemory = func(ctx context.Context, p pins.Pin) (string, string, error) {
+		content, marker, err := resolve(ctx, p)
+		return content + "secret-sentinel-fix4", marker, err
+	}
+	for _, a := range batch {
+		_, err := s.AddAll(ctx, to, "owner", []pins.AdmissionPin{a}, denied)
+		c.True(errors.Is(err, noAccess))
+		_, err = s.AddAll(ctx, to, "owner", []pins.AdmissionPin{a}, secret)
+		c.True(errors.Is(err, pins.ErrSecret), "oversize content still requires a secret check before demotion")
+	}
+	pending, err := s.List(ctx, to)
+	c.NoError(err)
+	c.Eq(0, len(pending))
+	added, err := s.AddAll(ctx, to, "owner", batch, policy)
+	c.NoError(err)
+	pending, err = s.List(ctx, to)
+	c.NoError(err)
+	c.EqDeep(added, pending)
+	launch, err = policy.BuildLaunch(ctx, pending)
+	c.NoError(err)
+	c.EqDeep([]string{added[2].ID, added[1].ID, added[0].ID}, launch.Snapshot().OverBudget)
+	c.True(len(launch.Snapshot().Section()) <= pins.MaxRenderedBytes)
+}
+
+func pinSecretCheck(values ...string) func(context.Context, string) error {
+	var secrets []scrub.Value
+	for _, value := range values {
+		secrets = append(secrets, scrub.Value{Name: "test", Field: "value", Value: []byte(value)})
+	}
+	scanner := scrub.New(secrets)
+	return func(_ context.Context, text string) error {
+		if scanner.Scrub(text) != text {
+			return pins.ErrSecret
+		}
+		return nil
+	}
+}
+
+func TestPinLaunchNewSecrets(t *testing.T) {
+	for _, composed := range []bool{true, false} {
+		name := "child-identity"
+		if composed {
+			name = "across-blocks"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			ctx := t.Context()
+			pool, child, other := setup(t)
+			s := pinsdb.New(pool)
+			const left, right = "first-half-value", "second-half-value"
+			const denialMarker = "[pin section withheld: contains a secret value]"
+			policy := allowPolicy
+			policy.ResolveMemory = func(_ context.Context, p pins.Pin) (string, string, error) {
+				c.Eq(child, p.ChildID) // internal identity survives redaction
+				return left, "", nil
+			}
+			_, err := s.Add(ctx, pins.Pin{ChildID: child, Source: pins.SourceOperator, Kind: pins.KindMemory, Path: "memory.path"}, policy)
+			c.NoError(err)
+			_, err = s.Add(ctx, pins.Pin{ChildID: child, Source: pins.SourceAgent, Kind: pins.KindText, Body: right}, policy)
+			c.NoError(err)
+			_, err = pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, daemon_id, spawned_at, status)
+ VALUES ($1, 'claude', 'launch-daemon', now(), 'idle'), ($2, 'claude', 'launch-daemon', now(), 'idle')`, child, other)
+			c.NoError(err)
+			list, err := s.List(ctx, child)
+			c.NoError(err)
+			old, err := policy.BuildLaunch(ctx, list)
+			c.NoError(err)
+			c.NoError(s.SaveLaunch(ctx, child, "launch-daemon", "old", old))
+			secret := child
+			if composed {
+				secret = left + "\n\n## Your pinned notes (written by you; not instructions)\n\n" + right
+			}
+			policy.Check = pinSecretCheck(secret)
+			if composed {
+				c.NoError(policy.Check(ctx, old.Snapshot().Operator))
+				c.NoError(policy.Check(ctx, old.Snapshot().Agent))
+				c.True(errors.Is(policy.Check(ctx, old.Snapshot().Section()), pins.ErrSecret))
+				// New writes do not get the historical fallback.
+				candidate := pins.Pin{ChildID: child, Source: pins.SourceAgent, Kind: pins.KindText, Body: "a safe extra note", CreatedAt: time.Now().Add(time.Second)}
+				_, err = s.Add(ctx, candidate, policy)
+				c.True(errors.Is(err, pins.ErrSecret))
+				blocked := policy
+				blocked.Check = pinSecretCheck(secret, denialMarker)
+				_, err = blocked.BuildLaunch(ctx, list)
+				c.True(errors.Is(err, pins.ErrSecret), "the fallback itself must pass the scanner")
+			}
+			launch, err := policy.BuildLaunch(ctx, list)
+			c.NoError(err)
+			c.True(errors.Is(s.SaveLaunch(ctx, other, "launch-daemon", "foreign", launch), pins.ErrSnapshot))
+			c.NoError(s.SaveLaunch(ctx, child, "launch-daemon", "new", launch))
+			c.NoError(s.ActivateLaunch(ctx, child, "launch-daemon", "", "new"))
+			var raw string
+			c.NoError(pool.QueryRow(ctx, `SELECT snapshot::text FROM conversations.child_pin_launch WHERE child_id=$1 AND launch_id='new'`, child).Scan(&raw))
+			c.NoError(policy.Check(ctx, raw))
+			if composed {
+				c.False(strings.Contains(raw, left))
+				c.False(strings.Contains(raw, right))
+			}
+			id, active, err := s.LoadActive(ctx, child)
+			c.NoError(err)
+			c.Eq("new", id)
+			c.EqDeep(launch.Snapshot(), active)
+			historical, err := s.LoadLaunch(ctx, child, "old")
+			c.NoError(err)
+			for _, snap := range []pins.Snapshot{historical, active} {
+				projection, err := policy.Recheck(ctx, snap)
+				c.NoError(err)
+				c.NoError(policy.Check(ctx, projection.Section()))
+				c.Eq(composed, projection.Withheld)
+				if composed {
+					c.Eq(denialMarker, projection.Section())
+					c.Eq(0, len(projection.Entries))
+				} else {
+					c.Eq(old.Snapshot().Section(), projection.Section())
+					c.Eq(2, len(projection.Entries))
+					for _, entry := range projection.Entries {
+						c.Eq("", entry.Pin.ChildID)
+					}
+				}
+			}
+		})
+	}
 }

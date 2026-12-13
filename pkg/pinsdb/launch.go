@@ -30,7 +30,7 @@ func (s *Store) SaveLaunch(ctx context.Context, childID, daemonID, launchID stri
 	if childID == "" || daemonID == "" || launchID == "" {
 		return pins.ErrInvalid
 	}
-	raw, err := pins.EncodeLaunch(launch)
+	raw, err := pins.EncodeLaunchForChild(launch, childID)
 	if err != nil {
 		return err
 	}

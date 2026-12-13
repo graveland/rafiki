@@ -10,9 +10,14 @@ import (
 	"slices"
 )
 
-const snapshotVersion = 1
+const (
+	snapshotV1 = 1
+	// Special artifacts omit routing identity or describe withheld content.
+	// Their provenance comes from the child-scoped storage key, not JSON.
+	snapshotV2 = 2
+)
 
-type snapshotV1 struct {
+type snapshotWire struct {
 	Version int `json:"version"`
 	Snapshot
 }
@@ -22,18 +27,36 @@ func EncodeLaunch(launch Launch) ([]byte, error) {
 	if !launch.Checked() {
 		return nil, ErrPolicy
 	}
-	raw, err := json.Marshal(snapshotV1{snapshotVersion, launch.snapshot}, json.FormatNilSliceAsNull(true))
+	version := snapshotV1
+	if launch.snapshot.Withheld || (launch.childID != "" && len(launch.snapshot.Entries) > 0 && launch.snapshot.Entries[0].Pin.ChildID == "") {
+		version = snapshotV2
+	}
+	raw, err := json.Marshal(snapshotWire{version, launch.snapshot}, json.FormatNilSliceAsNull(true))
 	if err != nil {
 		return nil, ErrSnapshot
 	}
 	return raw, nil
 }
 
+// EncodeLaunchForChild verifies the internal binding even when the artifact
+// omits its child ID. A genuinely empty launch has no child-specific content.
+func EncodeLaunchForChild(launch Launch, childID string) ([]byte, error) {
+	if !launch.Checked() {
+		return nil, ErrPolicy
+	}
+	if childID == "" || (launch.childID != childID && (len(launch.snapshot.Entries) != 0 || launch.snapshot.Withheld)) {
+		return nil, ErrSnapshot
+	}
+	return EncodeLaunch(launch)
+}
+
 // DecodeSnapshot requires exactly the versioned shape, including empty fields.
+// For v2 pass only bytes read by exact child and launch key from the trusted
+// store. The omitted identity cannot be recovered or verified from JSON alone.
 // Do not return codec diagnostics: they may contain historical pin content.
 func DecodeSnapshot(raw []byte, childID string) (Snapshot, error) {
-	var v snapshotV1
-	if err := json.Unmarshal(raw, &v, json.RejectUnknownMembers(true)); err != nil || v.Version != snapshotVersion {
+	var v snapshotWire
+	if err := json.Unmarshal(raw, &v, json.RejectUnknownMembers(true)); err != nil || (v.Version != snapshotV1 && v.Version != snapshotV2) {
 		return Snapshot{}, ErrSnapshot
 	}
 	encoded, err := json.Marshal(v, json.FormatNilSliceAsNull(true))
@@ -48,10 +71,23 @@ func DecodeSnapshot(raw []byte, childID string) (Snapshot, error) {
 	if childID == "" || len(s.Entries) > MaxPins || len(s.Section()) > MaxRenderedBytes {
 		return Snapshot{}, ErrSnapshot
 	}
+	if s.Withheld {
+		if v.Version != snapshotV2 || s.Operator != withheldSection || s.Agent != "" || s.Entries != nil || s.OverBudget != nil {
+			return Snapshot{}, ErrSnapshot
+		}
+		return s, nil
+	}
+	entryChildID := childID
+	if v.Version == snapshotV2 {
+		if len(s.Entries) == 0 {
+			return Snapshot{}, ErrSnapshot
+		}
+		entryChildID = "" // Do not rehydrate from the routing key.
+	}
 	var op, notes, demotedOp, demotedNotes []string
 	seen := make(map[string]bool)
 	for _, e := range s.Entries {
-		if e.Pin.ChildID != childID || e.Pin.Body != "" || (e.Pin.ID == "" && e.Marker != secretReason) ||
+		if e.Pin.ChildID != entryChildID || e.Pin.Body != "" || (e.Pin.ID == "" && e.Marker != secretReason) ||
 			(e.Pin.Kind != KindText && e.Pin.Kind != KindMemory) || (e.Pin.Kind == KindText && e.Pin.Path != "") ||
 			(e.Pin.Kind == KindMemory && e.Pin.Path == "" && e.Marker != secretReason) ||
 			(e.Marker != "" && e.Text != marker(e.Pin.ID, e.Marker)) {
@@ -99,13 +135,20 @@ func (p Policy) Recheck(ctx context.Context, historical Snapshot) (Snapshot, err
 	if p.Check == nil {
 		return Snapshot{}, ErrPolicy
 	}
+	if historical.Withheld {
+		// It is impossible to reconstruct omitted membership from this launch.
+		return p.checkSection(ctx, Snapshot{Operator: withheldSection, Withheld: true}, false)
+	}
 	safe := Snapshot{Entries: slices.Clone(historical.Entries)}
 	retain := make(map[string]bool, len(historical.OverBudget))
 	var op, notes []string
 	for i := range safe.Entries {
 		e := &safe.Entries[i]
-		marked, err := p.checkFields(ctx, false, &e.Pin.ID, &e.Pin.Path, &e.Pin.Why, &e.Pin.ChildID, &e.Pin.OwnerUserID, &e.Text, &e.Marker)
+		marked, err := p.checkFields(ctx, false, &e.Pin.ID, &e.Pin.Path, &e.Pin.Why, &e.Pin.OwnerUserID, &e.Text, &e.Marker)
 		if err != nil {
+			return Snapshot{}, err
+		}
+		if _, err := p.checkFields(ctx, false, &e.Pin.ChildID); err != nil {
 			return Snapshot{}, err
 		}
 		e.Pin.Body = ""
@@ -131,5 +174,5 @@ func (p Policy) Recheck(ctx context.Context, historical Snapshot) (Snapshot, err
 		}
 	}
 	safe.Operator, safe.Agent = block(operatorHeading, op), block(agentHeading, notes)
-	return p.checkSection(ctx, safe)
+	return p.checkSection(ctx, safe, true)
 }
