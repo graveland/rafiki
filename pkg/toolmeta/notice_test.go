@@ -46,3 +46,51 @@ func TestNoticeRejectsOversizeWithoutConsumingOrClipping(t *testing.T) {
 		})
 	}
 }
+
+func TestPrepareNoticeCancellationReleasesClaim(t *testing.T) {
+	c := assert.NewAborting(t)
+	const body, notice = "original body", "queued notice"
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pending, claimed := true, false
+	tries, acks, releases := 0, 0, 0
+	source := func(claimCtx context.Context, _ int) (string, func(bool)) {
+		tries++
+		c.NoError(claimCtx.Err(), "do not claim with an already cancelled context")
+		if !pending || claimed {
+			return "", nil
+		}
+		claimed = true
+		if tries == 1 {
+			cancel() // The claim was acquired, but the caller cancelled during preparation.
+		}
+		return notice, func(delivered bool) {
+			claimed = false
+			if delivered {
+				acks++
+				pending = false
+			} else {
+				releases++
+			}
+		}
+	}
+	got, finish := PrepareNotice(ctx, body, source, nil)
+	c.Eq(body, got)
+	c.True(finish == nil)
+	c.Eq([3]int{1, 0, 1}, [3]int{tries, acks, releases})
+	got, finish = PrepareNotice(ctx, body, source, nil)
+	c.Eq(body, got)
+	c.True(finish == nil)
+	c.Eq([3]int{1, 0, 1}, [3]int{tries, acks, releases}, "an already cancelled context must not reserve again")
+
+	got, finish = PrepareNotice(context.Background(), body, source, nil)
+	c.Eq(body+"\n\n"+notice, got)
+	c.True(finish != nil)
+	finish(true)
+	finish(false)
+	finish(true)
+	c.Eq([3]int{2, 1, 1}, [3]int{tries, acks, releases}, "the retry can only be settled once")
+	got, finish = PrepareNotice(context.Background(), body, source, nil)
+	c.Eq(body, got)
+	c.True(finish == nil)
+}
