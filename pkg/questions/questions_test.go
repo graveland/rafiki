@@ -305,3 +305,18 @@ func TestLatestOperatorSeq(t *testing.T) {
 	c.Eq(int64(0), questions.LatestOperatorSeq(nil), "no events")
 	c.Eq(int64(0), questions.LatestOperatorSeq(events[:1]), "no operator events")
 }
+
+// A final question still reads TurnOperator because it is nobody's move, so the
+// waiting predicate has to read the state too. This is the predicate every
+// queue, badge and round check uses.
+func TestAwaitingOperatorReadsTheStateAsWellAsTheTurn(t *testing.T) {
+	c := assert.NewCollecting(t)
+	c.True(questions.Question{State: questions.StateOpen, Turn: questions.TurnOperator}.AwaitingOperator(),
+		"an open question on the operator's turn is waiting on the operator")
+	c.False(questions.Question{State: questions.StateOpen, Turn: questions.TurnAsker}.AwaitingOperator(),
+		"an open question on the asker's turn is not")
+	c.False(questions.Question{State: questions.StateAnswered, Turn: questions.TurnOperator}.AwaitingOperator(),
+		"an answered question reads TurnOperator but waits on nobody")
+	c.False(questions.Question{State: questions.StateWithdrawn, Turn: questions.TurnOperator}.AwaitingOperator(),
+		"a withdrawn question reads TurnOperator but waits on nobody")
+}

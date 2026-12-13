@@ -122,8 +122,9 @@ const (
 		"the operator's request for detail. rev is the rev you last saw. A reply bumps rev."
 
 	questionListDescription = "Your questions. Default: open ones. Filter by state (open, " +
-		"answered, withdrawn, all), turn (operator = waiting on the operator, asker = waiting " +
-		"on you), ledger, group_id, since."
+		"answered, withdrawn, all), turn (meaningful only for open questions: operator = " +
+		"waiting on the operator, asker = waiting on you; a final question reads operator " +
+		"because it is nobody's move), ledger, group_id, since."
 
 	questionGetDescription = "One question with its full thread and answer. This record is " +
 		"the authoritative decision: read it before acting on an answer whose detail is no " +

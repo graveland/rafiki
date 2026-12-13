@@ -41,8 +41,11 @@ func (s State) Valid() bool {
 	return false
 }
 
-// Turn is whose move it is. Operator means the question waits on the operator;
-// Asker means it waits on the agent that asked.
+// Turn is whose move it is, and it is meaningful only while the question is
+// open: Operator means the question waits on the operator, Asker means it waits
+// on the agent that asked. A final question reads TurnOperator because it is
+// nobody's move, which is why turn alone is not a waiting signal. Ask
+// [Question.AwaitingOperator] instead.
 type Turn string
 
 const (
@@ -149,6 +152,14 @@ type Question struct {
 // Open reports whether the question can still be edited, answered or
 // withdrawn.
 func (q Question) Open() bool { return q.State == StateOpen }
+
+// AwaitingOperator reports whether the question is the operator's to answer. It
+// is the ONE waiting predicate, and the one a queue, a badge or an
+// accept-the-round check reads: Turn alone is not a waiting signal, because a
+// final question still reads TurnOperator (see Turn).
+func (q Question) AwaitingOperator() bool {
+	return q.State == StateOpen && q.Turn == TurnOperator
+}
 
 // Option returns the option with key, if the question offers one.
 func (q Question) Option(key string) (Option, bool) {

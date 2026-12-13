@@ -9,7 +9,8 @@ package questions
 // TurnOperator otherwise (including when the thread has neither). An operator's
 // answer or withdrawal, and any reply on a final question, do not enter the
 // derivation; a final question has no turn, and TurnOperator is what an unused
-// turn reads as.
+// turn reads as. That is why a waiting check must ask
+// [Question.AwaitingOperator] and never the turn alone.
 //
 // Seq is unique within a question (it is the event table's primary key), so no
 // tie is possible.

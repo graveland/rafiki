@@ -27,6 +27,15 @@ export const TURN_OPERATOR = 'operator'
 export const TURN_ASKER = 'asker'
 
 /**
+ * Whether a question is the operator's to answer. Turn alone is not a waiting
+ * signal: a final question still carries TURN_OPERATOR, because it is nobody's
+ * move, so every queue, badge and round check goes through here.
+ */
+export function isAwaitingOperator(question: Question): boolean {
+  return question.state === STATE_OPEN && question.turn === TURN_OPERATOR
+}
+
+/**
  * The tab's open-question view, one per browser tab. It is a SvelteMap so a
  * component that reads it in a `$derived` re-renders on every applied change.
  */
@@ -382,7 +391,7 @@ export function sortQuestions(questions: Question[]): Question[] {
 export function operatorTurnQuestions(view: Iterable<Question> = openQuestions.values()): Question[] {
   const rows: Question[] = []
   for (const question of view) {
-    if (question.turn === TURN_OPERATOR) {
+    if (isAwaitingOperator(question)) {
       rows.push(question)
     }
   }
@@ -393,7 +402,7 @@ export function operatorTurnQuestions(view: Iterable<Question> = openQuestions.v
 export function operatorTurnCount(view: Iterable<Question> = openQuestions.values()): number {
   let count = 0
   for (const question of view) {
-    if (question.turn === TURN_OPERATOR) {
+    if (isAwaitingOperator(question)) {
       count++
     }
   }
@@ -594,7 +603,7 @@ export function nextOperatorQuestion(
   const rows = queueOrder(view)
   const at = rows.findIndex((row) => row.id === currentId)
   const after = at < 0 ? rows : rows.slice(at + 1)
-  return after.find((row) => row.turn === TURN_OPERATOR)
+  return after.find((row) => isAwaitingOperator(row))
 }
 
 /** One rendered line of a question's conversation. */

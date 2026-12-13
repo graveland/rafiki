@@ -140,12 +140,20 @@ func (v *questionsView) sorted() []*rafikiv1.Question {
 	return out
 }
 
+// awaitingOperator reports whether a question is the operator's to answer. It is
+// the one waiting predicate in this overlay, and every queue, badge and
+// accept-the-round check reads it: turn alone is not a waiting signal, because a
+// final question still reads "operator" (it is nobody's move).
+func awaitingOperator(q *rafikiv1.Question) bool {
+	return q.GetState() == "open" && q.GetTurn() == "operator"
+}
+
 // operatorCount is the status line's number: open questions it is the
 // operator's turn to answer.
 func (v *questionsView) operatorCount() int {
 	n := 0
 	for _, q := range v.open {
-		if q.GetTurn() == "operator" {
+		if awaitingOperator(q) {
 			n++
 		}
 	}
@@ -161,7 +169,7 @@ func (v *questionsView) remove(id string) { delete(v.open, id) }
 func (v *questionsView) groupQuestions(group string) []*rafikiv1.Question {
 	var out []*rafikiv1.Question
 	for _, q := range v.open {
-		if q.GetGroupId() != group || q.GetState() != "open" || q.GetTurn() != "operator" {
+		if q.GetGroupId() != group || !awaitingOperator(q) {
 			continue
 		}
 		if q.GetRecommended() == "" {
@@ -840,7 +848,7 @@ func (o *questionsOverlay) nextOperatorAfter(id string) string {
 		}
 	}
 	for i := start + 1; i < len(qs); i++ {
-		if qs[i].GetTurn() == "operator" {
+		if awaitingOperator(qs[i]) {
 			return qs[i].GetId()
 		}
 	}
@@ -1165,7 +1173,7 @@ func (c *Cockpit) acceptGroup() tea.Cmd {
 		o.notice = "only an open question can be accepted"
 		return nil
 	}
-	if q.GetTurn() != "operator" {
+	if !awaitingOperator(q) {
 		o.notice = "this question is the asker's move; there is nothing to accept"
 		return nil
 	}

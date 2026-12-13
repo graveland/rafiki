@@ -42,10 +42,12 @@ import {
   initialAnswerDraft,
   initialChoice,
   initialNumber,
+  isAwaitingOperator,
   mergeStaleDraft,
   nextOperatorQuestion,
   openQuestions,
   operatorTurnCount,
+  operatorTurnQuestions,
   optionRows,
   pauseQuestions,
   previewGroupAccept,
@@ -1072,6 +1074,28 @@ it('counts only operator-turn questions for the nav link', () => {
   openQuestions.set('q_3', question({ id: 'q_3', turn: TURN_OPERATOR }))
 
   expect(operatorTurnCount()).toBe(2)
+})
+
+it('never counts a final question that still reads operator', () => {
+  // The daemon derives a final question's turn as operator because it is
+  // nobody's move, so the state has to be read too.
+  openQuestions.set('q_1', question({ id: 'q_1', state: 'answered', turn: TURN_OPERATOR }))
+  openQuestions.set('q_2', question({ id: 'q_2', state: 'withdrawn', turn: TURN_OPERATOR }))
+  openQuestions.set('q_3', question({ id: 'q_3', turn: TURN_OPERATOR }))
+
+  expect(operatorTurnCount()).toBe(1)
+  expect(operatorTurnQuestions().map((row) => row.id)).toEqual(['q_3'])
+})
+
+it('isAwaitingOperator reads the state as well as the turn', () => {
+  expect(isAwaitingOperator(question({ id: 'q_1', turn: TURN_OPERATOR }))).toBe(true)
+  expect(isAwaitingOperator(question({ id: 'q_1', turn: TURN_ASKER }))).toBe(false)
+  expect(isAwaitingOperator(question({ id: 'q_1', state: 'answered', turn: TURN_OPERATOR }))).toBe(
+    false,
+  )
+  expect(
+    isAwaitingOperator(question({ id: 'q_1', state: 'withdrawn', turn: TURN_OPERATOR })),
+  ).toBe(false)
 })
 
 it('groups the queue by ledger in created_at then id order', () => {
