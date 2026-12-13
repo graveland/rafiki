@@ -161,3 +161,33 @@ func TestCatchUpDeliversOneFrameForThreeMissedEvents(t *testing.T) {
 	c.False(inserted, "a second catch-up inserted a row")
 	c.Len(f.rows(t, f.closed), 1, "a second catch-up inserted a row")
 }
+
+// The daemon-id fence is what makes a catch-up walk over a live child set safe:
+// AcceptQuestionTx inserts only while the asker's child row belongs to THIS
+// daemon, so a row for a child another daemon owns commits the record alone and
+// moves no cursor. This is the store half of that rule, and the reason boot
+// catch-up can iterate every child the daemon holds without checking ownership
+// itself.
+func TestDeliveryIsFencedToTheOwningDaemon(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	f := newFixture(t)
+	otherAsker := f.prefix + "otherasker"
+	_, err := f.pool.Exec(ctx, `INSERT INTO conversations.child
+		(child_id, kind, status, spawned_at, daemon_id)
+		VALUES ($1, 'fundi', 'running', now(), $2)`, otherAsker, f.prefix+"anotherdaemon")
+	c.NoError(err, "insert a child row owned by another daemon")
+	q := f.createAs(t, f.owner, otherAsker, f.input())
+
+	answered, inserted, err := f.store.Answer(ctx, f.owner, f.user, q.ID, 1, "b", "yes")
+	c.NoError(err, "an answer for another daemon's child must still commit")
+	c.False(inserted, "a row was inserted for a child another daemon owns")
+	c.Eq(int64(0), answered.DeliveredSeq, "delivered_seq advanced without a row")
+	c.Len(f.rows(t, otherAsker), 0, "rows")
+
+	// Catch-up goes through the same insert, so it cannot smuggle one in later.
+	inserted, err = f.store.CatchUp(ctx, otherAsker)
+	c.NoError(err, "catch up for another daemon's child")
+	c.False(inserted, "catch-up inserted a row for another daemon's child")
+	c.Eq(int64(0), f.get(t, q.ID).DeliveredSeq, "the cursor moved without a row")
+}

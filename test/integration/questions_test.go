@@ -32,6 +32,7 @@ package integration_test
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +40,8 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/users"
+	"go.graveland.dev/rafiki/pkg/usersdb"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -50,6 +53,61 @@ func questionCall[T any](req *connect.Request[T], token string) *connect.Request
 		req.Header().Set("Authorization", "Bearer "+token)
 	}
 	return req
+}
+
+// questionCred is one credential as a caller really presents it: a bearer token,
+// and the session header a child's environment also carries.
+type questionCred struct {
+	name   string
+	token  string
+	header map[string]string
+}
+
+// apply sets the credential on a request. AnyRequest is the non-generic form, so
+// one helper serves every verb.
+func (c questionCred) apply(req connect.AnyRequest) {
+	if c.token != "" {
+		req.Header().Set("Authorization", "Bearer "+c.token)
+	}
+	for k, v := range c.header {
+		req.Header().Set(k, v)
+	}
+}
+
+// mintNotifyToken creates a user and a {notify}-scoped token for it: the
+// credential a notification-only integration holds, which may reach Notify and
+// nothing else. No RPC mints one (MintToken carries no capabilities), so the
+// token is minted through the same users store the daemon authenticates
+// against.
+func (d *daemon) mintNotifyToken(t *testing.T, prefix string) string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	username := prefix + "-" + uniqueSuffix()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := d.control(t).CreateUser(ctx, connect.NewRequest(&rafikiv1.CreateUserRequest{
+		Username: username,
+	})); err != nil {
+		t.Fatalf("CreateUser(%s): %v", username, err)
+	}
+	t.Cleanup(func() {
+		rctx, rcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer rcancel()
+		if _, err := d.control(t).RemoveUser(rctx, connect.NewRequest(&rafikiv1.RemoveUserRequest{
+			Username: username,
+		})); err != nil {
+			t.Logf("RemoveUser(%s): %v", username, err)
+		}
+	})
+	st := usersdb.NewPostgresStore(openPool(t, os.Getenv("RAFIKI_TEST_DSN")))
+	userID, err := st.LookupUsername(ctx, username)
+	ck.NoError(err, "LookupUsername(%s)", username)
+	_, token, err := st.MintToken(ctx, userID, users.NewToken{
+		Name: "notify", Origin: users.OriginService, Capabilities: []string{users.CapabilityNotify},
+	})
+	ck.NoError(err, "MintToken notify")
+	ck.NotEq("", token, "the notify token is empty")
+	return token
 }
 
 func TestQuestionVerbsThroughTheMountedRoute(t *testing.T) {
@@ -71,6 +129,23 @@ func TestQuestionVerbsThroughTheMountedRoute(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	client := d.connectClient()
+
+	// refusedByGate asserts the refusal came from connectPolicyInterceptor, not
+	// from questionService one layer down. Both answer PermissionDenied, so a
+	// mounted test that checks only the code cannot tell a correct table from a
+	// gate that admits everyone (the service refuses the same credentials); the
+	// gate's messages name the procedure or the notify confinement, and the
+	// service's never do.
+	refusedByGate := func(where string, err error) {
+		t.Helper()
+		ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s must be refused", where)
+		msg := ""
+		if err != nil {
+			msg = err.Error()
+		}
+		ck.True(strings.Contains(msg, "procedure ") || strings.Contains(msg, "notify-scoped token"),
+			"%s must be refused by the policy gate, not the handler: %q", where, msg)
+	}
 
 	// ─── the child's own verbs ───────────────────────────────────────────────
 	opts := []*rafikiv1.QuestionOption{
@@ -133,13 +208,15 @@ func TestQuestionVerbsThroughTheMountedRoute(t *testing.T) {
 	_, err = client.AnswerQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.AnswerQuestionRequest{
 		Id: qID, Rev: 3, Key: "yes",
 	}), mcpToken))
-	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "a child credential must not answer")
+	refusedByGate("AnswerQuestion as a child credential", err)
 	_, err = client.AnswerGroup(ctx, questionCall(connect.NewRequest(&rafikiv1.AnswerGroupRequest{
 		GroupId: "g_1", Items: []*rafikiv1.QuestionRev{{Id: qID, Rev: 3}},
 	}), mcpToken))
-	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "a child credential must not answer a group")
-	watchAs := func(token string) error {
-		stream, err := client.WatchQuestions(ctx, questionCall(connect.NewRequest(&rafikiv1.WatchQuestionsRequest{}), token))
+	refusedByGate("AnswerGroup as a child credential", err)
+	watchAs := func(cred questionCred) error {
+		req := connect.NewRequest(&rafikiv1.WatchQuestionsRequest{})
+		cred.apply(req)
+		stream, err := client.WatchQuestions(ctx, req)
 		if err != nil {
 			return err
 		}
@@ -148,7 +225,7 @@ func TestQuestionVerbsThroughTheMountedRoute(t *testing.T) {
 		}
 		return stream.Err()
 	}
-	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(watchAs(mcpToken)), "a child credential must not watch")
+	refusedByGate("WatchQuestions as a child credential", watchAs(questionCred{token: mcpToken}))
 
 	// ─── the per-boot secret and the anonymous socket are refused everywhere ─
 	// A refused call must be PermissionDenied and nothing else; the same
@@ -161,34 +238,47 @@ func TestQuestionVerbsThroughTheMountedRoute(t *testing.T) {
 	if _, err := client.ListModels(ctx, connect.NewRequest(&rafikiv1.ListModelsRequest{})); err != nil {
 		t.Fatalf("ListModels (anyCaller) over the anonymous socket = %v, want it admitted", err)
 	}
-	for _, cred := range []struct {
-		name  string
-		token string
-	}{{"per-boot secret", bootToken}, {"anonymous socket", ""}} {
+	// Every credential that is not a named user is refused on all nine. The
+	// per-boot secret appears twice: bare (ProvenanceUnknown) and with the
+	// X-Rafiki-Session header its children's environment carries
+	// (ProvenanceChildAttributed), which is the shape a regression could admit.
+	notifyToken := d.mintNotifyToken(t, "questions-notify")
+	for _, cred := range []questionCred{
+		{name: "per-boot secret", token: bootToken},
+		{name: "per-boot secret attributed to a child session", token: bootToken,
+			header: map[string]string{"X-Rafiki-Session": child}},
+		{name: "notify-scoped token", token: notifyToken},
+		{name: "anonymous socket"},
+	} {
 		refusals := map[string]error{}
-		_, refusals["ListQuestions"] = client.ListQuestions(ctx, questionCall(connect.NewRequest(&rafikiv1.ListQuestionsRequest{}), cred.token))
-		_, refusals["GetQuestion"] = client.GetQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.GetQuestionRequest{Id: qID}), cred.token))
-		_, refusals["CreateQuestion"] = client.CreateQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.CreateQuestionRequest{
-			Title: "t", Body: "b",
-		}), cred.token))
-		_, refusals["UpdateQuestion"] = client.UpdateQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.UpdateQuestionRequest{
-			Id: qID, ExpectRev: 3, Title: "t", Body: "b",
-		}), cred.token))
-		_, refusals["WithdrawQuestion"] = client.WithdrawQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.WithdrawQuestionRequest{
-			Id: qID, ExpectRev: 3,
-		}), cred.token))
-		_, refusals["ReplyQuestion"] = client.ReplyQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.ReplyQuestionRequest{
-			Id: qID, Rev: 3, Text: "hello",
-		}), cred.token))
-		_, refusals["AnswerQuestion"] = client.AnswerQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.AnswerQuestionRequest{
-			Id: qID, Rev: 3, Key: "yes",
-		}), cred.token))
-		_, refusals["AnswerGroup"] = client.AnswerGroup(ctx, questionCall(connect.NewRequest(&rafikiv1.AnswerGroupRequest{
-			GroupId: "g_1", Items: []*rafikiv1.QuestionRev{{Id: qID, Rev: 3}},
-		}), cred.token))
-		refusals["WatchQuestions"] = watchAs(cred.token)
+		listReq := connect.NewRequest(&rafikiv1.ListQuestionsRequest{})
+		cred.apply(listReq)
+		_, refusals["ListQuestions"] = client.ListQuestions(ctx, listReq)
+		getReq := connect.NewRequest(&rafikiv1.GetQuestionRequest{Id: qID})
+		cred.apply(getReq)
+		_, refusals["GetQuestion"] = client.GetQuestion(ctx, getReq)
+		createReq := connect.NewRequest(&rafikiv1.CreateQuestionRequest{Title: "t", Body: "b"})
+		cred.apply(createReq)
+		_, refusals["CreateQuestion"] = client.CreateQuestion(ctx, createReq)
+		updateReq := connect.NewRequest(&rafikiv1.UpdateQuestionRequest{Id: qID, ExpectRev: 3, Title: "t", Body: "b"})
+		cred.apply(updateReq)
+		_, refusals["UpdateQuestion"] = client.UpdateQuestion(ctx, updateReq)
+		withdrawReq := connect.NewRequest(&rafikiv1.WithdrawQuestionRequest{Id: qID, ExpectRev: 3})
+		cred.apply(withdrawReq)
+		_, refusals["WithdrawQuestion"] = client.WithdrawQuestion(ctx, withdrawReq)
+		replyReq := connect.NewRequest(&rafikiv1.ReplyQuestionRequest{Id: qID, Rev: 3, Text: "hello"})
+		cred.apply(replyReq)
+		_, refusals["ReplyQuestion"] = client.ReplyQuestion(ctx, replyReq)
+		answerReq := connect.NewRequest(&rafikiv1.AnswerQuestionRequest{Id: qID, Rev: 3, Key: "yes"})
+		cred.apply(answerReq)
+		_, refusals["AnswerQuestion"] = client.AnswerQuestion(ctx, answerReq)
+		groupReq := connect.NewRequest(&rafikiv1.AnswerGroupRequest{
+			GroupId: "g_1", Items: []*rafikiv1.QuestionRev{{Id: qID, Rev: 3}}})
+		cred.apply(groupReq)
+		_, refusals["AnswerGroup"] = client.AnswerGroup(ctx, groupReq)
+		refusals["WatchQuestions"] = watchAs(cred)
 		for verb, err := range refusals {
-			ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s must be refused to the %s", verb, cred.name)
+			refusedByGate(verb+" to the "+cred.name, err)
 		}
 	}
 
@@ -216,6 +306,58 @@ func TestQuestionVerbsThroughTheMountedRoute(t *testing.T) {
 	}), otherToken))
 	ck.NoError(err, "ListQuestions as another user")
 	ck.Eq(0, len(otherList.Msg.GetQuestions()), "another user must see none of the first user's questions")
+
+	// ─── a parented child holds a real per-child secret and still may not ask ─
+	// Eligibility is the SERVICE's rule, not the gate's: a registered,
+	// non-native, top-level child with an owner may ask. A parented child
+	// presents the same credential shape and must be refused.
+	parented := mcpSpawnClaudeChild(t, mcpConnect(t, d.proxyURL, mcpToken), "questions-parented")
+	parentedDump := waitClaudeDump(t, d, dumps, parented)
+	parentedToken := parentedDump.envValue("RAFIKI_MCP_TOKEN")
+	ck.NotEq("", parentedToken, "the parented child carries no per-child secret")
+	_, err = client.CreateQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.CreateQuestionRequest{
+		Ledger: "sub", Title: "from a subagent", Body: "b",
+	}), parentedToken))
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "a parented child must not ask a question")
+
+	// ─── another user's writes on the first user's question are NotFound ────
+	// Owner before lookup: the row is never read, so a write answers exactly
+	// like a read of an id that does not exist.
+	scopeQ, err := client.CreateQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.CreateQuestionRequest{
+		Ledger: "scope", Title: "scope check", Body: "b", Options: opts, Recommended: "yes",
+	}), mcpToken))
+	ck.NoError(err, "CreateQuestion for the ownership check")
+	scopeID := scopeQ.Msg.GetQuestion().GetId()
+	scopeRev := scopeQ.Msg.GetQuestion().GetRev()
+
+	_, foreignGetErr := client.GetQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.GetQuestionRequest{Id: scopeID}), otherToken))
+	_, foreignReplyErr := client.ReplyQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.ReplyQuestionRequest{
+		Id: scopeID, Rev: scopeRev, Text: "not mine to reply to",
+	}), otherToken))
+	_, foreignAnswerErr := client.AnswerQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.AnswerQuestionRequest{
+		Id: scopeID, Rev: scopeRev, Key: "yes",
+	}), otherToken))
+	_, foreignWithdrawErr := client.WithdrawQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.WithdrawQuestionRequest{
+		Id: scopeID, ExpectRev: scopeRev,
+	}), otherToken))
+	for verb, err := range map[string]error{
+		"GetQuestion":      foreignGetErr,
+		"ReplyQuestion":    foreignReplyErr,
+		"AnswerQuestion":   foreignAnswerErr,
+		"WithdrawQuestion": foreignWithdrawErr,
+	} {
+		ck.Eq(connect.CodeNotFound, connect.CodeOf(err), "%s on another user's question must be NotFound", verb)
+		ck.Eq(foreignGetErr.Error(), err.Error(), "%s must answer exactly like GetQuestion", verb)
+	}
+
+	// ─── a foreign id and a missing id are the same answer, byte for byte ───
+	_, missingErr := client.GetQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.GetQuestionRequest{
+		Id: "q_00000000000000000000000000",
+	}), otherToken))
+	ck.Eq(connect.CodeOf(foreignGetErr), connect.CodeOf(missingErr),
+		"a missing id must answer the same code as a foreign one")
+	ck.Eq(foreignGetErr.Error(), missingErr.Error(),
+		"a missing id and a foreign id must be indistinguishable")
 
 	// ─── a group answers exactly the listed questions ───────────────────────
 	groupQ1, err := client.CreateQuestion(ctx, questionCall(connect.NewRequest(&rafikiv1.CreateQuestionRequest{

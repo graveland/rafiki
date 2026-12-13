@@ -7,6 +7,8 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +19,8 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/questions"
@@ -34,6 +38,10 @@ type fakeQuestionStore struct {
 	err      error
 	inserted bool
 	caughtUp []string
+	// listed and nextPage are List's answer, so a test can serve a snapshot
+	// (and stop at the last page) rather than paging forever.
+	listed   []questions.Question
+	nextPage string
 }
 
 func (f *fakeQuestionStore) record(name string) {
@@ -91,7 +99,7 @@ func (f *fakeQuestionStore) List(context.Context, string, questions.ListFilter) 
 	if f.err != nil {
 		return nil, "", f.err
 	}
-	return []questions.Question{f.question}, "next", nil
+	return f.listed, f.nextPage, nil
 }
 
 func (f *fakeQuestionStore) OpenForAsker(context.Context, string) ([]questions.Question, error) {
@@ -293,17 +301,36 @@ func TestQuestionWritesRefuseASecretInEveryField(t *testing.T) {
 	_, err = svc.CreateQuestion(child, questions.CreateInput{Title: "t", Body: "b",
 		Options: []questions.Option{{Key: "yes", Label: "ok", Detail: leak}}})
 	check("a create with the value in an option detail", err)
+	_, err = svc.CreateQuestion(child, questions.CreateInput{Title: "t", Body: "b",
+		Options: []questions.Option{{Key: leak, Label: "ok"}}})
+	check("a create with the value in an option key", err)
+	_, err = svc.CreateQuestion(child, questions.CreateInput{Title: "t", Body: "b", Recommended: leak})
+	check("a create with the value in the recommendation", err)
+	// The ledger and the group id are stored and shown to the operator, so they
+	// are checked like any other string even though neither has a charset.
+	_, err = svc.CreateQuestion(child, questions.CreateInput{Ledger: leak, Title: "t", Body: "b"})
+	check("a create with the value in the ledger", err)
+	_, err = svc.CreateQuestion(child, questions.CreateInput{GroupID: leak, Title: "t", Body: "b"})
+	check("a create with the value in the group id", err)
 
 	_, err = svc.UpdateQuestion(child, "q_1", 1, questions.UpdateInput{Title: leak, Body: "b"})
 	check("an update with the value in the title", err)
 	_, err = svc.UpdateQuestion(child, "q_1", 1, questions.UpdateInput{Title: "t", Body: "b",
 		Options: []questions.Option{{Key: "yes", Label: "ok", Detail: leak}}})
 	check("an update with the value in an option detail", err)
+	_, err = svc.UpdateQuestion(child, "q_1", 1, questions.UpdateInput{Title: "t", Body: "b",
+		Options: []questions.Option{{Key: leak, Label: "ok"}}})
+	check("an update with the value in an option key", err)
+	_, err = svc.UpdateQuestion(child, "q_1", 1, questions.UpdateInput{
+		Title: "t", Body: "b", Recommended: leak})
+	check("an update with the value in the recommendation", err)
 
 	_, err = svc.ReplyQuestion(user, "q_1", 1, leak)
 	check("a reply carrying the value", err)
 	_, err = svc.AnswerQuestion(user, "q_1", 1, "", leak)
-	check("an answer carrying the value", err)
+	check("an answer carrying the value in its text", err)
+	_, err = svc.AnswerQuestion(user, "q_1", 1, leak, "")
+	check("an answer carrying the value in its key", err)
 
 	// The encoded form is caught too: the check goes through the scrubber, not
 	// a string comparison.
@@ -536,4 +563,273 @@ func TestReplayInboxCatchesUpQuestions(t *testing.T) {
 	c.replayInbox(context.Background(), "c_1")
 	ck.Eq(1, len(store.caughtUp), "replayInbox must catch up questions for the child")
 	ck.Eq("c_1", store.caughtUp[0])
+}
+
+// TestQuestionProceduresPolicyGate pins the GATE and the TABLE, not the
+// handler.
+//
+// This is the test the mounted-route one cannot be: questionService.caller,
+// requireOperator and requireAsker refuse the same credentials one layer down
+// and answer the same code, so an integration test that only sees
+// PermissionDenied cannot tell a correct table from a gate that admits
+// everyone. Every assertion here is on authorizeControlProcedure itself, so
+// retargeting a row (AnswerQuestion to the mixed policy) or admitting every
+// caller in the mixed branch fails.
+func TestQuestionProceduresPolicyGate(t *testing.T) {
+	c := assert.NewCollecting(t)
+	mixed := []string{"ListQuestions", "GetQuestion", "CreateQuestion", "UpdateQuestion",
+		"WithdrawQuestion", "ReplyQuestion"}
+	operatorOnly := []string{"AnswerQuestion", "AnswerGroup", "WatchQuestions"}
+
+	// The classification itself: a retargeted row fails here even where the two
+	// policies would answer some credential the same way.
+	for _, name := range mixed {
+		c.Eq(policyNamedUserOrChildToken, policyFor(controlProcedurePrefix+name),
+			"Control.%s must be the mixed policy", name)
+	}
+	for _, name := range operatorOnly {
+		c.Eq(policyNamedUser, policyFor(controlProcedurePrefix+name),
+			"Control.%s must be namedUser: a child credential can never answer or watch", name)
+	}
+
+	// Every credential shape the gate can be handed, and whether the two
+	// policies admit it. named is "a user credential with a user id"; child is
+	// "the per-child secret that names a child".
+	identities := []struct {
+		name  string
+		id    *server.Identity
+		named bool
+		child bool
+	}{
+		{"anonymous unix socket", nil, false, false},
+		{"bare per-boot secret", &server.Identity{}, false, false},
+		{"per-boot secret naming no child", &server.Identity{Via: server.ProvenanceUnknown}, false, false},
+		{"per-boot secret attributed to a session", &server.Identity{
+			Via: server.ProvenanceChildAttributed, ChildID: "c_1", UserID: "u1"}, false, false},
+		{"notify-scoped token", &server.Identity{Via: server.ProvenanceNotify, UserID: "u1"}, false, false},
+		{"user credential with no user id", &server.Identity{Via: server.ProvenanceUser}, false, false},
+		{"user credential", &server.Identity{Via: server.ProvenanceUser, UserID: "u1"}, true, false},
+		{"admin user credential", &server.Identity{
+			Via: server.ProvenanceUser, UserID: "u1", IsAdmin: true}, true, false},
+		{"per-child secret", &server.Identity{Via: server.ProvenanceChildToken, ChildID: "c_1"}, false, true},
+		{"per-child secret naming no child", &server.Identity{Via: server.ProvenanceChildToken}, false, false},
+	}
+
+	for _, group := range []struct {
+		policy controlPolicy
+		names  []string
+	}{
+		{policyNamedUserOrChildToken, mixed},
+		{policyNamedUser, operatorOnly},
+	} {
+		for _, name := range group.names {
+			procedure := controlProcedurePrefix + name
+			for _, tc := range identities {
+				ctx := server.WithIdentity(context.Background(), tc.id)
+				err := authorizeControlProcedure(ctx, procedure)
+				admitted := tc.named || (group.policy == policyNamedUserOrChildToken && tc.child)
+				if admitted {
+					c.NoError(err, "Control.%s must admit the %s, got %v", name, tc.name, err)
+					continue
+				}
+				c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+					"Control.%s must refuse the %s (err = %v)", name, tc.name, err)
+			}
+		}
+	}
+
+	// The three refusing branches are distinguishable by their message, so a
+	// mixed procedure answered by the namedUser branch (or a notify token
+	// reaching the table at all) is visible rather than merely a right code.
+	anonymous := server.WithIdentity(context.Background(), nil)
+	mixedErr := authorizeControlProcedure(anonymous, controlProcedurePrefix+"ListQuestions")
+	c.Require().NotNil(mixedErr, "ListQuestions must refuse the anonymous socket")
+	c.StrContains(mixedErr.Error(), controlProcedurePrefix+"ListQuestions",
+		"the mixed branch must name the procedure it refused")
+	c.True(strings.Contains(mixedErr.Error(), "top-level agent's credential"),
+		"the mixed branch's refusal must name what it admits, got %q", mixedErr.Error())
+
+	namedErr := authorizeControlProcedure(anonymous, controlProcedurePrefix+"AnswerQuestion")
+	c.Require().NotNil(namedErr, "AnswerQuestion must refuse the anonymous socket")
+	c.False(strings.Contains(namedErr.Error(), "top-level agent's credential"),
+		"AnswerQuestion was refused by the mixed branch: %q", namedErr.Error())
+
+	notifyErr := authorizeControlProcedure(
+		server.WithIdentity(context.Background(), &server.Identity{Via: server.ProvenanceNotify}),
+		controlProcedurePrefix+"ListQuestions")
+	c.Require().NotNil(notifyErr, "a notify token must be refused ListQuestions")
+	c.StrContains(notifyErr.Error(), "notify-scoped token",
+		"a notify token must be refused by its own branch, before the table")
+}
+
+// TestLoadChildrenCatchesUpQuestions pins the CALL SITE, not the function: the
+// boot walk is where design §5's "at boot for every child this daemon owns"
+// happens, and deleting the call must fail here. catchUpQuestions itself is
+// covered by TestCatchUpQuestionsCoversEveryOwnedChild.
+func TestLoadChildrenCatchesUpQuestions(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, _ := settleFixture(t)
+	store := &fakeQuestionStore{}
+	c.questionStore = store
+	// One row the walk recovers as exited: it becomes part of this daemon's
+	// live set without any resume machinery in a unit test.
+	c.children = &seedChildStore{recs: []childstore.ChildRecord{{
+		ChildID: "c_recovered", Kind: protocol.KindFundi,
+		Status:    string(protocol.StatusExited),
+		SpawnedAt: time.Now(),
+	}}}
+
+	c.loadChildren(context.Background())
+
+	caught := map[string]bool{}
+	for _, id := range store.caughtUp {
+		caught[id] = true
+	}
+	ck.True(caught["c_recovered"],
+		"loadChildren must catch up the recovered child's questions, got %v", store.caughtUp)
+	ck.Eq(len(c.st.List()), len(store.caughtUp),
+		"one catch-up per child this daemon holds: caught up %v of %d", store.caughtUp, len(c.st.List()))
+}
+
+// TestWatchQuestionsHubOverflowEndsTheStream joins the REAL hub to the REAL
+// handler and the REAL wire. The two halves were pinned separately (the hub
+// drops a watcher that fills its buffer; a closed Dropped ends the stream), so
+// this is the one test that proves they are wired to each other: publishing
+// past the buffer to a watcher nobody is draining must end the stream
+// ResourceExhausted, which is what tells the client to reconnect into a fresh
+// snapshot.
+//
+// Each change is large on purpose. The handler parks inside the Send of the
+// first change it takes (the client is not reading), so it cannot drain the
+// channel while the loop publishes: the buffer fills at its bound and the next
+// publish drops the watcher, deterministically rather than racing a reader.
+func TestWatchQuestionsHubOverflowEndsTheStream(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := &Controller{st: childstore.New(), questionWatch: newQuestionHub()}
+	// An empty snapshot, so the handler reaches its forward loop and the
+	// marker arrives before anything is published.
+	srv := connectapi.NewServer(nil)
+	srv.SetQuestionManager(&questionService{c: c, store: &fakeQuestionStore{}})
+	_, handler := srv.Routes()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// The identity the gate would have resolved. This test is about the
+		// hub-to-stream join, not admission.
+		handler.ServeHTTP(w, r.WithContext(server.WithIdentity(r.Context(),
+			&server.Identity{Via: server.ProvenanceUser, UserID: "u1"})))
+	}))
+	defer ts.Close()
+	client := rafikiv1connect.NewControlClient(ts.Client(), ts.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	stream, err := client.WatchQuestions(ctx, connect.NewRequest(&rafikiv1.WatchQuestionsRequest{}))
+	ck.NoError(err, "WatchQuestions")
+	defer func() { _ = stream.Close() }()
+	ck.True(stream.Receive(), "want the snapshot-end marker, got %v", stream.Err())
+	ck.True(stream.Msg().GetSnapshotEnd(), "an empty snapshot still sends the marker")
+
+	// Nothing reads the stream until every publish has happened. One body is
+	// shared by every change, so the test costs one large allocation.
+	body := strings.Repeat("x", 2<<20)
+	for i := 0; i <= questionWatchBuffer+8; i++ {
+		c.questionWatch.publish(connectapi.QuestionRow{Question: questions.Question{
+			ID: fmt.Sprintf("q_%03d", i), Owner: "u1", Ledger: "p", State: questions.StateOpen,
+			Seq: int64(i + 2), Rev: 1, Title: "change", Body: body,
+		}})
+	}
+
+	for stream.Receive() {
+	}
+	ck.Eq(connect.CodeResourceExhausted, connect.CodeOf(stream.Err()),
+		"a watcher the hub dropped must end the stream ResourceExhausted, got %v", stream.Err())
+	ck.StrContains(stream.Err().Error(), "watch fell behind; reconnect", "the stream's reason")
+}
+
+// questionKickFixture is a controller whose asker has one row waiting in a real
+// inbox queue, so a delivery kick is observable through the queue's own Deliver.
+// deliverErr is what Deliver answers with, which is how a test drives the
+// failure path.
+func questionKickFixture(t *testing.T, deliverErr error) (*Controller, *fakeQuestionStore, *int) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	c := questionCallerFixture(t)
+	mem := inbox.NewMemory()
+	_, err := mem.Accept(context.Background(), inbox.Inbound{
+		ChildID: "c_fundi", Mode: inbox.ModeSteer, Text: "the operator's answer",
+	})
+	ck.NoError(err, "seed a pending inbox row")
+	deliveries := 0
+	c.inbox = inbox.NewQueue(inbox.QueueConfig{
+		Store: mem,
+		Deliver: func(context.Context, inbox.Batch) (bool, error) {
+			deliveries++
+			return true, deliverErr
+		},
+	})
+	q := questions.Question{ID: "q_1", Owner: "u1", Ledger: "p", AskedBy: "c_fundi",
+		State: questions.StateOpen, Rev: 2, Seq: 3}
+	return c, &fakeQuestionStore{question: q, inserted: true}, &deliveries
+}
+
+// TestQuestionKickRunsOnEveryDeliveringVerb pins the three verbs whose write can
+// insert the asker's row: each one must reach DeliverAll after its commit, not
+// just AnswerQuestion (which the mounted-route test covers end to end).
+func TestQuestionKickRunsOnEveryDeliveringVerb(t *testing.T) {
+	for _, verb := range []struct {
+		name string
+		call func(*questionService, context.Context) error
+	}{
+		{"ReplyQuestion", func(s *questionService, ctx context.Context) error {
+			_, err := s.ReplyQuestion(ctx, "q_1", 2, "a note")
+			return err
+		}},
+		{"WithdrawQuestion", func(s *questionService, ctx context.Context) error {
+			_, err := s.WithdrawQuestion(ctx, "q_1", 2)
+			return err
+		}},
+		{"AnswerQuestion", func(s *questionService, ctx context.Context) error {
+			_, err := s.AnswerQuestion(ctx, "q_1", 2, "yes", "")
+			return err
+		}},
+		{"AnswerGroup", func(s *questionService, ctx context.Context) error {
+			_, err := s.AnswerGroup(ctx, "g_1", []questions.GroupItem{{ID: "q_1", Rev: 2}})
+			return err
+		}},
+	} {
+		t.Run(verb.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c, store, deliveries := questionKickFixture(t, nil)
+			svc := &questionService{c: c, store: store}
+			ck.NoError(verb.call(svc, callerContext(&server.Identity{
+				Via: server.ProvenanceUser, UserID: "u1"})), "%s", verb.name)
+			ck.Eq(1, *deliveries, "%s must kick delivery of the row it inserted", verb.name)
+		})
+	}
+
+	// A write that inserted no row kicks nothing: a closed asker, or one owned
+	// by another daemon, has nothing to deliver.
+	t.Run("no row inserted", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		c, store, deliveries := questionKickFixture(t, nil)
+		store.inserted = false
+		svc := &questionService{c: c, store: store}
+		_, err := svc.AnswerQuestion(callerContext(&server.Identity{
+			Via: server.ProvenanceUser, UserID: "u1"}), "q_1", 2, "yes", "")
+		ck.NoError(err, "AnswerQuestion")
+		ck.Eq(0, *deliveries, "a write that inserted no row must not kick delivery")
+	})
+}
+
+// TestQuestionKickFailureStillAnswers pins the failure posture: the record has
+// committed, so a delivery that fails is logged and the RPC still succeeds with
+// the committed question. The row stays queued for the next drain.
+func TestQuestionKickFailureStillAnswers(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, store, deliveries := questionKickFixture(t, errors.New("child went away"))
+	svc := &questionService{c: c, store: store}
+	row, err := svc.AnswerQuestion(callerContext(&server.Identity{
+		Via: server.ProvenanceUser, UserID: "u1"}), "q_1", 2, "yes", "")
+	ck.NoError(err, "a failed delivery must not fail the answer: the record committed")
+	ck.Eq("q_1", row.ID, "the committed question is still returned")
+	ck.Eq(1, *deliveries, "the kick must have been attempted")
 }

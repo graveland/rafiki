@@ -144,7 +144,7 @@ func (s *questionService) CreateQuestion(ctx context.Context, in questions.Creat
 	if err := s.requireAsker(caller); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
-	if err := s.refuseSecretInputs(caller.owner, questionTexts(in.Title, in.Body, in.Reason, in.Options)...); err != nil {
+	if err := s.refuseSecretInputs(caller.owner, createQuestionTexts(in)...); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
 	q, err := s.store.Create(ctx, caller.owner, caller.child, caller.childName, in)
@@ -163,7 +163,7 @@ func (s *questionService) UpdateQuestion(ctx context.Context, id string, expectR
 	if err := s.requireAsker(caller); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
-	if err := s.refuseSecretInputs(caller.owner, questionTexts(in.Title, in.Body, in.Reason, in.Options)...); err != nil {
+	if err := s.refuseSecretInputs(caller.owner, updateQuestionTexts(in)...); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
 	q, err := s.store.Update(ctx, caller.owner, caller.child, id, expectRev, in)
@@ -211,7 +211,7 @@ func (s *questionService) AnswerQuestion(ctx context.Context, id string, rev int
 	if err := s.requireOperator(caller); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
-	if err := s.refuseSecretInputs(caller.owner, text); err != nil {
+	if err := s.refuseSecretInputs(caller.owner, key, text); err != nil {
 		return connectapi.QuestionRow{}, err
 	}
 	q, inserted, err := s.store.Answer(ctx, caller.owner, caller.actor.ID, id, rev, key, text)
@@ -293,8 +293,15 @@ func (s *questionService) publish(q questions.Question) {
 }
 
 // kickDelivery delivers the inbox row a committed write inserted, when the asker
-// is live. It is detached and logged rather than returned: the record has
-// committed, and failing the RPC would tell the caller its write did not happen.
+// is live.
+//
+// It runs DeliverAll SYNCHRONOUSLY, on a context detached from the request with
+// a 15s bound, and its error is logged rather than returned: the record has
+// already committed, so a delivery failure must not tell the caller its write
+// did not happen, and the row stays queued for the child's next drain or resume.
+// The bound is what keeps a wedged child from holding the RPC open: the answer
+// has been answered, and waiting longer would only delay the reply.
+//
 // An exited asker is skipped because its row is delivered by replayInbox on
 // resume; a closed one never got a row at all.
 func (s *questionService) kickDelivery(askedBy string) {
@@ -324,14 +331,29 @@ func (s *questionService) refuseSecretInputs(owner string, texts ...string) erro
 	return nil
 }
 
-// questionTexts is every string a question's content carries, for the secret
-// check: the title, the body, the recommendation's reason and each option's
-// label and detail.
-func questionTexts(title, body, reason string, options []questions.Option) []string {
-	out := make([]string, 0, 3+2*len(options))
-	out = append(out, title, body, reason)
+// createQuestionTexts is every string a new question STORES or DELIVERS, for the
+// secret check: the ledger and group id it is filed under (both are stored and
+// shown to the operator), the title, the body, the recommendation and its
+// reason, and each option's key, label and detail.
+func createQuestionTexts(in questions.CreateInput) []string {
+	out := make([]string, 0, 6+3*len(in.Options))
+	out = append(out, in.Ledger, in.GroupID, in.Title, in.Body, in.Recommended, in.Reason)
+	return append(out, optionTexts(in.Options)...)
+}
+
+// updateQuestionTexts is the same set for an update. An update cannot move a
+// question between ledgers or groups, so those two are not carried here.
+func updateQuestionTexts(in questions.UpdateInput) []string {
+	out := make([]string, 0, 4+3*len(in.Options))
+	out = append(out, in.Title, in.Body, in.Recommended, in.Reason)
+	return append(out, optionTexts(in.Options)...)
+}
+
+// optionTexts is every string an option carries.
+func optionTexts(options []questions.Option) []string {
+	out := make([]string, 0, 3*len(options))
 	for _, o := range options {
-		out = append(out, o.Label, o.Detail)
+		out = append(out, o.Key, o.Label, o.Detail)
 	}
 	return out
 }
@@ -380,6 +402,16 @@ func questionStoreError(err error) error {
 // daemon owns: a question answered while another daemon owned the asker, or
 // while this one was down, is inserted as a pending inbox row here and delivered
 // by replayInbox when the child resumes.
+//
+// The set is c.st.List(): design §5 says "at boot for every child this daemon
+// owns", and the live store holds exactly the rows this daemon spawned, recovered
+// or adopted, EXITED ones included. Including them is deliberate: a row inserted
+// for a killed asker waits in the queue and replayInbox delivers it on resume,
+// which is the same path an answer written while the child was down takes. A row
+// that belongs to another daemon cannot leak in even so, because the store's
+// insert is fenced on the child row's daemon (AcceptQuestionTx): a foreign child
+// commits no row and no cursor movement (pkg/questionsdb's
+// TestDeliveryIsFencedToTheOwningDaemon).
 //
 // It is cheap by construction (a read per child, and a transaction only for a
 // question actually behind), and it is never fatal: a boot that cannot read the

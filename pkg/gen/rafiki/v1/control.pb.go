@@ -21538,7 +21538,9 @@ type Question struct {
 	Events []*QuestionEvent `protobuf:"bytes,24,rep,name=events,proto3" json:"events,omitempty"`
 	// asker_closed reports that the asking child's row is closed or unknown, so
 	// nothing delivered will reach it. The operator can still answer (the record
-	// keeps the decision) or withdraw, but not reply.
+	// keeps the decision) or withdraw. A reply also commits, but it is delivered
+	// to nobody: ReplyQuestion does not refuse one, so CLIENTS do not offer a
+	// reply box for a closed asker.
 	AskerClosed   bool `protobuf:"varint,25,opt,name=asker_closed,json=askerClosed,proto3" json:"asker_closed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
