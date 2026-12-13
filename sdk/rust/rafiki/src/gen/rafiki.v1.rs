@@ -2338,6 +2338,13 @@ pub struct InstallExecutorRequest {
     /// means auto — probe the target and pick, which is the default.
     #[prost(string, tag = "7")]
     pub mode: ::prost::alloc::string::String,
+    /// grant_child_id names an agent whose executor set gains the executor once
+    /// it connects. A child credential always grants itself, so for one this is
+    /// empty or its own id. A user credential may name only a child it owns; the
+    /// CLI fills it from RAFIKI_CHILD_ID, so an install an agent runs from its
+    /// own shell joins that agent's set. Checked before anything is installed.
+    #[prost(string, tag = "8")]
+    pub grant_child_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct InstallExecutorResponse {

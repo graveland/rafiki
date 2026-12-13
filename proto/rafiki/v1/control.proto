@@ -1387,6 +1387,12 @@ message InstallExecutorRequest {
   // mode is the install transport: "", "auto", "direct" or "tunnel". Empty
   // means auto — probe the target and pick, which is the default.
   string mode = 7;
+  // grant_child_id names an agent whose executor set gains the executor once
+  // it connects. A child credential always grants itself, so for one this is
+  // empty or its own id. A user credential may name only a child it owns; the
+  // CLI fills it from RAFIKI_CHILD_ID, so an install an agent runs from its
+  // own shell joins that agent's set. Checked before anything is installed.
+  string grant_child_id = 8;
 }
 message InstallExecutorResponse { ExecutorRow executor = 1; }
 message UninstallExecutorRequest { string executor = 1; } // machine name or id

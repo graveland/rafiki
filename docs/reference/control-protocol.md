@@ -1047,7 +1047,7 @@ call at all — and is described under "Owner isolation between users" below.
 | `LabelExecutor` | unary · userOnly | exempt — executorAuthority scopes to the caller's rows; enroll/create stamp the owner from the connection | Set or remove labels on an executor's row; `executor_id` may be the full id or a unique trailing fragment. Ownership-scoped: a non-admin user credential is refused `CodePermissionDenied` (`permission_denied`) when the row belongs to another user (§"Executor administration") |
 | `DisableExecutor` / `EnableExecutor` | unary · userOnly | exempt — executorAuthority scopes to the caller's rows; enroll/create stamp the owner from the connection | Disable (its credential stops authenticating) or re-enable an executor. Ownership-scoped like `LabelExecutor` |
 | `DeleteExecutor` | unary · userOnly | exempt — executorAuthority scopes to the caller's rows; enroll/create stamp the owner from the connection | Permanently remove an executor row — no tombstone; a connected row is evicted from the live pool within one health interval. Ownership-scoped like `LabelExecutor` |
-| `InstallExecutor` | unary · childScoped | exempt — the installer derives the owner from the connection and checks the executor's owner itself | Put an executor on a machine reachable over ssh, through a LAUNCHER executor — the daemon never runs ssh itself. `target` (required) is an ssh destination, `via` a launcher machine name or id, `name` the new executor's machine name (empty = the destination's host part), plus `root`, `labels`, `admits` and `mode` (the install transport: empty or `auto` = probe the target and pick, `direct`, or `tunnel`; an unknown spelling is refused before any ssh runs). A child caller is bounded to a launcher in its own reachable set; a container-isolated or disabled launcher is refused for every caller, and the row is created OWNED by the connection's user with the daemon-written `rafiki/installed-via`/`rafiki/installed-target` labels. Answers once the executor has connected, with the mode that was actually used in `install_mode`; refuses a target that carries another install (§"Installing executors over ssh" below) |
+| `InstallExecutor` | unary · childScoped | exempt — the installer derives the owner from the connection and checks the executor's owner itself | Put an executor on a machine reachable over ssh, through a LAUNCHER executor — the daemon never runs ssh itself. `target` (required) is an ssh destination, `via` a launcher machine name or id, `name` the new executor's machine name (empty = the destination's host part), plus `root`, `labels`, `admits`, `mode` (the install transport: empty or `auto` = probe the target and pick, `direct`, or `tunnel`; an unknown spelling is refused before any ssh runs) and `grant_child_id` (the agent whose executor set gains the executor; a child caller is always its own grantee, a user caller may name a running child it owns; checked before any ssh). A child caller is bounded to a launcher in its own reachable set; a container-isolated or disabled launcher is refused for every caller, and the row is created OWNED by the connection's user with the daemon-written `rafiki/installed-via`/`rafiki/installed-target` labels. Answers once the executor has connected, with the mode that was actually used in `install_mode`; refuses a target that carries another install (§"Installing executors over ssh" below) |
 | `UninstallExecutor` | unary · childScoped | exempt — the installer derives the owner from the connection and checks the executor's owner itself | Remove an executor installed over ssh, by machine name or id: the ssh session ends, the target's install marker is removed through the launcher when it holds this install's id, the recipe is tombstoned and the executor row deleted. A child credential may uninstall only an install made by itself or an ANCESTOR of it — authority flows down the tree, and a human's install is no child's to remove (§"Installing executors over ssh" below) |
 | `ExecutorSession` | server-streaming · userOnly | exempt — executor surface; owner checks are the executor admin seam's concern (out of scope) | The session-executor stream: mint or find the caller's own executor for this machine (§"ExecutorSession" below) |
 | `CreateUser` | unary · userOnly (admin-gated) | exempt — admin check in the handler | Mint a user row and, conditionally, a bearer token: `mint_token` ABSENT means the daemon mints iff OIDC login is NOT configured on it (so the user can authenticate at all); PRESENT is honoured as given. `email` stores a normalized, unique-among-active-users address. The response carries `created_at` (a `Timestamp`), `token` (empty when none), `token_reason` ("requested" / "oidc not configured" / "") and `login_configured`, so a client can word its hint without guessing. NEVER mints an admin — admins come only from `rafikid user create --admin` (§"User administration") |
@@ -4370,7 +4370,8 @@ already do. Full wire detail is in
 launcher machine name or id; empty = the caller's default), `name` (machine
 name; empty = the destination's host part, validated by the same rule as
 `EnrollExecutor`), `root` (defaults to the target's home directory), `labels`,
-`admits` and `mode` (the install transport; see below). `owner` and any
+`admits`, `mode` (the install transport; see below) and `grant_child_id`.
+`owner` and any
 `rafiki/`/`fundi/` label are refused — the daemon writes those — and the row is
 created with `isolation=none` and `workspace_mode=pinned`. The answer is the
 `ExecutorRow`, once the executor has connected (or the failure carries ssh's own
@@ -4393,6 +4394,17 @@ daemon's outcome for the most recent launch — `ok: <mode> launch <state> in
 <took>`, or `failed: <first line>`. **`last_launch` is IN-MEMORY:** it describes
 what THIS daemon process did, so it is empty after a restart until the next
 launch — a stored stale outcome would be a claim about a launch nobody watched.
+
+**Whose executor set grows.** Once the executor connects, the GRANTEE's executor
+set gains it (`addToExecutorSet`; a set that is `all` is unchanged and told by
+the connect hook instead). A child credential is always its own grantee, and its
+`grant_child_id` must be empty or its own id (`CodePermissionDenied` otherwise).
+A user credential grants the child named in `grant_child_id`, which must be a
+running, non-native child with the same owner; the unix socket's unattributed
+caller may name any running child. An unknown, foreign or exited child is one
+`CodePermissionDenied`, checked before any ssh. `rafiki executor install` fills
+the field from `RAFIKI_CHILD_ID`, so a script an agent runs from its own shell
+grants that agent; the SDKs never fill it.
 
 The launcher must be a NATIVE, enabled executor; a
 container-isolated one is never a launcher. A CHILD credential may install only

@@ -420,6 +420,12 @@ impl Client {
     /// its own refusal is the error a bad one returns. The answered
     /// [`pb::ExecutorRow`] carries `install_mode` and, once this daemon has
     /// launched it, `last_launch`.
+    ///
+    /// `grant_child_id` names an agent whose executor set gains the executor
+    /// once it connects. A child credential always grants itself, so for one
+    /// it is empty or its own id; a user credential may name only a running
+    /// child it owns. Nothing fills it from `RAFIKI_CHILD_ID`: set it
+    /// explicitly.
     pub async fn install_executor(
         &self,
         req: &pb::InstallExecutorRequest,

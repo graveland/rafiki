@@ -117,6 +117,33 @@ func TestExecutorInstallCmdModeFlag(t *testing.T) {
 	c.Eq(cobra.ShellCompDirectiveNoFileComp, directive, "completion directive")
 }
 
+// TestCLIExecutorInstallGrantToDefaultsToTheAgentShell pins --grant-to: a
+// script an agent runs inherits RAFIKI_CHILD_ID from the agent's tool shell, so
+// its install names that agent; an explicit flag wins, including the empty one.
+func TestCLIExecutorInstallGrantToDefaultsToTheAgentShell(t *testing.T) {
+	c := assert.NewAborting(t)
+	srv := &executorStubControl{installRow: &rafikiv1.ExecutorRow{
+		Id: "exec-9", Machine: "ublk-s2", Enabled: true, Connected: true,
+	}}
+	executorTestDaemon(t, srv)
+	t.Setenv(paths.ExecutorName, "laptop")
+
+	t.Setenv(paths.ChildID, "c_agent")
+	runExecutorCLI(t, "install", "brent@ublk-s2")
+	c.Require().NotNil(srv.sawInstall, "no InstallExecutor request")
+	c.Eq("c_agent", srv.sawInstall.GetGrantChildId(), "RAFIKI_CHILD_ID fills an omitted --grant-to")
+
+	runExecutorCLI(t, "install", "brent@ublk-s2", "--grant-to", "c_other")
+	c.Eq("c_other", srv.sawInstall.GetGrantChildId(), "an explicit --grant-to wins")
+
+	runExecutorCLI(t, "install", "brent@ublk-s2", "--grant-to", "")
+	c.Eq("", srv.sawInstall.GetGrantChildId(), `--grant-to "" grants no one even inside an agent's shell`)
+
+	t.Setenv(paths.ChildID, "")
+	runExecutorCLI(t, "install", "brent@ublk-s2")
+	c.Eq("", srv.sawInstall.GetGrantChildId(), "outside an agent's shell nothing is granted")
+}
+
 // A refused install must reach the operator as the daemon's own message,
 // because that message is where ssh's stderr travels: an invented summary would
 // delete the one clue that says what to fix on the via machine.

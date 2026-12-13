@@ -111,7 +111,10 @@ transport: empty or `"auto"` probes the target and self-dials when it can,
 `"direct"` requires that form, `"tunnel"` relays through the launcher — the
 value is sent verbatim and the daemon's refusal is the error a bad one returns.
 The row carries `install_mode` and, once this daemon has launched it,
-`last_launch`. `uninstall_executor(executor)` removes one by machine name or id.
+`last_launch`. `grant_child_id` names an agent whose executor set gains the
+executor once it connects (a child credential always grants itself; a user
+credential may name only a running child it owns).
+`uninstall_executor(executor)` removes one by machine name or id.
 
 `send` returns the generated `pb::SendResponse` with `effective_mode` set to
 the mode the daemon applied. From a fundi or claude agent's credential a send

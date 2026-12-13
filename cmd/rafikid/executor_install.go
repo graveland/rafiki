@@ -676,6 +676,10 @@ func (c *Controller) InstallExecutor(
 	if merr := validateInstallMode(requested); merr != nil {
 		return nil, merr
 	}
+	grantee, gerr := c.installGrantee(caller, req.GetGrantChildId())
+	if gerr != nil {
+		return nil, gerr
+	}
 
 	// 2. The launcher, and what it is allowed to do.
 	launcher, err := c.resolveInstallLauncher(ctx, caller, strings.TrimSpace(req.GetVia()))
@@ -871,13 +875,48 @@ func (c *Controller) InstallExecutor(
 		}
 	}
 	launched = true
-	// The install CONNECTED, fresh or reinstall: the installing agent's set gains
-	// the executor whoever made the row, because the row's author does not decide
+	// The install CONNECTED, fresh or reinstall: the grantee's set gains the
+	// executor whoever made the row, because the row's author does not decide
 	// who may use it.
-	if caller.ChildID != "" {
-		c.addToExecutorSet(caller.ChildID, executorID)
+	if grantee != "" {
+		c.addToExecutorSet(grantee, executorID)
 	}
 	return c.installedProtoRow(ctx, executorID)
+}
+
+// installGrantee is the agent whose executor set an install extends: a child
+// caller itself, else the child a user credential named in grant_child_id.
+//
+// A user credential reaches this through a script an agent runs from its own
+// shell (`rafiki executor install` fills the field from RAFIKI_CHILD_ID), so
+// without it an agent with a finite set installs a machine it then cannot use.
+// A user credential may extend only a child it owns; the unix socket's
+// unattributed caller (local trust, empty owner) may extend any child. An
+// unknown, foreign or exited child gets one refusal, before any ssh runs, so a
+// mistyped id never leaves an installed executor nobody asked to use.
+func (c *Controller) installGrantee(caller installCaller, requested string) (string, error) {
+	requested = strings.TrimSpace(requested)
+	if caller.ChildID != "" {
+		if requested != "" && requested != caller.ChildID {
+			return "", installErr(protocol.ErrPermissionDenied,
+				"grant_child_id must be empty or your own id: an agent's install joins only its own executor set")
+		}
+		return caller.ChildID, nil
+	}
+	if requested == "" {
+		return "", nil
+	}
+	refusal := installErr(protocol.ErrPermissionDenied,
+		"grant_child_id %s is not a running agent you own", requested)
+	if c.st == nil {
+		return "", refusal
+	}
+	snap, ok := c.st.Get(requested)
+	if !ok || snap.Native || snap.Status == protocol.StatusExited ||
+		(caller.OwnerUserID != "" && snap.OwnerUserID != caller.OwnerUserID) {
+		return "", refusal
+	}
+	return requested, nil
 }
 
 // createInstalledRow writes the executor row and its launch recipe for a fresh

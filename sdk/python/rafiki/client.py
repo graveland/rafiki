@@ -1982,6 +1982,7 @@ class Client:
         labels: "dict | None" = None,
         admits: "str | None" = None,
         mode: str = "",
+        grant_child_id: str = "",
     ) -> dict:
         """Install an executor on the ssh ``target`` through a launcher
         executor, and return the new executor row as a dict once it has
@@ -1997,7 +1998,13 @@ class Client:
         through the launcher. The value is sent unchanged — the daemon validates
         it and its message is the error a bad value raises. The row it returns
         carries ``install_mode`` and, once this daemon has launched it,
-        ``last_launch``."""
+        ``last_launch``.
+
+        ``grant_child_id`` names an agent whose executor set gains the executor
+        once it connects. A child credential always grants itself, so for one
+        it is empty or its own id; a user credential may name only a running
+        child it owns. Unlike the CLI, nothing fills it from
+        ``RAFIKI_CHILD_ID``: pass it explicitly."""
         req = _gen.control_pb.InstallExecutorRequest(
             target=target,
             via=via or "",
@@ -2006,6 +2013,7 @@ class Client:
             labels=_labels_wire(labels),
             admits=admits or "",
             mode=mode,
+            grant_child_id=grant_child_id,
         )
         row = self._call(
             "InstallExecutor", req, _gen.control_pb.InstallExecutorResponse

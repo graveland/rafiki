@@ -81,3 +81,15 @@ def test_install_executor_row_carries_install_mode_and_last_launch():
     assert row["id"] == "exec-1"
     assert row["installMode"] == "direct"
     assert row["lastLaunch"] == "ok: direct launch started in 1.2s"
+
+
+def test_install_executor_sends_grant_child_id():
+    seen = _capture(grant_child_id="c_agent")
+    assert seen["request"].grant_child_id == "c_agent"
+
+
+def test_install_executor_grants_no_one_by_default():
+    # The SDK never reads RAFIKI_CHILD_ID: only the CLI fills the field from the
+    # agent's shell, so a library call grants exactly what it names.
+    seen = _capture()
+    assert seen["request"].grant_child_id == ""

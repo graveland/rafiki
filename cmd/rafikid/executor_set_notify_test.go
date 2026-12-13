@@ -453,6 +453,106 @@ func TestInstallAddsToTheInstallersSet(t *testing.T) {
 	c.EqDeep([]string{executorAddedNotice("ublk-s2", []string{installTestLauncherN, "alpha", "ublk-s2"})}, log.of("c_kid"), "exactly one notice")
 }
 
+// A script an agent runs authenticates as the operator; grant_child_id is how
+// its install still joins that agent's finite set.
+func TestInstallGrantsTheNamedChildForAUserCaller(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	log := attachSteerLog(f.ctrl)
+	store := &setRecordStore{}
+	f.ctrl.setWriter = store
+	f.ctrl.seedAnnouncedExecutors(context.Background())
+	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
+	connectHook(f, func() string { return "exec-1" })
+
+	req := installReq(installTestLauncherN)
+	req.GrantChildId = "c_kid"
+	_, err := f.ctrl.InstallExecutor(context.Background(), installUserCaller(), req)
+	c.Require().NoError(err, "install")
+	waitPersists(t, f.ctrl)
+
+	want := []string{installTestLauncher, "exec-1"}
+	c.EqDeep(want, setOf(f, "c_kid"), "the named child's set")
+	stored, ok := store.stored("c_kid")
+	c.Require().True(ok, "the child's row was written")
+	c.EqDeep(want, stored, "the persisted set")
+	c.Len(log.of("c_kid"), 1, "one EXECUTOR ADDED notice")
+}
+
+// Without grant_child_id a user caller's install grants no one: the operator's
+// own installs leave every finite set alone.
+func TestInstallByAUserGrantsNoOneByDefault(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	f.ctrl.seedAnnouncedExecutors(context.Background())
+	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
+	connectHook(f, func() string { return "exec-1" })
+
+	_, err := f.ctrl.InstallExecutor(context.Background(), installUserCaller(), installReq(installTestLauncherN))
+	c.Require().NoError(err, "install")
+	c.EqDeep([]string{installTestLauncher}, setOf(f, "c_kid"), "the set is unchanged")
+}
+
+// Every refused grant runs no ssh: a wrong id must never leave an installed
+// executor behind that nobody asked to use.
+func TestInstallGrantRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		caller installCaller
+		grant  string
+		want   string
+	}{
+		{"unknown child", installUserCaller(), "c_ghost", "grant_child_id c_ghost is not a running agent you own"},
+		{"another owner's child", installUserCaller(), "c_foreign", "grant_child_id c_foreign is not a running agent you own"},
+		{"exited child", installUserCaller(), "c_gone", "grant_child_id c_gone is not a running agent you own"},
+		{"native subagent", installUserCaller(), "c_native", "grant_child_id c_native is not a running agent you own"},
+		{"a child naming another child", childInstallCaller("c_kid"), "c_other", "grant_child_id must be empty or your own id: an agent's install joins only its own executor set"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newInstallFixture(t)
+			seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
+			seedSetChild(t, f, "c_other", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
+			seedSetChild(t, f, "c_foreign", "u_someone_else", protocol.StatusIdle, nil)
+			seedSetChild(t, f, "c_gone", installTestOwner, protocol.StatusExited, []string{installTestLauncher})
+			f.ctrl.st.Insert(&childstore.Session{
+				ChildID: "c_native", Status: protocol.StatusIdle, StartedAt: time.Now(),
+				OwnerUserID: installTestOwner, Native: true,
+			})
+			req := installReq(installTestLauncherN)
+			req.GrantChildId = tc.grant
+			_, err := f.ctrl.InstallExecutor(context.Background(), tc.caller, req)
+			expectControllerError(t, err, protocol.ErrPermissionDenied, tc.want)
+			assert.NewAborting(t).Eq(0, f.launcher.probeCalls(), "a refused grant runs no ssh")
+		})
+	}
+}
+
+// The unix socket's unattributed caller is local trust: it may name any
+// running child, whoever owns it.
+func TestInstallGrantFromTheUnixSocketNamesAnyRunningChild(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	f.ctrl.seedAnnouncedExecutors(context.Background())
+	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
+	connectHook(f, func() string { return "exec-1" })
+
+	grantee, err := f.ctrl.installGrantee(installCaller{}, "c_kid")
+	c.Require().NoError(err, "the socket caller may grant")
+	c.Eq("c_kid", grantee, "grantee")
+}
+
+// A child naming itself is the same as naming no one.
+func TestInstallGrantOfItselfByAChild(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
+	for _, grant := range []string{"", "c_kid"} {
+		grantee, err := f.ctrl.installGrantee(childInstallCaller("c_kid"), grant)
+		c.Require().NoError(err, "grant %q", grant)
+		c.Eq("c_kid", grantee, "grantee for %q", grant)
+	}
+}
+
 // The row's author does not decide who may use it: a reinstall of a row the CLI
 // made still joins the reinstaller's set.
 func TestReinstallAddsToTheReinstallersSet(t *testing.T) {

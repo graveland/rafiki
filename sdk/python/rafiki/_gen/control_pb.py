@@ -3610,6 +3610,7 @@ class InstallExecutorRequest:
     labels: dict[str, str] = dataclasses.field(default_factory=dict)
     admits: str = ""
     mode: str = ""
+    grant_child_id: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -3627,6 +3628,8 @@ class InstallExecutorRequest:
             out["admits"] = self.admits
         if self.mode != "":
             out["mode"] = self.mode
+        if self.grant_child_id != "":
+            out["grantChildId"] = self.grant_child_id
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "InstallExecutorRequest":
@@ -3652,6 +3655,9 @@ class InstallExecutorRequest:
         _v = _d.get("mode")
         if _v is not None:
             obj.mode = _v
+        _v = _d.get("grantChildId")
+        if _v is not None:
+            obj.grant_child_id = _v
         return obj
 
 @dataclasses.dataclass

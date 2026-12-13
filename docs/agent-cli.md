@@ -907,7 +907,7 @@ Put a rafiki executor on a machine reachable over ssh, or take one away:
 ```sh
 rafiki executor install <target> [--via <machine|id>] [--name <name>]
                                [--root <dir>] [--label k=v]… [--admits <sel>]
-                               [--mode auto|direct|tunnel]
+                               [--mode auto|direct|tunnel] [--grant-to <child id>]
 rafiki executor uninstall <name|id>
 ```
 
@@ -925,6 +925,12 @@ REUSES that executor — same row, same id, so a pinned `executor: <name>` keeps
 working — and ignores the new `--label`/`--root`/`--admits`; change those with
 `rafiki executor label`. An install proceeds only onto a target that is empty
 for its namespace or that carries this executor's own install.
+
+`--grant-to` names an agent whose executor set gains the new executor once it
+connects. It defaults to `$RAFIKI_CHILD_ID`, which every agent's tool shell
+carries, so a script an agent runs (authenticating as you) installs a machine
+that agent can use. The child must be a running agent you own, else the install
+is refused before any ssh; `--grant-to ""` grants no one.
 
 `--mode` picks how the installed executor reaches the daemon, and is stored on
 the recipe once: `direct` starts a detached executor on the target that dials

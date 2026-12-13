@@ -254,6 +254,8 @@ c.delete_model_alias("ds")                             # not_found when there is
 # the transport: "" or "auto" probes the target and self-dials when it can,
 # "direct" requires that form, "tunnel" relays through the launcher. The row
 # carries `install_mode` and, once this daemon has launched it, `last_launch`.
+# grant_child_id names an agent whose executor set gains the new executor (a
+# child credential always grants itself; a user one may name a child it owns).
 row = c.install_executor("ublk-s2", via="greyshift", labels={"rack": "r1"}, mode="direct")
 c.uninstall_executor("ublk-s2")
 

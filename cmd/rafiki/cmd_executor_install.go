@@ -43,7 +43,14 @@ dialling form and is refused when the target cannot reach the daemon. tunnel
 always relays through the launcher.
 
 The installed executor is restarted automatically on its next use, so a machine
-that reboots does not need re-installing.`,
+that reboots does not need re-installing.
+
+--grant-to names an agent whose executor set gains the new executor once it
+connects. It defaults to RAFIKI_CHILD_ID, which every agent's tool shell
+carries, so a script an agent runs (which authenticates as you) installs a
+machine that agent can then use. The agent must be one you own and running;
+otherwise the install is refused before anything runs. --grant-to "" grants
+no one.`,
 		Args: cobra.ExactArgs(1),
 		RunE: runExecutorInstall,
 	}
@@ -53,6 +60,7 @@ that reboots does not need re-installing.`,
 	cmd.Flags().StringArray("label", nil, "Label to set on the new executor (repeatable, k=v)")
 	cmd.Flags().String("admits", "", "Executor-side admission selector over child labels")
 	cmd.Flags().String("mode", "auto", "Install transport: auto|direct|tunnel")
+	cmd.Flags().String("grant-to", "", "Agent (child id) whose executor set gains the new executor; defaults to $RAFIKI_CHILD_ID, \"\" for none")
 	// Completion lists the modes without enforcing them: a wrong value is the
 	// daemon's refusal to give, so it is sent rather than swallowed here.
 	_ = cmd.RegisterFlagCompletionFunc("mode", cobra.FixedCompletions(
@@ -88,15 +96,17 @@ func runExecutorInstall(cmd *cobra.Command, args []string) error {
 	// installMode, not `mode`: the output mode already owns that name in this
 	// function, and the two are unrelated user decisions.
 	installMode, _ := cmd.Flags().GetString("mode")
+	grantTo := installGrantTo(cmd)
 
 	resp, err := ep.control().InstallExecutor(cmdCtx(cmd), connect.NewRequest(&rafikiv1.InstallExecutorRequest{
-		Target: args[0],
-		Via:    via,
-		Name:   name,
-		Root:   root,
-		Labels: labels,
-		Admits: admits,
-		Mode:   installMode,
+		Target:       args[0],
+		Via:          via,
+		Name:         name,
+		Root:         root,
+		Labels:       labels,
+		Admits:       admits,
+		Mode:         installMode,
+		GrantChildId: grantTo,
 	}))
 	if err != nil {
 		return connectVerbErr(err, ep.describe)
@@ -113,6 +123,17 @@ func runExecutorInstall(cmd *cobra.Command, args []string) error {
 	// emits per row, so a script reads one message whether it listed or
 	// installed.
 	return emitProto(os.Stdout, row, mode)
+}
+
+// installGrantTo is --grant-to, defaulting to the agent whose shell runs the
+// command. An explicit flag wins even when empty: --grant-to "" is how a
+// script run by an agent installs a machine for the operator alone.
+func installGrantTo(cmd *cobra.Command) string {
+	if cmd.Flags().Changed("grant-to") {
+		v, _ := cmd.Flags().GetString("grant-to")
+		return v
+	}
+	return paths.Get(paths.ChildID)
 }
 
 // thisMachineExecutorName is --via's default: the name this machine's executor
