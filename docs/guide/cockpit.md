@@ -407,10 +407,13 @@ is not a snapshot of which memories are in the subtree.
 ## Answering questions
 
 Press `^Q` to open the questions an agent has asked you. The left column lists
-the open ones grouped by ledger, oldest first, each marked `operator`, `asker`
+the open ones grouped by asker, oldest first, each marked `operator`, `asker`
 or `asker closed`, and the right column previews the selected question with its
-thread. The status line carries a count of the questions that are yours to
-answer, and hides at zero.
+thread. A group whose ledger names a child (`child.<id>`) is headed by that
+agent's place in the tree (`Sentinel/reviewer/worker`), never by the id: an id
+is not something the cockpit can look up. A ledger that is already a name
+(`projects.rafiki`) is shown as it stands. The status line carries a count of
+the questions that are yours to answer, and hides at zero.
 
 `⏎` opens the question view: the record full width, with the title, the body
 rendered as markdown, the options numbered in the agent's order with every

@@ -11,6 +11,7 @@ package rail
 
 import (
 	"sort"
+	"strings"
 	"sync"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -244,6 +245,42 @@ func (r *Rail) Get(childID string) (Node, bool) {
 		return Node{}, false
 	}
 	return *n, true
+}
+
+// NamePath is the child's display path: its ancestors' names and its own,
+// joined by "/" from the top-level agent down (Sentinel/reviewer/worker). A
+// child whose parent the rail does not hold starts its own path, so a foreign
+// or just-reattached child still reads as a name rather than an id. A node with
+// no name falls back to its id at that position, and the walk is bounded by the
+// row count so a malformed parent cycle terminates.
+func (r *Rail) NamePath(childID string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if childID == "" {
+		return ""
+	}
+	cur, ok := r.nodes[childID]
+	if !ok {
+		return ""
+	}
+	names := make([]string, 0, 4)
+	for i := 0; ok && i <= len(r.nodes); i++ {
+		name := cur.Name
+		if name == "" {
+			name = cur.ChildID
+		}
+		names = append(names, name)
+		parent, found := r.nodes[cur.ParentID]
+		if !found {
+			break
+		}
+		cur = parent
+	}
+	// Collected leaf first, so reverse for the display order.
+	for i, j := 0, len(names)-1; i < j; i, j = i+1, j-1 {
+		names[i], names[j] = names[j], names[i]
+	}
+	return strings.Join(names, "/")
 }
 
 // Remove drops one node and reparents nothing: a closed child's descendants

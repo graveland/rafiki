@@ -20,6 +20,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/tui/rail"
 )
 
 // questionsTestControl is the daemon side of the questions RPCs. It records
@@ -1335,4 +1336,42 @@ func TestCloneDoesNotWarnAboutTheSourcesQuestions(t *testing.T) {
 
 	_, _ = c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	ck.Nil(c.questionsAsk, "a clone closes nothing")
+}
+
+// The list heading and the preview's head name the asking agent, not the child
+// id: nothing in the cockpit lets the operator look a child id up, so an id
+// names nothing. A ledger that is not a child ledger is already a name and is
+// shown as it stands.
+func TestQuestionHeadsNameTheAskingChildNotItsID(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	asked := questionRowFor("q_01", "child.c_child", 1, 1, func(q *rafikiv1.Question) {
+		q.AskedBy = "c_child"
+		q.AskedByName = "reviewer"
+	})
+	project := questionRowFor("q_02", "projects.rafiki", 1, 2)
+	c := questionsOverlayCockpit(t, asked, project)
+	c.rail.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_root", Name: "Sentinel", Labels: map[string]string{}},
+		{ChildId: "c_child", Name: "reviewer", Labels: map[string]string{rail.ParentLabel: "c_root"}},
+	})
+	c.questions.rebuild()
+
+	screen := ansi.Strip(c.View().Content)
+	ck.StrContains(screen, "Sentinel/reviewer", "the heading and the head name the asker's path")
+	ck.NotStrContains(screen, "child.c_child", "the child ledger id is not shown")
+	ck.StrContains(screen, "projects.rafiki", "a project ledger is already a name")
+}
+
+// A child the rail does not hold (another client's, or one that has left) has
+// no path, so the name the question itself reports is used instead.
+func TestQuestionHeadFallsBackToTheReportedName(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "child.c_gone", 1, 1, func(q *rafikiv1.Question) {
+		q.AskedBy = "c_gone"
+		q.AskedByName = "worker"
+	})
+	c := questionsOverlayCockpit(t, q)
+
+	screen := ansi.Strip(c.View().Content)
+	ck.StrContains(screen, "worker", "the name the daemon reported is the fallback")
 }

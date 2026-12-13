@@ -255,13 +255,24 @@ type questionDraft struct {
 }
 
 type questionRow struct {
-	group  string
+	group string
+	// label is what the group heading shows. It is the ledger, except when the
+	// ledger names a child (child.<id>), where it is that child's display path:
+	// a child id is not something the operator can look up anywhere in the
+	// cockpit, so it names nothing.
+	label  string
 	q      *rafikiv1.Question
 	header bool
 }
 
 type questionsOverlay struct {
 	view *questionsView
+
+	// childPath names a child for display (parent/child/...), supplied by the
+	// cockpit's rail. Nil when the overlay is built without one; empty when the
+	// rail does not hold that child, in which case the name the question itself
+	// reports is used instead.
+	childPath func(string) string
 
 	mode   questionsMode
 	openID string
@@ -396,7 +407,7 @@ func (o *questionsOverlay) rebuild() {
 	sort.Strings(names)
 	rows := make([]questionRow, 0, len(o.rows))
 	for _, name := range names {
-		rows = append(rows, questionRow{group: name, header: true})
+		rows = append(rows, questionRow{group: name, label: o.groupLabel(name), header: true})
 		for _, q := range groups[name] {
 			rows = append(rows, questionRow{group: name, q: q})
 		}
@@ -882,9 +893,19 @@ func (o *questionsOverlay) keepDraft() {
 // browser does: it owns every key while it is up.
 func (c *Cockpit) openQuestions() tea.Cmd {
 	o := newQuestionsOverlay(&c.questionView)
+	o.childPath = c.childPath
 	c.questions = o
 	o.rebuild()
 	return nil
+}
+
+// childPath is the overlay's name for a child: the rail's display path
+// (parent/child/...), empty when the rail does not hold it.
+func (c *Cockpit) childPath(childID string) string {
+	if c.rail == nil {
+		return ""
+	}
+	return c.rail.NamePath(childID)
 }
 
 func (c *Cockpit) closeQuestions() tea.Cmd {
@@ -1379,6 +1400,41 @@ func (c *Cockpit) questionsViewText() string {
 	return strings.Join(lines, "\n")
 }
 
+// childLedgerPrefix is how a ledger names a child: child.<child id>. The
+// daemon derives it from the asker, so the id in it is the same one the rail
+// keys its rows by.
+const childLedgerPrefix = "child."
+
+// askerPath names the agent that asked a question. The rail's path
+// (parent/child/...) is preferred, because it says where in the tree this agent
+// sits and every part of it is a name; the name the daemon reported is the
+// fallback for a child the rail does not hold (another client's, or one that has
+// left), and a question with neither gets no label rather than a bare id.
+func (o *questionsOverlay) askerPath(q *rafikiv1.Question) string {
+	id := q.GetAskedBy()
+	if id == "" {
+		id, _ = strings.CutPrefix(q.GetLedger(), childLedgerPrefix)
+	}
+	if id != "" && o.childPath != nil {
+		if path := o.childPath(id); path != "" {
+			return sanitizeControlChars(path)
+		}
+	}
+	return sanitizeControlChars(q.GetAskedByName())
+}
+
+// groupLabel is the list's heading for one ledger. A ledger that names a child
+// is shown as that child's display path, since a child id is not something the
+// operator can look up; any other ledger is already a name and is shown as is.
+func (o *questionsOverlay) groupLabel(ledger string) string {
+	if id, ok := strings.CutPrefix(ledger, childLedgerPrefix); ok && o.childPath != nil {
+		if path := o.childPath(id); path != "" {
+			return sanitizeControlChars(path)
+		}
+	}
+	return sanitizeControlChars(ledger)
+}
+
 func (o *questionsOverlay) listWidth(width int) int {
 	if width < 5 {
 		return 0
@@ -1386,7 +1442,7 @@ func (o *questionsOverlay) listWidth(width int) int {
 	longest := railMin
 	for _, row := range o.rows {
 		if row.header {
-			longest = max(longest, 2+ansi.StringWidth(row.group)+2)
+			longest = max(longest, 2+ansi.StringWidth(row.label)+2)
 			continue
 		}
 		longest = max(longest, 4+ansi.StringWidth(row.q.GetTitle()))
@@ -1433,9 +1489,9 @@ func (o *questionsOverlay) listView(width, height int) string {
 	for i, row := range o.rows[top : top+visible] {
 		var text string
 		if row.header {
-			text = styleMeta.Render(clip(sanitizeControlChars(row.group), max(1, width)))
+			text = styleMeta.Render(clip(row.label, max(1, width)))
 			if top+i == o.cursor {
-				text = styleFocusBadge.Render(clip("> "+sanitizeControlChars(row.group), max(1, width)))
+				text = styleFocusBadge.Render(clip("> "+row.label, max(1, width)))
 			}
 		} else {
 			text = clip("  "+o.rowText(row), max(1, width))
@@ -1466,16 +1522,20 @@ func (o *questionsOverlay) previewView(width, height int) string {
 		}
 	}
 	var rows []string
-	head := q.GetId()
-	if ledger := q.GetLedger(); ledger != "" {
-		head = ledger + " · " + head
+	// The head names the asker, not the question: a question id is not
+	// something the operator can act on anywhere in the cockpit.
+	head := o.askerPath(q)
+	if head == "" {
+		head = sanitizeControlChars(q.GetLedger())
 	}
-	rows = append(rows, clip(sanitizeControlChars(head), max(1, width)))
+	if head != "" {
+		rows = append(rows, clip(head, max(1, width)))
+	}
 	meta := fmt.Sprintf("rev %d · %s · %s turn", q.GetRev(), q.GetState(), q.GetTurn())
 	if q.GetGroupId() != "" {
 		meta += " · group " + q.GetGroupId()
 	}
-	if q.GetAskedByName() != "" {
+	if o.askerPath(q) == "" && q.GetAskedByName() != "" {
 		meta += " · asked by " + q.GetAskedByName()
 	}
 	if q.GetAskerClosed() {
@@ -1526,12 +1586,12 @@ func (o *questionsOverlay) questionView(width, height int) string {
 	// scrolled to keep it on screen.
 	cursorLine := -1
 	head := q.GetTitle()
-	if ledger := q.GetLedger(); ledger != "" {
-		head = ledger + " · " + head
+	if path := o.askerPath(q); path != "" {
+		head = path + " · " + head
 	}
 	rows = append(rows, clip(sanitizeControlChars(head), max(1, width)))
 	meta := fmt.Sprintf("rev %d · %s · %s turn", q.GetRev(), q.GetState(), q.GetTurn())
-	if q.GetAskedByName() != "" {
+	if o.askerPath(q) == "" && q.GetAskedByName() != "" {
 		meta += " · asked by " + q.GetAskedByName()
 	}
 	if q.GetAskerClosed() {

@@ -4,6 +4,7 @@ package rail_test
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -877,4 +878,45 @@ func TestSeedCopiesContextWindow(t *testing.T) {
 	})
 	n, _ = r.Get("c_1")
 	c.Eq(1_000_000, n.ContextWindow, "ContextWindow after re-seed")
+}
+
+// NamePath is what the cockpit shows instead of a child id: the ancestors'
+// names and the child's own, from the top-level agent down.
+func TestNamePathWalksTheParentChain(t *testing.T) {
+	c := assert.NewCollecting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{
+		summary("c_root", "Sentinel", "", "idle", 1),
+		summary("c_mid", "reviewer", "c_root", "idle", 2),
+		summary("c_leaf", "worker", "c_mid", "idle", 3),
+	})
+	c.Eq("Sentinel/reviewer/worker", r.NamePath("c_leaf"), "leaf path")
+	c.Eq("Sentinel/reviewer", r.NamePath("c_mid"), "middle path")
+	c.Eq("Sentinel", r.NamePath("c_root"), "a top-level child is its own name")
+	c.Eq("", r.NamePath("c_unknown"), "a child the rail does not hold has no path")
+	c.Eq("", r.NamePath(""), "no id, no path")
+}
+
+// A parent the rail does not hold ends the path where the tree ends, so a child
+// attached under a row this client never saw still reads as a name.
+func TestNamePathStopsAtAParentTheRailDoesNotHold(t *testing.T) {
+	c := assert.NewCollecting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{summary("c_leaf", "worker", "c_absent", "idle", 1)})
+	c.Eq("worker", r.NamePath("c_leaf"), "path")
+}
+
+// A nameless row falls back to its id at that position rather than leaving a
+// blank segment, and a parent cycle terminates instead of looping.
+func TestNamePathFallsBackToTheIDAndTerminatesACycle(t *testing.T) {
+	c := assert.NewCollecting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{
+		{ChildId: "c_named", Name: "", Status: "idle", Labels: map[string]string{}},
+		summary("c_loop_a", "a", "c_loop_b", "idle", 2),
+		summary("c_loop_b", "b", "c_loop_a", "idle", 3),
+	})
+	c.Eq("c_named", r.NamePath("c_named"), "an unnamed row shows its id")
+	got := r.NamePath("c_loop_a")
+	c.True(strings.Contains(got, "a") && strings.Contains(got, "b"), "a cycle terminates with both names, got %q", got)
 }
