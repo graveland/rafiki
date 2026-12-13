@@ -73,24 +73,39 @@ func (s *questionService) caller(ctx context.Context) (questionCaller, error) {
 		return questionCaller{}, connect.NewError(connect.CodePermissionDenied,
 			errors.New("questions require a named user credential or a top-level agent's credential"))
 	}
-	snap, ok := s.c.st.Get(id.ChildID)
-	if !ok || !askingCapable(snap) {
+	return s.callerForChild(id.ChildID)
+}
+
+// callerForChild resolves a child id into a question caller from ONE current
+// snapshot of its row, refusing a child that is not asking-capable.
+//
+// It is the PER-CALL entry point for the agent tools as well as the Connect
+// verbs: a tool binding carries only the child id, and the capability is
+// re-evaluated here on every call, so a child that stops being asking-capable
+// (it gains a parent label, its kind changes, its owner is cleared, its row is
+// gone) is refused at the CALL rather than at the spawn. That is design §4's
+// "evaluated per call from ONE current snapshot of the caller's child row".
+func (s *questionService) callerForChild(childID string) (questionCaller, error) {
+	snap, ok := s.c.st.Get(childID)
+	if childID == "" || !ok || !askingCapable(snap) {
 		return questionCaller{}, connect.NewError(connect.CodePermissionDenied,
 			errors.New("questions are for top-level agents with an owner"))
 	}
 	return questionCaller{
 		owner:     snap.OwnerUserID,
-		actor:     questions.Actor{Kind: questions.AuthorAsker, ID: id.ChildID},
-		child:     id.ChildID,
+		actor:     questions.Actor{Kind: questions.AuthorAsker, ID: childID},
+		child:     childID,
 		childName: snap.Name,
 	}, nil
 }
 
 // askingCapable is the one asking-capable rule, applied to ONE snapshot of a
 // child row: registered, non-native, kind fundi or claude, top-level (no
-// rafiki/parent label) and owned. Every face that asks evaluates it here (the
-// Connect verbs through caller, the agent tools through questionServiceForChild
-// and questionServiceForSpawn), so no face can widen it.
+// rafiki/parent label) and owned. Every face that asks evaluates it here: the
+// Connect verbs and the agent tools both through callerForChild (the tools on
+// every call), agent_report through the snapshot it already holds, and the
+// tool OFFER through questionServiceForChild / questionServiceForSpawn. No face
+// has its own copy.
 //
 // It is deliberately a snapshot test and not a live-state walk: the design
 // makes it per call, from the caller's current row, because a child that gains
@@ -246,6 +261,14 @@ func (s *questionService) replyQuestion(ctx context.Context, caller questionCall
 		return connectapi.QuestionRow{}, questionStoreError(err)
 	}
 	s.committedWithDelivery(q, inserted)
+	// An ASKER's reply bumps the revision and usually flips the question back to
+	// the operator's turn, so it is a NEW actionable revision: it marks the
+	// asker exactly as a create or an edit does (design §7 wakes a quiet
+	// spawner on a new revision, not on every settle). An operator's reply is
+	// the operator's own act and wakes nobody.
+	if caller.child != "" {
+		s.c.noteQuestionAsked(q.AskedBy)
+	}
 	return s.row(q), nil
 }
 

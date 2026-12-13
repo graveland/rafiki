@@ -49,11 +49,12 @@ type fakeQuestionStore struct {
 	// The arguments of the last write/read, so a binding test can assert that
 	// the caller the adapter carries is the one the store was called with (and
 	// that no tool argument widened it).
-	gotOwner  string
-	gotAsker  string
-	gotFilter questions.ListFilter
-	gotCreate questions.CreateInput
-	gotUpdate questions.UpdateInput
+	gotOwner   string
+	gotAsker   string
+	gotAskedBy string
+	gotFilter  questions.ListFilter
+	gotCreate  questions.CreateInput
+	gotUpdate  questions.UpdateInput
 }
 
 func (f *fakeQuestionStore) record(name string) {
@@ -128,8 +129,11 @@ func (f *fakeQuestionStore) OpenForAsker(context.Context, string) ([]questions.Q
 	return nil, f.err
 }
 
-func (f *fakeQuestionStore) HasOpenOperatorTurn(context.Context, string) (bool, string, error) {
+func (f *fakeQuestionStore) HasOpenOperatorTurn(_ context.Context, askedBy string) (bool, string, error) {
 	f.record("HasOpenOperatorTurn")
+	f.mu.Lock()
+	f.gotAskedBy = askedBy
+	f.mu.Unlock()
 	return f.openTurn, f.openTitle, f.err
 }
 

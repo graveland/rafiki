@@ -333,3 +333,47 @@ func materializedQuestionToolsFromSession(t *testing.T, sess *mcp.ClientSession)
 	}
 	return out
 }
+
+// TestQuestionBindingReChecksEligibilityOnEveryCall pins design §4's per-call
+// rule on the tool face: asking-capable is evaluated from ONE CURRENT snapshot
+// of the child row on every call, so a child that stops being eligible after its
+// binding was built is refused at the next call, not left holding a capability
+// it was granted at spawn. A fundi runtime can outlive a lot; this is what keeps
+// the rule from freezing at spawn time.
+func TestQuestionBindingReChecksEligibilityOnEveryCall(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*childstore.Session)
+	}{
+		{"gains a parent label", func(s *childstore.Session) {
+			s.Labels = map[string]string{childstore.LabelParent: "c_root"}
+		}},
+		{"changes kind", func(s *childstore.Session) { s.Kind = protocol.KindScript }},
+		{"loses its owner", func(s *childstore.Session) { s.OwnerUserID = "" }},
+		{"is tombstoned as native", func(s *childstore.Session) { s.Native = true }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c := questionCallerFixture(t)
+			store := &fakeQuestionStore{question: questions.Question{ID: "q_1", AskedBy: "c_fundi"}}
+			c.questionStore = store
+			// The binding is built while the child IS asking-capable.
+			svc := c.questionServiceForChild("c_fundi")
+			ck.NotNil(svc, "the fixture child is asking-capable at binding time")
+			if _, err := svc.Create(context.Background(), tools.QuestionCreate{Title: "t", Body: "b"}); err != nil {
+				t.Fatalf("Create before the change: %v", err)
+			}
+
+			reached := len(store.called())
+			ck.Require().NoError(c.st.Update("c_fundi", tc.mutate), "mutate the row")
+
+			_, err := svc.Create(context.Background(), tools.QuestionCreate{Title: "t", Body: "b"})
+			ck.Require().Error(err, "a child that stopped being asking-capable must be refused")
+			ck.Eq("questions are for top-level agents with an owner", err.Error())
+			_, err = svc.Get(context.Background(), "q_1")
+			ck.Require().Error(err, "a read is re-checked too, not only a write")
+			ck.Eq(reached, len(store.called()), "a refused call reaches no store, got %v", store.called())
+		})
+	}
+}

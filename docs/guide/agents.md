@@ -283,10 +283,12 @@ not being watched pays a turn for each one. Spawn it with `notify: "result"`
 woken only when something needs it:
 
 - the turn ended with a result recorded (`agent_result`);
-- the agent asked or revised a question since its last settle (a top-level
-  agent asks with `question_create`; a child with a parent sends
-  `agent_report kind=question` as its own report, not through the settle). A
-  question that stays open wakes the spawner once, not on every later settle;
+- the agent asked or revised a question since its last settle. This clause is
+  about a TOP-LEVEL agent, whose spawner is an MCP session: it asks with
+  `question_create`, and a question that stays open wakes that session once, not
+  on every later turn. A child with a parent is never asking-capable and has no
+  question tools; it asks its coordinator with `agent_report kind=question`,
+  which reaches the coordinator as a message whatever its `notify` policy;
 - the turn failed;
 - the child's own budget cap is breached;
 - the child exited or failed, including after a daemon restart.

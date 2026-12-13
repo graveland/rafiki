@@ -17,43 +17,51 @@ import (
 )
 
 // childQuestionBinding is the question tools' view of one asking child: the
-// same questionService the Connect verbs run, with the caller resolved ONCE at
-// construction.
+// same questionService the Connect verbs run, carrying the CHILD ID and nothing
+// else.
 //
-// The binding carries the caller because a tool argument must never be able to
-// name a different asker or owner, and because a tool has no request identity to
-// resolve one from. Every authority check still runs on every call inside
-// questionService (the asking-capable snapshot, the exact asked_by, the revision
-// checks, the field caps, the secret refusal), so the two faces are one rule:
-// a child credential gets exactly what the MCP face and the fundi tools give it.
+// It carries the id rather than a resolved caller because the capability is
+// re-evaluated on EVERY call, from one current snapshot of the child's row
+// (questionService.callerForChild). Design §4 makes asking-capable a per-call
+// property, and a fundi runtime outlives a lot: a child that gains a parent
+// label, changes kind or loses its owner must be refused at its next call, not
+// keep a capability it was granted at spawn. The id is the only thing a tool
+// argument could never influence, so binding it at construction is what keeps
+// an argument from naming a different asker or owner.
+//
+// Every other authority check runs per call inside questionService as well (the
+// exact asked_by, the revision checks, the field caps, the secret refusal), so
+// the two faces are one rule: a child credential gets exactly what the MCP face
+// and the fundi tools give it.
 type childQuestionBinding struct {
-	svc    *questionService
-	caller questionCaller
+	svc     *questionService
+	childID string
 }
 
 var _ tools.QuestionService = childQuestionBinding{}
+
+// caller re-resolves the bound child through the one-snapshot helper, so every
+// tool call is evaluated against the child row as it stands NOW.
+func (b childQuestionBinding) caller() (questionCaller, error) {
+	return b.svc.callerForChild(b.childID)
+}
 
 // questionServiceForChild is the question binding for a child whose stored row
 // exists (the MCP face and every resumed or recovered child). It returns a nil
 // INTERFACE when the child is not asking-capable, so the tools' nil-means-decline
 // rule fires and no question tool is offered at all.
+//
+// The check here decides only whether the tools are OFFERED; the binding it
+// returns re-checks on every call, so a later change to the row is honoured.
 func (c *Controller) questionServiceForChild(childID string) tools.QuestionService {
 	if c.questionStore == nil || childID == "" {
 		return nil
 	}
-	snap, ok := c.st.Get(childID)
-	if !ok || !askingCapable(snap) {
+	svc := &questionService{c: c, store: c.questionStore}
+	if _, err := svc.callerForChild(childID); err != nil {
 		return nil
 	}
-	return childQuestionBinding{
-		svc: &questionService{c: c, store: c.questionStore},
-		caller: questionCaller{
-			owner:     snap.OwnerUserID,
-			actor:     questions.Actor{Kind: questions.AuthorAsker, ID: childID},
-			child:     childID,
-			childName: snap.Name,
-		},
-	}
+	return childQuestionBinding{svc: svc, childID: childID}
 }
 
 // questionServiceForSpawn is questionServiceForChild for a fresh SPAWN, where
@@ -76,14 +84,12 @@ func (c *Controller) questionServiceForSpawn(req protocol.SpawnRequest, childID,
 	if req.Kind != protocol.KindFundi && req.Kind != protocol.KindClaude {
 		return nil
 	}
+	// The OFFER is decided from the request; every later call re-resolves the
+	// child from the store (the session is registered before the runtime starts,
+	// so the row is there by the first tool call).
 	return childQuestionBinding{
-		svc: &questionService{c: c, store: c.questionStore},
-		caller: questionCaller{
-			owner:     ownerUserID,
-			actor:     questions.Actor{Kind: questions.AuthorAsker, ID: childID},
-			child:     childID,
-			childName: req.Name,
-		},
+		svc:     &questionService{c: c, store: c.questionStore},
+		childID: childID,
 	}
 }
 
@@ -100,7 +106,11 @@ func questionToolError(err error) error {
 }
 
 func (b childQuestionBinding) Create(ctx context.Context, in tools.QuestionCreate) (tools.QuestionView, error) {
-	row, err := b.svc.createQuestion(ctx, b.caller, questions.CreateInput{
+	caller, err := b.caller()
+	if err != nil {
+		return tools.QuestionView{}, questionToolError(err)
+	}
+	row, err := b.svc.createQuestion(ctx, caller, questions.CreateInput{
 		Ledger:      in.Ledger,
 		Title:       in.Title,
 		Body:        in.Body,
@@ -122,7 +132,11 @@ func (b childQuestionBinding) Create(ctx context.Context, in tools.QuestionCreat
 // request to clear it (an update cannot move a question between ledgers or
 // groups).
 func (b childQuestionBinding) Update(ctx context.Context, id string, expectRev int64, in tools.QuestionCreate) (tools.QuestionView, error) {
-	row, err := b.svc.updateQuestion(ctx, b.caller, id, expectRev, questions.UpdateInput{
+	caller, err := b.caller()
+	if err != nil {
+		return tools.QuestionView{}, questionToolError(err)
+	}
+	row, err := b.svc.updateQuestion(ctx, caller, id, expectRev, questions.UpdateInput{
 		Title:       in.Title,
 		Body:        in.Body,
 		Options:     optionInputs(in.Options),
@@ -136,7 +150,11 @@ func (b childQuestionBinding) Update(ctx context.Context, id string, expectRev i
 }
 
 func (b childQuestionBinding) Withdraw(ctx context.Context, id string, expectRev int64) (tools.QuestionView, error) {
-	row, err := b.svc.withdrawQuestion(ctx, b.caller, id, expectRev)
+	caller, err := b.caller()
+	if err != nil {
+		return tools.QuestionView{}, questionToolError(err)
+	}
+	row, err := b.svc.withdrawQuestion(ctx, caller, id, expectRev)
 	if err != nil {
 		return tools.QuestionView{}, questionToolError(err)
 	}
@@ -144,7 +162,11 @@ func (b childQuestionBinding) Withdraw(ctx context.Context, id string, expectRev
 }
 
 func (b childQuestionBinding) Reply(ctx context.Context, id string, rev int64, text string) (tools.QuestionView, error) {
-	row, err := b.svc.replyQuestion(ctx, b.caller, id, rev, text)
+	caller, err := b.caller()
+	if err != nil {
+		return tools.QuestionView{}, questionToolError(err)
+	}
+	row, err := b.svc.replyQuestion(ctx, caller, id, rev, text)
 	if err != nil {
 		return tools.QuestionView{}, questionToolError(err)
 	}
@@ -164,7 +186,11 @@ func (b childQuestionBinding) List(ctx context.Context, f tools.QuestionFilter) 
 		}
 		since = at
 	}
-	rows, _, err := b.svc.listQuestions(ctx, b.caller, questions.ListFilter{
+	caller, err := b.caller()
+	if err != nil {
+		return nil, questionToolError(err)
+	}
+	rows, _, err := b.svc.listQuestions(ctx, caller, questions.ListFilter{
 		State:   questions.State(f.State),
 		Turn:    questions.Turn(f.Turn),
 		Ledger:  f.Ledger,
@@ -183,7 +209,11 @@ func (b childQuestionBinding) List(ctx context.Context, f tools.QuestionFilter) 
 }
 
 func (b childQuestionBinding) Get(ctx context.Context, id string) (tools.QuestionView, error) {
-	row, err := b.svc.getQuestion(ctx, b.caller, id)
+	caller, err := b.caller()
+	if err != nil {
+		return tools.QuestionView{}, questionToolError(err)
+	}
+	row, err := b.svc.getQuestion(ctx, caller, id)
 	if err != nil {
 		return tools.QuestionView{}, questionToolError(err)
 	}

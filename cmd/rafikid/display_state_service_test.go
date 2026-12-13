@@ -444,3 +444,20 @@ func TestTurnStartClearsNothingWithinTheDeclaringTurn(t *testing.T) {
 	snap, _ = c.st.Get("c_1")
 	a.Eq("", snap.LastTurnError, "the next turn start clears a value set mid-turn")
 }
+
+// TestDisplayFactsAskTheQuestionStoreAboutTheChild pins the one argument the
+// display fact passes: the CHILD id, not its owner. HasOpenOperatorTurn is
+// scoped by asker (a child id is unique across owners), so an owner id here
+// would silently read as "no open question" for every child.
+func TestDisplayFactsAskTheQuestionStoreAboutTheChild(t *testing.T) {
+	a := assert.NewCollecting(t)
+	c := displayServiceController(t)
+	insertDisplayChild(c.st, "c_1", "", "", protocol.StatusIdle)
+	store := withOpenQuestion(c, true, "proceed?")
+
+	f, ok := c.displayFacts("c_1")
+	a.Require().True(ok, "the child is in the store")
+	a.True(f.OpenQuestion, "the open question is a fact")
+	a.Eq("proceed?", f.QuestionTitle, "its title is the fact's title")
+	a.Eq("c_1", store.gotAskedBy, "the read must name the child, never its owner")
+}

@@ -16,6 +16,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/questions"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -391,4 +393,55 @@ func TestNotifyTurnEndQuietQuestionWakesOnce(t *testing.T) {
 	c.notifyTurnEnd("c_w1")
 	clk.Advance(6 * time.Second)
 	ck.Len(coordBatches(cap), 2, "a new question revision must wake the spawner again")
+}
+
+// TestNotifyTurnEndQuietQuestionReplyWakesOnce pins D1: an ASKER's reply bumps
+// the revision and usually flips the question back to the operator's turn, so it
+// is a new actionable revision and must wake a quiet spawner exactly as a create
+// or an edit does. An operator's reply is the operator's own act and wakes
+// nobody, and a second settle with the same revision does not re-wake.
+func TestNotifyTurnEndQuietQuestionReplyWakesOnce(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, clk, _ := quietFixture(t)
+	ss := quietMCPFixture(t, c, "u-quiet-reply")
+	// c_quiet_top is top-level and owned; it needs a kind that may ask.
+	ck.Require().NoError(c.st.Update("c_quiet_top", func(s *childstore.Session) {
+		s.Kind = protocol.KindFundi
+	}))
+	store := &fakeQuestionStore{
+		question: questions.Question{ID: "q_1", AskedBy: "c_quiet_top"},
+	}
+	c.questionStore = store
+	toolSvc := c.questionServiceForChild("c_quiet_top")
+	ck.Require().NotNil(toolSvc, "the quiet child must be asking-capable for this test")
+	// The operator's reply arrives on the CONNECT face; the tool binding always
+	// acts as its own child, so it cannot stand in for the operator here.
+	connectSvc := &questionService{c: c, store: store}
+	user := callerContext(&server.Identity{Via: server.ProvenanceUser, UserID: "u-quiet-reply"})
+
+	// The operator's own reply is not the asker's news.
+	_, err := connectSvc.ReplyQuestion(user, "q_1", 1, "which of the two did you mean?")
+	ck.Require().NoError(err, "operator reply")
+	c.notifyTurnEnd("c_quiet_top")
+	clk.Advance(6 * time.Second)
+	ck.Eq("", assertSilence(t, ss.got), "an operator reply must not wake the asker's spawner")
+
+	// The asker's reply is a new revision: it wakes once.
+	_, err = toolSvc.Reply(context.Background(), "q_1", 2, "the first one; the body now says so")
+	ck.Require().NoError(err, "asker reply")
+	c.notifyTurnEnd("c_quiet_top")
+	ck.StrContains(waitFor(t, ss.got), "c_quiet_top", "an asker reply must wake a quiet spawner")
+
+	// A second unrelated settle with the same revision does not.
+	c.notifyTurnEnd("c_quiet_top")
+	clk.Advance(6 * time.Second)
+	ck.Eq("", assertSilence(t, ss.got), "a second settle must not re-wake the spawner")
+
+	// A withdrawal is the asker CLOSING the question: there is no new operator
+	// action to wait for, so it marks nothing either.
+	_, err = toolSvc.Withdraw(context.Background(), "q_1", 3)
+	ck.Require().NoError(err, "asker withdrawal")
+	c.notifyTurnEnd("c_quiet_top")
+	clk.Advance(6 * time.Second)
+	ck.Eq("", assertSilence(t, ss.got), "a withdrawal must not wake the spawner")
 }

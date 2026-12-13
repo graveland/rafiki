@@ -495,10 +495,12 @@ type SpawnRequest struct {
 
 	// Notify says when this child's settles and heartbeats wake its spawner.
 	// Empty and "all" are today's behaviour. "result" wakes the spawner only
-	// when a turn ends with a recorded result, a pending question or a turn
-	// error, when the child's own budget cap is breached, or when the child
-	// exits or fails; plain turn ends and heartbeats are dropped. Any other
-	// value is InvalidArgument. Child-allowed: it only reduces notifications.
+	// when a turn ends with a recorded result, a question the child asked or
+	// revised in that turn, or a turn error, when the child's own budget cap is
+	// breached, or when the child exits or fails; plain turn ends and
+	// heartbeats are dropped, and a question that stays open wakes the spawner
+	// once rather than on every later turn. Any other value is InvalidArgument.
+	// Child-allowed: it only reduces notifications.
 	Notify string `json:"notify,omitempty"`
 
 	// ─── Resource grants (phase 05) ───

@@ -68,8 +68,10 @@ or in the TUI, and the answer binds to the version they read.
 - **If the question tools are unavailable or refuse** (an ownerless agent has
   none), state the question in your reply instead.
 
-A coordinator spawned with `notify: "result"` is woken by a question its worker
-asks or revises, so a worker that stops to ask still reaches you.
+A worker's question to YOU is not this record: a child you spawned is parented,
+so it is never asking-capable and has no question tools. It asks you with
+`agent_report kind=question`, which reaches you as a message whatever its
+`notify` policy is.
 
 ## Quiet coordinators
 
@@ -83,10 +85,14 @@ babysit, pass `notify: "result"` to `agent_spawn`.
   is invisible to the dispatcher." Add `agent_report kind=question` only if you
   need a decision before it continues. A paraphrased reminder is what gets
   dropped when the prompt's last paragraph is about something else.
-- A `result` agent wakes you for a result, a question it asked or revised since
-  its last settle, a turn error, its own budget cap, or exit/failure. Plain turn
-  ends and heartbeats are dropped, and so is a question that was already open
-  last time: it wakes you once, not on every settle while it stays open.
+- A `result` agent wakes you for a result, a turn error, its own budget cap, or
+  exit/failure. Plain turn ends and heartbeats are dropped. A worker's question
+  is not part of this rule: it has no question tools (it is parented), so it
+  asks with `agent_report kind=question`, which reaches you as a message
+  whatever its policy.
+- The question clause belongs to a TOP-LEVEL agent, whose spawner is an MCP
+  session rather than an agent: a question it asked or revised since its last
+  settle wakes that session once, not on every later turn.
 - Keep the default (`all`) for short workers whose settle you act on. A worker
   under a quiet coordinator also stays on `all`, so it can wake that
   coordinator.
