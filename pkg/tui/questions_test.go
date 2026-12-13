@@ -294,6 +294,106 @@ func TestQuestionCursorIsRenderedAndMoves(t *testing.T) {
 	ck.StrContains(after, "▸ 0. Other", "the cursor moved onto the Other row")
 }
 
+// questionLongRecord is a question taller than a short terminal's window: a
+// body that folds over many lines, and a detail under every option. The drawn
+// cursor therefore starts below the fold, which is the case the window has to
+// scroll for.
+func questionLongRecord() *rafikiv1.Question {
+	return questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Body = strings.Repeat("The volume has to be recreated before the template can be applied again. ", 12)
+		q.Recommended = "a"
+		q.Options = []*rafikiv1.QuestionOption{
+			{Key: "a", Label: "keep the template", Detail: "nothing is recreated and the volume keeps its data"},
+			{Key: "b", Label: "drop the template", Detail: "the volume is recreated from the last snapshot"},
+			{Key: "c", Label: "rewrite the template", Detail: "the condition is narrowed to the found volumes"},
+			{Key: "d", Label: "ask again later", Detail: "the question is withdrawn and reopened by the asker"},
+		}
+	})
+}
+
+// The option cursor is never moved out of the window: on a short terminal a
+// long record would otherwise leave the operator answering with an option they
+// cannot see. Every down key, and the reset after a stale refusal, brings the
+// cursor's line back on screen.
+func TestQuestionCursorStaysInViewOnAShortTerminal(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionLongRecord())
+	client := &questionsTestClient{answerErr: connect.NewError(connect.CodeFailedPrecondition, errors.New("question changed"))}
+	c.client = client
+	c.Update(tea.WindowSizeMsg{Width: 60, Height: 14})
+	openQuestionView(t, c)
+
+	ck.StrContains(questionCursorLine(ansi.Strip(c.View().Content)), "▸ 1. keep the template",
+		"the cursor's line is scrolled into view, not parked below the fold")
+
+	for i := 0; i < 3; i++ {
+		runQuestionsCmd(c, questionsSpecial(c, tea.KeyDown))
+	}
+	ck.Eq(3, c.questions.optionCursor, "three down keys moved the cursor to the last option")
+	ck.StrContains(questionCursorLine(ansi.Strip(c.View().Content)), "▸ 4. ask again later",
+		"the cursor is still drawn after several down keys")
+
+	// A comment on the last option, sent against a revision the asker has
+	// already moved past, resets the cursor onto the new recommended option at
+	// the top of the list: the window must scroll back up to it.
+	runQuestionsCmd(c, questionsKey(c, 'c'))
+	send := questionsSpecial(c, tea.KeyEnter)
+	ck.Require().NotNil(send, "the comment is on its way")
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 20, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 2, 20, func(q *rafikiv1.Question) {
+		q.Body = strings.Repeat("The volume has to be recreated before the template can be applied again. ", 12)
+		q.Recommended = "x"
+		q.Options = []*rafikiv1.QuestionOption{
+			{Key: "x", Label: "recreate it now", Detail: "the volume is recreated from the last snapshot"},
+			{Key: "y", Label: "wait for the asker", Detail: "the question is reopened once the asker answers"},
+		}
+	})}})
+	runQuestionsCmd(c, send)
+	ck.Require().Len(client.answers, 1, "one attempt")
+	ck.Eq(0, c.questions.optionCursor, "the reset put the cursor on the new recommendation")
+	ck.StrContains(questionCursorLine(ansi.Strip(c.View().Content)), "▸ 1. recreate it now",
+		"the reset cursor is drawn, so the window scrolled back to it")
+}
+
+// Home, End and PgUp/PgDn park o.detailTop itself inside the rows, so a PgUp
+// after End scrolls back instead of looking dead for many presses.
+func TestQuestionPageKeysClampTheScroll(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionLongRecord())
+	c.Update(tea.WindowSizeMsg{Width: 60, Height: 14})
+	openQuestionView(t, c)
+	_ = c.View()
+
+	// A manual scroll is the operator's, not the cursor's: PgUp moves the
+	// window off the cursor and the next frame leaves it there.
+	openTop := c.questions.detailTop
+	ck.True(openTop > 0, "the open scrolled to the cursor")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyPgUp))
+	_ = c.View()
+	ck.True(c.questions.detailTop < openTop, "PgUp is not undone by the cursor")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyHome))
+	_ = c.View()
+	ck.Eq(0, c.questions.detailTop, "Home returns to the top")
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnd))
+	_ = c.View()
+	endTop := c.questions.detailTop
+	ck.True(endTop > 0, "End scrolled to the bottom")
+	ck.True(endTop < 1<<20, "End parks a real offset, not 1<<20")
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyPgUp))
+	_ = c.View()
+	ck.True(c.questions.detailTop < endTop, "PgUp scrolls back after End")
+
+	// PgDown past the bottom cannot accumulate either.
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnd))
+	_ = c.View()
+	for i := 0; i < 3; i++ {
+		runQuestionsCmd(c, questionsSpecial(c, tea.KeyPgDown))
+		_ = c.View()
+	}
+	ck.True(c.questions.detailTop <= endTop, "PgDown past the end does not accumulate")
+}
+
 // ── answering ────────────────────────────────────────────────────────────────
 
 // Enter on an option answers with the cursor's key immediately: no confirm
@@ -445,6 +545,37 @@ func TestReplyKeepsTheQuestionViewOpen(t *testing.T) {
 	ck.Eq(questionsIdle, c.questions.step, "the composer is closed")
 	ck.Eq("", c.questions.input.Value(), "and cleared")
 	ck.Eq("q_01", c.questions.openID, "on the same question")
+}
+
+// A reply consumes only the text it sent: an Other answer typed earlier, its
+// cursor position and the comment beside it are still kept, so reopening them
+// costs the operator nothing.
+func TestQuestionReplyKeepsTheEarlierOtherAnswer(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	questionsType(c, "my own answer")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEscape))
+	runQuestionsCmd(c, questionsKey(c, 'r'))
+	questionsType(c, "one more detail")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.replies, 1, "the reply was sent")
+
+	kept, ok := c.questions.drafts["q_01"]
+	ck.Require().True(ok, "the draft entry survives the reply")
+	ck.Eq("my own answer", kept.otherText, "the Other answer typed earlier is still kept")
+	ck.Eq("", kept.replyText, "only the reply text it sent is cleared")
+	ck.True(kept.cursorSet, "the cursor position is still kept")
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	ck.Eq("my own answer", c.questions.input.Value(), "and it comes back when Other opens again")
 }
 
 // Answering moves to the next open operator-turn question, and back to the
@@ -682,6 +813,30 @@ func TestQuestionGroupAcceptSendsExactlyTheFrozenList(t *testing.T) {
 	ck.Eq(int64(1), client.groups[0].GetItems()[0].GetRev(), "the revision that was frozen, not the newer one")
 	ck.Eq("q_03", client.groups[0].GetItems()[1].GetId())
 	ck.Eq(int64(1), client.groups[0].GetItems()[1].GetRev())
+}
+
+// A group draft freezes no revision of its own, so a refused accept names no
+// revision at all: "rev 0 -> 5" would invent a change the operator never saw.
+func TestQuestionGroupRefusalNamesNoRevision(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	group := func(rev, seq int64) *rafikiv1.Question {
+		return questionRowFor("q_01", "work", rev, seq, func(q *rafikiv1.Question) {
+			q.GroupId = "g_01"
+			q.Recommended = "b"
+			q.Options = []*rafikiv1.QuestionOption{{Key: "b", Label: "keep it"}}
+		})
+	}
+	c := questionsOverlayCockpit(t, group(1, 1))
+	client := &questionsTestClient{groupErr: connect.NewError(connect.CodeFailedPrecondition, errors.New("question changed"))}
+	c.client = client
+
+	send := questionsKey(c, 'A')
+	ck.Require().NotNil(send, "A sends on the first key")
+	// The round moved on while the accept was in flight.
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 5, Change: &rafikiv1.QuestionChange_Upsert{Upsert: group(5, 5)}})
+	runQuestionsCmd(c, send)
+	ck.Require().Len(client.groups, 1, "one attempt")
+	ck.Eq("question changed", c.questions.notice, "no revision is named for a group accept")
 }
 
 func TestQuestionGroupAcceptRefusesAQuestionWithNoGroup(t *testing.T) {

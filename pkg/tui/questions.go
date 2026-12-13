@@ -271,6 +271,10 @@ type questionsOverlay struct {
 	top    int
 	// detailTop scrolls the question view and the list preview.
 	detailTop int
+	// scrollToCursor asks the next question-view render to bring the drawn
+	// cursor's line into the window. Only a cursor MOVE sets it, so a manual
+	// PgUp/PgDn (which moves the window, not the cursor) is never undone.
+	scrollToCursor bool
 	// optionCursor is the drawn cursor over the option list: 0..len(options)-1
 	// name the options, len(options) is the Other row.
 	optionCursor int
@@ -726,8 +730,9 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 				}
 				// The refusal can beat the watch update, leaving the shown and
 				// the current revision the same: naming them twice would read
-				// as a change that never happened.
-				if rev == q.GetRev() {
+				// as a change that never happened. A group accept freezes no
+				// revision at all, so naming rev 0 would invent one.
+				if rev == 0 || rev == q.GetRev() {
 					o.notice = "question changed"
 				} else {
 					o.notice = fmt.Sprintf("question changed (rev %d → %d)", rev, q.GetRev())
@@ -741,7 +746,22 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 		return nil
 	}
 	answered := o.draft.itemIDs()
-	delete(o.drafts, m.id)
+	// A reply consumes only the text it sent: the Other answer typed earlier,
+	// its comment and the cursor it was typed beside stay kept. An answer, a
+	// dismissal and a group accept settle the question, so their drafts go.
+	switch m.action {
+	case questionReply:
+		if kept, ok := o.drafts[m.id]; ok {
+			kept.replyText = ""
+			o.drafts[m.id] = kept
+		}
+	case questionGroup:
+		for _, id := range answered {
+			delete(o.drafts, id)
+		}
+	case questionAnswer, questionWithdraw:
+		delete(o.drafts, m.id)
+	}
 	o.draft = nil
 	o.step = questionsIdle
 	o.input.SetValue("")
@@ -1237,6 +1257,9 @@ func (o *questionsOverlay) openQuestion(q *rafikiv1.Question) {
 // recommended option, else on the first option (the Other row when there are
 // no options).
 func (o *questionsOverlay) resetOptionCursor(q *rafikiv1.Question) {
+	// The cursor is about to land somewhere new, which may be far from the
+	// window a previous move scrolled to.
+	o.scrollToCursor = true
 	if q == nil {
 		o.optionCursor = 0
 		return
@@ -1265,7 +1288,10 @@ func (o *questionsOverlay) resetOptionCursor(q *rafikiv1.Question) {
 	o.optionCursor = 0
 }
 
-// moveOption steps the option cursor over the options and the Other row.
+// moveOption steps the option cursor over the options and the Other row. The
+// new line is scrolled into view at the next render: on a short terminal the
+// cursor would otherwise move off screen and Enter would answer with an option
+// the operator cannot see.
 func (o *questionsOverlay) moveOption(delta int) {
 	q := o.viewed()
 	if q == nil {
@@ -1273,6 +1299,7 @@ func (o *questionsOverlay) moveOption(delta int) {
 	}
 	n := len(q.GetOptions()) + 1
 	o.optionCursor = max(0, min(o.optionCursor+delta, n-1))
+	o.scrollToCursor = true
 }
 
 // optionLabel names an option's label, or the key itself when it is unknown.
@@ -1494,6 +1521,10 @@ func (o *questionsOverlay) questionView(width, height int) string {
 	}
 	opts := q.GetOptions()
 	var rows []string
+	// cursorLine is the rendered row the drawn cursor sits on: an option's
+	// line, or the Other row's when the cursor is on it. The detail window is
+	// scrolled to keep it on screen.
+	cursorLine := -1
 	head := q.GetTitle()
 	if ledger := q.GetLedger(); ledger != "" {
 		head = ledger + " · " + head
@@ -1519,6 +1550,7 @@ func (o *questionsOverlay) questionView(width, height int) string {
 		marker := "  "
 		if i == o.optionCursor {
 			marker = "▸ "
+			cursorLine = len(rows)
 		}
 		rec := ""
 		if opt.GetKey() == q.GetRecommended() {
@@ -1541,6 +1573,7 @@ func (o *questionsOverlay) questionView(width, height int) string {
 	marker := "  "
 	if o.optionCursor >= len(opts) {
 		marker = "▸ "
+		cursorLine = len(rows)
 	}
 	rows = append(rows, clip(marker+"0. Other (your own answer)", width))
 	if len(opts) == 0 {
@@ -1560,7 +1593,28 @@ func (o *questionsOverlay) questionView(width, height int) string {
 		rows = append(rows, "", sanitizeControlChars(line))
 	}
 	rows = append(rows, o.conversationLines(q, width)...)
+	o.scrollCursorIntoView(len(rows), height, cursorLine)
 	return clampTo(rows, o.detailTop, height)
+}
+
+// scrollCursorIntoView clamps the detail window to the rows just built and,
+// when the option cursor moved since the last frame, scrolls the least
+// distance that puts its line back inside the window. Clamping o.detailTop
+// itself is what keeps Home/End and repeated PgUp/PgDn honest: a huge value
+// parked by End would otherwise make PgUp look dead for many presses.
+func (o *questionsOverlay) scrollCursorIntoView(rowCount, height, cursorLine int) {
+	maxTop := max(0, rowCount-height)
+	top := max(0, min(o.detailTop, maxTop))
+	if o.scrollToCursor && cursorLine >= 0 {
+		if cursorLine < top {
+			top = cursorLine
+		} else if cursorLine >= top+height {
+			top = cursorLine - height + 1
+		}
+		top = max(0, min(top, maxTop))
+	}
+	o.scrollToCursor = false
+	o.detailTop = top
 }
 
 // conversationLines renders the question's thread as chat lines, oldest first.
