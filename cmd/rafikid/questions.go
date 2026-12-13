@@ -16,6 +16,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/questions"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
@@ -507,21 +508,26 @@ func (s *questionService) rows(ctx context.Context, qs []questions.Question) ([]
 // on. A foreign id and a missing one answer the same NotFound, and a caller who
 // is not the asker answers it too: which of the three it was is not the
 // caller's business.
+//
+// The three FailedPrecondition refusals also carry an ErrorInfo reason
+// (pkg/rpcreason), because the code alone cannot say which precondition failed
+// and a client chooses a different recovery for each.
 func questionStoreError(err error) error {
 	var ve *questions.ValidationError
 	switch {
 	case errors.As(err, &ve):
 		return connect.NewError(connect.CodeInvalidArgument, errors.New(ve.Error()))
 	case errors.Is(err, questions.ErrStale):
-		return connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("question changed; reload it"))
+		return rpcreason.Attach(connect.NewError(connect.CodeFailedPrecondition,
+			errors.New("question changed; reload it")), protocol.ErrQuestionStale)
 	case errors.Is(err, questions.ErrNotOpen):
-		return connect.NewError(connect.CodeFailedPrecondition,
-			errors.New("question is not open"))
+		return rpcreason.Attach(connect.NewError(connect.CodeFailedPrecondition,
+			errors.New("question is not open")), protocol.ErrQuestionNotOpen)
 	case errors.Is(err, questions.ErrNotFound), errors.Is(err, questions.ErrNotAsker):
 		return connect.NewError(connect.CodeNotFound, errors.New("question not found"))
 	case errors.Is(err, questions.ErrGroup):
-		return connect.NewError(connect.CodeFailedPrecondition, err)
+		return rpcreason.Attach(connect.NewError(connect.CodeFailedPrecondition, err),
+			protocol.ErrQuestionGroup)
 	}
 	return err
 }

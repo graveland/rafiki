@@ -554,11 +554,15 @@ Every failure is an `Error` carrying a Connect `Code` (snake_case on the wire,
 `google.rpc.ErrorInfo` — its `reason`. Nothing in this crate retries.
 `is_unavailable()` is the daemon-restarting signal a caller MAY retry on;
 `is_unauthenticated()`, `is_not_found()`, `is_protocol_mismatch()` and
-`permission_denied` are terminal. `kill()`, `send()` and `resume()` on a Claude
-Code subagent's child id are `invalid_argument` with reason
-`"native_subagent"` (a thread inside its parent's process — the message names
-the parent to address instead); nothing in this crate special-cases that per
-verb, so match the reason.
+`permission_denied` are terminal. A question refusal's code is
+`failed_precondition` for three different situations, so match the reason:
+`is_question_stale()` (the caller named a revision the question has moved past),
+`is_question_not_open()` (the question is final) and `is_question_group()` (an
+`answer_group` precondition failed and nothing was answered). `kill()`,
+`send()` and `resume()` on a Claude Code subagent's child id are
+`invalid_argument` with reason `"native_subagent"` (a thread inside its parent's
+process — the message names the parent to address instead); nothing in this
+crate special-cases that per verb, so match the reason.
 
 For a managed Daraja spawn, an error stating that the reservation status is
 uncertain includes the allocated child ID and means no launch RPC was sent.

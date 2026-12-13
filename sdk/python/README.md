@@ -457,8 +457,10 @@ Revisions. `answer_question`, `reply_question`, `update_question` and
 `withdraw_question` each name the revision you saw, and a mismatch is
 `failed_precondition` with nothing written: re-read the question with
 `get_question` and decide again, never retry blind. A question that is no longer
-open answers the same code, so `exc.code == "failed_precondition"` is the test
-for "the question changed". An ASKER's edit or reply bumps `rev`; an operator
+open answers the same code, so the reason is what tells them apart:
+`exc.question_stale` and `exc.question_not_open` (and `exc.question_group` for a
+refused `answer_group`) read the daemon's `ErrorInfo` reason, and nothing was
+written in any of them. An ASKER's edit or reply bumps `rev`; an operator
 reply does not, so it cannot invalidate an answer being given. Replies remain
 allowed on a final question (they are stored and shown) but change neither the
 decision nor the turn.
@@ -539,7 +541,10 @@ backoff (6 attempts, 0.1 s base, 2 s cap — constructor-overridable via
 per-child socket's proxy answers with (HTTP 503 and a Connect body naming
 the code), and a failed dial means the same thing and joins the same
 budget. `permission_denied` and `invalid_argument` are authority and
-caller mistakes — they raise through immediately. `kill()`, `send()` and
+caller mistakes — they raise through immediately. A question refusal's code is
+`failed_precondition` for three different situations, so match the reason
+through the `question_stale`, `question_not_open` and `question_group`
+properties rather than the code alone. `kill()`, `send()` and
 `resume()` on a Claude Code subagent's child id are `invalid_argument` with
 `reason == "native_subagent"` (it is a thread inside its parent's process, so
 the message names the parent to address); the SDK adds no verb-level mapping of

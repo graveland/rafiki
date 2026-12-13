@@ -24,6 +24,19 @@ const ERROR_INFO_TYPE: &str = "google.rpc.ErrorInfo";
 /// answers a peer whose epoch is missing or wrong (`pkg/rpcreason`).
 pub(crate) const PROTOCOL_MISMATCH_REASON: &str = "protocol_mismatch";
 
+/// The `ErrorInfo` reason a question refusal carries when the caller named a
+/// revision the question has moved past (`protocol.ErrQuestionStale`).
+pub(crate) const QUESTION_STALE_REASON: &str = "question_stale";
+
+/// The `ErrorInfo` reason a question refusal carries when the question is final,
+/// so it can no longer be edited, answered or withdrawn.
+pub(crate) const QUESTION_NOT_OPEN_REASON: &str = "question_not_open";
+
+/// The `ErrorInfo` reason a group accept carries when a group precondition
+/// failed: an id outside the group, a question not awaiting the operator, a
+/// missing recommendation, or a list that repeats an id.
+pub(crate) const QUESTION_GROUP_REASON: &str = "question_group";
+
 /// `google.rpc.ErrorInfo`, decoded locally. Only `reason` is read; the message
 /// mirrors the wire so decoding is a plain `prost` job.
 #[derive(Clone, PartialEq, prost::Message)]
@@ -188,6 +201,28 @@ impl Error {
     pub fn is_protocol_mismatch(&self) -> bool {
         self.code == Code::FailedPrecondition
             && self.reason.as_deref() == Some(PROTOCOL_MISMATCH_REASON)
+    }
+
+    /// A question was refused because the caller named a revision it has moved
+    /// past. Nothing was written: re-read the question and act on its current
+    /// revision, never retry the same one.
+    pub fn is_question_stale(&self) -> bool {
+        self.code == Code::FailedPrecondition
+            && self.reason.as_deref() == Some(QUESTION_STALE_REASON)
+    }
+
+    /// A question was refused because it is final. A reply is still allowed; an
+    /// edit, an answer and a withdrawal are not.
+    pub fn is_question_not_open(&self) -> bool {
+        self.code == Code::FailedPrecondition
+            && self.reason.as_deref() == Some(QUESTION_NOT_OPEN_REASON)
+    }
+
+    /// A group accept was refused by one of its preconditions and nothing was
+    /// answered. Re-read the round with `list_questions` before retrying.
+    pub fn is_question_group(&self) -> bool {
+        self.code == Code::FailedPrecondition
+            && self.reason.as_deref() == Some(QUESTION_GROUP_REASON)
     }
 
     /// The daemon was not reachable (or a stream's connection died).
@@ -367,6 +402,43 @@ mod tests {
         assert_eq!(err.code, Code::NotFound);
         assert_eq!(err.reason, None);
         assert!(err.is_not_found());
+    }
+
+    /// The three question refusals share one Connect code, so only the reason
+    /// separates them: each predicate must be exact about both halves.
+    #[test]
+    fn question_refusals_are_classified_by_reason_and_code() {
+        fn check(predicate: fn(&Error) -> bool, reason: &str, others: [&str; 2]) {
+            let own = Error::new(Code::FailedPrecondition, "refused").with_reason(reason);
+            assert!(predicate(&own), "{reason} must match its own reason");
+
+            for other in others {
+                let foreign = Error::new(Code::FailedPrecondition, "refused").with_reason(other);
+                assert!(!predicate(&foreign), "{reason} must not match {other}");
+            }
+
+            let wrong_code = Error::new(Code::InvalidArgument, "refused").with_reason(reason);
+            assert!(!predicate(&wrong_code), "{reason} on invalid_argument");
+
+            let no_reason = Error::new(Code::FailedPrecondition, "refused");
+            assert!(!predicate(&no_reason), "{reason} with no reason at all");
+        }
+
+        check(
+            Error::is_question_stale,
+            QUESTION_STALE_REASON,
+            [QUESTION_NOT_OPEN_REASON, QUESTION_GROUP_REASON],
+        );
+        check(
+            Error::is_question_not_open,
+            QUESTION_NOT_OPEN_REASON,
+            [QUESTION_STALE_REASON, QUESTION_GROUP_REASON],
+        );
+        check(
+            Error::is_question_group,
+            QUESTION_GROUP_REASON,
+            [QUESTION_STALE_REASON, QUESTION_NOT_OPEN_REASON],
+        );
     }
 
     #[test]

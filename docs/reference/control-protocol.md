@@ -3973,6 +3973,25 @@ exists so a client's idle window measures whether the daemon and the path to it
 are alive, rather than measuring quiet. Clients ignore it, and it never ends a
 snapshot in progress.
 
+**Refusals.** The three `CodeFailedPrecondition` answers carry an
+`ErrorInfo` reason (`pkg/rpcreason`, `protocol.ErrQuestion*`), because the code
+alone cannot say which precondition failed and a client takes a different
+recovery for each:
+
+- `question_stale`: the caller named a revision the question has moved past
+  ("question changed; reload it"). Nothing was written; re-read the question and
+  act on its current revision.
+- `question_not_open`: the question is final, so it cannot be edited, answered
+  or withdrawn ("question is not open"). A reply is still allowed.
+- `question_group`: an `AnswerGroup` precondition failed (an id outside the
+  group, a question not awaiting the operator, a missing recommendation, or a
+  repeated id). No question in the round was answered.
+
+Both SDKs expose a predicate per reason: `Error::is_question_stale`,
+`is_question_not_open` and `is_question_group` in Rust, and the
+`ConnectError.question_stale` / `.question_not_open` / `.question_group`
+properties in Python.
+
 **The agent tools.** `question_create`, `question_update`,
 `question_withdraw`, `question_reply`, `question_list`, `question_get` are
 registered for an asking-capable child on the fundi tool set

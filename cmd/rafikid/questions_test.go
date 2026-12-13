@@ -24,6 +24,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/questions"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
@@ -450,9 +451,11 @@ func TestQuestionCloseRepublishesTheAskerClosedState(t *testing.T) {
 	}
 }
 
-// TestQuestionStoreErrorMapping pins the code and the sentence each store
-// refusal becomes. A foreign id, a missing id and a non-asker answer the same
-// NotFound: which one it was is not the caller's business.
+// TestQuestionStoreErrorMapping pins the code, the sentence and the ErrorInfo
+// reason each store refusal becomes. A foreign id, a missing id and a non-asker
+// answer the same NotFound: which one it was is not the caller's business. The
+// three FailedPrecondition refusals share one code, so the reason is the only
+// thing that tells a client which recovery to take.
 func TestQuestionStoreErrorMapping(t *testing.T) {
 	c := assert.NewCollecting(t)
 	msgOf := func(err error) string {
@@ -463,22 +466,24 @@ func TestQuestionStoreErrorMapping(t *testing.T) {
 		return err.Error()
 	}
 	for _, tc := range []struct {
-		err  error
-		code connect.Code
-		msg  string
+		err    error
+		code   connect.Code
+		msg    string
+		reason string
 	}{
-		{fmt.Errorf("%w: q_1 is at rev 3", questions.ErrStale), connect.CodeFailedPrecondition, "question changed; reload it"},
-		{fmt.Errorf("%w: q_1", questions.ErrNotOpen), connect.CodeFailedPrecondition, "question is not open"},
-		{fmt.Errorf("%w: q_1", questions.ErrNotFound), connect.CodeNotFound, "question not found"},
-		{fmt.Errorf("%w: question q_1", questions.ErrNotAsker), connect.CodeNotFound, "question not found"},
+		{fmt.Errorf("%w: q_1 is at rev 3", questions.ErrStale), connect.CodeFailedPrecondition, "question changed; reload it", protocol.ErrQuestionStale},
+		{fmt.Errorf("%w: q_1", questions.ErrNotOpen), connect.CodeFailedPrecondition, "question is not open", protocol.ErrQuestionNotOpen},
+		{fmt.Errorf("%w: q_1", questions.ErrNotFound), connect.CodeNotFound, "question not found", ""},
+		{fmt.Errorf("%w: question q_1", questions.ErrNotAsker), connect.CodeNotFound, "question not found", ""},
 		{fmt.Errorf("%w: question q_1 is not in group g_1", questions.ErrGroup), connect.CodeFailedPrecondition,
-			"questions: group precondition failed: question q_1 is not in group g_1"},
+			"questions: group precondition failed: question q_1 is not in group g_1", protocol.ErrQuestionGroup},
 		{&questions.ValidationError{Field: "title", Msg: "1..200 characters"}, connect.CodeInvalidArgument,
-			"questions: invalid title: 1..200 characters"},
+			"questions: invalid title: 1..200 characters", ""},
 	} {
 		err := questionStoreError(tc.err)
 		c.Eq(tc.code, connect.CodeOf(err), "%v", tc.err)
 		c.Eq(tc.msg, msgOf(err), "%v", tc.err)
+		c.Eq(tc.reason, rpcreason.Reason(err), "%v", tc.err)
 	}
 	// Anything unrecognised is left for the handler's fallthrough, which logs
 	// it and answers internal.

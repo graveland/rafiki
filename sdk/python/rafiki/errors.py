@@ -72,6 +72,25 @@ class ConnectError(Exception):
         """True when this error is the one signal the SDK retries on."""
         return self.code == CODE_UNAVAILABLE
 
+    @property
+    def question_stale(self) -> bool:
+        """True when a question was refused because the caller named a revision
+        it has moved past. Nothing was written: re-read the question and act on
+        its current revision."""
+        return self.code == CODE_FAILED_PRECONDITION and self.reason == "question_stale"
+
+    @property
+    def question_not_open(self) -> bool:
+        """True when a question was refused because it is final. A reply is still
+        allowed; an edit, an answer and a withdrawal are not."""
+        return self.code == CODE_FAILED_PRECONDITION and self.reason == "question_not_open"
+
+    @property
+    def question_group(self) -> bool:
+        """True when a group accept was refused by one of its preconditions and
+        nothing was answered. Re-read the round before retrying."""
+        return self.code == CODE_FAILED_PRECONDITION and self.reason == "question_group"
+
 
 def _reason_of(parsed: dict) -> str:
     """The ErrorInfo reason inside a Connect error body's details, or ""."""

@@ -122,6 +122,9 @@ func TestErrorCodeConstants(t *testing.T) {
 		{"ErrMemoryStaleReview", protocol.ErrMemoryStaleReview, "memory_stale_review"},
 		{"ErrMemoryPendingLocked", protocol.ErrMemoryPendingLocked, "memory_pending_locked"},
 		{"ErrMemoryLifecycleConflict", protocol.ErrMemoryLifecycleConflict, "memory_lifecycle_conflict"},
+		{"ErrQuestionStale", protocol.ErrQuestionStale, "question_stale"},
+		{"ErrQuestionNotOpen", protocol.ErrQuestionNotOpen, "question_not_open"},
+		{"ErrQuestionGroup", protocol.ErrQuestionGroup, "question_group"},
 		{"ErrFailedPrecondition", protocol.ErrFailedPrecondition, "failed_precondition"},
 		{"ErrInternal", protocol.ErrInternal, "internal"},
 		{"ErrUnavailable", protocol.ErrUnavailable, "unavailable"},
@@ -129,6 +132,16 @@ func TestErrorCodeConstants(t *testing.T) {
 	for _, tc := range cases {
 		assert.NewCollecting(t).Eq(tc.want, tc.val, "%s = %q, want", tc.name, tc.val)
 	}
+}
+
+// TestQuestionReasonConstants pins the three question refusals' wire reasons.
+// They share the FailedPrecondition Connect status, so the string is the whole
+// contract a client matches on.
+func TestQuestionReasonConstants(t *testing.T) {
+	c := assert.NewCollecting(t)
+	c.Eq("question_stale", protocol.ErrQuestionStale)
+	c.Eq("question_not_open", protocol.ErrQuestionNotOpen)
+	c.Eq("question_group", protocol.ErrQuestionGroup)
 }
 
 func TestSpawnRequest_OmitEmpty(t *testing.T) {

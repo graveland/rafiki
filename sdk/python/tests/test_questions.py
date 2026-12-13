@@ -361,3 +361,44 @@ def test_watch_questions_surfaces_a_refusal(monkeypatch):
         with pytest.raises(ConnectError) as refused:
             list(Client(url, token="per-token").watch_questions())
     assert refused.value.code == "permission_denied"
+
+
+@pytest.mark.parametrize(
+    "reason,flag",
+    [
+        ("question_stale", "question_stale"),
+        ("question_not_open", "question_not_open"),
+        ("question_group", "question_group"),
+    ],
+)
+def test_question_refusals_expose_their_reason(monkeypatch, reason, flag):
+    """The three question refusals share one Connect code, so the ErrorInfo
+    reason is what tells them apart. Each property is exact about both halves."""
+    headers = {EPOCH_HEADER: EPOCH}
+
+    def respond(request):
+        return httpx.Response(
+            400,
+            headers=headers,
+            json={
+                "code": "failed_precondition",
+                "message": "refused",
+                "details": [{"debug": {"reason": reason, "domain": "rafiki"}}],
+            },
+        )
+
+    url = "http://127.0.0.1:1"
+    with httpx.Client(transport=httpx.MockTransport(respond)) as wire:
+        monkeypatch.setattr(httpx, "Client", lambda **options: wire)
+        with pytest.raises(ConnectError) as refused:
+            Client(url, token="t").answer_question("q_1", 2, key="yes")
+
+    err = refused.value
+    assert err.reason == reason
+    for name in ("question_stale", "question_not_open", "question_group"):
+        assert getattr(err, name) is (name == flag)
+
+    # The right reason on another code is not this refusal.
+    assert getattr(ConnectError("invalid_argument", "refused", 400, reason), flag) is False
+    # And the code without the reason is not it either.
+    assert getattr(ConnectError("failed_precondition", "refused", 400), flag) is False
