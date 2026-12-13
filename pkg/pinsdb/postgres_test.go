@@ -87,8 +87,12 @@ func TestPinStoreLifecycle(t *testing.T) {
 		c.True(got[i].ID != cp.ID)
 		want := got[i]
 		want.ID, want.CreatedAt, want.ChildID, want.OwnerUserID = cp.ID, cp.CreatedAt, to, "new-owner"
+		want.Source = pins.SourceOperator
 		c.EqDeep(want, cp)
 	}
+	launch, err := allowPolicy.BuildLaunch(ctx, copied)
+	c.NoError(err)
+	c.Eq("## Pinned instructions\n\nverbatim\n\n\nresolved", launch.Snapshot().Section())
 	still, err := s.List(ctx, from)
 	c.NoError(err)
 	c.EqDeep(got, still)
@@ -150,7 +154,10 @@ func TestPinCopyCannotBypassLimit(t *testing.T) {
 	p := pins.Pin{ChildID: from, Source: pins.SourceAgent, Kind: pins.KindText, Body: "copy"}
 	_, err := s.Add(ctx, p, allowPolicy)
 	c.NoError(err)
-	p.ChildID, p.Body = to, strings.Repeat("x", pins.MaxRenderedBytes-70)
+	p.ChildID, p.Body = to, "x"
+	frame, err := allowPolicy.BuildLaunch(ctx, []pins.Pin{p})
+	c.NoError(err)
+	p.Body += strings.Repeat("x", pins.MaxRenderedBytes-len(frame.Snapshot().Section()))
 	_, err = s.Add(ctx, p, allowPolicy)
 	c.NoError(err)
 	_, err = s.CopyTo(ctx, from, to, "", allowPolicy)

@@ -147,7 +147,8 @@ func (s *Store) CopyTo(ctx context.Context, fromChildID, toChildID, owner string
 	if err != nil || len(ps) == 0 {
 		return 0, err
 	}
-	// Copy one source snapshot with fresh, ordered IDs. Keep trust attribution.
+	// Fork pins are instructions for the destination, including pins the
+	// original child wrote as notes for itself. Keep the source rows intact.
 	stamp := time.Now().UTC().Truncate(time.Microsecond)
 	for i := range ps {
 		id, err := newID()
@@ -155,6 +156,7 @@ func (s *Store) CopyTo(ctx context.Context, fromChildID, toChildID, owner string
 			return 0, err
 		}
 		ps[i].ID, ps[i].ChildID, ps[i].OwnerUserID, ps[i].CreatedAt = id, toChildID, owner, stamp
+		ps[i].Source = pins.SourceOperator
 	}
 	if err := s.insert(ctx, toChildID, ps, policy); err != nil {
 		return 0, err

@@ -21,8 +21,8 @@ func TestPinRenderFramingAndOrder(t *testing.T) {
 	}
 	op, ag, over, err := Render(input)
 	c.NoError(err)
-	c.Eq("## Pinned instructions (from your operator)\n\noperator first\n\nsecond\nline", op)
-	c.Eq("## Your pinned notes (written by you; not operator instructions)\n\nagent first\n\nagent second", ag)
+	c.Eq("## Pinned instructions\n\noperator first\n\nsecond\nline", op)
+	c.Eq("## Your pinned notes (written by you; not instructions)\n\nagent first\n\nagent second", ag)
 	c.Eq(0, len(over))
 	c.Eq("pin_c", input[0].Pin.ID, "untouched input")
 	op, ag, over, err = Render(nil)

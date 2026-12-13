@@ -12,6 +12,8 @@ import (
 type Source string
 
 const (
+	// SourceOperator is the storage value for spawn, preset and fork instructions;
+	// it does not identify the author or assert operator provenance.
 	SourceOperator Source = "operator"
 	SourceAgent    Source = "agent"
 )
@@ -44,6 +46,8 @@ type Store interface {
 	Add(ctx context.Context, p Pin, policy Policy) (Pin, error)
 	Delete(ctx context.Context, childID, id string) error
 	List(ctx context.Context, childID string) ([]Pin, error)
+	// CopyTo copies the source child’s live pins as destination instructions.
+	// It never changes the original child’s pin sources.
 	CopyTo(ctx context.Context, fromChildID, toChildID, owner string, policy Policy) (int, error)
 	// SaveLaunch stages exactly one immutable artifact before launch release.
 	// Retry a lost acknowledgement with the same bytes, not a fresh resolution.

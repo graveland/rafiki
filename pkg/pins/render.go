@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	operatorHeading  = "## Pinned instructions (from your operator)"
-	agentHeading     = "## Your pinned notes (written by you; not operator instructions)"
+	operatorHeading  = "## Pinned instructions"
+	agentHeading     = "## Your pinned notes (written by you; not instructions)"
 	separator        = "\n\n"
 	overBudgetReason = "over the 32 KiB pin budget"
 )
