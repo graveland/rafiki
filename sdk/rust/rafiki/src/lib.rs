@@ -31,7 +31,14 @@
 
 // Generated: every message in the three protos is emitted, and only the ones
 // the verbs reach are used here. Nothing in this wrapper is hand-written.
+//
+// `large_enum_variant`: a prost oneof's variant sizes follow the proto
+// verbatim, so `question_change::Change::Upsert(Question)` carries the whole
+// record beside a `String` and a `bool`. Boxing it would mean hand-editing
+// generated code, which is never done; the generated enum is what the wire
+// says it is.
 #[allow(dead_code)]
+#[allow(clippy::large_enum_variant)]
 mod proto {
     pub mod rafiki {
         pub mod v1 {

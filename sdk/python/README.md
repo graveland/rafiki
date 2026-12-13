@@ -404,6 +404,93 @@ raises `ConnectError` with `invalid_argument` and returns no rows if the
 complete result exceeds 200 nodes or the 16 MiB page budget. Narrow the
 prefix, lower depth, or use `memory_paths_page`.
 
+### Operator questions
+
+An operator question is a record an agent opens and a person decides, never a
+retelling: every client shows the record as it now stands, and an answer binds
+to the revision it was selected on.
+
+```python
+# An agent asks. Only a top-level fundi or claude agent with an owner may:
+# a named user has no asker to attribute a question to.
+q = c.create_question(
+    "ship the template removal?",
+    "the template is gone from the ask set; nothing else changes",
+    options=[{"key": "yes", "label": "ship it"}, {"key": "no", "label": "hold"}],
+    recommended="yes",
+    reason="the ask set is already clean",
+    ledger="ops",                     # empty defaults to the asker's own ledger
+)
+q = c.update_question(q.id, q.rev, title="ship it today?", body="...")
+q = c.withdraw_question(q.id, q.rev)  # close it without an answer
+
+# A person reads, replies and decides, with a named user credential.
+rows = c.list_questions(state="open", turn="operator")   # the queue
+q = c.get_question(rows[0].id)                            # record + whole thread
+c.reply_question(q.id, q.rev, "which environment?")       # operator reply
+c.answer_question(q.id, q.rev, key="yes")                 # or text=..., or both
+c.answer_group("g_1", [(q.id, q.rev)])                    # accept the recommendation
+
+# Watch the open queue (a named user only).
+for change in c.watch_questions():
+    if change.snapshot_end:        # the snapshot so far is complete
+        ...
+    elif change.removed_id:        # reached a final state: drop it from the view
+        ...
+    else:                          # apply only when change.seq is higher than held
+        ...
+```
+
+Caller rules. `answer_question`, `answer_group` and `watch_questions` need a
+named user token: a child credential can never answer or watch. The other six
+(`list_questions`, `get_question`, `create_question`, `update_question`,
+`withdraw_question`, `reply_question`) also accept a top-level agent's child
+token, which reads and writes its own owner's questions and nobody else's.
+`create_question` and `update_question` are that agent's alone, so a named user
+is refused `permission_denied`; `withdraw_question` and `reply_question` take
+either credential. An admin token gets no cross-owner widening, and a foreign
+question id answers the same `not_found` an unknown one does.
+
+Revisions. `answer_question`, `reply_question`, `update_question` and
+`withdraw_question` each name the revision you saw, and a mismatch is
+`failed_precondition` with nothing written: re-read the question with
+`get_question` and decide again, never retry blind. A question that is no longer
+open answers the same code, so `exc.code == "failed_precondition"` is the test
+for "the question changed". An ASKER's edit or reply bumps `rev`; an operator
+reply does not, so it cannot invalidate an answer being given. Replies remain
+allowed on a final question (they are stored and shown) but change neither the
+decision nor the turn.
+
+`open` is the only non-final state; `answered` and `withdrawn` are final, and
+only an open question can be edited, answered or withdrawn. `answer_group`
+answers exactly the questions you list, in one transaction: every id must be
+distinct, in the group, open, waiting on the operator, at the listed revision
+and carrying a recommendation, or the whole call is refused
+`failed_precondition` and nothing is answered. It never adds a question you did
+not list. `asker_closed` says the asking child is gone, so nothing delivered
+will reach it: the record can still be answered or withdrawn, and a reply
+commits but reaches nobody, so clients do not offer a reply box.
+
+The watch. Every change carries the question's `seq`, and a change is applied
+only when that `seq` is HIGHER than the one you hold for the question (a change
+committed between the subscribe and the snapshot is delivered twice).
+`snapshot_end` (with `seq` 0) marks the end of the initial snapshot and is sent
+even when the snapshot was empty. Every reconnect starts a fresh snapshot and
+replaces your view: clear what you hold, apply the snapshot's upserts, and treat
+the set as complete at `snapshot_end`, which is also how a question removed
+while you were away disappears. The watch is daemon-local, so a question written
+through another daemon appears on the next reconnect, and final questions are
+paged with `list_questions`, never streamed. A client that falls behind is ended
+with `resource_exhausted`; re-open the generator to resnapshot. Closing it
+cancels the stream.
+
+Caps are refused with `invalid_argument` and never truncated: a title of one
+line and 1 to 200 characters, a body of 1 to 16384 bytes, at most 10 options
+whose keys match `^[a-z0-9]{1,8}$` and are unique, a label of 1 to 200
+characters, `detail` and `reason` up to 4096 bytes, and reply and answer text up
+to 8192 bytes. A string matching one of the owner's known secret values is
+refused before anything is stored or delivered.
+
 ## Time and the protocol epoch
 
 Every time field on the wire is a `google.protobuf.Timestamp` (a point) or a

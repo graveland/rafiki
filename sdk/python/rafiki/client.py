@@ -175,6 +175,57 @@ def _labels_wire(labels: dict | None) -> dict:
     return {str(k): str(v) for k, v in labels.items()}
 
 
+# A question option's writable fields; a put never sets anything else.
+_QUESTION_OPTION_FIELDS = ("key", "label", "detail")
+
+
+def _question_option(option) -> _gen.control_pb.QuestionOption:
+    """One option from a generated ``QuestionOption`` or a ``{key, label,
+    detail}`` dict. An unknown key raises rather than being dropped: a caller
+    who typed ``details`` meant the field the daemon caps."""
+    if isinstance(option, _gen.control_pb.QuestionOption):
+        return option
+    if isinstance(option, dict):
+        unknown = sorted(set(option) - set(_QUESTION_OPTION_FIELDS))
+        if unknown:
+            raise ValueError("question option: unknown field(s) %s" % ", ".join(unknown))
+        return _gen.control_pb.QuestionOption(
+            key=str(option.get("key", "")),
+            label=str(option.get("label", "")),
+            detail=str(option.get("detail", "")),
+        )
+    raise ValueError("question option: a dict {key, label, detail} or a QuestionOption")
+
+
+def _question_options_wire(options) -> list:
+    """A question's options as generated rows. ``None`` is no options, which
+    the daemon reads as free text on a create and as cleared on an update."""
+    return [_question_option(o) for o in options or ()]
+
+
+def _question_revs(items) -> list:
+    """AnswerGroup's items as generated ``QuestionRev`` rows: each an
+    ``(id, rev)`` pair, a ``QuestionRev`` or an ``{"id", "rev"}`` dict."""
+    out = []
+    for item in items or ():
+        if isinstance(item, _gen.control_pb.QuestionRev):
+            out.append(item)
+        elif isinstance(item, dict):
+            unknown = sorted(set(item) - {"id", "rev"})
+            if unknown:
+                raise ValueError("answer_group item: unknown field(s) %s" % ", ".join(unknown))
+            out.append(
+                _gen.control_pb.QuestionRev(id=str(item.get("id", "")), rev=int(item.get("rev", 0)))
+            )
+        elif isinstance(item, (tuple, list)) and len(item) == 2:
+            out.append(_gen.control_pb.QuestionRev(id=str(item[0]), rev=int(item[1])))
+        else:
+            raise ValueError(
+                "answer_group item: an (id, rev) pair, a QuestionRev or an {'id', 'rev'} dict"
+            )
+    return out
+
+
 def _conversation_sort_wire(sort) -> str:
     """Accept a sort name ("recent", "created", "relevance", with or without
     its CONVERSATION_SORT_ prefix) and return the proto enum name; ``None``
@@ -1204,11 +1255,20 @@ class Client:
 
         Subtree deletions include prefixes above, at, or below the deleted root.
         There is no replay cursor. Re-read the tree after a disconnect or
-        resource_exhausted before opening another stream.
+        resource_exhausted before opening another stream: the iterator ends
+        when the stream does, and a truncated one ends it too rather than
+        raising the internal transport error.
         """
         req = _gen.control_pb.WatchTreeRequest(prefix=prefix)
-        for payload in self._conn.stream("WatchTree", req.to_dict(), read_timeout=0.0):
-            yield _gen.control_pb.TreeChange.from_dict(payload)
+        try:
+            for payload in self._conn.stream("WatchTree", req.to_dict(), read_timeout=0.0):
+                yield _gen.control_pb.TreeChange.from_dict(payload)
+        except StreamEnded:
+            # A stream truncated without its end-of-stream envelope leaves a
+            # hole in the caller's view, and re-reading the tree is the only
+            # recovery. End the iterator rather than raise an internal
+            # transport error, as every watch loop here does.
+            return
 
     def render_memory(
         self,
@@ -1567,6 +1627,276 @@ class Client:
             expect_count=expect_count, lift_caps=lift_caps,
         )
         return self._call_memory_once("MoveMemoryTree", req, _gen.control_pb.MoveMemoryTreeResponse)
+
+    # ── operator questions ───────────────────────────────────────────────────
+
+    def list_questions(
+        self,
+        *,
+        state: str = "",
+        turn: str = "",
+        ledger: str = "",
+        group_id: str = "",
+        asked_by: str = "",
+        since: "datetime.datetime | None" = None,
+        limit: int = 0,
+    ) -> "list[_gen.control_pb.Question]":
+        """The caller's questions, ordered by ``created_at`` then ``id``.
+
+        ``state`` narrows to ``"open"``, ``"answered"`` or ``"withdrawn"`` and
+        ``turn`` to ``"operator"`` or ``"asker"``; empty lists both. ``since``
+        keeps questions created at or after that aware ``datetime``, and 0 for
+        ``limit`` is the daemon's own page size. A page carries its
+        continuation in :meth:`list_questions_page`; this form returns only
+        the rows.
+
+        A named user credential reads its own questions; a top-level agent's
+        child token reads and writes its OWNER's questions, which include the
+        owner's other agents' questions and never another owner's.
+        """
+        return self.list_questions_page(
+            state=state,
+            turn=turn,
+            ledger=ledger,
+            group_id=group_id,
+            asked_by=asked_by,
+            since=since,
+            limit=limit,
+        ).questions
+
+    def list_questions_page(
+        self,
+        *,
+        state: str = "",
+        turn: str = "",
+        ledger: str = "",
+        group_id: str = "",
+        asked_by: str = "",
+        since: "datetime.datetime | None" = None,
+        limit: int = 0,
+        page_token: str = "",
+    ) -> _gen.control_pb.ListQuestionsResponse:
+        """One page, with ``next_page_token`` (empty on the last one).
+
+        Pass ``next_page_token`` back with the same filters. Filters are the
+        same as :meth:`list_questions`.
+        """
+        req = _gen.control_pb.ListQuestionsRequest(
+            state=state,
+            turn=turn,
+            ledger=ledger,
+            group_id=group_id,
+            asked_by=asked_by,
+            since=since,
+            page_token=page_token,
+            limit=limit,
+        )
+        return self._call("ListQuestions", req, _gen.control_pb.ListQuestionsResponse)
+
+    def get_question(self, id: str) -> _gen.control_pb.Question:
+        """One question as it now stands, with its whole thread in ``events``
+        (oldest first) and ``turn`` saying whose move it is. Read the record
+        before acting on a delayed reply: a reply carries the revision it was
+        written against, not the current one. A foreign question id and an
+        unknown one raise the same ``not_found``."""
+        req = _gen.control_pb.GetQuestionRequest(id=id)
+        return self._call("GetQuestion", req, _gen.control_pb.GetQuestionResponse).question
+
+    def create_question(
+        self,
+        title: str,
+        body: str,
+        *,
+        ledger: str = "",
+        options: "Iterable | None" = None,
+        recommended: str = "",
+        reason: str = "",
+        group_id: str = "",
+        new_group: bool = False,
+    ) -> _gen.control_pb.Question:
+        """Ask the operator a question and return the stored record (``rev`` 1).
+
+        Only a top-level agent may ask: a fundi or claude child with an owner
+        and no parent, calling with its own per-child secret. A named user has
+        no asker to attribute a question to and is refused ``permission_denied``.
+
+        ``options`` are the answers to offer, each a generated
+        ``QuestionOption`` or a dict ``{"key", "label", "detail"}``; no options
+        means free text. ``recommended`` names one of the option keys and
+        ``reason`` says why. ``ledger`` defaults to the asker's own ledger.
+        ``group_id`` joins an existing round of the same owner, ledger and
+        asker; ``new_group`` mints one for this question. Give one or the
+        other, never both.
+
+        The daemon refuses (``invalid_argument``, never truncating) a title
+        that is not one line of 1..200 characters, a body outside 1..16384
+        bytes, more than 10 options, an option key outside ``^[a-z0-9]{1,8}$``
+        or repeated, a label outside 1..200 characters, and a ``detail`` or
+        ``reason`` over 4096 bytes. A string matching one of the owner's known
+        secret values is refused too, before anything is stored.
+        """
+        req = _gen.control_pb.CreateQuestionRequest(
+            ledger=ledger,
+            title=title,
+            body=body,
+            options=_question_options_wire(options),
+            recommended=recommended,
+            reason=reason,
+            group_id=group_id,
+            new_group=new_group,
+        )
+        return self._call("CreateQuestion", req, _gen.control_pb.CreateQuestionResponse).question
+
+    def update_question(
+        self,
+        id: str,
+        expect_rev: int,
+        *,
+        title: str,
+        body: str,
+        options: "Iterable | None" = None,
+        recommended: str = "",
+        reason: str = "",
+    ) -> _gen.control_pb.Question:
+        """Revise an open question the caller asked, and return the stored
+        record with ``rev`` bumped by one.
+
+        An update REPLACES the content: pass the whole question you want, not
+        a diff. An omitted ``options``, ``recommended`` or ``reason`` is
+        cleared, and ``title``/``body`` are required for the same reason.
+
+        ``expect_rev`` is the revision you read. A question edited or replied
+        to by its asker since then is refused ``failed_precondition`` and
+        nothing is written: re-read it with :meth:`get_question` and decide
+        again. A question that is no longer open is refused with the same code
+        (``"question changed"`` is the test for both). Only the exact asker
+        may revise its own question; a named user is refused
+        ``permission_denied``.
+        """
+        req = _gen.control_pb.UpdateQuestionRequest(
+            id=id,
+            expect_rev=expect_rev,
+            title=title,
+            body=body,
+            options=_question_options_wire(options),
+            recommended=recommended,
+            reason=reason,
+        )
+        return self._call("UpdateQuestion", req, _gen.control_pb.UpdateQuestionResponse).question
+
+    def withdraw_question(self, id: str, expect_rev: int) -> _gen.control_pb.Question:
+        """Close a question without an answer, and return the stored record.
+
+        The asker or the operator may withdraw. ``expect_rev`` is the revision
+        you read; a mismatch, or a question that is no longer open, is
+        ``failed_precondition`` and nothing is written. A withdrawal is final:
+        the asker is told it no longer has to decide.
+        """
+        req = _gen.control_pb.WithdrawQuestionRequest(id=id, expect_rev=expect_rev)
+        return self._call("WithdrawQuestion", req, _gen.control_pb.WithdrawQuestionResponse).question
+
+    def reply_question(self, id: str, rev: int, text: str) -> _gen.control_pb.Question:
+        """Append a thread entry to a question and return the stored record.
+
+        A named user and the asking child may both reply. ``rev`` is the
+        revision you are replying to: a mismatch is ``failed_precondition``.
+        An ASKER's reply bumps ``rev`` (a reply can correct the question) and
+        returns the turn to the operator; an operator reply does not, so it
+        never invalidates an answer the operator is about to give.
+
+        Replies stay allowed on a final question (they are stored and shown)
+        but change neither the decision nor the turn. Text is 1..8192 bytes
+        and a string matching a known secret value is refused.
+        """
+        req = _gen.control_pb.ReplyQuestionRequest(id=id, rev=rev, text=text)
+        return self._call("ReplyQuestion", req, _gen.control_pb.ReplyQuestionResponse).question
+
+    def answer_question(
+        self,
+        id: str,
+        rev: int,
+        key: "str | None" = None,
+        text: "str | None" = None,
+    ) -> _gen.control_pb.Question:
+        """Answer a question and return the stored record, now ``answered``.
+
+        Needs a named user credential: a child credential can never answer.
+        Give ``key`` (one of the question's option keys), ``text`` (your own
+        words), or both; neither raises ``ValueError`` before any call.
+
+        ``rev`` is the revision you selected the answer on. A question changed
+        since then is refused ``failed_precondition`` and nothing is written:
+        re-read it with :meth:`get_question` and answer the current one, never
+        retry blind. The refusal is also what a question that is no longer
+        open answers, so treat ``failed_precondition`` as "this answer is
+        stale" whatever the cause. An answer is final: the asker is told the
+        decision. Text is at most 8192 bytes.
+        """
+        if not key and not text:
+            raise ValueError("answer_question: a key or text is required")
+        req = _gen.control_pb.AnswerQuestionRequest(id=id, rev=rev, key=key or "", text=text or "")
+        return self._call("AnswerQuestion", req, _gen.control_pb.AnswerQuestionResponse).question
+
+    def answer_group(self, group_id: str, items: "Iterable") -> "list[_gen.control_pb.Question]":
+        """Accept the recommended option for exactly the listed questions of
+        one round, in one transaction, and return the answered records.
+
+        ``items`` are the questions you are answering, each an ``(id, rev)``
+        pair, a generated ``QuestionRev`` or a dict ``{"id", "rev"}``; ``rev``
+        is the revision you saw. The call answers NOTHING you did not list.
+
+        It is all or nothing: every listed id must be distinct, in the group,
+        open, waiting on the operator, at the listed revision and carrying a
+        recommendation, or the whole call is refused ``failed_precondition``
+        and no question is answered. Re-read the round with
+        :meth:`list_questions` (``group_id=...``) before retrying. Needs a
+        named user credential.
+        """
+        req = _gen.control_pb.AnswerGroupRequest(
+            group_id=group_id,
+            items=_question_revs(items),
+        )
+        return list(
+            self._call("AnswerGroup", req, _gen.control_pb.AnswerGroupResponse).questions
+        )
+
+    def watch_questions(self, ledger: str = "") -> "Iterator[_gen.control_pb.QuestionChange]":
+        """Yield the caller's open questions as they change: one snapshot, then
+        live changes. ``ledger`` narrows the watch to one ledger; empty watches
+        every ledger of the caller's owner. Needs a named user credential.
+
+        Every change carries the question's ``seq``. APPLY A CHANGE ONLY WHEN
+        ITS ``seq`` IS HIGHER than the one you hold for that question: a change
+        committed between the subscribe and the snapshot is delivered twice,
+        and the second copy is the one the rule discards. ``upsert`` is the
+        question as it now stands, ``removed_id`` names a question that reached
+        a final state (``answered`` or ``withdrawn``) and so leaves the open
+        view, and ``snapshot_end`` (with ``seq`` 0) marks the end of the
+        initial snapshot, sent even when it was empty.
+
+        EVERY RECONNECT STARTS A FRESH SNAPSHOT and replaces your view: clear
+        the open questions you hold, apply the snapshot's upserts, and treat
+        the set as complete at ``snapshot_end``. That is also how a question
+        removed while you were away disappears. The watch is daemon-local, so
+        a question written through another daemon appears on the next
+        reconnect, and history (final questions) is paged with
+        :meth:`list_questions`, never streamed.
+
+        A stream that ends ends this iterator: a clean close, a dropped
+        connection, or a daemon dropping a client that fell behind (that one
+        arrives as ``ConnectError`` ``resource_exhausted`` first). Re-open the
+        generator to resnapshot. Closing it cancels the stream.
+        """
+        req = _gen.control_pb.WatchQuestionsRequest(ledger=ledger)
+        try:
+            for payload in self._conn.stream("WatchQuestions", req.to_dict(), read_timeout=0.0):
+                yield _gen.control_pb.QuestionChange.from_dict(payload)
+        except StreamEnded:
+            # A stream truncated without its end-of-stream envelope leaves a
+            # hole in the caller's view, and a reconnect is the only recovery.
+            # End the iterator rather than raise an internal transport error:
+            # the caller's loop ending IS the signal to resnapshot.
+            return
 
     # ── model catalog ────────────────────────────────────────────────────────
 

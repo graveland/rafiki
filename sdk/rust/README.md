@@ -96,7 +96,10 @@ idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
-`delete_secret_definition`, `put_secret_value`, `import_secret_definitions`.
+`delete_secret_definition`, `put_secret_value`, `import_secret_definitions`,
+`list_questions`, `get_question`, `watch_questions(req, idle)`,
+`create_question`, `update_question`, `withdraw_question`, `reply_question`,
+`answer_question`, `answer_group`.
 `unary` and `server_stream` are public, so an
 RPC added to `control.proto` is callable immediately (regenerate first). `pb`
 holds the `rafiki.v1` messages and `daraja_pb` the `rafiki.daraja.v1` ones the
@@ -413,6 +416,132 @@ to rewrite existing definitions from their entry's metadata (reported in
 caller has, and an entry that is gone or unreadable is listed in `missing` and
 never deleted. The answer's lists account for every key the import looked at. A
 daemon with no Vault configured answers `unavailable`.
+
+### Operator questions
+
+A question is a record an agent opens and a person decides, never a retelling:
+every client shows the record as it now stands, and an answer binds to the
+revision it was selected on. The verbs take and answer the generated
+`pb::` messages, so a caller builds the request it needs:
+
+```rust,ignore
+// An agent asks. Only a top-level fundi or claude agent with an owner may:
+// a named user has no asker to attribute a question to.
+let created = client
+    .create_question(&pb::CreateQuestionRequest {
+        title: "ship the template removal?".into(),
+        body: "the template is gone from the ask set; nothing else changes".into(),
+        options: vec![pb::QuestionOption {
+            key: "yes".into(),
+            label: "ship it".into(),
+            detail: String::new(),
+        }],
+        recommended: "yes".into(),
+        reason: "the ask set is already clean".into(),
+        ledger: "ops".into(), // empty defaults to the asker's own ledger
+        ..Default::default()
+    })
+    .await?;
+let q = created.question.expect("the stored record");
+// A revision-carrying write names the revision the caller saw.
+client
+    .update_question(&pb::UpdateQuestionRequest {
+        id: q.id.clone(),
+        expect_rev: q.rev,
+        title: "ship it today?".into(),
+        body: "revised".into(),
+        ..Default::default()
+    })
+    .await?;
+
+// A person reads, replies and decides, with a named user credential.
+let queue = client
+    .list_questions(&pb::ListQuestionsRequest {
+        state: "open".into(),
+        turn: "operator".into(),
+        ..Default::default()
+    })
+    .await?;
+let q = queue.questions[0].clone();
+client
+    .reply_question(&pb::ReplyQuestionRequest {
+        id: q.id.clone(),
+        rev: q.rev,
+        text: "which environment?".into(),
+    })
+    .await?;
+client
+    .answer_question(&pb::AnswerQuestionRequest {
+        id: q.id.clone(),
+        rev: q.rev,
+        key: "yes".into(),
+        text: String::new(),
+    })
+    .await?;
+
+// The watch: a snapshot, its end marker, then live changes (a named user only).
+let mut watch = client
+    .watch_questions(&pb::WatchQuestionsRequest::default(), Duration::from_secs(30))
+    .await?;
+while let Some(change) = watch.next().await {
+    match change?.change {
+        Some(pb::question_change::Change::SnapshotEnd(_)) => {} // the view is complete
+        Some(pb::question_change::Change::RemovedId(_id)) => {} // drop it from the view
+        Some(pb::question_change::Change::Upsert(_q)) => {}     // apply only if seq is higher
+        None => {}
+    }
+}
+```
+
+Caller rules. `answer_question`, `answer_group` and `watch_questions` need a
+named user token: a child credential can never answer or watch. The other six
+(`list_questions`, `get_question`, `create_question`, `update_question`,
+`withdraw_question`, `reply_question`) also accept a top-level agent's child
+token, which reads and writes its own owner's questions and nobody else's.
+`create_question` and `update_question` are that agent's alone, so a named user
+is `permission_denied`; `withdraw_question` and `reply_question` take either
+credential. An admin token gets no cross-owner widening, and a foreign question
+id answers the same `not_found` an unknown one does.
+
+Revisions. `answer_question`, `reply_question`, `update_question` and
+`withdraw_question` each name the revision the caller saw, and a mismatch is
+`Code::FailedPrecondition` with nothing written: re-read the question and decide
+again, never retry blind. A question that is no longer open answers the same
+code, so `err.code == Code::FailedPrecondition` is the test for "the question
+changed". An ASKER's edit or reply bumps `rev`; an operator reply does not, so it
+cannot invalidate an answer being given. Replies remain allowed on a final
+question (they are stored and shown) but change neither the decision nor the
+turn.
+
+`open` is the only non-final state; `answered` and `withdrawn` are final, and
+only an open question can be edited, answered or withdrawn. `answer_group`
+answers exactly the questions listed, in one transaction: every id must be
+distinct, in the group, open, waiting on the operator, at the listed revision
+and carrying a recommendation, or the whole call is `failed_precondition` and
+nothing is answered. It never adds a question the caller did not list.
+`asker_closed` says the asking child is gone, so nothing delivered will reach
+it: the record can still be answered or withdrawn, and a reply commits but
+reaches nobody, so clients do not offer a reply box.
+
+The watch. Every change carries the question's `seq`, and a change is applied
+only when that `seq` is HIGHER than the one held for the question (a change
+committed between the subscribe and the snapshot is delivered twice).
+`Change::SnapshotEnd` (with `seq` 0) marks the end of the initial snapshot and is
+sent even when the snapshot was empty. Every re-open starts a fresh snapshot and
+replaces the view: clear what is held, apply the snapshot's upserts, and treat
+the set as complete at the marker, which is also how a question removed while
+the caller was away disappears. The watch is daemon-local, so a question written
+through another daemon appears on the next re-open, and final questions are
+paged with `list_questions`, never streamed. A quiet stream ends with
+`is_idle()`, a client that fell behind ends with `resource_exhausted`, and
+`watch_questions` re-opens neither: the caller re-opens for a fresh snapshot.
+
+Caps are refused with `invalid_argument` and never truncated: a title of one
+line and 1 to 200 characters, a body of 1 to 16384 bytes, at most 10 options
+whose keys match `^[a-z0-9]{1,8}$` and are unique, a label of 1 to 200
+characters, `detail` and `reason` up to 4096 bytes, and reply and answer text up
+to 8192 bytes. A string matching one of the owner's known secret values is
+refused before anything is stored or delivered.
 
 ## Errors: nothing is retried
 

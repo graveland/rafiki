@@ -622,6 +622,172 @@ impl Client {
     ) -> Result<pb::ImportSecretDefinitionsResponse, Error> {
         self.unary("ImportSecretDefinitions", req).await
     }
+
+    // ── operator questions ───────────────────────────────────────────────────
+    //
+    // A question is a record the operator opens, never a retelling: every
+    // client shows the record as it now stands, and an answer binds to the
+    // revision the operator selected it on. A caller credential is either a
+    // named user, or the per-child secret of a top-level agent (fundi or
+    // claude, no parent, with an owner). `create_question` and
+    // `update_question` are the asking agent's alone; `answer_question`,
+    // `answer_group` and `watch_questions` are the named user's alone.
+
+    /// One page of the caller's questions, ordered by `created_at` then `id`.
+    /// `state` narrows to `open`, `answered` or `withdrawn` and `turn` to
+    /// `operator` or `asker`; empty means no filter on either. `since` keeps
+    /// questions created at or after it, and zero `limit` is the daemon's own
+    /// page size. `next_page_token` continues the same filters.
+    pub async fn list_questions(
+        &self,
+        req: &pb::ListQuestionsRequest,
+    ) -> Result<pb::ListQuestionsResponse, Error> {
+        self.unary("ListQuestions", req).await
+    }
+
+    /// One question as it now stands, with its whole thread in `events`
+    /// (oldest first) and `turn` saying whose move it is. Read the record
+    /// before acting on a delayed reply: a reply carries the revision it was
+    /// written against, not the current one. A foreign question id and an
+    /// unknown one answer the same `not_found`.
+    pub async fn get_question(
+        &self,
+        req: &pb::GetQuestionRequest,
+    ) -> Result<pb::GetQuestionResponse, Error> {
+        self.unary("GetQuestion", req).await
+    }
+
+    /// Ask the operator a question, answering the stored record (`rev` 1).
+    /// Only a top-level agent asks: a named user has no asker to attribute a
+    /// question to and is `permission_denied`.
+    ///
+    /// `options` are the answers to offer (empty means free text),
+    /// `recommended` names one of their keys and `reason` says why. `ledger`
+    /// defaults to the asker's own. Give `group_id` (an existing round of the
+    /// same owner, ledger and asker) or `new_group` (mint one), never both.
+    ///
+    /// The daemon refuses, with `invalid_argument` and never truncating: a
+    /// title that is not one line of 1 to 200 characters, a body outside 1 to
+    /// 16384 bytes, more than 10 options, an option key outside
+    /// `^[a-z0-9]{1,8}$` or repeated, a label outside 1 to 200 characters, a
+    /// `detail` or `reason` over 4096 bytes. A string matching one of the
+    /// owner's known secret values is refused before anything is stored.
+    pub async fn create_question(
+        &self,
+        req: &pb::CreateQuestionRequest,
+    ) -> Result<pb::CreateQuestionResponse, Error> {
+        self.unary("CreateQuestion", req).await
+    }
+
+    /// Revise an open question the caller asked, answering the stored record
+    /// with `rev` bumped by one.
+    ///
+    /// An update REPLACES the content: pass the whole question you want, not a
+    /// diff, because an omitted option list, `recommended` or `reason` is
+    /// cleared (the fields are not optional on the wire).
+    ///
+    /// `expect_rev` is the revision you read. A question edited or replied to
+    /// by its asker since then is `failed_precondition` and nothing is
+    /// written; re-read it and decide again. A question that is no longer open
+    /// answers the same code, so treat `failed_precondition` as "this revision
+    /// is stale" whatever the cause. Only the exact asker may revise its own
+    /// question.
+    pub async fn update_question(
+        &self,
+        req: &pb::UpdateQuestionRequest,
+    ) -> Result<pb::UpdateQuestionResponse, Error> {
+        self.unary("UpdateQuestion", req).await
+    }
+
+    /// Close a question without an answer, answering the stored record. The
+    /// asker or the named user may withdraw. `expect_rev` is the revision you
+    /// read; a mismatch, or a question that is no longer open, is
+    /// `failed_precondition` and nothing is written.
+    pub async fn withdraw_question(
+        &self,
+        req: &pb::WithdrawQuestionRequest,
+    ) -> Result<pb::WithdrawQuestionResponse, Error> {
+        self.unary("WithdrawQuestion", req).await
+    }
+
+    /// Append a thread entry and answer the stored record. A named user and
+    /// the asking agent may both reply. `rev` is the revision you are replying
+    /// to, and a mismatch is `failed_precondition`. An ASKER's reply bumps
+    /// `rev` (a reply can correct the question) and returns the turn to the
+    /// operator; an operator reply does not, so it never invalidates an answer
+    /// about to be given. Replies stay allowed on a final question (they are
+    /// stored and shown) but change neither the decision nor the turn. Text is
+    /// 1 to 8192 bytes.
+    pub async fn reply_question(
+        &self,
+        req: &pb::ReplyQuestionRequest,
+    ) -> Result<pb::ReplyQuestionResponse, Error> {
+        self.unary("ReplyQuestion", req).await
+    }
+
+    /// Answer a question and answer the stored record, now `answered`. A named
+    /// user only: a child credential can never answer. Give `key` (one of the
+    /// question's option keys), `text` (your own words), or both; neither is
+    /// `invalid_argument`.
+    ///
+    /// `rev` is the revision the answer was selected on. A question changed
+    /// since then is `failed_precondition` and nothing is written: re-read it
+    /// and answer the current one, never retry blind. A question that is no
+    /// longer open answers the same code. Text is at most 8192 bytes.
+    pub async fn answer_question(
+        &self,
+        req: &pb::AnswerQuestionRequest,
+    ) -> Result<pb::AnswerQuestionResponse, Error> {
+        self.unary("AnswerQuestion", req).await
+    }
+
+    /// Accept the recommended option for exactly the listed questions of one
+    /// round, in one transaction, and answer the answered records. A named
+    /// user only.
+    ///
+    /// `items` are the questions you are answering and the revision you saw;
+    /// nothing you did not list is ever answered. It is all or nothing: every
+    /// listed id must be distinct, in the group, open, waiting on the
+    /// operator, at the listed revision and carrying a recommendation, or the
+    /// whole call is `failed_precondition` and no question is answered. Re-read
+    /// the round with `list_questions` (`group_id`) before retrying.
+    pub async fn answer_group(
+        &self,
+        req: &pb::AnswerGroupRequest,
+    ) -> Result<pb::AnswerGroupResponse, Error> {
+        self.unary("AnswerGroup", req).await
+    }
+
+    /// One open of the question watch: the caller's open questions as they
+    /// change. `ledger` narrows it to one ledger; empty watches every ledger
+    /// of the caller's owner. A named user credential only.
+    ///
+    /// The daemon sends a snapshot of the open questions (with their threads),
+    /// then a change with `Change::SnapshotEnd(true)` (sent even when the
+    /// snapshot was empty), then live changes. Every change carries the
+    /// question's `seq`: APPLY A CHANGE ONLY WHEN ITS `SEQ` IS HIGHER than the
+    /// one you hold for that question, because a change committed between the
+    /// subscribe and the snapshot is delivered twice. `Change::Upsert` is the
+    /// question as it now stands and `Change::RemovedId` names one that reached
+    /// a final state and so leaves the open view.
+    ///
+    /// EVERY RE-OPEN STARTS A FRESH SNAPSHOT, so clearing the view you hold on
+    /// re-open and treating it as complete at `SnapshotEnd` is always correct.
+    /// That is also how a question removed while you were away disappears. The
+    /// watch is daemon-local: a question written through another daemon appears
+    /// on the next re-open, and history is paged with `list_questions`, never
+    /// streamed.
+    ///
+    /// A quiet stream ends with [`Error::is_idle`], and a client that fell
+    /// behind is ended with `resource_exhausted`. Nothing re-opens this one; the
+    /// caller re-opens for a fresh snapshot.
+    pub async fn watch_questions(
+        &self,
+        req: &pb::WatchQuestionsRequest,
+        idle: Duration,
+    ) -> Result<Streaming<pb::QuestionChange>, Error> {
+        self.server_stream("WatchQuestions", req, idle).await
+    }
 }
 
 /// The mode a Send was applied with: the daemon's reported `effective`
