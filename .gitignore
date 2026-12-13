@@ -64,3 +64,6 @@ __pycache__/
 # GoReleaser output at the repo root (release artifacts; distinct from the
 # web UI's pkg/webui/dist above, which has its own rules).
 /dist/
+
+# setuptools build output, regenerated whenever the Python SDK is built
+*.egg-info/
