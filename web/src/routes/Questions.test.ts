@@ -289,6 +289,46 @@ it('previews the exact group list before answering', () => {
   expect(vi.mocked(control.answerGroup)).not.toHaveBeenCalled()
 })
 
+it('keeps the group preview and refuses to re-send it when the group answer is stale', async () => {
+  vi.mocked(control.answerGroup).mockRejectedValue(
+    new ConnectError('question changed', Code.FailedPrecondition),
+  )
+  vi.mocked(control.listQuestions).mockResolvedValue(
+    create(ListQuestionsResponseSchema, { questions: [], nextPageToken: '' }),
+  )
+  openQuestions.set(
+    'q_1',
+    question({
+      id: 'q_1',
+      rev: 2n,
+      seq: 2n,
+      groupId: 'g_1',
+      recommended: 'a',
+      options: [{ key: 'a', label: 'Keep it' }],
+    }),
+  )
+  const root = render()
+
+  button(root, 'Accept recommended for group').click()
+  flushSync()
+  button(root, 'Confirm 1 answer').click()
+
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('This question changed')
+  })
+  expect(vi.mocked(control.answerGroup)).toHaveBeenCalledTimes(1)
+  // The previewed list stays on screen, so the operator sees what was refused.
+  expect(root.textContent).toContain('Exactly these questions will be answered')
+  expect(root.textContent).toContain('Keep it')
+
+  // The refused group payload can never be confirmed again.
+  const refused = button(root, 'Confirm 1 answer')
+  expect(refused.disabled).toBe(true)
+  refused.click()
+  flushSync()
+  expect(vi.mocked(control.answerGroup)).toHaveBeenCalledTimes(1)
+})
+
 it('sends the previewed group list, not one rebuilt at confirm time', async () => {
   vi.mocked(control.answerGroup).mockResolvedValue(create(AnswerGroupResponseSchema, {}))
   openQuestions.set(
