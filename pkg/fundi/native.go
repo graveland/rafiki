@@ -38,41 +38,17 @@ func (e *Emitter) SetNativeSink(s NativeSink) { e.native = s }
 // nothing the model ever said.
 //
 // It is called only once the assistant row is committed, and the event's ts is
-// that row's created_at (row), the value GetHistory reports for the message.
+// that row's created_at, the value GetHistory reports for the message. The
+// shared block converter also keeps the live and stored contents comparable.
 func (e *Emitter) publishAssistant(resp *msg.Response, turnCostUSD float64, row store.Appended) {
 	if e.native == nil {
 		return
-	}
-	blocks := make([]*rafikiv1.ContentBlock, 0, len(resp.Content))
-	for _, b := range resp.Content {
-		cb := &rafikiv1.ContentBlock{Index: int32(len(blocks))}
-		switch blk := b.(type) {
-		case msg.Text:
-			if blk.Text == "" {
-				continue
-			}
-			cb.Block = &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: blk.Text}}
-		case msg.Thinking:
-			if blk.Text == "" {
-				continue
-			}
-			cb.Block = &rafikiv1.ContentBlock_Thinking{
-				Thinking: &rafikiv1.ThinkingBlock{Thinking: blk.Text, Signature: blk.Sig.Value},
-			}
-		case msg.ToolUse:
-			cb.Block = &rafikiv1.ContentBlock_ToolUse{ToolUse: &rafikiv1.ToolUseBlock{
-				Id: blk.ID, Name: blk.Name, InputJson: string(blk.Input),
-			}}
-		default:
-			continue
-		}
-		blocks = append(blocks, cb)
 	}
 	// StopReasonWire, not StopReason.String: a wire value this package does not
 	// model must reach RawStopReason verbatim rather than being erased to "".
 	e.lastStop = resp.StopReasonWire()
 	e.publishNativeAt(&rafikiv1.AssistantMessage{
-		Content:       blocks,
+		Content:       eventconv.BlocksFromMsg(msg.Message{Role: msg.Assistant, Content: resp.Content}),
 		StopReason:    eventconv.StopReasonFromString(e.lastStop),
 		RawStopReason: e.lastStop,
 		CostUsd:       proto.Float64(turnCostUSD),

@@ -577,8 +577,8 @@ identifies a message together with its position and role, not alone.
 only after the row it describes has been inserted, and takes `ts` from that
 insert's `RETURNING created_at` (`conv.Handle.Append`; a node
 the conversation already holds keeps its stored row, and with it its original
-`ts`). Event content for a user row is the
-stored content converted as `GetHistory` converts it (`eventconv.BlocksFromMsg`,
+`ts`). Event content for user and assistant rows uses the same conversion as
+`GetHistory` (`eventconv.BlocksFromMsg`,
 the same conversion live and on the read: both index blocks by source position,
 and a block only the decoded node can name still renders).
 Every other event (`TurnStart`, `TurnEnd`,

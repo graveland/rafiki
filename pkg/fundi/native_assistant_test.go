@@ -8,8 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
+	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/eventconv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/msg"
+	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 	"go.graveland.dev/rafiki/pkg/store"
 
 	"github.com/multigres/testkit/assert"
@@ -49,6 +54,40 @@ func TestEmitterPublishesNativeAssistantMessage(t *testing.T) {
 	c.Eq("the answer", am.GetContent()[1].GetText().GetText(), "text")
 	tu := am.GetContent()[2].GetToolUse()
 	c.False(tu.GetId() != "tu_1" || tu.GetName() != "bash" || tu.GetInputJson() != `{"cmd":"ls"}`, "tool use = %+v", tu)
+}
+
+// Scrollback can release settled live content only if GetHistory has the
+// same assistant blocks as the live event, including source indices.
+func TestPublishAssistantMatchesStoredHistory(t *testing.T) {
+	ck := assert.NewAborting(t)
+	em := NewEmitter(NewFrontend(bytes.NewReader(nil), io.Discard, nil), "anthropic", nil)
+	sink := &nativeCapture{}
+	em.SetNativeSink(sink)
+	resp := &msg.Response{
+		StopReason: msg.StopToolUse,
+		Content: []msg.Block{
+			msg.Thinking{Sig: msg.Signature{Value: "signature-only"}},
+			msg.Text{Text: ""},
+			msg.Text{Text: "answer"},
+			msg.ToolUse{ID: "tu_1", Name: "example", Input: []byte(`{ "value": 1 }`)},
+			msg.Image{MediaType: "image/png", Data: []byte("image payload")},
+		},
+	}
+	ts := time.Unix(1_800_000_000, 0)
+	encoded, err := msganthropic.EncodeContent(msg.Message{Role: msg.Assistant, Content: resp.Content})
+	ck.NoError(err)
+	stored, err := msganthropic.Decode("assistant", encoded)
+	ck.NoError(err)
+	history := eventconv.EventFromNode("", &conv.Node{
+		Ref: conv.Ref{CreatedAt: ts}, Msg: stored, Origin: conv.OriginFundi, StopReason: resp.StopReasonWire(),
+	})
+	em.publishAssistant(resp, 1.25, store.Appended{CreatedAt: ts})
+	ck.Len(sink.events, 1)
+	live := sink.events[0]
+	ck.True(proto.Equal(live.GetTs(), history.GetTs()))
+	want := history.GetAssistantMessage()
+	want.CostUsd = proto.Float64(1.25) // the live event additionally carries running spend
+	ck.True(proto.Equal(live.GetAssistantMessage(), want), "live assistant message:\n%v\nstored assistant message:\n%v", live.GetAssistantMessage(), want)
 }
 
 // An unmodelled provider stop reason must reach RawStopReason verbatim: it is
