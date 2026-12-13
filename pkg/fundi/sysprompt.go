@@ -63,6 +63,9 @@ const outcomeSection = "## Reporting back\n\n" +
 // path cannot be answered, and an answer read without the record is a retelling
 // again. The last sentence is the fallback for a refusal (a secret in the body,
 // a stale revision) or a daemon without the tools.
+//
+// A thread reply leaves the record open with turn=asker; without the reply
+// sentence a model reads an open question as still waiting on the operator.
 const questionsSection = "## Asking the operator\n\n" +
 	"When a decision is the operator's, ask with question_create rather than guessing or " +
 	"stopping: it opens a record they answer from their queue, on a phone or in the TUI, and " +
@@ -70,8 +73,10 @@ const questionsSection = "## Asking the operator\n\n" +
 	"the design statement, the case and the cost the decision depends on, because a file path " +
 	"is a pointer for further reading and never a substitute. Offer options with keys when the " +
 	"answer is a choice, and a recommendation with its reason. Read the record with " +
-	"question_get before acting on an answer whose detail is no longer in your context. If the " +
-	"question tools are unavailable or refuse, state the question in your reply instead."
+	"question_get before acting on an answer whose detail is no longer in your context. An " +
+	"operator reply on the thread is addressed to you and leaves the question open: answer it " +
+	"with question_reply. If the question tools are unavailable or refuse, state the question " +
+	"in your reply instead."
 
 // WorkspaceInfo describes where a child actually landed. Every field is
 // resolved by the daemon at spawn; none of it is asked of the model.

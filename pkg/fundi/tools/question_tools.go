@@ -107,7 +107,8 @@ const (
 		"never a substitute (the operator may be on a phone). Give options with a key, label " +
 		"and detail when the answer is a choice, and a recommendation with its reason. Use " +
 		"new_group to start a round of related questions and group_id for the rest of the " +
-		"round. The answer arrives later as a question event in your inbox; do not wait in a loop."
+		"round. The answer arrives later as a question event in your inbox; do not wait in a loop. " +
+		"An operator reply on the thread is addressed to you; answer it with question_reply."
 
 	questionUpdateDescription = "Revise an open question you asked: rewrite the title, body " +
 		"or options, change the recommendation. An update rewrites the question whole, so " +
@@ -119,7 +120,8 @@ const (
 		"because it no longer matters. To change a question, update it instead."
 
 	questionReplyDescription = "Add to the thread of a question you asked, e.g. answering " +
-		"the operator's request for detail. rev is the rev you last saw. A reply bumps rev."
+		"the operator's request for detail. rev is the rev you last saw. A reply bumps rev. Use " +
+		"it to answer an operator's reply on the thread."
 
 	questionListDescription = "Your questions. Default: open ones. Filter by state (open, " +
 		"answered, withdrawn, all), turn (meaningful only for open questions: operator = " +
@@ -128,7 +130,8 @@ const (
 
 	questionGetDescription = "One question with its full thread and answer. This record is " +
 		"the authoritative decision: read it before acting on an answer whose detail is no " +
-		"longer in your context, and check its state before acting on a delayed reply."
+		"longer in your context, and check its state before acting on a delayed reply. A thread " +
+		"reply does not answer the question; only state answered does."
 )
 
 func init() {

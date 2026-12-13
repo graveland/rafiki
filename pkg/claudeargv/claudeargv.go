@@ -134,8 +134,10 @@ const coordinationQuestions = " If the question tools are listed (mcp__rafiki__q
 	"turn. The body must be answerable on its own: quote what the decision depends on, because " +
 	"the operator may be on a phone and a file path is not readable there; options with keys " +
 	"plus a recommendation are what make it answerable in one tap. Read the record with " +
-	"question_get before acting on an answer whose detail is no longer in your context. If they " +
-	"are not listed, or the call is refused, state the question in your reply instead."
+	"question_get before acting on an answer whose detail is no longer in your context. An " +
+	"operator reply on the thread is addressed to you and leaves the question open: answer it " +
+	"with question_reply. If they are not listed, or the call is refused, state the question " +
+	"in your reply instead."
 
 // ReplayUserMessages makes claude echo every user message it ACCEPTS back onto
 // stdout as `{"type":"user","isReplay":true,"uuid":"<the uuid we sent>"}`.

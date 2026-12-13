@@ -63,6 +63,9 @@ or in the TUI, and the answer binds to the version they read.
   use it when the answer's detail is no longer in your context, and check the
   state before acting on a delayed reply. `question_update` revises an open
   question (and bumps its `rev`), `question_reply` adds to the thread.
+- **A reply is not an answer.** An operator reply leaves the question open with
+  `turn: asker`; answer it with `question_reply`. Only `state: answered`
+  settles it.
 - **End your turn after asking.** The answer arrives as a new turn. Do not poll
   `question_list` in a loop.
 - **If the question tools are unavailable or refuse** (an ownerless agent has
