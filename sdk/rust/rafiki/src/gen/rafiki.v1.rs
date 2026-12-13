@@ -4911,11 +4911,14 @@ pub struct Question {
     pub turn: ::prost::alloc::string::String,
     #[prost(message, repeated, tag = "24")]
     pub events: ::prost::alloc::vec::Vec<QuestionEvent>,
-    /// asker_closed reports that the asking child's row is closed or unknown, so
-    /// nothing delivered will reach it. The operator can still answer (the record
-    /// keeps the decision) or withdraw. A reply also commits, but it is delivered
-    /// to nobody: ReplyQuestion does not refuse one, so CLIENTS do not offer a
-    /// reply box for a closed asker.
+    /// asker_closed reports that the asking child's row is DURABLY closed
+    /// (conversations.child.closed_at set). A row that does not exist, or exists
+    /// and is not closed, is NOT closed: an asker owned by another daemon and
+    /// absent from this daemon's live store is still reachable. Nothing delivered
+    /// reaches a closed asker. The operator can still answer (the record keeps the
+    /// decision) or withdraw. A reply also commits, but it is delivered to nobody:
+    /// ReplyQuestion does not refuse one, so CLIENTS do not offer a reply box for
+    /// a closed asker.
     #[prost(bool, tag = "25")]
     pub asker_closed: bool,
 }

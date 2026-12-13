@@ -19,9 +19,11 @@ import (
 // questions.Question is the wire's business, and a parallel struct would drift.
 type QuestionRow struct {
 	questions.Question
-	// AskerClosed reports that the asking child's row is closed or unknown, so
-	// nothing delivered will reach it. The operator can still answer (the
-	// record keeps the decision) or withdraw, but not reply.
+	// AskerClosed reports that the asking child's row is DURABLY closed
+	// (conversations.child.closed_at set). A row that does not exist, or exists
+	// and is not closed, is NOT closed: an asker owned by another daemon and
+	// absent from this daemon's live store is still reachable. The operator can
+	// still answer (the record keeps the decision) or withdraw, but not reply.
 	AskerClosed bool
 }
 

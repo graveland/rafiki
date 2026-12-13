@@ -21538,11 +21538,14 @@ type Question struct {
 	// what an unused turn reads as.
 	Turn   string           `protobuf:"bytes,23,opt,name=turn,proto3" json:"turn,omitempty"`
 	Events []*QuestionEvent `protobuf:"bytes,24,rep,name=events,proto3" json:"events,omitempty"`
-	// asker_closed reports that the asking child's row is closed or unknown, so
-	// nothing delivered will reach it. The operator can still answer (the record
-	// keeps the decision) or withdraw. A reply also commits, but it is delivered
-	// to nobody: ReplyQuestion does not refuse one, so CLIENTS do not offer a
-	// reply box for a closed asker.
+	// asker_closed reports that the asking child's row is DURABLY closed
+	// (conversations.child.closed_at set). A row that does not exist, or exists
+	// and is not closed, is NOT closed: an asker owned by another daemon and
+	// absent from this daemon's live store is still reachable. Nothing delivered
+	// reaches a closed asker. The operator can still answer (the record keeps the
+	// decision) or withdraw. A reply also commits, but it is delivered to nobody:
+	// ReplyQuestion does not refuse one, so CLIENTS do not offer a reply box for
+	// a closed asker.
 	AskerClosed   bool `protobuf:"varint,25,opt,name=asker_closed,json=askerClosed,proto3" json:"asker_closed,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
