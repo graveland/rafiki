@@ -1,4 +1,5 @@
 import { create } from '@bufbuild/protobuf'
+import type { Timestamp } from '@bufbuild/protobuf/wkt'
 import type { Client } from '@connectrpc/connect'
 import { Code, ConnectError } from '@connectrpc/connect'
 import { SvelteMap } from 'svelte/reactivity'
@@ -7,6 +8,7 @@ import type {
   Control,
   Question,
   QuestionChange,
+  QuestionEvent,
   QuestionRev,
 } from '../gen/rafiki/v1/control_pb'
 import { QuestionRevSchema } from '../gen/rafiki/v1/control_pb'
@@ -398,45 +400,245 @@ export function operatorTurnCount(view: Iterable<Question> = openQuestions.value
   return count
 }
 
+/** The Other row's display number; an option at position n is numbered n. */
+export const OTHER_NUMBER = 0
+
 /**
- * A frozen answer: the exact payload the operator confirmed. It is captured
- * when Answer opens and never re-read from the live question, so a push that
- * lands while the confirmation is on screen cannot change what is sent.
- *
- * `text` is the operator's words VERBATIM, never trimmed: `answer_text` is
- * stored as they wrote it (design §3), and leading/trailing whitespace or
- * newlines can be meaningful markdown (an indented code block, a blank line).
+ * One numbered row of the answer form. The number is display only: the agent's
+ * key is what goes on the wire and is never shown.
  */
-export interface FrozenAnswer {
-  id: string
-  rev: bigint
+export interface OptionRow {
+  number: number
   key: string
-  text: string
-  title: string
-  /** The chosen option's label, for the confirmation panel; empty for free text. */
   label: string
+  detail: string
+  recommended: boolean
 }
 
-export function freezeAnswer(question: Question, key: string, text: string): FrozenAnswer {
-  const option = question.options.find((candidate) => candidate.key === key)
-  return {
-    id: question.id,
-    rev: question.rev,
-    key,
-    // Verbatim: the bytes the operator confirmed are the bytes that are sent.
-    text,
-    title: question.title,
-    label: option?.label ?? '',
+/** The question's options in the agent's order, numbered from 1. */
+export function optionRows(question: Question): OptionRow[] {
+  return question.options.map((option, index) => ({
+    number: index + 1,
+    key: option.key,
+    label: option.label,
+    detail: option.detail,
+    recommended: question.recommended !== '' && option.key === question.recommended,
+  }))
+}
+
+/**
+ * The row the form opens on: the recommended option when one is named, Other
+ * when the question offers no options at all, and nothing otherwise (the
+ * operator picks, and Answer stays disabled until they do).
+ */
+export function initialNumber(question: Question | undefined): number | null {
+  if (question === undefined) {
+    return null
+  }
+  const rows = optionRows(question)
+  const recommended = rows.find((row) => row.recommended)
+  if (recommended !== undefined) {
+    return recommended.number
+  }
+  return rows.length === 0 ? OTHER_NUMBER : null
+}
+
+/**
+ * The operator's answer form. `number` is a display number: 1..n is an option,
+ * 0 is Other, and null is nothing chosen yet.
+ *
+ * `comment` and `other` are the operator's words VERBATIM, never trimmed:
+ * `answer_text` is stored as written (design §3), and leading/trailing
+ * whitespace or newlines can be meaningful markdown.
+ */
+export interface AnswerDraft {
+  number: number | null
+  comment: string
+  other: string
+}
+
+export function initialAnswerDraft(question: Question | undefined): AnswerDraft {
+  return { number: initialNumber(question), comment: '', other: '' }
+}
+
+export function chooseNumber(draft: AnswerDraft, number: number): AnswerDraft {
+  return { ...draft, number }
+}
+
+/** What Answer sends: the agent's key plus an optional comment, or Other's text. */
+export interface AnswerPayload {
+  key: string
+  text: string
+}
+
+/**
+ * answerPayload is what the Answer button sends, or null when there is nothing
+ * to send: no row chosen, or Other chosen with no words. Other's text IS the
+ * answer, so it goes with no key and a blank Other is never sendable. `trim()`
+ * decides emptiness only; it never rewrites what is sent.
+ */
+export function answerPayload(question: Question, draft: AnswerDraft): AnswerPayload | null {
+  if (draft.number === OTHER_NUMBER) {
+    if (draft.other.trim() === '') {
+      return null
+    }
+    return { key: '', text: draft.other }
+  }
+  if (draft.number === null) {
+    return null
+  }
+  const row = optionRows(question).find((candidate) => candidate.number === draft.number)
+  if (row === undefined) {
+    return null
+  }
+  return { key: row.key, text: draft.comment }
+}
+
+/** The payload a digit answers with: that option alone, never a comment. */
+export function shortcutPayload(question: Question, number: number): AnswerPayload | null {
+  return answerPayload(question, { number, comment: '', other: '' })
+}
+
+/** The open questions in the order the screen lists them: ledger, then queue order. */
+export function queueOrder(view: Iterable<Question> = openQuestions.values()): Question[] {
+  return groupByLedger(view).flatMap((group) => group.questions)
+}
+
+/**
+ * The next open operator-turn question after `currentId` in list order, or
+ * undefined when nothing after it is waiting on the operator. That undefined is
+ * what returns the view to the list.
+ */
+export function nextOperatorQuestion(
+  view: Iterable<Question>,
+  currentId: string,
+): Question | undefined {
+  const rows = queueOrder(view)
+  const at = rows.findIndex((row) => row.id === currentId)
+  const after = at < 0 ? rows : rows.slice(at + 1)
+  return after.find((row) => row.turn === TURN_OPERATOR)
+}
+
+/** One rendered line of a question's conversation. */
+export interface ThreadRow {
+  seq: bigint
+  /** operator and asker are chat rows; system is a centred line. */
+  side: 'operator' | 'asker' | 'system'
+  text: string
+  author: string
+  at?: Timestamp
+}
+
+/**
+ * The question's thread as chat rows in seq order: the create event opens it
+ * on the asker's side, a reply sits on its author's side, and an edit, an
+ * answer and a withdrawal are system lines. An edit's rev is the revision it
+ * replaced, so the line names the revision it produced.
+ */
+export function threadRows(question: Question): ThreadRow[] {
+  return [...question.events]
+    .sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0))
+    .map((event) => eventRow(event, question))
+}
+
+export function eventRow(event: QuestionEvent, question: Question): ThreadRow {
+  const base = { seq: event.seq, author: event.author, at: event.createdAt }
+  switch (event.kind) {
+    case 'create':
+      return { ...base, side: 'asker', text: question.title }
+    case 'reply':
+      return {
+        ...base,
+        side: event.authorKind === TURN_ASKER ? 'asker' : 'operator',
+        text: event.text,
+      }
+    case 'edit':
+      return { ...base, side: 'system', text: `agent updated the question (rev ${event.rev + 1n})` }
+    case 'answer':
+      return { ...base, side: 'system', text: 'you answered the question' }
+    case 'withdraw':
+      return {
+        ...base,
+        side: 'system',
+        text:
+          event.authorKind === TURN_ASKER
+            ? 'agent withdrew the question'
+            : 'you dismissed the question',
+      }
+    default:
+      return { ...base, side: 'system', text: `${event.kind} (rev ${event.rev})` }
   }
 }
 
 /**
- * An answer is sendable when it names an option or carries the operator's
- * words. `trim()` decides EMPTINESS only (whitespace alone is no words); it
- * never rewrites what is sent.
+ * The one stale-refusal notice: the revision the action was sent against and
+ * the revision the question is at now. A refusal that did not move the
+ * revision (a group answer refused for another question in the group) says so
+ * without inventing numbers.
  */
-export function answerIsSendable(frozen: FrozenAnswer | null): frozen is FrozenAnswer {
-  return frozen !== null && (frozen.key !== '' || frozen.text.trim() !== '')
+export function staleNotice(from: bigint, to: bigint): string {
+  if (from === to) {
+    return 'question changed'
+  }
+  return `question changed (rev ${from} → ${to})`
+}
+
+/** The operator's per-question drafts: the answer form and the reply composer. */
+export interface QuestionDraft {
+  answer: AnswerDraft
+  reply: string
+}
+
+export function emptyQuestionDraft(question: Question | undefined): QuestionDraft {
+  return { answer: initialAnswerDraft(question), reply: '' }
+}
+
+/**
+ * A stale refusal swaps in the current question and keeps every draft: the
+ * selection, the comment, the Other text and the reply. The draft comes back
+ * untouched and the notice names both revisions. Nothing is retried.
+ */
+export function mergeStaleDraft(
+  draft: QuestionDraft,
+  from: bigint,
+  current: Question,
+): { draft: QuestionDraft; notice: string } {
+  return { draft, notice: staleNotice(from, current.rev) }
+}
+
+/** Whether a node takes typed text, so a digit pressed there is that text. */
+export function isTextEntry(node: Element | null): boolean {
+  if (node === null) {
+    return false
+  }
+  const tag = node.tagName.toLowerCase()
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    return true
+  }
+  if ((node as HTMLElement).isContentEditable === true) {
+    return true
+  }
+  return node.closest('[contenteditable]') !== null
+}
+
+/**
+ * The digit a keydown carries when no text field has focus: 0..9 for an
+ * unmodified digit key, null for anything else. The event's target and the
+ * focused element are both checked, because a digit typed into a field is that
+ * field's text, never a shortcut.
+ */
+export function digitShortcut(event: KeyboardEvent, active: Element | null): number | null {
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    return null
+  }
+  const target = event.target instanceof Element ? event.target : null
+  if (isTextEntry(target) || isTextEntry(active)) {
+    return null
+  }
+  if (!/^[0-9]$/.test(event.key)) {
+    return null
+  }
+  return Number(event.key)
 }
 
 /** One row of the "accept recommended for group" preview. */
@@ -449,9 +651,9 @@ export interface GroupAcceptRow {
 }
 
 /**
- * A frozen group accept: exactly the questions the call will answer, at the
- * revisions they were previewed at. AnswerGroup refuses the whole call unless
- * every listed id is in the group, open, operator-turn, at the listed rev and
+ * The exact group answer: exactly the questions the call will answer, at the
+ * revisions they were read at. AnswerGroup refuses the whole call unless every
+ * listed id is in the group, open, operator-turn, at the listed rev and
  * recommended, so the preview filters to those and the send uses the preview.
  */
 export interface GroupPreview {
@@ -529,13 +731,12 @@ export async function replyToQuestion(
   return adopt(response.question)
 }
 
-export async function answerQuestion(frozen: FrozenAnswer): Promise<Question | undefined> {
-  const response = await client.answerQuestion({
-    id: frozen.id,
-    rev: frozen.rev,
-    key: frozen.key,
-    text: frozen.text,
-  })
+export async function answerQuestion(
+  id: string,
+  rev: bigint,
+  payload: AnswerPayload,
+): Promise<Question | undefined> {
+  const response = await client.answerQuestion({ id, rev, key: payload.key, text: payload.text })
   return adopt(response.question)
 }
 

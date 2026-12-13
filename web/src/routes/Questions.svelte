@@ -2,70 +2,73 @@
   import { timestampDate } from '@bufbuild/protobuf/wkt'
   import type { Timestamp } from '@bufbuild/protobuf/wkt'
   import type { Question } from '../gen/rafiki/v1/control_pb'
-  import ConfirmDialog from '../lib/components/ConfirmDialog.svelte'
   import { relTime } from '../lib/format'
   import {
+    OTHER_NUMBER,
     TURN_ASKER,
     TURN_OPERATOR,
-    answerIsSendable,
+    answerPayload,
     answerQuestion,
+    chooseNumber,
+    digitShortcut,
+    emptyQuestionDraft,
     errorMessage,
-    freezeAnswer,
     groupByLedger,
     isStaleRefusal,
+    mergeStaleDraft,
+    nextOperatorQuestion,
     openQuestions,
     operatorTurnQuestions,
+    optionRows,
     previewGroupAccept,
     refreshQuestions,
     replyToQuestion,
     restartQuestions,
     sendGroupAccept,
+    shortcutPayload,
+    staleNotice,
+    threadRows,
     watchState,
     withdrawQuestion,
-    type FrozenAnswer,
+    type AnswerPayload,
     type GroupPreview,
+    type QuestionDraft,
   } from '../lib/questions.svelte'
   import { pushToast } from '../lib/toasts'
 
-  interface FrozenRef {
-    id: string
-    rev: bigint
-    title: string
-  }
-
   let selectedId = $state('')
-  let replyDraft = $state('')
-  // The reply and withdraw bind to the revision the operator opened them
-  // against, exactly as the answer payload does: a watch push while a draft is
-  // open must not turn into a reply to text they never read.
-  let replyTarget = $state<FrozenRef | null>(null)
-  let replyRefused = $state(false)
-  let withdrawTarget = $state<FrozenRef | null>(null)
-  let answerKey = $state('')
-  let answerText = $state('')
-  // The frozen answer is captured when Answer opens and is what Confirm sends:
-  // a push that lands while the panel is on screen cannot change the payload.
-  let frozen = $state<FrozenAnswer | null>(null)
-  let frozenRefused = $state(false)
-  let groupPreview = $state<GroupPreview | null>(null)
-  let groupRefused = $state(false)
+  // Answering from the keyboard moves to the next question; when none is left
+  // the view is the list, and the selection effect must not pick one back.
+  let listMode = $state(false)
+  let draft = $state<QuestionDraft>(emptyQuestionDraft(undefined))
   let notice = $state('')
-  let withdrawing = $state(false)
   let busy = $state(false)
   let refreshing = $state(false)
+  let otherField = $state<HTMLTextAreaElement>()
 
   const groups = $derived(groupByLedger(openQuestions.values()))
   const operator = $derived(operatorTurnQuestions())
   const selected = $derived(openQuestions.get(selectedId))
-  const frozenSendable = $derived(answerIsSendable(frozen))
-  const thread = $derived(
-    [...(selected?.events ?? [])].sort((a, b) => (a.seq < b.seq ? -1 : a.seq > b.seq ? 1 : 0)),
-  )
+  const rows = $derived(selected === undefined ? [] : optionRows(selected))
+  const answer = $derived(selected === undefined ? null : answerPayload(selected, draft.answer))
+  const thread = $derived(selected === undefined ? [] : threadRows(selected))
+  const group = $derived(groupPreview(selected))
+
+  function groupPreview(question: Question | undefined): GroupPreview | null {
+    if (question === undefined || question.groupId === '') {
+      return null
+    }
+    return previewGroupAccept(openQuestions.values(), question.groupId)
+  }
 
   // Selection follows the queue: when the selected question leaves the open
-  // view (answered or withdrawn), the next operator-turn question takes over,
-  // then the first question of any turn.
+  // view (answered or dismissed, here or in another tab), the next
+  // operator-turn question takes over, then the first question of any turn.
+  // The list is where the operator lands when nothing is waiting on them.
   $effect(() => {
+    if (listMode) {
+      return
+    }
     if (openQuestions.has(selectedId)) {
       return
     }
@@ -82,24 +85,13 @@
       return
     }
     draftedFor = selectedId
-    replyDraft = ''
-    replyTarget = null
-    replyRefused = false
-    withdrawTarget = null
-    answerKey = ''
-    answerText = ''
-    frozen = null
-    frozenRefused = false
-    groupPreview = null
-    groupRefused = false
+    draft = emptyQuestionDraft(selected)
     notice = ''
   })
 
-  function stale(): void {
-    notice = 'This question changed. Your draft is kept; review the latest text and confirm again.'
-    // The watch pushes the change, but a refused action is exactly the moment
-    // the operator needs the current text, so re-list rather than wait.
-    void refreshQuestions().catch(() => undefined)
+  function select(id: string): void {
+    listMode = false
+    selectedId = id
   }
 
   function turnBadge(question: Question): string {
@@ -110,8 +102,8 @@
     return question.turn === TURN_OPERATOR
   }
 
-  function select(id: string): void {
-    selectedId = id
+  function when(value: Timestamp | undefined): Date | undefined {
+    return value === undefined ? undefined : timestampDate(value)
   }
 
   async function refresh(): Promise<void> {
@@ -125,40 +117,145 @@
     }
   }
 
-  // The first keystroke freezes the reply against the revision on screen. After
-  // a stale refusal the draft is kept but bound to nothing: editing it again
-  // re-freezes against the current text, which is when the operator has re-read
-  // the question.
-  function noteReplyInput(): void {
+  /**
+   * A stale refusal swaps in the current question and keeps every draft: the
+   * selection, the comment, the Other text and the reply. `from` is the
+   * revision the action was sent against. Nothing is retried.
+   */
+  async function swapInCurrent(id: string, from: bigint): Promise<void> {
+    try {
+      await refreshQuestions()
+    } catch {
+      // The watch pushes the change too; a failed read only delays the swap,
+      // and the notice still names the revision the action was refused at.
+    }
+    const current = openQuestions.get(id)
+    if (current === undefined) {
+      notice = staleNotice(from, from)
+      return
+    }
+    const merged = mergeStaleDraft(draft, from, current)
+    draft = merged.draft
+    notice = merged.notice
+  }
+
+  /** Sends one answer. Returns whether it was accepted, so a caller may move on. */
+  async function sendAnswer(question: Question, payload: AnswerPayload): Promise<boolean> {
+    if (busy) {
+      return false
+    }
+    busy = true
+    try {
+      await answerQuestion(question.id, question.rev, payload)
+      notice = ''
+      pushToast({ kind: 'info', text: 'Answer sent' })
+      return true
+    } catch (error) {
+      if (isStaleRefusal(error)) {
+        await swapInCurrent(question.id, question.rev)
+      } else {
+        pushToast({ kind: 'error', text: `answer failed: ${errorMessage(error)}` })
+      }
+      return false
+    } finally {
+      busy = false
+    }
+  }
+
+  /** Answers with `payload` and moves to the next operator-turn question. */
+  async function answerWith(question: Question, payload: AnswerPayload | null): Promise<void> {
+    if (payload === null) {
+      return
+    }
+    const next = nextOperatorQuestion(openQuestions.values(), question.id)
+    if (await sendAnswer(question, payload)) {
+      advance(next)
+    }
+  }
+
+  function advance(next: Question | undefined): void {
+    if (next === undefined) {
+      listMode = true
+      selectedId = ''
+      return
+    }
+    listMode = false
+    selectedId = next.id
+  }
+
+  function answerSelected(): void {
     const question = selected
     if (question === undefined) {
       return
     }
-    if (replyTarget === null || replyRefused) {
-      replyTarget = { id: question.id, rev: question.rev, title: question.title }
-      replyRefused = false
+    void answerWith(question, answerPayload(question, draft.answer))
+  }
+
+  function choose(number: number): void {
+    draft.answer = chooseNumber(draft.answer, number)
+  }
+
+  function focusOther(): void {
+    choose(OTHER_NUMBER)
+    otherField?.focus()
+  }
+
+  /** Enter in Other answers with it and moves on; Shift+Enter is a newline. */
+  function onOtherKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) {
+      return
     }
+    const question = selected
+    if (question === undefined) {
+      return
+    }
+    event.preventDefault()
+    void answerWith(question, answerPayload(question, chooseNumber(draft.answer, OTHER_NUMBER)))
+  }
+
+  /**
+   * Digits act on the selected question while no text field has focus: 1..9
+   * answer with that option, 0 selects Other and focuses its textarea. The
+   * agent's key never appears here; only the display number does.
+   */
+  function onKeydown(event: KeyboardEvent): void {
+    const digit = digitShortcut(event, document.activeElement)
+    if (digit === null) {
+      return
+    }
+    const question = selected
+    if (question === undefined) {
+      return
+    }
+    if (digit === OTHER_NUMBER) {
+      event.preventDefault()
+      focusOther()
+      return
+    }
+    if (!rows.some((row) => row.number === digit)) {
+      return
+    }
+    event.preventDefault()
+    void answerWith(question, shortcutPayload(question, digit))
   }
 
   async function sendReply(): Promise<void> {
-    const target = replyTarget
+    const question = selected
     // The reply is the operator's bytes verbatim: `trim()` decides only whether
     // there is anything to send, it never rewrites the text.
-    const text = replyDraft
-    if (target === null || text.trim() === '' || replyRefused || busy) {
+    const text = draft.reply
+    if (question === undefined || text.trim() === '' || busy) {
       return
     }
     busy = true
     try {
-      await replyToQuestion(target.id, target.rev, text)
-      replyDraft = ''
-      replyTarget = null
+      await replyToQuestion(question.id, question.rev, text)
+      draft.reply = ''
       notice = ''
       pushToast({ kind: 'info', text: 'Reply sent' })
     } catch (error) {
       if (isStaleRefusal(error)) {
-        replyRefused = true
-        stale()
+        await swapInCurrent(question.id, question.rev)
       } else {
         pushToast({ kind: 'error', text: `reply failed: ${errorMessage(error)}` })
       }
@@ -167,72 +264,24 @@
     }
   }
 
-  function openAnswer(): void {
+  /** Enter sends the reply; Shift+Enter is a newline. */
+  function onReplyKeydown(event: KeyboardEvent): void {
+    if (event.key !== 'Enter' || event.shiftKey || event.isComposing) {
+      return
+    }
+    event.preventDefault()
+    void sendReply()
+  }
+
+  async function acceptGroup(): Promise<void> {
     const question = selected
-    if (question === undefined) {
-      return
-    }
-    frozen = freezeAnswer(question, answerKey, answerText)
-    frozenRefused = false
-    notice = ''
-  }
-
-  function dismissAnswer(): void {
-    frozen = null
-    frozenRefused = false
-  }
-
-  async function confirmAnswer(): Promise<void> {
-    const payload = frozen
-    // A refused payload is never re-sent: the operator re-opens Answer against
-    // the current revision, which is the whole point of freezing it.
-    if (payload === null || !frozenSendable || frozenRefused || busy) {
-      return
-    }
-    busy = true
-    try {
-      await answerQuestion(payload)
-      frozen = null
-      answerKey = ''
-      answerText = ''
-      notice = ''
-      pushToast({ kind: 'info', text: 'Answer sent' })
-    } catch (error) {
-      if (isStaleRefusal(error)) {
-        frozenRefused = true
-        stale()
-      } else {
-        pushToast({ kind: 'error', text: `answer failed: ${errorMessage(error)}` })
-      }
-    } finally {
-      busy = false
-    }
-  }
-
-  function openGroupAccept(): void {
-    const question = selected
-    if (question === undefined || question.groupId === '') {
-      return
-    }
-    groupPreview = previewGroupAccept(openQuestions.values(), question.groupId)
-    groupRefused = false
-    notice = ''
-  }
-
-  function dismissGroupAccept(): void {
-    groupPreview = null
-    groupRefused = false
-  }
-
-  async function confirmGroupAccept(): Promise<void> {
-    const preview = groupPreview
-    if (preview === null || preview.rows.length === 0 || groupRefused || busy) {
+    const preview = group
+    if (question === undefined || preview === null || preview.rows.length === 0 || busy) {
       return
     }
     busy = true
     try {
       const answered = await sendGroupAccept(preview)
-      groupPreview = null
       notice = ''
       pushToast({
         kind: 'info',
@@ -240,8 +289,7 @@
       })
     } catch (error) {
       if (isStaleRefusal(error)) {
-        groupRefused = true
-        stale()
+        await swapInCurrent(question.id, question.rev)
       } else {
         pushToast({ kind: 'error', text: `group answer failed: ${errorMessage(error)}` })
       }
@@ -250,51 +298,30 @@
     }
   }
 
-  // The dialog freezes the question it was raised against: the confirm is sent
-  // at that revision, not at whatever the watch has pushed since.
-  function openWithdraw(): void {
+  /** Dismiss is the operator's withdraw: it closes the question without an answer. */
+  async function dismiss(): Promise<void> {
     const question = selected
     if (question === undefined || busy) {
       return
     }
-    withdrawTarget = { id: question.id, rev: question.rev, title: question.title }
-    withdrawing = true
-  }
-
-  function cancelWithdraw(): void {
-    withdrawing = false
-    withdrawTarget = null
-  }
-
-  async function confirmWithdraw(): Promise<void> {
-    const target = withdrawTarget
-    withdrawing = false
-    withdrawTarget = null
-    if (target === null || busy) {
-      return
-    }
     busy = true
     try {
-      await withdrawQuestion(target.id, target.rev)
+      await withdrawQuestion(question.id, question.rev)
       notice = ''
-      pushToast({ kind: 'info', text: 'Question withdrawn' })
+      pushToast({ kind: 'info', text: 'Question dismissed' })
     } catch (error) {
       if (isStaleRefusal(error)) {
-        // Nothing to keep for a withdrawal, and the old revision must not be
-        // re-sent: the operator re-opens the dialog against the current text.
-        stale()
+        await swapInCurrent(question.id, question.rev)
       } else {
-        pushToast({ kind: 'error', text: `withdraw failed: ${errorMessage(error)}` })
+        pushToast({ kind: 'error', text: `dismiss failed: ${errorMessage(error)}` })
       }
     } finally {
       busy = false
     }
   }
-
-  function when(value: Timestamp | undefined): Date | undefined {
-    return value === undefined ? undefined : timestampDate(value)
-  }
 </script>
+
+<svelte:window onkeydown={onKeydown} />
 
 <div class="flex h-full min-h-0 flex-col">
   <header class="flex flex-wrap items-center gap-2 border-b border-base-300 p-2">
@@ -331,13 +358,13 @@
       {#if groups.length === 0}
         <p class="p-2 text-sm opacity-70">No open questions.</p>
       {/if}
-      {#each groups as group (group.ledger)}
+      {#each groups as ledgerGroup (ledgerGroup.ledger)}
         <section class="mb-3">
           <h2 class="mb-1 text-xs font-semibold uppercase opacity-60">
-            {group.ledger || 'no ledger'}
+            {ledgerGroup.ledger || 'no ledger'}
           </h2>
           <ul class="space-y-1">
-            {#each group.questions as question (question.id)}
+            {#each ledgerGroup.questions as question (question.id)}
               <li>
                 <button
                   type="button"
@@ -371,97 +398,187 @@
       {#if selected === undefined}
         <p class="text-sm opacity-70">Select a question.</p>
       {:else}
-        <article class="space-y-3">
-          <header class="space-y-1">
-            <h2 class="text-lg font-semibold">{selected.title}</h2>
-            <div class="flex flex-wrap items-center gap-2 text-xs">
-              <span
-                class="badge badge-sm {isOperatorTurn(selected) ? 'badge-warning' : 'badge-ghost'}"
-                >{turnBadge(selected)}</span
-              >
-              {#if selected.askerClosed}
-                <span class="badge badge-sm badge-error">asker closed</span>
-              {/if}
-              <span class="opacity-70">{selected.ledger || 'no ledger'}</span>
-              <span class="opacity-70">rev {selected.rev}</span>
-              <span class="opacity-70">{selected.askedByName || selected.askedBy}</span>
-              <span class="opacity-60">{relTime(when(selected.createdAt))}</span>
-            </div>
-          </header>
-
-          <p class="whitespace-pre-wrap text-sm">{selected.body}</p>
-
-          {#if selected.options.length > 0}
-            <div class="space-y-1">
-              <h3 class="text-xs font-semibold uppercase opacity-60">Options</h3>
-              {#each selected.options as option (option.key)}
-                <label
-                  class="flex cursor-pointer items-start gap-2 rounded-lg border border-base-300 p-2"
+        <div class="flex flex-col gap-3 lg:flex-row lg:items-start">
+          <article class="min-w-0 flex-1 space-y-3">
+            <header class="space-y-1">
+              <h2 class="text-lg font-semibold">{selected.title}</h2>
+              <div class="flex flex-wrap items-center gap-2 text-xs">
+                <span
+                  class="badge badge-sm {isOperatorTurn(selected) ? 'badge-warning' : 'badge-ghost'}"
+                  >{turnBadge(selected)}</span
                 >
+                {#if selected.askerClosed}
+                  <span class="badge badge-sm badge-error">asker closed</span>
+                {/if}
+                <span class="opacity-70">{selected.ledger || 'no ledger'}</span>
+                <span class="opacity-70">rev {selected.rev}</span>
+                <span class="opacity-70">{selected.askedByName || selected.askedBy}</span>
+                <span class="opacity-60">{relTime(when(selected.createdAt))}</span>
+              </div>
+            </header>
+
+            <p class="whitespace-pre-wrap text-sm">{selected.body}</p>
+
+            {#if notice !== ''}
+              <div class="alert alert-warning text-sm" role="status">{notice}</div>
+            {/if}
+
+            <div class="space-y-2">
+              <h3 class="text-xs font-semibold uppercase opacity-60">Answer</h3>
+
+              {#each rows as row (row.number)}
+                <div
+                  class="rounded-lg border p-2 {draft.answer.number === row.number
+                    ? 'border-primary bg-base-200'
+                    : 'border-base-300'}"
+                >
+                  <label class="flex cursor-pointer items-start gap-2">
+                    <input
+                      type="radio"
+                      class="radio radio-sm"
+                      name="answer-number"
+                      value={row.number}
+                      checked={draft.answer.number === row.number}
+                      onchange={() => choose(row.number)}
+                    />
+                    <span class="min-w-0 flex-1">
+                      <span class="block text-sm font-medium">
+                        {row.number}. {row.label}
+                        {#if row.recommended}
+                          <span class="badge badge-xs badge-success ml-1">recommended</span>
+                        {/if}
+                      </span>
+                      {#if row.detail !== ''}
+                        <span class="mt-1 block whitespace-pre-wrap text-xs opacity-80"
+                          >{row.detail}</span
+                        >
+                      {/if}
+                      {#if row.recommended && selected.reason !== ''}
+                        <span class="mt-1 block whitespace-pre-wrap text-xs opacity-70"
+                          >{selected.reason}</span
+                        >
+                      {/if}
+                    </span>
+                  </label>
+                  {#if draft.answer.number === row.number}
+                    <textarea
+                      class="textarea textarea-bordered mt-2 w-full"
+                      rows="2"
+                      aria-label="Comment on option {row.number}"
+                      placeholder="Optional comment to go with this option"
+                      bind:value={draft.answer.comment}
+                    ></textarea>
+                  {/if}
+                </div>
+              {/each}
+
+              <div
+                class="rounded-lg border p-2 {draft.answer.number === OTHER_NUMBER
+                  ? 'border-primary bg-base-200'
+                  : 'border-base-300'}"
+              >
+                <label class="flex cursor-pointer items-start gap-2">
                   <input
                     type="radio"
                     class="radio radio-sm"
-                    name="answer-key"
-                    value={option.key}
-                    checked={answerKey === option.key}
-                    onchange={() => (answerKey = option.key)}
+                    name="answer-number"
+                    value={OTHER_NUMBER}
+                    checked={draft.answer.number === OTHER_NUMBER}
+                    onchange={() => choose(OTHER_NUMBER)}
                   />
                   <span class="min-w-0 flex-1">
-                    <span class="block text-sm font-medium"
-                      >{option.label}
-                      {#if option.key === selected.recommended}
-                        <span class="badge badge-xs badge-success">recommended</span>
-                      {/if}</span
-                    >
-                    {#if option.detail !== ''}
-                      <details class="mt-1">
-                        <summary class="cursor-pointer text-xs opacity-70">details</summary>
-                        <p class="mt-1 whitespace-pre-wrap text-xs opacity-80">{option.detail}</p>
-                      </details>
-                    {/if}
+                    <span class="block text-sm font-medium">0. Other</span>
+                    <span class="block text-xs opacity-70">Your own words are the answer.</span>
                   </span>
                 </label>
+                <textarea
+                  class="textarea textarea-bordered mt-2 w-full"
+                  rows="3"
+                  aria-label="Other answer"
+                  placeholder="Required: your answer in your own words"
+                  required
+                  bind:this={otherField}
+                  value={draft.answer.other}
+                  oninput={(event) => {
+                    draft.answer.other = event.currentTarget.value
+                    choose(OTHER_NUMBER)
+                  }}
+                  onkeydown={onOtherKeydown}
+                ></textarea>
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={busy || answer === null}
+                  onclick={answerSelected}
+                >
+                  Answer
+                </button>
+                {#if group !== null}
+                  <button
+                    type="button"
+                    class="btn btn-sm"
+                    disabled={busy || group.rows.length === 0}
+                    onclick={() => void acceptGroup()}
+                  >
+                    Accept recommended for group
+                  </button>
+                {/if}
+                <details class="dropdown dropdown-end ml-auto">
+                  <summary class="btn btn-sm btn-ghost" aria-label="More actions">⋯</summary>
+                  <ul class="dropdown-content menu z-10 w-40 rounded-box bg-base-100 p-2 shadow">
+                    <li>
+                      <button type="button" disabled={busy} onclick={() => void dismiss()}>
+                        Dismiss
+                      </button>
+                    </li>
+                  </ul>
+                </details>
+              </div>
+            </div>
+          </article>
+
+          <aside
+            class="min-w-0 space-y-2 rounded-lg border border-base-300 p-2 lg:w-96 lg:shrink-0"
+            aria-label="Conversation"
+          >
+            <h3 class="text-xs font-semibold uppercase opacity-60">Conversation</h3>
+            {#if thread.length === 0}
+              <p class="text-sm opacity-70">No entries yet.</p>
+            {/if}
+            <div class="space-y-2" role="log">
+              {#each thread as row (row.seq)}
+                {#if row.side === 'system'}
+                  <p class="text-center text-xs opacity-60">{row.text}</p>
+                {:else if row.side === 'operator'}
+                  <div class="flex justify-end">
+                    <div class="max-w-[85%] rounded-lg bg-primary px-2 py-1 text-primary-content">
+                      <p class="whitespace-pre-wrap text-sm">{row.text}</p>
+                      <p class="mt-1 text-right text-xs opacity-70">
+                        {relTime(when(row.at))}
+                      </p>
+                    </div>
+                  </div>
+                {:else}
+                  <div class="flex justify-start">
+                    <div class="max-w-[85%] rounded-lg bg-base-200 px-2 py-1">
+                      <p class="text-xs opacity-60">
+                        {selected.askedByName || row.author}
+                      </p>
+                      <p class="whitespace-pre-wrap text-sm">{row.text}</p>
+                      <p class="mt-1 text-xs opacity-70">{relTime(when(row.at))}</p>
+                    </div>
+                  </div>
+                {/if}
               {/each}
-              <label class="flex items-center gap-2 text-sm">
-                <input
-                  type="radio"
-                  class="radio radio-sm"
-                  name="answer-key"
-                  value=""
-                  checked={answerKey === ''}
-                  onchange={() => (answerKey = '')}
-                />
-                no option, answer in my own words
-              </label>
             </div>
-          {/if}
 
-          {#if selected.recommended !== '' || selected.reason !== ''}
-            <div class="rounded-lg border border-base-300 p-2 text-sm">
-              <h3 class="text-xs font-semibold uppercase opacity-60">Recommendation</h3>
-              {#if selected.recommended !== ''}
-                <p class="font-medium">
-                  {selected.options.find((option) => option.key === selected.recommended)?.label ||
-                    selected.recommended}
-                  <span class="text-xs opacity-60">({selected.recommended})</span>
-                </p>
-              {/if}
-              {#if selected.reason !== ''}
-                <p class="mt-1 whitespace-pre-wrap opacity-80">{selected.reason}</p>
-              {/if}
-            </div>
-          {/if}
-
-          {#if notice !== ''}
-            <div class="alert alert-warning text-sm" role="status">{notice}</div>
-          {/if}
-
-          <div class="space-y-2 rounded-lg border border-base-300 p-2">
-            <h3 class="text-xs font-semibold uppercase opacity-60">Reply</h3>
             {#if selected.askerClosed}
               <p class="text-sm opacity-70">
                 The asker is closed, so a reply would reach nobody. You can still answer (the
-                record keeps the decision) or withdraw.
+                record keeps the decision) or dismiss.
               </p>
             {:else}
               <textarea
@@ -469,196 +586,26 @@
                 rows="2"
                 aria-label="Reply"
                 placeholder="Reply to the asker, or ask for a correction"
-                bind:value={replyDraft}
-                oninput={noteReplyInput}
+                bind:value={draft.reply}
+                onkeydown={onReplyKeydown}
               ></textarea>
               <div class="flex items-center gap-2">
                 <button
                   type="button"
                   class="btn btn-sm"
-                  disabled={busy || replyDraft.trim() === '' || replyTarget === null || replyRefused}
+                  disabled={busy || draft.reply.trim() === ''}
                   onclick={() => void sendReply()}
                 >
                   Reply
                 </button>
-                {#if replyTarget !== null}
-                  <span class="text-xs opacity-60">against rev {replyTarget.rev}</span>
+                {#if selected.turn === TURN_ASKER}
+                  <span class="text-xs opacity-60">waiting on agent</span>
                 {/if}
               </div>
-              {#if replyRefused}
-                <p class="text-xs opacity-70">
-                  Edit the reply to bind it to the current text before sending it again.
-                </p>
-              {/if}
             {/if}
-          </div>
-
-          <div class="space-y-2 rounded-lg border border-base-300 p-2">
-            <h3 class="text-xs font-semibold uppercase opacity-60">Answer</h3>
-            {#if frozen === null}
-              <textarea
-                class="textarea textarea-bordered w-full"
-                rows="2"
-                aria-label="Answer"
-                placeholder={selected.options.length > 0
-                  ? 'Optional words to go with the option'
-                  : 'Your answer'}
-                bind:value={answerText}
-              ></textarea>
-              <button
-                type="button"
-                class="btn btn-sm btn-primary"
-                disabled={busy || (answerKey === '' && answerText.trim() === '')}
-                onclick={openAnswer}
-              >
-                Answer
-              </button>
-            {:else}
-              <div class="rounded-lg bg-base-200 p-2 text-sm">
-                <p class="text-xs font-semibold uppercase opacity-60">
-                  This exact answer will be sent
-                </p>
-                <dl class="mt-1 grid grid-cols-[6rem_1fr] gap-1">
-                  <dt class="opacity-60">question</dt>
-                  <dd class="break-all">{frozen.id}</dd>
-                  <dt class="opacity-60">revision</dt>
-                  <dd>{frozen.rev}</dd>
-                  <dt class="opacity-60">option</dt>
-                  <dd>
-                    {#if frozen.key === ''}
-                      none
-                    {:else}
-                      {frozen.label || frozen.key}
-                      <span class="opacity-60">({frozen.key})</span>
-                    {/if}
-                  </dd>
-                  <dt class="opacity-60">text</dt>
-                  <dd class="whitespace-pre-wrap">{frozen.text === '' ? 'none' : frozen.text}</dd>
-                </dl>
-                <p class="mt-1 text-xs opacity-60">{frozen.title}</p>
-              </div>
-              <div class="flex gap-2">
-                <button
-                  type="button"
-                  class="btn btn-sm btn-primary"
-                  disabled={busy || frozenRefused || !frozenSendable}
-                  onclick={() => void confirmAnswer()}
-                >
-                  Confirm answer
-                </button>
-                <button type="button" class="btn btn-sm" onclick={dismissAnswer}>Cancel</button>
-              </div>
-              {#if frozenRefused}
-                <p class="text-xs opacity-70">
-                  Re-open Answer to capture the current revision before confirming again.
-                </p>
-              {/if}
-            {/if}
-          </div>
-
-          {#if selected.groupId !== ''}
-            <div class="space-y-2 rounded-lg border border-base-300 p-2">
-              <h3 class="text-xs font-semibold uppercase opacity-60">Group</h3>
-              {#if groupPreview === null}
-                <p class="text-sm opacity-70">
-                  Accepting the recommendation for the group answers every ready question in it at
-                  once.
-                </p>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  disabled={busy}
-                  onclick={openGroupAccept}
-                >
-                  Accept recommended for group
-                </button>
-              {:else}
-                <p class="text-xs font-semibold uppercase opacity-60">
-                  Exactly these questions will be answered
-                </p>
-                {#if groupPreview.rows.length === 0}
-                  <p class="text-sm opacity-70">
-                    No question in this group is waiting on you with a recommendation.
-                  </p>
-                {:else}
-                  <ul class="space-y-1 text-sm">
-                    {#each groupPreview.rows as row (row.id)}
-                      <li class="rounded border border-base-300 p-1">
-                        <span class="break-all text-xs opacity-60">{row.id}</span>
-                        <span class="ml-1">rev {row.rev}</span>
-                        <span class="block truncate">{row.title}</span>
-                        <span class="block text-xs opacity-70">
-                          {row.label || row.key} ({row.key})
-                        </span>
-                      </li>
-                    {/each}
-                  </ul>
-                {/if}
-                <div class="flex gap-2">
-                  <button
-                    type="button"
-                    class="btn btn-sm btn-primary"
-                    disabled={busy || groupRefused || groupPreview.rows.length === 0}
-                    onclick={() => void confirmGroupAccept()}
-                  >
-                    Confirm {groupPreview.rows.length} answer{groupPreview.rows.length === 1
-                      ? ''
-                      : 's'}
-                  </button>
-                  <button type="button" class="btn btn-sm" onclick={dismissGroupAccept}>
-                    Cancel
-                  </button>
-                </div>
-              {/if}
-            </div>
-          {/if}
-
-          <div class="flex gap-2">
-            <button
-              type="button"
-              class="btn btn-sm btn-error"
-              disabled={busy}
-              onclick={openWithdraw}
-            >
-              Withdraw
-            </button>
-          </div>
-
-          <div class="space-y-1">
-            <h3 class="text-xs font-semibold uppercase opacity-60">Thread</h3>
-            {#if thread.length === 0}
-              <p class="text-sm opacity-70">No entries yet.</p>
-            {/if}
-            <ul class="space-y-1">
-              {#each thread as event (event.seq)}
-                <li class="rounded-lg border border-base-300 p-2 text-sm">
-                  <div class="flex flex-wrap items-center gap-1 text-xs opacity-70">
-                    <span class="badge badge-xs">{event.kind}</span>
-                    <span>{event.authorKind === TURN_ASKER ? 'asker' : 'operator'}</span>
-                    <span class="opacity-60">{event.author}</span>
-                    <span>rev {event.rev}</span>
-                    <span class="opacity-60">{relTime(when(event.createdAt))}</span>
-                  </div>
-                  {#if event.text !== ''}
-                    <p class="mt-1 whitespace-pre-wrap">{event.text}</p>
-                  {/if}
-                </li>
-              {/each}
-            </ul>
-          </div>
-        </article>
+          </aside>
+        </div>
       {/if}
     </section>
   </div>
 </div>
-
-{#if withdrawing}
-  <ConfirmDialog
-    title="Withdraw question"
-    body="This closes the question without an answer. The asker is told it was withdrawn."
-    confirmLabel="Withdraw"
-    danger
-    onconfirm={() => void confirmWithdraw()}
-    oncancel={cancelWithdraw}
-  />
-{/if}

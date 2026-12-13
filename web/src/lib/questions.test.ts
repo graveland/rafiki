@@ -5,6 +5,7 @@ import { Code, ConnectError } from '@connectrpc/connect'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import {
   QuestionChangeSchema,
+  QuestionEventSchema,
   QuestionSchema,
 } from '../gen/rafiki/v1/control_pb'
 import type {
@@ -24,20 +25,32 @@ import {
   transcriptPanes,
 } from './router'
 import {
+  OTHER_NUMBER,
   STATE_OPEN,
   TURN_ASKER,
   TURN_OPERATOR,
-  answerIsSendable,
+  answerPayload,
   answerQuestion,
   applyUpsert,
-  freezeAnswer,
+  chooseNumber,
+  digitShortcut,
+  emptyQuestionDraft,
   groupByLedger,
+  initialAnswerDraft,
+  initialNumber,
+  mergeStaleDraft,
+  nextOperatorQuestion,
   openQuestions,
   operatorTurnCount,
+  optionRows,
   pauseQuestions,
   previewGroupAccept,
+  queueOrder,
   replyToQuestion,
   sendGroupAccept,
+  shortcutPayload,
+  staleNotice,
+  threadRows,
   resumeQuestions,
   setControlForTest,
   startQuestions,
@@ -45,6 +58,7 @@ import {
   watchState,
   withdrawQuestion,
   type ControlClient,
+  type QuestionDraft,
 } from './questions.svelte'
 
 interface StreamScript {
@@ -142,8 +156,17 @@ interface QuestionInit {
   turn?: string
   state?: string
   recommended?: string
+  reason?: string
   askerClosed?: boolean
   options?: { key: string; label: string; detail?: string }[]
+  events?: {
+    seq: bigint
+    kind: string
+    authorKind?: string
+    author?: string
+    rev?: bigint
+    text?: string
+  }[]
   createdAt?: Date
 }
 
@@ -159,12 +182,24 @@ function question(init: QuestionInit): Question {
     state: init.state ?? STATE_OPEN,
     turn: init.turn ?? TURN_OPERATOR,
     recommended: init.recommended ?? '',
+    reason: init.reason ?? '',
     askerClosed: init.askerClosed ?? false,
     options: (init.options ?? []).map((option) => ({
       key: option.key,
       label: option.label,
       detail: option.detail ?? '',
     })),
+    events: (init.events ?? []).map((event) =>
+      create(QuestionEventSchema, {
+        seq: event.seq,
+        kind: event.kind,
+        authorKind: event.authorKind ?? TURN_ASKER,
+        author: event.author ?? 'c_asker',
+        rev: event.rev ?? 1n,
+        text: event.text ?? '',
+        createdAt: timestampFromDate(init.createdAt ?? new Date('2026-01-01T00:00:00Z')),
+      }),
+    ),
     createdAt: timestampFromDate(init.createdAt ?? new Date('2026-01-01T00:00:00Z')),
   })
 }
@@ -432,7 +467,196 @@ it('accounts for every live stream within the browser connection budget', () => 
   expect(MAX_LIVE_STREAMS).toBeLessThan(MAX_ORIGIN_CONNECTIONS)
 })
 
-it('sends the frozen answer, not the question a later push replaced', async () => {
+it('numbers the options from 1 in the agent order and Other as 0', () => {
+  const numbered = question({
+    id: 'q_1',
+    options: [
+      { key: 'beta', label: 'Beta' },
+      { key: 'alpha', label: 'Alpha' },
+      { key: 'gamma', label: 'Gamma' },
+    ],
+  })
+
+  // The display number is the position, never the key: the agent's own keys
+  // are unordered and are only what goes on the wire.
+  expect(optionRows(numbered).map((row) => [row.number, row.key, row.label])).toEqual([
+    [1, 'beta', 'Beta'],
+    [2, 'alpha', 'Alpha'],
+    [3, 'gamma', 'Gamma'],
+  ])
+  expect(OTHER_NUMBER).toBe(0)
+})
+
+it('marks the recommended option and opens the form on it', () => {
+  const recommended = question({
+    id: 'q_1',
+    recommended: 'alpha',
+    reason: 'because it is cheapest',
+    options: [
+      { key: 'beta', label: 'Beta' },
+      { key: 'alpha', label: 'Alpha', detail: 'the detail' },
+    ],
+  })
+
+  expect(optionRows(recommended).map((row) => row.recommended)).toEqual([false, true])
+  expect(optionRows(recommended)[1].detail).toBe('the detail')
+  expect(initialNumber(recommended)).toBe(2)
+  expect(initialAnswerDraft(recommended)).toEqual({ number: 2, comment: '', other: '' })
+
+  // No recommendation: nothing is chosen, and Answer stays disabled until the
+  // operator picks. No options at all: Other is the only row, so it is chosen.
+  expect(initialNumber(question({ id: 'q_2', options: [{ key: 'a', label: 'A' }] }))).toBeNull()
+  expect(initialNumber(question({ id: 'q_3', options: [] }))).toBe(OTHER_NUMBER)
+})
+
+it('sends the option key with an optional comment', () => {
+  const q = question({
+    id: 'q_1',
+    options: [
+      { key: 'keep', label: 'Keep' },
+      { key: 'drop', label: 'Drop' },
+    ],
+  })
+
+  // No comment: the key alone.
+  expect(answerPayload(q, { number: 1, comment: '', other: '' })).toEqual({ key: 'keep', text: '' })
+  // The comment rides along verbatim, whitespace and all.
+  expect(answerPayload(q, { number: 2, comment: '  if cheap  ', other: '' })).toEqual({
+    key: 'drop',
+    text: '  if cheap  ',
+  })
+  // Nothing chosen, or a number with no row: nothing to send.
+  expect(answerPayload(q, { number: null, comment: '', other: '' })).toBeNull()
+  expect(answerPayload(q, { number: 7, comment: '', other: '' })).toBeNull()
+})
+
+it('sends Other as the whole answer with no key', () => {
+  const q = question({ id: 'q_1', options: [{ key: 'a', label: 'A' }] })
+  const words = '\n  my own words\n\n  ```\n  code\n  ```\n'
+
+  // Other's text IS the answer: no key, and any comment belongs to no option.
+  expect(answerPayload(q, { number: OTHER_NUMBER, comment: 'ignored', other: words })).toEqual({
+    key: '',
+    text: words,
+  })
+})
+
+it('refuses to send Other with no words', () => {
+  const q = question({ id: 'q_1', options: [] })
+
+  // Whitespace alone is no words; `trim()` decides emptiness only and never
+  // rewrites the text that is sent.
+  expect(answerPayload(q, { number: OTHER_NUMBER, comment: '', other: ' \n\t ' })).toBeNull()
+  expect(answerPayload(q, { number: OTHER_NUMBER, comment: 'a comment', other: '' })).toBeNull()
+  expect(shortcutPayload(q, OTHER_NUMBER)).toBeNull()
+})
+
+it('answers a digit with the option alone, never the comment', () => {
+  const q = question({
+    id: 'q_1',
+    options: [
+      { key: 'keep', label: 'Keep' },
+      { key: 'drop', label: 'Drop' },
+    ],
+  })
+
+  expect(shortcutPayload(q, 2)).toEqual({ key: 'drop', text: '' })
+  expect(shortcutPayload(q, 9)).toBeNull()
+})
+
+it('moves to the next operator-turn question in list order, then to the list', () => {
+  const rows = [
+    question({ id: 'q_1', ledger: 'alpha' }),
+    question({ id: 'q_2', ledger: 'alpha', turn: TURN_ASKER }),
+    question({ id: 'q_3', ledger: 'zeta' }),
+    question({ id: 'q_4', ledger: 'zeta' }),
+  ]
+
+  // The asker-turn question is skipped, and the walk crosses ledgers in the
+  // order the list shows them.
+  expect(queueOrder(rows).map((row) => row.id)).toEqual(['q_1', 'q_2', 'q_3', 'q_4'])
+  expect(nextOperatorQuestion(rows, 'q_1')?.id).toBe('q_3')
+  expect(nextOperatorQuestion(rows, 'q_2')?.id).toBe('q_3')
+  expect(nextOperatorQuestion(rows, 'q_3')?.id).toBe('q_4')
+  // Nothing left waiting on the operator: the view returns to the list.
+  expect(nextOperatorQuestion(rows, 'q_4')).toBeUndefined()
+})
+
+it('ignores a digit typed into a text field', () => {
+  function press(node: Element, key: string): KeyboardEvent {
+    const event = new KeyboardEvent('keydown', { key, bubbles: true })
+    node.dispatchEvent(event)
+    return event
+  }
+
+  const input = document.createElement('input')
+  const textarea = document.createElement('textarea')
+  const editable = document.createElement('div')
+  editable.setAttribute('contenteditable', 'true')
+  const button = document.createElement('button')
+
+  expect(digitShortcut(press(input, '1'), input)).toBeNull()
+  expect(digitShortcut(press(textarea, '0'), textarea)).toBeNull()
+  expect(digitShortcut(press(editable, '2'), editable)).toBeNull()
+  // The focused field is text entry even when the event's target is elsewhere.
+  expect(digitShortcut(press(button, '1'), textarea)).toBeNull()
+
+  expect(digitShortcut(press(button, '1'), button)).toBe(1)
+  expect(digitShortcut(press(button, '0'), button)).toBe(OTHER_NUMBER)
+  expect(digitShortcut(press(button, 'a'), button)).toBeNull()
+  expect(digitShortcut(press(button, '12'), button)).toBeNull()
+})
+
+it('maps each thread event to a chat row or a system line, in seq order', () => {
+  const q = question({
+    id: 'q_1',
+    title: 'Which volume?',
+    events: [
+      // Deliberately out of order: the thread is rendered by seq.
+      { seq: 5n, kind: 'withdraw', authorKind: TURN_OPERATOR },
+      { seq: 1n, kind: 'create', authorKind: TURN_ASKER },
+      { seq: 4n, kind: 'edit', authorKind: TURN_ASKER, rev: 2n },
+      { seq: 2n, kind: 'reply', authorKind: TURN_OPERATOR, text: 'one moment' },
+      { seq: 3n, kind: 'reply', authorKind: TURN_ASKER, text: 'take your time' },
+      { seq: 6n, kind: 'answer', authorKind: TURN_OPERATOR },
+      { seq: 7n, kind: 'withdraw', authorKind: TURN_ASKER },
+    ],
+  })
+
+  expect(threadRows(q).map((row) => [row.seq, row.side, row.text])).toEqual([
+    [1n, 'asker', 'Which volume?'],
+    [2n, 'operator', 'one moment'],
+    [3n, 'asker', 'take your time'],
+    // An edit's rev is the revision it replaced, so the line names the one it
+    // produced.
+    [4n, 'system', 'agent updated the question (rev 3)'],
+    [5n, 'system', 'you dismissed the question'],
+    [6n, 'system', 'you answered the question'],
+    [7n, 'system', 'agent withdrew the question'],
+  ])
+})
+
+it('keeps every draft when a stale refusal swaps in the current question', () => {
+  const draft: QuestionDraft = {
+    answer: { number: 2, comment: 'keep me', other: 'and me' },
+    reply: 'my reply',
+  }
+  const current = question({ id: 'q_1', rev: 3n })
+
+  const merged = mergeStaleDraft(draft, 2n, current)
+
+  // Nothing the operator typed is lost; only the notice moves.
+  expect(merged.draft).toBe(draft)
+  expect(merged.draft.answer).toEqual({ number: 2, comment: 'keep me', other: 'and me' })
+  expect(merged.draft.reply).toBe('my reply')
+  expect(merged.notice).toBe('question changed (rev 2 → 3)')
+
+  // A refusal that did not move the revision (a group answer refused for
+  // another question) names no revisions rather than inventing them.
+  expect(staleNotice(2n, 2n)).toBe('question changed')
+})
+
+it('sends the answer at the revision on screen when it is pressed', async () => {
   const original = question({
     id: 'q_1',
     rev: 2n,
@@ -440,12 +664,10 @@ it('sends the frozen answer, not the question a later push replaced', async () =
     options: [{ key: 'a', label: 'Keep it' }],
   })
   fake.answerResult = question({ id: 'q_1', rev: 3n, seq: 9n, state: 'answered' })
+  openQuestions.set('q_1', original)
 
-  const frozen = freezeAnswer(original, 'a', '  looks good  ')
-  // A push lands while the confirmation panel is on screen.
-  applyUpsert(openQuestions, question({ id: 'q_1', rev: 5n, seq: 7n }))
-
-  await answerQuestion(frozen)
+  const payload = answerPayload(original, { number: 1, comment: '  looks good  ', other: '' })
+  await answerQuestion(original.id, original.rev, payload!)
 
   expect(fake.answerReqs[0].id).toBe('q_1')
   expect(fake.answerReqs[0].rev).toBe(2n)
@@ -458,11 +680,11 @@ it('sends the frozen answer, not the question a later push replaced', async () =
 })
 
 it('sends the answer text byte for byte, newlines and indentation included', async () => {
-  const original = question({ id: 'q_1', rev: 2n, seq: 2n, options: [{ key: 'a', label: 'A' }] })
   const words = '\n  keep it\n\n  ```\n  indented code\n  ```\n\n'
 
-  await answerQuestion(freezeAnswer(original, '', words))
+  await answerQuestion('q_1', 2n, { key: '', text: words })
 
+  expect(fake.answerReqs[0].key).toBe('')
   expect(fake.answerReqs[0].text).toBe(words)
 })
 
@@ -474,22 +696,19 @@ it('sends the reply text byte for byte, newlines and indentation included', asyn
   expect(fake.replyReqs[0].text).toBe(words)
 })
 
-it('treats whitespace alone as empty only when there is no key', () => {
-  const free = question({ id: 'q_1', options: [] })
-  const keyed = question({ id: 'q_1', options: [{ key: 'a', label: 'A' }] })
+it('choosing a number keeps the typed comment and Other text', () => {
+  const draft = { number: 1, comment: 'my comment', other: 'my words' }
 
-  // Nothing to say: not sendable, and the payload is still the typed bytes.
-  const blank = freezeAnswer(free, '', ' \n\t ')
-  expect(answerIsSendable(blank)).toBe(false)
-  expect(blank.text).toBe(' \n\t ')
+  expect(chooseNumber(draft, 2)).toEqual({ number: 2, comment: 'my comment', other: 'my words' })
+  expect(chooseNumber(draft, OTHER_NUMBER).number).toBe(OTHER_NUMBER)
+})
 
-  // A chosen option is the answer; the words ride along verbatim.
-  const withKey = freezeAnswer(keyed, 'a', ' \n\t ')
-  expect(answerIsSendable(withKey)).toBe(true)
-  expect(withKey.text).toBe(' \n\t ')
-
-  expect(answerIsSendable(freezeAnswer(free, '', '  words  '))).toBe(true)
-  expect(answerIsSendable(null)).toBe(false)
+it('starts a question with empty drafts', () => {
+  expect(emptyQuestionDraft(undefined)).toEqual({
+    answer: { number: null, comment: '', other: '' },
+    reply: '',
+  })
+  expect(emptyQuestionDraft(question({ id: 'q_1', options: [] })).answer.number).toBe(OTHER_NUMBER)
 })
 
 it('sends exactly the previewed group list, even after a later revision push', async () => {
@@ -561,7 +780,7 @@ it('refuses a stale answer without retrying it', async () => {
   const held = question({ id: 'q_1', rev: 2n, seq: 2n })
   openQuestions.set('q_1', held)
 
-  await expect(answerQuestion(freezeAnswer(held, '', 'my words'))).rejects.toBe(stale)
+  await expect(answerQuestion('q_1', 2n, { key: '', text: 'my words' })).rejects.toBe(stale)
   // A FailedPrecondition is a decision, not a transport failure: exactly one
   // call was made and nothing was retried behind the operator's back.
   expect(fake.answerReqs.length).toBe(1)

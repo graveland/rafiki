@@ -69,21 +69,36 @@ Same discipline as CLAUDE.md: rule + where it's enforced, no incident narration.
   exports `watchState` (`live`/`reconnecting`/`stopped`) and the screen says so
   in a banner, because a queue that stopped updating must never look current.
   The view is the OPEN view: an RPC's final-state response removes the question at once rather
-  than waiting for the watch. An answer is FROZEN when the confirmation opens
-  (`freezeAnswer`) and that payload is what is sent, so a push cannot change it;
-  a group accept is previewed the same way (`previewGroupAccept`, exactly the
-  ids/revisions it will send). A reply freezes its revision on the first
-  keystroke and a withdraw freezes it when the dialog opens, so neither sends a
-  revision the operator never read. A `FailedPrecondition` is "the question
-  changed": the draft is kept, the refusal is shown, and nothing is retried
-  (the refused payload or dialog cannot be re-confirmed; a reply re-binds to
-  the current text on the next edit). A reply is never offered for an
+  than waiting for the watch.
+- **The question view has no confirmation step** (`routes/Questions.svelte`,
+  design §2/§5). The answer form numbers the agent's options `1..n` in its own
+  order, shows every `detail` expanded and marks the recommended one with its
+  `reason`; the last row is always `0. Other`, whose text IS the answer (sent as
+  `AnswerQuestion{text}` with no key) and which is never sendable while blank.
+  The agent's key goes on the wire and is never displayed. The conversation is
+  always beside (wide) or under (narrow) the question, built from `events` as
+  chat rows (operator one side, asker the other) with edits, answers and
+  withdrawals as centred system lines; its composer sends on Enter and inserts
+  a newline on Shift+Enter, and a reply never closes the question. Dismiss is
+  the operator's label for the `WithdrawQuestion` RPC and sits in a secondary
+  menu. Digits `1`-`9` answer the selected question with that option and move
+  to the next open operator-turn question in list order, `0` selects Other and
+  focuses its textarea, and the walk ends on the list; digits are inert while a
+  text field has focus. The decisions are pure functions in
+  `questions.svelte.ts` (`optionRows`/`initialNumber` for numbering,
+  `answerPayload`/`shortcutPayload` for the wire payload, `nextOperatorQuestion`
+  for the walk, `threadRows`/`eventRow` for the conversation,
+  `mergeStaleDraft`/`staleNotice` for a refusal, `digitShortcut` for the guard),
+  pinned by `questions.test.ts` and `Questions.test.ts`.
+- **A stale answer or reply is refused, not retried.** A `FailedPrecondition` is
+  "the question changed": the current question is re-listed and swapped in, the
+  selection, comment, Other text and reply draft are all kept
+  (`mergeStaleDraft`), the notice names both revisions (`question changed (rev N
+  → M)`), and exactly one call was made. A reply is never offered for an
   asker-closed question; an answer still is. Answer and reply text are the
   operator's bytes VERBATIM (`answer_text` is stored as written, design §3), so
-  neither `freezeAnswer` nor `sendReply` trims: `trim()` decides emptiness only
-  (`answerIsSendable`, the disabled states), and a whitespace-only answer with a
-  chosen key is still sendable. Pinned by the byte-for-byte cases in
-  `questions.test.ts` and `Questions.test.ts`.
+  `answerPayload` and `sendReply` never trim: `trim()` decides emptiness only,
+  and a whitespace-only comment with a chosen key is still sent.
 - **The transcript join rules** (`transcript.svelte.ts`, `Conversation`): read
   the child's latest event ordinal from `getChild` → fold `getHistory` →
   `StreamEvents {child, tier ALL}` from cursor `after = latest`. `latest` is

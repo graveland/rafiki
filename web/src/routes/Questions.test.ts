@@ -7,13 +7,20 @@ import {
   AnswerGroupResponseSchema,
   AnswerQuestionResponseSchema,
   ListQuestionsResponseSchema,
+  QuestionEventSchema,
   QuestionSchema,
   ReplyQuestionResponseSchema,
   WithdrawQuestionResponseSchema,
 } from '../gen/rafiki/v1/control_pb'
 import type { Question } from '../gen/rafiki/v1/control_pb'
 import { control } from '../lib/client'
-import { openQuestions, STATE_OPEN, TURN_OPERATOR, watchState } from '../lib/questions.svelte'
+import {
+  openQuestions,
+  STATE_OPEN,
+  TURN_ASKER,
+  TURN_OPERATOR,
+  watchState,
+} from '../lib/questions.svelte'
 import Questions from './Questions.svelte'
 
 vi.mock('../lib/client', () => ({
@@ -27,34 +34,61 @@ vi.mock('../lib/client', () => ({
   },
 }))
 
+interface EventInit {
+  seq: bigint
+  kind: string
+  authorKind?: string
+  author?: string
+  rev?: bigint
+  text?: string
+}
+
 function question(init: {
   id: string
   rev?: bigint
   seq?: bigint
-  askerClosed?: boolean
+  title?: string
   body?: string
+  askerClosed?: boolean
   groupId?: string
+  turn?: string
   recommended?: string
+  reason?: string
   options?: { key: string; label: string; detail?: string }[]
+  events?: EventInit[]
+  createdAt?: Date
 }): Question {
+  const createdAt = init.createdAt ?? new Date('2026-01-01T00:00:00Z')
   return create(QuestionSchema, {
     id: init.id,
     ledger: 'projects.rafiki',
     groupId: init.groupId ?? '',
-    title: `title ${init.id}`,
+    title: init.title ?? `title ${init.id}`,
     body: init.body ?? 'the body',
     rev: init.rev ?? 2n,
     seq: init.seq ?? 2n,
     state: STATE_OPEN,
-    turn: TURN_OPERATOR,
+    turn: init.turn ?? TURN_OPERATOR,
     recommended: init.recommended ?? '',
+    reason: init.reason ?? '',
     askerClosed: init.askerClosed ?? false,
     options: (init.options ?? []).map((option) => ({
       key: option.key,
       label: option.label,
       detail: option.detail ?? '',
     })),
-    createdAt: timestampFromDate(new Date('2026-01-01T00:00:00Z')),
+    events: (init.events ?? []).map((event) =>
+      create(QuestionEventSchema, {
+        seq: event.seq,
+        kind: event.kind,
+        authorKind: event.authorKind ?? TURN_ASKER,
+        author: event.author ?? 'c_asker',
+        rev: event.rev ?? 1n,
+        text: event.text ?? '',
+        createdAt: timestampFromDate(createdAt),
+      }),
+    ),
+    createdAt: timestampFromDate(createdAt),
   })
 }
 
@@ -79,18 +113,35 @@ function button(root: ParentNode, label: string): HTMLButtonElement {
   return found
 }
 
+function field(root: ParentNode, label: string): HTMLTextAreaElement {
+  const found = root.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)
+  if (found === null) {
+    throw new Error(`no textarea labelled ${label}`)
+  }
+  return found
+}
+
 function type(root: ParentNode, label: string, text: string): void {
-  const field = root.querySelector<HTMLTextAreaElement>(`textarea[aria-label="${label}"]`)!
-  field.value = text
-  field.dispatchEvent(new Event('input', { bubbles: true }))
+  const area = field(root, label)
+  area.value = text
+  area.dispatchEvent(new Event('input', { bubbles: true }))
   flushSync()
 }
 
-function chooseOption(root: ParentNode, key: string): void {
-  const radio = root.querySelector<HTMLInputElement>(`input[type="radio"][value="${key}"]`)!
+function chooseOption(root: ParentNode, number: number): void {
+  const radio = root.querySelector<HTMLInputElement>(`input[type="radio"][value="${number}"]`)!
   radio.checked = true
   radio.dispatchEvent(new Event('change', { bubbles: true }))
   flushSync()
+}
+
+function press(node: Element, key: string, init: KeyboardEventInit = {}): void {
+  node.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init }))
+  flushSync()
+}
+
+function answered(id: string, rev: bigint): Question {
+  return create(QuestionSchema, { id, rev, seq: rev + 10n, state: 'answered' })
 }
 
 beforeEach(() => {
@@ -113,63 +164,309 @@ afterEach(() => {
   watchState.set('stopped')
 })
 
-it('keeps the draft and says the question changed when the answer is refused stale', async () => {
+it('numbers the options from 1, shows every detail and pre-selects the recommendation', () => {
+  openQuestions.set(
+    'q_1',
+    question({
+      id: 'q_1',
+      recommended: 'beta',
+      reason: 'it is the cheapest option',
+      options: [
+        { key: 'alpha', label: 'Alpha', detail: 'the first detail' },
+        { key: 'beta', label: 'Beta', detail: 'the second detail' },
+      ],
+    }),
+  )
+  const root = render()
+
+  const text = root.textContent ?? ''
+  // Display is by number in the agent's order; the agent's keys never appear.
+  expect(text).toContain('1. Alpha')
+  expect(text).toContain('2. Beta')
+  expect(text).toContain('0. Other')
+  expect(text).not.toContain('beta')
+  // Every detail is shown expanded, and the reason sits under the recommended
+  // option.
+  expect(text).toContain('the first detail')
+  expect(text).toContain('the second detail')
+  expect(text).toContain('it is the cheapest option')
+  expect(text).toContain('recommended')
+  // A comment field belongs to the selected option only.
+  expect(field(root, 'Comment on option 2')).not.toBeNull()
+  expect(root.querySelector('textarea[aria-label="Comment on option 1"]')).toBeNull()
+
+  const checked = root.querySelector<HTMLInputElement>('input[type="radio"]:checked')!
+  expect(checked.value).toBe('2')
+})
+
+it('answers with the selected option and its comment in one click', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, { question: answered('q_1', 3n) }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', options: [{ key: 'keep', label: 'Keep it' }] }))
+  const root = render()
+
+  chooseOption(root, 1)
+  type(root, 'Comment on option 1', '  looks good  ')
+  button(root, 'Answer').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+
+  const sent = vi.mocked(control.answerQuestion).mock.calls[0][0]
+  expect(sent.id).toBe('q_1')
+  expect(sent.rev).toBe(2n)
+  expect(sent.key).toBe('keep')
+  // The comment is the operator's bytes verbatim, whitespace included.
+  expect(sent.text).toBe('  looks good  ')
+  // No confirmation: nothing was asked between the click and the call.
+  expect(root.querySelector('.modal')).toBeNull()
+})
+
+it('sends Other as the answer with no key, and will not send it empty', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, { question: answered('q_1', 3n) }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', options: [{ key: 'keep', label: 'Keep it' }] }))
+  const root = render()
+
+  // A question with options opens on nothing chosen, so Answer is disabled
+  // until the operator picks a row.
+  expect(button(root, 'Answer').disabled).toBe(true)
+
+  // Typing in Other selects it.
+  const words = '\n  my own words\n\n  ```\n  code\n  ```\n'
+  type(root, 'Other answer', words)
+  expect(root.querySelector<HTMLInputElement>('input[type="radio"]:checked')!.value).toBe('0')
+  expect(button(root, 'Answer').disabled).toBe(false)
+
+  button(root, 'Answer').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+  const sent = vi.mocked(control.answerQuestion).mock.calls[0][0]
+  expect(sent.key).toBe('')
+  expect(sent.text).toBe(words)
+
+  // Whitespace alone is no answer.
+  type(root, 'Other answer', ' \n\t ')
+  expect(button(root, 'Answer').disabled).toBe(true)
+})
+
+it('keeps every draft and says the question changed when the answer is refused stale', async () => {
   vi.mocked(control.answerQuestion).mockRejectedValue(
     new ConnectError('question changed', Code.FailedPrecondition),
   )
+  // The refusal re-lists, and the current question is at rev 3.
   vi.mocked(control.listQuestions).mockResolvedValue(
-    create(ListQuestionsResponseSchema, { questions: [], nextPageToken: '' }),
+    create(ListQuestionsResponseSchema, {
+      questions: [
+        question({
+          id: 'q_1',
+          rev: 3n,
+          seq: 9n,
+          body: 'the current body',
+          options: [{ key: 'keep', label: 'Keep it' }],
+        }),
+      ],
+      nextPageToken: '',
+    }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, options: [{ key: 'keep', label: 'Keep it' }] }))
+  const root = render()
+
+  chooseOption(root, 1)
+  type(root, 'Comment on option 1', 'my comment')
+  type(root, 'Reply', 'my reply')
+  button(root, 'Answer').click()
+
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('question changed (rev 2 → 3)')
+  })
+  // One call, no automatic retry.
+  expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  // The current question is swapped in, and nothing typed was lost.
+  expect(root.textContent).toContain('the current body')
+  expect(field(root, 'Comment on option 1').value).toBe('my comment')
+  expect(field(root, 'Reply').value).toBe('my reply')
+})
+
+it('sends a reply on Enter and leaves the question open', async () => {
+  vi.mocked(control.replyQuestion).mockResolvedValue(
+    create(ReplyQuestionResponseSchema, { question: question({ id: 'q_1', rev: 3n, seq: 9n }) }),
   )
   openQuestions.set('q_1', question({ id: 'q_1', rev: 2n }))
   const root = render()
 
-  const answer = root.querySelector<HTMLTextAreaElement>('textarea[aria-label="Answer"]')!
-  answer.value = 'looks good'
-  answer.dispatchEvent(new Event('input', { bubbles: true }))
-  flushSync()
-
-  const openButton = Array.from(root.querySelectorAll('button')).find(
-    (button) => button.textContent?.trim() === 'Answer',
-  )!
-  openButton.click()
-  flushSync()
-
-  // The frozen payload is on screen, with the question, revision and text.
-  const panel = root.textContent ?? ''
-  expect(panel).toContain('q_1')
-  expect(panel).toContain('rev 2')
-  expect(panel).toContain('looks good')
-
-  const confirm = Array.from(root.querySelectorAll('button')).find(
-    (button) => button.textContent?.trim() === 'Confirm answer',
-  )!
-  confirm.click()
+  const words = '  first line\n\n    indented\nsecond line  \n'
+  type(root, 'Reply', words)
+  press(field(root, 'Reply'), 'Enter')
 
   await vi.waitFor(() => {
-    expect(root.textContent).toContain('This question changed')
+    expect(vi.mocked(control.replyQuestion)).toHaveBeenCalledTimes(1)
   })
-  // One call, no automatic retry, and the draft is still in the frozen panel.
-  expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
-  expect(root.textContent).toContain('looks good')
+  const sent = vi.mocked(control.replyQuestion).mock.calls[0][0]
+  expect(sent.id).toBe('q_1')
+  expect(sent.rev).toBe(2n)
+  expect(sent.text).toBe(words)
+  // A reply never closes the question: it is still the selected one.
+  expect(openQuestions.has('q_1')).toBe(true)
+  expect(root.textContent).toContain('title q_1')
+})
 
-  // The refused payload can never be confirmed again: the button is disabled
-  // and a click on it sends nothing.
-  const refused = Array.from(root.querySelectorAll('button')).find(
-    (candidate) => candidate.textContent?.trim() === 'Confirm answer',
-  )!
-  expect(refused.disabled).toBe(true)
-  refused.click()
-  flushSync()
-  expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+it('treats Shift+Enter in the composer as a newline, not a send', () => {
+  openQuestions.set('q_1', question({ id: 'q_1' }))
+  const root = render()
 
-  // Dismissing the refused panel restores the draft in the input, unchanged.
-  const cancel = Array.from(root.querySelectorAll('button')).find(
-    (button) => button.textContent?.trim() === 'Cancel',
-  )!
-  cancel.click()
-  flushSync()
-  const restored = root.querySelector<HTMLTextAreaElement>('textarea[aria-label="Answer"]')!
-  expect(restored.value).toBe('looks good')
+  type(root, 'Reply', 'a reply')
+  press(field(root, 'Reply'), 'Enter', { shiftKey: true })
+
+  expect(vi.mocked(control.replyQuestion)).not.toHaveBeenCalled()
+  expect(field(root, 'Reply').value).toBe('a reply')
+})
+
+it('renders the thread as chat rows with the system lines centred', () => {
+  openQuestions.set(
+    'q_1',
+    question({
+      id: 'q_1',
+      title: 'Which volume?',
+      events: [
+        { seq: 1n, kind: 'create', authorKind: TURN_ASKER },
+        { seq: 2n, kind: 'reply', authorKind: TURN_OPERATOR, text: 'one moment' },
+        { seq: 3n, kind: 'reply', authorKind: TURN_ASKER, text: 'take your time' },
+        { seq: 4n, kind: 'edit', authorKind: TURN_ASKER, rev: 2n },
+        { seq: 5n, kind: 'withdraw', authorKind: TURN_OPERATOR },
+      ],
+    }),
+  )
+  const root = render()
+
+  const log = root.querySelector('[role="log"]')!
+  expect(log.textContent).toContain('Which volume?')
+  // Operator replies sit on one side, asker replies on the other.
+  expect(log.querySelector('.justify-end')!.textContent).toContain('one moment')
+  const askerRows = Array.from(log.querySelectorAll('.justify-start')).map(
+    (row) => row.textContent ?? '',
+  )
+  expect(askerRows.some((row) => row.includes('take your time'))).toBe(true)
+  expect(askerRows.some((row) => row.includes('one moment'))).toBe(false)
+  // Edits and withdrawals are centred system lines.
+  expect(log.textContent).toContain('agent updated the question (rev 3)')
+  expect(log.textContent).toContain('you dismissed the question')
+})
+
+it('dismisses from the secondary menu without a confirmation', async () => {
+  vi.mocked(control.withdrawQuestion).mockResolvedValue(
+    create(WithdrawQuestionResponseSchema, { question: question({ id: 'q_1', rev: 3n }) }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n }))
+  const root = render()
+
+  // The operator's verb is Dismiss; the RPC is still WithdrawQuestion.
+  button(root, 'Dismiss').click()
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.withdrawQuestion)).toHaveBeenCalledTimes(1)
+  })
+  expect(vi.mocked(control.withdrawQuestion).mock.calls[0][0].expectRev).toBe(2n)
+  expect(root.querySelector('.modal')).toBeNull()
+  expect(root.textContent).not.toContain('Withdraw')
+})
+
+it('answers with a digit and moves to the next question waiting on the operator', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, { question: answered('q_1', 3n) }),
+  )
+  openQuestions.set(
+    'q_1',
+    question({
+      id: 'q_1',
+      options: [
+        { key: 'keep', label: 'Keep it' },
+        { key: 'drop', label: 'Drop it' },
+      ],
+    }),
+  )
+  openQuestions.set('q_2', question({ id: 'q_2', createdAt: new Date('2026-01-02T00:00:00Z') }))
+  const root = render()
+
+  press(document.body, '2')
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+  const sent = vi.mocked(control.answerQuestion).mock.calls[0][0]
+  expect(sent.key).toBe('drop')
+  // A digit answers with the option alone: no comment was typed and none rides
+  // along.
+  expect(sent.text).toBe('')
+
+  // The view moves on to the next operator-turn question.
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('title q_2')
+  })
+})
+
+it('returns to the list after the last question waiting on the operator', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, { question: answered('q_1', 3n) }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', options: [{ key: 'keep', label: 'Keep it' }] }))
+  // Waiting on the agent: never the next question to answer.
+  openQuestions.set(
+    'q_2',
+    question({ id: 'q_2', turn: TURN_ASKER, createdAt: new Date('2026-01-02T00:00:00Z') }),
+  )
+  const root = render()
+
+  press(document.body, '1')
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('Select a question.')
+  })
+  // The asker-turn question is still listed, it is just not the view.
+  expect(root.textContent).toContain('title q_2')
+})
+
+it('selects Other on 0, focuses it, and answers from it on Enter', async () => {
+  vi.mocked(control.answerQuestion).mockResolvedValue(
+    create(AnswerQuestionResponseSchema, { question: answered('q_1', 3n) }),
+  )
+  openQuestions.set('q_1', question({ id: 'q_1', options: [{ key: 'keep', label: 'Keep it' }] }))
+  const root = render()
+
+  press(document.body, '0')
+  const other = field(root, 'Other answer')
+  expect(document.activeElement).toBe(other)
+  expect(root.querySelector<HTMLInputElement>('input[type="radio"]:checked')!.value).toBe('0')
+
+  type(root, 'Other answer', 'my own words')
+  press(other, 'Enter')
+  await vi.waitFor(() => {
+    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
+  })
+  const sent = vi.mocked(control.answerQuestion).mock.calls[0][0]
+  expect(sent.key).toBe('')
+  expect(sent.text).toBe('my own words')
+  // Nothing is left waiting on the operator, so the view is the list.
+  await vi.waitFor(() => {
+    expect(root.textContent).toContain('Select a question.')
+  })
+})
+
+it('ignores digits while a text field has focus', () => {
+  openQuestions.set('q_1', question({ id: 'q_1', options: [{ key: 'keep', label: 'Keep it' }] }))
+  const root = render()
+
+  // A comment field belongs to the selected option, so pick one first.
+  chooseOption(root, 1)
+  const comment = field(root, 'Comment on option 1')
+  comment.focus()
+  press(comment, '1')
+
+  expect(vi.mocked(control.answerQuestion)).not.toHaveBeenCalled()
+  expect(root.textContent).toContain('title q_1')
 })
 
 it('offers no reply box when the asker is closed, but still offers an answer', () => {
@@ -178,279 +475,31 @@ it('offers no reply box when the asker is closed, but still offers an answer', (
 
   expect(root.querySelector('textarea[aria-label="Reply"]')).toBeNull()
   expect(root.textContent).toContain('The asker is closed')
-  expect(root.querySelector('textarea[aria-label="Answer"]')).not.toBeNull()
+  expect(root.querySelector('textarea[aria-label="Other answer"]')).not.toBeNull()
   expect(root.textContent).toContain('asker closed')
 })
 
-it('sends the revision Answer was opened at, not the one current at confirm', async () => {
-  vi.mocked(control.answerQuestion).mockResolvedValue(
-    create(AnswerQuestionResponseSchema, {}),
-  )
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  type(root, 'Answer', 'looks good')
-  button(root, 'Answer').click()
-  flushSync()
-
-  // A push lands while the confirmation panel is on screen.
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 3n, seq: 9n }))
-  flushSync()
-
-  button(root, 'Confirm answer').click()
-  await vi.waitFor(() => {
-    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
-  })
-  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].rev).toBe(2n)
-})
-
-it('sends the answer the operator typed byte for byte, whitespace included', async () => {
-  vi.mocked(control.answerQuestion).mockResolvedValue(
-    create(AnswerQuestionResponseSchema, {}),
-  )
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  // A leading newline, trailing blank lines and indentation are the operator's
-  // markdown, and answer_text is stored verbatim: none of it may be trimmed.
-  const words = '\n  keep it\n\n  ```\n  indented code\n  ```\n\n'
-  type(root, 'Answer', words)
-  button(root, 'Answer').click()
-  flushSync()
-  button(root, 'Confirm answer').click()
-  await vi.waitFor(() => {
-    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
-  })
-  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].text).toBe(words)
-})
-
-it('sends the reply the operator typed byte for byte, whitespace included', async () => {
-  vi.mocked(control.replyQuestion).mockResolvedValue(create(ReplyQuestionResponseSchema, {}))
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  const words = '  first line\n\n    indented\nsecond line  \n'
-  type(root, 'Reply', words)
-  button(root, 'Reply').click()
-  await vi.waitFor(() => {
-    expect(vi.mocked(control.replyQuestion)).toHaveBeenCalledTimes(1)
-  })
-  expect(vi.mocked(control.replyQuestion).mock.calls[0][0].text).toBe(words)
-})
-
-it('uses trim only to decide that a keyless answer or a reply is empty', () => {
-  vi.mocked(control.replyQuestion).mockResolvedValue(create(ReplyQuestionResponseSchema, {}))
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  // Whitespace alone is no words: nothing to answer and nothing to reply.
-  type(root, 'Answer', ' \n\t ')
-  expect(button(root, 'Answer').disabled).toBe(true)
-  type(root, 'Reply', ' \n\t ')
-  const reply = button(root, 'Reply')
-  expect(reply.disabled).toBe(true)
-  reply.click()
-  flushSync()
-  expect(vi.mocked(control.replyQuestion)).not.toHaveBeenCalled()
-})
-
-it('answers with an option even when the words are only whitespace, verbatim', async () => {
-  vi.mocked(control.answerQuestion).mockResolvedValue(
-    create(AnswerQuestionResponseSchema, {}),
-  )
-  openQuestions.set(
-    'q_1',
-    question({ id: 'q_1', rev: 2n, seq: 2n, options: [{ key: 'a', label: 'Keep it' }] }),
-  )
-  const root = render()
-
-  // A chosen option is the answer; the words ride along as typed rather than
-  // being rewritten or dropped.
-  chooseOption(root, 'a')
-  type(root, 'Answer', ' \n')
-  const open = button(root, 'Answer')
-  expect(open.disabled).toBe(false)
-  open.click()
-  flushSync()
-  button(root, 'Confirm answer').click()
-  await vi.waitFor(() => {
-    expect(vi.mocked(control.answerQuestion)).toHaveBeenCalledTimes(1)
-  })
-  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].key).toBe('a')
-  expect(vi.mocked(control.answerQuestion).mock.calls[0][0].text).toBe(' \n')
-})
-
-it('binds a reply to the revision the draft was typed against', async () => {
-  vi.mocked(control.replyQuestion).mockResolvedValue(create(ReplyQuestionResponseSchema, {}))
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  type(root, 'Reply', 'a reply')
-  expect(root.textContent).toContain('against rev 2')
-
-  // The asker edits while the operator is typing: rev 3 must not be sent.
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 3n, seq: 9n }))
-  flushSync()
-
-  button(root, 'Reply').click()
-  await vi.waitFor(() => {
-    expect(vi.mocked(control.replyQuestion)).toHaveBeenCalledTimes(1)
-  })
-  expect(vi.mocked(control.replyQuestion).mock.calls[0][0].rev).toBe(2n)
-})
-
-it('keeps the reply draft and refuses to re-send it when the reply is stale', async () => {
-  vi.mocked(control.replyQuestion).mockRejectedValue(
-    new ConnectError('question changed', Code.FailedPrecondition),
-  )
-  vi.mocked(control.listQuestions).mockResolvedValue(
-    create(ListQuestionsResponseSchema, { questions: [], nextPageToken: '' }),
-  )
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  type(root, 'Reply', 'a reply')
-  button(root, 'Reply').click()
-
-  await vi.waitFor(() => {
-    expect(root.textContent).toContain('This question changed')
-  })
-  const field = root.querySelector<HTMLTextAreaElement>('textarea[aria-label="Reply"]')!
-  expect(field.value).toBe('a reply')
-  const send = button(root, 'Reply')
-  expect(send.disabled).toBe(true)
-  send.click()
-  flushSync()
-  expect(vi.mocked(control.replyQuestion)).toHaveBeenCalledTimes(1)
-})
-
-it('withdraws at the revision the dialog was raised against', async () => {
-  vi.mocked(control.withdrawQuestion).mockResolvedValue(
-    create(WithdrawQuestionResponseSchema, {}),
-  )
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 2n, seq: 2n }))
-  const root = render()
-
-  button(root, 'Withdraw').click()
-  flushSync()
-
-  // The asker edits while the confirmation dialog is open.
-  openQuestions.set('q_1', question({ id: 'q_1', rev: 3n, seq: 9n }))
-  flushSync()
-
-  const dialog = root.querySelector('.modal')!
-  button(dialog, 'Withdraw').click()
-  await vi.waitFor(() => {
-    expect(vi.mocked(control.withdrawQuestion)).toHaveBeenCalledTimes(1)
-  })
-  expect(vi.mocked(control.withdrawQuestion).mock.calls[0][0].expectRev).toBe(2n)
-})
-
-it('previews the exact group list before answering', () => {
-  openQuestions.set(
-    'q_1',
-    question({
-      id: 'q_1',
-      rev: 2n,
-      groupId: 'g_1',
-      recommended: 'a',
-      options: [{ key: 'a', label: 'Keep it' }],
-    }),
-  )
-  const root = render()
-
-  const openGroup = Array.from(root.querySelectorAll('button')).find(
-    (button) => button.textContent?.trim() === 'Accept recommended for group',
-  )!
-  openGroup.click()
-  flushSync()
-
-  const text = root.textContent ?? ''
-  expect(text).toContain('Exactly these questions will be answered')
-  expect(text).toContain('q_1')
-  expect(text).toContain('Keep it')
-  expect(vi.mocked(control.answerGroup)).not.toHaveBeenCalled()
-})
-
-it('keeps the group preview and refuses to re-send it when the group answer is stale', async () => {
-  vi.mocked(control.answerGroup).mockRejectedValue(
-    new ConnectError('question changed', Code.FailedPrecondition),
-  )
-  vi.mocked(control.listQuestions).mockResolvedValue(
-    create(ListQuestionsResponseSchema, { questions: [], nextPageToken: '' }),
-  )
-  openQuestions.set(
-    'q_1',
-    question({
-      id: 'q_1',
-      rev: 2n,
-      seq: 2n,
-      groupId: 'g_1',
-      recommended: 'a',
-      options: [{ key: 'a', label: 'Keep it' }],
-    }),
-  )
-  const root = render()
-
-  button(root, 'Accept recommended for group').click()
-  flushSync()
-  button(root, 'Confirm 1 answer').click()
-
-  await vi.waitFor(() => {
-    expect(root.textContent).toContain('This question changed')
-  })
-  expect(vi.mocked(control.answerGroup)).toHaveBeenCalledTimes(1)
-  // The previewed list stays on screen, so the operator sees what was refused.
-  expect(root.textContent).toContain('Exactly these questions will be answered')
-  expect(root.textContent).toContain('Keep it')
-
-  // The refused group payload can never be confirmed again.
-  const refused = button(root, 'Confirm 1 answer')
-  expect(refused.disabled).toBe(true)
-  refused.click()
-  flushSync()
-  expect(vi.mocked(control.answerGroup)).toHaveBeenCalledTimes(1)
-})
-
-it('sends the previewed group list, not one rebuilt at confirm time', async () => {
+it('accepts the group recommendation in one click, with no preview step', async () => {
   vi.mocked(control.answerGroup).mockResolvedValue(create(AnswerGroupResponseSchema, {}))
   openQuestions.set(
     'q_1',
     question({
       id: 'q_1',
-      rev: 2n,
-      seq: 2n,
       groupId: 'g_1',
-      recommended: 'a',
-      options: [{ key: 'a', label: 'Keep it' }],
+      recommended: 'keep',
+      options: [{ key: 'keep', label: 'Keep it' }],
     }),
   )
   const root = render()
 
   button(root, 'Accept recommended for group').click()
-  flushSync()
-
-  // Another ready question joins the group while the preview is on screen.
-  openQuestions.set(
-    'q_2',
-    question({
-      id: 'q_2',
-      rev: 1n,
-      seq: 1n,
-      groupId: 'g_1',
-      recommended: 'a',
-      options: [{ key: 'a', label: 'Keep it' }],
-    }),
-  )
-  flushSync()
-
-  button(root, 'Confirm 1 answer').click()
   await vi.waitFor(() => {
     expect(vi.mocked(control.answerGroup)).toHaveBeenCalledTimes(1)
   })
   const sent = vi.mocked(control.answerGroup).mock.calls[0][0]
   expect(sent.groupId).toBe('g_1')
   expect((sent.items ?? []).map((item) => [item.id, item.rev])).toEqual([['q_1', 2n]])
+  expect(root.querySelector('.modal')).toBeNull()
 })
 
 it('says when the watch is not live, so a stale queue does not look current', () => {
