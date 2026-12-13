@@ -343,11 +343,17 @@ message ChildClosed {
 // fundi's live publication; it is empty for a /clear boundary and for Claude
 // Code's own live compact_boundary frame, which carries no text. A client shows
 // it collapsed, since it restates the whole earlier context.
+//
+// The trigger "compact" marks an agent-written compaction, with the operation
+// ID and the hand-over's size in bytes (when known) and source.
 message CompactionBoundary {
   string trigger = 1;
   optional int32 pre_tokens = 2;
   optional int32 post_tokens = 3;
   string summary = 4;
+  string operation_id = 5;
+  optional int32 handover_bytes = 6;
+  string handover_source = 7;
 }
 
 // ScriptReport is one progress report a script child published with the

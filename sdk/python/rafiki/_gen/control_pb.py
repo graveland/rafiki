@@ -1043,6 +1043,7 @@ class SpawnRequest:
     executors: list[str] = dataclasses.field(default_factory=list)
     secrets: Optional[StringList] = None
     preset_kind_override: bool = False
+    pins: list[PinSpec] = dataclasses.field(default_factory=list)
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1121,6 +1122,8 @@ class SpawnRequest:
             out["secrets"] = self.secrets.to_dict()
         if self.preset_kind_override != False:
             out["presetKindOverride"] = self.preset_kind_override
+        if self.pins:
+            out["pins"] = [x.to_dict() for x in self.pins]
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1239,6 +1242,9 @@ class SpawnRequest:
         _v = _d.get("presetKindOverride")
         if _v is not None:
             obj.preset_kind_override = _v
+        _v = _d.get("pins")
+        if _v is not None:
+            obj.pins = [PinSpec.from_dict(x) for x in _v]
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)
@@ -5356,6 +5362,35 @@ class StringList:
         return obj
 
 @dataclasses.dataclass
+class PinSpec:
+    text: str = ""
+    memory_path: str = ""
+    why: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.text != "":
+            out["text"] = self.text
+        if self.memory_path != "":
+            out["memoryPath"] = self.memory_path
+        if self.why != "":
+            out["why"] = self.why
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PinSpec":
+        obj = cls()
+        _v = _d.get("text")
+        if _v is not None:
+            obj.text = _v
+        _v = _d.get("memoryPath")
+        if _v is not None:
+            obj.memory_path = _v
+        _v = _d.get("why")
+        if _v is not None:
+            obj.why = _v
+        return obj
+
+@dataclasses.dataclass
 class PresetRow:
     version: int = 0
     name: str = ""
@@ -5380,6 +5415,7 @@ class PresetRow:
     deleted_at: Optional[datetime.datetime] = None
     workspace_tools: str = ""
     secrets: Optional[StringList] = None
+    pins: list[PinSpec] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -5429,6 +5465,8 @@ class PresetRow:
             out["workspaceTools"] = self.workspace_tools
         if self.secrets is not None:
             out["secrets"] = self.secrets.to_dict()
+        if self.pins:
+            out["pins"] = [x.to_dict() for x in self.pins]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "PresetRow":
@@ -5502,6 +5540,9 @@ class PresetRow:
         _v = _d.get("secrets")
         if _v is not None:
             obj.secrets = StringList.from_dict(_v)
+        _v = _d.get("pins")
+        if _v is not None:
+            obj.pins = [PinSpec.from_dict(x) for x in _v]
         return obj
 
 @dataclasses.dataclass

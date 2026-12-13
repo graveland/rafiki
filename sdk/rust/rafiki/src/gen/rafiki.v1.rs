@@ -405,6 +405,9 @@ pub struct ChildClosed {
 /// fundi's live publication; it is empty for a /clear boundary and for Claude
 /// Code's own live compact_boundary frame, which carries no text. A client shows
 /// it collapsed, since it restates the whole earlier context.
+///
+/// The trigger "compact" marks an agent-written compaction, with the operation
+/// ID and the hand-over's size in bytes (when known) and source.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CompactionBoundary {
     #[prost(string, tag = "1")]
@@ -415,6 +418,12 @@ pub struct CompactionBoundary {
     pub post_tokens: ::core::option::Option<i32>,
     #[prost(string, tag = "4")]
     pub summary: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub operation_id: ::prost::alloc::string::String,
+    #[prost(int32, optional, tag = "6")]
+    pub handover_bytes: ::core::option::Option<i32>,
+    #[prost(string, tag = "7")]
+    pub handover_source: ::prost::alloc::string::String,
 }
 /// ScriptReport is one progress report a script child published with the
 /// Connect Report verb. It appears in the child's own durable event log only
@@ -1135,7 +1144,7 @@ pub struct SpawnRequest {
     #[prost(message, optional, tag = "14")]
     pub script: ::core::option::Option<spawn_request::ScriptSpec>,
     /// Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-    /// This is enforced as a child-ALLOWED set (fields 1-14, 30-38, see verbs.go's
+    /// This is enforced as a child-ALLOWED set (fields 1-14, 30-39, see verbs.go's
     /// childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
     /// SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
     /// explicit decision: either add its number to childAllowedSpawnFields (and
@@ -1269,6 +1278,10 @@ pub struct SpawnRequest {
     /// widens nothing a spawn of that preset does not.
     #[prost(bool, tag = "39")]
     pub preset_kind_override: bool,
+    /// Operator pins for the new child, rendered into its system prompt at every
+    /// launch. A fork also copies its source's pins.
+    #[prost(message, repeated, tag = "40")]
+    pub pins: ::prost::alloc::vec::Vec<PinSpec>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -3042,6 +3055,16 @@ pub struct StringList {
     #[prost(string, repeated, tag = "1")]
     pub items: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
+/// PinSpec is one pin given at spawn or in a preset: exactly one of text and memory_path is set.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PinSpec {
+    #[prost(string, tag = "1")]
+    pub text: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub memory_path: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub why: ::prost::alloc::string::String,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PresetRow {
     #[prost(int64, tag = "1")]
@@ -3102,6 +3125,9 @@ pub struct PresetRow {
     /// (a spawn inherits), present-and-empty = none, non-empty = those patterns.
     #[prost(message, optional, tag = "25")]
     pub secrets: ::core::option::Option<StringList>,
+    /// Operator pins applied when spawning from this preset.
+    #[prost(message, repeated, tag = "26")]
+    pub pins: ::prost::alloc::vec::Vec<PinSpec>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPresetsRequest {

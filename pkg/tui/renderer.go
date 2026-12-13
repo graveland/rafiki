@@ -833,6 +833,10 @@ func decorationFor(kind string) injectedDecoration {
 		return injectedDecoration{"↩", "interrupted messages", styleWarn}
 	case inject.KindContext:
 		return injectedDecoration{"↳", "context", styleInjectedKind}
+	case inject.KindPins, inject.KindHandover:
+		return injectedDecoration{"↳", inject.Label(inject.Kind(kind)), styleInjectedKind}
+	case inject.KindContextUsage:
+		return injectedDecoration{"↳", inject.Label(inject.KindContextUsage), styleWarn}
 	case inject.KindClaudeReminder:
 		return injectedDecoration{"↳", "harness reminder", styleInjectedKind}
 	}

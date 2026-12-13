@@ -81,6 +81,9 @@ it('injectedLabel names the kind the same way the TUI does', () => {
   expect(injectedLabel('undelivered')).toBe('interrupted messages')
   expect(injectedLabel('notify:github')).toBe('notification')
   expect(injectedLabel('compaction-summary')).toBe('compaction summary')
+  expect(injectedLabel('pins')).toBe('pins')
+  expect(injectedLabel('handover')).toBe('hand-over')
+  expect(injectedLabel('context-usage')).toBe('context usage')
   // A kind this build does not know keeps its own name rather than vanishing.
   expect(injectedLabel('future-kind')).toBe('future-kind')
 })

@@ -88,6 +88,12 @@ export function injectedLabel(kind: string): string {
       return 'harness reminder'
     case 'compaction-summary':
       return 'compaction summary'
+    case 'pins':
+      return 'pins'
+    case 'handover':
+      return 'hand-over'
+    case 'context-usage':
+      return 'context usage'
     default:
       return kind
   }

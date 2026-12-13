@@ -200,6 +200,14 @@ print(out.updated, [(m.key, m.reason) for m in out.missing])
 # narrow what it was given but never widen it.
 remote = c.spawn(preset="impl", secrets=["github", "aws-*"])
 
+# Operator pins render at each launch. Each entry has exactly one of text
+# or memory_path and may include why. Memory paths are checked against the
+# new child's access. Presets can also supply pins in the same form.
+child = c.spawn(pins=[
+    {"text": "Run the focused tests.", "why": "Regression coverage"},
+    {"memory_path": "projects.example.rules"},
+])
+
 # Memory keys are full dot-separated paths, such as "infra.notes".
 # Recall and memories (owner-scoped: reads and writes act as the caller's
 # owner, and a child credential is bound to its owner's rows, never an admin's).

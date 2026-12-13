@@ -766,6 +766,9 @@ class CompactionBoundary:
     pre_tokens: Optional[int] = None
     post_tokens: Optional[int] = None
     summary: str = ""
+    operation_id: str = ""
+    handover_bytes: Optional[int] = None
+    handover_source: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -777,6 +780,12 @@ class CompactionBoundary:
             out["postTokens"] = self.post_tokens
         if self.summary != "":
             out["summary"] = self.summary
+        if self.operation_id != "":
+            out["operationId"] = self.operation_id
+        if self.handover_bytes is not None:
+            out["handoverBytes"] = self.handover_bytes
+        if self.handover_source != "":
+            out["handoverSource"] = self.handover_source
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "CompactionBoundary":
@@ -793,6 +802,15 @@ class CompactionBoundary:
         _v = _d.get("summary")
         if _v is not None:
             obj.summary = _v
+        _v = _d.get("operationId")
+        if _v is not None:
+            obj.operation_id = _v
+        _v = _d.get("handoverBytes")
+        if _v is not None:
+            obj.handover_bytes = _int_in(_v)
+        _v = _d.get("handoverSource")
+        if _v is not None:
+            obj.handover_source = _v
         return obj
 
 @dataclasses.dataclass

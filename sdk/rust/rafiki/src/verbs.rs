@@ -261,6 +261,12 @@ impl Client {
     /// set (none for a top-level spawn), an empty one means none, and a list is
     /// that set. Stored as patterns and checked at use against the child's set
     /// and every ancestor's, so a child can narrow but never widen.
+    ///
+    /// Set `req.pins` to a list of [`pb::PinSpec`] values to pass operator pins
+    /// to the child. Each sets exactly one of `text` and `memory_path`, with
+    /// an optional `why`. The daemon checks memory access against the new
+    /// child and renders the pins at each launch. A fork also copies its
+    /// source's pins.
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await
     }

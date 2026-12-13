@@ -1060,10 +1060,17 @@ func ImagePlaceholder(img *rafikiv1.ImageBlock) string {
 // synthesized event (from a stored kind='compaction_summary' row) carries
 // only pre, approximate. N/M are tokens/1000, integer division.
 func formatCompactionBoundary(cb *rafikiv1.CompactionBoundary) string {
+	const divider = "\u2014"
 	pre, post := cb.PreTokens, cb.PostTokens
 	switch {
 	case cb.Trigger == "clear":
-		return "— context cleared —"
+		return divider + " context cleared " + divider
+	case cb.Trigger == "compact":
+		if cb.HandoverBytes != nil {
+			return fmt.Sprintf("%s context compacted by the agent (hand-over %d bytes, from %s) %s",
+				divider, *cb.HandoverBytes, cb.HandoverSource, divider)
+		}
+		return divider + " context compacted by the agent " + divider
 	case pre != nil && post != nil:
 		return fmt.Sprintf("— context compacted · %dk → %dk tokens —", *pre/1000, *post/1000)
 	case pre != nil:

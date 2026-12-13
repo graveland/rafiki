@@ -458,6 +458,7 @@ class Client:
         executor_ref: "str | None" = None,
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
+        pins: "list[dict | _gen.control_pb.PinSpec] | None" = None,
         home_executor: "str | None" = None,
         script: "dict | _gen.control_pb.SpawnRequest.ScriptSpec | None" = None,
         prefill: "Iterable | None" = None,
@@ -540,6 +541,12 @@ class Client:
         set AND every ancestor's, so a child can narrow but never widen. A
         bare string raises ``TypeError``.
 
+        ``pins`` is a list of operator pins. Each dict (or generated
+        ``PinSpec``) sets exactly one of ``text`` and ``memory_path``, and can
+        include ``why``. Memory paths are checked against the new child's
+        access. Pins are rendered at each launch; a fork also copies its
+        source's pins.
+
         ``home_executor`` names (machine label or id) the executor where
         ``cwd`` applies and project context (CLAUDE.md/AGENTS.md) and project
         skills are read from. It is NOT a default for tool calls, and it must
@@ -579,6 +586,8 @@ class Client:
             max_children=max_children,
             skip_derived_index=skip_derived_index,
         )
+        if pins is not None:
+            req.pins = _pin_specs(pins)
         if script is not None:
             req.script = _script_spec(script)
         if prefill is not None:
@@ -2382,6 +2391,10 @@ _PRESET_READ_ONLY = ("version", "written_by_child", "created_at", "deleted_at")
 _PRESET_LISTS = ("tools", "skills", "mcp_servers", "secrets")
 
 
+def _pin_specs(pins: "list[dict | _gen.control_pb.PinSpec]") -> "list[_gen.control_pb.PinSpec]":
+    return [p if isinstance(p, _gen.control_pb.PinSpec) else _gen.control_pb.PinSpec(**p) for p in pins]
+
+
 def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
     fields = {f.name for f in dataclasses.fields(_gen.control_pb.PresetRow)}
     unknown = sorted(set(d) - fields)
@@ -2393,6 +2406,8 @@ def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
         # a list — empty included — is an explicit allowlist.
         if kw.get(k) is not None:
             kw[k] = _gen.control_pb.StringList(items=[str(x) for x in kw[k]])
+    if kw.get("pins") is not None:
+        kw["pins"] = _pin_specs(kw["pins"])
     return _gen.control_pb.PresetRow(**kw)
 
 

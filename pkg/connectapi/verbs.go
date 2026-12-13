@@ -417,6 +417,9 @@ var childAllowedSpawnFields = map[protoreflect.FieldNumber]bool{
 	// 39 (preset_kind_override) is child-allowed: it applies only a preset the
 	// caller could already name, and skips the kind-specific fields.
 	39: true,
+	// 40 pins: a coordinator passes its standing rules to a worker; memory
+	// pins are checked against the spawned child's own memory access at spawn.
+	40: true,
 }
 
 // firstOperatorOnlySet returns the wire name of the lowest-numbered field req

@@ -78,9 +78,9 @@ const (
 )
 
 // childAllowedFieldNumbers mirrors verbs.go's childAllowedSpawnFields (fields
-// 1-14, 30-39: cwd through script, the three budget fields,
+// 1-14, 30-40: cwd through script, the three budget fields,
 // skip_derived_index, sandbox, the two fork fields, notify, home_executor,
-// workspace_tools, executors, secrets and preset_kind_override). It is kept as its own copy, not an import of the
+// workspace_tools, executors, secrets, preset_kind_override and pins). It is kept as its own copy, not an import of the
 // unexported production set, because this file is package connectapi_test --
 // and duplicating it here is the point: TestSpawnRequestFieldsAreClassified
 // fails the moment a field number exists that this list and
@@ -99,6 +99,7 @@ var childAllowedFieldNumbers = map[protoreflect.FieldNumber]bool{
 	37: true,
 	38: true,
 	39: true,
+	40: true,
 }
 
 // TestSpawnRefusesEveryOperatorOnlyFieldToAChildCaller walks SpawnRequest's
@@ -168,6 +169,14 @@ func TestSpawnRequestFieldsAreClassified(t *testing.T) {
 		}
 	}
 	c.Eq(fields.Len(), classified, "classified")
+
+	t.Run("pins admitted from child", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		s := childScopedServer(&fakeLifecycle{})
+		req := &rafikiv1.SpawnRequest{Cwd: "/tmp", Pins: []*rafikiv1.PinSpec{{Text: "Run the focused tests."}}}
+		_, err := s.Spawn(context.Background(), connect.NewRequest(req))
+		c.NoError(err, "child Spawn with pins refused")
+	})
 }
 
 // TestSpawnAdmitsSkipDerivedIndexFromAChild pins field 30 as child-allowed: a

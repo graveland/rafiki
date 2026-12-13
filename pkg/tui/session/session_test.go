@@ -515,6 +515,32 @@ func TestCompactionBoundarySummaryIsAnInjectedBlock(t *testing.T) {
 	c.Len(bare.Blocks, 1, "no summary, no extra block")
 }
 
+func TestCompactionBoundaryShowsAgentHandover(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		bytes *int32
+		want  string
+	}{
+		{"present", i32(128), "\u2014 context compacted by the agent (hand-over 128 bytes, from memory) \u2014"},
+		{"zero", i32(0), "\u2014 context compacted by the agent (hand-over 0 bytes, from memory) \u2014"},
+		{"absent", nil, "\u2014 context compacted by the agent \u2014"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			s := session.New("c_test")
+			ev := compactionEvent("c_test", i32(90000), nil)
+			cb := ev.GetCompactionBoundary()
+			cb.Trigger = "compact"
+			cb.HandoverBytes = tc.bytes
+			cb.HandoverSource = "memory"
+			s.Apply(ev)
+			c.Require().Len(s.Blocks, 1, "divider only")
+			c.Eq(session.KindSystem, s.Blocks[0].Kind, "divider kind")
+			c.Eq(tc.want, s.Blocks[0].Text, "divider text")
+		})
+	}
+}
+
 func TestCompactionBoundaryWithoutTokensIsBare(t *testing.T) {
 	s := session.New("c_test")
 	s.Apply(compactionEvent("c_test", nil, nil))

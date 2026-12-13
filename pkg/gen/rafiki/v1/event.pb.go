@@ -1847,14 +1847,20 @@ func (x *ChildClosed) GetLabels() map[string]string {
 // fundi's live publication; it is empty for a /clear boundary and for Claude
 // Code's own live compact_boundary frame, which carries no text. A client shows
 // it collapsed, since it restates the whole earlier context.
+//
+// The trigger "compact" marks an agent-written compaction, with the operation
+// ID and the hand-over's size in bytes (when known) and source.
 type CompactionBoundary struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Trigger       string                 `protobuf:"bytes,1,opt,name=trigger,proto3" json:"trigger,omitempty"`
-	PreTokens     *int32                 `protobuf:"varint,2,opt,name=pre_tokens,json=preTokens,proto3,oneof" json:"pre_tokens,omitempty"`
-	PostTokens    *int32                 `protobuf:"varint,3,opt,name=post_tokens,json=postTokens,proto3,oneof" json:"post_tokens,omitempty"`
-	Summary       string                 `protobuf:"bytes,4,opt,name=summary,proto3" json:"summary,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Trigger        string                 `protobuf:"bytes,1,opt,name=trigger,proto3" json:"trigger,omitempty"`
+	PreTokens      *int32                 `protobuf:"varint,2,opt,name=pre_tokens,json=preTokens,proto3,oneof" json:"pre_tokens,omitempty"`
+	PostTokens     *int32                 `protobuf:"varint,3,opt,name=post_tokens,json=postTokens,proto3,oneof" json:"post_tokens,omitempty"`
+	Summary        string                 `protobuf:"bytes,4,opt,name=summary,proto3" json:"summary,omitempty"`
+	OperationId    string                 `protobuf:"bytes,5,opt,name=operation_id,json=operationId,proto3" json:"operation_id,omitempty"`
+	HandoverBytes  *int32                 `protobuf:"varint,6,opt,name=handover_bytes,json=handoverBytes,proto3,oneof" json:"handover_bytes,omitempty"`
+	HandoverSource string                 `protobuf:"bytes,7,opt,name=handover_source,json=handoverSource,proto3" json:"handover_source,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *CompactionBoundary) Reset() {
@@ -1911,6 +1917,27 @@ func (x *CompactionBoundary) GetPostTokens() int32 {
 func (x *CompactionBoundary) GetSummary() string {
 	if x != nil {
 		return x.Summary
+	}
+	return ""
+}
+
+func (x *CompactionBoundary) GetOperationId() string {
+	if x != nil {
+		return x.OperationId
+	}
+	return ""
+}
+
+func (x *CompactionBoundary) GetHandoverBytes() int32 {
+	if x != nil && x.HandoverBytes != nil {
+		return *x.HandoverBytes
+	}
+	return 0
+}
+
+func (x *CompactionBoundary) GetHandoverSource() string {
+	if x != nil {
+		return x.HandoverSource
 	}
 	return ""
 }
@@ -2741,16 +2768,20 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"\x06labels\x18\x02 \x03(\v2\".rafiki.v1.ChildClosed.LabelsEntryR\x06labels\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xb1\x01\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xbc\x02\n" +
 	"\x12CompactionBoundary\x12\x18\n" +
 	"\atrigger\x18\x01 \x01(\tR\atrigger\x12\"\n" +
 	"\n" +
 	"pre_tokens\x18\x02 \x01(\x05H\x00R\tpreTokens\x88\x01\x01\x12$\n" +
 	"\vpost_tokens\x18\x03 \x01(\x05H\x01R\n" +
 	"postTokens\x88\x01\x01\x12\x18\n" +
-	"\asummary\x18\x04 \x01(\tR\asummaryB\r\n" +
+	"\asummary\x18\x04 \x01(\tR\asummary\x12!\n" +
+	"\foperation_id\x18\x05 \x01(\tR\voperationId\x12*\n" +
+	"\x0ehandover_bytes\x18\x06 \x01(\x05H\x02R\rhandoverBytes\x88\x01\x01\x12'\n" +
+	"\x0fhandover_source\x18\a \x01(\tR\x0ehandoverSourceB\r\n" +
 	"\v_pre_tokensB\x0e\n" +
-	"\f_post_tokens\"?\n" +
+	"\f_post_tokensB\x11\n" +
+	"\x0f_handover_bytes\"?\n" +
 	"\fScriptReport\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x1b\n" +
 	"\tdata_json\x18\x02 \x01(\tR\bdataJson\":\n" +

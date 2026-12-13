@@ -197,6 +197,29 @@ patterns and never expanded at spawn, and checked at use against the child's
 set AND every ancestor's, so a child can narrow what it was given but never
 widen it.
 
+Set `SpawnRequest.pins` to supply operator instructions rendered into the
+child's system prompt at each launch. Each `pb::PinSpec` sets exactly one of
+`text` or `memory_path`, and may include `why`. The new child must be allowed
+to read the named memory. `PresetRow.pins` takes the same list.
+
+```rust
+let child = client.spawn(&pb::SpawnRequest {
+    cwd: std::env::current_dir()?.display().to_string(),
+    pins: vec![
+        pb::PinSpec {
+            text: "Run the focused tests.".into(),
+            why: "Regression coverage".into(),
+            ..Default::default()
+        },
+        pb::PinSpec {
+            memory_path: "projects.example.rules".into(),
+            ..Default::default()
+        },
+    ],
+    ..Default::default()
+}).await?;
+```
+
 `tag` / `untag` / `list_tags` manage the calling connection OWNER's tags. A tag
 is a named, scoped handle to a node: naming it is the grant to fork from it,
 and `scope` says who holds it — lineage (the default), tree or owner. Anyone

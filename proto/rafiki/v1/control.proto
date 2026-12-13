@@ -475,7 +475,7 @@ message SpawnRequest {
   ScriptSpec script = 14;
 
   // Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-  // This is enforced as a child-ALLOWED set (fields 1-14, 30-38, see verbs.go's
+  // This is enforced as a child-ALLOWED set (fields 1-14, 30-39, see verbs.go's
   // childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
   // SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
   // explicit decision: either add its number to childAllowedSpawnFields (and
@@ -601,6 +601,10 @@ message SpawnRequest {
   // Child-allowed: it applies only a preset the caller could already name, and
   // widens nothing a spawn of that preset does not.
   bool preset_kind_override = 39;
+
+  // Operator pins for the new child, rendered into its system prompt at every
+  // launch. A fork also copies its source's pins.
+  repeated PinSpec pins = 40;
 
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
@@ -2126,6 +2130,13 @@ message RemoveRepoResponse {}
 // turns "all tools" into "no tools".
 message StringList { repeated string items = 1; }
 
+// PinSpec is one pin given at spawn or in a preset: exactly one of text and memory_path is set.
+message PinSpec {
+  string text = 1;
+  string memory_path = 2;
+  string why = 3;
+}
+
 message PresetRow {
   int64 version = 1;
   string name = 2;
@@ -2160,6 +2171,8 @@ message PresetRow {
   // tools/skills/mcp_servers allowlists: absent = the preset does not set it
   // (a spawn inherits), present-and-empty = none, non-empty = those patterns.
   StringList secrets = 25;
+  // Operator pins applied when spawning from this preset.
+  repeated PinSpec pins = 26;
 
   reserved 20, 21;
 }

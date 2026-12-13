@@ -169,6 +169,10 @@ class ConnectClient:
     ) -> object:
         """One unary call, retried on Unavailable unless opted out.
 
+        ``payload`` is already a wire dict (for example, a generated
+        ``SpawnRequest.to_dict()`` uses ``memoryPath`` in its ``pins`` entries).
+        The transport sends it unchanged, without renaming fields.
+
         ``response_factory`` decodes the response body's dict into the
         generated class; pass a class with ``from_dict`` (or ``dict``) to get
         the shape the caller wants.

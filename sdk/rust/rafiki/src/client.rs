@@ -832,6 +832,33 @@ impl<T: prost::Message + Default> futures_core::Stream for Streaming<T> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn spawn_request_body_preserves_pins() {
+        use crate::pb;
+        use prost::Message as _;
+
+        let client = Client::new("http://127.0.0.1:9", None).unwrap();
+        let req = pb::SpawnRequest {
+            pins: vec![
+                pb::PinSpec {
+                    text: "Run the focused tests.".into(),
+                    why: "Regression coverage".into(),
+                    ..Default::default()
+                },
+                pb::PinSpec {
+                    memory_path: "projects.example.rules".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let request = client
+            .build_request("Spawn", CONTENT_UNARY, Bytes::from(req.encode_to_vec()))
+            .unwrap();
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(pb::SpawnRequest::decode(body).unwrap().pins, req.pins);
+    }
+
     fn tcp(endpoint: &str) -> (String, bool) {
         match parse_endpoint(endpoint).expect("a tcp endpoint") {
             Endpoint::Tcp { base, tls } => (base, tls),

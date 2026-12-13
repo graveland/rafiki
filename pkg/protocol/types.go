@@ -404,6 +404,9 @@ type SpawnRequest struct {
 	AppendSystemPrompt string `json:"appendSystemPrompt,omitempty"`
 	// MemoryBlock is daemon launch data, never caller input or snapshot state.
 	MemoryBlock string `json:"-"`
+	// PinsOperatorBlock and PinsAgentBlock are daemon launch data, never caller input or snapshot state.
+	PinsOperatorBlock string `json:"-"`
+	PinsAgentBlock    string `json:"-"`
 	// SuppressRecallNudge is the daemon-only eligibility decision for Claude coordination text.
 	SuppressRecallNudge bool `json:"-"`
 
@@ -486,6 +489,9 @@ type SpawnRequest struct {
 	// child may pass a set here (SpawnRequest.secrets = 38, child-allowed).
 	Secrets *[]string `json:"secrets,omitempty"`
 
+	// Pins are the caller's operator pins, persisted with the request.
+	Pins []PinSpec `json:"pins,omitempty"`
+
 	// WorkspaceTools, for a claude child: "rafiki" disallows Claude Code's
 	// built-in file and shell tools and serves rafiki's executor-routed tools
 	// over MCP instead; "native" keeps the built-ins. Empty is the daemon's
@@ -544,6 +550,13 @@ type SpawnRequest struct {
 	// recursion of cheap spawns exhausts the machine long before it exhausts
 	// a dollar budget.
 	MaxChildren *int `json:"maxChildren,omitempty"`
+}
+
+// PinSpec is an operator pin: exactly one of Text and MemoryPath is set.
+type PinSpec struct {
+	Text       string `json:"text,omitempty"`
+	MemoryPath string `json:"memory_path,omitempty"`
+	Why        string `json:"why,omitempty"`
 }
 
 const (

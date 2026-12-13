@@ -73,6 +73,12 @@ const (
 	// KindContext is an injected context update the harness itself wrote
 	// (an environment change, a file-changed notice).
 	KindContext Kind = "context"
+	// KindPins re-delivers the pins a harness compaction may have paraphrased.
+	KindPins Kind = "pins"
+	// KindHandover is the hand-over an agent wrote for itself with compact; it starts its new context.
+	KindHandover Kind = "handover"
+	// KindContextUsage warns an agent that its context window is nearly full.
+	KindContextUsage Kind = "context-usage"
 	// KindClaudeReminder is Claude Code's own <system-reminder> context. It is
 	// not rafiki's envelope, but it is injected text all the same, and the
 	// cockpit decorates it as its own kind rather than as user speech.
@@ -270,6 +276,12 @@ func Label(k Kind) string {
 		return "interrupted messages"
 	case KindContext:
 		return "context"
+	case KindPins:
+		return "pins"
+	case KindHandover:
+		return "hand-over"
+	case KindContextUsage:
+		return "context usage"
 	case KindNotification:
 		return "notification"
 	case KindClaudeReminder:

@@ -11,6 +11,28 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
+func TestSpawnRequestPinsRoundTrip(t *testing.T) {
+	c := assert.NewAborting(t)
+	req := protocol.SpawnRequest{
+		Pins: []protocol.PinSpec{
+			{Text: "Run the focused tests.", Why: "Regression coverage"},
+			{MemoryPath: "projects.example.rules"},
+		},
+		PinsOperatorBlock: "rendered operator text",
+		PinsAgentBlock:    "rendered agent text",
+	}
+	data, err := json.Marshal(req)
+	c.NoError(err, "marshal spawn request")
+	c.Eq(`{"cwd":"","pins":[{"text":"Run the focused tests.","why":"Regression coverage"},{"memory_path":"projects.example.rules"}]}`, string(data), "only caller pins serialize")
+
+	var got protocol.SpawnRequest
+	c.NoError(json.Unmarshal(data, &got), "unmarshal spawn request")
+	c.EqDeep(req.Pins, got.Pins, "pins round-trip")
+	c.NoError(json.Unmarshal([]byte(`{"pinsOperatorBlock":"caller text","pinsAgentBlock":"caller text"}`), &got), "unmarshal caller-supplied launch fields")
+	c.Eq("", got.PinsOperatorBlock, "operator block ignored")
+	c.Eq("", got.PinsAgentBlock, "agent block ignored")
+}
+
 func TestSpawnRequest_RoundTrip(t *testing.T) {
 	req := protocol.SpawnRequest{
 		Name:               "afk-impl",
