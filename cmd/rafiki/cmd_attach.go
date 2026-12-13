@@ -43,8 +43,9 @@ resubscribing.
 ⏎ sends: it joins the agent's running turn if it has one. ⌥⏎ queues the same
 text as the next turn instead, ⇧⏎ (or ^J) inserts a newline, esc (or ^X) aborts
 the turn. ⌥⏎ needs a terminal that sends Option as Meta (iTerm2: Profiles > Keys
-> "Left Option key: Esc+"; Terminal.app: "Use Option as Meta key"); without that
-it arrives as a bare ⏎ and sends. ⌃⏎ also queues where the terminal reports it.
+> "Left Option key: Esc+"; Terminal.app: "Use Option as Meta key") or speaks the
+Kitty keyboard protocol; without either it arrives as a bare ⏎ and sends. ⌃⏎
+queues too, on a terminal that speaks that protocol (or xterm's modifyOtherKeys).
 ^O cycles the level of detail (tool arguments and thinking in full, then injected
 messages in full), ^T cycles the timing shown (periodic dividers and turn
 durations, a time on every message, none), ^L repaints the screen.

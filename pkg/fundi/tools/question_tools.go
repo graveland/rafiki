@@ -109,10 +109,11 @@ const (
 		"new_group to start a round of related questions and group_id for the rest of the " +
 		"round. The answer arrives later as a question event in your inbox; do not wait in a loop."
 
-	questionUpdateDescription = "Revise an open question you asked: rewrite the body or " +
-		"options, change the recommendation. expect_rev is the rev you last saw; a mismatch " +
-		"is refused. Every edit bumps rev, and an answer the operator began on the old rev is " +
-		"refused, so they reread."
+	questionUpdateDescription = "Revise an open question you asked: rewrite the title, body " +
+		"or options, change the recommendation. An update rewrites the question whole, so " +
+		"send every field it should have: options, recommended and reason are cleared when " +
+		"omitted. expect_rev is the rev you last saw; a mismatch is refused. Every edit bumps " +
+		"rev, and an answer the operator began on the old rev is refused, so they reread."
 
 	questionWithdrawDescription = "Close an open question you asked without an answer, " +
 		"because it no longer matters. To change a question, update it instead."
@@ -666,12 +667,22 @@ func renderQuestion(v QuestionView) string {
 	events := append([]QuestionEvent(nil), v.Events...)
 	sort.SliceStable(events, func(i, j int) bool { return events[i].Seq < events[j].Seq })
 	for _, e := range events {
-		fmt.Fprintf(&b, "  %d %s %s rev %d %s\n", e.Seq, e.AuthorKind, e.Kind, e.Rev, eventTime(e))
+		fmt.Fprintf(&b, "  %d %s %s %s rev %d %s\n", e.Seq, e.AuthorKind, eventAuthor(e), e.Kind, e.Rev, eventTime(e))
 		if e.Text != "" {
 			writeIndented(&b, e.Text, "    ")
 		}
 	}
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// eventAuthor renders an event's author (a user id for the operator, a child id
+// for the asker), or a dash when the record carries none, so a thread line
+// keeps its shape.
+func eventAuthor(e QuestionEvent) string {
+	if e.Author == "" {
+		return "-"
+	}
+	return e.Author
 }
 
 // eventTime renders an event's time, or a dash when the record carries none.

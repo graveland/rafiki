@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"charm.land/bubbles/v2/key"
+	"charm.land/bubbles/v2/textarea"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -78,18 +79,41 @@ func TestDefaultKeyMapBindsWhatTheFooterClaims(t *testing.T) {
 	}
 }
 
-// TestKeysLeaveCtrlQUnbound pins that nothing in the keymap claims ctrl+q.
-// Queue moved to ⌥⏎ so the questions overlay can take the mnemonic chord; a
-// leftover binding would swallow the key before the overlay sees it (a global)
-// or make it a key you cannot type in the prompt (an input-pane binding).
+// TestKeysLeaveCtrlQUnbound pins that no keymap the cockpit reads claims
+// ctrl+q. Queue moved to ⌥⏎ so the questions overlay can take the mnemonic
+// chord; a leftover binding would swallow the key before the overlay sees it (a
+// cockpit global) or make it a key you cannot type in the prompt (the input
+// textarea's own keymap).
+//
+// It walks every surface a keystroke can be claimed by before the overlay: the
+// cockpit keymap, the live input textarea's keymap (so a per-mode override is
+// caught too) and bubbles' default textarea keymap, which every other textarea
+// in this package installs. A future mode that grows its own binding struct is
+// not covered, so add it to this walk with the mode.
 func TestKeysLeaveCtrlQUnbound(t *testing.T) {
+	c := newTestCockpit("c_a")
+	for _, surface := range []struct {
+		name string
+		v    reflect.Value
+	}{
+		{"cockpit keymap", reflect.ValueOf(defaultKeyMap())},
+		{"input textarea keymap", reflect.ValueOf(c.ta.KeyMap)},
+		{"default textarea keymap", reflect.ValueOf(textarea.DefaultKeyMap())},
+	} {
+		assertNoCtrlQ(t, surface.name, surface.v)
+	}
+}
+
+// assertNoCtrlQ walks every key.Binding field of a keymap struct and fails if
+// any of them claims ctrl+q.
+func assertNoCtrlQ(t *testing.T, surface string, v reflect.Value) {
+	t.Helper()
 	ck := assert.NewCollecting(t)
-	v := reflect.ValueOf(defaultKeyMap())
 	for i := 0; i < v.NumField(); i++ {
 		b, ok := v.Field(i).Interface().(key.Binding)
-		ck.Require().True(ok, "%s is not a key.Binding", v.Type().Field(i).Name)
+		ck.Require().True(ok, "%s: %s is not a key.Binding", surface, v.Type().Field(i).Name)
 		for _, s := range b.Keys() {
-			ck.NotEq("ctrl+q", s, "%s claims ctrl+q", v.Type().Field(i).Name)
+			ck.NotEq("ctrl+q", s, "%s: %s claims ctrl+q", surface, v.Type().Field(i).Name)
 		}
 	}
 }

@@ -4747,7 +4747,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.ClipboardPaste, "Paste from the system clipboard, including images. Pasting a file path attaches the image."},
 		entry{k.ClearInput, "Clear the line the cursor is on. On an empty line, remove the line above, so repeating it unrolls the input."},
 		entry{k.ClearAll, "Clear the whole input, pasted blocks and attachments included."},
-		entry{k.Queue, "Queue: run this as the next turn, once the current one ends, instead of joining it. Against an idle agent it is the same as ⏎. ⌃⏎ needs Kitty support; ⌥⏎ needs Option as Meta, else it is ⏎ and sends."},
+		entry{k.Queue, "Queue: run this as the next turn, once the current one ends, instead of joining it. Against an idle agent it is the same as ⏎. ⌥⏎ needs Option as Meta or Kitty, else ⏎ and sends; ⌃⏎ needs Kitty."},
 		entry{k.Abort, "Stop the turn in progress. The agent stays alive (^X also works)."},
 	)
 	right = append(right, group("agents  (the rail: ⇥ to enter)",

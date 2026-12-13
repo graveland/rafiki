@@ -319,18 +319,18 @@ func TestQuestionGetRendersTheRecordAndThreadInSeqOrder(t *testing.T) {
 		"body:",
 		"It fails on the first create.",
 		"thread:",
-		"  1 asker create rev 1 2026-12-12T10:00:00Z",
+		"  1 asker c_1 create rev 1 2026-12-12T10:00:00Z",
 		"    the question",
-		"  2 asker reply rev 1 2026-12-12T11:00:00Z",
+		"  2 asker c_1 reply rev 1 2026-12-12T11:00:00Z",
 		"    more detail",
-		"  3 operator answer rev 2 2026-12-12T12:00:00Z",
+		"  3 operator u_1 answer rev 2 2026-12-12T12:00:00Z",
 	} {
 		c.StrContains(out, want, "question_get output is missing a field:\n")
 	}
 	// The thread is rendered in seq order, not in the daemon's slice order.
-	i1 := strings.Index(out, "  1 asker create")
-	i2 := strings.Index(out, "  2 asker reply")
-	i3 := strings.Index(out, "  3 operator answer")
+	i1 := strings.Index(out, "  1 asker c_1 create")
+	i2 := strings.Index(out, "  2 asker c_1 reply")
+	i3 := strings.Index(out, "  3 operator u_1 answer")
 	c.True(i1 >= 0 && i1 < i2 && i2 < i3, "thread out of seq order:\n%s", out)
 }
 

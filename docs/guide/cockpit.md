@@ -95,7 +95,7 @@ Two focus targets — the input box and the agent rail — toggled with `⇥`.
 | Key | Does |
 |---|---|
 | `⏎` | Send. Against an agent that is mid-turn the message joins the running turn; otherwise it starts one |
-| `⌥⏎` | Queue: run this as the next turn once the current one ends, instead of joining it. Needs a terminal that sends Option as Meta (iTerm2: Profiles > Keys > "Left Option key: Esc+"; Terminal.app: "Use Option as Meta key"); otherwise it arrives as a bare `⏎` and sends. `⌃⏎` also queues where the terminal reports it (Kitty keyboard protocol) |
+| `⌥⏎` | Queue: run this as the next turn once the current one ends, instead of joining it. Needs a terminal that sends Option as Meta (iTerm2: Profiles > Keys > "Left Option key: Esc+"; Terminal.app: "Use Option as Meta key") or speaks the Kitty keyboard protocol; otherwise it arrives as a bare `⏎` and sends. `⌃⏎` also queues, on a terminal that speaks that protocol (or xterm's `modifyOtherKeys`) |
 | `⇧⏎` / `^J` | Insert a newline (`⇧⏎` needs a Kitty-keyboard-protocol terminal — Ghostty, Kitty, WezTerm, recent iTerm2/Alacritty; `^J` works everywhere) |
 | paste | Over six lines or 800 characters folds to `[pasted #1: 40 lines]`; paste again to insert in full |
 | `^U` | Kill the cursor's line; on an empty line, remove the line above, so repeating it unrolls the input |
@@ -108,11 +108,11 @@ The key picks the mode; nothing is inferred from agent state. `⏎` sends a
 run it as the next turn when none is (`fundi.HandleSteerWithAttachments`). That
 is what makes `⏎` mean "send, or steer if busy" with no window in which a stale
 status can turn it into a queued message instead. `⌥⏎` sends a `PROMPT`, which
-is queueing and nothing else. Neither queue key is portable: `⌥⏎` queues only
-where the terminal sends Option as Meta (otherwise it is a bare `⏎` and sends),
-and `⌃⏎` needs the Kitty keyboard protocol. That is accepted because the
-distinction only exists for a fundi child mid-turn, and `^Q` is left free for
-the questions overlay.
+is queueing and nothing else. Neither queue key is portable: `⌥⏎` queues where
+the terminal sends Option as Meta or speaks the Kitty keyboard protocol
+(otherwise it is a bare `⏎` and sends), and `⌃⏎` needs that protocol. That is
+accepted because the distinction only exists for a fundi child mid-turn, and
+`^Q` is left free for the questions overlay.
 
 The distinction is real for a **fundi** child mid-turn, and only there. A
 `claude` child's prompt and steer both encode to the same stdin user message

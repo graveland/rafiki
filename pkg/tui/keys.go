@@ -179,19 +179,21 @@ func defaultKeyMap() keyMap {
 		// (ClaudeProvider.EncodeOutbound), so the distinction only exists for
 		// a fundi child mid-turn.
 		//
-		// A terminal sends ⌥⏎ as ESC CR, which decodes as alt+enter only when
-		// it sends Option as Meta: iTerm2 does it with Profiles > Keys >
+		// A terminal sends ⌥⏎ as ESC CR, which decodes as alt+enter when it
+		// sends Option as Meta: iTerm2 does it with Profiles > Keys >
 		// "Left Option key: Esc+", Terminal.app with "Use Option as Meta
 		// key". Where Option is composed instead, ⌥⏎ arrives as a bare CR,
-		// which is ⏎, and it SENDS.
+		// which is ⏎, and it SENDS -- unless the terminal speaks the Kitty
+		// keyboard protocol, which reports the alt modifier on ⏎ whatever the
+		// Option setting is.
 		//
 		// ⌃⏎ is the return-key spelling, and it is an ALIAS for the same
 		// reason ⇧⏎ is only half a binding: a terminal must speak the Kitty
 		// keyboard protocol (or xterm's modifyOtherKeys) before ⌃⏎ is
 		// reportable at all, and where it is not, ⌃⏎ arrives as a bare CR
-		// (SENDS) or an LF (which decodes as ^J, i.e. NEWLINE). Neither key is
-		// portable, and that is accepted: Queue differs from ⏎ only for a
-		// fundi child mid-turn.
+		// (SENDS) or an LF (which decodes as ^J, i.e. NEWLINE). Either key
+		// queues where its terminal reports it; neither is portable, and that
+		// is accepted: Queue differs from ⏎ only for a fundi child mid-turn.
 		//
 		// ^Q is deliberately unbound here. It is the questions key.
 		Queue: key.NewBinding(key.WithKeys("alt+enter", "ctrl+enter"), key.WithHelp("⌥⏎", "queue")),

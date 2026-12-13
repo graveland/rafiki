@@ -563,9 +563,10 @@ func decodeKey(t *testing.T, raw string) tea.KeyPressMsg {
 }
 
 // TestQueueKeyFromRawTerminalBytes pins the queue key at the byte level, the
-// way a terminal sends it. ⌥⏎ is ESC CR, and it queues only where Option is
-// sent as Meta; a terminal that composes Option sends a bare CR, which is ⏎
-// and SENDS. ^Q queues nothing any more.
+// way a terminal sends it. Where Option is sent as Meta, ⌥⏎ arrives as ESC CR
+// and queues; a terminal that composes Option sends a bare CR, which is ⏎ and
+// SENDS. A Kitty-protocol terminal reports ⌥⏎ with the Alt modifier in its own
+// encoding, so ESC CR is not the only way it queues. ^Q queues nothing any more.
 func TestQueueKeyFromRawTerminalBytes(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	sendRaw := func(raw string) *rafikiv1.SendRequest {
