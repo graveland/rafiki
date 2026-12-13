@@ -194,8 +194,10 @@ const (
 	questionGroup
 )
 
+// String is the verb the operator reads in a failure line, not the RPC name:
+// the withdrawal is the operator's DISMISS, so a failed one says so.
 func (a questionAction) String() string {
-	return [...]string{"reply", "answer", "withdraw", "group"}[a]
+	return [...]string{"reply", "answer", "dismiss", "group"}[a]
 }
 
 // questionsStep is whether an input owns the keys. Typing owns every key
@@ -722,7 +724,14 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 				if frozen != nil {
 					rev = frozen.rev
 				}
-				o.notice = fmt.Sprintf("question changed (rev %d → %d)", rev, q.GetRev())
+				// The refusal can beat the watch update, leaving the shown and
+				// the current revision the same: naming them twice would read
+				// as a change that never happened.
+				if rev == q.GetRev() {
+					o.notice = "question changed"
+				} else {
+					o.notice = fmt.Sprintf("question changed (rev %d → %d)", rev, q.GetRev())
+				}
 			} else {
 				o.notice = "question changed"
 			}
@@ -1497,7 +1506,13 @@ func (o *questionsOverlay) questionView(width, height int) string {
 	if q.GetAskerClosed() {
 		meta += " · asker closed"
 	}
-	rows = append(rows, clip(styleMeta.Render(sanitizeControlChars(meta)), max(1, width)), "")
+	rows = append(rows, clip(styleMeta.Render(sanitizeControlChars(meta)), max(1, width)))
+	if q.GetTurn() == "asker" {
+		// The answer form below stays usable: an answer is accepted on either
+		// turn, and the line only says who the ball is with.
+		rows = append(rows, clip(styleMeta.Render("waiting on agent"), max(1, width)))
+	}
+	rows = append(rows, "")
 	rows = append(rows, proseLines(q.GetBody(), width)...)
 	rows = append(rows, "")
 	for i, opt := range opts {
@@ -1582,7 +1597,9 @@ func conversationLine(q *rafikiv1.Question, e *rafikiv1.QuestionEvent) string {
 		}
 		return "agent › " + text
 	case "edit":
-		return fmt.Sprintf("· agent updated the question (rev %d)", e.GetRev())
+		// The edit event records the revision it REPLACED (pkg/questionsdb/write.go
+		// stores expectRev), so the revision the edit produced is one higher.
+		return fmt.Sprintf("· agent updated the question (rev %d)", e.GetRev()+1)
 	case "withdraw":
 		if e.GetAuthorKind() == "operator" {
 			return "· you dismissed the question"
@@ -1631,12 +1648,14 @@ func (c *Cockpit) questionsFooter() []string {
 	if o.busy {
 		lines = append(lines, styleMeta.Render("Working…"))
 	}
+	// The screen decides the help line, not the source: the question view can be
+	// reached from the answered history too, and there it still answers.
 	switch {
 	case o.step == questionsTyping:
-	case o.showHistory:
-		lines = append(lines, "j/k move  ⏎ open  h open questions  esc close")
 	case o.mode == questionsModeQuestion:
 		lines = append(lines, "↑/↓ choose  ⏎ answer  c comment  0 other  r/⇧⏎ reply  1-9 answer  D dismiss  esc back")
+	case o.showHistory:
+		lines = append(lines, "j/k move  ⏎ open  h open questions  esc close")
 	default:
 		lines = append(lines, "j/k move  ⏎ open  1-9 answer  0 other  A accept round  h history  esc close")
 	}

@@ -83,6 +83,7 @@ type questionsTestClient struct {
 	answered    [][]*rafikiv1.Question
 	answerErr   error
 	groupErr    error
+	withdrawErr error
 	// reply, when set, is the record ReplyQuestion answers with.
 	reply *rafikiv1.Question
 }
@@ -135,6 +136,9 @@ func (f *questionsTestClient) WithdrawQuestion(_ context.Context, req *connect.R
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.withdrawals = append(f.withdrawals, req.Msg)
+	if f.withdrawErr != nil {
+		return nil, f.withdrawErr
+	}
 	return connect.NewResponse(&rafikiv1.WithdrawQuestionResponse{}), nil
 }
 
@@ -485,6 +489,32 @@ func TestQuestionDismissSendsWithdrawWithoutConfirm(t *testing.T) {
 	ck.Eq(questionsModeList, c.questions.mode, "the dismissed question leaves the view")
 }
 
+// A failed withdrawal is reported with the operator's verb, not the RPC's: the
+// wire keeps WithdrawQuestion, the message says dismiss.
+func TestQuestionWithdrawFailureSaysDismiss(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	down := connect.NewError(connect.CodeInternal, errors.New("store is down"))
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	client := &questionsTestClient{withdrawErr: down}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, 'D'))
+	ck.Require().Len(client.withdrawals, 1, "the dismissal was sent")
+	ck.StrContains(c.questions.notice, "dismiss failed", "the failure names the operator's verb")
+	ck.NotStrContains(c.questions.notice, "withdraw", "and never the RPC's")
+
+	// The overlay can close while the call is in flight; the failure then goes
+	// to the status line, with the same verb.
+	c2 := questionsOverlayCockpit(t, questionRowFor("q_02", "work", 1, 1))
+	c2.client = &questionsTestClient{withdrawErr: down}
+	openQuestionView(t, c2)
+	send := questionsKey(c2, 'D')
+	c2.closeQuestions()
+	runQuestionsCmd(c2, send)
+	ck.StrContains(c2.notice, "dismiss failed", "the status line names it too")
+}
+
 // ── frozen revisions ─────────────────────────────────────────────────────────
 
 // A watch change arriving after an input opened must not move the rev the
@@ -559,6 +589,23 @@ func TestQuestionStaleRefusalKeepsTheCursorCommentOtherAndReply(t *testing.T) {
 	runQuestionsCmd(c, questionsKey(c, 'c'))
 	ck.Eq("why not", c.questions.input.Value(), "the comment comes back")
 	ck.Len(client.answers, 1, "nothing was retried behind the operator's back")
+}
+
+// A refusal can beat the watch update, leaving the shown and the current
+// revision the same: the notice then says the question changed without naming a
+// change that has not been seen.
+func TestQuestionStaleNoticeOmitsEqualRevisions(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 2, 1))
+	client := &questionsTestClient{answerErr: connect.NewError(connect.CodeFailedPrecondition, errors.New("question changed"))}
+	c.client = client
+	openQuestionView(t, c)
+
+	runQuestionsCmd(c, questionsKey(c, '0'))
+	questionsType(c, "my own answer")
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.answers, 1, "one attempt")
+	ck.Eq("question changed", c.questions.notice, "no revisions are named when they are the same")
 }
 
 // A reply's response is a record the client asked for, and a watch change that
@@ -713,6 +760,31 @@ func TestQuestionViewShowsTheRecordAndItsThread(t *testing.T) {
 		"the thread is in seq order, whatever order it arrived in")
 }
 
+// A question that is the asker's move says so in the question view, and the
+// answer form stays usable: an answer is accepted on either turn.
+func TestQuestionViewShowsTheAskerTurnHint(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Turn = "asker"
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "drop it"}}
+	})
+	c := questionsOverlayCockpit(t, q)
+	client := &questionsTestClient{}
+	c.client = client
+	openQuestionView(t, c)
+
+	ck.StrContains(ansi.Strip(c.View().Content), "waiting on agent", "the question view says who the ball is with")
+
+	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
+	ck.Require().Len(client.answers, 1, "the answer form is still usable on the asker's turn")
+	ck.Eq("a", client.answers[0].GetKey())
+
+	// The operator's own turn is not waiting on anyone.
+	c2 := questionsOverlayCockpit(t, questionRowFor("q_02", "work", 1, 1))
+	openQuestionView(t, c2)
+	ck.NotStrContains(ansi.Strip(c2.View().Content), "waiting on agent", "an operator-turn question shows no hint")
+}
+
 // Each event kind renders as the conversation line the design names.
 func TestQuestionConversationRendersEachEventKind(t *testing.T) {
 	ck := assert.NewCollecting(t)
@@ -736,13 +808,25 @@ func TestQuestionConversationRendersEachEventKind(t *testing.T) {
 		"agent › asked (rev 1)",
 		"you › first note",
 		"agent › second note",
-		"· agent updated the question (rev 2)",
+		"· agent updated the question (rev 3)",
 		"· agent withdrew the question",
 		"· you dismissed the question",
 		"· answered: done",
 	} {
 		ck.StrContains(screen, want)
 	}
+}
+
+// The edit event stores the revision it REPLACED (pkg/questionsdb/write.go
+// records expectRev), so the thread names the revision the edit produced, the
+// same number the web and the app show.
+func TestQuestionEditLineNamesTheRevisionTheEditProduced(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	q := questionRowFor("q_01", "work", 3, 1)
+	ck.Eq("· agent updated the question (rev 3)", conversationLine(q, &rafikiv1.QuestionEvent{Kind: "edit", AuthorKind: "asker", Rev: 2}),
+		"the stored revision is the one replaced, so the line names the next one")
+	ck.Eq("· agent updated the question (rev 2)", conversationLine(q, &rafikiv1.QuestionEvent{Kind: "edit", AuthorKind: "asker", Rev: 1}),
+		"and the same for the first edit")
 }
 
 // ── free text and refusals the clients own ───────────────────────────────────
@@ -951,6 +1035,28 @@ func TestQuestionHistoryTogglesAndPages(t *testing.T) {
 	runQuestionsCmd(c, questionsKey(c, 'h'))
 	ck.False(c.questions.showHistory, "h toggles back")
 	ck.StrContains(ansi.Strip(c.View().Content), "title of q_01", "the open view is back")
+}
+
+// The question view is reachable from the answered history, and there it is
+// still the question view: it carries its own help line, not the history's.
+func TestQuestionHistoryKeepsTheQuestionViewHelpLine(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t)
+	client := &questionsTestClient{}
+	client.answered = [][]*rafikiv1.Question{
+		{questionRowFor("q_10", "work", 1, 1, func(q *rafikiv1.Question) { q.State = "answered" })},
+	}
+	c.client = client
+
+	runQuestionsCmd(c, questionsKey(c, 'h'))
+	ck.Require().True(c.questions.showHistory, "the history is up")
+	ck.StrContains(ansi.Strip(c.View().Content), "h open questions", "the history list keeps the history help line")
+
+	openQuestionView(t, c)
+	ck.Eq(questionsModeQuestion, c.questions.mode, "a history row opens in the question view")
+	screen := ansi.Strip(c.View().Content)
+	ck.StrContains(screen, "D dismiss", "the question view's own help line")
+	ck.NotStrContains(screen, "h open questions", "not the history's")
 }
 
 // ── the feed's lifetime ──────────────────────────────────────────────────────
