@@ -336,10 +336,15 @@ func materializedQuestionToolsFromSession(t *testing.T, sess *mcp.ClientSession)
 
 // TestQuestionBindingReChecksEligibilityOnEveryCall pins design §4's per-call
 // rule on the tool face: asking-capable is evaluated from ONE CURRENT snapshot
-// of the child row on every call, so a child that stops being eligible after its
+// of the child row on EVERY call, so a child that stops being eligible after its
 // binding was built is refused at the next call, not left holding a capability
 // it was granted at spawn. A fundi runtime can outlive a lot; this is what keeps
 // the rule from freezing at spawn time.
+//
+// Every one of the six methods is driven against every ineligibility shape: the
+// guard lives in caller(), which each method calls, so a method that resolved a
+// caller once (or skipped the call) would keep working here while the other five
+// refused, and that is exactly what this test exists to catch.
 func TestQuestionBindingReChecksEligibilityOnEveryCall(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -352,28 +357,59 @@ func TestQuestionBindingReChecksEligibilityOnEveryCall(t *testing.T) {
 		{"loses its owner", func(s *childstore.Session) { s.OwnerUserID = "" }},
 		{"is tombstoned as native", func(s *childstore.Session) { s.Native = true }},
 	}
+	// One call per binding method, so the loop below covers the whole surface.
+	calls := []struct {
+		name string
+		call func(tools.QuestionService) error
+	}{
+		{"Create", func(svc tools.QuestionService) error {
+			_, err := svc.Create(context.Background(), tools.QuestionCreate{Title: "t", Body: "b"})
+			return err
+		}},
+		{"Update", func(svc tools.QuestionService) error {
+			_, err := svc.Update(context.Background(), "q_1", 2, tools.QuestionCreate{Title: "t", Body: "b"})
+			return err
+		}},
+		{"Withdraw", func(svc tools.QuestionService) error {
+			_, err := svc.Withdraw(context.Background(), "q_1", 2)
+			return err
+		}},
+		{"Reply", func(svc tools.QuestionService) error {
+			_, err := svc.Reply(context.Background(), "q_1", 2, "one more detail")
+			return err
+		}},
+		{"List", func(svc tools.QuestionService) error {
+			_, err := svc.List(context.Background(), tools.QuestionFilter{})
+			return err
+		}},
+		{"Get", func(svc tools.QuestionService) error {
+			_, err := svc.Get(context.Background(), "q_1")
+			return err
+		}},
+	}
+
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ck := assert.NewAborting(t)
-			c := questionCallerFixture(t)
-			store := &fakeQuestionStore{question: questions.Question{ID: "q_1", AskedBy: "c_fundi"}}
-			c.questionStore = store
-			// The binding is built while the child IS asking-capable.
-			svc := c.questionServiceForChild("c_fundi")
-			ck.NotNil(svc, "the fixture child is asking-capable at binding time")
-			if _, err := svc.Create(context.Background(), tools.QuestionCreate{Title: "t", Body: "b"}); err != nil {
-				t.Fatalf("Create before the change: %v", err)
+			for _, call := range calls {
+				t.Run(call.name, func(t *testing.T) {
+					ck := assert.NewAborting(t)
+					c := questionCallerFixture(t)
+					store := &fakeQuestionStore{question: questions.Question{ID: "q_1", AskedBy: "c_fundi"}}
+					c.questionStore = store
+					// The binding is built while the child IS asking-capable.
+					svc := c.questionServiceForChild("c_fundi")
+					ck.NotNil(svc, "the fixture child is asking-capable at binding time")
+					ck.Require().NoError(call.call(svc), "%s before the change", call.name)
+
+					reached := len(store.called())
+					ck.Require().NoError(c.st.Update("c_fundi", tc.mutate), "mutate the row")
+
+					err := call.call(svc)
+					ck.Require().Error(err, "%s must be refused once the child stopped being asking-capable", call.name)
+					ck.Eq("questions are for top-level agents with an owner", err.Error())
+					ck.Eq(reached, len(store.called()), "a refused %s reaches no store, got %v", call.name, store.called())
+				})
 			}
-
-			reached := len(store.called())
-			ck.Require().NoError(c.st.Update("c_fundi", tc.mutate), "mutate the row")
-
-			_, err := svc.Create(context.Background(), tools.QuestionCreate{Title: "t", Body: "b"})
-			ck.Require().Error(err, "a child that stopped being asking-capable must be refused")
-			ck.Eq("questions are for top-level agents with an owner", err.Error())
-			_, err = svc.Get(context.Background(), "q_1")
-			ck.Require().Error(err, "a read is re-checked too, not only a write")
-			ck.Eq(reached, len(store.called()), "a refused call reaches no store, got %v", store.called())
 		})
 	}
 }

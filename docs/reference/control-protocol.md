@@ -4895,23 +4895,22 @@ the same per-caller declines; `pymodule_start` is one of them, which a fundi
 child with a spawner materializes from its own registry) plus three face-local
 ones (`pymodule_list`, `pymodule_run`, and the face's own `pymodule_start`
 wrapper over that registry blueprint) that fundi never sees, all assembled in
-`mcpBlueprints`; descriptions
-are reworded on this surface for a caller that is not a fundi child
-(`mcpToolDescriptions`). The exact inventory per caller shape is an EXACT-SET
-assertion in `test/integration` (`mcpToolNames` for a user credential,
-`mcpChildToolNames` for a top-level child, `mcpParentedChildToolNames` for a
-parented one), so a tool added or newly declined anywhere fails that test rather
-than silently drifting from this paragraph. The four pymodule tools decline
-together when the daemon has no executor pool (`claudeExecutorRouted`);
-`pymodule_run` and `pymodule_start` decline further unless the caller is a child with a live
-executor binding (the pymodule family's delegate verbs — run one of the
-caller's modules, start a saved script as a managed child — appear exactly
-where the caller demonstrably operates in the executor world that hosts
-them; the interactive human has `rafiki create` and `rafiki py`). The four
-preset tools decline together when the daemon has no database — no preset
-store, so nothing to read or write. A tool failure
-is `CallToolResult.IsError = true` carrying the diagnostic — never a JSON-RPC
-transport error, and never a successful result carrying the text.
+`mcpBlueprints`; descriptions are reworded on this surface for a caller that
+is not a fundi child (`mcpToolDescriptions`). The exact inventory per caller
+shape is an EXACT-SET assertion in `test/integration` (`mcpToolNames` for a user
+credential, `mcpChildToolNames` for a top-level child,
+`mcpParentedChildToolNames` for a parented one), so a tool added or newly
+declined anywhere fails that test rather than silently drifting from this
+paragraph. The four pymodule tools decline together when the daemon has no
+executor pool (`claudeExecutorRouted`); `pymodule_run` and `pymodule_start`
+decline further unless the caller is a child with a live executor binding (the
+pymodule family's delegate verbs, which run one of the caller's modules or start
+a saved script as a managed child, appear exactly where the caller demonstrably
+operates in the executor world that hosts them; the interactive human has
+`rafiki create` and `rafiki py`). The four preset tools decline together when
+the daemon has no database: no preset store, so nothing to read or write. A
+tool failure is `CallToolResult.IsError = true` carrying the diagnostic, never a
+JSON-RPC transport error and never a successful result carrying the text.
 
 | Tool | Purpose |
 |---|---|
