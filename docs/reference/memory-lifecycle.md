@@ -123,7 +123,10 @@ A database-backed daemon can queue a lifecycle notice for an open, same-owner
 close, or a transient local auto-resume failure. A local failure does not mark
 the child terminal or change its retry eligibility. The daemon records one
 uncertainty, one separate wrapper-exit observation, and one uncertain close per
-remote host launch. Boot ignores historical exited rows without unfinished
+remote host launch. The uncertain close notice is sent only for a closed child
+that still holds unfinished assignments, by the exited-assignment sweep;
+closing a child that holds none, singly or with `rafiki close` on every exited
+child, queues nothing. Boot ignores historical exited rows without unfinished
 assignments unless they have an unresolved launch intent.
 
 The ordinary exit settlement is separate: the parent gets the observed outcome

@@ -146,41 +146,69 @@ func icon(s Status) string {
 	return "?"
 }
 
-// Render produces the text every task tool returns. The full list is echoed
-// on every call deliberately: that is what keeps handles cheap, since the
-// freshest ones are always in the most recent tool result and the model
-// never carries them across turns.
+// Render produces the text task_list returns: every row of the ledger in
+// tree order, then the ledger's status counts.
 func Render(all []Task, includeDropped bool) string {
 	var sb strings.Builder
-	counts := map[Status]int{}
 	shown := 0
 	for _, t := range all {
-		counts[t.Status]++
-		if t.Status == StatusDropped && !includeDropped {
-			continue
+		if t.Status != StatusDropped || includeDropped {
+			shown++
 		}
-		shown++
 	}
 	fmt.Fprintf(&sb, "%d task(s):\n", shown)
 	for _, t := range all {
 		if t.Status == StatusDropped && !includeDropped {
 			continue
 		}
-		depth := strings.Count(t.Handle, ".")
-		fmt.Fprintf(&sb, "%s%s %s %s", strings.Repeat("  ", depth), t.Handle, icon(t.Status), t.Content)
-		if t.Name != "" {
-			fmt.Fprintf(&sb, " [%s]", t.Name)
-		}
-		if t.Assignee != "" {
-			fmt.Fprintf(&sb, " [@%s]", t.Assignee)
-		}
-		if t.Status == StatusDropped && t.DropReason != "" {
-			fmt.Fprintf(&sb, " (dropped: %s)", t.DropReason)
-		}
-		sb.WriteByte('\n')
+		writeRow(&sb, t, strings.Count(t.Handle, "."))
 	}
-	fmt.Fprintf(&sb, "[%d pending, %d in_progress, %d blocked, %d completed, %d failed, %d orphaned, %d dropped]",
-		counts[StatusPending], counts[StatusInProgress], counts[StatusBlocked],
-		counts[StatusCompleted], counts[StatusFailed], counts[StatusOrphaned], counts[StatusDropped])
+	writeCounts(&sb, "", all)
 	return sb.String()
+}
+
+// RenderChanged produces the text a task write returns: only the rows the
+// write touched, then the whole ledger's status counts. Echoing the full
+// ledger on every write costs a coordinator with hundreds of rows the whole
+// ledger per call; the touched rows carry the handles the caller needs next,
+// and task_list serves the rest. all is the ledger listed after the write,
+// so every handle shown is the current one.
+func RenderChanged(verb string, all []Task, changed func(Task) bool) string {
+	var sb strings.Builder
+	var rows []Task
+	for _, t := range all {
+		if changed(t) {
+			rows = append(rows, t)
+		}
+	}
+	fmt.Fprintf(&sb, "%s %d task(s):\n", verb, len(rows))
+	for _, t := range rows {
+		writeRow(&sb, t, 0)
+	}
+	writeCounts(&sb, "ledger: ", all)
+	return sb.String()
+}
+
+func writeRow(sb *strings.Builder, t Task, depth int) {
+	fmt.Fprintf(sb, "%s%s %s %s", strings.Repeat("  ", depth), t.Handle, icon(t.Status), t.Content)
+	if t.Name != "" {
+		fmt.Fprintf(sb, " [%s]", t.Name)
+	}
+	if t.Assignee != "" {
+		fmt.Fprintf(sb, " [@%s]", t.Assignee)
+	}
+	if t.Status == StatusDropped && t.DropReason != "" {
+		fmt.Fprintf(sb, " (dropped: %s)", t.DropReason)
+	}
+	sb.WriteByte('\n')
+}
+
+func writeCounts(sb *strings.Builder, label string, all []Task) {
+	counts := map[Status]int{}
+	for _, t := range all {
+		counts[t.Status]++
+	}
+	fmt.Fprintf(sb, "[%s%d pending, %d in_progress, %d blocked, %d completed, %d failed, %d orphaned, %d dropped]",
+		label, counts[StatusPending], counts[StatusInProgress], counts[StatusBlocked],
+		counts[StatusCompleted], counts[StatusFailed], counts[StatusOrphaned], counts[StatusDropped])
 }

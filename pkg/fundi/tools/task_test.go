@@ -30,23 +30,42 @@ func TestTaskAddReturnsHandles(t *testing.T) {
 		`{"items":[{"content":"one","active_form":"doing one"},{"content":"two","active_form":"doing two"}]}`))
 	out := outRes.Text
 	c.NoError(err, "task_add")
-	c.False(!strings.Contains(out, "1 ") || !strings.Contains(out, "2 "), "result must echo handles; got:\n%s", out)
-	c.False(!strings.Contains(out, "one") || !strings.Contains(out, "two"), "result must echo the full list; got:\n%s", out)
+	c.False(!strings.Contains(out, "1 ☐ one") || !strings.Contains(out, "2 ☐ two"), "result must echo handles; got:\n%s", out)
 }
 
-func TestTaskUpdateTouchesOnlyNamedRows(t *testing.T) {
+// A write returns the rows it touched and the ledger's counts, never the
+// rest of the ledger: a coordinator's ledger runs to hundreds of rows.
+func TestTaskWritesReturnOnlyTouchedRows(t *testing.T) {
 	c := assert.NewCollecting(t)
 	reg, ctx := newTaskTools(t)
 	if _, err := reg.Execute(ctx, "task_add", json.RawMessage(
-		`{"items":[{"content":"one"},{"content":"two"}]}`)); err != nil {
+		`{"items":[{"content":"one"},{"content":"two"},{"content":"three"}]}`)); err != nil {
 		t.Fatal(err)
 	}
-	outRes, err := reg.Execute(ctx, "task_update", json.RawMessage(
-		`{"changes":[{"handle":"1","status":"completed"}]}`))
-	out := outRes.Text
+
+	addRes, err := reg.Execute(ctx, "task_add", json.RawMessage(`{"parent":"2","items":[{"content":"child"}]}`))
+	c.Require().NoError(err, "task_add")
+	c.StrContains(addRes.Text, "added 1 task(s):\n2.1 ☐ child\n", "added row with its full handle")
+	c.NotStrContains(addRes.Text, "one", "untouched rows must not be echoed")
+	c.StrContains(addRes.Text, "[ledger: 4 pending,", "ledger counts")
+
+	upRes, err := reg.Execute(ctx, "task_update", json.RawMessage(
+		`{"changes":[{"handle":"1","status":"completed"},{"handle":"3","name":"third"}]}`))
 	c.Require().NoError(err, "task_update")
-	c.StrContains(out, "☑ one", "task 1 should be completed; got:\n")
-	c.StrContains(out, "☐ two", "task 2 must be untouched; got:\n")
+	c.StrContains(upRes.Text, "updated 2 task(s):\n1 ☑ one\n3 ☐ three [third]\n", "named rows")
+	c.NotStrContains(upRes.Text, "two", "untouched rows must not be echoed")
+	c.StrContains(upRes.Text, "[ledger: 3 pending, 0 in_progress, 0 blocked, 1 completed,", "ledger counts")
+
+	// A rename by name is found again under the new name.
+	renRes, err := reg.Execute(ctx, "task_update", json.RawMessage(`{"changes":[{"handle":"third","name":"last"}]}`))
+	c.Require().NoError(err, "task_update rename")
+	c.StrContains(renRes.Text, "updated 1 task(s):\n3 ☐ three [last]\n", "renamed row")
+
+	dropRes, err := reg.Execute(ctx, "task_drop", json.RawMessage(`{"handle":"2","reason":"not needed"}`))
+	c.Require().NoError(err, "task_drop")
+	c.StrContains(dropRes.Text, "dropped 2 task(s):\n2 – two (dropped: not needed)\n2.1 – child (dropped: not needed)\n", "dropped subtree")
+	c.NotStrContains(dropRes.Text, "one", "untouched rows must not be echoed")
+	c.StrContains(dropRes.Text, "2 dropped]", "ledger counts include dropped rows")
 }
 
 func TestTaskUpdateRejectsBadStatus(t *testing.T) {

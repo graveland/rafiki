@@ -352,8 +352,9 @@ func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
 			if tc.managed {
 				pending, err := inboxdb.New(pool).Pending(ctx, parentID)
 				ck.NoError(err)
-				ck.Len(pending, 1)
-				ck.StrContains(pending[0].Text, "closed without a remote stop receipt")
+				// Closing a remote child that holds no task assignment tells
+				// its parent nothing: the notice is about unreleased work.
+				ck.Len(pending, 0)
 			}
 		})
 	}

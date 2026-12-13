@@ -1090,7 +1090,8 @@ var mcpToolDescriptions = func() map[string]string {
 	return map[string]string{
 		"agent_spawn": mcpSpawnPrefix + "\n\n" + spawnText + "\n\n" + mcpNotificationNote,
 		"agent_list": mcpSurfacePrefix + "Lists agents, each with its id, name, model, " +
-			"current status, working directory and assigned task handle. A user credential " +
+			"current status, working directory and assigned task handle. Exited agents are " +
+			"hidden unless status is \"exited\" or \"all\". A user credential " +
 			"lists the agents its user owns (an admin lists every agent the daemon knows); " +
 			"a spawned agent lists its own subtree by " +
 			"default, and scope=\"owner\" adds every other agent its owner owns, marked " +

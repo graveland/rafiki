@@ -4770,9 +4770,11 @@ func (c *Controller) Close(childID string) error {
 	}
 	if c.children != nil && owns {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if childstore.IsDaraja(snap.Labels) && snap.Labels[darajaExitConfirmedLabel] != "true" {
-			c.queueDarajaNotice(childID, "", "the daemon record was closed without a remote stop receipt", true)
-		}
+		// No remote-stop notice here: Close only finalizes an already exited
+		// row, and the notice's one actionable fact is unreleased task
+		// assignments. reconcileExitedAssignments sends it for a closed child
+		// that still holds open assignments, and only then.
+
 		// A closed child's schedules go with it: tombstone every open job so a
 		// stale timer finds a closed row rather than firing for a child that no
 		// longer exists.
@@ -4984,9 +4986,7 @@ func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderTh
 	c.dropPendingResume(s.ChildID)
 	if c.children != nil && ownedRow {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		if childstore.IsDaraja(s.Labels) && s.Labels[darajaExitConfirmedLabel] != "true" {
-			c.queueDarajaNotice(s.ChildID, "", "the daemon record was closed without a remote stop receipt", true)
-		}
+		// No remote-stop notice: see the same point in Close.
 		if c.schedules != nil {
 			if err := c.schedules.CloseForChild(ctx, s.ChildID); err != nil {
 				slog.Warn("close schedules", "childId", s.ChildID, "error", err)

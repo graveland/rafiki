@@ -326,7 +326,8 @@ type AgentSpawner interface {
 const (
 	agentListDescription = "List the agents you have spawned (your subagents and " +
 		"anything they spawned in turn), with each one's id, name, model, current " +
-		"status, working directory and assigned task handle. The maintenance status means " +
+		"status, working directory and assigned task handle. Exited agents are " +
+		"hidden unless you pass status=\"exited\" or status=\"all\". The maintenance status means " +
 		"a queued /clear or /compact is running without a model turn. Pass scope=\"owner\" to " +
 		"add every other agent your owner owns. A read-only marker means you can read " +
 		"and message the agent, but agent_kill still needs an agent you spawned (or that they spawned). Use " +
@@ -345,6 +346,10 @@ const (
 	// ListChildren verb stays uncapped. The tool says how many it hid, so the
 	// model never mistakes a page for the whole set.
 	maxOwnerListRows = 50
+
+	// agentListStatusAll is the status filter that keeps exited agents in
+	// the list; no agent has this status.
+	agentListStatusAll = "all"
 )
 
 // --- agent_list ---
@@ -364,7 +369,7 @@ func (AgentListBlueprint) InputSchema() Schema {
 		},
 		{
 			Name: "status", Type: "string",
-			Description: "only agents with exactly this status",
+			Description: "only agents with exactly this status; omitted, every agent except exited ones; \"all\" includes exited agents",
 		},
 	}}
 }
@@ -410,17 +415,29 @@ func (t *agentListTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("agent_list: %w", err)
 	}
-	if params.Status != "" {
-		// A fresh slice, not an in-place filter: the spawner owns the slice it
-		// returned, and compacting it would rewrite that caller's rows.
-		kept := make([]AgentInfo, 0, len(kids))
-		for _, k := range kids {
-			if k.Status == params.Status {
-				kept = append(kept, k)
-			}
-		}
-		kids = kept
+	// The default hides exited agents: no agent tool can resume one, its
+	// outcome already reached its spawner when it settled, and a coordinator's
+	// live workers would otherwise sit behind every worker it ever finished.
+	// A fresh slice, not an in-place filter: the spawner owns the slice it
+	// returned, and compacting it would rewrite that caller's rows.
+	keep := func(k AgentInfo) bool { return k.Status == params.Status }
+	switch params.Status {
+	case "":
+		keep = func(k AgentInfo) bool { return k.Status != string(protocol.StatusExited) }
+	case agentListStatusAll:
+		keep = func(AgentInfo) bool { return true }
 	}
+	kept := make([]AgentInfo, 0, len(kids))
+	for _, k := range kids {
+		if keep(k) {
+			kept = append(kept, k)
+		}
+	}
+	exitedHidden := 0
+	if params.Status == "" {
+		exitedHidden = len(kids) - len(kept)
+	}
+	kids = kept
 	total := len(kids)
 	if total > maxOwnerListRows {
 		kids = kids[:maxOwnerListRows]
@@ -428,6 +445,9 @@ func (t *agentListTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 	text := renderAgents(kids, total)
 	if hidden := total - len(kids); hidden > 0 {
 		text += fmt.Sprintf("\n... %d more agents not shown; narrow with status=<state>\n", hidden)
+	}
+	if exitedHidden > 0 {
+		text += fmt.Sprintf("(%d exited agent(s) hidden; status=exited lists them)\n", exitedHidden)
 	}
 	return NewTextResult(text), nil
 }

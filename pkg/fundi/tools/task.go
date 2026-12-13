@@ -21,7 +21,8 @@ const (
 		"job, and to add tasks you discover along the way. Each item takes `content` " +
 		"(imperative: \"Run the tests\") and `active_form` (present continuous: " +
 		"\"Running the tests\"). Pass `parent` (a handle like \"2\") to nest new tasks " +
-		"under an existing one. Returns your full list with each task's handle. " +
+		"under an existing one. Returns the added tasks with their handles and the " +
+		"ledger's status counts; use task_list to see the rest. " +
 		"One task per meaningful unit of work - not one per tool call."
 
 	taskUpdateDescription = "Change a task's status or name, or save a decision as a resolution memory. " +
@@ -30,14 +31,16 @@ const (
 		"statuses: pending, in_progress, blocked, completed, failed. Use `blocked` and " +
 		"say what you are blocked on rather than leaving work in_progress indefinitely. " +
 		"Use `failed` when you tried and could not - not `task_drop`. " +
-		"A ledger with an exact auto-load label cannot save a resolution."
+		"A ledger with an exact auto-load label cannot save a resolution. " +
+		"Returns the tasks you named and the ledger's status counts."
 
 	taskDropDescription = "Abandon a task you are not going to do. Requires a " +
 		"`reason`, because \"decomposed wrong\", \"turned out unnecessary\" and " +
 		"\"superseded by a better approach\" are legitimate and quietly giving up is " +
 		"not - if you tried and could not, use task_update with status=failed instead. " +
 		"Dropping a task also drops its subtasks. Refuses if the task or any subtask " +
-		"is assigned to another agent."
+		"is assigned to another agent. Returns the tasks it dropped and the " +
+		"ledger's status counts."
 
 	taskListDescription = "Show your task list. With no arguments, shows your own " +
 		"child ledger. Filter by `status`, by `metadata` key=value " +
@@ -180,15 +183,40 @@ func (t *taskAddTool) Execute(ctx context.Context, input ToolInput) (ToolResult,
 			Metadata:              it.Metadata,
 		}
 	}
-	_, err = t.store.Add(ctx, ledger, params.Parent, newItems)
+	added, err := t.store.Add(ctx, ledger, params.Parent, newItems)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_add: %w", err)
 	}
-	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &ledger, IncludeDropped: false})
+	return t.renderWrite(ctx, "task_add", "added", ledger, byID(added))
+}
+
+// renderWrite lists the ledger after a write and renders the rows changed
+// selects, with their current handles, plus the ledger's counts.
+func (t taskToolBinding) renderWrite(ctx context.Context, verb, done string, ledger tasks.Ledger, changed func(tasks.Task) bool) (ToolResult, error) {
+	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &ledger, IncludeDropped: true})
 	if err != nil {
-		return ToolResult{}, fmt.Errorf("task_add: list: %w", err)
+		return ToolResult{}, fmt.Errorf("%s: list: %w", verb, err)
 	}
-	return NewTextResult(tasks.Render(all, false)), nil
+	return NewTextResult(tasks.RenderChanged(done, all, changed)), nil
+}
+
+func byID(rows []tasks.Task) func(tasks.Task) bool {
+	ids := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		ids[r.ID] = true
+	}
+	return func(t tasks.Task) bool { return ids[t.ID] }
+}
+
+// byRef selects the rows a change list named, by handle or by name. A
+// resolution-only change returns no row from the store, so the refs the
+// caller sent are the complete record of what it touched.
+func byRef(refs []string) func(tasks.Task) bool {
+	want := make(map[string]bool, len(refs))
+	for _, r := range refs {
+		want[r] = true
+	}
+	return func(t tasks.Task) bool { return want[t.Handle] || t.Name != "" && want[t.Name] }
 }
 
 // --- task_update ---
@@ -235,16 +263,17 @@ type taskUpdateTool struct {
 	recall RecallBinding
 }
 
+type taskUpdateChange struct {
+	Handle     string        `json:"handle"`
+	Status     *tasks.Status `json:"status,omitempty"`
+	Name       *string       `json:"name,omitempty"`
+	Resolution *string       `json:"resolution,omitempty"`
+}
+
 func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
-	type updateChange struct {
-		Handle     string        `json:"handle"`
-		Status     *tasks.Status `json:"status,omitempty"`
-		Name       *string       `json:"name,omitempty"`
-		Resolution *string       `json:"resolution,omitempty"`
-	}
 	var params struct {
-		Ledger  string         `json:"ledger,omitempty"`
-		Changes []updateChange `json:"changes"`
+		Ledger  string             `json:"ledger,omitempty"`
+		Changes []taskUpdateChange `json:"changes"`
 	}
 	if err := input.Unmarshal(&params); err != nil {
 		return ToolResult{}, fmt.Errorf("task_update: invalid input: %w", err)
@@ -292,11 +321,7 @@ func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		if _, err := writer.UpdateTaskResolution(ctx, ledger, changes); err != nil {
 			return ToolResult{}, fmt.Errorf("task_update: %w", err)
 		}
-		all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &ledger})
-		if err != nil {
-			return ToolResult{}, fmt.Errorf("task_update: list: %w", err)
-		}
-		return NewTextResult(tasks.Render(all, false)), nil
+		return t.renderWrite(ctx, "task_update", "updated", ledger, byRef(updatedRefs(params.Changes)))
 	}
 
 	if needsLookup {
@@ -346,11 +371,20 @@ func (t *taskUpdateTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 			return ToolResult{}, fmt.Errorf("task_update: %w", err)
 		}
 	}
-	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &ledger, IncludeDropped: false})
-	if err != nil {
-		return ToolResult{}, fmt.Errorf("task_update: list: %w", err)
+	return t.renderWrite(ctx, "task_update", "updated", ledger, byRef(updatedRefs(params.Changes)))
+}
+
+// updatedRefs names every row a change list touched. A change that renames
+// its task by the old name is found again by the new one.
+func updatedRefs(changes []taskUpdateChange) []string {
+	refs := make([]string, 0, len(changes))
+	for _, ch := range changes {
+		refs = append(refs, ch.Handle)
+		if ch.Name != nil && *ch.Name != "" {
+			refs = append(refs, *ch.Name)
+		}
 	}
-	return NewTextResult(tasks.Render(all, false)), nil
+	return refs
 }
 
 // --- task_drop ---
@@ -403,15 +437,11 @@ func (t *taskDropTool) Execute(ctx context.Context, input ToolInput) (ToolResult
 	if params.Reason == "" {
 		return ToolResult{}, tasks.ErrDropReason
 	}
-	_, err = t.store.Drop(ctx, ledger, params.Handle, params.Reason)
+	dropped, err := t.store.Drop(ctx, ledger, params.Handle, params.Reason)
 	if err != nil {
 		return ToolResult{}, fmt.Errorf("task_drop: %w", err)
 	}
-	all, err := t.store.List(ctx, tasks.ListFilter{Ledger: &ledger, IncludeDropped: true})
-	if err != nil {
-		return ToolResult{}, fmt.Errorf("task_drop: list: %w", err)
-	}
-	return NewTextResult(tasks.Render(all, true)), nil
+	return t.renderWrite(ctx, "task_drop", "dropped", ledger, byID(dropped))
 }
 
 // --- task_list ---

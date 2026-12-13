@@ -287,6 +287,38 @@ func TestAgentListStatusFilter(t *testing.T) {
 	c.Eq("2 agent(s)", strings.SplitN(out, "\n", 2)[0], "the header counts the filtered rows, got")
 }
 
+// The default hides exited agents and counts them, before the page cap, so a
+// coordinator's live workers are never pushed off the page by finished ones;
+// status=exited and status=all bring them back.
+func TestAgentListHidesExitedByDefault(t *testing.T) {
+	c := assert.NewCollecting(t)
+	rows := []AgentInfo{{ChildID: "c_live", Status: "idle"}}
+	for i := range 60 {
+		rows = append(rows, AgentInfo{ChildID: fmt.Sprintf("c_dead%d", i), Status: "exited"})
+	}
+	rows = append(rows, AgentInfo{ChildID: "c_busy", Status: "streaming"})
+	reg, ctx := newAgentTools(t, &fakeSpawner{children: rows})
+
+	out, err := reg.Execute(ctx, "agent_list", json.RawMessage(`{}`))
+	c.Require().NoError(err, "agent_list")
+	c.Eq("2 agent(s)", strings.SplitN(out.Text, "\n", 2)[0], "default header counts live agents, got")
+	c.StrContains(out.Text, "c_live")
+	c.StrContains(out.Text, "c_busy")
+	c.NotStrContains(out.Text, "c_dead", "exited agents must not render by default")
+	c.StrContains(out.Text, "(60 exited agent(s) hidden; status=exited lists them)")
+
+	out, err = reg.Execute(ctx, "agent_list", json.RawMessage(`{"status":"exited"}`))
+	c.Require().NoError(err, "agent_list exited")
+	c.Eq("50 of 60 agent(s)", strings.SplitN(out.Text, "\n", 2)[0], "status=exited lists exited agents, got")
+	c.NotStrContains(out.Text, "c_live")
+	c.NotStrContains(out.Text, "hidden;", "an explicit filter hides nothing silently")
+
+	out, err = reg.Execute(ctx, "agent_list", json.RawMessage(`{"status":"all"}`))
+	c.Require().NoError(err, "agent_list all")
+	c.Eq("50 of 62 agent(s)", strings.SplitN(out.Text, "\n", 2)[0], "status=all keeps every agent, got")
+	c.StrContains(out.Text, "c_live")
+}
+
 // A page past the cap says how many rows it hid, exactly, and heads itself
 // with the page and the total: a model must never mistake a truncated list for
 // the whole set.
