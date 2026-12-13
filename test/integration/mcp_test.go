@@ -98,19 +98,43 @@ var mcpSharedToolNames = []string{
 // The observed DB lifecycle store adds the bulk move only for user credentials.
 var mcpToolNames = append(slices.Clone(mcpSharedToolNames), "memory_move_tree")
 
-// Children get the shared owner-bound recall and memory tools, not the bulk
-// move. Reporting, notes, schedules and watches bind to a child caller.
-// Task tools are listed for both callers, but task_claim requires a child ID.
-// The six question tools are here and NOT in the shared set: the child in this
-// test is top-level and owned, so it may ask the operator; a user credential may
-// not ask at all, and a parented, native, script or ownerless child is offered
-// none (test/integration/questions_tools_test.go pins that half).
-var mcpChildToolNames = append(slices.Clone(mcpSharedToolNames),
+// mcpQuestionToolNames is the six operator-question tools. Only a TOP-LEVEL,
+// OWNED child may ask (the asking-capable rule: registered, non-native, kind
+// fundi or claude, no parent label, non-empty owner), so these are the one
+// group that separates the two child inventories below. A user credential is
+// offered none either: a question is asked by an agent, never by the operator.
+var mcpQuestionToolNames = []string{
+	"question_create", "question_update", "question_withdraw",
+	"question_reply", "question_list", "question_get",
+}
+
+// mcpChildToolNames is a TOP-LEVEL child's inventory: the shared owner-bound
+// recall and memory tools (not the bulk move), reporting, notes, schedules,
+// watches, and the question tools. Task tools are listed for both callers, but
+// task_claim requires a child ID.
+var mcpChildToolNames = append(append(slices.Clone(mcpSharedToolNames),
 	"agent_report", "agent_result",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
-	"memory_watch", "memory_unwatch", "memory_watches",
-	"question_create", "question_update", "question_withdraw",
-	"question_reply", "question_list", "question_get")
+	"memory_watch", "memory_unwatch", "memory_watches"),
+	mcpQuestionToolNames...)
+
+// mcpParentedChildToolNames is a PARENTED child's inventory: the same set
+// without the question tools. A child with a parent asks its coordinator with
+// agent_report and is never asking-capable, so the daemon offers it no question
+// tool at all. It is DERIVED from the top-level set rather than hand-listed, so
+// a tool added to one cannot silently go missing from the other.
+var mcpParentedChildToolNames = withoutToolNames(mcpChildToolNames, mcpQuestionToolNames)
+
+// withoutToolNames returns have minus every name in drop, in have's order.
+func withoutToolNames(have, drop []string) []string {
+	out := make([]string, 0, len(have))
+	for _, name := range have {
+		if !slices.Contains(drop, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
 
 // ─── harness: daemon with a known proxy port ─────────────────────────────────
 

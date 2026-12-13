@@ -10,10 +10,12 @@ package integration_test
 // What only this file can prove, because everything below drives a REAL daemon
 // subprocess over real HTTP and a REAL child process:
 //   - the token a real spawn actually delivered to a real child authenticates
-//     a real MCP session, and tools/list is exactly the child tool set
-//     mcpChildToolNames pins (the operator set plus agent_report/agent_result
-//     and the four schedule tools, recall and memory included — bound to the
-//     child's owner);
+//     a real MCP session, and tools/list is exactly the child tool set its
+//     SHAPE pins: mcpChildToolNames for a top-level child (the shared set plus
+//     agent_report/agent_result, the four schedule tools, the watches and the
+//     six question tools) and mcpParentedChildToolNames for a parented one
+//     (the same set without the question tools, which only an asking-capable
+//     top-level child gets);
 //   - that session binds a CONTROLLER spawner scoped to the child's own
 //     subtree, not a user spawner with daemon-wide scope (coordinator
 //     amendment A1) — the regression the unit tests cannot see;
@@ -314,11 +316,6 @@ func mcpDrain(t *testing.T, resp *http.Response) string {
 	return string(raw)
 }
 
-func mcpAssertExactToolSet(t *testing.T, where string, got []string) {
-	t.Helper()
-	mcpAssertExactToolNames(t, where, mcpChildToolNames, got)
-}
-
 func mcpAssertExactToolNames(t *testing.T, where string, inventory, got []string) {
 	t.Helper()
 	want := slices.Clone(inventory)
@@ -393,7 +390,7 @@ func TestMCPChildTokenReachesTheAgentControlSurface(t *testing.T) {
 	for _, tl := range tools.Tools {
 		got = append(got, tl.Name)
 	}
-	mcpAssertExactToolSet(t, "child-token session", got)
+	mcpAssertExactToolNames(t, "child-token session", mcpChildToolNames, got)
 	// Listing alone is not an authority boundary: calling by name must also
 	// fail at dispatch, before any lifecycle operation can run.
 	_, err = sessA.CallTool(t.Context(), &mcp.CallToolParams{
@@ -478,7 +475,11 @@ func TestMCPGrandchildTokenReachesTheAgentControlSurface(t *testing.T) {
 	for _, tl := range tools.Tools {
 		got = append(got, tl.Name)
 	}
-	mcpAssertExactToolSet(t, "grandchild-token session", got)
+	// A grandchild is spawned BY a child, so its row carries a parent label and
+	// it is not asking-capable: its inventory is the parented one. Getting this
+	// wrong in the other direction (offering it the question tools) would be a
+	// real authority bug, which is why the set is exact rather than a subset.
+	mcpAssertExactToolNames(t, "grandchild-token session", mcpParentedChildToolNames, got)
 
 	// The spawner bound to the grandchild's secret is scoped to ITS position:
 	// agent_list shows its own subtree — empty, it has spawned nothing — and
@@ -544,13 +545,14 @@ func TestMCPChildSessionNotShared(t *testing.T) {
 
 	// The principal check is what refused it, not the session id or the verb:
 	// A's own token on its own session still lists the full tool set...
-	mcpAssertExactToolSet(t, "own principal on its own session",
+	// A is a top-level child (spawned through the owner's user session).
+	mcpAssertExactToolNames(t, "own principal on its own session", mcpChildToolNames,
 		mcpRawToolsListNames(t, d, tokA, sid, 3))
 
 	// ...and B can establish its OWN session on its own credential — siblings
 	// coexist; only the cross-principal reuse is refused.
 	sidB := mcpRawInitialize(t, d, tokB, 4)
-	mcpAssertExactToolSet(t, "sibling's own session",
+	mcpAssertExactToolNames(t, "sibling's own session", mcpChildToolNames,
 		mcpRawToolsListNames(t, d, tokB, sidB, 5))
 }
 

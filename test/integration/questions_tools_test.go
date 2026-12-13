@@ -36,12 +36,6 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// questionToolNames is the set the design registers for an asking child.
-var questionToolNames = []string{
-	"question_create", "question_update", "question_withdraw",
-	"question_reply", "question_list", "question_get",
-}
-
 // mcpToolNamesOf lists one MCP session's tool names, sorted for comparison.
 func mcpToolNamesOf(t *testing.T, sess *mcp.ClientSession) []string {
 	t.Helper()
@@ -60,7 +54,7 @@ func mcpToolNamesOf(t *testing.T, sess *mcp.ClientSession) []string {
 // questionToolsIn returns the question tools present in names.
 func questionToolsIn(names []string) []string {
 	var out []string
-	for _, want := range questionToolNames {
+	for _, want := range mcpQuestionToolNames {
 		if slices.Contains(names, want) {
 			out = append(out, want)
 		}
@@ -87,7 +81,7 @@ func TestQuestionToolsOnTheMCPChildSurface(t *testing.T) {
 
 	childSess := mcpConnect(t, d.proxyURL, mcpToken)
 	names := mcpToolNamesOf(t, childSess)
-	ck.EqDeep(questionToolNames, questionToolsIn(names),
+	ck.EqDeep(mcpQuestionToolNames, questionToolsIn(names),
 		"a top-level owned claude child must be offered every question tool")
 
 	// The tools work: the question really is asked, as this child.
