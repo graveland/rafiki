@@ -3,6 +3,7 @@
 package integration_test
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,12 +25,13 @@ func TestCompactionFundi(t *testing.T) {
 		if crash {
 			name = "crash_after_terminal_tool_result"
 		}
-		t.Run(name, func(t *testing.T) { testCompactionFundi(t, crash, false) })
+		t.Run(name, func(t *testing.T) { testCompactionFundi(t, crash, false, false) })
 	}
-	t.Run("executor_file", func(t *testing.T) { testCompactionFundi(t, false, true) })
+	t.Run("executor_file", func(t *testing.T) { testCompactionFundi(t, false, true, false) })
+	t.Run("executor_file_read_denied", func(t *testing.T) { testCompactionFundi(t, false, true, true) })
 }
 
-func testCompactionFundi(t *testing.T, crash, fromFile bool) {
+func testCompactionFundi(t *testing.T, crash, fromFile, denyRead bool) {
 	a := assert.NewAborting(t)
 	daemonID := nextDaemonID()
 	env := noRealProviderEnv()
@@ -58,9 +60,51 @@ func testCompactionFundi(t *testing.T, crash, fromFile bool) {
 	path := filepath.Join(t.TempDir(), "fake-turns.ndjson")
 	a.NoError(os.WriteFile(path, []byte(compact+"\n"+reply+"\n"), 0600))
 	ctl := d.control(t)
-	res, err := ctl.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-x", Cwd: cwd, NoSession: true, ExtraArgs: []string{"--fake-turns", path}}))
+	spawn := &rafikiv1.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-x", Cwd: cwd, NoSession: true, ExtraArgs: []string{"--fake-turns", path}}
+	if denyRead {
+		// Keep compact callable while withholding read through the real spawn allowlist.
+		spawn.Preset = "compact-only-" + uuid.NewString()
+		spawn.ExecutorRef = "compaction-local"
+		_, err := ctl.PutPreset(ctx, connect.NewRequest(&rafikiv1.PutPresetRequest{Preset: &rafikiv1.PresetRow{
+			Name: spawn.Preset, Tools: &rafikiv1.StringList{Items: []string{"compact"}},
+		}}))
+		a.NoError(err, "put compact-only preset")
+		t.Cleanup(func() {
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err := ctl.DeletePreset(cleanupCtx, connect.NewRequest(&rafikiv1.DeletePresetRequest{Name: spawn.Preset}))
+			assert.NewCollecting(t).NoError(err, "delete compact-only preset")
+		})
+	}
+	res, err := ctl.Spawn(ctx, connect.NewRequest(spawn))
 	a.NoError(err, "spawn")
 	id := res.Msg.GetChildId()
+	if denyRead {
+		sendPrompt(t, ctl, id, "try compacting from the file")
+		var result *rafikiv1.ToolResultBlock
+		waitCompaction(t, d, "durable compact tool result", func() bool {
+			for _, ev := range getHistoryEvents(t, ctl, id) {
+				for _, block := range ev.GetUserMessage().GetContent() {
+					if r := block.GetToolResult(); r.GetToolUseId() == "toolu_compact" {
+						result = r
+						return true
+					}
+				}
+			}
+			return false
+		})
+		var text strings.Builder
+		for _, block := range result.GetContent() {
+			text.WriteString(block.GetText().GetText())
+		}
+		var ops int
+		a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&ops))
+		checks := assert.NewCollecting(t)
+		checks.True(result.GetIsError(), "compact must fail without read, got %q", text.String())
+		checks.StrContains(text.String(), "compact: file read capability required")
+		checks.Eq(0, ops, "no compaction operation may be admitted")
+		return
+	}
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
 	fn := "conversations.test_compact_" + suffix
 	tr := "test_compact_" + suffix

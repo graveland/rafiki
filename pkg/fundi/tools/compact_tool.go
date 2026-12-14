@@ -29,7 +29,7 @@ func (CompactBlueprint) Description() string {
 func (CompactBlueprint) InputSchema() Schema {
 	return Schema{Type: "object", Properties: []SchemaProperty{
 		{Name: "handover", Type: "string", Description: "Hand-over text. Use exactly one of handover, file, or memory."},
-		{Name: "file", Type: "string", Description: "Path to the hand-over file. Relative paths are resolved against your workspace on your home executor, not another executor."},
+		{Name: "file", Type: "string", Description: "Path to the hand-over file, lexically within your workspace on your home executor. Relative paths resolve against that workspace."},
 		{Name: "memory", Type: "string", Description: "Path to the hand-over memory."},
 	}}
 }
