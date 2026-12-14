@@ -183,9 +183,18 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 				if err != nil {
 					return "", "", "", err
 				}
-				gen, err := c.stageCheckedPinLaunch(refresh, childID, newPinGeneration(), launch, false)
+				gen, err := c.stageCheckedPinLaunch(refresh, childID, newPinGeneration(), launch, true)
 				if err != nil {
 					return "", "", "", err
+				}
+				if gen == "" {
+					// No install witness will follow. Invalidate the old one before
+					// returning a prompt that might replace it without a record.
+					// If the prompt is discarded, unknown is still conservative.
+					if token, _ := c.pinRunners.Load(childID); token != runnerToken {
+						return "", "", "", errPinClaim
+					}
+					c.pinWitnesses.Delete(childID)
 				}
 				s := launch.Snapshot()
 				return s.Operator, s.Agent, gen, nil

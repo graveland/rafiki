@@ -2342,9 +2342,11 @@ capability. Admission considers explicit spawn pins first, then the selected
 preset's pins, then the fork source's pins. The first exact text or memory
 path wins within its kind; deduplication and the total pin budget are applied
 at admission, not when resolving the preset. Callers cannot set a pin's origin.
-If retained launch snapshots fill the history cap, a relaunch or interrupt
-can still use the checked pin projection. It does not record or claim a new
-active snapshot, so `pins()` reports active pins as unknown in that case.
+If retained launch snapshots fill the history cap, a relaunch, interrupt, or
+fundi prompt refresh can still use the checked pin projection. It does not
+record or claim a new active snapshot, so `pins()` reports active pins as
+unknown. A refresh prepared at the cap can leave active pins unknown even if
+the refreshed prompt is not installed.
 
 The guard is enforced as the child-allowed SET, not a literal list of 15 —
 so a NEW `SpawnRequest` field is operator-only by default. Adding one

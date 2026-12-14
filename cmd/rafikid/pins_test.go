@@ -4,8 +4,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/pinsdb"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/presetsdb"
+	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -322,6 +326,94 @@ func TestLaunchPinsRepeatedFundiRelaunch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLaunchPinsFundiRefreshAtHistoryCap(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := memoryBlockFixture(t)
+	c := f.ctrl
+	c.daemonID = uniqueForkName("daemon")
+	c.pins = pinsdb.New(f.pool)
+	scrub := &fakeScrubSource{}
+	c.secrets.scrubSources = []secrets.ScrubSource{scrub}
+
+	requests := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ System []struct{ Text string } }
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var system strings.Builder
+		for _, block := range req.System {
+			system.WriteString(block.Text)
+		}
+		select {
+		case requests <- system.String():
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pins\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"+
+			"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"+
+			"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+	}))
+	t.Cleanup(srv.Close)
+	c.providers = providers.Default()
+	p := c.providers.Providers["anthropic"]
+	p.BaseURL, p.APIKeyEnv, p.Fallback = srv.URL, "", nil
+	c.providers.Providers["anthropic"] = p
+
+	ctx := t.Context()
+	const rule, note = "keep this checked operator rule", "new checked note from the agent"
+	out, err := c.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: t.TempDir(), Pins: []protocol.PinSpec{
+		{Text: rule, Why: "safe rule"}, {Text: scrubSecret, Why: "safe at spawn"},
+	}}, users.Identity{UserID: f.owner})
+	a.NoError(err)
+	id := out.ChildID
+	svc := pinService{c, id, f.owner, true}
+	active, _, err := c.pins.LoadActive(ctx, id)
+	a.NoError(err)
+	a.True(active != "")
+	launch, err := c.preparePinLaunch(ctx, id, f.owner, true)
+	a.NoError(err)
+	// Keep the witnessed live engine; seed the retained history left by restarts.
+	for range pins.MaxLaunches - 1 {
+		a.NoError(c.stagePinLaunch(ctx, id, newPinGeneration(), launch))
+	}
+	before, err := c.pins.ListLaunchIDs(ctx, id, "")
+	a.NoError(err)
+	a.Len(before, pins.MaxLaunches)
+	text, err := svc.List(ctx)
+	a.NoError(err)
+	a.StrContains(text, "Active pins: confirmed;")
+	_, err = svc.Pin(ctx, note, "", "new pending note")
+	a.NoError(err)
+	scrub.set(scrubValue())
+	c.invalidateOwnerScrubber(f.owner)
+
+	// /clear and the following turn are handled in order by the live worker.
+	a.NoError(c.Send(id, json.RawMessage(`{"type":"prompt","message":"/clear"}`)))
+	a.NoError(c.Send(id, json.RawMessage(`{"type":"prompt","message":"inspect refreshed prompt"}`)))
+	select {
+	case system := <-requests:
+		a.StrContains(system, "## Pinned instructions\n\n"+rule)
+		a.StrContains(system, "contains a secret value")
+		a.NotStrContains(system, scrubSecret)
+		a.StrContains(system, "## Your pinned notes")
+		a.StrContains(system, note)
+	case <-time.After(5 * time.Second):
+		t.Fatal("no model request after /clear")
+	}
+	text, err = svc.List(ctx)
+	a.NoError(err)
+	a.StrContains(text, "Active pins: unknown")
+	stillActive, _, err := c.pins.LoadActive(ctx, id)
+	a.NoError(err)
+	a.Eq(active, stillActive)
+	after, err := c.pins.ListLaunchIDs(ctx, id, "")
+	a.NoError(err)
+	a.EqDeep(before, after)
 }
 
 func TestLaunchPinsRelaunchInstallsEmptyAfterUnpin(t *testing.T) {
