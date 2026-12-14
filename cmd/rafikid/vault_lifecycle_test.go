@@ -23,6 +23,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -1051,18 +1052,70 @@ func TestVaultLifecycleCloseLeavesAnotherDaemonsRowAlone(t *testing.T) {
 	ck.False(f.revoked(t, id), "its token row stays live")
 }
 
-// TestVaultLifecycleChildExitEndsTheToken pins the exit call site: a killed
-// child's handleChildExit revokes the token. Deleting the endVaultAsync call
-// there fails here.
-func TestVaultLifecycleChildExitEndsTheToken(t *testing.T) {
+// Exercise the monitor's exit hook separately from Kill's post-claim recheck.
+func TestVaultLifecycleNaturalChildExitEndsTheToken(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newVaultLifecycleFixture(t)
 	id := spawnTestChild(t, f.c, nil)
 	f.putToken(t, id, f.now.Add(time.Hour))
 
-	_, err := f.c.Kill(t.Context(), id, time.Second, time.Second)
-	ck.NoError(err, "kill")
+	ch, ok := f.c.cm.Get(id)
+	ck.True(ok, "child is running")
+	_, err := ch.Shutdown(time.Second, time.Second)
+	ck.NoError(err, "shutdown without taking the lifecycle claim")
 	waitForVaultLifecycle(t, "the child exit to end use", func() bool { return f.revoked(t, id) })
+	_, _, revokes := f.fv.counts()
+	ck.Eq(1, revokes, "the token is revoked in Vault too")
+}
+
+type vaultKillContextKey struct{}
+
+type vaultKillCompactionFault struct {
+	compactops.Store
+	open func(string) error
+}
+
+func (s vaultKillCompactionFault) Open(ctx context.Context, childID string) (compactops.Op, bool, error) {
+	// The exit display also reads Open, using the controller context.
+	if ctx.Value(vaultKillContextKey{}) == nil {
+		return compactops.Op{}, false, nil
+	}
+	return compactops.Op{}, false, s.open(childID)
+}
+
+// Kill holds the same claim as Vault end of use. Park cancellation until the
+// monitor has hit that claim, then require prompt revocation without a sweep.
+func TestVaultLifecycleChildExitEndsTheToken(t *testing.T) {
+	for _, unavailable := range []bool{false, true} {
+		t.Run(map[bool]string{false: "cancel_confirmed", true: "cancel_unconfirmed"}[unavailable], func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			f := newVaultLifecycleFixture(t)
+			f.c.compactions = vaultKillCompactionFault{open: func(id string) error {
+				waitForVaultLifecycle(t, "the exit to defer Vault cleanup under Kill's claim", func() bool {
+					return slices.Contains(f.life.pendingEndList(), id)
+				})
+				ck.False(f.revoked(t, id), "no revocation while Kill holds the claim")
+				if unavailable {
+					return errors.New("compaction store unavailable")
+				}
+				return nil
+			}}
+			id := spawnTestChild(t, f.c, nil)
+			f.putToken(t, id, f.now.Add(time.Hour))
+
+			ctx := context.WithValue(t.Context(), vaultKillContextKey{}, true)
+			_, err := f.c.Kill(ctx, id, time.Second, time.Second)
+			if unavailable {
+				ck.Error(err, "unconfirmed cancellation remains an error")
+				ck.StrContains(err.Error(), "child stopped; compaction cancellation was not confirmed")
+			} else {
+				ck.NoError(err, "kill")
+			}
+			waitForVaultLifecycle(t, "Kill's claim release to end use", func() bool { return f.revoked(t, id) })
+			_, _, revokes := f.fv.counts()
+			ck.Eq(1, revokes, "the token is revoked in Vault too")
+		})
+	}
 }
 
 // TestVaultRecoveryWaitsTheGrace pins the boot rule: a live token of a

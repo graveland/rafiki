@@ -4457,9 +4457,14 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 			// Admission may have installed the hold while we were stopping.
 			c.markCompactionStop(childID, true)
 		}
-		defer c.spawnClaims.release(childID)
-	} else {
-		defer c.spawnClaims.release(childID)
+	}
+	defer func() {
+		c.spawnClaims.release(childID)
+		// handleChildExit may have deferred end of use because Kill held
+		// the claim. Recheck after releasing it, even if cancellation failed.
+		c.endVaultAsync(childID)
+	}()
+	if claimed {
 		res, stopErr = c.stopForKill(childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
 	}
 	// Use the same bounded storage check even for a disconnected caller: the
