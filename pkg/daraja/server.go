@@ -22,6 +22,11 @@ type Server struct {
 	pending  *darajapb.RelayResponse
 	attached bool
 
+	// A relay EOF makes the daemon close the whole socket. Serialize its
+	// terminal decision (and a signal-driven exit) with Shutdown RPC entry.
+	shutdownRPCStarted bool
+	endingTransport    bool
+
 	shutdownOnce sync.Once
 	shutdownCh   chan struct{}
 }
@@ -126,12 +131,32 @@ func (s *Server) Shutdown(
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
+	s.mu.Lock()
+	if s.endingTransport {
+		s.mu.Unlock()
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("daraja: transport is ending"))
+	}
+	s.shutdownRPCStarted = true
+	s.mu.Unlock()
 	code, sig, err := s.host.Shutdown(req.Msg.GetGrace().AsDuration())
 	if err != nil {
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
 	return connect.NewResponse(&darajapb.ShutdownResponse{ExitCode: int32(code), Signal: sig}), nil
+}
+
+// KeepShutdownTail reports whether a Shutdown RPC may have a reply to
+// deliver. If not, commit to ending the transport; later arrivals must not
+// start an RPC whose reply could be cut off by that decision.
+func (s *Server) KeepShutdownTail() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdownRPCStarted {
+		return true
+	}
+	s.endingTransport = true
+	return false
 }
 
 // attach claims the single Relay slot. Two streams consuming one event channel
@@ -220,8 +245,7 @@ func (s *Server) Relay(
 			// would never reach the consumer, whose Wait would then hang for a
 			// child that ended long ago (a script's exit is its result — exactly
 			// the case where the last event is the one that matters). Drain the
-			// remaining events before ending the stream; nothing new can arrive
-			// behind a closed done.
+			// remaining events before ending the stream.
 			for {
 				select {
 				case ev := <-s.host.Events():
@@ -234,6 +258,12 @@ func (s *Server) Relay(
 						return err
 					}
 				default:
+					if s.KeepShutdownTail() {
+						// Relay EOF would close the inverted socket before the
+						// peer could receive the Shutdown response.
+						<-ctx.Done()
+						return ctx.Err()
+					}
 					return nil
 				}
 			}

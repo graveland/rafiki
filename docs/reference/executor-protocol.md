@@ -2325,3 +2325,19 @@ already-authenticated Daraja Upgrade socket. Building the daemon with
 `nethttpomithttp2` or starting it with `GODEBUG=http2client=0` disables this
 relay path. Such a daemon cannot establish Daraja relays; there is no HTTP/1
 fallback. Keep native HTTP/2 enabled on Daraja-serving daemons.
+
+A successful Daraja `Shutdown` permanently disallows all starts on that host,
+including explicit `Restart` and delayed crash respawns. It reports the reaped
+**direct child**'s outcome, not the death of the Daraja process, its process
+group, or arbitrary descendants. The managed stop budget allows 2 seconds for
+stdin EOF, 2 seconds after SIGTERM, and up to 3 seconds to reap after SIGKILL,
+inside the daemon's 10-second RPC deadline. A missing or indeterminate reap
+returns an error without reopening admission. Repeating `Shutdown` against
+that host can collect a late reap or return the same confirmed outcome.
+
+The host cancels reconnect before draining the final connection. For an RPC
+stop it keeps Relay from ending the socket ahead of the unary response; after
+receiving the reply the managed caller closes the connection. A naturally
+finished script instead delivers its final Relay events and ends the stream.
+A peer that fails to close the socket cannot hold the host past the 5-second
+tail deadline. A lost response is not proof of shutdown.

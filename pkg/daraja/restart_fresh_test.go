@@ -123,15 +123,14 @@ IFS= read -r command || :`),
 		result <- restartResult{pid, err}
 	}()
 	t.Cleanup(func() {
-		// Release a blocked send on failure before joining Restart and reaping
-		// the child. Shutdown alone could run before Restart has acquired mu.
-		h.doneOnce.Do(func() { close(h.done) })
+		// Shutdown seals admission even if Restart has not acquired mu yet,
+		// and releases a blocked marker send without waiting for it.
+		_, _, _ = h.Shutdown(time.Second)
 		select {
 		case <-restartDone:
 		case <-time.After(5 * time.Second):
 			t.Error("Restart did not stop during cleanup")
 		}
-		_, _, _ = h.Shutdown(time.Second)
 	})
 
 	// A ready child alone is not enough: if both senders are blocked, the

@@ -30,6 +30,16 @@ const defaultGrace = child.TermGrace
 // it first costs it that clean exit (it answers SIGTERM with 143).
 var eofGrace = child.TermGrace
 
+// killReapGrace bounds the last rung. With the managed caller's 2s signal
+// grace and 2s EOF grace, this leaves 3s of its 10s RPC budget for overhead.
+const killReapGrace = 3 * time.Second
+
+var (
+	errHostTerminal = errors.New("daraja: host is terminal")
+	errReapUnknown  = errors.New("daraja: process wait did not confirm a reap")
+	errReapTimeout  = errors.New("daraja: timed out waiting for process reap after kill")
+)
+
 // defaultRespawnLimit bounds consecutive respawns after unexpected exits. A
 // deterministically-failing child — a bad --resume, a binary that is gone —
 // would otherwise be forked forever.
@@ -50,10 +60,9 @@ const eventBuffer = 64
 
 // Event is one ordered thing that happened to the hosted process.
 //
-// Exactly one field is set. They share a channel rather than living on separate
-// ones because their ORDER is the contract: a restart marker means "everything
-// after this came from a different process", which is meaningless unless it is
-// sequenced against the bytes.
+// Exactly one field is set. A Restarted marker precedes its replacement's
+// stdout pump; it does not prove all prior-generation pipes or downstream
+// buffers have drained.
 type Event struct {
 	Stdout    []byte
 	Stderr    []byte
@@ -207,11 +216,17 @@ type Host struct {
 	// successful startLocked so a spec-less Restart reuses it. Guarded by mu.
 	spec ChildSpec
 
-	mu      sync.Mutex
-	runner  child.Runner
-	stdin   io.WriteCloser
-	exitCh  chan ExitInfo
-	running bool
+	mu            sync.Mutex
+	runner        child.Runner // non-nil until its one Wait result is collected
+	stdin         io.WriteCloser
+	exitCh        chan ExitInfo // also the identity of the current generation
+	lastExit      ExitInfo      // cached outcome when runner is nil
+	stopAttempted bool          // a timed-out deliberate stop must not trigger respawn
+
+	// Closed under mu to permanently bar all starts and cancel respawn backoff.
+	// Separate from done: a natural exit still has a tail to deliver, and a
+	// timed-out Shutdown must not announce successful completion.
+	noStart chan struct{}
 
 	events chan Event
 
@@ -223,8 +238,7 @@ type Host struct {
 	// from under a blocked sender panics the process, which is exactly what
 	// happened when Shutdown closed it directly. A done channel every sender
 	// and the consumer select on removes the whole class.
-	done     chan struct{}
-	doneOnce sync.Once
+	done chan struct{}
 
 	// respawns counts consecutive respawns after unexpected exits. A caller
 	// driven Restart clears it — a deliberate restart is evidence the child is
@@ -234,10 +248,11 @@ type Host struct {
 
 func NewHost(opts HostOptions) *Host {
 	return &Host{
-		opts:   opts,
-		spec:   opts.Spec,
-		events: make(chan Event, eventBuffer),
-		done:   make(chan struct{}),
+		opts:    opts,
+		spec:    opts.Spec,
+		events:  make(chan Event, eventBuffer),
+		done:    make(chan struct{}),
+		noStart: make(chan struct{}),
 	}
 }
 
@@ -245,7 +260,7 @@ func NewHost(opts HostOptions) *Host {
 // on Done to learn that the host has finished.
 func (h *Host) Events() <-chan Event { return h.events }
 
-// Done closes when the host has finished and no further events will be sent.
+// Done closes when the host has finished. The relay drains any queued tail.
 func (h *Host) Done() <-chan struct{} { return h.done }
 
 // emit publishes ev, or reports false if the host finished first.
@@ -282,7 +297,10 @@ func (h *Host) Start() error {
 // goroutines may still hold unread pipe data when Wait returns.
 // h.mu must be held.
 func (h *Host) startLocked(spec ChildSpec) (io.ReadCloser, chan struct{}, error) {
-	if h.running {
+	if h.sealedLocked() {
+		return nil, nil, errHostTerminal
+	}
+	if h.runner != nil {
 		return nil, nil, errors.New("daraja: already running")
 	}
 	argv, err := spec.StagedArgv(h.opts.MCPConfig, h.opts.ModelArgs, promptfile.Dir())
@@ -298,7 +316,6 @@ func (h *Host) startLocked(spec ChildSpec) (io.ReadCloser, chan struct{}, error)
 		// no script at all — visible as a hung child. Refuse instead.
 		return nil, nil, fmt.Errorf("daraja: child kind %q resolved to an empty command line", spec.Kind)
 	}
-	h.spec = spec
 	runner, err := child.NewProcessRunner(child.SpawnSpec{
 		PiBinary:    h.opts.Binary,
 		Argv:        argv,
@@ -319,7 +336,8 @@ func (h *Host) startLocked(spec ChildSpec) (io.ReadCloser, chan struct{}, error)
 		return nil, nil, fmt.Errorf("daraja: start: %w", err)
 	}
 	exitCh := make(chan ExitInfo, 1)
-	h.runner, h.stdin, h.exitCh, h.running = runner, stdin, exitCh, true
+	h.spec = spec
+	h.runner, h.stdin, h.exitCh, h.stopAttempted = runner, stdin, exitCh, false
 
 	// Each pump closes its own done when it reaches EOF (or a read error);
 	// watch drains BOTH before emitting Exited, bounded by pumpDrainGrace.
@@ -363,18 +381,39 @@ func (h *Host) watch(runner child.Runner, exitCh chan ExitInfo, stdoutDone, stde
 	info := ExitInfo{ExitCode: code, Signal: sig}
 	exitCh <- info // buffered: a deliberate stop may or may not be reading
 
-	// stopLocked holds h.mu for its whole body and clears h.runner before
-	// returning, so an exit it caused is identified by the runner no longer
-	// being the current one. Anything else is the child dying on its own.
 	h.mu.Lock()
-	unexpected := h.runner == runner
-	if unexpected {
-		h.running, h.stdin = false, nil
+	// A locked stop can collect the result without waiting for this lock.
+	// If it did, or a replacement has already started, this watcher is done.
+	if h.exitCh != exitCh || h.runner == nil {
+		h.mu.Unlock()
+		return
+	}
+	deliberate := h.stopAttempted || h.sealedLocked()
+	_ = h.recordExitLocked(<-exitCh)
+	if deliberate {
+		h.mu.Unlock()
+		return
+	}
+	limit := h.opts.RespawnLimit
+	if limit <= 0 {
+		limit = defaultRespawnLimit
+	}
+	respawn := h.spec.Kind == KindClaude && info.ExitCode != -1
+	var exhausted int
+	if respawn {
+		h.respawns++
+		if h.respawns > limit {
+			exhausted = h.respawns
+			respawn = false
+		}
+	}
+	if !respawn {
+		// Seal before draining, but don't announce Done before Exited is queued.
+		h.sealLocked()
 	}
 	h.mu.Unlock()
-
-	if !unexpected {
-		return
+	if exhausted > 0 {
+		slog.Error("daraja: child kept exiting; giving up", "respawns", exhausted)
 	}
 
 	// The pipes outlive the process: give the pumps a bounded chance to
@@ -395,58 +434,32 @@ func (h *Host) watch(runner child.Runner, exitCh chan ExitInfo, stdoutDone, stde
 		}
 	}
 
-	h.emit(Event{Exited: &info})
-	h.respawn()
-}
-
-// respawn brings the child back after it died on its own.
-//
-// It runs on the watcher's goroutine, after the Exited event, so a consumer
-// sees the death before the replacement. Giving up closes done: a daraja whose
-// child cannot be kept alive has nothing left to host, and the invariant is
-// that a daraja always has exactly one child.
-//
-// Scripts never respawn. A script's exit IS its result: the process that
-// produced exit code 3 is not replaced by one that might not, and the
-// consumer's settle semantics (exit 0 = done, anything else = failed with the
-// stderr tail) are computed from the ONE run the caller asked for. Giving up
-// here is also what ends the daraja process itself — runDarajaServe exits when
-// done closes — so a finished script leaves no host behind.
-func (h *Host) respawn() {
-	if h.spec.Kind != KindClaude {
-		h.doneOnce.Do(func() { close(h.done) })
+	if !h.emit(Event{Exited: &info}) {
 		return
 	}
-	limit, backoff := h.opts.RespawnLimit, h.opts.RespawnBackoff
-	if limit <= 0 {
-		limit = defaultRespawnLimit
+	if !respawn {
+		h.mu.Lock()
+		h.finishLocked()
+		h.mu.Unlock()
+		return
 	}
+	h.respawn(exitCh)
+}
+
+// respawn waits outside mu. Even if backoff wins against cancellation, restart
+// revalidates both admission and the requesting generation under mu.
+func (h *Host) respawn(generation chan ExitInfo) {
+	backoff := h.opts.RespawnBackoff
 	if backoff <= 0 {
 		backoff = defaultRespawnBackoff
 	}
-
-	h.mu.Lock()
-	h.respawns++
-	over := h.respawns > limit
-	count := h.respawns
-	h.mu.Unlock()
-	if over {
-		slog.Error("daraja: child kept exiting; giving up", "respawns", count)
-		h.doneOnce.Do(func() { close(h.done) })
-		return
-	}
-
 	select {
 	case <-time.After(backoff):
-	case <-h.done:
+	case <-h.noStart:
 		return
 	}
-
-	// restart, not Restart: a crash-respawn must not reset its own crash
-	// streak, or the cap could never be reached.
-	if _, err := h.restart(ChildSpec{}, 0); err != nil {
+	if _, err := h.restart(ChildSpec{}, 0, generation); err != nil && !errors.Is(err, errHostTerminal) {
 		slog.Error("daraja: respawn failed", "error", err)
-		h.doneOnce.Do(func() { close(h.done) })
 	}
 }
 
@@ -516,15 +529,15 @@ func (h *Host) PID() int {
 func (h *Host) Running() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.running
+	return h.runner != nil
 }
 
 // WriteStdin forwards bytes to the child verbatim.
 func (h *Host) WriteStdin(p []byte) error {
 	h.mu.Lock()
-	stdin, running := h.stdin, h.running
+	stdin := h.stdin
 	h.mu.Unlock()
-	if !running || stdin == nil {
+	if stdin == nil {
 		return errors.New("daraja: no process")
 	}
 	_, err := stdin.Write(p)
@@ -539,26 +552,41 @@ func (h *Host) WriteStdin(p []byte) error {
 // streak: the replacement must not inherit a respawn count it did nothing to
 // earn.
 func (h *Host) Restart(spec ChildSpec, grace time.Duration) (int, error) {
-	h.mu.Lock()
-	h.respawns = 0
-	h.mu.Unlock()
-	return h.restart(spec, grace)
+	return h.restart(spec, grace, nil)
 }
 
-// restart is Restart's body without the counter reset — respawn's path, which
-// must not clear the streak it is in the middle of extending.
-func (h *Host) restart(spec ChildSpec, grace time.Duration) (int, error) {
+// A non-nil generation is an automatic restart, valid only for the exact
+// exited process that requested it. Explicit Restart has no such restriction.
+func (h *Host) restart(spec ChildSpec, grace time.Duration, generation chan ExitInfo) (int, error) {
 	h.mu.Lock()
+	if h.sealedLocked() {
+		h.mu.Unlock()
+		return 0, errHostTerminal
+	}
+	if generation != nil && generation != h.exitCh {
+		h.mu.Unlock()
+		return 0, nil // superseded by a later start
+	}
 	if spec.IsZero() {
 		spec = h.spec
 	}
-	if h.running {
-		h.stopLocked(grace, true, false)
+	if h.runner != nil {
+		if err := h.stopLocked(grace, true); err != nil {
+			h.mu.Unlock()
+			return 0, err
+		}
 	}
 	stdout, stdoutDone, err := h.startLocked(spec)
 	if err != nil {
+		if generation != nil {
+			h.sealLocked()
+			h.finishLocked()
+		}
 		h.mu.Unlock()
 		return 0, err
+	}
+	if generation == nil {
+		h.respawns = 0
 	}
 	pid := h.runner.PID()
 	h.mu.Unlock()
@@ -572,42 +600,81 @@ func (h *Host) restart(spec ChildSpec, grace time.Duration) (int, error) {
 	return pid, nil
 }
 
-// Shutdown ends the process and reports the outcome. Idempotent.
-//
-// No Exited event is emitted: the outcome is this call's return value, and the
-// caller that asked for the shutdown does not need telling twice. Exited is for
-// a child that died on its own.
+// Shutdown permanently bars new starts, then stops and reaps the current
+// direct process. Success (including the exit outcome) is idempotent. A retry
+// after timeout can collect the same runner, never a replacement.
+// No Exited event is emitted for a deliberate stop.
 func (h *Host) Shutdown(grace time.Duration) (int, string, error) {
 	h.mu.Lock()
-	var info ExitInfo
-	if h.running {
-		info = h.stopLocked(grace, false, true)
+	defer h.mu.Unlock()
+	h.sealLocked()
+	if err := h.stopLocked(grace, false); err != nil {
+		return -1, "", err
 	}
-	h.mu.Unlock()
-
-	h.doneOnce.Do(func() { close(h.done) })
-	return info.ExitCode, info.Signal, nil
+	h.finishLocked()
+	return h.lastExit.ExitCode, h.lastExit.Signal, nil
 }
 
-// stopLocked signals, waits out grace, escalates to Kill, and takes the
-// outcome from the watcher. h.mu must be held; interrupt selects SIGINT (a turn
-// abort) over SIGTERM. closeStdin first closes the child's stdin and waits
-// eofGrace for it to exit on that EOF, signalling only if it does not.
-//
-// This does block while holding h.mu, deliberately: the wait is bounded by
-// grace plus a reap, and releasing the lock would let a concurrent Restart
-// start a process this call is about to declare stopped.
-func (h *Host) stopLocked(grace time.Duration, interrupt, closeStdin bool) ExitInfo {
+func (h *Host) sealedLocked() bool {
+	select {
+	case <-h.noStart:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *Host) sealLocked() {
+	if !h.sealedLocked() {
+		close(h.noStart)
+	}
+}
+
+func (h *Host) finishLocked() {
+	select {
+	case <-h.done:
+	default:
+		close(h.done)
+	}
+}
+
+func (h *Host) recordExitLocked(info ExitInfo) error {
+	h.runner, h.stdin, h.lastExit = nil, nil, info
+	if info.ExitCode == -1 {
+		// The only Wait failed. Neither another start nor a successful
+		// Shutdown is safe; signalling a possibly recycled PID isn't either.
+		h.sealLocked()
+		return errReapUnknown
+	}
+	return nil
+}
+
+// stopLocked owns the stop attempt while holding mu. Only the buffered Wait
+// result is needed, not the watcher's later lock, event sends, or pipe drains.
+// Restart interrupts a turn; Shutdown gives stdin EOF a chance before TERM.
+func (h *Host) stopLocked(grace time.Duration, interrupt bool) error {
+	if h.runner == nil {
+		if h.lastExit.ExitCode == -1 {
+			return errReapUnknown
+		}
+		return nil
+	}
+	h.stopAttempted = true
 	if grace <= 0 {
 		grace = defaultGrace
 	}
 	runner, exitCh := h.runner, h.exitCh
-	if closeStdin && h.stdin != nil {
+	select {
+	case info := <-exitCh:
+		return h.recordExitLocked(info)
+	default:
+	}
+	if !interrupt && h.stdin != nil {
 		_ = h.stdin.Close()
+		h.stdin = nil
 		select {
 		case info := <-exitCh:
-			h.running, h.stdin, h.runner, h.exitCh = false, nil, nil, nil
-			return info
+			return h.recordExitLocked(info)
 		case <-time.After(eofGrace):
 		}
 	}
@@ -616,14 +683,16 @@ func (h *Host) stopLocked(grace time.Duration, interrupt, closeStdin bool) ExitI
 	} else {
 		_ = runner.Terminate()
 	}
-
-	var info ExitInfo
 	select {
-	case info = <-exitCh:
+	case info := <-exitCh:
+		return h.recordExitLocked(info)
 	case <-time.After(grace):
-		_ = runner.Kill()
-		info = <-exitCh
 	}
-	h.running, h.stdin, h.runner, h.exitCh = false, nil, nil, nil
-	return info
+	_ = runner.Kill()
+	select {
+	case info := <-exitCh:
+		return h.recordExitLocked(info)
+	case <-time.After(killReapGrace):
+		return errReapTimeout
+	}
 }

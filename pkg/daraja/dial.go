@@ -46,8 +46,9 @@ var (
 	maxBackoff     = 30 * time.Second
 )
 
-// Connect dials rafikid and serves the handler on the connection until ctx is
-// done or a terminal auth error arrives. Reconnect loop modelled on execpool.
+// Connect dials rafikid and serves the handler on the connection. Cancelling
+// ctx stops reconnects, not the active inverted server: its peer can still
+// receive the terminal reply or relay tail before closing the socket.
 func Connect(ctx context.Context, o ConnectOptions) error {
 	initial, ceiling := initialBackoff, maxBackoff
 	backoff := initial
@@ -55,6 +56,9 @@ func Connect(ctx context.Context, o ConnectOptions) error {
 	for ctx.Err() == nil {
 		started := time.Now()
 		cred, err := connectOnce(ctx, o)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if time.Since(started) >= ceiling {
 			backoff = initial
 		}

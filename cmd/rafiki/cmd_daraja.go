@@ -227,27 +227,10 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	return runDarajaConnectLoop(host, srv, opts)
 }
 
-// darajaRelayTailGrace bounds how long the host-gave-up path waits for the
-// daemon to acknowledge the relay stream's final frames before exiting (see
-// runDarajaConnectLoop). The normal acknowledgement is milliseconds — the
-// daemon closes the connection as soon as its receive loop sees the ended
-// stream — so the grace only ever fires on a wedged or suspended daemon.
+// darajaRelayTailGrace bounds the wait for the daemon to close the inverted
+// connection after a Shutdown reply or the natural relay's final frames.
 const darajaRelayTailGrace = 5 * time.Second
 
-// runDarajaConnectLoop is the tail both hosted kinds share: reverse-dial the
-// daemon and serve until the daemon asks for a shutdown, the host gives up
-// (claude's respawn limit — or a script's exit, which for a script child is
-// the normal end), a signal arrives, or the connection fails terminally.
-//
-// On the host-gave-up path the process does NOT die immediately: the relay's
-// final events — for a script, the Exited its settle is computed from — only
-// reach the daemon while this process is alive to flush them. The relay
-// handler drains its queue and ends the stream, the DAEMON answers the ended
-// stream by closing the connection, and Connect (whose reconnect loop is
-// cancelled on this path) returns — that close is the acknowledgement the
-// tail was delivered. darajaRelayTailGrace bounds the wait for a daemon that
-// never acknowledges, so a wedged peer delays the exit by seconds, not
-// forever.
 func runDarajaConnectLoop(host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -255,59 +238,52 @@ func runDarajaConnectLoop(host *daraja.Host, srv *daraja.Server, opts daraja.Con
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
+	return serveDarajaConnection(ctx, cancel, sigCh, host, srv, opts)
+}
 
+func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh <-chan os.Signal, host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- daraja.Connect(ctx, opts) }()
 
-	relayTail := false
+	var stopErr error
 	select {
 	case <-srv.ShutdownRequested():
+		// The handler has the result but has not written its reply yet.
 	case <-host.Done():
-		// The host gave up on respawning (RespawnStopsAtTheLimit): a daraja
-		// whose child cannot be kept alive has nothing left to host. Exiting
-		// here is what makes that promise true — and for a script child it is
-		// also the NORMAL end: the script exited, and its Exited event is
-		// about to be relayed (the server drains the queue on done). The
-		// relayTail wait below is what turns "about to" into "did".
-		relayTail = true
+		// Natural termination drains the relay (including a script's final
+		// Exited). An RPC stop instead holds Relay open to protect its reply.
 	case <-sigCh:
-		_, _, _ = host.Shutdown(0)
+		_, _, stopErr = host.Shutdown(0)
+		if !srv.KeepShutdownTail() {
+			return stopErr // no peer reply to wait for on an ordinary signal
+		}
+		// A concurrent RPC owns a reply, even if this signal reaped first.
 	case err := <-errCh:
-		_, _, _ = host.Shutdown(0)
-		// Log the reason darja exited so operators can diagnose whether
-		// it was authentication failure, connection loss, or a terminal
-		// rejection from rafikid.
+		_, _, stopErr := host.Shutdown(0)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "daraja: %v\n", err)
 		}
-		if !errors.Is(err, daraja.ErrRejected) && err != nil {
-			return err
+		if errors.Is(err, daraja.ErrRejected) {
+			return stopErr
 		}
+		return errors.Join(err, stopErr)
 	}
 
-	if relayTail {
-		// Stop the reconnect loop FIRST: without it, Connect would happily
-		// dial a fresh connection once the daemon closes this one and the
-		// process would linger hosting a child that no longer exists. With
-		// it cancelled, Connect returns as soon as the daemon closes the
-		// connection — which it only does after the ended relay stream's
-		// final frames have been received and processed.
-		cancel()
-		select {
-		case err := <-errCh:
-			if err != nil && !errors.Is(err, context.Canceled) {
-				fmt.Fprintf(os.Stderr, "daraja: %v\n", err)
-				if !errors.Is(err, daraja.ErrRejected) {
-					return err
-				}
+	// Cancel reconnect first, but don't cancel the active inverted server.
+	// Wait outside the handler and Host mutex; the peer closes once it has
+	// the tail. A wedged peer must not keep this process alive indefinitely.
+	cancel()
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			fmt.Fprintf(os.Stderr, "daraja: %v\n", err)
+			if !errors.Is(err, daraja.ErrRejected) {
+				return errors.Join(err, stopErr)
 			}
-		case <-time.After(darajaRelayTailGrace):
-			// The daemon never acknowledged the ended stream (wedged,
-			// suspended). Exit anyway — the tail is lost, but waiting
-			// forever on a dead peer is worse.
 		}
+	case <-time.After(darajaRelayTailGrace):
 	}
-	return nil
+	return stopErr
 }
 
 // runDarajaScriptServe hosts one script child: it resolves the daemon's face
