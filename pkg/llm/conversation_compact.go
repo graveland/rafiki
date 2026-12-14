@@ -192,7 +192,7 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 			conv.client.logger.Error("compaction could not refresh system prompt; keeping previous prompt",
 				"conversation", conv.ID, "error", err)
 		} else {
-			conv.SetSystemText(prompt)
+			conv.InstallSystemPrompt(prompt)
 		}
 	}
 	return true, nil

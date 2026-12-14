@@ -1051,7 +1051,9 @@ func TestCompactCommandRunsAheadOfPendingPrompts(t *testing.T) {
 			finalized = boundaryID
 			return nil
 		}
-		cfg.RefreshSystemPrompt = func(context.Context) (string, error) { return "refreshed prompt", nil }
+		cfg.RefreshSystemPrompt = func(context.Context) (llm.PreparedSystemPrompt, error) {
+			return llm.PreparedSystemPrompt{Text: "refreshed prompt"}, nil
+		}
 	})
 	defer eng.Close()
 	var release sync.Once
@@ -1117,7 +1119,10 @@ func TestCompactCommandCommitFailures(t *testing.T) {
 				if tc.err != nil {
 					cfg.CommitCompaction = func(context.Context, conv.TxExec, string, string) error { return tc.err }
 				}
-				cfg.RefreshSystemPrompt = func(context.Context) (string, error) { refreshes++; return "new", nil }
+				cfg.RefreshSystemPrompt = func(context.Context) (llm.PreparedSystemPrompt, error) {
+					refreshes++
+					return llm.PreparedSystemPrompt{Text: "new"}, nil
+				}
 			})
 			defer eng.Close()
 			seedFourRows(t, eng)
@@ -1129,7 +1134,11 @@ func TestCompactCommandCommitFailures(t *testing.T) {
 			after, err := eng.conv.History(ctx)
 			c.NoError(err)
 			c.EqDeep(before, after)
-			c.Eq(0, refreshes)
+			if tc.err == nil {
+				c.Eq(0, refreshes)
+			} else {
+				c.Eq(1, refreshes, "prepare before attempting the commit")
+			}
 			c.Empty(boundaryTriggers(sink))
 			nativeErrors := 0
 			for _, ev := range sink.events {
@@ -1155,7 +1164,7 @@ func TestCompactCommandCommitFailures(t *testing.T) {
 // The daemon reacts to agent_end on stdout; do not enqueue the compact frame
 // while the original turn is still running (that only tests queue priority).
 func TestCompactCommandAfterTerminalTool(t *testing.T) {
-	for _, mode := range []string{"success", "retry", "phase conflict then kill", "kill during commit", "kill before frame"} {
+	for _, mode := range []string{"success", "retry", "render retry", "render abort retry", "phase conflict then kill", "kill during commit", "kill before frame"} {
 		t.Run(mode, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			ctx, kill := context.WithCancel(t.Context())
@@ -1173,10 +1182,34 @@ func TestCompactCommandAfterTerminalTool(t *testing.T) {
 				}
 			})
 			input, envelope := compactCommandInput(t)
-			attempts, installed := 0, false
+			retryRender := mode == "render retry" || mode == "render abort retry"
+			attempts, renders, committed := 0, 0, false
+			var generations []string
+			var eng *Engine
+			opts.PinsOperatorBlock = "launch pin"
+			opts.RenderPins = func(context.Context) (string, string, string, error) {
+				renders++
+				if mode == "render retry" && renders == 1 {
+					return "broken pin", "", "discarded", errors.New("temporary pin render failure")
+				}
+				if mode == "render abort retry" && renders == 1 {
+					eng.HandleAbort()
+				}
+				return fmt.Sprintf("live pin %d", renders), "", fmt.Sprintf("generation-%d", renders), nil
+			}
+			opts.OnSystemInstalled = func(generation string) {
+				generations = append(generations, generation)
+				rows, err := eng.conv.History(ctx)
+				if err != nil || len(rows) != 2 || !conv.IsClearBoundary(rows[0]) {
+					t.Errorf("installation must follow the committed clear root and hand-over: rows=%d, err=%v", len(rows), err)
+				}
+			}
 			commitEntered := make(chan struct{}, 1)
 			opts.CommitCompaction = func(ctx context.Context, _ conv.TxExec, _ string, _ string) error {
 				attempts++
+				if renders == 0 || (retryRender && renders == 1) {
+					t.Error("commit attempted before successful pin preparation")
+				}
 				commitEntered <- struct{}{}
 				switch mode {
 				case "retry":
@@ -1189,7 +1222,7 @@ func TestCompactCommandAfterTerminalTool(t *testing.T) {
 					<-ctx.Done()
 					return ctx.Err()
 				}
-				installed = true
+				committed = true
 				return nil
 			}
 			requests := make(chan *msg.Request, 8)
@@ -1200,8 +1233,11 @@ func TestCompactCommandAfterTerminalTool(t *testing.T) {
 			var receipts []string
 			opts.OnConsumed = func(ids []string) { receipts = append(receipts, ids...) }
 			out := &compactFrameWatch{events: make(chan string, 16)}
-			fe := NewFrontend(strings.NewReader(""), out, nil)
-			eng, shutdown, err := BuildRuntime(ctx, fe, opts)
+			transcript := &syncBuffer{}
+			fe := NewFrontend(strings.NewReader(""), io.MultiWriter(transcript, out), nil)
+			var shutdown func()
+			var err error
+			eng, shutdown, err = BuildRuntime(ctx, fe, opts)
 			c.NoError(err)
 			defer func() {
 				kill()
@@ -1235,24 +1271,40 @@ func TestCompactCommandAfterTerminalTool(t *testing.T) {
 				case <-time.After(75 * time.Millisecond):
 				}
 			}
-			sendCompact := func(r io.Reader) {
+			sendCompact := func(r io.Reader, wantCommit bool) {
 				t.Helper()
 				fe.in = r
 				c.NoError(fe.Run()) // same decoder and queue as the daemon pipe
-				awaitCompactTestSignal(t, commitEntered)
+				if wantCommit {
+					awaitCompactTestSignal(t, commitEntered)
+				}
 			}
 
 			awaitEvent("agent_end") // this is what lets the daemon dispatch
 			noRequest()             // daemon has NOT written the frame yet
 			if mode != "kill before frame" {
-				sendCompact(input)
-				if mode == "retry" || mode == "phase conflict then kill" {
+				sendCompact(input, !retryRender)
+				if mode == "retry" || retryRender || mode == "phase conflict then kill" {
 					awaitEvent("compaction_end")
 					noRequest() // status returned to idle, but nothing committed
+					c.Empty(generations)
+					if retryRender {
+						c.Empty(commitEntered)
+						c.Eq(0, attempts)
+						if mode == "render retry" {
+							c.StrContains(transcript.String(), "temporary pin render failure")
+						} else {
+							c.NotContains(frameTypes(t, transcript.String()), "agent_error")
+						}
+						rows, err := eng.conv.History(ctx)
+						c.NoError(err)
+						c.Len(rows, 3)
+						c.False(conv.IsClearBoundary(rows[0]))
+					}
 				}
-				if mode == "retry" {
+				if mode == "retry" || retryRender {
 					retry, _ := compactCommandInput(t)
-					sendCompact(retry)
+					sendCompact(retry, true)
 				}
 			}
 			if strings.Contains(mode, "kill") {
@@ -1260,16 +1312,20 @@ func TestCompactCommandAfterTerminalTool(t *testing.T) {
 			}
 			c.True(waitCompactTestEngine(eng), "queue did not settle")
 			if strings.Contains(mode, "kill") {
-				c.False(installed)
+				c.False(committed)
+				c.Empty(generations)
 				c.Empty(requests)
 				c.EqDeep([]string{"first"}, receipts, "unstarted input must be replayable")
 				return
 			}
-			c.True(installed)
+			c.True(committed)
+			c.EqDeep([]string{fmt.Sprintf("generation-%d", renders)}, generations)
 			c.EqDeep([]string{"first", "prompt", "steer"}, receipts)
 			c.Len(requests, 2)
 			for _, want := range []string{"pending prompt", "pending steer"} {
 				req := <-requests
+				c.StrContains(req.System[0].Text, fmt.Sprintf("live pin %d", renders))
+				c.NotStrContains(req.System[0].Text, "launch pin")
 				var texts []string
 				for _, m := range req.Messages {
 					for _, b := range m.Content {
@@ -1472,21 +1528,36 @@ func TestBuildRuntimeSystemRefreshReplacesPinsAndKeepsThemOnError(t *testing.T) 
 	ctx := context.Background()
 	opts := fakeRuntimeOptions(t, t.TempDir())
 	opts.SystemPromptOverride = "custom base"
+	opts.NoSkills = false
+	skillDir := t.TempDir()
+	opts.SkillsDirs = []string{skillDir}
 	opts.MemoryBlock = "memory marker"
 	opts.PinsOperatorBlock, opts.PinsAgentBlock = "initial operator", "initial agent"
 	refreshes := 0
-	opts.RenderPins = func(context.Context) (string, string, error) {
+	var eng *Engine
+	var generations []string
+	opts.OnSystemInstalled = func(generation string) { generations = append(generations, generation) }
+	opts.RenderPins = func(context.Context) (string, string, string, error) {
 		refreshes++
-		if refreshes > 1 {
-			return "not installed", "not installed", errors.New("pin render failed")
+		switch refreshes {
+		case 1:
+			return "live operator", "live agent", "manual", nil
+		case 2:
+			return "not installed", "not installed", "failed", errors.New("pin render failed")
+		case 3:
+			eng.HandleAbort()
+			return "not installed", "not installed", "aborted", nil
+		default:
+			return "cleared operator", "cleared agent", "clear", nil
 		}
-		return "live operator", "live agent", nil
 	}
-	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn, sampleEndTurn, slashSummaryBody, sampleEndTurn, sampleEndTurn)}
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn, sampleEndTurn, slashSummaryBody, sampleEndTurn, sampleEndTurn, sampleEndTurn, sampleEndTurn)}
 	opts.FakeTurns = ""
 	opts.ProviderSenders = map[string]llm.Sender{"anthropic": rec}
 	out := &syncBuffer{}
-	eng, shutdown, err := BuildRuntime(ctx, NewFrontend(strings.NewReader(""), out, nil), opts)
+	var shutdown func()
+	var err error
+	eng, shutdown, err = BuildRuntime(ctx, NewFrontend(strings.NewReader(""), out, nil), opts)
 	c.NoError(err)
 	defer shutdown()
 	for _, prompt := range []string{"first", "second"} {
@@ -1498,13 +1569,34 @@ func TestBuildRuntimeSystemRefreshReplacesPinsAndKeepsThemOnError(t *testing.T) 
 	eng.HandlePrompt("after compaction")
 	eng.Wait()
 	c.Eq(1, refreshes)
+	c.EqDeep([]string{"manual"}, generations)
 	c.StrContains(rec.last(), "custom base\n\nmemory marker\n\nlive operator\n\nlive agent")
 	c.NotStrContains(rec.last(), "initial operator")
 	eng.HandlePrompt("/clear")
 	eng.HandlePrompt("after clear")
 	eng.Wait()
 	c.Eq(2, refreshes)
+	c.EqDeep([]string{"manual"}, generations)
 	c.StrContains(out.String(), "pin render failed")
 	c.StrContains(rec.last(), "live operator\n\nlive agent")
 	c.NotStrContains(rec.last(), "not installed")
+	// Rediscovery sees a new skill, but a canceled install must not expose it.
+	mustWriteFile(t, filepath.Join(skillDir, "fresh", "SKILL.md"), "---\nname: fresh\ndescription: FRESH_SKILL_MARKER\n---\nFRESH_BODY")
+	eng.HandlePrompt("/clear")
+	eng.HandlePrompt("after aborted clear refresh")
+	eng.Wait()
+	c.EqDeep([]string{"manual"}, generations)
+	c.StrContains(rec.last(), "live operator\n\nlive agent")
+	c.NotStrContains(rec.last(), "FRESH_SKILL_MARKER")
+	_, err = eng.tools.Execute(ctx, "skill", json.RawMessage(`{"skill":"fresh"}`))
+	c.True(err != nil, "discarded prompt must not add the discovered skill tool")
+	eng.HandlePrompt("/clear")
+	eng.HandlePrompt("after successful clear")
+	eng.Wait()
+	c.EqDeep([]string{"manual", "clear"}, generations)
+	c.StrContains(rec.last(), "cleared operator\n\ncleared agent")
+	c.StrContains(rec.last(), "FRESH_SKILL_MARKER")
+	result, err := eng.tools.Execute(ctx, "skill", json.RawMessage(`{"skill":"fresh"}`))
+	c.NoError(err)
+	c.StrContains(result.Text, "FRESH_BODY")
 }

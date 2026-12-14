@@ -1216,17 +1216,23 @@ func TestCompactionTailCopiesStoredBytes(t *testing.T) {
 }
 
 func TestSystemRefreshRunsAfterThresholdCompaction(t *testing.T) {
-	testSystemRefresh(t, "threshold", nil)
+	testSystemRefresh(t, "threshold", nil, false)
 }
 func TestSystemRefreshRunsAfterOverflowCompaction(t *testing.T) {
-	testSystemRefresh(t, "overflow", nil)
+	testSystemRefresh(t, "overflow", nil, false)
 }
-func TestSystemRefreshRunsAfterManualCompaction(t *testing.T) { testSystemRefresh(t, "manual", nil) }
+func TestSystemRefreshRunsAfterManualCompaction(t *testing.T) {
+	testSystemRefresh(t, "manual", nil, false)
+}
 func TestSystemRefreshErrorKeepsOldSystem(t *testing.T) {
-	testSystemRefresh(t, "threshold", errors.New("refresh failed"))
+	testSystemRefresh(t, "threshold", errors.New("refresh failed"), false)
 }
 
-func testSystemRefresh(t *testing.T, trigger string, refreshErr error) {
+func TestSystemRefreshCanceledResultIsNotInstalled(t *testing.T) {
+	testSystemRefresh(t, "manual", nil, true)
+}
+
+func testSystemRefresh(t *testing.T, trigger string, refreshErr error, canceled bool) {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	ctx := context.Background()
@@ -1246,18 +1252,26 @@ func testSystemRefresh(t *testing.T, trigger string, refreshErr error) {
 	seedRows(t, conv, textRow(0, msg.User, "a"), textRow(1, msg.Assistant, "b"),
 		textRow(2, msg.User, "c"), textRow(3, msg.Assistant, "d"))
 	conv.usedTokens = 90_000
-	refreshes := 0
-	conv.SetSystemRefresh(func(ctx context.Context) (string, error) {
+	refreshes, installs := 0, 0
+	compactCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	conv.SetSystemRefresh(func(ctx context.Context) (PreparedSystemPrompt, error) {
 		refreshes++
 		deadline, ok := ctx.Deadline()
 		ck.True(ok && time.Until(deadline) <= 10*time.Second, "refresh has a bounded deadline")
 		history, err := conv.History(ctx)
 		ck.NoError(err)
 		ck.Eq(convpkg.KindCompactionSummary, history[0].Kind, "refresh must run after the summary is committed")
-		return "new", refreshErr
+		if canceled {
+			cancel() // a completed preparation whose context died before it could install
+		}
+		return PreparedSystemPrompt{Text: "new", OnInstalled: func() {
+			installs++
+			ck.Eq("new", conv.cfg.system[0].Text, "witness runs after the actual setter")
+		}}, refreshErr
 	})
 	if trigger == "manual" {
-		written, err := conv.Compact(ctx, "")
+		written, err := conv.Compact(compactCtx, "")
 		ck.NoError(err)
 		ck.True(written)
 	}
@@ -1269,8 +1283,11 @@ func testSystemRefresh(t *testing.T, trigger string, refreshErr error) {
 	ck.True(isSummaryReq(sender.lastReq[last-1]))
 	ck.Eq("old", sender.lastReq[last-1].System[0].Text)
 	want := "new"
-	if refreshErr != nil {
+	if refreshErr != nil || canceled {
 		want = "old"
+		ck.Eq(0, installs)
+	} else {
+		ck.Eq(1, installs)
 	}
 	ck.Eq(want, sender.lastReq[last].System[0].Text)
 }

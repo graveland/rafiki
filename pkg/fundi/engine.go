@@ -183,10 +183,11 @@ type EngineConfig struct {
 	// ancestor's budget stops working too. Nil means never halted.
 	Halted func() (bool, string)
 
-	// RefreshSystemPrompt rebuilds the system prompt after a clear or successful
-	// compaction opens a fresh root. It runs on the turn worker, may do I/O,
-	// and must honor cancellation. Nil keeps the original prompt.
-	RefreshSystemPrompt func(ctx context.Context) (string, error)
+	// RefreshSystemPrompt prepares the system prompt for a fresh root. It runs
+	// on the turn worker before the compact command commits, or after a clear
+	// or summary commit. It may do I/O and must honor cancellation. Nil keeps
+	// the original prompt.
+	RefreshSystemPrompt func(ctx context.Context) (llm.PreparedSystemPrompt, error)
 	CommitCompaction    compactionCommit
 }
 
@@ -237,7 +238,7 @@ type Engine struct {
 	// halted, when non-nil, is consulted by stopReason BEFORE the cost
 	// guardrail. See EngineConfig.Halted.
 	halted              func() (bool, string)
-	refreshSystemPrompt func(ctx context.Context) (string, error)
+	refreshSystemPrompt func(ctx context.Context) (llm.PreparedSystemPrompt, error)
 	commitCompaction    compactionCommit
 	// kind is the kind of the provider state.ModelID is served by. See
 	// EngineConfig.Kind.
@@ -969,6 +970,16 @@ func (e *Engine) runCompact(frame compactFrame) {
 		e.em.CompactionEnd(llm.CompactionEvent{})
 	}()
 
+	// Prepare before advancing the head: if live pins cannot be rendered,
+	// keep the old root and leave the terminal gate armed for the retry.
+	var prompt llm.PreparedSystemPrompt
+	if e.refreshSystemPrompt != nil {
+		var ok bool
+		prompt, ok = e.prepareSystemPrompt(ctx, "compact")
+		if !ok {
+			return
+		}
+	}
 	_, err := e.conv.ClearWithHandover(ctx, frame.Message, func(ctx context.Context, x conv.TxExec, boundaryID string) error {
 		return e.commitCompaction(ctx, x, frame.OperationID, boundaryID)
 	})
@@ -979,19 +990,20 @@ func (e *Engine) runCompact(frame compactFrame) {
 		e.emitMaintenanceError(fmt.Errorf("compact: %w", err))
 		return
 	}
-	e.rebuildSystemPrompt(ctx, "compact")
+	// A successful commit must be paired with its prepared prompt even if
+	// cancellation raced the commit reply. A failed commit installs nothing.
+	if e.refreshSystemPrompt != nil {
+		e.conv.InstallSystemPrompt(prompt)
+	}
 	e.em.CompactBoundary(frame.OperationID, frame.HandoverBytes, frame.HandoverSource)
 	if e.baseCtx.Err() == nil {
 		e.compactDeadline = time.Time{}
 	}
 }
 
-// rebuildSystemPrompt installs the prompt only if the refresh succeeds. The
-// caller owns e.cancel and drains buffered steers when maintenance finishes.
-func (e *Engine) rebuildSystemPrompt(ctx context.Context, command string) {
-	if e.refreshSystemPrompt == nil {
-		return
-	}
+// prepareSystemPrompt builds without changing the live prompt. The caller
+// owns e.cancel, checks the result and decides when to install it.
+func (e *Engine) prepareSystemPrompt(ctx context.Context, command string) (llm.PreparedSystemPrompt, bool) {
 	rctx, cancel := context.WithTimeout(ctx, clearRefreshTimeout)
 	defer cancel()
 	prompt, err := e.refreshSystemPrompt(rctx)
@@ -1000,7 +1012,7 @@ func (e *Engine) rebuildSystemPrompt(ctx context.Context, command string) {
 	}
 	switch {
 	case err == nil:
-		e.conv.SetSystemText(prompt)
+		return prompt, true
 	case errors.Is(rctx.Err(), context.Canceled):
 		slog.Info("agent: prompt rebuild aborted; keeping previous prompt", "conversation", e.conv.ID, "command", command)
 	default:
@@ -1008,6 +1020,7 @@ func (e *Engine) rebuildSystemPrompt(ctx context.Context, command string) {
 			"conversation", e.conv.ID, "command", command, "error", err)
 		e.emitMaintenanceError(fmt.Errorf("%s: rebuild system prompt: %w", command, err))
 	}
+	return llm.PreparedSystemPrompt{}, false
 }
 
 // runSlash executes a /compact or /clear prompt against the conversation
@@ -1020,8 +1033,7 @@ func (e *Engine) rebuildSystemPrompt(ctx context.Context, command string) {
 // never reaches here (the daemon kills the child), and a prompt carrying
 // attachments is never a command. Neither command produces a turn, so neither
 // reports turnEnded. /clear additionally rebuilds the system prompt through
-// EngineConfig.RefreshSystemPrompt — see that field for why a fresh root is the
-// one moment a live prompt may change.
+// EngineConfig.RefreshSystemPrompt, like every fresh root.
 func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 	if len(images) > 0 {
 		return false
@@ -1087,11 +1099,8 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			return true
 		}
 		// The prompt was frozen at spawn for prefix-cache stability; the clear
-		// just started a new root, so a rebuild cannot bust a live cache and is
-		// the only chance a running agent gets to see an edited CLAUDE.md or a
-		// new skills inventory. A failure is reported but does NOT undo the
-		// boundary: the conversation is already cleared, and keeping the
-		// previous prompt is strictly better than failing the command.
+		// just started a new root, so refresh the workspace content and pins.
+		// A failed refresh keeps the previous prompt and does not undo the clear.
 		//
 		// The rebuild reads the workspace over an executor RPC, so it is bounded
 		// and abortable exactly like /compact's summary call: e.cancel is
@@ -1103,7 +1112,9 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			e.cancel = refreshCancel
 			e.mu.Unlock()
 
-			e.rebuildSystemPrompt(rctx, "clear")
+			if prompt, ok := e.prepareSystemPrompt(rctx, "clear"); ok {
+				e.conv.InstallSystemPrompt(prompt)
+			}
 
 			e.mu.Lock()
 			e.cancel = nil

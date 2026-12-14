@@ -78,9 +78,9 @@ func TestSlashClearFailureDurableBeforeIdle(t *testing.T) {
 			eng, err := NewEngine(EngineConfig{
 				Client: client, Tools: fakeToolSet{}, Provider: "anthropic", ModelID: "claude-x", Name: childID,
 				ConvOpts: []llm.ConvOption{llm.NewConversation("", "agent"), llm.SystemText("SPAWN_TIME_PROMPT")},
-				RefreshSystemPrompt: func(context.Context) (string, error) {
+				RefreshSystemPrompt: func(context.Context) (llm.PreparedSystemPrompt, error) {
 					refreshCalls++
-					return "do not install this partial prompt", errors.New("executor unreachable")
+					return llm.PreparedSystemPrompt{Text: "do not install this partial prompt"}, errors.New("executor unreachable")
 				},
 				NativeSink: durableSlashSink(func(ev *rafikiv1.Event) {
 					if eventlog.TierOf(ev) != eventlog.TierDurable {

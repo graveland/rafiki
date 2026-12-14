@@ -46,9 +46,15 @@ type RuntimeOptions struct {
 	AppendSystemPrompt                string
 	MemoryBlock                       string
 	PinsOperatorBlock, PinsAgentBlock string
-	// RenderPins supplies the checked live blocks for a freshly committed root.
-	// An error leaves the previously installed system prompt unchanged.
-	RenderPins func(ctx context.Context) (operator, agent string, err error)
+	// RenderPins supplies checked live blocks for a fresh root and optionally
+	// an opaque generation ID. Rendering (even with no error) is not proof
+	// of installation. An empty generation means no notification is needed.
+	RenderPins func(ctx context.Context) (operator, agent, generation string, err error)
+	// OnSystemInstalled witnesses the exact generation returned by RenderPins
+	// after its prompt is installed, never at launch or on a discarded refresh.
+	// Runs inline on the turn worker before any next model request; use bounded
+	// work and do not call back into the engine.
+	OnSystemInstalled func(generation string)
 
 	Pins    tools.PinService
 	Context tools.ContextService
@@ -556,7 +562,7 @@ func resolveContent(opts RuntimeOptions) (contextFiles string, discovered []skil
 	return contextFiles, discovered, nil
 }
 
-// resolveFreshContent is resolveContent for a /clear: it asks the live project
+// resolveFreshContent is resolveContent for a prompt refresh: it asks the live project
 // source for the workspace's instruction files as they are NOW, then
 // re-discovers the local and daemon tiers. This is the one difference between
 // spawn and refresh; everything else reuses the same resolver, so the two
@@ -577,11 +583,11 @@ func resolveFreshContent(ctx context.Context, opts RuntimeOptions) (string, []sk
 }
 
 // refreshSkillTool keeps the `skill` tool's inventory in step with a system
-// prompt rebuilt by /clear. It is gated on the SPAWN-TIME permission — discovery
+// prompt rebuilt at a fresh root. It is gated on the SPAWN-TIME permission — discovery
 // enabled and the built-in allowlist retaining `skill` — never on whether the
 // tool happens to be registered right now: an empty inventory at spawn leaves
-// the permitted tool absent, and a later clear must be able to add it, just as
-// it must be able to drop one whose skills disappeared. A clear must not widen
+// the permitted tool absent, and a later refresh must be able to add it, just as
+// it must be able to drop one whose skills disappeared. A refresh must not widen
 // `--no-skills`/`--tools`, which the permission check is what enforces.
 func refreshSkillTool(registry *tools.Registry, toolOpts tools.ToolOpts, opts RuntimeOptions, discovered []skills.SkillMeta) {
 	name := (tools.SkillBlueprint{}).Name()
@@ -594,7 +600,7 @@ func refreshSkillTool(registry *tools.Registry, toolOpts tools.ToolOpts, opts Ru
 	if err != nil {
 		// The old inventory stays in place: a skill tool that answers from a
 		// slightly stale list is better than none at all.
-		slog.Warn("runtime: rebuild skill tool on /clear failed; keeping its previous inventory", "error", err)
+		slog.Warn("runtime: refresh skill tool failed; keeping its previous inventory", "error", err)
 		return
 	}
 	if t == nil {
@@ -1104,25 +1110,30 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 
 	// A fresh root already breaks the cached prefix. Rebuild workspace
 	// sections and live pins, retaining the other launch-time sections.
-	cfg.RefreshSystemPrompt = func(refreshCtx context.Context) (string, error) {
+	cfg.RefreshSystemPrompt = func(refreshCtx context.Context) (llm.PreparedSystemPrompt, error) {
 		freshFiles, freshSkills, err := resolveFreshContent(refreshCtx, opts)
 		if err != nil {
-			return "", err
+			return llm.PreparedSystemPrompt{}, err
 		}
 		fresh := cfg
+		var generation string
 		if opts.RenderPins != nil {
-			fresh.PinsOperator, fresh.PinsAgent, err = opts.RenderPins(refreshCtx)
+			fresh.PinsOperator, fresh.PinsAgent, generation, err = opts.RenderPins(refreshCtx)
 			if err != nil {
-				return "", fmt.Errorf("render pins: %w", err)
+				return llm.PreparedSystemPrompt{}, fmt.Errorf("render pins: %w", err)
 			}
 		}
-		if err := refreshCtx.Err(); err != nil {
-			return "", err
-		}
-		refreshSkillTool(registry, toolOpts, opts, freshSkills)
 		fresh.ContextFiles = freshFiles
 		fresh.SkillsInventory = skills.SkillsInventory(freshSkills)
-		return BuildSystemPrompt(fresh.systemPromptConfig()), nil
+		return llm.PreparedSystemPrompt{
+			Text: BuildSystemPrompt(fresh.systemPromptConfig()),
+			OnInstalled: func() {
+				refreshSkillTool(registry, toolOpts, opts, freshSkills)
+				if generation != "" && opts.OnSystemInstalled != nil {
+					opts.OnSystemInstalled(generation)
+				}
+			},
+		}, nil
 	}
 
 	eng, engShutdown, err := cfg.BuildEngine(ctx, fe)

@@ -277,9 +277,9 @@ type Config struct {
 	Halted func() (bool, string)
 
 	// RefreshSystemPrompt is handed straight to
-	// EngineConfig.RefreshSystemPrompt: the rebuild of the system prompt after
-	// a clear or compaction. BuildRuntime supplies it; nil keeps the spawn-time prompt.
-	RefreshSystemPrompt func(ctx context.Context) (string, error)
+	// EngineConfig.RefreshSystemPrompt. BuildRuntime supplies it; nil keeps
+	// the spawn-time prompt.
+	RefreshSystemPrompt func(ctx context.Context) (llm.PreparedSystemPrompt, error)
 	CommitCompaction    compactionCommit
 
 	// AutoResume asks the engine to call agentloop.Resume before accepting

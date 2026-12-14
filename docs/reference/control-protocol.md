@@ -3772,7 +3772,7 @@ switching between such ids, and fork otherwise.
 For a fundi child the daemon does no side effect: the queued prompt reaches
 `Engine.runSlash` (`pkg/fundi/engine.go`), which runs it against the
 conversation instead of starting a turn (`docs/reference/fundi-compaction.md`).
-After `/clear` or a successful compaction, fundi rebuilds its system prompt.
+After `/clear` or a successful summary compaction, fundi rebuilds its system prompt.
 The fresh root already breaks the cached prefix. `EngineConfig.RefreshSystemPrompt`
 re-reads the workspace's project tier, skills and (when configured) live pins;
 `Config.systemPromptConfig` preserves the other launch sections.
@@ -3788,16 +3788,18 @@ frame (not a slash command or inbox entry):
 ```
 
 `handover_source` is `text`, `file`, or `memory`. The frame runs after the
-in-flight turn and ahead of already-queued prompts. The clear root, verbatim
-hand-over and operation CAS are committed together; the runtime then refreshes
-the prompt and publishes the live `compact` boundary before `compaction_end`.
+in-flight turn and ahead of already-queued prompts. The runtime first prepares
+its new prompt with current pins, without calling the model. If preparation
+fails, there is no append or operation CAS. Otherwise the clear root, verbatim
+hand-over and CAS commit together; only then does the runtime install the
+prepared prompt and publish the live `compact` boundary before `compaction_end`.
 The status pair also brackets a failed attempt; it is not a commit receipt. A
 phase conflict rolls back the append and emits neither an error nor a boundary.
 
 After live `compact` admission, fundi ends the turn but parks already-queued
 input (including steers and slash commands) without acknowledging it. The daemon
-can dispatch the frame at idle; only a successful local append and prompt refresh
-attempt let that worker drain its queue. An ordinary abort, frame error, or
+can dispatch the frame at idle; only a successful local append followed by
+prompt installation lets that worker drain its queue. An ordinary abort, frame error, or
 phase conflict does not release it. Retry the same admitted operation; for
 cancellation or terminal failure, stop the runner by cancelling its lifetime
 context (`Runner.Kill` for an in-process child), not by sending an `abort` frame.

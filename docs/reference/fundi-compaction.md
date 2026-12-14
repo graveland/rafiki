@@ -116,25 +116,31 @@ because an empty working set cannot be continued (`Continue` refuses one) and th
 next prompt has nothing to merge into. `Engine.runSlash` then rebuilds the
 system prompt and publishes a native `CompactionBoundary{trigger:"clear"}`.
 
-The prompt rebuild is the other half of a fundi `/clear`. A conversation's
-system prompt is fixed at spawn (`llm.System`) for prefix-cache stability, so an
-edited `CLAUDE.md`/`AGENTS.md` or user-global instructions file would otherwise
-reach only the next spawn. A clear starts a fresh root, so the next request
-shares no prefix and changing the prompt cannot bust a live cache: the engine
-calls `EngineConfig.RefreshSystemPrompt` (wired by `BuildRuntime`), which
-re-reads the workspace's project tier — over the executor's
-`ProjectContext`/`ProjectSkills` RPC when there is one, from `cwd` when the
-process is its own workspace — re-discovers skills, and installs the result with
-`Conversation.SetSystemText`. Only the file-derived sections change: identity,
-memory, recall/wait/outcome and the workspace block are whatever spawn
-computed (`Config.systemPromptConfig`). The `skill` tool's inventory is rebuilt
-to match — dropped when the fresh inventory is empty, and added back when skills
-return, gated on the spawn-time `--no-skills`/`--tools` decision rather than on
-whether the tool is registered right now, so a clear can never widen a spawn
-refusal. The rebuild is bounded (`clearRefreshTimeout`) and abortable — `e.cancel`
-is installed for its duration and a steer arriving meanwhile is buffered and
-requeued, exactly as for `/compact`'s summary call. A failed or aborted refresh
-keeps the previous prompt rather than failing the clear.
+Fundi rebuilds its system prompt at a fresh root, not during an ordinary turn.
+`EngineConfig.RefreshSystemPrompt` (wired by `BuildRuntime`) re-reads project
+instructions and skills over `ProjectContext`/`ProjectSkills` RPC, or from `cwd`
+for an in-process workspace, and renders current pins when configured. Other
+launch sections, including the memory block, stay as computed at spawn. The
+rebuilt `skill` tool is installed alongside the prompt: it is removed when no
+skills remain and added back when they return, subject to the original
+`--no-skills`/`--tools` decision. Discarded preparations change neither the
+prompt nor the registry.
+
+For `/clear` and successful threshold, overflow, and manual (`/compact`)
+summary compactions, the rebuild runs **after** the boundary commits, with a
+10-second preparation timeout. On success the next request, including the
+overflow retry, uses the new system text. A failed or aborted rebuild keeps
+the previous prompt without rolling back the root. Summary compactions log the
+refresh failure; the `compaction_end` status and summary boundary notification
+follow the refresh, so visibility can lag the commit by up to the refresh
+budget. `/clear` supports abort during the rebuild and requeues buffered steers.
+
+The separate agent-written `compact` tool uses no summary model call. The
+runtime prepares the prompt with current pins **before** committing the clear
+root and hand-over. Failed preparation writes neither; the live terminal gate
+holds queued input for retry. Only a successful commit installs the prepared
+prompt and lets that input run. See [Slash commands in a prompt](control-protocol.md#slash-commands-in-a-prompt)
+for the internal `compact` frame and its retry contract.
 
 The whole fundi `/clear` runs inside a `maintenance_start`/`maintenance_end`
 frame pair, so the child's status reads `maintenance` → `idle` with no model
@@ -213,9 +219,11 @@ byte-identical (`Conversation.compact`). Only the output cap, source, tool
 choice and the streaming/batch hooks differ — `tool_choice` is cleared so the
 summary is text-only.
 
-The effect: the summary call hits the cached tools + system prefix. After the
-boundary the history prefix is new and cold — the summary and tail are fresh
-rows — while tools and system stay cached.
+The summary call reuses the tools and system prefix. After the boundary the
+history prefix is new and cold, and a successful refresh can change both the
+system text and the `skill` tool definition. Tool definitions already captured
+for the in-flight turn stay fixed for that turn; the updated registry is used
+when the next turn takes its tool snapshot.
 
 ## Failure
 

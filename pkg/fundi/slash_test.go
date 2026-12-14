@@ -325,7 +325,9 @@ func TestSlashClearRebuildsTheSystemPrompt(t *testing.T) {
 	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn)}
 	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
-		cfg.RefreshSystemPrompt = func(context.Context) (string, error) { return "CLEAR_REBUILT_PROMPT", nil }
+		cfg.RefreshSystemPrompt = func(context.Context) (llm.PreparedSystemPrompt, error) {
+			return llm.PreparedSystemPrompt{Text: "CLEAR_REBUILT_PROMPT"}, nil
+		}
 	})
 	seedFourRows(t, eng)
 
@@ -346,11 +348,11 @@ func TestSlashClearKeepsTheSpawnPromptWhenRebuildFails(t *testing.T) {
 	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
 		cfg.NativeSink = sink
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
-		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
+		cfg.RefreshSystemPrompt = func(ctx context.Context) (llm.PreparedSystemPrompt, error) {
 			if ctx.Err() != nil {
 				t.Errorf("unexpectedly canceled refresh context: %v", ctx.Err())
 			}
-			return "", context.Canceled
+			return llm.PreparedSystemPrompt{}, context.Canceled
 		}
 	})
 	seedFourRows(t, eng)
@@ -380,11 +382,11 @@ func TestSlashClearRefreshIsAbortable(t *testing.T) {
 	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, rec, func(cfg *EngineConfig) {
 		cfg.NativeSink = sink
 		cfg.ConvOpts = append(cfg.ConvOpts, llm.SystemText("SPAWN_TIME_PROMPT"))
-		cfg.RefreshSystemPrompt = func(ctx context.Context) (string, error) {
+		cfg.RefreshSystemPrompt = func(ctx context.Context) (llm.PreparedSystemPrompt, error) {
 			close(started)
 			<-ctx.Done()
 			// Simulate an RPC layer that does not preserve the context error.
-			return "", errors.New("executor request interrupted")
+			return llm.PreparedSystemPrompt{}, errors.New("executor request interrupted")
 		}
 	})
 	seedFourRows(t, eng)
@@ -424,10 +426,10 @@ func TestSlashClearRefreshDeadlineIsNotAbort(t *testing.T) {
 			Client: client, Tools: fakeToolSet{}, Provider: "anthropic", ModelID: "claude-x",
 			ConvOpts:   []llm.ConvOption{llm.NewConversation("", "agent")},
 			NativeSink: sink,
-			RefreshSystemPrompt: func(ctx context.Context) (string, error) {
+			RefreshSystemPrompt: func(ctx context.Context) (llm.PreparedSystemPrompt, error) {
 				<-ctx.Done()
 				contextErr = ctx.Err()
-				return "", errors.New(reason)
+				return llm.PreparedSystemPrompt{}, errors.New(reason)
 			},
 		}, NewFrontend(strings.NewReader(""), out, nil))
 		c.NoError(err)

@@ -88,7 +88,7 @@ type Conversation struct {
 	// concurrently.
 	onCompact func(CompactionEvent)
 	// systemRefresh runs on the conversation owner after a committed compaction.
-	systemRefresh func(context.Context) (string, error)
+	systemRefresh func(context.Context) (PreparedSystemPrompt, error)
 
 	// compactSuppressBelow is the usedForCheck value below which proactive
 	// compaction stays suppressed after a FAILED attempt. A persistently
@@ -223,10 +223,27 @@ func (conv *Conversation) SetSystemText(s string) {
 	conv.SetSystem([]msg.Text{{Text: s}})
 }
 
+// PreparedSystemPrompt couples the new text with work that must happen only
+// when that exact prompt is installed. OnInstalled runs inline on the owner;
+// it must not reenter the conversation or block indefinitely.
+type PreparedSystemPrompt struct {
+	Text        string
+	OnInstalled func()
+}
+
+// InstallSystemPrompt installs a successfully prepared prompt on the owner
+// goroutine, with the same concurrency contract as SetSystemText.
+func (conv *Conversation) InstallSystemPrompt(prompt PreparedSystemPrompt) {
+	conv.SetSystemText(prompt.Text)
+	if prompt.OnInstalled != nil {
+		prompt.OnInstalled()
+	}
+}
+
 // SetSystemRefresh registers a system-prompt rebuild after a committed summary
 // compaction. Like SetSystemText, it must not be called concurrently with a send.
 // The callback runs inline; it must honor cancellation and not reenter a send.
-func (conv *Conversation) SetSystemRefresh(f func(context.Context) (string, error)) {
+func (conv *Conversation) SetSystemRefresh(f func(context.Context) (PreparedSystemPrompt, error)) {
 	conv.systemRefresh = f
 }
 
