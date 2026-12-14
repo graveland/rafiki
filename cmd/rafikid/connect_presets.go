@@ -38,18 +38,18 @@ type connectPresets struct{ c *Controller }
 // prefix ("" = all). presets.ErrNotFound cannot arise on a list, so every
 // error surfaces unwrapped for presetError to map to CodeInternal.
 func (m connectPresets) ListPresets(ctx context.Context, prefix string) ([]presets.Record, error) {
-	return m.c.presetStore.List(ctx, spawnOwner(ctx).UserID, prefix)
+	return newPresetBinding(m.c, spawnOwner(ctx).UserID, "").List(ctx, prefix)
 }
 
 // GetPreset returns the latest live row as a one-element slice, or with
 // history every row newest first (deleted ones included). The errors surface
 // unwrapped: presets.ErrNotFound maps to CodeNotFound in presetError.
 func (m connectPresets) GetPreset(ctx context.Context, name string, history bool) ([]presets.Record, error) {
-	owner := spawnOwner(ctx).UserID
+	binding := newPresetBinding(m.c, spawnOwner(ctx).UserID, "")
 	if history {
-		return m.c.presetStore.History(ctx, owner, name)
+		return binding.History(ctx, name)
 	}
-	rec, err := m.c.presetStore.Get(ctx, owner, name)
+	rec, err := binding.Get(ctx, name)
 	if err != nil {
 		return nil, err
 	}

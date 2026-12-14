@@ -40,6 +40,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/oidclogin"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/persist"
+	"go.graveland.dev/rafiki/pkg/pinsdb"
 	"go.graveland.dev/rafiki/pkg/presetsdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providercreds"
@@ -805,6 +806,10 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	}
 
 	ctrl := NewController(st, stateDir, logsDir, socketPath, dumper, pool, rawTrace, rawTraceAll, baseCtx, execStore, userStore, skillStore, prov)
+	ctrl.contextWarning = resolveContextWarning()
+	if pool != nil {
+		ctrl.pins = pinsdb.New(pool)
+	}
 	// The secret store is both the definitions backend and the owner's scrub
 	// source; it is attached before any child can spawn, so the spawn-time typo
 	// check and a later call resolve see the same store.

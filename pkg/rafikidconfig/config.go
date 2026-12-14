@@ -94,6 +94,7 @@ func (d *Duration) UnmarshalTOML(value any) error {
 }
 
 type AgentsConfig struct {
+	ContextWarning        *float64  `toml:"context_warning"`
 	HeartbeatInterval     *Duration `toml:"heartbeat_interval"`
 	MaxDepth              *int64    `toml:"max_depth"`
 	DisableMemoryAutoload *bool     `toml:"disable_memory_autoload"`

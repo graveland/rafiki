@@ -1,0 +1,126 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"log/slog"
+
+	"sync"
+
+	"go.graveland.dev/rafiki/pkg/inject"
+	"go.graveland.dev/rafiki/pkg/toolmeta"
+)
+
+type toolNotice struct {
+	kind   inject.Kind
+	render func(context.Context) string
+}
+
+type toolNoticeQueue struct {
+	entries []toolNotice
+	busy    bool
+}
+
+type toolNoticeQueues struct {
+	mu       sync.Mutex
+	children map[string]*toolNoticeQueue
+}
+
+func (c *Controller) queueToolNotice(childID string, kind inject.Kind, body string) {
+	c.queueToolNoticeRender(childID, kind, func(context.Context) string { return body })
+}
+
+func (c *Controller) queueToolNoticeRender(childID string, kind inject.Kind, render func(context.Context) string) {
+	q := &c.toolNotices
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.children == nil {
+		q.children = make(map[string]*toolNoticeQueue)
+	}
+	child := q.children[childID]
+	if child == nil {
+		child = &toolNoticeQueue{}
+		q.children[childID] = child
+	}
+	child.entries = append(child.entries, toolNotice{kind: kind, render: render})
+}
+
+func (c *Controller) toolNoticesFor(childID string) toolmeta.NoticeSource {
+	return func(ctx context.Context, maxBytes int) (string, func(bool)) {
+		q := &c.toolNotices
+		q.mu.Lock()
+		child := q.children[childID]
+		if child == nil || child.busy {
+			q.mu.Unlock()
+			return "", nil
+		}
+		child.busy = true
+		entries := child.entries // existing entries are immutable until finish
+		q.mu.Unlock()
+		owner := ""
+		if snap, ok := c.st.Get(childID); ok {
+			owner = snap.OwnerUserID
+		}
+		scrub := c.scrubOwner(owner)
+		var out string
+		n := 0
+		var once sync.Once
+		finish := func(delivered bool) {
+			once.Do(func() {
+				q.mu.Lock()
+				defer q.mu.Unlock()
+				if delivered {
+					clear(child.entries[:n])
+					child.entries = child.entries[n:]
+				}
+				child.busy = false
+				if len(child.entries) == 0 {
+					delete(q.children, childID)
+				}
+			})
+		}
+		for _, entry := range entries {
+			if ctx.Err() != nil {
+				finish(false)
+				return "", nil
+			}
+			body := entry.render(ctx)
+			if body == "" {
+				n++
+				continue
+			}
+			envelope, err := inject.Render(entry.kind, body)
+			if err != nil {
+				n++
+				continue
+			}
+			envelope = scrub(envelope)
+			if len(envelope) > maxBytes {
+				slog.Warn("tool notice exceeded the delivery limit; withholding content")
+				envelope, _ = inject.Render(entry.kind, "Notice withheld: exceeds delivery limit.")
+				envelope = scrub(envelope)
+				if len(envelope) > maxBytes {
+					n++ // no framed marker fits in the caller's budget
+					continue
+				}
+			}
+			candidate := envelope
+			if out != "" {
+				candidate = out + "\n\n" + envelope
+			}
+			// Scrubbing the join can grow it too. Do not deliver altered framing
+			// across envelopes: let the next result carry the next whole notice.
+			if len(candidate) > maxBytes || scrub(candidate) != candidate {
+				break
+			}
+			out = candidate
+			n++
+		}
+		if out == "" {
+			finish(n != 0)
+			return "", nil
+		}
+		return out, finish
+	}
+}

@@ -114,6 +114,7 @@ var mcpQuestionToolNames = []string{
 // task_claim requires a child ID.
 var mcpChildToolNames = append(append(slices.Clone(mcpSharedToolNames),
 	"agent_report", "agent_result",
+	"pin", "unpin", "pins", "context_usage",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
 	"memory_watch", "memory_unwatch", "memory_watches"),
 	mcpQuestionToolNames...)

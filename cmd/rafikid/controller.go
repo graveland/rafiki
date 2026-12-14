@@ -57,6 +57,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/nativebus"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/persist"
+	"go.graveland.dev/rafiki/pkg/pins"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/promptfile"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -86,14 +87,20 @@ import (
 // Controller wires together the store, child lifecycle and persistence behind
 // the Connect control plane. It is safe for concurrent use.
 type Controller struct {
-	st         *childstore.Store
-	cm         *ChildManager
-	dumper     *persist.LogDumper
-	startedAt  time.Time
-	socketPath string
-	logsDir    string
-	stateDir   string
-	sweeperWg  sync.WaitGroup
+	pins           pins.Store
+	pinWitnesses   sync.Map // child -> exact installed generation in this daemon
+	pinRunners     sync.Map // child -> in-process pin runner token
+	pinStopped     sync.Map // child -> witnessed local generation that has stopped
+	toolNotices    toolNoticeQueues
+	contextWarning float64
+	st             *childstore.Store
+	cm             *ChildManager
+	dumper         *persist.LogDumper
+	startedAt      time.Time
+	socketPath     string
+	logsDir        string
+	stateDir       string
+	sweeperWg      sync.WaitGroup
 
 	disableMemoryAutoload bool // startup-only: governs fresh rendering, not saved artifacts
 
@@ -1218,6 +1225,7 @@ func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref
 	turnSC := c.trace.TurnSpanContext(childID)
 	// Spans are built from the same single path every consumer reads.
 	c.observeEvent(childID, ev)
+	promptSize, window := c.contextWarningSample(childID, ev)
 	// ONE publisher per child across BOTH the append and the publish. Ordinals
 	// are allocated by the log (the unique (child_id, ordinal) arbitrates
 	// concurrent appends); without this the publish that follows is not ordered,
@@ -1252,6 +1260,7 @@ func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref
 			warnDBFailure("event log append", err, "childId", childID, "type", eventlog.TypeName(ev))
 		} else {
 			ev.Ordinal = &ord
+			c.contextWarningAfterAppend(childID, ev, promptSize, window)
 		}
 	}
 	if c.native != nil {
@@ -2828,6 +2837,36 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 
 	var spawning *child.Child
 	committed := false
+	admittedPins, pinErr := c.spawnPinBatch(ctx, req, presetRec, childID, owner.UserID, forkSourceChild)
+	defer func() {
+		if !committed && admittedPins && !c.claudeExecutorRoutedFor(req.Kind) {
+			c.discardFreshPins(childID)
+		}
+	}()
+	if pinErr != nil {
+		if admittedPins {
+			c.discardFreshPins(childID)
+		}
+		return protocol.SpawnResponseData{}, spawnPinsError(pinErr)
+	}
+	if c.pins != nil && (req.Kind == protocol.KindFundi || req.Kind == protocol.KindClaude) && !c.claudeExecutorRoutedFor(req.Kind) {
+		rec := childstore.ChildRecord{ChildID: childID, OwnerUserID: owner.UserID, DaemonID: c.daemonID, Kind: req.Kind, Name: req.Name, Cwd: req.Cwd, Labels: req.RowLabels, Status: string(protocol.StatusSpawning), SpawnedAt: c.now(), LastActivity: c.now()}
+		defer func() {
+			if !committed {
+				_ = c.tombstoneChild(childID)
+				c.retireClosedPinLaunch(childID)
+			}
+		}()
+		if c.children == nil {
+			return protocol.SpawnResponseData{}, spawnPinsError(errPinClaim)
+		}
+		if err := c.children.Upsert(ctx, rec); err != nil {
+			if errors.Is(err, childstore.ErrNameTaken) {
+				return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrAlreadyExists, Message: "spawn name was taken concurrently; retry", Err: err}
+			}
+			return protocol.SpawnResponseData{}, spawnPinsError(errPinClaim)
+		}
+	}
 	defer func() {
 		if !committed {
 			c.abortSpawn(childID, spawning)
@@ -2853,8 +2892,18 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// reads spec.Env at all (see the "if runner != nil" branch below), so
 	// building it for the executor-routed case is dead weight that invites a
 	// future reader to think it does something.
+	var localPinGeneration string
 	if localClaude {
 		env = append(env, claudeEnv(req.ConfigDir)...)
+		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, owner.UserID, vals.MCPConfig != "")
+		if err != nil {
+			return protocol.SpawnResponseData{}, spawnPinsError(err)
+		}
+		defer func() {
+			if !committed && spawning == nil {
+				c.retireUnsentPinLaunch(childID, localPinGeneration)
+			}
+		}()
 	}
 
 	bin, argv, prov, err := resolveSpawnPlan(req, childID, c.stateDir, vals)
@@ -2931,6 +2980,9 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// The instance now exists, so its launch generation has an owner: the exit
 	// path retires THIS generation, never whatever is current when it runs.
 	spawning = ch
+	if localPinGeneration != "" {
+		c.confirmPinLaunch(childID, localPinGeneration, false)
+	}
 	c.claudeDeliveries.attach(ch, claudeGen)
 
 	// Register the child in the ChildManager immediately after spawn, so any
@@ -3907,9 +3959,19 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	ownerUserID := c.resumeOwnerUserID(ctx, childID, snap)
 
 	var resumeWarnings []string
+	var localPinGeneration string
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &resumeWarnings)
+		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "")
+		if err != nil {
+			return protocol.SpawnResponseData{}, spawnPinsError(err)
+		}
+		defer func() {
+			if localPinGeneration != "" {
+				c.retireUnsentPinLaunch(childID, localPinGeneration)
+			}
+		}()
 	}
 	// claudeEnv is only meaningful for the local-subprocess path — once
 	// claudeRunner returns a non-nil daraja-backed Runner, child.Spawn never
@@ -4024,6 +4086,10 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	}
 	// The instance now exists, so its launch generation has an owner: the exit
 	// path retires THIS generation, never whatever is current when it runs.
+	if localPinGeneration != "" {
+		c.confirmPinLaunch(childID, localPinGeneration, false)
+		localPinGeneration = ""
+	}
 	c.claudeDeliveries.attach(ch, claudeGen)
 
 	// activateLiveChild (baseSnap != nil path): waits for Idle, replaces the
@@ -4146,9 +4212,19 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	}
 
 	var respawnWarnings []string
+	var localPinGeneration string
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &respawnWarnings)
+		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "")
+		if err != nil {
+			return protocol.SpawnResponseData{}, spawnPinsError(err)
+		}
+		defer func() {
+			if localPinGeneration != "" {
+				c.retireUnsentPinLaunch(childID, localPinGeneration)
+			}
+		}()
 	}
 	// See Resume's identical guard: claudeEnv is dead weight once
 	// claudeRunner returns a daraja-backed Runner (child.Spawn never reads
@@ -4234,6 +4310,10 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	}
 	// The instance now exists, so its launch generation has an owner: the exit
 	// path retires THIS generation, never whatever is current when it runs.
+	if localPinGeneration != "" {
+		c.confirmPinLaunch(childID, localPinGeneration, false)
+		localPinGeneration = ""
+	}
 	c.claudeDeliveries.attach(ch, claudeGen)
 
 	// activateLiveChild (baseSnap != nil path): waits for Idle, replaces the
@@ -4686,6 +4766,7 @@ func (c *Controller) Close(childID string) error {
 		if err := c.tombstoneChild(childID); err != nil {
 			return err
 		}
+		c.retireClosedPinLaunch(childID)
 		// The tombstone is what makes the asker durably closed, so republish its
 		// open questions now: a watcher holding one keeps the reply box until it
 		// hears the new state, and a reply to a closed asker is delivered to
@@ -4971,6 +5052,7 @@ func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderTh
 		if err := c.tombstoneChild(s.ChildID); err != nil {
 			return nativeClosed, err
 		}
+		c.retireClosedPinLaunch(s.ChildID)
 	}
 	c.publishChildClosed(s.ChildID)
 	c.st.Delete(s.ChildID)
@@ -5418,6 +5500,11 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	mcp := ch.RelaunchMCPConfigured()
 	var warnings []string
 	req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, c.resumeOwnerUserID(c.controlContext(), childID, snap), mcp, &warnings)
+	if c.pins != nil {
+		if _, err := c.stageLocalClaudePins(c.controlContext(), &req, childID, snap.OwnerUserID, mcp); err != nil {
+			return spawnPinsError(err)
+		}
+	}
 	spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	// No exit teardown runs here (the Child and its launch generation survive
 	// the restart), so the undelivered messages are taken now. A failed restart
@@ -5633,6 +5720,11 @@ func (c *Controller) drainChildStatus(childID string, ch *child.Child) {
 }
 
 func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol.Status) {
+	if prev == protocol.StatusCompacting && newStatus != protocol.StatusCompacting {
+		if s, ok := c.st.Get(childID); ok && s.Kind == protocol.KindClaude {
+			c.queueClaudePins(childID)
+		}
+	}
 	// now feeds only the transition announcement's timestamp — hoisted here
 	// because that is where every other status-change timestamp in this
 	// function is captured. A working spell's start and its heartbeat deadline
@@ -5922,6 +6014,7 @@ const renameCheckTimeout = 5 * time.Second
 func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	c.syncWorkerSilence(childID, ch, protocol.StatusExited)
 	res := ch.ExitResult()
+	c.notePinExit(childID, res.Abandoned)
 	recCode, exitSignal := recordedExit(res)
 	now := time.Now()
 	if exitSnap, ok := c.st.Get(childID); ok {

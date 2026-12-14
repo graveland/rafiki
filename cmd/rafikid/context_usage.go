@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"os"
+	"strconv"
+	"time"
+
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/eventlog"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
+	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providers"
+)
+
+type contextService struct {
+	c       *Controller
+	childID string
+}
+
+func contextModel(s childstore.Snapshot) string {
+	if s.Provider != "" && s.Model != "" {
+		return s.Provider + "/" + s.Model
+	}
+	return s.Model
+}
+
+func (c *Controller) childContextWindow(s childstore.Snapshot) (int, string, bool) {
+	model := contextModel(s)
+	switch s.Kind {
+	case protocol.KindClaude:
+		w, _, ok := c.ContextWindow(model)
+		if !ok || w <= 0 {
+			return 0, "", false
+		}
+		if _, _, _, declared := c.declContextWindow(model); declared {
+			return w, "provider", true
+		}
+		return w, "catalog", true
+	case protocol.KindFundi:
+		set := providersOrDefault(c.providers)
+		if dir, id := c.ownerChatGPTModels(s.OwnerUserID, set, model); dir != nil {
+			if w := dir.contextWindow(id); w > 0 {
+				return w, "owner-models", true
+			}
+		}
+		if c.catalog != nil && set != nil {
+			name, id := providers.SplitRaw(model)
+			if name == "" {
+				name = set.DefaultProvider
+			}
+			if p, ok := set.Get(name); ok {
+				if w, _, ok := c.catalog.ContextWindow(providers.CatalogModelID(p.Kind, id)); ok && w > 0 {
+					return w, "catalog", true
+				}
+			}
+		}
+	}
+	return 0, "", false
+}
+
+func promptTokens(u *rafikiv1.Usage) (int64, bool) {
+	if u == nil || u.InputTokens == nil {
+		return 0, false
+	}
+	var n int64
+	for _, v := range []int64{u.GetInputTokens(), u.GetCacheReadTokens(), u.GetCacheWriteTokens()} {
+		if v < 0 || v > math.MaxInt64-n {
+			return 0, false
+		}
+		n += v
+	}
+	return n, true
+}
+
+func (s contextService) Usage(ctx context.Context) (string, error) {
+	snap, ok := s.c.st.Get(s.childID)
+	if !ok {
+		return "", fmt.Errorf("context usage: child unavailable")
+	}
+	w, source, windowKnown := s.c.childContextWindow(snap)
+	window := "unknown (model context window unavailable)"
+	if windowKnown {
+		window = fmt.Sprintf("%d tokens (%s)", w, source)
+	}
+	prompt, used := "unknown (no recorded usage)", "unknown (prompt size or window unavailable)"
+	if s.c.pool != nil {
+		var rec eventlog.Record
+		rec.ChildID = s.childID
+		err := s.c.pool.QueryRow(ctx, `SELECT ordinal,payload,created_at FROM conversations.event_log
+ WHERE child_id=$1 AND type IN ('turn_end','compaction_boundary') ORDER BY ordinal DESC LIMIT 1`, s.childID).Scan(&rec.Ordinal, &rec.Payload, &rec.CreatedAt)
+		if ev, decode := rec.Decode(); err == nil && decode == nil {
+			if ev.GetCompactionBoundary() != nil {
+				prompt = "unknown since the last compaction"
+			}
+			if n, ok := promptTokens(ev.GetTurnEnd().GetUsage()); ok {
+				prompt = fmt.Sprintf("%d tokens (last call, %s, %s)", n, contextModel(snap), ev.GetTs().AsTime().UTC().Format(time.RFC3339))
+				if windowKnown {
+					used = fmt.Sprintf("%.1f%%", 100*float64(n)/float64(w))
+				}
+			}
+		}
+	}
+	return fmt.Sprintf("prompt: %s\nwindow: %s\nused: %s", prompt, window, used), nil
+}
+
+func resolveContextWarning() float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(paths.ContextWarning), 64); err == nil && v >= 0 && v <= 1 {
+		return v
+	}
+	return 0.8
+}
+
+// Resolve the runtime window before entering publishLocks: owner model
+// discovery may read files. Only the ordinal-ordered flag write happens
+// under that lock, and only after a successful durable append.
+func (c *Controller) contextWarningSample(childID string, ev *rafikiv1.Event) (n int64, w int) {
+	if c.pool == nil || c.contextWarning == 0 {
+		return 0, 0
+	}
+	n, ok := promptTokens(ev.GetTurnEnd().GetUsage())
+	if !ok {
+		return 0, 0
+	}
+	snap, ok := c.st.Get(childID)
+	if !ok {
+		return 0, 0
+	}
+	w, _, known := c.childContextWindow(snap)
+	if !known || float64(n) < c.contextWarning*float64(w) {
+		return 0, 0
+	}
+	return n, w
+}
+
+func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Event, n int64, w int) {
+	boundary := ev.GetCompactionBoundary() != nil
+	if c.pool == nil || (!boundary && w == 0) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.controlContext(), time.Second)
+	defer cancel()
+	// One indexed conditional write provides both the durable dedup and the
+	// daemon fence. A stale daemon must not reset the new daemon's warning.
+	tag, err := c.pool.Exec(ctx, `UPDATE conversations.child SET context_warned=$2
+ WHERE child_id=$1 AND closed_at IS NULL AND daemon_id=$3 AND context_warned<>$2`, childID, !boundary, c.daemonID)
+	if err == nil && !boundary && tag.RowsAffected() == 1 {
+		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). Consider compact with a hand-over before the harness compacts on its own.", 100*float64(n)/float64(w), n, w))
+	}
+}

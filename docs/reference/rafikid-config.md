@@ -178,6 +178,7 @@ size when the RAM probe fails.
 | `agents.heartbeat_interval` | `RAFIKI_HEARTBEAT_INTERVAL` | 4m (0 disables) | Time before an agent heartbeat; zero disables it. |
 | `agents.max_depth` | `RAFIKI_MAX_DEPTH` | 3 | Absolute spawn depth ceiling. |
 | `agents.disable_memory_autoload` | `RAFIKI_DISABLE_MEMORY_AUTOLOAD` | off | Disable memory autoload for agent sessions. |
+| `agents.context_warning` | `RAFIKI_CONTEXT_WARNING` | 0.8 (0 disables) | Fraction of a child's context window at which it is warned once to compact. |
 
 ## `[tools]`
 

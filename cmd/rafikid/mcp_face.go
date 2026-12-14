@@ -136,6 +136,9 @@ func newMCPFace(logger *slog.Logger, quotaStore *quota.Store, ver string) *mcpFa
 func (f *mcpFace) SetController(c *Controller) {
 	f.mu.Lock()
 	f.ctrl = c
+	if c != nil && f.noticesForChild == nil {
+		f.noticesForChild = c.toolNoticesFor
+	}
 	f.mu.Unlock()
 }
 
@@ -500,6 +503,12 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	if isChild {
 		opts.Parent = newParentReporter(ctrl, id.ChildID)
 		opts.ChildID = id.ChildID
+		if s, ok := ctrl.st.Get(id.ChildID); ok && isPinAgent(s) {
+			opts.Context = contextService{ctrl, id.ChildID}
+			if ctrl.pins != nil {
+				opts.Pins = pinService{ctrl, id.ChildID, owner.UserID, ctrl.recall != nil && (s.Kind == protocol.KindClaude || ctrl.spawnPinMemoryRead(resumeRequestFromSnapshot(s, ""), id.ChildID))}
+			}
+		}
 		if f.noticesForChild != nil {
 			opts.Notices = f.noticesForChild(id.ChildID)
 		}
@@ -819,6 +828,7 @@ func (f *mcpFace) controller() *Controller {
 // Tool that implements Materializer; the nil-check in getServer covers the
 // decline.
 var mcpBlueprints = append(append(append([]tools.Tool{
+	&tools.PinBlueprint{}, &tools.UnpinBlueprint{}, &tools.PinsBlueprint{}, &tools.ContextUsageBlueprint{}, &tools.CompactBlueprint{},
 	&tools.AgentSpawnBlueprint{},
 	&tools.AgentListBlueprint{},
 	&tools.AgentViewBlueprint{},

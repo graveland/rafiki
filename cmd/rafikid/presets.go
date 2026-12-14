@@ -406,21 +406,24 @@ func (b presetBinding) List(ctx context.Context, prefix string) ([]presets.Recor
 	if b.c.presetStore == nil {
 		return nil, errors.New("presets unavailable: this daemon has no database")
 	}
-	return b.c.presetStore.List(ctx, b.owner, prefix)
+	records, err := b.c.presetStore.List(ctx, b.owner, prefix)
+	return b.checkedPresetPins(records), err
 }
 
 func (b presetBinding) Get(ctx context.Context, name string) (presets.Record, error) {
 	if b.c.presetStore == nil {
 		return presets.Record{}, errors.New("presets unavailable: this daemon has no database")
 	}
-	return b.c.presetStore.Get(ctx, b.owner, name)
+	rec, err := b.c.presetStore.Get(ctx, b.owner, name)
+	return b.checkedPresetPins([]presets.Record{rec})[0], err
 }
 
 func (b presetBinding) History(ctx context.Context, name string) ([]presets.Record, error) {
 	if b.c.presetStore == nil {
 		return nil, errors.New("presets unavailable: this daemon has no database")
 	}
-	return b.c.presetStore.History(ctx, b.owner, name)
+	records, err := b.c.presetStore.History(ctx, b.owner, name)
+	return b.checkedPresetPins(records), err
 }
 
 func (b presetBinding) Put(ctx context.Context, spec presets.Spec) (presets.Record, error) {
@@ -487,4 +490,19 @@ func (c *Controller) presetStoreForChild(ownerUserID, childID string) tools.Pres
 		return b
 	}
 	return childPresetBinding{b}
+}
+
+// A stored pin can become secret after admission. Do not edit the stored
+// preset or hand an invented pin back to a caller that may round-trip it.
+func (b presetBinding) checkedPresetPins(records []presets.Record) []presets.Record {
+	records = slices.Clone(records)
+	for i := range records {
+		for _, pin := range records[i].Pins {
+			if b.c.refuseSecretInput(b.owner, pin.Text) != nil || b.c.refuseSecretInput(b.owner, pin.MemoryPath) != nil || b.c.refuseSecretInput(b.owner, pin.Why) != nil {
+				records[i].Pins = nil
+				break
+			}
+		}
+	}
+	return records
 }

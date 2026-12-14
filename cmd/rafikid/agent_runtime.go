@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -157,11 +158,56 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			ro.MemoryBlock, suppress = c.relaunchMemory(childID, artifact, ownerUserID, fundiMemoryTools(ro), warnOut...)
 			ro.SuppressRecallNudge = suppress
 		}
-		return inproc.New(inproc.Options{
-			ChildID: childID,
-			Parent:  c.baseCtx,
-			Runtime: ro,
-		}), nil
+		opts := inproc.Options{ChildID: childID, Parent: c.baseCtx, Runtime: ro}
+		if c.pins != nil {
+			ro := &opts.Runtime
+			memoryRead := ro.Recall != nil && ro.AllowsBuiltin("memory_get")
+			ro.Pins = pinService{c, childID, ownerUserID, memoryRead}
+			launch, err := c.preparePinLaunch(ctx, childID, ownerUserID, memoryRead)
+			if err != nil {
+				return nil, err
+			}
+			initial := newPinGeneration()
+			if err := c.stagePinLaunch(ctx, childID, initial, launch); err != nil {
+				c.retireUnsentPinLaunch(childID, initial)
+				return nil, err
+			}
+			s := launch.Snapshot()
+			ro.PinsOperatorBlock, ro.PinsAgentBlock = s.Operator, s.Agent
+			ro.RenderPins = func(refresh context.Context) (string, string, string, error) {
+				if token, _ := c.pinRunners.Load(childID); token != initial {
+					return "", "", "", errPinClaim
+				}
+				launch, err := c.preparePinLaunch(refresh, childID, ownerUserID, memoryRead)
+				if err != nil {
+					return "", "", "", err
+				}
+				gen := newPinGeneration()
+				if err := c.stagePinLaunch(refresh, childID, gen, launch); err != nil {
+					return "", "", "", err
+				}
+				s := launch.Snapshot()
+				return s.Operator, s.Agent, gen, nil
+			}
+			ro.OnSystemInstalled = func(gen string) {
+				if token, _ := c.pinRunners.Load(childID); token == initial {
+					c.confirmPinLaunch(childID, gen, true)
+				}
+			}
+			opts.Build = func(buildCtx context.Context, fe *fundi.Frontend, ro fundi.RuntimeOptions) (*fundi.Engine, func(), error) {
+				c.pinRunners.Store(childID, initial)
+				c.pinWitnesses.Delete(childID)
+				engine, shutdown, err := fundi.BuildRuntime(buildCtx, fe, ro)
+				if err != nil {
+					c.pinRunners.CompareAndDelete(childID, initial)
+					c.retireUnsentPinLaunch(childID, initial)
+					return nil, nil, err
+				}
+				c.confirmPinLaunch(childID, initial, false)
+				return engine, func() { shutdown(); c.pinRunners.CompareAndDelete(childID, initial) }, nil
+			}
+		}
+		return inproc.New(opts), nil
 	case protocol.KindClaude:
 		return c.claudeRunnerWithContext(ctx, req, childID, ownerName, ownerUserID, snap, artifact, warnOut...)
 	case protocol.KindScript:
@@ -223,11 +269,37 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	} else {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, mcp, warnOut...)
 	}
+	before := c.beforeDarajaLaunch(req, childID, ownerUserID, exec.ID, snap)
+	var pinGeneration string
+	if c.pins != nil {
+		launch, err := c.preparePinLaunch(ctx, childID, ownerUserID, mcp)
+		if err != nil {
+			return nil, err
+		}
+		setLaunchPinBlocks(&req, launch)
+		commit := before
+		before = func(ctx context.Context, digest [sha256.Size]byte) error {
+			if err := commit(ctx, digest); err != nil {
+				return err
+			}
+			value, ok := c.darajaNoticeBindings.Load(childID)
+			if !ok || value.(darajaNoticeBinding).digest != digest {
+				return errPinClaim
+			}
+			pinGeneration = value.(darajaNoticeBinding).launch
+			if err := c.stagePinLaunch(ctx, childID, pinGeneration, launch); err != nil {
+				c.retireUnsentPinLaunch(childID, pinGeneration)
+				return err
+			}
+			c.pinWitnesses.Delete(childID)
+			return nil
+		}
+	}
 	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
 	result, err := darajapool.Launch(c.controlContext(), darajapool.LaunchParams{
 		ManagedRelaunch: snap != nil,
-		BeforeLaunch:    c.beforeDarajaLaunch(req, childID, ownerUserID, exec.ID, snap),
+		BeforeLaunch:    before,
 		ExecPool:        c.execPoolConn,
 		Pool:            c.darajaPool,
 		Registry:        c.darajaReg,
@@ -243,6 +315,11 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 			c.noticeDarajaUncertain(*snap, "remote launch intent remains unverified after launch failed")
 		}
 		return nil, fmt.Errorf("launch daraja on executor %s: %w", exec.ID, err)
+	}
+	if pinGeneration != "" {
+		// Launch succeeds only after the matching authenticated digest connects;
+		// cmdDaraja calls Host.Start with that spec before opening its relay.
+		c.confirmPinLaunch(childID, pinGeneration, false)
 	}
 	// A rafiki-mode child's workspace tools are served by the MCP face, which
 	// needs THIS child's executor client to run them on. The binding is
@@ -1057,6 +1134,8 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// scrubOwnerFunc resolves per call, so a write's invalidation and the TTL
 	// reach a child that was spawned before the value existed.
 	ro.Scrub = c.scrubOwnerFunc(ownerUserID)
+	ro.Notices = c.toolNoticesFor(childID)
+	ro.Context = contextService{c, childID}
 	// Publish this child's native events onto its own bus. childID is the
 	// daemon-stamped id, captured here rather than passed as a parameter to
 	// anything the model can influence.

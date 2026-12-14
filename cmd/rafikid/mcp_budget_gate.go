@@ -16,6 +16,7 @@ import (
 // asked whether to raise it, and a question is refused before anything is
 // stored or delivered if the gate blocked it.
 var budgetGateExempt = map[string]bool{
+	"pin": true, "unpin": true, "pins": true, "context_usage": true,
 	"agent_report":      true,
 	"agent_result":      true,
 	"question_create":   true,

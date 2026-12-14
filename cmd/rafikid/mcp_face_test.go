@@ -23,6 +23,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/pinsdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/pymodules"
 	"go.graveland.dev/rafiki/pkg/quota"
@@ -373,6 +374,7 @@ func mcpQuotaInventory(t *testing.T, token string, actor recall.Actor) []string 
 	c := assert.NewAborting(t)
 	face, _ := mcpFaceFixture(t)
 	ctrl := face.controller()
+	ctrl.pins = pinsdb.New(nil) // materialization only; this fixture never executes pin SQL
 	registerMCPChild(t, ctrl, "u-alice", "c_child")
 	st := &ingressMemoryStore{live: "fixture-live", pending: "fixture-proposal"}
 	ctrl.recall = &recallRuntime{st: st}
@@ -1028,6 +1030,7 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		"agent_tags",
 		"agent_untag",
 		"agent_view",
+		"context_usage",
 		"conversation_export",
 		"conversation_list",
 		"conversation_query",
@@ -1044,6 +1047,8 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		"memory_read",
 		"memory_tree",
 		"memory_verify",
+		"pin",
+		"pins",
 		"quota_status",
 		"recall",
 		"recall_context",
@@ -1056,6 +1061,7 @@ func TestChildTokenGetsTheUserToolSet(t *testing.T) {
 		"task_list",
 		"task_release",
 		"task_update",
+		"unpin",
 	}
 	c.EqDiff(want, names, "child-token tool set")
 
@@ -1133,13 +1139,15 @@ func TestMCPEntitlementIsOneSpelling(t *testing.T) {
 func TestMCPFaceChildCallerGetsParentTools(t *testing.T) {
 	c := assert.NewCollecting(t)
 	face, _ := mcpFaceFixture(t)
+	registerMCPChild(t, face.controller(), "u-alice", "c-child")
+	face.controller().pins = pinsdb.New(nil)
 	child := httptest.NewRequest(http.MethodPost, mcpFacePath, nil)
 	child = child.WithContext(server.WithIdentity(child.Context(), &server.Identity{
 		UserID: "u-alice", ChildID: "c-child", Via: server.ProvenanceChildToken,
 	}))
 
 	names := mcpToolNames(t, mcpConnect(t, face.getServer(child)))
-	for _, name := range []string{"agent_report", "agent_result"} {
+	for _, name := range []string{"agent_report", "agent_result", "pin", "unpin", "pins", "context_usage"} {
 		c.Contains(names, name, "child caller's tool list is missing")
 	}
 }
@@ -1404,4 +1412,19 @@ func TestMCPTaskUpdateRefusesLegacyAutoLoadResolution(t *testing.T) {
 	c.NoError(err)
 	c.False(res.IsError)
 	c.StrContains(mcpToolResultText(t, res), "legacy row")
+}
+
+func TestMCPFaceNoticeProductionBinding(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id := usageFixture(t)
+	call := mountedPinTools(t, f.ctrl, id, f.owner)
+	f.ctrl.contextWarning = 0.8
+	f.ctrl.publishEvent(id, usageTurn(id, 50))
+	text, isErr := call("context_usage", `{}`)
+	a.False(isErr, text)
+	a.StrContains(text, `<rafiki-event source="context-usage">`)
+	a.StrContains(text, "Your context is 80.0% full")
+	text, isErr = call("context_usage", `{}`)
+	a.False(isErr, text)
+	a.NotStrContains(text, `<rafiki-event source="context-usage">`)
 }

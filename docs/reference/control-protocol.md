@@ -5076,6 +5076,10 @@ JSON-RPC transport error and never a successful result carrying the text.
 | `recall` | Search past conversations and saved memories by keyword and meaning. Returns one line per hit (`m:` memory, `s:` summary, `w:` window). `meta`, `verified_since` (RFC3339), and `exclude_expired` filter only memory hits. Conversation results cover what the credential can see; memories are always the caller's own. Child callers use the owner's non-admin identity for this tool group. The whole group declines when there is no recall store |
 | `recall_context` | Expand one recall hit: a window returns the surrounding messages (tool results collapsed to size markers), a summary its full text and conversation id, a memory its full body |
 | `memory_put` | Replace a memory at its full `path` and return its version. Omit `expect_version` for an unconditional put; `0` requires absence and a positive value must match the current version. Identical body, meta and `valid_until` only refresh verification. Omitting `valid_until` clears any expiry |
+| `pin` | Save verbatim text or an owner memory path as a pending note for your own child, with a reason |
+| `unpin` | Remove a pending pin by ID; does not rewrite the running prompt |
+| `pins` | Inspect your confirmed historical and pending pins, with rendered budget and explicit unknown or withheld states |
+| `context_usage` | Show the last recorded prompt token count, model window, and percentage when known |
 | `memory_get` | Read one memory's full body, metadata, version, size, and timestamps; an absent key is a tool error |
 | `memory_read` | Read numbered lines of one memory, starting at 1 and returning up to 200 lines by default. An empty body returns `(empty memory)` |
 | `memory_edit` | Replace one unique, non-empty exact match under a row lock |
