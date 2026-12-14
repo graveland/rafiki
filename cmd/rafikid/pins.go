@@ -311,6 +311,31 @@ func (c *Controller) stagePinLaunch(ctx context.Context, id, generation string, 
 	return nil
 }
 
+// stageCheckedPinLaunch returns no witness candidate when there is nothing to
+// record, or when a checked replacement cannot be recorded at the history cap.
+// Even an empty projection must be staged if history exists: a positively
+// installed empty snapshot supersedes the previous active set after unpin.
+func (c *Controller) stageCheckedPinLaunch(ctx context.Context, id, generation string, launch pins.Launch, replacement bool) (string, error) {
+	if launch.Snapshot().Section() == "" {
+		ids, err := c.pins.ListLaunchIDs(ctx, id, "")
+		if err != nil {
+			return "", pinFailure(err)
+		}
+		if len(ids) == 0 {
+			return "", nil
+		}
+	}
+	if err := c.stagePinLaunch(ctx, id, generation, launch); err != nil {
+		// SaveLaunch checked the open daemon claim before testing the cap. The
+		// rejected ID cannot have been saved; do not evict or activate anything.
+		if replacement && errors.Is(err, pins.ErrLaunchLimit) {
+			return "", nil
+		}
+		return "", err
+	}
+	return generation, nil
+}
+
 func newPinGeneration() string { return uuid.NewString() }
 
 // Do not delete a durable pointer on an ambiguous replacement. Display only
@@ -345,60 +370,62 @@ func (c *Controller) queueClaudePins(id string) {
 	if c.pins == nil {
 		return
 	}
-	c.queueToolNoticeRender(id, inject.KindPins, func(ctx context.Context) string {
+	c.queueToolNoticeRender(id, inject.KindPins, func(ctx context.Context) (string, error) {
 		snap, ok := c.st.Get(id)
 		if !ok {
-			return ""
+			return "", errPinClaim
 		}
 		service := pinService{c, id, snap.OwnerUserID, c.claudeMCPEnabled(snap.Kind)}
-		if service.open(ctx) != nil {
-			return ""
+		if err := service.open(ctx); err != nil {
+			return "", err
 		}
 		// LOST deliberately uses all live pins. Never infer empty membership from
 		// an unknown or withheld historical generation.
 		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, service.memoryRead)
-		text := "Pins withheld: could not verify a safe pin projection."
-		if err == nil {
-			projection := launch.Snapshot()
-			text = projection.Section()
-			if !reinjectActivePins && !projection.Withheld {
-				historicID, historic, err := c.pins.LoadActive(ctx, id)
-				witness, _ := c.pinWitnesses.Load(id)
-				// An uncertain/withheld membership cannot prove that any pin is
-				// already in context. Retain all checked live entries in that case.
-				if err == nil && historicID != "" && witness == historicID && !historic.Withheld {
-					checked, err := c.pinPolicy(id, snap.OwnerUserID, service.memoryRead).Recheck(ctx, historic)
-					known := err == nil && !checked.Withheld
-					active := make(map[string]bool, len(checked.Entries))
-					for _, e := range checked.Entries {
-						if e.Pin.ID == "" {
-							known = false
-						}
-						active[e.Pin.ID] = true
+		if err != nil {
+			return "", err
+		}
+		projection := launch.Snapshot()
+		text := projection.Section()
+		if !reinjectActivePins && !projection.Withheld {
+			historicID, historic, err := c.pins.LoadActive(ctx, id)
+			witness, _ := c.pinWitnesses.Load(id)
+			// An uncertain/withheld membership cannot prove that any pin is
+			// already in context. Retain all checked live entries in that case.
+			if err == nil && historicID != "" && witness == historicID && !historic.Withheld {
+				checked, err := c.pinPolicy(id, snap.OwnerUserID, service.memoryRead).Recheck(ctx, historic)
+				known := err == nil && !checked.Withheld
+				active := make(map[string]bool, len(checked.Entries))
+				for _, e := range checked.Entries {
+					if e.Pin.ID == "" {
+						known = false
 					}
-					if known {
-						var pending []string
-						for _, e := range projection.Entries {
-							if e.Pin.ID != "" && !active[e.Pin.ID] {
-								pending = append(pending, e.Text)
-							}
+					active[e.Pin.ID] = true
+				}
+				if known {
+					var pending []string
+					for _, e := range projection.Entries {
+						if e.Pin.ID != "" && !active[e.Pin.ID] {
+							pending = append(pending, e.Text)
 						}
-						text = strings.Join(pending, "\n\n")
 					}
+					text = strings.Join(pending, "\n\n")
 				}
 			}
 		}
-		if text == "" {
-			return ""
+		if text != "" {
+			envelope, err := inject.Render(inject.KindPins, text)
+			if err != nil {
+				return "", err
+			}
+			if err := c.refuseSecretInput(snap.OwnerUserID, envelope); err != nil {
+				return "", err
+			}
 		}
-		envelope, _ := inject.Render(inject.KindPins, text)
-		if c.refuseSecretInput(snap.OwnerUserID, envelope) != nil {
-			return ""
+		if err := service.open(ctx); err != nil {
+			return "", err
 		}
-		if service.open(ctx) != nil {
-			return ""
-		}
-		return text
+		return text, nil
 	})
 }
 
@@ -419,7 +446,7 @@ func (c *Controller) claudeExecutorRoutedFor(kind string) bool {
 	return kind == protocol.KindClaude && c.claudeExecutorRouted()
 }
 
-func (c *Controller) stageLocalClaudePins(ctx context.Context, req *protocol.SpawnRequest, id, owner string, mcp bool) (string, error) {
+func (c *Controller) stageLocalClaudePins(ctx context.Context, req *protocol.SpawnRequest, id, owner string, mcp, replacement bool) (string, error) {
 	if c.pins == nil {
 		return "", nil
 	}
@@ -427,9 +454,10 @@ func (c *Controller) stageLocalClaudePins(ctx context.Context, req *protocol.Spa
 	if err != nil {
 		return "", err
 	}
-	generation := newPinGeneration()
-	if err = c.stagePinLaunch(ctx, id, generation, launch); err != nil {
-		c.retireUnsentPinLaunch(id, generation)
+	candidate := newPinGeneration()
+	generation, err := c.stageCheckedPinLaunch(ctx, id, candidate, launch, replacement)
+	if err != nil {
+		c.retireUnsentPinLaunch(id, candidate)
 		return "", err
 	}
 	setLaunchPinBlocks(req, launch)

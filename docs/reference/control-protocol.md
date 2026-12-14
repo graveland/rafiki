@@ -2342,6 +2342,9 @@ capability. Admission considers explicit spawn pins first, then the selected
 preset's pins, then the fork source's pins. The first exact text or memory
 path wins within its kind; deduplication and the total pin budget are applied
 at admission, not when resolving the preset. Callers cannot set a pin's origin.
+If retained launch snapshots fill the history cap, a relaunch or interrupt
+can still use the checked pin projection. It does not record or claim a new
+active snapshot, so `pins()` reports active pins as unknown in that case.
 
 The guard is enforced as the child-allowed SET, not a literal list of 15 —
 so a NEW `SpawnRequest` field is operator-only by default. Adding one
@@ -3204,6 +3207,9 @@ live; `GetPreset{history: true}` returns every version, deleted included,
 newest first. A deleted name later re-put starts a new version line.
 
 `PresetRow.pins` (26) uses the same repeated `PinSpec` as `SpawnRequest.pins`.
+Preset reads omit the entire pin list if a stored pin spec matches a known
+secret. This does not change the stored preset. Readback does not distinguish
+withheld pins from an empty list, so saving that readback can omit the pins.
 The list is additive, not a tri-state allowlist: absent and empty both add no pins.
 Preset reads return the pin text or memory path as stored, not resolved
 memory bodies.

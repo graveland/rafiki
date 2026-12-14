@@ -141,6 +141,13 @@ func run() int {
 		http:      &http.Client{Timeout: 120 * time.Second},
 		done:      make(chan struct{}),
 	}
+	// A hosted interrupt test needs the same session on each --resume.
+	// Other tests still use a per-process identity to exercise replay fences.
+	if os.Getenv("FAKE_CLAUDE_KEEP_RESUMED_SESSION") == "1" {
+		if resumed := flagValue(argv, "--resume"); resumed != "" {
+			f.sessionID = resumed
+		}
+	}
 	if f.model == "" {
 		f.model = os.Getenv("ANTHROPIC_CUSTOM_MODEL_OPTION")
 	}

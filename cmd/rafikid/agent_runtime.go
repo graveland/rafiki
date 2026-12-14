@@ -167,44 +167,47 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			if err != nil {
 				return nil, err
 			}
-			initial := newPinGeneration()
-			if err := c.stagePinLaunch(ctx, childID, initial, launch); err != nil {
-				c.retireUnsentPinLaunch(childID, initial)
+			runnerToken := newPinGeneration()
+			initial, err := c.stageCheckedPinLaunch(ctx, childID, runnerToken, launch, snap != nil)
+			if err != nil {
+				c.retireUnsentPinLaunch(childID, runnerToken)
 				return nil, err
 			}
 			s := launch.Snapshot()
 			ro.PinsOperatorBlock, ro.PinsAgentBlock = s.Operator, s.Agent
 			ro.RenderPins = func(refresh context.Context) (string, string, string, error) {
-				if token, _ := c.pinRunners.Load(childID); token != initial {
+				if token, _ := c.pinRunners.Load(childID); token != runnerToken {
 					return "", "", "", errPinClaim
 				}
 				launch, err := c.preparePinLaunch(refresh, childID, ownerUserID, memoryRead)
 				if err != nil {
 					return "", "", "", err
 				}
-				gen := newPinGeneration()
-				if err := c.stagePinLaunch(refresh, childID, gen, launch); err != nil {
+				gen, err := c.stageCheckedPinLaunch(refresh, childID, newPinGeneration(), launch, false)
+				if err != nil {
 					return "", "", "", err
 				}
 				s := launch.Snapshot()
 				return s.Operator, s.Agent, gen, nil
 			}
 			ro.OnSystemInstalled = func(gen string) {
-				if token, _ := c.pinRunners.Load(childID); token == initial {
+				if token, _ := c.pinRunners.Load(childID); token == runnerToken {
 					c.confirmPinLaunch(childID, gen, true)
 				}
 			}
 			opts.Build = func(buildCtx context.Context, fe *fundi.Frontend, ro fundi.RuntimeOptions) (*fundi.Engine, func(), error) {
-				c.pinRunners.Store(childID, initial)
+				c.pinRunners.Store(childID, runnerToken)
 				c.pinWitnesses.Delete(childID)
 				engine, shutdown, err := fundi.BuildRuntime(buildCtx, fe, ro)
 				if err != nil {
-					c.pinRunners.CompareAndDelete(childID, initial)
+					c.pinRunners.CompareAndDelete(childID, runnerToken)
 					c.retireUnsentPinLaunch(childID, initial)
 					return nil, nil, err
 				}
-				c.confirmPinLaunch(childID, initial, false)
-				return engine, func() { shutdown(); c.pinRunners.CompareAndDelete(childID, initial) }, nil
+				if initial != "" {
+					c.confirmPinLaunch(childID, initial, false)
+				}
+				return engine, func() { shutdown(); c.pinRunners.CompareAndDelete(childID, runnerToken) }, nil
 			}
 		}
 		return inproc.New(opts), nil
@@ -286,11 +289,13 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 			if !ok || value.(darajaNoticeBinding).digest != digest {
 				return errPinClaim
 			}
-			pinGeneration = value.(darajaNoticeBinding).launch
-			if err := c.stagePinLaunch(ctx, childID, pinGeneration, launch); err != nil {
-				c.retireUnsentPinLaunch(childID, pinGeneration)
+			candidate := value.(darajaNoticeBinding).launch
+			gen, err := c.stageCheckedPinLaunch(ctx, childID, candidate, launch, snap != nil)
+			if err != nil {
+				c.retireUnsentPinLaunch(childID, candidate)
 				return err
 			}
+			pinGeneration = gen
 			c.pinWitnesses.Delete(childID)
 			return nil
 		}

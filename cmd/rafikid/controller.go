@@ -2849,7 +2849,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}
 		return protocol.SpawnResponseData{}, spawnPinsError(pinErr)
 	}
-	if c.pins != nil && (req.Kind == protocol.KindFundi || req.Kind == protocol.KindClaude) && !c.claudeExecutorRoutedFor(req.Kind) {
+	if admittedPins && !c.claudeExecutorRoutedFor(req.Kind) {
 		rec := childstore.ChildRecord{ChildID: childID, OwnerUserID: owner.UserID, DaemonID: c.daemonID, Kind: req.Kind, Name: req.Name, Cwd: req.Cwd, Labels: req.RowLabels, Status: string(protocol.StatusSpawning), SpawnedAt: c.now(), LastActivity: c.now()}
 		defer func() {
 			if !committed {
@@ -2895,7 +2895,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	var localPinGeneration string
 	if localClaude {
 		env = append(env, claudeEnv(req.ConfigDir)...)
-		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, owner.UserID, vals.MCPConfig != "")
+		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, owner.UserID, vals.MCPConfig != "", false)
 		if err != nil {
 			return protocol.SpawnResponseData{}, spawnPinsError(err)
 		}
@@ -3963,7 +3963,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &resumeWarnings)
-		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "")
+		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "", true)
 		if err != nil {
 			return protocol.SpawnResponseData{}, spawnPinsError(err)
 		}
@@ -4216,7 +4216,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	env, vals := c.buildEnv(req, childID, c.socketPath)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &respawnWarnings)
-		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "")
+		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "", true)
 		if err != nil {
 			return protocol.SpawnResponseData{}, spawnPinsError(err)
 		}
@@ -5501,7 +5501,7 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	var warnings []string
 	req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, c.resumeOwnerUserID(c.controlContext(), childID, snap), mcp, &warnings)
 	if c.pins != nil {
-		if _, err := c.stageLocalClaudePins(c.controlContext(), &req, childID, snap.OwnerUserID, mcp); err != nil {
+		if _, err := c.stageLocalClaudePins(c.controlContext(), &req, childID, snap.OwnerUserID, mcp, true); err != nil {
 			return spawnPinsError(err)
 		}
 	}

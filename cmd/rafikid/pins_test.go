@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/childstore"
@@ -269,4 +270,182 @@ func TestPinPresetReadWithholdsNewSecret(t *testing.T) {
 	raw, err := c.presetStore.Get(t.Context(), f.owner, rec.Name)
 	a.NoError(err)
 	a.Len(raw.Pins, 1)
+}
+
+func TestLaunchPinsRepeatedFundiRelaunch(t *testing.T) {
+	for _, pinned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pinned=%t", pinned), func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f := memoryBlockFixture(t)
+			c := f.ctrl
+			c.daemonID = uniqueForkName("daemon")
+			c.pins = pinsdb.New(f.pool)
+			ctx := t.Context()
+			req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: t.TempDir()}
+			const body = "keep this rule across engine replacements"
+			if pinned {
+				req.Pins = []protocol.PinSpec{{Text: body, Why: "test rule"}}
+			}
+			res, err := c.Spawn(ctx, req, users.Identity{UserID: f.owner})
+			a.NoError(err)
+			id := res.ChildID
+			svc := pinService{c, id, f.owner, true}
+			for cycle := 0; cycle <= pins.MaxLaunches+1; cycle++ {
+				ids, err := c.pins.ListLaunchIDs(ctx, id, "")
+				a.NoError(err)
+				want := 0
+				if pinned {
+					want = min(cycle+1, pins.MaxLaunches)
+				}
+				a.Len(ids, want)
+				text, err := svc.List(ctx)
+				a.NoError(err)
+				witnessed := pinned && cycle < pins.MaxLaunches
+				a.Eq(witnessed, strings.Contains(text, "Active pins: confirmed;"))
+				if !witnessed {
+					a.StrContains(text, "Active pins: unknown")
+				}
+				if pinned {
+					a.StrContains(text, body)
+				}
+				_, err = c.Kill(ctx, id, 2*time.Second, time.Second)
+				a.NoError(err)
+				if cycle == pins.MaxLaunches+1 {
+					break
+				}
+				// A daemon restart loses the local witness and stop proof. Keep the
+				// actual DB history and exercise production RespawnChild/BuildRuntime.
+				c.pinWitnesses.Delete(id)
+				c.pinStopped.Delete(id)
+				_, err = c.RespawnChild(ctx, id, "")
+				a.NoError(err, "cycle %d", cycle)
+			}
+		})
+	}
+}
+
+func TestLaunchPinsRelaunchInstallsEmptyAfterUnpin(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := memoryBlockFixture(t)
+	c := f.ctrl
+	c.daemonID = uniqueForkName("daemon")
+	c.pins = pinsdb.New(f.pool)
+	ctx := t.Context()
+	res, err := c.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: t.TempDir(), Pins: []protocol.PinSpec{{Text: "removed rule", Why: "test"}}}, users.Identity{UserID: f.owner})
+	a.NoError(err)
+	id := res.ChildID
+	svc := pinService{c, id, f.owner, true}
+	rows, err := c.pins.List(ctx, id)
+	a.NoError(err)
+	a.Len(rows, 1)
+	_, err = svc.Unpin(ctx, rows[0].ID)
+	a.NoError(err)
+	text, err := svc.List(ctx)
+	a.NoError(err)
+	a.StrContains(text, "removed rule")
+	_, err = c.Kill(ctx, id, 2*time.Second, time.Second)
+	a.NoError(err)
+	_, err = c.RespawnChild(ctx, id, "")
+	a.NoError(err)
+	text, err = svc.List(ctx)
+	a.NoError(err)
+	a.StrContains(text, "Active pins: confirmed empty")
+	a.NotStrContains(text, "removed rule")
+}
+
+func TestPinSpawnForkInheritsAndDeduplicatesBeforeLimit(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := memoryBlockFixture(t)
+	c := f.ctrl
+	c.daemonID = uniqueForkName("daemon")
+	c.pins = pinsdb.New(f.pool)
+	c.presetStore = presetsdb.NewPostgresStore(f.pool)
+	ctx := t.Context()
+	source := uniqueForkName("source")
+	f.forkableChild(t, source, "", "", f.owner, 1)
+	const dup = "shared rule"
+	sourcePins := []pins.AdmissionPin{{Pin: pins.Pin{Kind: pins.KindText, Body: dup, Why: "source reason"}, Origin: pins.OriginSpawn}}
+	for i := range pins.MaxPins - 3 {
+		sourcePins = append(sourcePins, pins.AdmissionPin{Pin: pins.Pin{Kind: pins.KindText, Body: fmt.Sprintf("inherited rule %d", i), Why: "source reason"}, Origin: pins.OriginSpawn})
+	}
+	_, err := c.pins.AddAll(ctx, source, f.owner, sourcePins, c.pinPolicy(source, f.owner, true))
+	a.NoError(err)
+	_, err = c.pins.Add(ctx, pins.Pin{ChildID: source, OwnerUserID: f.owner, Kind: pins.KindText, Source: pins.SourceAgent, Body: "inherited agent note", Why: "source agent reason"}, c.pinPolicy(source, f.owner, true))
+	a.NoError(err)
+	before, err := c.pins.List(ctx, source)
+	a.NoError(err)
+	rec, err := c.putPreset(ctx, f.owner, "", presets.Spec{Name: uniqueForkName("preset"), Kind: protocol.KindFundi, Model: forkTestModel, Pins: []protocol.PinSpec{{Text: dup, Why: "preset duplicate"}, {Text: "preset rule", Why: "preset reason"}}})
+	a.NoError(err)
+	out, err := c.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: t.TempDir(), Preset: rec.Name, ForkFrom: &protocol.ForkFrom{ChildID: source}, Pins: []protocol.PinSpec{{Text: dup, Why: "spawn wins"}}}, users.Identity{UserID: f.owner})
+	a.NoError(err)
+	rows, err := c.pins.List(ctx, out.ChildID)
+	a.NoError(err)
+	a.Len(rows, pins.MaxPins)
+	a.Eq(dup, rows[0].Body)
+	a.Eq("spawn wins", rows[0].Why)
+	a.Eq("preset rule", rows[1].Body)
+	for i, row := range rows[2:] {
+		a.Eq(before[i+1].Body, row.Body)
+		a.Eq(pins.SourceOperator, row.Source)
+	}
+	_, snap, err := c.pins.LoadActive(ctx, out.ChildID)
+	a.NoError(err)
+	a.StrContains(snap.Operator, "inherited agent note")
+	a.Eq("", snap.Agent)
+	after, err := c.pins.List(ctx, source)
+	a.NoError(err)
+	a.EqDeep(before, after)
+}
+
+func TestPinSpawnRequiresMemoryReadEvenForExistingMemory(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := memoryBlockFixture(t)
+	c := f.ctrl
+	c.daemonID = uniqueForkName("daemon")
+	c.pins = pinsdb.New(f.pool)
+	const key = "projects.demo.about"
+	const body = "resolved protected-by-capability fixture"
+	putSpawnMemory(t, f, "projects.demo", body)
+	ctx := t.Context()
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: memoryBlockRepo(t), Tools: "task_list", Pins: []protocol.PinSpec{{MemoryPath: key, Why: "retain exact memory"}}}
+	owner := users.Identity{UserID: f.owner}
+	_, err := c.Spawn(ctx, req, owner)
+	a.True(err != nil, "memory pin admitted without memory_get")
+	a.StrContains(err.Error(), "check memory access")
+	req.Tools = "memory_get,task_list"
+	out, err := c.Spawn(ctx, req, owner)
+	a.NoError(err)
+	rows, err := c.pins.List(ctx, out.ChildID)
+	a.NoError(err)
+	a.Len(rows, 1)
+	a.Eq(key, rows[0].Path)
+	_, snap, err := c.pins.LoadActive(ctx, out.ChildID)
+	a.NoError(err)
+	a.StrContains(snap.Section(), body)
+}
+
+func TestClaudePinsReinjectionRetriesWhenFramingCheckFails(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id := usageFixture(t)
+	c := f.ctrl
+	c.pins = pinsdb.New(f.pool)
+	svc := pinService{c, id, f.owner, false}
+	_, err := svc.Pin(t.Context(), "checked pin body", "", "test")
+	a.NoError(err)
+	c.handleStatusChange(id, protocol.StatusIdle, protocol.StatusCompacting)
+	// This value matches only the full notice envelope, not the pin section.
+	src := &fakeScrubSource{values: []secrets.ScrubValue{{Name: "fixture", Field: "value", Value: []byte(`<rafiki-event source="pins">`)}}}
+	c.secrets.scrubSources = []secrets.ScrubSource{src}
+	c.invalidateOwnerScrubber(f.owner)
+	next := c.toolNoticesFor(id)
+	text, finish := next(t.Context(), pins.MaxRenderedBytes+512)
+	a.Eq("", text)
+	a.True(finish == nil)
+	src.values = nil
+	c.invalidateOwnerScrubber(f.owner)
+	text, finish = next(t.Context(), pins.MaxRenderedBytes+512)
+	a.StrContains(text, "checked pin body")
+	finish(true)
+	text, _ = next(t.Context(), pins.MaxRenderedBytes+512)
+	a.Eq("", text)
 }

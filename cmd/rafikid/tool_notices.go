@@ -14,7 +14,7 @@ import (
 
 type toolNotice struct {
 	kind   inject.Kind
-	render func(context.Context) string
+	render func(context.Context) (string, error)
 }
 
 type toolNoticeQueue struct {
@@ -28,10 +28,10 @@ type toolNoticeQueues struct {
 }
 
 func (c *Controller) queueToolNotice(childID string, kind inject.Kind, body string) {
-	c.queueToolNoticeRender(childID, kind, func(context.Context) string { return body })
+	c.queueToolNoticeRender(childID, kind, func(context.Context) (string, error) { return body, nil })
 }
 
-func (c *Controller) queueToolNoticeRender(childID string, kind inject.Kind, render func(context.Context) string) {
+func (c *Controller) queueToolNoticeRender(childID string, kind inject.Kind, render func(context.Context) (string, error)) {
 	q := &c.toolNotices
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -85,7 +85,10 @@ func (c *Controller) toolNoticesFor(childID string) toolmeta.NoticeSource {
 				finish(false)
 				return "", nil
 			}
-			body := entry.render(ctx)
+			body, err := entry.render(ctx)
+			if err != nil {
+				break // reserve only the successful prefix; retry this entry later
+			}
 			if body == "" {
 				n++
 				continue
