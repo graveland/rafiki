@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/compactops"
@@ -24,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/routing"
 
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
@@ -1148,6 +1150,228 @@ func TestCompactCommandCommitFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The daemon reacts to agent_end on stdout; do not enqueue the compact frame
+// while the original turn is still running (that only tests queue priority).
+func TestCompactCommandAfterTerminalTool(t *testing.T) {
+	for _, mode := range []string{"success", "retry", "phase conflict then kill", "kill during commit", "kill before frame"} {
+		t.Run(mode, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			ctx, kill := context.WithCancel(t.Context())
+			defer kill()
+			opts := fakeRuntimeOptions(t, t.TempDir())
+			opts.FakeTurns = ""
+			toolStarted, admit := make(chan struct{}), make(chan struct{})
+			opts.Compact = compactServiceFunc(func(ctx context.Context, _, _, _ string) (string, bool, error) {
+				close(toolStarted)
+				select {
+				case <-admit:
+					return "admitted", true, nil
+				case <-ctx.Done():
+					return "", false, ctx.Err()
+				}
+			})
+			input, envelope := compactCommandInput(t)
+			attempts, installed := 0, false
+			commitEntered := make(chan struct{}, 1)
+			opts.CommitCompaction = func(ctx context.Context, _ conv.TxExec, _ string, _ string) error {
+				attempts++
+				commitEntered <- struct{}{}
+				switch mode {
+				case "retry":
+					if attempts == 1 {
+						return errors.New("temporary commit failure")
+					}
+				case "phase conflict then kill":
+					return compactops.ErrPhase
+				case "kill during commit":
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				installed = true
+				return nil
+			}
+			requests := make(chan *msg.Request, 8)
+			opts.ProviderSenders = map[string]llm.Sender{"anthropic": compactRecordingSender{
+				inner:    scriptedSender(t, compactToolResponse(compactToolBlock), sampleEndTurn, sampleEndTurn),
+				requests: requests,
+			}}
+			var receipts []string
+			opts.OnConsumed = func(ids []string) { receipts = append(receipts, ids...) }
+			out := &compactFrameWatch{events: make(chan string, 16)}
+			fe := NewFrontend(strings.NewReader(""), out, nil)
+			eng, shutdown, err := BuildRuntime(ctx, fe, opts)
+			c.NoError(err)
+			defer func() {
+				kill()
+				if waitCompactTestEngine(eng) {
+					eng.Close()
+					shutdown()
+				} else {
+					t.Error("could not drain test engine during cleanup")
+				}
+			}()
+			eng.HandlePromptID("first", "finish")
+			awaitCompactTestSignal(t, toolStarted)
+			<-requests // initial model request; its tool is now blocked
+			eng.HandlePromptID("prompt", "pending prompt")
+			eng.HandleSteerID("steer", "pending steer")
+			close(admit)
+			awaitEvent := func(want string) {
+				t.Helper()
+				select {
+				case got := <-out.events:
+					c.Eq(want, got)
+				case <-time.After(5 * time.Second):
+					t.Fatalf("no %s frame", want)
+				}
+			}
+			noRequest := func() {
+				t.Helper()
+				select {
+				case <-requests:
+					t.Fatal("queued input reached the model before a committed hand-over")
+				case <-time.After(75 * time.Millisecond):
+				}
+			}
+			sendCompact := func(r io.Reader) {
+				t.Helper()
+				fe.in = r
+				c.NoError(fe.Run()) // same decoder and queue as the daemon pipe
+				awaitCompactTestSignal(t, commitEntered)
+			}
+
+			awaitEvent("agent_end") // this is what lets the daemon dispatch
+			noRequest()             // daemon has NOT written the frame yet
+			if mode != "kill before frame" {
+				sendCompact(input)
+				if mode == "retry" || mode == "phase conflict then kill" {
+					awaitEvent("compaction_end")
+					noRequest() // status returned to idle, but nothing committed
+				}
+				if mode == "retry" {
+					retry, _ := compactCommandInput(t)
+					sendCompact(retry)
+				}
+			}
+			if strings.Contains(mode, "kill") {
+				kill() // inproc.Runner.Kill cancels this exact lifetime context
+			}
+			c.True(waitCompactTestEngine(eng), "queue did not settle")
+			if strings.Contains(mode, "kill") {
+				c.False(installed)
+				c.Empty(requests)
+				c.EqDeep([]string{"first"}, receipts, "unstarted input must be replayable")
+				return
+			}
+			c.True(installed)
+			c.EqDeep([]string{"first", "prompt", "steer"}, receipts)
+			c.Len(requests, 2)
+			for _, want := range []string{"pending prompt", "pending steer"} {
+				req := <-requests
+				var texts []string
+				for _, m := range req.Messages {
+					for _, b := range m.Content {
+						if text, ok := b.(msg.Text); ok {
+							texts = append(texts, text.Text)
+						}
+					}
+				}
+				c.StrContains(strings.Join(texts, "\n"), envelope)
+				c.NotContains(texts, "finish")
+				c.Eq(want, texts[len(texts)-1])
+			}
+		})
+	}
+}
+
+// A missing frame must also time out with no pending input. Use the real
+// worker deadline on a virtual clock; no short timeout knob in production.
+func TestCompactCommandMissingFrameStopsWorker(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pending=%t", pending), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c := assert.NewAborting(t)
+				cat := routing.NewModelCatalog(nil, time.Hour, nil)
+				cat.SeedForTest([]routing.CatalogEntry{{ID: "anthropic/claude-x"}})
+				client, err := llm.NewClient(llm.WithCatalog(cat), llm.WithProviderSender("anthropic", neverSender{}), llm.WithDefaultModel("claude-x"))
+				c.NoError(err)
+				fatal := make(chan error, 1)
+				eng, err := NewEngine(EngineConfig{
+					Client: client, Tools: fakeToolSet{}, Provider: "anthropic", ModelID: "claude-x",
+					ConvOpts:   []llm.ConvOption{llm.NewConversation("", "agent")},
+					OnFatal:    func(err error) { fatal <- err },
+					OnConsumed: func([]string) { t.Error("timed-out gate consumed a queued prompt") },
+				}, NewFrontend(strings.NewReader(""), io.Discard, nil))
+				c.NoError(err)
+				defer eng.Close()
+				eng.compactDeadline = time.Now().Add(compactGateTimeout)
+				if pending {
+					eng.HandlePromptID("prompt", "queued")
+				}
+				eng.Start()
+				select {
+				case err := <-fatal:
+					c.StrContains(err.Error(), "timed out awaiting a committed hand-over")
+				case <-time.After(compactGateTimeout + time.Second):
+					t.Fatal("missing compact frame did not stop the engine")
+				}
+				eng.Wait()
+			})
+		})
+	}
+}
+
+func waitCompactTestEngine(eng *Engine) bool {
+	done := make(chan struct{})
+	go func() { eng.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(5 * time.Second):
+		return false
+	}
+}
+
+func awaitCompactTestSignal(t *testing.T, ch <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for compact test signal")
+	}
+}
+
+type compactServiceFunc func(context.Context, string, string, string) (string, bool, error)
+
+func (f compactServiceFunc) Compact(ctx context.Context, handover, file, memory string) (string, bool, error) {
+	return f(ctx, handover, file, memory)
+}
+
+type compactRecordingSender struct {
+	inner    llm.Sender
+	requests chan<- *msg.Request
+}
+
+func (s compactRecordingSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {
+	s.requests <- req
+	return s.inner.Send(ctx, req, opts)
+}
+
+func (s compactRecordingSender) Stream(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (msg.StreamDecoder, error) {
+	s.requests <- req
+	return s.inner.Stream(ctx, req, opts)
+}
+
+type compactFrameWatch struct{ events chan string }
+
+func (w *compactFrameWatch) Write(p []byte) (int, error) {
+	var frame struct{ Type string }
+	if json.Unmarshal(p, &frame) == nil && (frame.Type == "agent_end" || frame.Type == "compaction_end") {
+		w.events <- frame.Type
+	}
+	return len(p), nil
 }
 
 type testCompactService struct{ calls int }

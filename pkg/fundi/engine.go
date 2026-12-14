@@ -48,6 +48,10 @@ const fatalEmitTimeout = 2 * time.Second
 // call.
 const clearRefreshTimeout = 30 * time.Second
 
+// compactGateTimeout is a fail-closed backstop, not permission to resume on
+// the old root. It leaves room for the daemon's five-minute retry window.
+const compactGateTimeout = 6 * time.Minute
+
 // streamFlushInterval is the coalescing cadence for streamed message_update
 // frames: at most one flush per interval, regardless of how many stream events
 // arrive. Each frame carries the WHOLE accumulated message (see events' doc),
@@ -242,11 +246,16 @@ type Engine struct {
 	// context window. See EngineConfig.ContextWindow.
 	contextWindow int
 
+	// Nonzero after live admission, until the worker installs the new root.
+	// OnToolEnd sets it from a tool goroutine joined by agentloop before the
+	// worker reads it. No frontend handler reads or changes it.
+	compactDeadline time.Time
+
 	mu       sync.Mutex
 	pending  []queued           // compact commands first; FIFO within each priority
 	cancel   context.CancelFunc // non-nil while a turn is running
 	steerBuf []queued           // steers accepted during the running turn
-	dead     bool               // set by fatal(); the worker is gone, no more turns will run
+	dead     bool               // queue admission closed; no more turns will run
 
 	// wake carries at most one pending "queue is non-empty" signal. Sends are
 	// non-blocking: a dropped send means a signal is already buffered, so the
@@ -733,51 +742,87 @@ func (e *Engine) worker() {
 	if resume {
 		e.startupResume()
 	}
-	for range e.wake {
-		for {
-			e.mu.Lock()
-			if len(e.pending) == 0 {
-				e.mu.Unlock()
-				break
+	for {
+		q, ok := e.nextQueued()
+		if !ok {
+			return
+		}
+		// Ack HERE, not after the turn: a turn can run for minutes and
+		// replaying a prompt the model already worked on duplicates the
+		// work.
+		//
+		// Two residual exposures, both accepted, and neither of them
+		// microseconds — do not repeat that claim:
+		//
+		// 1. A crash between this ack and agentloop.Run's AppendUser loses
+		//    the prompt. The gap is NOT small. runTurn does two slow things
+		//    first: e.em.UserMessage, a stdout write that Frontend.Emit
+		//    holds a mutex across and which blocks indefinitely on a reader
+		//    that has stopped consuming (see fatal()'s own comment on
+		//    exactly that hazard); and e.events(), whose
+		//    priorConversationCost is a DATABASE rollup with a 3-second
+		//    timeout. Call it seconds. Still far better than the
+		//    turn-length window acking-on-write leaves open, which is what
+		//    this ack point buys.
+		//
+		// 2. agentloop.Run RETRACTS the user row it wrote when the first
+		//    send fails llm.IsPromptTooLarge, so an oversized prompt ends
+		//    up acked in the inbox AND erased from the conversation,
+		//    leaving only an agent_error frame as its record. This is the
+		//    one deterministic — not crash-window — path where an acked
+		//    message keeps no durable copy of its content, and it is
+		//    DELIBERATE. Do not "fix" it by treating IsPromptTooLarge as
+		//    "never entered a turn": an oversized prompt is
+		//    deterministically oversized, so leaving it unacked makes it a
+		//    poison pill that redelivers on every restart, forever. One
+		//    loud failure beats an infinite loop.
+		e.consume(q.ids)
+
+		if !e.runTurnGuarded(q) {
+			return // fatal() has already been called; this child is ending
+		}
+	}
+}
+
+// nextQueued parks ordinary work (including slash commands and requeued
+// steers) until the daemon's priority compact command succeeds. Park even
+// with an empty queue: a missing frame must not leave a live idle child stuck.
+func (e *Engine) nextQueued() (queued, bool) {
+	var deadline <-chan struct{}
+	if !e.compactDeadline.IsZero() {
+		ctx, cancel := context.WithDeadline(e.baseCtx, e.compactDeadline)
+		defer cancel()
+		deadline = ctx.Done()
+	}
+	for {
+		select {
+		case <-e.stopped:
+			return queued{}, false
+		case <-deadline:
+			if e.baseCtx.Err() != nil {
+				// Kill/Terminate cancels the runner context before it waits
+				// for us. Leave every unstarted inbox entry unacknowledged.
+				e.discardPending()
+			} else {
+				e.fatal(errors.New("compact: timed out awaiting a committed hand-over"))
 			}
+			return queued{}, false
+		default:
+		}
+		e.mu.Lock()
+		if len(e.pending) != 0 && (deadline == nil || e.pending[0].compact != nil) {
 			q := e.pending[0]
 			e.pending = e.pending[1:]
 			e.mu.Unlock()
-
-			// Ack HERE, not after the turn: a turn can run for minutes and
-			// replaying a prompt the model already worked on duplicates the
-			// work.
-			//
-			// Two residual exposures, both accepted, and neither of them
-			// microseconds — do not repeat that claim:
-			//
-			// 1. A crash between this ack and agentloop.Run's AppendUser loses
-			//    the prompt. The gap is NOT small. runTurn does two slow things
-			//    first: e.em.UserMessage, a stdout write that Frontend.Emit
-			//    holds a mutex across and which blocks indefinitely on a reader
-			//    that has stopped consuming (see fatal()'s own comment on
-			//    exactly that hazard); and e.events(), whose
-			//    priorConversationCost is a DATABASE rollup with a 3-second
-			//    timeout. Call it seconds. Still far better than the
-			//    turn-length window acking-on-write leaves open, which is what
-			//    this ack point buys.
-			//
-			// 2. agentloop.Run RETRACTS the user row it wrote when the first
-			//    send fails llm.IsPromptTooLarge, so an oversized prompt ends
-			//    up acked in the inbox AND erased from the conversation,
-			//    leaving only an agent_error frame as its record. This is the
-			//    one deterministic — not crash-window — path where an acked
-			//    message keeps no durable copy of its content, and it is
-			//    DELIBERATE. Do not "fix" it by treating IsPromptTooLarge as
-			//    "never entered a turn": an oversized prompt is
-			//    deterministically oversized, so leaving it unacked makes it a
-			//    poison pill that redelivers on every restart, forever. One
-			//    loud failure beats an infinite loop.
-			e.consume(q.ids)
-
-			if !e.runTurnGuarded(q) {
-				return // fatal() has already been called; this child is ending
-			}
+			return q, true
+		}
+		e.mu.Unlock()
+		select {
+		case <-e.wake:
+		case <-e.stopped:
+			return queued{}, false
+		case <-deadline:
+			// Recheck at the top before taking any work.
 		}
 	}
 }
@@ -902,7 +947,13 @@ func (e *Engine) runCompact(frame compactFrame) {
 		e.emitMaintenanceError(errors.New("compact: missing operation id or hand-over"))
 		return
 	}
-	ctx, cancel := context.WithCancel(e.baseCtx)
+	// Use the same deadline for retries and their writes, not a fresh allowance
+	// per attempt. Recovery may send a frame without a live tool admission.
+	deadline := e.compactDeadline
+	if deadline.IsZero() {
+		deadline = time.Now().Add(compactGateTimeout)
+	}
+	ctx, cancel := context.WithDeadline(e.baseCtx, deadline)
 	e.mu.Lock()
 	e.cancel = cancel
 	e.mu.Unlock()
@@ -930,6 +981,9 @@ func (e *Engine) runCompact(frame compactFrame) {
 	}
 	e.rebuildSystemPrompt(ctx, "compact")
 	e.em.CompactBoundary(frame.OperationID, frame.HandoverBytes, frame.HandoverSource)
+	if e.baseCtx.Err() == nil {
+		e.compactDeadline = time.Time{}
+	}
 }
 
 // rebuildSystemPrompt installs the prompt only if the refresh succeeds. The
@@ -1105,33 +1159,10 @@ func (e *Engine) turnEnded(o TurnOutcome) {
 // idle child, and every prompt from that point on is accepted and never run.
 // The owner's OnFatal is what turns this into an ordinary child exit.
 func (e *Engine) fatal(err error) {
-	e.mu.Lock()
-	if e.dead { // fatal is once-only; the worker calls it and then returns
-		e.mu.Unlock()
+	if !e.discardPending() {
 		return
 	}
-	e.dead = true
-	// The panicked turn may have died before runTurn's own cancel(), leaving
-	// its context registered on baseCtx forever. Release it here.
-	cancel := e.cancel
-	e.cancel = nil
-	// Queued-but-unstarted turns each hold a wg count that no worker will ever
-	// retire, and HandlePrompt refuses to add more now that dead is set — so
-	// this is the complete outstanding set, and Wait() can return.
-	// Named outstanding, not queued: queued is a package type (the turn-queue
-	// entry) and shadowing it here is a trap for the next edit.
-	outstanding := len(e.pending)
-	e.pending = nil
-	e.steerBuf = nil
 	onFatal := e.onFatal
-	e.mu.Unlock()
-
-	if cancel != nil {
-		cancel()
-	}
-	for range outstanding {
-		e.wg.Done()
-	}
 
 	// Emit the parting agent_error on a BOUNDED wait, then end the child.
 	//
@@ -1176,6 +1207,38 @@ func (e *Engine) fatal(err error) {
 		return
 	}
 	onFatal(err)
+}
+
+// discardPending closes queue admission and retires only the unstarted work.
+// It runs on the worker after its current entry has been accounted for.
+func (e *Engine) discardPending() bool {
+	e.mu.Lock()
+	if e.dead { // fatal is once-only; the worker calls it and then returns
+		e.mu.Unlock()
+		return false
+	}
+	e.dead = true
+	// The panicked turn may have died before runTurn's own cancel(), leaving
+	// its context registered on baseCtx forever. Release it here.
+	cancel := e.cancel
+	e.cancel = nil
+	// Queued-but-unstarted turns each hold a wg count that no worker will ever
+	// retire, and HandlePrompt refuses to add more now that dead is set — so
+	// this is the complete outstanding set, and Wait() can return.
+	// Named outstanding, not queued: queued is a package type (the turn-queue
+	// entry) and shadowing it here is a trap for the next edit.
+	outstanding := len(e.pending)
+	e.pending = nil
+	e.steerBuf = nil
+	e.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	for range outstanding {
+		e.wg.Done()
+	}
+	return true
 }
 
 // runTurn drives one prompt through the agent loop, emitting the pi frames
@@ -1493,15 +1556,19 @@ func (e *Engine) events() (*agentloop.Events, []llm.SendOption) {
 		// own emitMu discipline intact: the callback returns normally, so the
 		// Unlock on the far side of it still runs.
 		//
-		// Swallow-with-log is right for these two specifically: they are pure
-		// emission (a frame the TUI renders), the tool result itself is
-		// unaffected, and the turn is still perfectly able to finish.
+		// An emit panic does not invalidate the tool result. Arm the compact
+		// gate before emitting so it survives even that failure.
 		OnToolStart: func(id, name string, input json.RawMessage) {
 			defer recoverEmit("OnToolStart", name)
 			e.em.ToolStart(id, name, input)
 		},
 		OnToolEnd: func(id, name string, result toolmeta.Result, err error) {
 			defer recoverEmit("OnToolEnd", name)
+			if name == "compact" && err == nil && result.EndTurn {
+				// Arm before the idle frame, even if persisting the tool
+				// result subsequently fails: admission already committed.
+				e.compactDeadline = time.Now().Add(compactGateTimeout)
+			}
 			e.em.ToolEnd(id, name, result, err != nil)
 		},
 		PendingUser: e.drainSteers,

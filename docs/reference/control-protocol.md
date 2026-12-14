@@ -3794,6 +3794,18 @@ the prompt and publishes the live `compact` boundary before `compaction_end`.
 The status pair also brackets a failed attempt; it is not a commit receipt. A
 phase conflict rolls back the append and emits neither an error nor a boundary.
 
+After live `compact` admission, fundi ends the turn but parks already-queued
+input (including steers and slash commands) without acknowledging it. The daemon
+can dispatch the frame at idle; only a successful local append and prompt refresh
+attempt let that worker drain its queue. An ordinary abort, frame error, or
+phase conflict does not release it. Retry the same admitted operation; for
+cancellation or terminal failure, stop the runner by cancelling its lifetime
+context (`Runner.Kill` for an in-process child), not by sending an `abort` frame.
+The six-minute worker deadline is a fail-closed backstop to the daemon's retry
+window. If the daemon verifies a durable `done` but the worker never witnessed
+a successful append (e.g. a lost commit reply), stop that runner before replay;
+reopen from the verified root rather than unblocking the old worker.
+
 `/clear` on a claude child marks the child's main conversation
 (`conversation.clear_pending`, migration 0049) and arms the session-id guard for
 one intentional change (`Controller.clearExpected`); the guard and capture's
