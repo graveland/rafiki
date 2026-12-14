@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -44,7 +45,30 @@ func (g *shutdownReplyGate) Write(p []byte) (int, error) {
 
 func (g *shutdownReplyGate) Unwrap() http.ResponseWriter { return g.ResponseWriter }
 
-func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler http.Handler) (*darajapool.Pool, chan<- os.Signal, <-chan struct{}, <-chan error) {
+// Observe writes and flushes without changing the quiet Relay's behavior.
+type relayResponseProbe struct {
+	http.ResponseWriter
+	wrote *atomic.Bool
+}
+
+func (p *relayResponseProbe) Write(b []byte) (int, error) {
+	p.wrote.Store(true)
+	return p.ResponseWriter.Write(b)
+}
+
+func (p *relayResponseProbe) WriteHeader(status int) {
+	p.wrote.Store(true)
+	p.ResponseWriter.WriteHeader(status)
+}
+
+func (p *relayResponseProbe) Flush() {
+	p.wrote.Store(true)
+	_ = http.NewResponseController(p.ResponseWriter).Flush()
+}
+
+func (p *relayResponseProbe) Unwrap() http.ResponseWriter { return p.ResponseWriter }
+
+func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler http.Handler, after func(time.Duration) <-chan time.Time) (*darajapool.Pool, chan<- os.Signal, <-chan struct{}, <-chan error) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	pool := darajapool.New(darajapool.NewRegistry())
@@ -70,7 +94,7 @@ func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler h
 			Addr:    strings.TrimPrefix(listener.URL, "https://"),
 			PinCert: fmt.Sprintf("%x", sha256.Sum256(listener.Certificate().Raw)),
 			ChildID: "c_test", Ticket: ticket, Handler: handler,
-		})
+		}, after)
 	}()
 	select {
 	case <-live:
@@ -100,10 +124,13 @@ func terminalChild(t *testing.T, body string) *daraja.Host {
 }
 
 func TestDarajaInvertedShutdownACK(t *testing.T) {
-	for i := range 12 {
+	for i := range 13 {
 		name := fmt.Sprint(i)
-		if i == 11 {
+		switch i {
+		case 11:
 			name = "signal"
+		case 12:
+			name = "nonclosing"
 		}
 		t.Run(name, func(t *testing.T) {
 			c := assert.NewAborting(t)
@@ -137,15 +164,40 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 					close(release) // release the handler on failure
 				}
 			}()
+			relayEntered, relayEnded := make(chan struct{}), make(chan struct{})
+			var relayWrote atomic.Bool
 			handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				if req.URL.Path == darajapbconnect.DarajaServiceShutdownProcedure {
+				switch req.URL.Path {
+				case darajapbconnect.DarajaServiceRelayProcedure:
+					w = &relayResponseProbe{ResponseWriter: w, wrote: &relayWrote}
+					close(relayEntered)
+					defer close(relayEnded)
+				case darajapbconnect.DarajaServiceShutdownProcedure:
 					w = &shutdownReplyGate{ResponseWriter: w, atWrite: atWrite, release: release}
 				}
 				routes.ServeHTTP(w, req)
 			})
-			pool, sigCh, reconnectStopped, loop := terminalLink(t, host, srv, handler)
+			// Only the test can fire the tail timer. A managed row cannot
+			// pass by waiting five seconds and falling out of the loop.
+			tail := make(chan time.Time, 1)
+			tailArmed := make(chan time.Duration, 1)
+			pool, sigCh, reconnectStopped, loop := terminalLink(t, host, srv, handler, func(d time.Duration) <-chan time.Time {
+				tailArmed <- d
+				return tail
+			})
+			t.Cleanup(func() {
+				select {
+				case tail <- time.Now():
+				default:
+				}
+			})
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			select {
+			case <-relayEntered:
+			case <-ctx.Done():
+				t.Fatal("inverted Relay did not reach the host")
+			}
 			runner, err := darajapool.NewRunner(pool, "c_test")
 			c.NoError(err, "bind managed Runner to the authenticated launch")
 			var afterStart func()
@@ -179,6 +231,15 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 			}
 			acked := make(chan error, 1)
 			go func() {
+				if name == "nonclosing" {
+					// Deliberately leave the actual socket open after the ACK.
+					code, sig, err := pool.Shutdown(ctx, "c_test", 0)
+					if err == nil && (int(code) != wantCode || sig != wantSignal) {
+						err = fmt.Errorf("wrong exit outcome (%d, %q)", code, sig)
+					}
+					acked <- err
+					return
+				}
 				err := runner.Kill()
 				if err == nil {
 					// Kill currently masks an RPC failure. Wait exposes the
@@ -212,6 +273,15 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 			resp, err := cli.Health(ctx, connect.NewRequest(&darajapb.HealthRequest{}))
 			c.NoError(err, "peer still serves the exact connection with Shutdown reply pending")
 			c.False(resp.Msg.GetRunning(), "only actual reap can construct the ACK")
+			if name != "signal" {
+				c.False(relayWrote.Load(), "quiet Relay must not have sent response headers")
+			}
+			select {
+			case d := <-tailArmed:
+				c.Eq(5*time.Second, d, "host gives a nonclosing peer a bounded tail")
+			case <-ctx.Done():
+				t.Fatal("host did not arm its shutdown tail")
+			}
 			// Only the managed caller can disconnect here; Evict is teardown
 			// only. Check the removal before the host loop's tail can hide it.
 			close(release)
@@ -221,13 +291,33 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("managed Runner did not collect the Shutdown ACK within its deadline")
 			}
-			_, err = pool.ClientFor("c_test")
-			c.Error(err, "managed shutdown must disconnect the exact connection after the ACK")
+			ackedAt := time.Now()
+			if name == "nonclosing" {
+				_, err := cli.Health(ctx, connect.NewRequest(&darajapb.HealthRequest{}))
+				c.NoError(err, "nonclosing peer still has the inverted socket after ACK")
+				select {
+				case err := <-loop:
+					t.Fatalf("host returned with the peer still open before its tail timer: %v", err)
+				default:
+				}
+				tail <- time.Now()
+			} else {
+				_, err = pool.ClientFor("c_test")
+				c.Error(err, "managed shutdown must disconnect the exact connection after the ACK")
+			}
 			select {
 			case err := <-loop:
 				c.NoError(err)
 			case <-ctx.Done():
-				t.Fatal("host loop did not return after peer close")
+				t.Fatal("host loop did not return after managed disconnect with tail timer disabled")
+			}
+			if name != "nonclosing" {
+				t.Logf("observed ACK to host loop return: %v", time.Since(ackedAt))
+				select {
+				case <-relayEnded:
+				case <-ctx.Done():
+					t.Fatal("Relay handler did not drain after connection teardown")
+				}
 			}
 		})
 	}
@@ -256,7 +346,7 @@ func TestDarajaSignalStopsCrashBackoff(t *testing.T) {
 	go func() {
 		loop <- serveDarajaConnection(ctx, cancel, sig, host, srv, daraja.ConnectOptions{
 			SocketPath: socket, Ticket: "test-ticket",
-		})
+		}, time.After)
 	}()
 	sig <- syscall.SIGTERM
 	select {

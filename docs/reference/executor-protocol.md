@@ -2339,7 +2339,9 @@ redial) can collect a late reap or return the cached confirmed outcome.
 
 The host cancels reconnect before draining the final connection. For an RPC
 stop it keeps Relay from ending the socket ahead of the unary response; after
-receiving the reply the managed caller closes the connection. A naturally
-finished script instead delivers its final Relay events and ends the stream.
+receiving the reply the managed caller disconnects that exact connection,
+cancelling Relay before waiting for stream cleanup so even a quiet Relay
+cannot delay socket closure. A naturally finished script instead delivers
+its final Relay events and ends the stream.
 A peer that fails to close the socket cannot hold the host past the 5-second
 tail deadline. A lost response is not proof of shutdown.

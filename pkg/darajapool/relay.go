@@ -268,11 +268,15 @@ func (h *relayHolder) shutdown() {
 	stream := h.stream // capture under lock
 	h.mu.Unlock()
 
+	// Cancel before closing either half. CloseResponse can wait for the
+	// first response headers; a quiet host holding Relay open to protect
+	// its Shutdown ACK may never send them. The canceled request unblocks
+	// cleanup so serve can close this holder's socket.
+	h.cancel()
 	if stream != nil {
 		_ = stream.CloseRequest()
 		_ = stream.CloseResponse()
 	}
-	h.cancel()
 }
 
 // writeStdin sends data to daraja's stdin on the shared stream. Serialised

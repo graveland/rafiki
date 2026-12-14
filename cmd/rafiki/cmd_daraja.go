@@ -238,10 +238,10 @@ func runDarajaConnectLoop(host *daraja.Host, srv *daraja.Server, opts daraja.Con
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	return serveDarajaConnection(ctx, cancel, sigCh, host, srv, opts)
+	return serveDarajaConnection(ctx, cancel, sigCh, host, srv, opts, time.After)
 }
 
-func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh <-chan os.Signal, host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions) error {
+func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh <-chan os.Signal, host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions, after func(time.Duration) <-chan time.Time) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- daraja.Connect(ctx, opts) }()
 
@@ -281,7 +281,7 @@ func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh
 				return errors.Join(err, stopErr)
 			}
 		}
-	case <-time.After(darajaRelayTailGrace):
+	case <-after(darajaRelayTailGrace):
 	}
 	return stopErr
 }
