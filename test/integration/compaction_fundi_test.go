@@ -24,25 +24,41 @@ func TestCompactionFundi(t *testing.T) {
 		if crash {
 			name = "crash_after_terminal_tool_result"
 		}
-		t.Run(name, func(t *testing.T) { testCompactionFundi(t, crash) })
+		t.Run(name, func(t *testing.T) { testCompactionFundi(t, crash, false) })
 	}
+	t.Run("executor_file", func(t *testing.T) { testCompactionFundi(t, false, true) })
 }
 
-func testCompactionFundi(t *testing.T, crash bool) {
+func testCompactionFundi(t *testing.T, crash, fromFile bool) {
 	a := assert.NewAborting(t)
 	daemonID := nextDaemonID()
-	d := bootDaemonDB(t, daemonID, noRealProviderEnv()...)
-	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	env := noRealProviderEnv()
+	if fromFile {
+		env = append(env, "RAFIKI_EXECUTORS_ENABLED=1")
+	}
+	d := bootDaemonDB(t, daemonID, env...)
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	pool := openPool(t, dsn)
 	defer pool.Close()
 	ctx := t.Context()
 	const handover = "handover from the abandoned context"
 	const after = "operator follow-up held until handover"
-	const compact = `{"id":"msg_compact","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"` + handover + `"}}],"usage":{"input_tokens":4,"output_tokens":2}}`
+	compact := `{"id":"msg_compact","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"` + handover + `"}}],"usage":{"input_tokens":4,"output_tokens":2}}`
+	cwd := t.TempDir()
+	source := "text"
+	var wantRef string
+	if fromFile {
+		startLocalExecutor(t, d, dsn, t.TempDir()) // executor root deliberately differs from child cwd
+		source = "file"
+		wantRef = filepath.Join(cwd, "handover.md")
+		a.NoError(os.WriteFile(wantRef, []byte(handover), 0600))
+		compact = strings.Replace(compact, `"handover":"`+handover+`"`, `"file":"handover.md"`, 1)
+	}
 	const reply = `{"id":"msg_reply","type":"message","role":"assistant","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"after compact"}],"usage":{"input_tokens":4,"output_tokens":2}}`
 	path := filepath.Join(t.TempDir(), "fake-turns.ndjson")
 	a.NoError(os.WriteFile(path, []byte(compact+"\n"+reply+"\n"), 0600))
 	ctl := d.control(t)
-	res, err := ctl.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-x", Cwd: t.TempDir(), NoSession: true, ExtraArgs: []string{"--fake-turns", path}}))
+	res, err := ctl.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-x", Cwd: cwd, NoSession: true, ExtraArgs: []string{"--fake-turns", path}}))
 	a.NoError(err, "spawn")
 	id := res.Msg.GetChildId()
 	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
@@ -91,9 +107,12 @@ func testCompactionFundi(t *testing.T, crash bool) {
 		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.conversation_message WHERE conversation_id=$1::uuid AND content::text LIKE '%after compact%')`, cid).Scan(&yes)
 		return err == nil && yes
 	})
-	var phase, boundary string
-	a.NoError(pool.QueryRow(ctx, `SELECT phase,boundary_node_id FROM conversations.child_compaction WHERE id=$1`, op).Scan(&phase, &boundary))
+	var phase, boundary, gotSource, gotRef, gotHandover string
+	a.NoError(pool.QueryRow(ctx, `SELECT phase,boundary_node_id,handover_source,COALESCE(handover_ref,''),handover FROM conversations.child_compaction WHERE id=$1`, op).Scan(&phase, &boundary, &gotSource, &gotRef, &gotHandover))
 	a.Eq("done", phase)
+	a.Eq(source, gotSource)
+	a.Eq(wantRef, gotRef)
+	a.Eq(handover, gotHandover)
 	var roots, calls int
 	a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_message WHERE conversation_id=$1::uuid AND kind='clear' AND parent_id IS NULL`, cid).Scan(&roots))
 	a.Eq(1, roots)
@@ -102,7 +121,7 @@ func testCompactionFundi(t *testing.T, crash bool) {
 	var hand, prompt string
 	a.NoError(pool.QueryRow(ctx, `SELECT h.content::text,p.content::text FROM conversations.conversation_message h JOIN conversations.conversation_message p ON p.parent_id=h.id WHERE h.parent_id=$1::uuid`, boundary).Scan(&hand, &prompt))
 	a.StrContains(hand, handover)
-	a.StrContains(hand, "compaction "+op+" from text")
+	a.StrContains(hand, "compaction "+op+" from "+source)
 	a.StrContains(prompt, after)
 	var tag string
 	a.NoError(pool.QueryRow(ctx, `SELECT node_id::text FROM conversations.agent_tag WHERE name=$1`, "compact-"+op).Scan(&tag))

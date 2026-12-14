@@ -51,6 +51,7 @@ type executorClientEntry struct {
 // Adding a caller means deciding which it is.
 var executorClientTable = map[string]executorClientEntry{
 	// Tool output that reaches a model or a store: scrubbed by hand.
+	"cmd/rafikid/compaction_read.go":  {scrubbedCaller, 1},
 	"cmd/rafikid/send_steps.go":       {scrubbedCaller, 1},
 	"cmd/rafikid/mcp_pymodule_run.go": {scrubbedCaller, 1},
 	// A venv build's error text goes into the pymodule_put/delete tool result,

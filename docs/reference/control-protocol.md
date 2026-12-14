@@ -3807,9 +3807,14 @@ frame (not a slash command or inbox entry):
 
 The fundi `compact` tool must be the only tool call in its response. A live child
 can hand over nonempty UTF-8 text (at most 32 KiB) as `handover`, or resolve it
-with its own memory-read capability via `memory`. Secret values are refused at
-admission and checked again before delivery. `file` is not available for fundi pending confined executor reads.
-Claude admission is not enabled
+with its own memory-read capability via `memory`. With the `read` capability,
+`file` reads one regular file on the child's bound executor using `ReadTree`;
+relative paths are resolved against the child's workspace. The lexical workspace
+check is a usability guard, not isolation: a symlinked ancestor can resolve
+outside the workspace. `ReadTree` refuses a symlink at the final component.
+`ReadTree` and child bash run as the same executor user; any confinement is
+provided by the executor sandbox, container, or VM. Secret values are refused
+at admission and checked again before delivery. Claude admission is not enabled
 by the fundi operation.
 
 Admission reserves a durable operation and saves the old head as a lineage tag

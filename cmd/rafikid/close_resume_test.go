@@ -69,7 +69,7 @@ func TestCloseExcludesResumeAtTombstone(t *testing.T) {
 				var admin *executor.AdminServer
 				if managed {
 					const execID = "close-resume-executor"
-					admin = wireCloseResumeExecutor(t, c, root, execID)
+					admin = wireCloseResumeExecutor(t, c, root, execID, "")
 					snap.Labels = map[string]string{"rafiki/executor": execID, "owner": "close-test", childstore.DarajaLaunchLabel: "prior-" + id}
 					snap.ExecutorSet = []string{execID}
 				} else {
@@ -215,7 +215,7 @@ func TestCloseAllExitedRechecksSelectionAfterResume(t *testing.T) {
 	ck.False(tombstone)
 }
 
-func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id string) *executor.AdminServer {
+func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id, ownerID string) *executor.AdminServer {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	bin := filepath.Join(root, "test-daraja")
@@ -239,7 +239,7 @@ func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id string) *exec
 	c.execPool, c.execPoolConn = pool, pool
 	live := make(chan struct{}, 1)
 	pool.SetOnConnect(func(string) { live <- struct{}{} })
-	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{ExecutorID: id, Owner: "close-test"})
+	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{ExecutorID: id, Owner: "close-test", OwnerUserID: ownerID})
 	ck.NoError(err)
 	host, guest := net.Pipe()
 	t.Cleanup(func() { _ = host.Close(); _ = guest.Close() })

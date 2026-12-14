@@ -23,7 +23,9 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/secrets/scrub"
 	"go.graveland.dev/rafiki/pkg/store"
+	"golang.org/x/sys/unix"
 )
 
 func TestCompactionAdmissionSources(t *testing.T) {
@@ -503,19 +505,93 @@ func TestCompactionCloseTombstoneCancels(t *testing.T) {
 	a.True(closed)
 }
 
-func TestCompactionAdmissionExecutorFileFailsClosed(t *testing.T) {
+func TestCompactionAdmissionExecutorFile(t *testing.T) {
 	a := assert.NewAborting(t)
-	s := compactService{c: &Controller{}, fileRead: true}
-	dir := t.TempDir()
-	a.NoError(os.WriteFile(filepath.Join(dir, "exists"), []byte("must not read daemon-local file"), 0600))
-	for _, snap := range []childstore.Snapshot{
-		{Kind: protocol.KindFundi, Cwd: dir},
-		{Kind: protocol.KindFundi, Cwd: dir, Labels: map[string]string{"rafiki/executor": "executor"}},
-		{Kind: protocol.KindClaude, Cwd: dir, Labels: map[string]string{"rafiki/executor": "executor"}},
+	c := &Controller{}
+	root := t.TempDir()
+	dir := filepath.Join(root, "workspace")
+	a.NoError(os.Mkdir(dir, 0700))
+	outside := filepath.Join(root, "outside")
+	a.NoError(os.Mkdir(outside, 0700))
+	const body = "remote hand-over\n"
+	for file, content := range map[string]string{
+		"good": body, "max": strings.Repeat("é", maxHandover/2),
+		"big": strings.Repeat("a", maxHandover+1), "invalid": "\xff", "blank": " \n",
+		"secret": scrubSecret,
 	} {
-		text, _, _, err := s.resolve(t.Context(), snap, "", "exists", "")
-		a.EqualError(err, "compact: confined executor file reads are unavailable")
-		a.Eq("", text)
+		a.NoError(os.WriteFile(filepath.Join(dir, file), []byte(content), 0600))
+	}
+	a.NoError(os.WriteFile(filepath.Join(outside, "good"), []byte(body), 0600))
+	a.NoError(os.Symlink(outside, filepath.Join(dir, "ancestor")))
+	a.NoError(os.Symlink(filepath.Join(dir, "good"), filepath.Join(dir, "leaf")))
+	a.NoError(unix.Mkfifo(filepath.Join(dir, "fifo"), 0600))
+	// A real executor.Server connected over the reverse HTTP/2 pool transport.
+	wireCloseResumeExecutor(t, c, root, "executor", "executor-owner")
+	c.execPoolConn.SetScrubber(func(owner string) *scrub.Scrubber {
+		a.Eq("executor-owner", owner)
+		return scrub.New([]scrub.Value{{Name: "fixture", Field: "token", Value: []byte(scrubSecret)}})
+	})
+	const childSecret = "fixture-child-owner-only-value"
+	c.secrets.scrubSources = []secrets.ScrubSource{&fakeScrubSource{onlyOwner: "child-owner", values: []secrets.ScrubValue{{Name: "fixture", Field: "value", Value: []byte(childSecret)}}}}
+	a.NoError(os.WriteFile(filepath.Join(dir, "child-secret"), []byte(childSecret), 0600))
+	a.NoError(os.WriteFile(filepath.Join(dir, childSecret), []byte(body), 0600))
+
+	for _, tc := range []struct {
+		name, file, want, executor string
+		denyRead                   bool
+	}{
+		{name: "relative", file: "./good", want: body},
+		{name: "absolute", file: filepath.Join(dir, "good"), want: body},
+		{name: "symlinked_ancestor", file: "ancestor/good", want: body},
+		{name: "exact_byte_limit", file: "max", want: strings.Repeat("é", maxHandover/2)},
+		{name: "capability", file: "good", denyRead: true, want: "file read capability"},
+		{name: "relative_escape", file: "../outside/good", want: "outside the workspace"},
+		{name: "absolute_escape", file: filepath.Join(outside, "good"), want: "outside the workspace"},
+		{name: "directory", file: ".", want: "must be regular, not a directory"},
+		{name: "final_symlink", file: "leaf", want: "cannot read executor hand-over file"},
+		{name: "fifo", file: "fifo", want: "cannot read executor hand-over file"},
+		{name: "missing", file: "missing", want: "cannot read executor hand-over file"},
+		{name: "size", file: "big", want: "exceeds 32 KiB"},
+		{name: "invalid_utf8", file: "invalid", want: "nonempty UTF-8"},
+		{name: "blank", file: "blank", want: "nonempty UTF-8"},
+		{name: "executor_secret", file: "secret", want: "contains a secret value"},
+		{name: "child_secret", file: "child-secret", want: "contains the value of secret"},
+		{name: "secret_ref", file: childSecret, want: "contains the value of secret"},
+		{name: "disconnected", file: "good", executor: "missing-executor", want: "bound executor unavailable"},
+		{name: "unbound", file: "good", executor: "-", want: "no bound executor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			id := tc.executor
+			if id == "" {
+				id = "executor"
+			} else if id == "-" {
+				id = ""
+			}
+			snap := childstore.Snapshot{Kind: protocol.KindFundi, Cwd: dir, OwnerUserID: "child-owner", Labels: map[string]string{"rafiki/executor": id}}
+			s := compactService{c: c, fileRead: !tc.denyRead}
+			text, source, ref, err := s.resolve(t.Context(), snap, "", tc.file, "")
+			switch tc.name {
+			case "relative", "absolute", "symlinked_ancestor", "exact_byte_limit":
+				a.NoError(err)
+				a.Eq(tc.want, text)
+				a.Eq("file", source)
+				wantRef := tc.file
+				if !filepath.IsAbs(wantRef) {
+					wantRef = filepath.Join(dir, wantRef)
+				}
+				a.Eq(wantRef, ref)
+			default:
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("want %q, got %v", tc.want, err)
+				}
+				a.Eq("", text)
+				a.Eq("", ref)
+				if strings.Contains(err.Error(), scrubSecret) || strings.Contains(err.Error(), childSecret) {
+					t.Fatal("refusal leaked secret bytes")
+				}
+			}
+		})
 	}
 }
 

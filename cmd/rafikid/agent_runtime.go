@@ -163,7 +163,8 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			if _, held := c.compactionHeld(childID); held {
 				ro.AutoResume = false
 			}
-			ro.Compact = compactService{c, childID, ro.Recall != nil && ro.AllowsBuiltin("memory_get"), ro.AllowsBuiltin("read")}
+			fileRead := ro.Executor != nil && ro.AllowsBuiltin("read") && (ro.ExecutorTools == nil || slices.Contains(ro.ExecutorTools, "read"))
+			ro.Compact = compactService{c, childID, ro.Recall != nil && ro.AllowsBuiltin("memory_get"), fileRead}
 			ro.CommitCompaction = func(ctx context.Context, x conv.TxExec, op, boundary string) error {
 				return c.commitCompaction(ctx, x, op, boundary, childID)
 			}
