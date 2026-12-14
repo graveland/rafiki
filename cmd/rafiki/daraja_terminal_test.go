@@ -21,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
 	"go.graveland.dev/rafiki/pkg/darajapool"
+	"golang.org/x/sys/unix"
 )
 
 // Delay the ACK after the Host has returned success, but before the server
@@ -62,7 +63,7 @@ func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler h
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	sig := make(chan os.Signal, 1)
+	sig := make(chan os.Signal)
 	done := make(chan error, 1)
 	go func() {
 		done <- serveDarajaConnection(ctx, cancel, sig, host, srv, daraja.ConnectOptions{
@@ -99,18 +100,31 @@ func terminalChild(t *testing.T, body string) *daraja.Host {
 }
 
 func TestDarajaInvertedShutdownACK(t *testing.T) {
-	for i := range 11 {
-		t.Run(fmt.Sprint(i), func(t *testing.T) {
+	for i := range 12 {
+		name := fmt.Sprint(i)
+		if i == 11 {
+			name = "signal"
+		}
+		t.Run(name, func(t *testing.T) {
 			c := assert.NewAborting(t)
-			var body, wantSignal string
-			var wantCode int32 = 7
-			if i == 0 {
+			body := `echo ready; while read -r line; do :; done; exit 7`
+			wantCode, wantSignal := 7, ""
+			var exitGate *os.File
+			switch name {
+			case "0":
 				// Replaces the shell in place, without a child that could
 				// escape cleanup. SIG_IGN survives exec, requiring SIGKILL.
 				body = `trap '' TERM; echo ready; while read -r line; do :; done; exec /bin/sleep 30`
 				wantCode, wantSignal = 0, "killed"
-			} else {
-				body = `echo ready; while read -r line; do :; done; exit 7`
+			case "signal":
+				fifo := filepath.Join(t.TempDir(), "exit-gate")
+				c.NoError(unix.Mkfifo(fifo, 0600))
+				fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
+				c.NoError(err)
+				exitGate = os.NewFile(uintptr(fd), fifo)
+				defer exitGate.Close()
+				t.Setenv("DARAJA_TEST_EXIT_GATE", fifo)
+				body = `echo ready; while read -r line; do :; done; echo closing; read -r line < "$DARAJA_TEST_EXIT_GATE"; exit 7`
 			}
 			host := terminalChild(t, body)
 			srv := daraja.NewServer(host)
@@ -129,17 +143,56 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 				}
 				routes.ServeHTTP(w, req)
 			})
-			pool, _, reconnectStopped, loop := terminalLink(t, host, srv, handler)
-			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			pool, sigCh, reconnectStopped, loop := terminalLink(t, host, srv, handler)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
+			runner, err := darajapool.NewRunner(pool, "c_test")
+			c.NoError(err, "bind managed Runner to the authenticated launch")
+			var afterStart func()
+			if exitGate != nil {
+				events, unsub, err := pool.WatchLive("c_test")
+				c.NoError(err)
+				defer unsub()
+				afterStart = func() {
+					// EOF proves Server.Shutdown already admitted the RPC.
+					// The child cannot reap normally until the FIFO is released,
+					// so neither Done nor ShutdownRequested can win the select.
+					var stdout strings.Builder
+					for !strings.Contains(stdout.String(), "closing\n") {
+						select {
+						case ev, ok := <-events:
+							c.True(ok, "Relay ended before child saw stdin EOF")
+							c.NoError(ev.Err())
+							stdout.Write(ev.Response().GetStdout())
+						case <-ctx.Done():
+							t.Fatal("child did not observe stdin EOF from the admitted Shutdown")
+						}
+					}
+					select {
+					case sigCh <- syscall.SIGTERM: // unbuffered: the loop took the signal branch
+					case <-ctx.Done():
+						t.Fatal("serve loop did not take the signal while Shutdown was pending")
+					}
+					_, err := exitGate.WriteString("exit\n")
+					c.NoError(err)
+				}
+			}
 			acked := make(chan error, 1)
 			go func() {
-				code, sig, err := pool.Shutdown(ctx, "c_test", 0)
-				if err == nil && (code != wantCode || sig != wantSignal) {
-					err = fmt.Errorf("wrong exit outcome (%d, %q)", code, sig)
+				err := runner.Kill()
+				if err == nil {
+					// Kill currently masks an RPC failure. Wait exposes the
+					// actual ACK outcome rather than the -1 fallback.
+					code, sig := runner.Wait()
+					if code != wantCode || sig != wantSignal {
+						err = fmt.Errorf("wrong exit outcome (%d, %q)", code, sig)
+					}
 				}
 				acked <- err
 			}()
+			if afterStart != nil {
+				afterStart()
+			}
 			select {
 			case <-atWrite:
 			case err := <-acked:
@@ -159,11 +212,17 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 			resp, err := cli.Health(ctx, connect.NewRequest(&darajapb.HealthRequest{}))
 			c.NoError(err, "peer still serves the exact connection with Shutdown reply pending")
 			c.False(resp.Msg.GetRunning(), "only actual reap can construct the ACK")
-			// Allow Write, then close the exact socket as the managed caller
-			// does, only after it receives the successful response.
+			// Only the managed caller can disconnect here; Evict is teardown
+			// only. Check the removal before the host loop's tail can hide it.
 			close(release)
-			c.NoError(<-acked, "inverted Shutdown ACK")
-			pool.Evict("c_test")
+			select {
+			case err := <-acked:
+				c.NoError(err, "managed Runner received the inverted Shutdown ACK")
+			case <-ctx.Done():
+				t.Fatal("managed Runner did not collect the Shutdown ACK within its deadline")
+			}
+			_, err = pool.ClientFor("c_test")
+			c.Error(err, "managed shutdown must disconnect the exact connection after the ACK")
 			select {
 			case err := <-loop:
 				c.NoError(err)

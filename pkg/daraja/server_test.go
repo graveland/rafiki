@@ -2,6 +2,8 @@ package daraja
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -81,6 +83,38 @@ func TestServerShutdownEndsTheProcessAndSignalsExit(t *testing.T) {
 	case <-srv.ShutdownRequested():
 	default:
 		t.Error("ShutdownRequested is not closed after a peer called Shutdown")
+	}
+}
+
+// The real Relay drains a natural exit and commits to ending transport.
+// The h2c fixture keeps the listener available so a late request actually
+// reaches Server.Shutdown instead of failing at dial after an inverted EOF.
+func TestServerShutdownRefusesAfterRelayEnds(t *testing.T) {
+	ck := assert.NewAborting(t)
+	bin := testChildBinary(t, "exit 3")
+	h := NewHost(HostOptions{Binary: bin, Spec: ChildSpec{Kind: KindScript, ExtraArgs: []string{bin}}})
+	ck.NoError(h.Start(), "Start")
+	t.Cleanup(func() { _, _, _ = h.Shutdown(0) })
+	c, srv := newTestServer(t, h)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	stream := c.Relay(ctx)
+	ck.NoError(stream.Send(&darajapb.RelayRequest{}), "open Relay")
+	defer func() { _ = stream.CloseResponse() }()
+	ck.NoError(stream.CloseRequest(), "half-close Relay request stream")
+	resp, err := stream.Receive()
+	ck.NoError(err, "receive natural exit")
+	ck.Eq(int32(3), resp.GetExited().GetExitCode(), "natural exit arrived before EOF")
+	_, err = stream.Receive()
+	ck.True(errors.Is(err, io.EOF), "Relay must end normally before Shutdown; got %v", err)
+
+	ack, err := c.Shutdown(ctx, connect.NewRequest(&darajapb.ShutdownRequest{}))
+	ck.Eq(connect.CodeUnavailable, connect.CodeOf(err), "late Shutdown must be refused, got %v", err)
+	ck.Nil(ack, "late Shutdown must not turn cached exit into an ACK")
+	select {
+	case <-srv.ShutdownRequested():
+		t.Fatal("refused RPC reported a successful Shutdown")
+	default:
 	}
 }
 

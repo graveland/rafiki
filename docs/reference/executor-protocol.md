@@ -2332,8 +2332,10 @@ including explicit `Restart` and delayed crash respawns. It reports the reaped
 group, or arbitrary descendants. The managed stop budget allows 2 seconds for
 stdin EOF, 2 seconds after SIGTERM, and up to 3 seconds to reap after SIGKILL,
 inside the daemon's 10-second RPC deadline. A missing or indeterminate reap
-returns an error without reopening admission. Repeating `Shutdown` against
-that host can collect a late reap or return the same confirmed outcome.
+returns an error without reopening admission. The managed daemon caller
+closes the connection even on failure, so it cannot retry on that connection.
+Only a Host-local retry (for example, shutdown on signal or on a refused
+redial) can collect a late reap or return the cached confirmed outcome.
 
 The host cancels reconnect before draining the final connection. For an RPC
 stop it keeps Relay from ending the socket ahead of the unary response; after
