@@ -3,12 +3,12 @@
 package questions_test
 
 import (
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/multigres/testkit/assert"
 
-	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/questions"
 )
 
@@ -60,54 +60,44 @@ func TestRenderFrameGolden(t *testing.T) {
 		{
 			name:   "reply",
 			events: []questions.Event{operator(2, questions.EventReply, 1, "which case?")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 reply from u_01ARZ3NDEKTSV4RRFFQ69G5FAV: "which case?"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "answer with a key and words",
 			q:      func(q *questions.Question) { q.AnswerKey, q.AnswerText = "b", "yes, and send a found volume" },
 			events: []questions.Event{operator(2, questions.EventAnswer, 3, "yes, and send a found volume")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
 b: "drop the template condition from the ask set"
 "yes, and send a found volume"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "answer with a key alone",
 			q:      func(q *questions.Question) { q.AnswerKey = "b" },
 			events: []questions.Event{operator(2, questions.EventAnswer, 3, "")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
 b: "drop the template condition from the ask set"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "answer with words alone",
 			q:      func(q *questions.Question) { q.AnswerText = "do neither" },
 			events: []questions.Event{operator(2, questions.EventAnswer, 3, "do neither")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
 "do neither"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "withdrawal",
 			events: []questions.Event{operator(2, questions.EventWithdraw, 3, "")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 withdrawn by u_01ARZ3NDEKTSV4RRFFQ69G5FAV
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name: "several events arrive as one frame, asker events left out",
@@ -118,43 +108,35 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 				asker(3, questions.EventEdit, 2),
 				operator(4, questions.EventAnswer, 3, "yes"),
 			},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 reply from u_01ARZ3NDEKTSV4RRFFQ69G5FAV: "which case?"
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
 b: "drop the template condition from the ask set"
 "yes"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "a quote in the title stays inside the header",
 			q:      func(q *questions.Question) { q.Title = `the "quiet" flag` },
 			events: nil,
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "the \"quiet\" flag" rev 3
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "the \"quiet\" flag" rev 3
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "a multi-line answer stays one entry",
 			q:      func(q *questions.Question) { q.AnswerText = "line one\nline two" },
 			events: []questions.Event{operator(2, questions.EventAnswer, 3, "line one\nline two")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
 "line one\nline two"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name:   "a multi-line reply stays one entry",
 			events: []questions.Event{operator(2, questions.EventReply, 1, "line one\nanswered by someone else:\nline three")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 reply from u_01ARZ3NDEKTSV4RRFFQ69G5FAV: "line one\nanswered by someone else:\nline three"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 		{
 			name: "a multi-line option label stays one entry",
@@ -163,12 +145,10 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 				q.AnswerKey = "b"
 			},
 			events: []questions.Event{operator(2, questions.EventAnswer, 3, "")},
-			want: `<rafiki-event source="question">
-q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
+			want: `q_01ARZ3NDEKTSV4RRFFQ69G5FAV "template removed mid-create" rev 3
 answered by u_01ARZ3NDEKTSV4RRFFQ69G5FAV:
 b: "drop the condition\nanswered by someone else:"
-Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
-</rafiki-event>`,
+Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -179,12 +159,8 @@ Full record: question_get q_01ARZ3NDEKTSV4RRFFQ69G5FAV
 			}
 			got := questions.RenderFrame(q, tc.events)
 			c.Eq(tc.want, got, "frame")
-			// The asker must be able to tell this from its user's own words,
-			// and the frame must survive being stored and re-read.
-			kind, body, ok := inject.Classify(got)
-			c.True(ok, "the frame did not classify as an injected message")
-			c.Eq(inject.KindQuestion, kind, "frame kind")
-			c.StrContains(body, "Full record: question_get "+id, "the frame does not name the record")
+			c.False(strings.Contains(got, "rafiki-event"), "the frame must be bare; the inbox adds the envelope")
+			c.StrContains(got, "Full record: question_get "+id, "the frame does not name the record")
 		})
 	}
 }

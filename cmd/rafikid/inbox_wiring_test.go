@@ -20,7 +20,9 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/questions"
 	"go.graveland.dev/rafiki/pkg/sched"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -1198,4 +1200,31 @@ func TestBuildInjectionFrameCoercesAnUnrepresentableSource(t *testing.T) {
 	c.StrContains(frame.Message, "<rafiki-event source=", "the frame lost its envelope: %s", frame.Message)
 	c.StrContains(frame.Message, "news", "the frame lost its body: %s", frame.Message)
 	c.StrContains(frame.Message, "</rafiki-event>", "the envelope is not closed: %s", frame.Message)
+}
+
+// A question frame reaches the asker inside exactly one envelope: the rendered
+// text is bare and the row's Source supplies the wrapper, so a renderer that
+// wrapped its own text would nest two envelopes in what the model reads.
+func TestBuildInjectionFrameWrapsAQuestionFrameOnce(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	text := questions.RenderFrame(questions.Question{ID: "q_1", Title: "t", Rev: 1}, []questions.Event{
+		{Seq: 1, AuthorKind: questions.AuthorOperator, Kind: questions.EventReply, Author: "u_1", Text: "which case?"},
+	})
+	got, err := buildInjectionFrame(inbox.Batch{
+		ChildID: "c_1", Mode: inbox.ModeSteer,
+		Source: string(inject.KindQuestion), Frags: []string{text},
+	}, "F1", "")
+	c.Require().NoError(err, "the question frame failed")
+
+	var frame struct {
+		Message string `json:"message"`
+	}
+	c.Require().NoError(json.Unmarshal(got, &frame), "frame is JSON")
+	c.Eq(1, strings.Count(frame.Message, "<rafiki-event"), "envelope opened more than once: %s", frame.Message)
+	c.Eq(1, strings.Count(frame.Message, "</rafiki-event>"), "envelope closed more than once: %s", frame.Message)
+	kind, body, ok := inject.Classify(frame.Message)
+	c.True(ok, "the delivered message is not an injected frame")
+	c.Eq(inject.KindQuestion, kind, "frame kind")
+	c.StrContains(body, `reply from u_1: "which case?"`, "the reply is missing")
 }

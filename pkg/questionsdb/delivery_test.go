@@ -13,7 +13,6 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/inbox"
-	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/questions"
 )
 
@@ -37,9 +36,7 @@ func TestAnswerDeliversToALiveAskerInTheSameCommit(t *testing.T) {
 	c.Eq("question", row.Source, "source")
 	c.Eq(inbox.ModeSteer, row.Mode, "mode")
 	c.Eq(q.ID, row.Key, "the coalesce key is the question id")
-	kind, body, ok := inject.Classify(row.Text)
-	c.True(ok, "the delivered text is not an injected frame")
-	c.Eq(inject.KindQuestion, kind, "frame kind")
+	body := row.Text
 	c.StrContains(body, q.ID, "the frame does not name the question")
 	c.StrContains(body, "answered by "+f.user, "the frame does not name the operator")
 	c.StrContains(body, `b: "drop the template condition"`, "the frame does not name the chosen option")
@@ -145,9 +142,7 @@ func TestCatchUpDeliversOneFrameForThreeMissedEvents(t *testing.T) {
 	rows := f.rows(t, f.closed)
 	c.Len(rows, 1, "three missed events must arrive as one row")
 	c.Eq(q.ID, rows[0].Key, "coalesce key")
-	kind, body, ok := inject.Classify(rows[0].Text)
-	c.True(ok, "the catch-up frame is not an injected frame")
-	c.Eq(inject.KindQuestion, kind, "frame kind")
+	body := rows[0].Text
 	c.StrContains(body, `reply from `+f.user+`: "which case exactly?"`, "the first reply is missing")
 	c.StrContains(body, `reply from `+f.user+`: "the flag-off case, say"`, "the second reply is missing")
 	c.StrContains(body, "withdrawn by "+f.user, "the withdrawal is missing")
@@ -245,9 +240,7 @@ func TestCoalesceKeepsEveryOperatorEventInTheNewestFrame(t *testing.T) {
 			c.Len(batches[0].Frags, 1, "two rows on one key must coalesce to one fragment")
 			c.Len(batches[0].IDs, 2, "the coalesced batch must account for both rows")
 
-			kind, body, ok := inject.Classify(batches[0].Frags[0])
-			c.True(ok, "the delivered text is not an injected frame")
-			c.Eq(inject.KindQuestion, kind, "frame kind")
+			body := batches[0].Frags[0]
 			for _, want := range tc.want(f) {
 				c.StrContains(body, want, "the surviving frame lost an operator event")
 			}
