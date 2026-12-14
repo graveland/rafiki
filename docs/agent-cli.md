@@ -645,7 +645,7 @@ rafiki preset put default:implementer -f seat.json \
 Each value splits at the first `=`; both parts are required. Pin flags keep
 command-line order, including when the two flags are interleaved. With
 `preset put`, flags append to any JSON `pins` array (entries use `text` or
-`memory_path`, plus `why`). Omit `-f` to make a preset from pin flags alone.
+`memory_path`, plus `why`) in the required `-f` input.
 Spawn pins precede preset pins, which precede fork-source pins; at admission,
 the first exact text or memory path wins. The worker needs memory-read access
 for any memory pin, and a path explicitly passed to `create` must resolve.

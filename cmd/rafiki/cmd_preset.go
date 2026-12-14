@@ -240,26 +240,26 @@ func emitPresetHistory(w io.Writer, rows []*rafikiv1.PresetRow, mode outputMode,
 func newPresetPutCmd() *cobra.Command {
 	var file string
 	cmd := &cobra.Command{
-		Use:   "put <name> [-f FILE] [--pin WHY=TEXT] [--pin-memory WHY=PATH]",
-		Short: "Save a new version of a preset from a file, stdin or pin flags",
+		Use:   "put <name> -f FILE",
+		Short: "Save a new version of a preset from a file or stdin",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
+			if file == "" {
+				return fmt.Errorf("-f is required (-f - reads stdin)")
+			}
 			pins, err := parsePinFlags(cmd)
 			if err != nil {
 				return err
-			}
-			if file == "" && len(pins) == 0 {
-				return fmt.Errorf("-f is required unless pin flags are supplied (-f - reads stdin)")
 			}
 			workspaceTools, err := presetPutWorkspaceToolsFlag(cmd)
 			if err != nil {
 				return err
 			}
-			data := []byte(`{}`)
+			var data []byte
 			if file == "-" {
 				data, err = io.ReadAll(os.Stdin)
-			} else if file != "" {
+			} else {
 				data, err = os.ReadFile(file)
 			}
 			if err != nil {

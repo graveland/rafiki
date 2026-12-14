@@ -1,14 +1,103 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
+
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/presets"
+	"go.graveland.dev/rafiki/pkg/profile"
+	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
 )
+
+// TestPresetPutRequiresFileWithPins runs the production CLI through Connect
+// against a test-owned socket. A successful put seeds an existing preset so
+// the fileless case proves it cannot submit a replacement for that preset.
+func TestPresetPutRequiresFileWithPins(t *testing.T) {
+	c := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+	t.Cleanup(resetProfileCache)
+
+	dir, err := os.MkdirTemp("", "pp") // keep the socket under the Unix path limit
+	c.NoError(err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "control.sock")
+	stub := &presetPutRecorder{}
+	route, handler := rafikiv1connect.NewControlHandler(stub)
+	serveConnectOnUnixSocket(t, sock, route, handler)
+	c.NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"scratch": {Name: "scratch", Socket: sock},
+	}}))
+	c.NoError(profile.SavePointer("scratch"))
+
+	runPut := func(name string, args ...string) error {
+		cmd := newRootCmd()
+		cmd.SetArgs(append([]string{"preset", "put", name}, args...))
+		return cmd.ExecuteContext(t.Context())
+	}
+
+	file := filepath.Join(t.TempDir(), "seat.json")
+	c.NoError(os.WriteFile(file, []byte(`{
+		"model":"example/model", "tools":["memory_get"], "max_cost":2.5,
+		"pins":[{"text":"from file","why":"first"}]
+	}`), 0600))
+	c.NoError(runPut("existing", "-f", file, "--pin-memory", "second=user.rules", "--pin", "third=x=y"))
+	stub.mu.Lock()
+	saved := stub.latest
+	stub.mu.Unlock()
+	c.NotNil(saved)
+	c.Eq("existing", saved.GetName())
+	c.Eq("example/model", saved.GetModel())
+	c.EqDeep([]string{"memory_get"}, saved.GetTools().GetItems())
+	c.Eq(2.5, saved.GetMaxCost())
+	c.EqDeep([]protocol.PinSpec{
+		{Text: "from file", Why: "first"},
+		{MemoryPath: "user.rules", Why: "second"},
+		{Text: "x=y", Why: "third"},
+	}, presets.FromProto(saved).Pins)
+
+	for _, name := range []string{"existing", "new-seat"} {
+		t.Run(name, func(t *testing.T) {
+			c := assert.NewCollecting(t)
+			err := runPut(name, "--pin", "why=text")
+			if err == nil {
+				t.Error("put without -f succeeded")
+			} else {
+				c.StrContains(err.Error(), "-f is required")
+			}
+			stub.mu.Lock()
+			defer stub.mu.Unlock()
+			c.Eq(int64(1), stub.latest.GetVersion(), "fileless put must not send a write")
+			c.True(stub.latest == saved, "the saved preset must not be replaced")
+		})
+	}
+}
+
+type presetPutRecorder struct {
+	rafikiv1connect.UnimplementedControlHandler
+	mu     sync.Mutex
+	latest *rafikiv1.PresetRow
+}
+
+func (s *presetPutRecorder) PutPreset(_ context.Context, req *connect.Request[rafikiv1.PutPresetRequest]) (*connect.Response[rafikiv1.PutPresetResponse], error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row := req.Msg.GetPreset()
+	row.Version = s.latest.GetVersion() + 1
+	s.latest = row
+	return connect.NewResponse(&rafikiv1.PutPresetResponse{Preset: row}), nil
+}
 
 // TestPresetPutNameMismatch pins put's guard: a spec that names itself must
 // be saved under the same name, or the file and the argument disagree about
