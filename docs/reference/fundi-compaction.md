@@ -127,8 +127,9 @@ skills remain and added back when they return, subject to the original
 prompt nor the registry.
 
 For `/clear` and successful threshold, overflow, and manual (`/compact`)
-summary compactions, the rebuild runs **after** the boundary commits, with a
-10-second preparation timeout. On success the next request, including the
+summary compactions, the rebuild runs **after** the boundary commits. The
+preparation timeout is 30 seconds for `/clear` and 10 seconds for summary
+compactions. On success the next request, including the
 overflow retry, uses the new system text. A failed or aborted rebuild keeps
 the previous prompt without rolling back the root. Summary compactions log the
 refresh failure; the `compaction_end` status and summary boundary notification
@@ -137,9 +138,9 @@ budget. `/clear` supports abort during the rebuild and requeues buffered steers.
 
 The separate agent-written `compact` tool uses no summary model call. The
 runtime prepares the prompt with current pins **before** committing the clear
-root and hand-over. Failed preparation writes neither; the live terminal gate
-holds queued input for retry. Only a successful commit installs the prepared
-prompt and lets that input run. See [Slash commands in a prompt](control-protocol.md#slash-commands-in-a-prompt)
+root and hand-over, with a 30-second preparation timeout. Failed preparation
+writes neither; the live terminal gate holds queued input for retry. Only a
+successful commit installs the prepared prompt and lets that input run. See [Slash commands in a prompt](control-protocol.md#slash-commands-in-a-prompt)
 for the internal `compact` frame and its retry contract.
 
 The whole fundi `/clear` runs inside a `maintenance_start`/`maintenance_end`
