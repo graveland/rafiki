@@ -3,6 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/routing"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -307,6 +312,23 @@ func TestRecoveryPlaceholderJobExitRetryDropsClosedOwner(t *testing.T) {
 func TestRecoveryPlaceholderJobExitFallbackOnResume(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newTestController(t)
+		// Resume starts a real engine, which warms the catalog asynchronously.
+		// Serve that request entirely in the bubble; never fall through to DNS
+		// or socket I/O, even on unexpected requests.
+		catalogRequested := make(chan struct{})
+		var catalogRequests atomic.Int32
+		c.SetCatalog(routing.NewModelCatalog(&http.Client{Transport: modelsTestTransport(func(req *http.Request) (*http.Response, error) {
+			if n := catalogRequests.Add(1); n == 1 {
+				close(catalogRequested)
+			} else {
+				t.Errorf("unexpected additional catalog request (%d)", n)
+			}
+			if req.Method != http.MethodGet || req.URL.String() != "https://openrouter.ai/api/v1/models" {
+				t.Errorf("unexpected catalog request: %s %s", req.Method, req.URL)
+				return nil, errors.New("unexpected catalog request")
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}, nil
+		})}, time.Hour, slog.New(slog.DiscardHandler)))
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		const id = "c_recovered"
@@ -341,6 +363,9 @@ func TestRecoveryPlaceholderJobExitFallbackOnResume(t *testing.T) {
 		clk.Advance(2 * time.Second)
 		ck.EqDeep([]capturedBatch{{id, jobEventSource, []string{c.jobExitNotice(ev)}}}, delivered.batches())
 		ck.Empty(acks.calls(), "the orphan is not a durable accept")
+		// Wait for the transport, not for the whole bubble: the resumed
+		// child's live pipes are blocked on real I/O until cleanup.
+		<-catalogRequested
 	})
 }
 

@@ -3,6 +3,9 @@
 package main
 
 import (
+	"bytes"
+	"go/scanner"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,10 +14,7 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// B4 retired --kind pi. These are the references it left behind; each one is
-// either dead code or, in limits.go's case, a user-facing message that is now
-// false — it tells the caller pi is "the default when kind is omitted", which
-// has not been true since B4's last commit.
+// B4 retired --kind pi. Its Go identifier must not return.
 func TestNoPiReferencesRemain(t *testing.T) {
 	c := assert.NewAborting(t)
 	roots := []string{"../../cmd", "../../pkg"}
@@ -24,19 +24,52 @@ func TestNoPiReferencesRemain(t *testing.T) {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") {
 				return err
 			}
-			if strings.HasSuffix(path, "no_pi_test.go") {
-				return nil
-			}
 			b, readErr := os.ReadFile(path)
 			if readErr != nil {
 				return readErr
 			}
-			if strings.Contains(string(b), "KindPi") {
+			if hasRetiredPiIdentifier(b) {
 				offenders = append(offenders, path)
 			}
 			return nil
 		})
 		c.NoError(err, "walk %s", root)
 	}
-	c.LessOrEqual(0, len(offenders), "KindPi still referenced in: %s", strings.Join(offenders, ", "))
+	c.Empty(offenders, "KindPi still referenced in: %s", strings.Join(offenders, ", "))
+}
+
+func hasRetiredPiIdentifier(src []byte) bool {
+	const retired = "KindPi"
+	if !bytes.Contains(src, []byte(retired)) {
+		return false
+	}
+	var s scanner.Scanner
+	s.Init(token.NewFileSet().AddFile("", -1, len(src)), src, nil, 0)
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return false
+		}
+		if tok == token.IDENT && lit == retired {
+			return true
+		}
+	}
+}
+
+func TestRetiredPiIdentifierMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{"declaration", `package p; const KindPi = "pi"`, true},
+		{"selector", `package p; var _ = protocol.KindPi`, true},
+		{"pins", `package p; var _ = inject.KindPins`, false},
+		{"unicode and underscore", `package p; var _, _, _ = KindPiπ, πKindPi, KindPi_`, false},
+		{"quoted and commented", `package p; var _ = "KindPi" // KindPi`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.NewAborting(t).Eq(tc.want, hasRetiredPiIdentifier([]byte(tc.src)))
+		})
+	}
 }

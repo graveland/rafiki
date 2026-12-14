@@ -42,10 +42,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
@@ -365,14 +367,17 @@ func estimateText(text string) int {
 }
 
 // cloneRequest copies every field of a SpawnRequest so Run can rewrite the fork
-// edge without touching the caller's message. It is field-by-field rather than
-// proto.Clone because this package imports nothing beyond the generated types
-// and connect — and TestRunCloneRequestKeepsEveryField fails when a new
-// SpawnRequest field is not copied here. Nested messages, maps and slices are
-// shared, never mutated: Run replaces only top-level fields.
+// edge without touching the caller's message. Pins are copied independently
+// for each spawn. Other nested messages, maps and slices are shared, never
+// mutated: Run replaces only top-level fields. TestRunCloneRequestKeepsEveryField
+// checks the field list against the descriptor.
 func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 	if req == nil {
 		return &rafikiv1.SpawnRequest{}
+	}
+	pins := slices.Clone(req.Pins)
+	for i, pin := range pins {
+		pins[i] = proto.CloneOf(pin)
 	}
 	return &rafikiv1.SpawnRequest{
 		Cwd:                req.Cwd,
@@ -410,6 +415,7 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		// grant, and a destination preset or budget is no more allowed to lose it
 		// than any other field.
 		Secrets:     req.Secrets,
+		Pins:        pins,
 		Sandbox:     req.Sandbox,
 		ForkFrom:    req.ForkFrom,
 		FromTag:     req.FromTag,

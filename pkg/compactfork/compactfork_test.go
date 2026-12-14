@@ -574,11 +574,8 @@ func TestRunFakeControlPanicsOnAnUnusedVerb(t *testing.T) {
 }
 
 // TestRunCloneRequestKeepsEveryField pins cloneRequest's field list against the
-// descriptor. The copy is hand-written because this package imports nothing but
-// the generated types and connect, so a new SpawnRequest field would otherwise be
-// dropped silently — and a dropped field is a destination preset or budget
-// leaking away from the fork, or a caller's setting vanishing from the
-// intermediate.
+// descriptor. Without this check, the field-by-field copy can silently drop a
+// caller setting from either spawn.
 func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c := assert.NewAborting(t)
 	depth, cost, children := int32(2), 1.5, int32(3)
@@ -615,12 +612,16 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		HomeExecutor:       "home",
 		WorkspaceTools:     "rafiki",
 		Secrets:            &rafikiv1.StringList{Items: []string{"all", "aws-*"}},
-		Sandbox:            &rafikiv1.SandboxSpec{},
-		ForkFrom:           &rafikiv1.SpawnRequest_ForkFrom{ChildId: sourceID, Cursor: "m:1"},
-		FromTag:            "tag",
-		MaxDepth:           &depth,
-		MaxCost:            &cost,
-		MaxChildren:        &children,
+		Pins: []*rafikiv1.PinSpec{
+			{Text: "Use the private test database", Why: "isolation"},
+			{MemoryPath: "projects.rafiki.testing.gates", Why: "verification"},
+		},
+		Sandbox:     &rafikiv1.SandboxSpec{},
+		ForkFrom:    &rafikiv1.SpawnRequest_ForkFrom{ChildId: sourceID, Cursor: "m:1"},
+		FromTag:     "tag",
+		MaxDepth:    &depth,
+		MaxCost:     &cost,
+		MaxChildren: &children,
 	}
 	// The fixture must set every field the descriptor declares, or it stops
 	// proving anything the day a field is added.
@@ -635,6 +636,11 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c.True(proto.Equal(req, clone), "cloneRequest must copy every field")
 	clone.Name = "changed"
 	c.Eq("name", req.GetName(), "the clone is not the caller's message")
+
+	clone.Pins[1] = &rafikiv1.PinSpec{Text: "replacement"}
+	c.Eq("projects.rafiki.testing.gates", req.Pins[1].GetMemoryPath(), "the clone must own its pin slice")
+	clone.Pins[0].Text = "changed text"
+	c.Eq("Use the private test database", req.Pins[0].GetText(), "the clone must own its pin messages")
 }
 
 // TestCompactForkKeepsNotify pins that the notify policy rides every spawn the
