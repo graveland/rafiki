@@ -796,13 +796,34 @@ func TestPeerFlushSkipsATargetThisDaemonDoesNotOwn(t *testing.T) {
 	c.Len(h.pending(t), 1)
 }
 
-// After a restart no peer state survives. A pending peer row for an exited
-// target is delivered by the activation of a real Resume.
+// After a restart no peer state survives. Resume must hand the pending row
+// to the activated child and then record the hand-off in the inbox store.
 func TestPeerPendingRowDeliveredByResumeAfterRestart(t *testing.T) {
+	t.Run("memory", func(t *testing.T) {
+		checkPeerResumeHandOff(t, inbox.NewMemory())
+	})
+	t.Run("postgres", func(t *testing.T) {
+		pool := scratchPool(t)
+		id := checkPeerResumeHandOff(t, inboxdb.New(pool))
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		var state string
+		ck := assert.NewAborting(t)
+		ck.NoError(pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE id = $1`, id).Scan(&state))
+		ck.Eq("consumed", state, "the row was consumed, not just removed from the pending read")
+	})
+}
+
+type peerResumeStore interface {
+	inbox.Store
+	inbox.PeerStore
+}
+
+func checkPeerResumeHandOff(t *testing.T, store peerResumeStore) string {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	ctrl := newTestController(t)
 	ctrl.schedGate.open = true
-	store := inbox.NewMemory()
 	ctrl.inbox = ctrl.newInboxQueue(store)
 	ctx := t.Context()
 	res, err := ctrl.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t), NoSession: true}, users.Identity{})
@@ -815,32 +836,72 @@ func TestPeerPendingRowDeliveredByResumeAfterRestart(t *testing.T) {
 	waitForExited(t, ctrl.st, id, 5*time.Second)
 
 	// What the previous daemon left: a committed peer row and no state.
-	wrapped, err := renderAgentMessage("c_peer", "", "left before the restart")
+	const body = "left before the restart"
+	wrapped, err := renderAgentMessage("c_peer", "", body)
 	ck.NoError(err)
 	row, err := store.Accept(ctx, inbox.Inbound{ChildID: id, Mode: inbox.ModeSteer, Source: inbox.PeerSource, Key: "c_peer", Text: wrapped})
 	ck.NoError(err)
 	ctrl.peerStates.Delete(id)
 
-	delivered := make(chan string, 4)
-	ctrl.sendFrameFn = func(_ string, raw json.RawMessage) error {
+	observed := make(chan string, 1)
+	finishWrite := make(chan struct{})
+	deliveryCtx, cancelDelivery := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelDelivery()
+	ctrl.sendFrameFn = func(childID string, raw json.RawMessage) error {
 		var fr peerFrame
-		if json.Unmarshal(raw, &fr) == nil {
-			delivered <- fr.Message
+		if childID != id || json.Unmarshal(raw, &fr) != nil || !strings.Contains(fr.Message, body) {
+			return nil
 		}
-		return nil
+		select {
+		case observed <- fr.Message:
+		case <-deliveryCtx.Done():
+			return deliveryCtx.Err()
+		}
+		select {
+		case <-finishWrite:
+			return nil
+		case <-deliveryCtx.Done():
+			return deliveryCtx.Err()
+		}
 	}
 	t.Setenv("CLAUDE_BINARY", fakePiBin(t))
-	_, err = ctrl.Resume(ctx, id, "")
+	_, err = ctrl.Resume(deliveryCtx, id, "")
 	ck.Require().NoError(err, "resume")
 	select {
-	case msg := <-delivered:
-		ck.StrContains(msg, "left before the restart")
-	case <-time.After(5 * time.Second):
+	case msg := <-observed:
+		ck.StrContains(msg, wrapped)
+	case <-deliveryCtx.Done():
 		t.Fatal("the resumed target was never handed its pending peer row")
 	}
-	rows, err := peerPending(ctx, store, id)
+
+	// Seeing the frame in the callback is not a receipt. While the write is
+	// held here the very same row must still be pending. Let the write finish,
+	// then wait for DeliverPeer's separate store transition to commit.
+	pending, err := store.PendingPeerMeta(deliveryCtx, id, time.Time{}, "", 2)
 	ck.NoError(err)
-	ck.Empty(rows, "row %s still pending", row.ID)
+	ck.Len(pending, 1)
+	ck.Eq(row.ID, pending[0].ID)
+	close(finishWrite)
+
+	commitCtx, cancelCommit := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelCommit()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		pending, err := store.PendingPeerMeta(commitCtx, id, time.Time{}, "", 2)
+		if commitCtx.Err() != nil {
+			t.Fatalf("peer row %s did not leave pending after the frame write", row.ID)
+		}
+		ck.NoError(err)
+		if len(pending) == 0 {
+			return row.ID
+		}
+		select {
+		case <-ticker.C:
+		case <-commitCtx.Done():
+			t.Fatalf("peer row %s still pending after the frame write", row.ID)
+		}
+	}
 }
 
 // A peer message links the turn its batch enters, not a turn that opens and
