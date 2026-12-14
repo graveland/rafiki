@@ -108,13 +108,14 @@ var mcpQuestionToolNames = []string{
 	"question_reply", "question_list", "question_get",
 }
 
-// mcpChildToolNames is a TOP-LEVEL child's inventory: the shared owner-bound
-// recall and memory tools (not the bulk move), reporting, notes, schedules,
-// watches, and the question tools. Task tools are listed for both callers, but
+// mcpChildToolNames is a TOP-LEVEL Claude child's inventory on the DB-backed
+// MCP face: the shared owner-bound recall and memory tools (not the bulk move),
+// reporting, notes, compact, schedules, watches, and the question tools.
+// Task tools are listed for both callers, but
 // task_claim requires a child ID.
 var mcpChildToolNames = append(append(slices.Clone(mcpSharedToolNames),
 	"agent_report", "agent_result",
-	"pin", "unpin", "pins", "context_usage",
+	"pin", "unpin", "pins", "context_usage", "compact",
 	"CronCreate", "CronDelete", "CronList", "ScheduleWakeup",
 	"memory_watch", "memory_unwatch", "memory_watches"),
 	mcpQuestionToolNames...)

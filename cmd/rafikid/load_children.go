@@ -338,7 +338,7 @@ func (c *Controller) loadChildren(ctx context.Context) {
 		if (own == ownedByMe || (own == unclaimed && c.daemonID == "")) && childstore.IsDaraja(rec.Labels) && rec.Labels[darajaExitConfirmedLabel] != "true" {
 			c.tryDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "daemon restart left its remote launch state unverified", inbox.LifecycleBoot, 2)
 		}
-		if c.recoverOneWithStop(rec, live, func(stopped childstore.ChildRecord) {
+		if c.recoverOneWithStop(ctx, rec, live, func(stopped childstore.ChildRecord) {
 			if scriptNeedsRestartSettle(rec, own) {
 				// Wait for the parent's lineage to load. Keep the observed
 				// revision, including any adoption done by recoverOneWithStop.
@@ -435,11 +435,11 @@ func nativeRecoverySession(rec childstore.ChildRecord) *childstore.Session {
 // point: the store was just written with StatusExited for every row that is not
 // native (the row is a placeholder until the resume takes over), so the
 // reconcile that runs after the walk must be told which of those exits are real.
-func (c *Controller) recoverOne(_ context.Context, rec childstore.ChildRecord, live map[string]bool) bool {
-	return c.recoverOneWithStop(rec, live, c.markRecoveryStopped)
+func (c *Controller) recoverOne(ctx context.Context, rec childstore.ChildRecord, live map[string]bool) bool {
+	return c.recoverOneWithStop(ctx, rec, live, c.markRecoveryStopped)
 }
 
-func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[string]bool, stopped func(childstore.ChildRecord)) (resuming bool) {
+func (c *Controller) recoverOneWithStop(ctx context.Context, rec childstore.ChildRecord, live map[string]bool, stopped func(childstore.ChildRecord)) (resuming bool) {
 	// NATIVE FIRST, before any ownership, adoption, orphan-signal, lease or
 	// executor logic: a native thread child is a Claude Code Task subagent that
 	// runs inside its parent's process, so there is nothing here to run, resume,
@@ -552,7 +552,7 @@ func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[str
 	if plan == planStayExited {
 		// An admitted operation on a row the ordinary recovery policy won't
 		// launch must still terminate; leave it failed for an explicit Resume.
-		claimCtx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+		claimCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		if c.spawnClaims.tryClaimStopped(rec.ChildID) {
 			admitted, _ := c.checkRecoveryCompaction(claimCtx, rec.ChildID)
 			if admitted {

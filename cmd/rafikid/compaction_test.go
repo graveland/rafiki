@@ -214,6 +214,42 @@ func TestCompactionRecoverySeedsHoldBeforeReplay(t *testing.T) {
 	a.False(held, "failed operations are open but not holds")
 }
 
+type recoveryCompactionProbe struct {
+	compactops.Store
+	open func(context.Context, string) (compactops.Op, bool, error)
+}
+
+func (*recoveryCompactionProbe) ForDaemon(context.Context, string) ([]compactops.Op, error) {
+	return nil, nil
+}
+
+func (s *recoveryCompactionProbe) Open(ctx context.Context, id string) (compactops.Op, bool, error) {
+	return s.open(ctx, id)
+}
+
+func TestCompactionRecoveryStoppedLookupUsesBootContext(t *testing.T) {
+	a := assert.NewAborting(t)
+	c := newTestController(t)
+	const id = "c_stopped_compaction"
+	c.children = &seedChildStore{recs: []childstore.ChildRecord{{
+		ChildID: id, Kind: protocol.KindFundi, Status: string(protocol.StatusExited),
+	}}}
+	ctx, cancel := context.WithCancel(c.baseCtx)
+	defer cancel()
+	calls := 0
+	c.compactions = &recoveryCompactionProbe{open: func(queryCtx context.Context, childID string) (compactops.Op, bool, error) {
+		calls++
+		a.Eq(id, childID)
+		deadline, bounded := queryCtx.Deadline()
+		a.True(bounded && time.Until(deadline) <= 5*time.Second, "stopped-row lookup is bounded")
+		cancel()
+		a.Eq(context.Canceled, queryCtx.Err(), "lookup observes cancellation of the boot walk")
+		return compactops.Op{}, false, queryCtx.Err()
+	}}
+	c.loadChildren(ctx)
+	a.Eq(1, calls)
+}
+
 func liveCompaction(t *testing.T, c *Controller, id string) compactops.Op {
 	t.Helper()
 	ch, live := c.cm.Get(id)
@@ -608,9 +644,10 @@ func TestCompactionAdmissionExecutorFile(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := assert.NewAborting(t)
 			id := tc.executor
-			if id == "" {
+			switch id {
+			case "":
 				id = "executor"
-			} else if id == "-" {
+			case "-":
 				id = ""
 			}
 			snap := childstore.Snapshot{Kind: protocol.KindFundi, Cwd: dir, OwnerUserID: "child-owner", Labels: map[string]string{"rafiki/executor": id}}

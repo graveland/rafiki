@@ -145,7 +145,7 @@ func TestSeedBudgetBreachesOnLoadChildren(t *testing.T) {
 		MaxCost: 10, SpawnedAt: time.Now(),
 	}}}
 
-	c.loadChildren(context.Background())
+	c.loadChildren(c.baseCtx)
 	ck.True(c.breaches.has("c_coord"),
 		"loadChildren's seed must mark an over-budget recovered root; deleting the defer fails here")
 
