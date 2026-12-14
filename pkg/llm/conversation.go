@@ -87,6 +87,8 @@ type Conversation struct {
 	// one goroutine at a time, so a caller must never run two sends
 	// concurrently.
 	onCompact func(CompactionEvent)
+	// systemRefresh runs on the conversation owner after a committed compaction.
+	systemRefresh func(context.Context) (string, error)
 
 	// compactSuppressBelow is the usedForCheck value below which proactive
 	// compaction stays suppressed after a FAILED attempt. A persistently
@@ -219,6 +221,13 @@ func (conv *Conversation) SetSystem(blocks []msg.Text) {
 // SetSystemText is the single-block convenience form of SetSystem.
 func (conv *Conversation) SetSystemText(s string) {
 	conv.SetSystem([]msg.Text{{Text: s}})
+}
+
+// SetSystemRefresh registers a system-prompt rebuild after a committed summary
+// compaction. Like SetSystemText, it must not be called concurrently with a send.
+// The callback runs inline; it must honor cancellation and not reenter a send.
+func (conv *Conversation) SetSystemRefresh(f func(context.Context) (string, error)) {
+	conv.systemRefresh = f
 }
 
 // WithTrimPolicy sets the prompt-too-large trim policy (default: keep the

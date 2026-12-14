@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -180,6 +181,20 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 	post = int(postTokens)
 	succeeded = true
 	stored = summaryMsg
+	if conv.systemRefresh != nil {
+		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		prompt, err := conv.systemRefresh(rctx)
+		if err == nil {
+			err = rctx.Err()
+		}
+		if err != nil {
+			conv.client.logger.Error("compaction could not refresh system prompt; keeping previous prompt",
+				"conversation", conv.ID, "error", err)
+		} else {
+			conv.SetSystemText(prompt)
+		}
+	}
 	return true, nil
 }
 
@@ -245,15 +260,34 @@ func (conv *Conversation) Clear(ctx context.Context) error {
 	if len(history) == 0 {
 		return nil
 	}
-	boundary := convpkg.NewNode{Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: store.ClearBoundaryText}}}, Origin: convpkg.OriginFundi}
-	if _, err := conv.handle().Append(ctx, convpkg.Append{
-		Root:            convtree.RootKindClear,
-		DerivedFromHead: true,
-		Nodes:           []convpkg.NewNode{boundary},
-	}); err != nil {
-		return fmt.Errorf("llm: clear: %w", err)
+	_, err = conv.appendClear(ctx, []convpkg.NewNode{clearUserNode(store.ClearBoundaryText)}, nil)
+	return err
+}
+
+// ClearWithHandover appends a clear root and its verbatim hand-over in one
+// commit, including when the working set is empty. finalize runs inside the
+// commit, receives the actual boundary ID, and must be safe to replay. The
+// caller's transactional phase CAS is what prevents duplicate delivery.
+func (conv *Conversation) ClearWithHandover(ctx context.Context, handover string, finalize func(context.Context, convpkg.TxExec, string) error) (boundaryNodeID string, err error) {
+	return conv.appendClear(ctx, []convpkg.NewNode{clearUserNode(store.ClearBoundaryText), clearUserNode(handover)}, finalize)
+}
+
+func clearUserNode(text string) convpkg.NewNode {
+	return convpkg.NewNode{Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}}, Origin: convpkg.OriginFundi}
+}
+
+func (conv *Conversation) appendClear(ctx context.Context, nodes []convpkg.NewNode, finalize func(context.Context, convpkg.TxExec, string) error) (string, error) {
+	a := convpkg.Append{Root: convtree.RootKindClear, DerivedFromHead: true, Nodes: nodes}
+	if finalize != nil {
+		a.Finalize = func(ctx context.Context, x convpkg.TxExec, res convpkg.Result) error {
+			return finalize(ctx, x, res.Nodes[0].ID)
+		}
+	}
+	res, err := conv.handle().Append(ctx, a)
+	if err != nil {
+		return "", fmt.Errorf("llm: clear: %w", err)
 	}
 	conv.usedTokens = 0
 	conv.compactSuppressBelow = 0
-	return nil
+	return res.Nodes[0].ID, nil
 }

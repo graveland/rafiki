@@ -31,6 +31,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/tasksdb"
+	"go.graveland.dev/rafiki/pkg/toolmeta"
 )
 
 // RuntimeOptions is everything BuildRuntime needs to assemble an Engine. It is
@@ -38,13 +39,28 @@ import (
 // working directory is never the child's, and ctx is a parameter because a
 // daemon must not install per-child signal handlers.
 type RuntimeOptions struct {
-	Model                string
-	ThinkingBudget       int64
-	MaxOutputTokens      int // 0 = default (4096); per-turn output cap sent to upstream
-	SystemPromptOverride string
-	AppendSystemPrompt   string
-	MemoryBlock          string
-	SuppressRecallNudge  bool
+	Model                             string
+	ThinkingBudget                    int64
+	MaxOutputTokens                   int // 0 = default (4096); per-turn output cap sent to upstream
+	SystemPromptOverride              string
+	AppendSystemPrompt                string
+	MemoryBlock                       string
+	PinsOperatorBlock, PinsAgentBlock string
+	// RenderPins supplies the checked live blocks for a freshly committed root.
+	// An error leaves the previously installed system prompt unchanged.
+	RenderPins func(ctx context.Context) (operator, agent string, err error)
+
+	Pins    tools.PinService
+	Context tools.ContextService
+	Compact tools.CompactService
+	Notices toolmeta.NoticeSource
+
+	// CommitCompaction fences and finalizes an admitted operation inside the
+	// clear-root append's transaction. Bind a stable per-operation timestamp
+	// before dispatch; do not allocate it or perform external I/O in the hook.
+	// Nil refuses compact frames.
+	CommitCompaction    func(ctx context.Context, x conv.TxExec, operationID, boundaryNodeID string) error
+	SuppressRecallNudge bool
 	// ContextWindow, when > 0, is the model's context window as the serving
 	// provider reports it (the owner's ChatGPT /models entry). It outranks
 	// the catalog. 0 = ask the catalog.
@@ -947,6 +963,10 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Scrub:              opts.Scrub,
 		RemoteSkillBody:    opts.RemoteSkillBody,
 		InlineSkillBody:    opts.InlineSkillBody,
+		Pins:               opts.Pins,
+		Context:            opts.Context,
+		Compact:            opts.Compact,
+		Notices:            opts.Notices,
 	}
 	// A process that is its own workspace satisfies the executor rule with a
 	// real in-process client rather than an exemption. Build it here, where the
@@ -1036,6 +1056,9 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		SystemPromptOverride:   opts.SystemPromptOverride,
 		AppendSystemPrompt:     opts.AppendSystemPrompt,
 		MemoryBlock:            opts.MemoryBlock,
+		PinsOperator:           opts.PinsOperatorBlock,
+		PinsAgent:              opts.PinsAgentBlock,
+		CommitCompaction:       opts.CommitCompaction,
 		ContextWindow:          opts.ContextWindow,
 		Prefill:                opts.Prefill,
 		PrefillTools:           prefillTools,
@@ -1079,19 +1102,24 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Halted:                 opts.Halted,
 	}
 
-	// /clear rebuilds the prompt from the workspace as it is at that moment.
-	// The boundary has already moved the conversation to a fresh root, so this
-	// cannot bust a live prompt cache; without it an edited CLAUDE.md would
-	// only ever reach the agent's NEXT spawn. Only the file-derived sections
-	// change — cfg.systemPromptConfig carries everything else (identity,
-	// memory, recall/wait/outcome, workspace) exactly as spawn computed it.
+	// A fresh root already breaks the cached prefix. Rebuild workspace
+	// sections and live pins, retaining the other launch-time sections.
 	cfg.RefreshSystemPrompt = func(refreshCtx context.Context) (string, error) {
 		freshFiles, freshSkills, err := resolveFreshContent(refreshCtx, opts)
 		if err != nil {
 			return "", err
 		}
-		refreshSkillTool(registry, toolOpts, opts, freshSkills)
 		fresh := cfg
+		if opts.RenderPins != nil {
+			fresh.PinsOperator, fresh.PinsAgent, err = opts.RenderPins(refreshCtx)
+			if err != nil {
+				return "", fmt.Errorf("render pins: %w", err)
+			}
+		}
+		if err := refreshCtx.Err(); err != nil {
+			return "", err
+		}
+		refreshSkillTool(registry, toolOpts, opts, freshSkills)
 		fresh.ContextFiles = freshFiles
 		fresh.SkillsInventory = skills.SkillsInventory(freshSkills)
 		return BuildSystemPrompt(fresh.systemPromptConfig()), nil

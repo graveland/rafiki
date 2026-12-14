@@ -198,3 +198,10 @@ func TestSysPromptMemoryBlockReplacesRecall(t *testing.T) {
 	ck.StrContains(got, "base\n\ncaller\n\n# Memory\nbody")
 	ck.NotStrContains(got, recallSection)
 }
+
+func TestBuildSystemPromptPinsFollowMemoryWithOverride(t *testing.T) {
+	c := assert.NewAborting(t)
+	cfg := Config{SystemPromptOverride: "override", AppendSystemPrompt: "append", MemoryBlock: "memory", PinsOperator: "operator", PinsAgent: "agent"}
+	got := BuildSystemPrompt(cfg.systemPromptConfig())
+	c.True(strings.HasPrefix(got, "override\n\nappend\n\nmemory\n\noperator\n\nagent\n\n"), got)
+}

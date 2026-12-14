@@ -84,11 +84,12 @@ type Config struct {
 	// non-empty (SpawnRequest.SystemPrompt / --system-prompt);
 	// AppendSystemPrompt, ContextFiles and SkillsInventory are optional and
 	// omitted when empty.
-	SystemPromptOverride string
-	AppendSystemPrompt   string
-	MemoryBlock          string
-	ContextFiles         string
-	SkillsInventory      string
+	SystemPromptOverride    string
+	AppendSystemPrompt      string
+	MemoryBlock             string
+	PinsOperator, PinsAgent string
+	ContextFiles            string
+	SkillsInventory         string
 	// Recall emits the recall section: the child has the recall and memory
 	// tools, so nudge it to use them.
 	Recall bool
@@ -276,9 +277,10 @@ type Config struct {
 	Halted func() (bool, string)
 
 	// RefreshSystemPrompt is handed straight to
-	// EngineConfig.RefreshSystemPrompt: the /clear rebuild of the system
-	// prompt. BuildRuntime supplies it; nil keeps the spawn-time prompt.
+	// EngineConfig.RefreshSystemPrompt: the rebuild of the system prompt after
+	// a clear or compaction. BuildRuntime supplies it; nil keeps the spawn-time prompt.
 	RefreshSystemPrompt func(ctx context.Context) (string, error)
+	CommitCompaction    compactionCommit
 
 	// AutoResume asks the engine to call agentloop.Resume before accepting
 	// any inbound prompts — see EngineConfig.AutoResume.
@@ -430,6 +432,7 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 		Halted:         c.Halted,
 
 		RefreshSystemPrompt: c.RefreshSystemPrompt,
+		CommitCompaction:    c.CommitCompaction,
 	}, fe)
 	if err != nil {
 		return nil, nil, fmt.Errorf("agent: build engine: %w", err)
@@ -497,6 +500,8 @@ func (c Config) systemPromptConfig() SysPromptConfig {
 		Override:        c.SystemPromptOverride,
 		Append:          c.AppendSystemPrompt,
 		MemoryBlock:     c.MemoryBlock,
+		PinsOperator:    c.PinsOperator,
+		PinsAgent:       c.PinsAgent,
 		ContextFiles:    c.ContextFiles,
 		SkillsInventory: c.SkillsInventory,
 		Recall:          c.Recall,

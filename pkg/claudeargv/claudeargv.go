@@ -434,5 +434,10 @@ func LaunchAppendix(req protocol.SpawnRequest, mcpAgentControl bool) string {
 	if mcpAgentControl && req.MemoryBlock != "" {
 		appendix += "\n\n" + req.MemoryBlock
 	}
+	for _, block := range []string{req.PinsOperatorBlock, req.PinsAgentBlock} {
+		if block != "" {
+			appendix += "\n\n" + block
+		}
+	}
 	return appendix
 }

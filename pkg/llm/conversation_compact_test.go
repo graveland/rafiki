@@ -11,6 +11,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"go.graveland.dev/rafiki/pkg/compactops"
 
 	convpkg "go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/convtree"
@@ -1210,4 +1213,165 @@ func TestCompactionTailCopiesStoredBytes(t *testing.T) {
 		c.EqDeep(source.Content, n.Content, "a tail copy must carry the stored bytes verbatim")
 	}
 	c.Greater(0, tails, "no tail copies were written")
+}
+
+func TestSystemRefreshRunsAfterThresholdCompaction(t *testing.T) {
+	testSystemRefresh(t, "threshold", nil)
+}
+func TestSystemRefreshRunsAfterOverflowCompaction(t *testing.T) {
+	testSystemRefresh(t, "overflow", nil)
+}
+func TestSystemRefreshRunsAfterManualCompaction(t *testing.T) { testSystemRefresh(t, "manual", nil) }
+func TestSystemRefreshErrorKeepsOldSystem(t *testing.T) {
+	testSystemRefresh(t, "threshold", errors.New("refresh failed"))
+}
+
+func testSystemRefresh(t *testing.T, trigger string, refreshErr error) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	sender := &scriptedSender{}
+	policy := CompactionPolicy{}
+	switch trigger {
+	case "overflow":
+		sender.scripts = append(sender.scripts, respondErr(promptTooLargeErr()))
+	case "threshold":
+		policy.ContextWindowFn = func() int { return 100_000 }
+	}
+	sender.scripts = append(sender.scripts,
+		respondUsage(80_000, 50, 0, 0, "<summary>fresh root</summary>"),
+		respondUsage(50, 20, 0, 0, "next reply"))
+	conv, err := memClient(t, sender).Conversation(ctx, NewConversation("", "test"), SystemText("old"), WithCompaction(policy))
+	ck.NoError(err)
+	seedRows(t, conv, textRow(0, msg.User, "a"), textRow(1, msg.Assistant, "b"),
+		textRow(2, msg.User, "c"), textRow(3, msg.Assistant, "d"))
+	conv.usedTokens = 90_000
+	refreshes := 0
+	conv.SetSystemRefresh(func(ctx context.Context) (string, error) {
+		refreshes++
+		deadline, ok := ctx.Deadline()
+		ck.True(ok && time.Until(deadline) <= 10*time.Second, "refresh has a bounded deadline")
+		history, err := conv.History(ctx)
+		ck.NoError(err)
+		ck.Eq(convpkg.KindCompactionSummary, history[0].Kind, "refresh must run after the summary is committed")
+		return "new", refreshErr
+	})
+	if trigger == "manual" {
+		written, err := conv.Compact(ctx, "")
+		ck.NoError(err)
+		ck.True(written)
+	}
+	_, err = conv.Continue(ctx)
+	ck.NoError(err, "refresh failure must not fail compaction or the next request")
+	ck.Eq(1, refreshes)
+	ck.Eq(1, countSummaryReqs(sender))
+	last := len(sender.lastReq) - 1
+	ck.True(isSummaryReq(sender.lastReq[last-1]))
+	ck.Eq("old", sender.lastReq[last-1].System[0].Text)
+	want := "new"
+	if refreshErr != nil {
+		want = "old"
+	}
+	ck.Eq(want, sender.lastReq[last].System[0].Text)
+}
+
+func TestClearWithHandoverIsOneCommit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := convTestPool(t)
+	conv, err := testClient(t, pool, &scriptedSender{}).Conversation(ctx, NewConversation("", "test"))
+	ck.NoError(err)
+	seedRows(t, conv, textRow(0, msg.User, "old history"))
+	before := allRows(t, conv)
+	commits := 0
+	stop := store.ObserveMessageCommits(func(id string) {
+		if id == conv.ID {
+			commits++
+		}
+	})
+	defer stop()
+	// A transactional write of our own proves that Finalize shares the append's
+	// transaction, rather than merely being invoked before or after it.
+	const mark = `UPDATE conversations.conversation SET resume_attempts = 42 WHERE id = $1`
+	var finalized string
+	fail := errors.New("reject boundary")
+	hook := func(failure error) func(context.Context, convpkg.TxExec, string) error {
+		return func(ctx context.Context, x convpkg.TxExec, id string) error {
+			finalized = id // test observation only; production hooks must be replay-safe
+			if _, err := x.Exec(ctx, mark, conv.ID); err != nil {
+				return err
+			}
+			return failure
+		}
+	}
+	conv.usedTokens, conv.compactSuppressBelow = 10, 20
+	id, err := conv.ClearWithHandover(ctx, "not committed", hook(fail))
+	ck.ErrorIs(err, fail)
+	ck.Eq("", id)
+	ck.True(finalized != "")
+	ck.Eq(0, commits)
+	ck.Eq(10, conv.usedTokens)
+	ck.Eq(20, conv.compactSuppressBelow)
+	ck.EqDeep(before, allRows(t, conv))
+	var attempts int
+	ck.NoError(pool.QueryRow(ctx, `SELECT COALESCE(resume_attempts, 0) FROM conversations.conversation WHERE id = $1`, conv.ID).Scan(&attempts))
+	ck.Eq(0, attempts)
+
+	const text = "\n  hand-over verbatim µ\n"
+	id, err = conv.ClearWithHandover(ctx, text, hook(nil))
+	ck.NoError(err)
+	ck.Eq(1, commits)
+	ck.Eq(0, conv.usedTokens)
+	ck.Eq(0, conv.compactSuppressBelow)
+	rows := workingRows(t, conv)
+	ck.Len(rows, 2)
+	ck.True(convpkg.IsClearBoundary(rows[0]))
+	ck.Eq(finalized, id)
+	ck.Eq(id, rows[0].ID)
+	ck.Eq(id, rows[1].ParentID)
+	ck.Eq(msg.User, rows[1].Msg.Role)
+	ck.Eq(convpkg.OriginFundi, rows[1].Origin)
+	ck.EqDeep([]msg.Block{msg.Text{Text: text}}, rows[1].Msg.Content)
+	ck.Len(allRows(t, conv), 3)
+	ck.NoError(pool.QueryRow(ctx, `SELECT resume_attempts FROM conversations.conversation WHERE id = $1`, conv.ID).Scan(&attempts))
+	ck.Eq(42, attempts)
+}
+
+func TestClearWithHandoverOnEmptyWorkingSet(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	conv, err := memClient(t, &scriptedSender{}).Conversation(ctx, NewConversation("", "test"))
+	ck.NoError(err)
+	ck.Len(workingRows(t, conv), 0)
+	id, err := conv.ClearWithHandover(ctx, "handover", nil)
+	ck.NoError(err)
+	rows := workingRows(t, conv)
+	ck.Len(rows, 2)
+	ck.True(convpkg.IsClearBoundary(rows[0]))
+	ck.Eq(id, rows[0].ID)
+}
+
+func TestClearWithHandoverRetryIsIdempotent(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := convTestPool(t)
+	conv, err := testClient(t, pool, &scriptedSender{}).Conversation(ctx, NewConversation("", "test"))
+	ck.NoError(err)
+	// Model the operation CAS with a single transactional update; no state is
+	// kept in the hook outside the transaction. The second append must roll back.
+	hook := func(ctx context.Context, x convpkg.TxExec, _ string) error {
+		n, err := x.Exec(ctx, `UPDATE conversations.conversation SET resume_attempts = 1 WHERE id = $1 AND COALESCE(resume_attempts, 0) = 0`, conv.ID)
+		if err == nil && n == 0 {
+			return fmt.Errorf("already finalized: %w", compactops.ErrPhase)
+		}
+		return err
+	}
+	id, err := conv.ClearWithHandover(ctx, "handover", hook)
+	ck.NoError(err)
+	_, err = conv.ClearWithHandover(ctx, "handover", hook)
+	ck.ErrorIs(err, compactops.ErrPhase)
+	rows := allRows(t, conv)
+	ck.Len(rows, 2)
+	ck.Eq(id, rows[0].ID)
+	ck.EqDeep(rows, workingRows(t, conv))
 }

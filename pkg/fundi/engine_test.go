@@ -4,17 +4,23 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/compactops"
+	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -1014,4 +1020,267 @@ func TestWorkerWaitsForStart(t *testing.T) {
 		t.Fatalf("r2 block = %+v, want the pre-fill's real tool_result", hist[2].Msg.Content)
 	}
 	c.NotStrContains(out.String(), "agent_error", "unexpected agent_error frames")
+}
+
+func compactCommandInput(t *testing.T) (io.Reader, string) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	envelope, err := inject.Render(inject.KindHandover, "compaction cop_test from text\n\n/clear")
+	c.NoError(err)
+	raw, err := json.Marshal(map[string]any{"type": "compact", "id": "frame-id", "operation_id": "cop_test", "message": envelope, "handover_bytes": 6, "handover_source": "text"})
+	c.NoError(err)
+	return strings.NewReader(string(raw) + "\n"), envelope
+}
+
+func TestCompactCommandRunsAheadOfPendingPrompts(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn, sampleEndTurn)}
+	sender := &blockingSender{inner: rec, blockAt: 1, started: make(chan struct{}), release: make(chan struct{})}
+	sink := &recordingSink{}
+	input, envelope := compactCommandInput(t)
+	var finalized string
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, sender, func(cfg *EngineConfig) {
+		cfg.NativeSink = sink
+		cfg.CommitCompaction = func(_ context.Context, _ conv.TxExec, opID, boundaryID string) error {
+			if opID != "cop_test" || boundaryID == "" {
+				return errors.New("missing operation or actual boundary identity")
+			}
+			finalized = boundaryID
+			return nil
+		}
+		cfg.RefreshSystemPrompt = func(context.Context) (string, error) { return "refreshed prompt", nil }
+	})
+	defer eng.Close()
+	var release sync.Once
+	defer release.Do(func() { close(sender.release) })
+	eng.HandlePrompt("in flight")
+	select {
+	case <-sender.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first turn did not reach the provider")
+	}
+	eng.HandlePrompt("already pending")
+	eng.fe.in = input
+	c.NoError(eng.fe.Run())
+	c.NotStrContains(out.String(), `"type":"compaction_start"`, "do not interrupt the current turn")
+	release.Do(func() { close(sender.release) })
+	eng.Wait()
+
+	rows, err := eng.conv.History(ctx)
+	c.NoError(err)
+	c.Len(rows, 4)
+	c.True(conv.IsClearBoundary(rows[0]))
+	c.Eq(finalized, rows[0].ID)
+	c.Eq(finalized, rows[1].ParentID)
+	c.EqDeep([]msg.Block{msg.Text{Text: envelope}}, rows[1].Msg.Content)
+	c.EqDeep([]msg.Block{msg.Text{Text: "already pending"}}, rows[2].Msg.Content)
+	c.True(endsAtBoundary(rows[:2]), "crash recovery must not make a model call for the hand-over alone")
+	c.False(endsAtBoundary(rows[:3]), "a real pending prompt is resumable")
+	c.Eq("refreshed prompt", rec.last())
+	c.Eq(2, sender.n, "compact itself makes no model call")
+	c.EqDeep([]string{"agent_start", "agent_end", "compaction_start", "compaction_end", "agent_start", "agent_end"},
+		slices.DeleteFunc(frameTypes(t, out.String()), func(s string) bool {
+			return s != "agent_start" && s != "agent_end" && s != "compaction_start" && s != "compaction_end"
+		}))
+	c.EqDeep([]string{"compact"}, boundaryTriggers(sink))
+	for _, ev := range sink.events {
+		c.Nil(ev.GetError())
+		if b := ev.GetCompactionBoundary(); b != nil {
+			c.Eq("cop_test", b.OperationId)
+			c.NotNil(b.HandoverBytes)
+			c.Eq(int32(6), b.GetHandoverBytes())
+			c.Eq("text", b.HandoverSource)
+		}
+	}
+}
+
+func TestCompactCommandCommitFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantError bool
+	}{
+		{"phase conflict is silent", fmt.Errorf("lost CAS: %w", compactops.ErrPhase), false},
+		{"other commit error rolls back", errors.New("commit unavailable"), true},
+		{"missing hook refuses", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			ctx := context.Background()
+			sink := &recordingSink{}
+			refreshes := 0
+			eng, out := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), func(cfg *EngineConfig) {
+				cfg.NativeSink = sink
+				if tc.err != nil {
+					cfg.CommitCompaction = func(context.Context, conv.TxExec, string, string) error { return tc.err }
+				}
+				cfg.RefreshSystemPrompt = func(context.Context) (string, error) { refreshes++; return "new", nil }
+			})
+			defer eng.Close()
+			seedFourRows(t, eng)
+			before, err := eng.conv.History(ctx)
+			c.NoError(err)
+			eng.fe.in, _ = compactCommandInput(t)
+			c.NoError(eng.fe.Run())
+			eng.Wait()
+			after, err := eng.conv.History(ctx)
+			c.NoError(err)
+			c.EqDeep(before, after)
+			c.Eq(0, refreshes)
+			c.Empty(boundaryTriggers(sink))
+			nativeErrors := 0
+			for _, ev := range sink.events {
+				if ev.GetError() != nil {
+					nativeErrors++
+				}
+			}
+			c.Eq(tc.wantError, nativeErrors == 1)
+			frames := frameTypes(t, out.String())
+			c.Eq(tc.wantError, slices.Contains(frames, "agent_error"))
+			c.NotContains(frames, "agent_start")
+			if tc.err != nil {
+				want := []string{"compaction_start", "compaction_end"}
+				if tc.wantError {
+					want = []string{"compaction_start", "agent_error", "compaction_end"}
+				}
+				c.EqDeep(want, slashActivityFrames(frames))
+			}
+		})
+	}
+}
+
+type testCompactService struct{ calls int }
+
+func (s *testCompactService) Compact(context.Context, string, string, string) (string, bool, error) {
+	s.calls++
+	return "admitted", true, nil
+}
+
+type testPinService struct {
+	tools.PinService
+	calls int
+}
+
+func (s *testPinService) Pin(context.Context, string, string, string) (tools.PinResult, error) {
+	s.calls++
+	return tools.PinResult{Text: "pinned"}, nil
+}
+
+const compactToolBlock = `{"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"state"}}`
+const pinToolBlock = `{"type":"tool_use","id":"toolu_pin","name":"pin","input":{"text":"rule","why":"remember"}}`
+
+func compactToolResponse(blocks ...string) string {
+	return `{"id":"msg_compact","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[` +
+		strings.Join(blocks, ",") + `],"usage":{"input_tokens":4,"output_tokens":2}}`
+}
+
+func TestCompactToolEndsTurnWithoutAnotherCall(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	service := &testCompactService{}
+	sink := &recordingSink{}
+	sender := &blockingSender{inner: scriptedSender(t, compactToolResponse(compactToolBlock))}
+	opts.FakeTurns = ""
+	opts.ProviderSenders = map[string]llm.Sender{"anthropic": sender}
+	opts.Compact, opts.NativeSink = service, sink
+	var outcomes []TurnOutcome
+	opts.OnTurnEnded = func(o TurnOutcome) { outcomes = append(outcomes, o) }
+	noticeCalls := 0
+	opts.Notices = func(context.Context, int) (string, func(bool)) { noticeCalls++; return "not for terminal tool", nil }
+	out := &syncBuffer{}
+	eng, shutdown, err := BuildRuntime(ctx, NewFrontend(strings.NewReader(""), out, nil), opts)
+	c.NoError(err)
+	defer shutdown()
+	eng.HandlePrompt("finish")
+	eng.Wait()
+	c.Eq(1, service.calls)
+	c.Eq(1, sender.n)
+	c.Eq(0, noticeCalls)
+	c.EqDeep([]TurnOutcome{{Clean: true}}, outcomes)
+	c.Contains(frameTypes(t, out.String()), "agent_end")
+	turnEnds := 0
+	for _, ev := range sink.events {
+		if ev.GetTurnEnd() != nil {
+			turnEnds++
+		}
+		c.Nil(ev.GetError())
+	}
+	c.Eq(1, turnEnds)
+	rows, err := eng.conv.History(ctx)
+	c.NoError(err)
+	c.Len(rows, 3)
+	result := rows[2].Msg.Content[0].(msg.ToolResult)
+	c.False(result.IsError)
+	c.Eq("admitted", result.Content[0].(msg.Text).Text)
+}
+
+func TestCompactToolExclusiveRuntimeMixedBatchRunsNothing(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	svc, pins := &testCompactService{}, &testPinService{}
+	opts.Compact, opts.Pins = svc, pins
+	opts.FakeTurns = writeFakeTurns(t, compactToolResponse(compactToolBlock, pinToolBlock), sampleEndTurn)
+	out := &syncBuffer{}
+	eng, shutdown, err := BuildRuntime(ctx, NewFrontend(strings.NewReader(""), out, nil), opts)
+	c.NoError(err)
+	defer shutdown()
+	eng.HandlePrompt("mixed")
+	eng.Wait()
+	c.Eq(0, svc.calls)
+	c.Eq(0, pins.calls)
+	rows, err := eng.conv.History(ctx)
+	c.NoError(err)
+	c.Len(rows, 5)
+	for i, id := range []string{"toolu_compact", "toolu_pin"} {
+		result := rows[2+i].Msg.Content[0].(msg.ToolResult)
+		c.Eq(id, result.ToolUseID)
+		c.True(result.IsError)
+		c.StrContains(result.Content[0].(msg.Text).Text, "compact")
+	}
+	c.NotContains(frameTypes(t, out.String()), "agent_error")
+}
+
+func TestBuildRuntimeSystemRefreshReplacesPinsAndKeepsThemOnError(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	opts.SystemPromptOverride = "custom base"
+	opts.MemoryBlock = "memory marker"
+	opts.PinsOperatorBlock, opts.PinsAgentBlock = "initial operator", "initial agent"
+	refreshes := 0
+	opts.RenderPins = func(context.Context) (string, string, error) {
+		refreshes++
+		if refreshes > 1 {
+			return "not installed", "not installed", errors.New("pin render failed")
+		}
+		return "live operator", "live agent", nil
+	}
+	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn, sampleEndTurn, slashSummaryBody, sampleEndTurn, sampleEndTurn)}
+	opts.FakeTurns = ""
+	opts.ProviderSenders = map[string]llm.Sender{"anthropic": rec}
+	out := &syncBuffer{}
+	eng, shutdown, err := BuildRuntime(ctx, NewFrontend(strings.NewReader(""), out, nil), opts)
+	c.NoError(err)
+	defer shutdown()
+	for _, prompt := range []string{"first", "second"} {
+		eng.HandlePrompt(prompt)
+		eng.Wait()
+	}
+	c.StrContains(rec.last(), "custom base\n\nmemory marker\n\ninitial operator\n\ninitial agent")
+	eng.HandlePrompt("/compact")
+	eng.HandlePrompt("after compaction")
+	eng.Wait()
+	c.Eq(1, refreshes)
+	c.StrContains(rec.last(), "custom base\n\nmemory marker\n\nlive operator\n\nlive agent")
+	c.NotStrContains(rec.last(), "initial operator")
+	eng.HandlePrompt("/clear")
+	eng.HandlePrompt("after clear")
+	eng.Wait()
+	c.Eq(2, refreshes)
+	c.StrContains(out.String(), "pin render failed")
+	c.StrContains(rec.last(), "live operator\n\nlive agent")
+	c.NotStrContains(rec.last(), "not installed")
 }

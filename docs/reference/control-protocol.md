@@ -3772,14 +3772,27 @@ switching between such ids, and fork otherwise.
 For a fundi child the daemon does no side effect: the queued prompt reaches
 `Engine.runSlash` (`pkg/fundi/engine.go`), which runs it against the
 conversation instead of starting a turn (`docs/reference/fundi-compaction.md`).
-`/clear` additionally rebuilds the system prompt there, because the prompt is
-fixed at spawn for prefix-cache stability and a clear's fresh root is the one
-moment changing it cannot bust a live cache: `EngineConfig.RefreshSystemPrompt`
-re-reads the workspace's project tier and skills (`Config.systemPromptConfig`
-keeps every spawn-time section) and installs the result with
-`Conversation.SetSystemText`. The rebuild is bounded (`clearRefreshTimeout`) and
-abortable like `/compact`'s summary call. A failed or aborted refresh is
-reported and keeps the previous prompt; it never fails the clear.
+After `/clear` or a successful compaction, fundi rebuilds its system prompt.
+The fresh root already breaks the cached prefix. `EngineConfig.RefreshSystemPrompt`
+re-reads the workspace's project tier, skills and (when configured) live pins;
+`Config.systemPromptConfig` preserves the other launch sections.
+`Conversation.SetSystemText` installs the new text before the next request,
+including an overflow retry. A failed or cancelled rebuild is bounded and
+keeps the previous prompt without rolling back the committed root.
+
+For agent-written compaction the fundi runtime accepts an internal daemon
+frame (not a slash command or inbox entry):
+
+```json
+{"type":"compact","id":"frame-id","operation_id":"cop_...","message":"<rendered hand-over envelope>","handover_bytes":123,"handover_source":"text"}
+```
+
+`handover_source` is `text`, `file`, or `memory`. The frame runs after the
+in-flight turn and ahead of already-queued prompts. The clear root, verbatim
+hand-over and operation CAS are committed together; the runtime then refreshes
+the prompt and publishes the live `compact` boundary before `compaction_end`.
+The status pair also brackets a failed attempt; it is not a commit receipt. A
+phase conflict rolls back the append and emits neither an error nor a boundary.
 
 `/clear` on a claude child marks the child's main conversation
 (`conversation.clear_pending`, migration 0049) and arms the session-id guard for

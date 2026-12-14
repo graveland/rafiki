@@ -156,6 +156,13 @@ func (e *Emitter) CompactionEnd(ev llm.CompactionEvent) {
 	}
 }
 
+// CompactBoundary publishes a committed agent-written compaction boundary.
+func (e *Emitter) CompactBoundary(opID string, bytes int32, source string) {
+	e.publishNative(&rafikiv1.CompactionBoundary{
+		Trigger: "compact", OperationId: opID, HandoverBytes: &bytes, HandoverSource: source,
+	})
+}
+
 // ClearBoundary publishes the native CompactionBoundary, trigger "clear", for a
 // /clear. The worker emits maintenance status separately; no summary is attempted.
 func (e *Emitter) ClearBoundary() {

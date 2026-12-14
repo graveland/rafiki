@@ -573,3 +573,23 @@ func TestMemoryBlockAfterCoordination(t *testing.T) {
 	ck.Eq(WithCoordinationPrompt(true, "", req.AppendSystemPrompt), without.AppendSystemPrompt)
 	ck.Eq(strings.Replace(without.AppendSystemPrompt, coordinationRecall, "", 1)+"\n\n"+body, got.AppendSystemPrompt)
 }
+
+func TestLaunchAppendixPinsOrderAndMCPIndependence(t *testing.T) {
+	c := assert.NewAborting(t)
+	req := protocol.SpawnRequest{AppendSystemPrompt: "append", MemoryBlock: "memory"}
+	for _, mcp := range []bool{false, true} {
+		base := LaunchAppendix(req, mcp)
+		withPins := req
+		withPins.PinsOperatorBlock = "operator pin\n"
+		withPins.PinsAgentBlock = "agent pin"
+		c.Eq(base+"\n\noperator pin\n\n\nagent pin", LaunchAppendix(withPins, mcp))
+	}
+	c.True(strings.HasSuffix(LaunchAppendix(req, true), "\n\nmemory"))
+}
+
+func TestLaunchAppendixPinsEmptyBlocksAddNothing(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Eq("append", LaunchAppendix(protocol.SpawnRequest{AppendSystemPrompt: "append"}, false))
+	c.Eq("append\n\nagent", LaunchAppendix(protocol.SpawnRequest{AppendSystemPrompt: "append", PinsAgentBlock: "agent"}, false))
+	c.Eq("append\n\noperator", LaunchAppendix(protocol.SpawnRequest{AppendSystemPrompt: "append", PinsOperatorBlock: "operator"}, false))
+}

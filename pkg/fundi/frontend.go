@@ -130,6 +130,20 @@ type modelField struct {
 	Provider string `json:"provider"`
 }
 
+// compactFrame is an already-admitted daemon command, not an inbox prompt.
+// The frame id is for correlation; operationID is the durable CAS key.
+type compactFrame struct {
+	ID             string `json:"id"`
+	OperationID    string `json:"operation_id"`
+	Message        string `json:"message"`
+	HandoverBytes  int32  `json:"handover_bytes"`
+	HandoverSource string `json:"handover_source"`
+}
+
+type compactHandler interface {
+	handleCompact(compactFrame)
+}
+
 // Run reads ndjson frames from in until EOF, dispatching each to the
 // handler, and blocks until stdin is exhausted or a read error occurs.
 // Dispatch to the Handler is synchronous and inline, so the Handler contract
@@ -151,6 +165,7 @@ func (f *Frontend) Run() error {
 	// Resolved once, beside IDHandler and for the same reason: a type assertion
 	// per frame in the reader loop is a cost paid on every message forever.
 	ah, _ := f.handler.(AttachmentHandler)
+	ch, _ := f.handler.(compactHandler)
 	fr := protocol.NewFrameReader(f.in, protocol.MaxFrameBytes)
 	for {
 		line, err := fr.ReadFrame()
@@ -219,6 +234,17 @@ func (f *Frontend) Run() error {
 			default:
 				f.handler.HandleSteer(hdr.Message)
 			}
+		case "compact":
+			if ch == nil {
+				f.Emit(map[string]any{"type": "agent_error", "error": "compact: unsupported by this runtime"})
+				continue
+			}
+			var frame compactFrame
+			if err := json.Unmarshal(line, &frame); err != nil {
+				f.Emit(map[string]any{"type": "agent_error", "error": "compact: malformed frame"})
+				continue
+			}
+			ch.handleCompact(frame)
 		case "abort":
 			f.handler.HandleAbort()
 		default:

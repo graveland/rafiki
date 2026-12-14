@@ -8,12 +8,15 @@ import (
 	"log/slog"
 	"math"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/agentloop"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -176,17 +179,14 @@ type EngineConfig struct {
 	// ancestor's budget stops working too. Nil means never halted.
 	Halted func() (bool, string)
 
-	// RefreshSystemPrompt, when non-nil, rebuilds the system prompt after a
-	// /clear has moved the conversation to a fresh root, and the engine
-	// installs the returned text with Conversation.SetSystemText. It is how a
-	// running agent picks up an edited CLAUDE.md/AGENTS.md, a changed
-	// user-global instructions file, or a new skills inventory: the prompt
-	// was frozen at spawn for prefix-cache stability, and a /clear ends that
-	// by starting a new root. It runs on the engine's turn worker and may do
-	// I/O (the workspace's project tier lives on its executor). Nil keeps the
-	// spawn-time prompt, which is what the standalone engine and tests want.
+	// RefreshSystemPrompt rebuilds the system prompt after a clear or successful
+	// compaction opens a fresh root. It runs on the turn worker, may do I/O,
+	// and must honor cancellation. Nil keeps the original prompt.
 	RefreshSystemPrompt func(ctx context.Context) (string, error)
+	CommitCompaction    compactionCommit
 }
+
+type compactionCommit func(ctx context.Context, x conv.TxExec, operationID, boundaryNodeID string) error
 
 // Engine is the agent runtime: it turns inbound prompt/steer/abort frames into
 // a driven rafiki agent loop and emits pi protocol frames throughout. It
@@ -232,10 +232,9 @@ type Engine struct {
 	currentMaxCost func() float64
 	// halted, when non-nil, is consulted by stopReason BEFORE the cost
 	// guardrail. See EngineConfig.Halted.
-	halted func() (bool, string)
-	// refreshSystemPrompt, when non-nil, rebuilds the system prompt on a
-	// /clear. See EngineConfig.RefreshSystemPrompt.
+	halted              func() (bool, string)
 	refreshSystemPrompt func(ctx context.Context) (string, error)
+	commitCompaction    compactionCommit
 	// kind is the kind of the provider state.ModelID is served by. See
 	// EngineConfig.Kind.
 	kind providers.Kind
@@ -244,7 +243,7 @@ type Engine struct {
 	contextWindow int
 
 	mu       sync.Mutex
-	pending  []queued           // FIFO of queued prompts awaiting execution
+	pending  []queued           // compact commands first; FIFO within each priority
 	cancel   context.CancelFunc // non-nil while a turn is running
 	steerBuf []queued           // steers accepted during the running turn
 	dead     bool               // set by fatal(); the worker is gone, no more turns will run
@@ -285,7 +284,8 @@ type queued struct {
 	// does not interpret steer text, so neither may the engine.
 	command bool
 	// steers is set only for a requeued batch; keep its message boundaries.
-	steers []queued
+	steers  []queued
+	compact *compactFrame
 }
 
 // idSlice wraps a frame id for a queued entry. An empty id means "no inbox row
@@ -348,25 +348,23 @@ func NewEngine(cfg EngineConfig, fe *Frontend) (*Engine, error) {
 	tools := toolSetWithConvID{ToolSet: cfg.Tools, convID: conv.ID}
 
 	e := &Engine{
-		conv:           conv,
-		client:         cfg.Client,
-		tools:          tools,
-		fe:             fe,
-		em:             NewEmitter(fe, cfg.Provider, pricerFor(cfg.Client, cfg.Kind)),
-		baseCtx:        baseCtx,
-		autoResume:     cfg.AutoResume,
-		prefill:        cfg.Prefill,
-		prefillTools:   cfg.PrefillTools,
-		onFatal:        cfg.OnFatal,
-		onConsumed:     cfg.OnConsumed,
-		onTurnEnded:    cfg.OnTurnEnded,
-		maxCost:        cfg.MaxCost,
-		currentMaxCost: cfg.CurrentMaxCost,
-		halted:         cfg.Halted,
-		// See EngineConfig.RefreshSystemPrompt; runSlash installs the returned
-		// text on the conversation, which is the one thing a /clear may
-		// legitimately change about a live prompt.
+		conv:                conv,
+		client:              cfg.Client,
+		tools:               tools,
+		fe:                  fe,
+		em:                  NewEmitter(fe, cfg.Provider, pricerFor(cfg.Client, cfg.Kind)),
+		baseCtx:             baseCtx,
+		autoResume:          cfg.AutoResume,
+		prefill:             cfg.Prefill,
+		prefillTools:        cfg.PrefillTools,
+		onFatal:             cfg.OnFatal,
+		onConsumed:          cfg.OnConsumed,
+		onTurnEnded:         cfg.OnTurnEnded,
+		maxCost:             cfg.MaxCost,
+		currentMaxCost:      cfg.CurrentMaxCost,
+		halted:              cfg.Halted,
 		refreshSystemPrompt: cfg.RefreshSystemPrompt,
+		commitCompaction:    cfg.CommitCompaction,
 		kind:                cfg.Kind,
 		contextWindow:       cfg.ContextWindow,
 		state: StateData{
@@ -387,6 +385,9 @@ func NewEngine(cfg EngineConfig, fe *Frontend) (*Engine, error) {
 	// pkg/child's state machine renders as the `compacting` status) plus the
 	// durable native boundary. Registered here, where both conv and em exist.
 	conv.OnCompaction(e.onCompaction)
+	if cfg.RefreshSystemPrompt != nil {
+		conv.SetSystemRefresh(cfg.RefreshSystemPrompt)
+	}
 	// fe's Handler is wired here rather than by the caller: Engine and
 	// Frontend are the same package, but BuildEngine (cmd/rafikid's entry
 	// point, per the import-direction constraint) constructs fe before the
@@ -527,7 +528,11 @@ func (e *Engine) HandlePromptWithAttachments(id, text string, images []llm.UserI
 	e.enqueue(queued{ids: idSlice(id), text: text, attachments: images, command: true})
 }
 
-// enqueue appends q to the turn queue and wakes the worker. It is the only
+func (e *Engine) handleCompact(frame compactFrame) {
+	e.enqueue(queued{compact: &frame})
+}
+
+// enqueue queues q and wakes the worker. It is the only
 // writer to pending, shared by the inbound prompt path and runTurn's
 // orphaned-steer requeue.
 //
@@ -547,7 +552,15 @@ func (e *Engine) enqueue(q queued) {
 		return
 	}
 	e.wg.Add(1)
-	e.pending = append(e.pending, q)
+	if q.compact == nil {
+		e.pending = append(e.pending, q)
+	} else {
+		i := 0
+		for i < len(e.pending) && e.pending[i].compact != nil {
+			i++
+		}
+		e.pending = slices.Insert(e.pending, i, q)
+	}
 	e.mu.Unlock()
 	select {
 	case e.wake <- struct{}{}:
@@ -866,11 +879,81 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 			ok = false
 		}
 	}()
+	if q.compact != nil {
+		e.runCompact(*q.compact)
+		return true
+	}
 	if q.command && e.runSlash(q.text, q.attachments) {
 		return true
 	}
 	e.runTurn(q)
 	return true
+}
+
+// runCompact installs the new working set without making a model call. The
+// daemon holds delivery until it reconciles the durable operation; neither a
+// status frame nor a silent phase conflict is proof that the CAS committed.
+func (e *Engine) runCompact(frame compactFrame) {
+	if e.commitCompaction == nil {
+		e.emitMaintenanceError(errors.New("compact: operation store is not configured"))
+		return
+	}
+	if frame.OperationID == "" || frame.Message == "" {
+		e.emitMaintenanceError(errors.New("compact: missing operation id or hand-over"))
+		return
+	}
+	ctx, cancel := context.WithCancel(e.baseCtx)
+	e.mu.Lock()
+	e.cancel = cancel
+	e.mu.Unlock()
+	e.em.CompactionStart()
+	defer func() {
+		cancel()
+		e.mu.Lock()
+		e.cancel = nil
+		orphanedSteers := e.steerBuf
+		e.steerBuf = nil
+		e.mu.Unlock()
+		e.requeueSteers(orphanedSteers)
+		e.em.CompactionEnd(llm.CompactionEvent{})
+	}()
+
+	_, err := e.conv.ClearWithHandover(ctx, frame.Message, func(ctx context.Context, x conv.TxExec, boundaryID string) error {
+		return e.commitCompaction(ctx, x, frame.OperationID, boundaryID)
+	})
+	if errors.Is(err, compactops.ErrPhase) {
+		return
+	}
+	if err != nil {
+		e.emitMaintenanceError(fmt.Errorf("compact: %w", err))
+		return
+	}
+	e.rebuildSystemPrompt(ctx, "compact")
+	e.em.CompactBoundary(frame.OperationID, frame.HandoverBytes, frame.HandoverSource)
+}
+
+// rebuildSystemPrompt installs the prompt only if the refresh succeeds. The
+// caller owns e.cancel and drains buffered steers when maintenance finishes.
+func (e *Engine) rebuildSystemPrompt(ctx context.Context, command string) {
+	if e.refreshSystemPrompt == nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, clearRefreshTimeout)
+	defer cancel()
+	prompt, err := e.refreshSystemPrompt(rctx)
+	if err == nil {
+		err = rctx.Err()
+	}
+	switch {
+	case err == nil:
+		e.conv.SetSystemText(prompt)
+	case errors.Is(rctx.Err(), context.Canceled):
+		slog.Info("agent: prompt rebuild aborted; keeping previous prompt", "conversation", e.conv.ID, "command", command)
+	default:
+		slog.Error("agent: could not rebuild system prompt; keeping previous prompt",
+			"conversation", e.conv.ID, "command", command, "error", err)
+		e.emitMaintenanceError(fmt.Errorf("%s: rebuild system prompt: %w", command, err))
+	}
 }
 
 // runSlash executes a /compact or /clear prompt against the conversation
@@ -961,16 +1044,12 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 		// installed for the duration (a steer arriving meanwhile is buffered and
 		// requeued) and a timeout keeps a stuck executor from wedging the queue.
 		if e.refreshSystemPrompt != nil {
-			rctx, refreshCancel := context.WithTimeout(e.baseCtx, clearRefreshTimeout)
+			rctx, refreshCancel := context.WithCancel(e.baseCtx)
 			e.mu.Lock()
 			e.cancel = refreshCancel
 			e.mu.Unlock()
 
-			prompt, refreshErr := e.refreshSystemPrompt(rctx)
-			// The executor may return an RPC error that does not wrap
-			// context.Canceled. Read the context before our own cleanup cancels
-			// it; a deadline or cancellation error from a live context is a failure.
-			refreshAborted := refreshErr != nil && errors.Is(rctx.Err(), context.Canceled)
+			e.rebuildSystemPrompt(rctx, "clear")
 
 			e.mu.Lock()
 			e.cancel = nil
@@ -979,16 +1058,6 @@ func (e *Engine) runSlash(text string, images []llm.UserImage) bool {
 			e.mu.Unlock()
 			refreshCancel()
 
-			switch {
-			case refreshAborted:
-				slog.Info("agent: /clear prompt rebuild aborted; keeping the spawn-time prompt", "conversation", e.conv.ID)
-			case refreshErr != nil:
-				slog.Error("agent: /clear cleared the conversation but could not rebuild its system prompt; keeping the spawn-time prompt",
-					"conversation", e.conv.ID, "error", refreshErr)
-				e.emitMaintenanceError(fmt.Errorf("clear: rebuild system prompt: %w", refreshErr))
-			default:
-				e.conv.SetSystemText(prompt)
-			}
 			e.requeueSteers(orphanedSteers)
 		}
 		e.em.ClearBoundary()
@@ -1004,7 +1073,20 @@ func endsAtBoundary(history []*conv.Node) bool {
 		return false
 	}
 	last := history[len(history)-1]
-	return conv.IsClearBoundary(last) || last.Kind == conv.KindCompactionSummary
+	if conv.IsClearBoundary(last) || last.Kind == conv.KindCompactionSummary {
+		return true
+	}
+	// An agent-written hand-over immediately after its clear root is
+	// context for the next prompt, not a new turn to resume after a crash.
+	if len(history) != 2 || !conv.IsClearBoundary(history[0]) || last.Msg.Role != msg.User || len(last.Msg.Content) != 1 {
+		return false
+	}
+	text, ok := last.Msg.Content[0].(msg.Text)
+	if !ok {
+		return false
+	}
+	kind, _, ok := inject.Classify(text.Text)
+	return ok && kind == inject.KindHandover
 }
 
 // turnEnded reports how the turn just finished. Nil-safe: most callers
@@ -1175,6 +1257,8 @@ func (e *Engine) runTurn(q queued) {
 		slog.Info("agent: turn hit its guardrail and was wrapped up", "conversation", e.conv.ID, "reason", result.LimitReason)
 		e.turnEnded(TurnOutcome{LimitReason: result.LimitReason})
 	default:
+		// EndedByTool is a clean finish too: the result is persisted and the
+		// loop has already stopped, so emit the ordinary end-of-turn frames.
 		e.turnEnded(TurnOutcome{Clean: true})
 	}
 	e.em.AgentEnd()
@@ -1325,6 +1409,7 @@ func (e *Engine) events() (*agentloop.Events, []llm.SendOption) {
 	}
 
 	ev := &agentloop.Events{
+		ExclusiveTools: map[string]bool{"compact": true},
 		OnTurn: func(iteration int, resp *msg.Response, dur time.Duration, err error) {
 			// The fundi-side equivalent of the proxy's per-turn "llm turn"
 			// log line (pkg/server/proxy.go) — without it, a fundi child's
