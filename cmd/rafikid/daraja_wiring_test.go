@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
 )
 
@@ -188,6 +189,79 @@ func TestKillRevokesDarajaCredentials(t *testing.T) {
 	// Verify the child row is still alive (Kill doesn't delete rows).
 	_, ok := st.Get("test-kill-reg")
 	c.True(ok, "child row was deleted by Kill; it should survive until Close")
+}
+
+func TestCompactionLeaseLossRetiresLocalDarajaReconnect(t *testing.T) {
+	for _, stale := range []bool{false, true} {
+		t.Run(map[bool]string{false: "lost", true: "stale-renewal"}[stale], func(t *testing.T) {
+			a := assert.NewAborting(t)
+			c := newTestController(t)
+			const id = "lease-daraja"
+			c.st.Insert(&childstore.Session{ChildID: id, Status: protocol.StatusIdle})
+			reg := darajapool.NewRegistry()
+			pool := darajapool.New(reg)
+			c.darajaReg, c.darajaPool = reg, pool
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			srv := httptest.NewServer(pool.UpgradeHandler())
+			defer srv.Close()
+			admin := &generationTestAdmin{pool: pool, addr: strings.TrimPrefix(srv.URL, "http://")}
+			defer admin.wg.Wait()
+			defer admin.conns.Range(func(k, _ any) bool { _ = k.(net.Conn).Close(); return true })
+
+			disconnected := make(chan struct{})
+			pool.OnDisconnect(func(string) { close(disconnected) })
+			emit := make(chan struct{})
+			path, handler := darajapbconnect.NewDarajaServiceHandler(leaseLossReplayHost{emit: emit})
+			mux := http.NewServeMux()
+			mux.Handle(path, handler)
+			ticket, err := reg.MintTicket(id)
+			a.NoError(err)
+			peer, err := admin.connectRelay(ctx, id, upgradeconn.SchemeTicket, ticket, mux)
+			a.NoError(err)
+			// No runner watches this relay. Its stdout is buffered before the
+			// disconnect callback, and Watch can drain it after disconnect.
+			close(emit)
+			select {
+			case <-disconnected:
+			case <-ctx.Done():
+				t.Fatal("relay did not disconnect after emitting its replay")
+			}
+			a.True(reg.CheckCredential(peer.credential, id), "fixture issued a live credential")
+
+			current := store.Lease{Token: "current"}
+			c.trackLease(id, current)
+			lost := current
+			if stale {
+				lost.Token = "retired"
+			}
+			c.onLeaseLost(id, lost)
+			a.Eq(stale, c.holdsLease(id))
+			a.Eq(stale, reg.CheckCredential(peer.credential, id), "only a current loss revokes the credential")
+			replay, unsub, err := pool.Watch(id)
+			if !stale {
+				a.True(errors.Is(err, darajapool.ErrDarajaLost), "retired relay must not serve buffered output")
+				return
+			}
+			a.NoError(err, "a stale renewal must leave the successor's replay intact")
+			defer unsub()
+			a.Eq("buffered", string((<-replay).Response().GetStdout()))
+		})
+	}
+}
+
+type leaseLossReplayHost struct {
+	darajapbconnect.UnimplementedDarajaServiceHandler
+	emit <-chan struct{}
+}
+
+func (h leaseLossReplayHost) Relay(ctx context.Context, stream *connect.BidiStream[darajapb.RelayRequest, darajapb.RelayResponse]) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-h.emit:
+		return stream.Send(&darajapb.RelayResponse{Event: &darajapb.RelayResponse_Stdout{Stdout: []byte("buffered")}})
+	}
 }
 
 // TestWireDarajaNilSafe verifies WireDaraja handles nil pool and registry

@@ -16,6 +16,11 @@ import (
 func (c *Controller) trackLease(childID string, l store.Lease) {
 	c.heldLeasesMu.Lock()
 	c.heldLeases[childID] = l
+	_ = c.st.Update(childID, func(s *childstore.Session) {
+		if s.LastRetryError == leaseLostReason {
+			s.LastRetryError = ""
+		}
+	})
 	c.heldLeasesMu.Unlock()
 }
 
@@ -180,20 +185,21 @@ func (c *Controller) onLeaseLost(childID string, lost store.Lease) {
 	runner, live := c.cm.Get(childID)
 	c.markCompactionStop(childID, false)
 	delete(c.heldLeases, childID)
+	_ = c.st.Update(childID, func(s *childstore.Session) {
+		s.LastRetryError = leaseLostReason
+	})
+	// Retire only this daemon's reconnect state, before a newer lease can
+	// be tracked. Forget first so the retired relay cannot refill its belt.
+	if c.darajaReg != nil {
+		c.darajaReg.Forget(childID)
+	}
+	if c.darajaPool != nil {
+		c.darajaPool.DropReplay(childID)
+	}
 	c.heldLeasesMu.Unlock()
 
-	snap, ok := c.st.Get(childID)
-	if !ok {
-		return
-	}
 	slog.Warn("conversation lease lost; stopping child",
-		"childId", childID, "conversationId", snap.SessionID)
-
-	if err := c.st.Update(childID, func(s *childstore.Session) {
-		s.LastRetryError = leaseLostReason
-	}); err != nil {
-		slog.Warn("record lease-lost reason", "childId", childID, "error", err)
-	}
+		"childId", childID, "conversationId", lost.ConversationID)
 
 	// No lifecycle claim and no storage call: the runner that lost its
 	// conversation fence must stop immediately, even under contention.

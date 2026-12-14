@@ -375,6 +375,63 @@ func TestCompactionLeaseLossStopsUnderLifecycleContention(t *testing.T) {
 	}
 }
 
+func TestCompactionLeaseLossResumePersistsExitAfterReacquire(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newForkFixture(t)
+	c := f.ctrl
+	c.daemonID = "test-old-holder"
+	c.leases = store.NewLeases(f.pool)
+	id := spawnFundiChild(t, c)
+	c.heldLeasesMu.Lock()
+	old := c.heldLeases[id]
+	c.heldLeasesMu.Unlock()
+	a.True(old.Held())
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.conversation_lease SET expires_at=now()-interval '1 second' WHERE conversation_id=$1::uuid`, old.ConversationID)
+	a.NoError(err)
+	peer, won, err := c.leases.Acquire(t.Context(), old.ConversationID, "test-new-holder", time.Minute)
+	a.NoError(err)
+	a.True(won)
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id=$2 WHERE child_id=$1`, id, peer.Holder)
+	a.NoError(err)
+	c.renewLeasesOnce(t.Context())
+	a.True(waitForChildRemoval(c.cm, id, 3*time.Second))
+	snap, _ := c.st.Get(id)
+	a.Eq(leaseLostReason, snap.LastRetryError)
+
+	readRow := func() (string, string) {
+		t.Helper()
+		var owner, status string
+		a.NoError(f.pool.QueryRow(t.Context(), `SELECT daemon_id, status FROM conversations.child WHERE child_id=$1`, id).Scan(&owner, &status))
+		return owner, status
+	}
+	// A refused engine startup can still reach activation. It must not
+	// erase the loss marker or overwrite the peer's row.
+	_, _ = c.Resume(t.Context(), id, "")
+	a.True(waitForChildRemoval(c.cm, id, 3*time.Second))
+	a.False(c.holdsLease(id))
+	snap, _ = c.st.Get(id)
+	a.Eq(leaseLostReason, snap.LastRetryError)
+	owner, status := readRow()
+	a.Eq(peer.Holder, owner)
+	a.Eq(string(protocol.StatusIdle), status)
+
+	a.NoError(c.leases.Release(t.Context(), peer))
+	_, err = c.Resume(t.Context(), id, "")
+	a.NoError(err)
+	a.True(c.holdsLease(id))
+	snap, _ = c.st.Get(id)
+	a.Eq("", snap.LastRetryError, "successful reacquisition clears the loss marker")
+	owner, status = readRow()
+	a.Eq(c.daemonID, owner)
+	a.Eq(string(protocol.StatusIdle), status)
+	_, err = c.Kill(t.Context(), id, 0, 0)
+	a.NoError(err)
+	a.True(waitForChildRemoval(c.cm, id, 3*time.Second))
+	owner, status = readRow()
+	a.Eq(c.daemonID, owner)
+	a.Eq(string(protocol.StatusExited), status, "replacement exit must be durable")
+}
+
 func TestCompactionResumeOfFailedCancels(t *testing.T) {
 	a := assert.NewAborting(t)
 	f, id, op := compactionFixture(t)

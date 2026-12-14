@@ -3508,9 +3508,19 @@ func (c *Controller) activateLiveChild(
 	// is still needed rather than relying on Insert's overwrite because the
 	// secondary byName/byCwd/byStatus buckets are keyed by the OLD values.
 	c.jobExitMu.Lock()
+	// Resume can reach activation without a successful lease acquisition.
+	// Carry the current loss marker across replacement, serializing with
+	// trackLease so a successful acquisition clears it on either session.
+	c.heldLeasesMu.Lock()
+	current, _ := c.st.Get(childID)
+	leaseLost := current.LastRetryError == leaseLostReason
+	if leaseLost {
+		sess.LastRetryError = leaseLostReason
+	}
 	c.st.Delete(childID)
 	c.st.Insert(sess)
 	c.cm.Add(childID, ch)
+	c.heldLeasesMu.Unlock()
 	var fallbacks []*jobExitFlight
 	for _, flight := range c.jobExits {
 		if flight.ev.Owner == childID && c.claimJobExitFallbackLocked(flight) {
@@ -3524,8 +3534,10 @@ func (c *Controller) activateLiveChild(
 		c.pushJobExitFallback(flight)
 	}
 
-	if err := c.writeRecord(childID); err != nil {
-		slog.Warn("write state record", "childId", childID, "error", err)
+	if !leaseLost {
+		if err := c.writeRecord(childID); err != nil {
+			slog.Warn("write state record", "childId", childID, "error", err)
+		}
 	}
 
 	// Announce the resumed/respawned child. Published on the SPAWNED child's
@@ -4389,8 +4401,8 @@ func waitForChildRemoval(cm *ChildManager, childID string, within time.Duration)
 // The one stop policy for an agent: close its stdin and give it agentShutdownGrace
 // to exit, then SIGTERM and give it agentKillGrace, then SIGKILL. There is no
 // polite wait for a turn in flight or a final compaction; the daemon's own
-// shutdown, Kill's defaults and lease loss all use it. A caller that wants
-// longer passes shutdown_timeout / kill_timeout.
+// shutdown and Kill's defaults use it. Lease loss stops the runner immediately.
+// A caller that wants longer passes shutdown_timeout / kill_timeout.
 //
 // agentKillGrace is child.TermGrace plus a margin: a host that owns the process
 // (an executor, a daraja) runs its own SIGTERM-to-SIGKILL of child.TermGrace
@@ -7103,12 +7115,10 @@ func durOrDefault(d time.Duration, def time.Duration) time.Duration {
 // a bare millisecond literal can never silently become nanoseconds at a
 // Controller.Kill call site (the wave that made the timeouts Durations).
 const (
-	respawnShutdownGrace   = 3 * time.Second
-	respawnKillGrace       = 500 * time.Millisecond
-	abortShutdownGrace     = time.Second
-	abortKillGrace         = 500 * time.Millisecond
-	leaseLossShutdownGrace = agentShutdownGrace
-	leaseLossKillGrace     = agentKillGrace
+	respawnShutdownGrace = 3 * time.Second
+	respawnKillGrace     = 500 * time.Millisecond
+	abortShutdownGrace   = time.Second
+	abortKillGrace       = 500 * time.Millisecond
 )
 
 func framePassesTypeFilter(frame []byte, include, exclude []string) bool {
