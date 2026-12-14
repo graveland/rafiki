@@ -2,15 +2,22 @@ package main
 
 import (
 	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -55,6 +62,10 @@ func newTestController(t *testing.T) *Controller {
 	// with neither is a wiring fault, which is why the Controller has no
 	// live-set fallback to lean on.
 	ctrl.lineage = liveLineage(ctrl)
+	// Real fundi engines warm the catalog even when no prompt is sent. Keep
+	// that path offline without changing the production nil-catalog fallback
+	// or the fixture's other services; callers may still replace the catalog.
+	ctrl.catalog = routing.NewModelCatalog(&http.Client{Transport: modelsTestTransport(testCatalogResponse)}, time.Hour, slog.New(slog.DiscardHandler))
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -63,6 +74,34 @@ func newTestController(t *testing.T) *Controller {
 		}
 	})
 	return ctrl
+}
+
+func testCatalogResponse(req *http.Request) (*http.Response, error) {
+	if req.Method != http.MethodGet || req.URL.String() != "https://openrouter.ai/api/v1/models" {
+		return nil, fmt.Errorf("unexpected test catalog request: %s %s", req.Method, req.URL)
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Body:       io.NopCloser(strings.NewReader(`{"data":[]}`)),
+	}, nil
+}
+
+func TestNewTestControllerWarmsCatalogOffline(t *testing.T) {
+	// Do not rely on a best-effort Warm call returning: a failed request
+	// returns too. A saved snapshot proves the in-memory fetch succeeded.
+	synctest.Test(t, func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		c := newTestController(t)
+		ro, err := c.spawnAgentRuntimeOptions(protocol.SpawnRequest{
+			Kind: protocol.KindFundi, Cwd: t.TempDir(), Model: "anthropic/claude-sonnet-4-5",
+		}, "c_offline_catalog", false, "", "")
+		ck.NoError(err)
+		ck.True(ro.Catalog != nil, "fundi must not construct its default HTTP catalog")
+		snapshot := &byteSnapshotStore{}
+		ro.Catalog.WithCache(snapshot).Warm()
+		ck.True(len(snapshot.data) > 0, "warm must successfully fetch the in-memory model list")
+		ck.Empty(ro.Catalog.Rows(), "default catalog must not introduce model facts")
+	})
 }
 
 // spawnTestChild spawns a claude child (fake-pi.sh as the binary — the fake is

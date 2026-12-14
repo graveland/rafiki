@@ -669,3 +669,49 @@ func TestCompactForkKeepsNotify(t *testing.T) {
 	c.Eq("result", f.spawns[0].GetNotify(), "intermediate notify")
 	c.Eq("result", f.spawns[1].GetNotify(), "fork notify")
 }
+
+func TestCompactForkKeepsIndependentExplicitPins(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &fakeControl{
+		spawnIDs: []string{intermediateID, forkID},
+		history: func(call int) []*rafikiv1.Event {
+			events := []*rafikiv1.Event{userTextEvent(0, "the prompt"), assistantTextEvent(1, "the reply")}
+			if call > 1 {
+				events = append(events, boundaryEvent(2))
+			}
+			return events
+		},
+	}
+	opt := fastOptions()
+	opt.DestWindow = 200_000
+
+	request := baseRequest()
+	request.Pins = []*rafikiv1.PinSpec{
+		{Text: "Keep the handover brief"},
+		{MemoryPath: "projects.rafiki.testing.gates"},
+	}
+	_, err := Run(context.Background(), f, request, opt)
+	c.Require().NoError(err, "run")
+	c.Require().Len(f.spawns, 2, "one intermediate and one fork")
+	intermediate, fork := f.spawns[0], f.spawns[1]
+	c.Eq("", intermediate.GetPreset(), "the destination preset does not shape the summary")
+	c.Eq("implementer", fork.GetPreset(), "destination preset")
+	for i, spawn := range f.spawns {
+		c.Len(spawn.GetPins(), len(request.Pins), "spawn %d pin count", i)
+		for j, pin := range spawn.GetPins() {
+			c.True(proto.Equal(request.Pins[j], pin), "spawn %d pin %d", i, j)
+			c.True(pin != request.Pins[j], "spawn %d shares caller's pin %d", i, j)
+		}
+	}
+	for i := range request.Pins {
+		c.True(intermediate.Pins[i] != fork.Pins[i], "spawns share pin %d", i)
+	}
+
+	// Replace a slice slot on each spawn to also detect shared backing arrays.
+	intermediate.Pins[0] = &rafikiv1.PinSpec{Text: "only intermediate"}
+	fork.Pins[1] = &rafikiv1.PinSpec{Text: "only fork"}
+	c.Eq("Keep the handover brief", fork.Pins[0].GetText(), "fork slot independent of intermediate")
+	c.Eq("projects.rafiki.testing.gates", intermediate.Pins[1].GetMemoryPath(), "intermediate slot independent of fork")
+	c.Eq("Keep the handover brief", request.Pins[0].GetText(), "caller slot independent of intermediate")
+	c.Eq("projects.rafiki.testing.gates", request.Pins[1].GetMemoryPath(), "caller slot independent of fork")
+}

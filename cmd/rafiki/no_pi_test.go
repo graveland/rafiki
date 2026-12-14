@@ -14,13 +14,19 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// B4 retired --kind pi. Its Go identifier must not return.
+// The pi child kind was removed; its Go identifier must not return.
 func TestNoPiReferencesRemain(t *testing.T) {
 	c := assert.NewAborting(t)
-	roots := []string{"../../cmd", "../../pkg"}
+	offenders, err := findRetiredPiIdentifiers("../..")
+	c.NoError(err)
+	c.Empty(offenders, "KindPi still referenced in: %s", strings.Join(offenders, ", "))
+}
+
+func findRetiredPiIdentifiers(repo string) ([]string, error) {
+	roots := []string{"cmd", "pkg", "internal", "test"}
 	var offenders []string
 	for _, root := range roots {
-		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		err := filepath.Walk(filepath.Join(repo, root), func(path string, info os.FileInfo, err error) error {
 			if err != nil || info.IsDir() || !strings.HasSuffix(path, ".go") {
 				return err
 			}
@@ -33,9 +39,11 @@ func TestNoPiReferencesRemain(t *testing.T) {
 			}
 			return nil
 		})
-		c.NoError(err, "walk %s", root)
+		if err != nil {
+			return nil, err
+		}
 	}
-	c.Empty(offenders, "KindPi still referenced in: %s", strings.Join(offenders, ", "))
+	return offenders, nil
 }
 
 func hasRetiredPiIdentifier(src []byte) bool {
@@ -72,4 +80,21 @@ func TestRetiredPiIdentifierMatching(t *testing.T) {
 			assert.NewAborting(t).Eq(tc.want, hasRetiredPiIdentifier([]byte(tc.src)))
 		})
 	}
+}
+
+func TestRetiredPiGuardScansAllGoRoots(t *testing.T) {
+	c := assert.NewAborting(t)
+	repo := t.TempDir()
+	var want []string
+	for _, root := range []string{"cmd", "pkg", "internal", "test"} {
+		dir := filepath.Join(repo, root, "nested")
+		c.NoError(os.MkdirAll(dir, 0o700))
+		retired := filepath.Join(dir, "retired.go")
+		c.NoError(os.WriteFile(retired, []byte("package nested\nconst KindPi = 1\n"), 0o600))
+		c.NoError(os.WriteFile(filepath.Join(dir, "pins.go"), []byte("package nested\nconst KindPins = 1\n"), 0o600))
+		want = append(want, retired)
+	}
+	offenders, err := findRetiredPiIdentifiers(repo)
+	c.NoError(err)
+	c.EqDeep(want, offenders)
 }
