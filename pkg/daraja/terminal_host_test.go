@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/multigres/testkit/assert"
+
+	"go.graveland.dev/rafiki/pkg/child"
 )
 
 func TestHostShutdownIsTerminal(t *testing.T) {
@@ -194,4 +196,62 @@ func TestHostStopFailureCannotOverlapRunner(t *testing.T) {
 			})
 		})
 	}
+}
+
+// holdReapRunner delays the only Wait without fabricating a result or changing
+// the process runner's signal methods.
+type holdReapRunner struct {
+	child.Runner
+	release <-chan struct{}
+}
+
+func (r holdReapRunner) Wait() (int, string) {
+	<-r.release
+	return r.Runner.Wait()
+}
+
+func TestHostTerminalStopWitnessAfterShutdownTimeout(t *testing.T) {
+	c := assert.NewAborting(t)
+	runner, err := child.NewProcessRunner(child.SpawnSpec{
+		PiBinary: "/bin/cat", InheritProcessGroup: true,
+	})
+	c.NoError(err)
+	stdin, stdout, stderr, err := runner.Start()
+	c.NoError(err)
+	defer stdin.Close()
+	defer stdout.Close()
+	defer stderr.Close()
+
+	h := NewHost(HostOptions{})
+	synctest.Test(t, func(t *testing.T) {
+		c := assert.NewAborting(t)
+		release := make(chan struct{})
+		watched := make(chan struct{})
+		defer func() {
+			close(release)
+			<-watched // keep the bubble clock running during the real Wait's polling
+		}()
+		held := holdReapRunner{Runner: runner, release: release}
+		exitCh := make(chan ExitInfo, 1)
+		h.runner, h.stdin, h.exitCh = held, stdin, exitCh
+		// No output is sent to cat. The deliberate-stop watcher doesn't
+		// wait for pumps.
+		go func() {
+			defer close(watched)
+			h.watch(held, exitCh, nil, nil)
+		}()
+
+		_, _, err := h.Shutdown(0)
+		c.Eq(errReapTimeout, err)
+		c.Eq(runner.PID(), h.PID(), "track the same process until Wait")
+		c.False(h.TerminalStopProven(), "timeout must not certify an unreaped child")
+	})
+
+	// The real Wait has now completed and the production watcher consumed
+	// it. A later Shutdown can succeed, but must not erase the failed stop.
+	c.False(h.Running(), "watcher should have collected the real Wait result")
+	code, _, err := h.Shutdown(0)
+	c.NoError(err, "retry after genuine reap")
+	c.Eq(0, code, "cat exited on EOF or was signalled")
+	c.False(h.TerminalStopProven(), "past failed Shutdown certified a later reap")
 }

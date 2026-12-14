@@ -632,9 +632,4 @@ func TestHostTerminalStopWitness(t *testing.T) {
 	if _, _, err := h.Shutdown(0); err != errReapUnknown || h.TerminalStopProven() {
 		t.Fatalf("unknown wait certified: %v", err)
 	}
-	h = NewHost(HostOptions{})
-	h.shutdownFailed = true
-	if _, _, err := h.Shutdown(0); err != nil || h.TerminalStopProven() {
-		t.Fatalf("past failure certified: %v", err)
-	}
 }
