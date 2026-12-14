@@ -3,6 +3,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -34,6 +35,72 @@ func (s *recordingSink) all() []CaptureReport {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return append([]CaptureReport(nil), s.reports...)
+}
+
+type recordingBeginSink struct {
+	*recordingSink
+	begins [][2]string
+}
+
+func (s *recordingBeginSink) CaptureBegan(session, threadID string) uint64 {
+	s.begins = append(s.begins, [2]string{session, threadID})
+	return 7
+}
+
+// disconnectWriter simulates a client abandoning the response as the proxy
+// tries to stream its first bytes. The inbound request is canceled too.
+type disconnectWriter struct {
+	*httptest.ResponseRecorder
+	cancel context.CancelFunc
+	writes int
+}
+
+func (w *disconnectWriter) Write([]byte) (int, error) {
+	w.writes++
+	w.cancel()
+	return 0, io.ErrClosedPipe
+}
+
+func TestCaptureBeginReportsOnceEvenOnDisconnect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		disconnect bool
+		turnErr    string
+	}{
+		{name: "success", status: http.StatusOK},
+		{name: "upstream error", status: http.StatusTooManyRequests, turnErr: "429"},
+		{name: "disconnect", status: http.StatusOK, disconnect: true, turnErr: "client disconnected mid-stream"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			fs := &fakeProxyStore{}
+			p, reports, _ := reportProxy(t, fs, tc.status)
+			sink := &recordingBeginSink{recordingSink: reports}
+			p.SetCaptureSink(sink)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/messages", strings.NewReader(reportToolsBody))
+			req.Header.Set("X-Rafiki-Session", "sess-1")
+			if tc.disconnect {
+				w := &disconnectWriter{ResponseRecorder: httptest.NewRecorder(), cancel: cancel}
+				p.ServeHTTP(w, req)
+				c.Eq(1, w.writes, "disconnect occurred during streaming")
+				c.Eq(1, fs.fails, "aborted turn was recorded")
+			} else {
+				p.ServeHTTP(httptest.NewRecorder(), req)
+			}
+			c.EqDeep([][2]string{{"sess-1", ""}}, sink.begins)
+			got := reports.all()
+			c.Require().Len(got, 1, "exactly one report for the begin")
+			c.Eq(uint64(7), got[0].Generation)
+			if tc.turnErr == "" {
+				c.Eq("", got[0].TurnErr)
+			} else {
+				c.StrContains(got[0].TurnErr, tc.turnErr)
+			}
+		})
+	}
 }
 
 const (
@@ -205,16 +272,20 @@ func TestProxyRefusesSessionRequestWhenCaptureCannotBegin(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewAborting(t)
-			p, sink, calls := reportProxy(t, tc.store, http.StatusOK)
+			p, reports, calls := reportProxy(t, tc.store, http.StatusOK)
+			sink := &recordingBeginSink{recordingSink: reports}
+			p.SetCaptureSink(sink)
 
 			rec := serveReport(p, reportToolsBody, "sess-1")
 
 			c.Eq(http.StatusServiceUnavailable, rec.Code, "status")
 			c.Eq(0, *calls, "upstream calls")
+			c.Len(sink.begins, 0, "a refused capture was never begun")
 			got := sink.all()
 			c.Require().Len(got, 1, "reports")
 			c.True(strings.HasPrefix(got[0].Err, tc.prefix), "Err = %q, want prefix %q", got[0].Err, tc.prefix)
 			c.Eq("sess-1", got[0].Session)
+			c.Eq(uint64(0), got[0].Generation)
 		})
 	}
 }

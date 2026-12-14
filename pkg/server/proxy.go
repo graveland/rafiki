@@ -903,6 +903,7 @@ type captureRef struct {
 	prefixKey      string
 	recordRequests bool // per-session recording opt-in (X-Rafiki-Record-Requests)
 	threadID       string
+	generation     uint64
 	// refused is non-empty when capture could not begin for a session request:
 	// the reason. ServeHTTP answers 503 rather than forward a turn nothing records.
 	refused string
@@ -971,6 +972,9 @@ func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Best-effort capture setup (never blocks the proxy on failure).
 	cr := p.beginCapture(r, req, model, prefixpart.Key)
+	if sink, ok := p.captureSink.(CaptureBeginner); ok && cr.on && cr.session != "" {
+		cr.generation = sink.CaptureBegan(cr.session, cr.threadID)
+	}
 	defer p.reportCapture(r, cr, req)
 	if cr.refused != "" {
 		http.Error(w, "rafiki capture unavailable: "+cr.refused, http.StatusServiceUnavailable)

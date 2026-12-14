@@ -474,7 +474,8 @@ type Controller struct {
 	llmErrors llm.ErrorObserver
 
 	// capturePub dedupes the message events CaptureReported publishes.
-	capturePub capturePublisher
+	capturePub     capturePublisher
+	captureFlights captureFlights
 
 	// publishLocks serializes append+publish per child, so a child's durable
 	// events reach subscribers in ordinal order (see publishEvent).

@@ -56,6 +56,7 @@ func (c *Controller) gateFor(childID string) (heldEventReleaser, bool) {
 // child's stdout armed the gate behind, and dropping that report is what left
 // the child's event stream silent until it exited.
 func (c *Controller) CaptureReported(r server.CaptureReport) {
+	c.captureFlights.reported(r.Session, r.Generation)
 	childID := r.Session
 	if r.ThreadID != "" {
 		childID = threadChildID(r.Session, r.ThreadID)
@@ -101,7 +102,10 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 	// subagent thread is a different conversation whose messages this child's
 	// stream never carried, and a release-only report has no rows at all.
 	if r.ThreadID == "" && !r.ReleaseOnly {
-		c.linkCapturedUserMessages(childID, r.ResponseMessageID, evs)
+		if unlock, current := c.captureFlights.lockCurrent(childID, r.Generation); current {
+			c.linkCapturedUserMessages(childID, r.ResponseMessageID, evs)
+			unlock()
+		}
 	}
 	for i, ev := range evs {
 		c.publishEventWithRef(childID, ev, refs[i])
@@ -132,6 +136,13 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 	if r.ThreadID != "" {
 		return
 	}
+	// Check again after publication: the launch can advance during the writes
+	// above. Keep the check and the live effects atomic with respect to a bump.
+	unlock, current := c.captureFlights.lockCurrent(childID, r.Generation)
+	if !current {
+		return
+	}
+	defer unlock()
 	if !r.ReleaseOnly {
 		switch {
 		case r.TurnErr != "":

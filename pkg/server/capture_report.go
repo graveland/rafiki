@@ -16,6 +16,7 @@ import (
 type CaptureReport struct {
 	Session           string // X-Rafiki-Session: the claude child's id
 	ThreadID          string // routed thread; "" is the main thread
+	Generation        uint64 // launch generation; zero when no begin hook stamped the report
 	ConversationID    string
 	ResponseMessageID string // the response's message id; "" when it was not stored
 	Rows              []*conv.Node
@@ -35,6 +36,13 @@ type CaptureReport struct {
 // CaptureSink receives capture reports. Implemented by the daemon's Controller.
 type CaptureSink interface {
 	CaptureReported(CaptureReport)
+}
+
+// CaptureBeginner is an optional CaptureSink hook called after a session
+// capture begins, before forwarding upstream. The returned generation comes
+// back on that capture's report. The hook should not perform I/O.
+type CaptureBeginner interface {
+	CaptureBegan(session, threadID string) (generation uint64)
 }
 
 // SetCaptureSink attaches the report receiver. A nil sink is refused (the
@@ -84,7 +92,7 @@ func (p *MessagesProxy) reportCapture(r *http.Request, cr captureRef, req *anthr
 		}
 	}
 	report := CaptureReport{
-		Session: cr.session, ThreadID: cr.threadID, ConversationID: cr.convID,
+		Session: cr.session, ThreadID: cr.threadID, ConversationID: cr.convID, Generation: cr.generation,
 		Rows: rows, Err: errText, TurnErr: cr.outcome.turnFailure, ReleaseOnly: releaseOnly,
 	}
 	if errText == "" && report.TurnErr == "" {
