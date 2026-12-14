@@ -113,6 +113,13 @@ database, below.)
   (`cmd/rafikid/main.go`); a production daemon started without it runs against
   whatever schema is there and fails loudly on the first write a new column
   needs, so run `rafikid migrate` as its own step.
+- **`rafikid migrate` refuses a database a daemon uses.** A running daemon keeps
+  writing with the schema it was built for. Migrate refuses when this host's
+  daemon answers on its control socket and the target is the embedded database,
+  or when any connection to the target reports `application_name=rafikid`, which
+  every daemon's pool sets (so this catches external databases and daemons on
+  other hosts). Stop the daemons first; `--force` migrates anyway.
+  `rafiki service refresh` stops the daemon before it migrates.
 
 ### Backups
 

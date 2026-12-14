@@ -18,13 +18,14 @@ func newServiceRefreshCmd() *cobra.Command {
 		Short: "Apply an upgrade: migrate the database and restart the installed services",
 		Long: `Bring the installed services onto this binary after an upgrade.
 
-For an installed daemon service it applies the database migrations (` + "`rafikid migrate`" + `,
-which the daemon does not run itself), then restarts it. For an installed
-executor service it restarts it. A service whose unit launches a different
-binary than this one is repointed first. With neither installed it does nothing,
-so a package manager can call it after every install.
+For an installed daemon service it stops the daemon, applies the database
+migrations (` + "`rafikid migrate`" + `, which the daemon does not run itself), then
+starts it again. For an installed executor service it restarts it. A service
+whose unit launches a different binary than this one is repointed. With
+neither installed it does nothing, so a package manager can call it after
+every install.
 
-If the migration fails nothing is restarted.
+If the migration fails the daemon stays stopped and nothing is restarted.
 
 An executor service is per instance: -P/--profile, else a non-empty $RAFIKI_PROFILE,
 else the default instance names the one whose unit is refreshed. The
@@ -37,7 +38,7 @@ which service an upgrade restarts.`,
 	}
 }
 
-// refreshServices migrates, then restarts, whichever of the daemon and executor
+// refreshServices stops the daemon, migrates, then restarts whichever of the daemon and executor
 // services are installed.
 //
 // cmd supplies the DECLARED executor instance — -P/--profile, else a non-empty
@@ -59,9 +60,16 @@ func refreshServices(ctx context.Context, cmd *cobra.Command, r runner, out io.W
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(out, "migrating the database")
+		// The daemon is stopped before migrating: a migration may change a table
+		// the running binary writes, and `rafikid migrate` refuses a database a
+		// daemon still uses. A failed migration leaves it stopped, because the
+		// old binary would run on a partly migrated schema.
+		if err := serviceBackendFor().Stop(); err != nil {
+			return fmt.Errorf("stop daemon service before migrating: %w", err)
+		}
+		fmt.Fprintln(out, "daemon service stopped; migrating the database")
 		if _, stderr, err := r.Run(ctx, nil, rafikid, "migrate"); err != nil {
-			return fmt.Errorf("migrate: %w\n%s\nnot restarting the daemon; fix the database and re-run `rafiki service refresh`", err, strings.TrimSpace(string(stderr)))
+			return fmt.Errorf("migrate: %w\n%s\nthe daemon service is stopped; fix the database and re-run `rafiki service refresh`", err, strings.TrimSpace(string(stderr)))
 		}
 		if err := refreshUnit(serviceBackendFor(), daemon, rafikid, "daemon", out); err != nil {
 			return err

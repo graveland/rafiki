@@ -22,13 +22,23 @@ type fakeServiceBackend struct {
 	installed serviceSpec
 	restarted bool
 	repointed string
+	stopped   bool
 	status    serviceStatus
+	// onStop, when set, runs inside Stop so a test can observe what had
+	// already happened when the service was stopped.
+	onStop func()
 }
 
 func (f *fakeServiceBackend) Install(spec serviceSpec) error { f.installed = spec; return nil }
 func (f *fakeServiceBackend) Uninstall() error               { return nil }
 func (f *fakeServiceBackend) Start() error                   { return nil }
-func (f *fakeServiceBackend) Stop() error                    { return nil }
+func (f *fakeServiceBackend) Stop() error {
+	f.stopped = true
+	if f.onStop != nil {
+		f.onStop()
+	}
+	return nil
+}
 func (f *fakeServiceBackend) Restart() error                 { f.restarted = true; return nil }
 func (f *fakeServiceBackend) Repoint(bin string) error       { f.repointed = bin; return nil }
 func (f *fakeServiceBackend) Status() (serviceStatus, error) { return f.status, nil }

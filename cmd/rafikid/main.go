@@ -314,15 +314,27 @@ analyze (LLM-driven skill-gap detector), findings (triage analysis output).`,
 
 func newMigrateCmd() *cobra.Command {
 	var dbDSN string
+	var force bool
 
 	cmd := &cobra.Command{
-		Use:           "migrate",
-		Short:         "Apply the conversations schema migration chain",
+		Use:   "migrate",
+		Short: "Apply the conversations schema migration chain",
+		Long: `Apply the conversations schema migration chain.
+
+A running daemon keeps writing with the schema it was built for, so migrate
+refuses while one uses the target database: this host's daemon answering on its
+control socket (embedded database), or any connection reporting
+application_name=` + daemonApplicationName + `. Stop the daemon first, or pass --force.`,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if dbDSN == "" {
 				return errors.New("--db (or RAFIKI_DB) is required")
+			}
+			if !force {
+				if err := refuseMigrateUnderLocalDaemon(dbDSN); err != nil {
+					return err
+				}
 			}
 			ctx := context.Background()
 			pool, closePool, err := openResolvedDatabasePool(ctx, dbDSN)
@@ -330,6 +342,11 @@ func newMigrateCmd() *cobra.Command {
 				return err
 			}
 			defer closePool()
+			if !force {
+				if err := refuseMigrateUnderConnectedDaemon(ctx, pool); err != nil {
+					return err
+				}
+			}
 			if err := store.Migrate(ctx, pool); err != nil {
 				return err
 			}
@@ -339,6 +356,7 @@ func newMigrateCmd() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&dbDSN, "db", dbDSNDefault(), "postgres DSN (or RAFIKI_DB, then RAFIKI_TEST_DSN)")
+	cmd.Flags().BoolVar(&force, "force", false, "migrate even while a daemon uses the database")
 
 	return cmd
 }
@@ -482,6 +500,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	if tp != nil {
 		pcfg.ConnConfig.Tracer = newPGTracer(tp)
 	}
+	// Set unconditionally, over any DSN value: `rafikid migrate` finds a
+	// running daemon by this name.
+	pcfg.ConnConfig.RuntimeParams["application_name"] = daemonApplicationName
 	pool, err := pgxpool.NewWithConfig(baseCtx, pcfg)
 	if err != nil {
 		slog.Error("database DSN is invalid", "env", paths.DB, "error", err)

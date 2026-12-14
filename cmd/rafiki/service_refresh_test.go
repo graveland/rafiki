@@ -65,13 +65,17 @@ func TestRefreshMigratesThenRestartsBothServices(t *testing.T) {
 	c.NoError(err, "os.Executable")
 	f.daemon.status = serviceStatus{Installed: true, Binary: f.rafikid}
 	f.executor.status = serviceStatus{Installed: true, Binary: self}
+	migrationsBeforeStop := -1
+	f.daemon.onStop = func() { migrationsBeforeStop = len(f.run.runCalls) }
 
 	c.NoError(f.refresh(), "refresh")
 
+	c.Eq(0, migrationsBeforeStop, "the daemon must be stopped before the migration runs")
 	c.Eq(1, len(f.run.runCalls))
 	c.EqDeep([]string{f.rafikid, "migrate"}, f.run.runCalls[0].argv)
 	c.True(f.daemon.restarted, "daemon not restarted")
 	c.True(f.executor.restarted, "executor not restarted")
+	c.False(f.executor.stopped, "the executor uses no database and is only restarted")
 }
 
 func TestRefreshDoesNotRestartWhenMigrationFails(t *testing.T) {
@@ -84,7 +88,10 @@ func TestRefreshDoesNotRestartWhenMigrationFails(t *testing.T) {
 	err := f.refresh()
 
 	c.Error(err, "a failed migration must fail the refresh")
+	c.True(f.daemon.stopped, "daemon not stopped before the migration")
+	c.StrContains(err.Error(), "the daemon service is stopped")
 	c.False(f.daemon.restarted, "daemon restarted onto an unmigrated schema")
+	c.Eq("", f.daemon.repointed, "daemon repointed onto an unmigrated schema")
 	c.False(f.executor.restarted, "executor restarted after a failed migration")
 }
 
@@ -112,4 +119,5 @@ func TestRefreshOnlyExecutorInstalledSkipsMigration(t *testing.T) {
 
 	c.Eq(0, len(f.run.runCalls))
 	c.True(f.executor.restarted, "executor not restarted")
+	c.False(f.daemon.stopped, "an uninstalled daemon service is left alone")
 }
