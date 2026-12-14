@@ -8,7 +8,11 @@ import (
 	"os/exec"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"go.graveland.dev/rafiki/pkg/paths"
 )
@@ -49,7 +53,8 @@ type Runner interface {
 // processRunner runs a child as a subprocess: the behaviour Child had before
 // the Runner seam existed.
 type processRunner struct {
-	cmd *exec.Cmd
+	cmd   *exec.Cmd
+	owned *OwnedProcessReaper
 
 	// inheritGroup mirrors spec.InheritProcessGroup: the child did NOT get its
 	// own process group, so signalGroup must target the pid rather than -pid.
@@ -97,6 +102,9 @@ func newProcessRunner(spec SpawnSpec) (*processRunner, error) {
 func NewProcessRunner(spec SpawnSpec) (Runner, error) { return newProcessRunner(spec) }
 
 func (p *processRunner) Start() (io.WriteCloser, io.ReadCloser, io.ReadCloser, error) {
+	if p.inheritGroup && !ownedProcessSupported {
+		return nil, nil, nil, errors.New("owned process reaping unsupported")
+	}
 	stdin, err := p.cmd.StdinPipe()
 	if err != nil {
 		return nil, nil, nil, err
@@ -112,10 +120,23 @@ func (p *processRunner) Start() (io.WriteCloser, io.ReadCloser, io.ReadCloser, e
 	if err := p.cmd.Start(); err != nil {
 		return nil, nil, nil, fmt.Errorf("start: %w", err)
 	}
+	if p.inheritGroup {
+		p.owned = NewOwnedProcessReaper(p.cmd.Process, false)
+	}
 	return stdin, stdout, stderr, nil
 }
 
 func (p *processRunner) Wait() (int, string) {
+	if p.owned != nil {
+		ws, err := p.owned.Wait()
+		if err != nil {
+			return -1, ""
+		}
+		if ws.Signaled() {
+			return 0, ws.Signal().String()
+		}
+		return ws.ExitStatus(), ""
+	}
 	state, err := p.cmd.Process.Wait()
 	if err != nil {
 		return -1, ""
@@ -141,6 +162,9 @@ func (p *processRunner) Wait() (int, string) {
 }
 
 func (p *processRunner) PID() int {
+	if p.owned != nil {
+		return p.owned.pid
+	}
 	if p.cmd.Process == nil {
 		return 0
 	}
@@ -167,12 +191,96 @@ func (p *processRunner) signalGroup(sig syscall.Signal) error {
 	if p.cmd.Process == nil {
 		return fmt.Errorf("signal: no process handle")
 	}
-	target := -p.cmd.Process.Pid
-	if p.inheritGroup {
-		target = p.cmd.Process.Pid
+	if p.owned != nil {
+		return p.owned.Signal(sig)
 	}
+	target := -p.cmd.Process.Pid
 	if err := syscall.Kill(target, sig); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
 	return nil
+}
+
+// OwnedProcessReaper is the sole waiter for one freshly started process. Do
+// not call Cmd.Wait, Process.Wait, Release, or signal it independently. Never
+// construct this from a recovered PID. The caller may defer Wait until its
+// identity publication attempt finishes. Release closes the unused Go handle
+// once without a second wait.
+type OwnedProcessReaper struct {
+	mu       sync.Mutex // owns both actual wait4 and signal admission/syscall
+	once     sync.Once
+	process  *os.Process
+	pid      int
+	group    bool
+	groupErr error
+	terminal bool
+	status   syscall.WaitStatus
+	err      error
+	send     func(*os.Process, int, bool, syscall.Signal) error
+}
+
+// NewOwnedProcessReaper takes exclusive ownership of a Started child. Request
+// groupLeader only for a process started with Setpgid (PGID equal to PID).
+// A failed group check disables signalling, not reaping.
+func NewOwnedProcessReaper(process *os.Process, groupLeader bool) *OwnedProcessReaper {
+	r := &OwnedProcessReaper{process: process, group: groupLeader, send: signalOwnedProcess}
+	if process == nil || process.Pid <= 1 || !ownedProcessSupported {
+		r.terminal, r.err = true, errors.New("owned process unavailable")
+		return r
+	}
+	r.pid = process.Pid
+	if groupLeader {
+		pgid, err := unix.Getpgid(r.pid)
+		if err != nil || pgid != r.pid {
+			r.groupErr = fmt.Errorf("cannot verify owned process group (pgid %d): %v", pgid, err)
+		}
+	}
+	return r
+}
+
+// Wait caches the actual reap outcome for every caller.
+func (r *OwnedProcessReaper) Wait() (syscall.WaitStatus, error) {
+	r.once.Do(func() {
+		for !r.poll() {
+			time.Sleep(25 * time.Millisecond)
+		}
+	})
+	return r.status, r.err
+}
+
+func (r *OwnedProcessReaper) poll() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.terminal {
+		return true
+	}
+	var status unix.WaitStatus
+	pid, err := unix.Wait4(r.pid, &status, unix.WNOHANG, nil)
+	if err == syscall.EINTR || (err == nil && pid == 0) {
+		return false
+	}
+	r.terminal = true
+	if err == nil && (pid != r.pid || !(status.Exited() || status.Signaled())) {
+		err = errors.New("unexpected owned process wait result")
+	}
+	r.status, r.err = syscall.WaitStatus(status), err
+	_ = r.process.Release()
+	return true
+}
+
+// Signal admits a syscall only before the sole waiter has reaped or lost
+// ownership. An exited but unreaped leader still pins its PID/PGID.
+func (r *OwnedProcessReaper) Signal(sig syscall.Signal) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.terminal {
+		if r.err != nil {
+			return r.err
+		}
+		return os.ErrProcessDone
+	}
+	if r.groupErr != nil {
+		return r.groupErr
+	}
+	return r.send(r.process, r.pid, r.group, sig)
 }

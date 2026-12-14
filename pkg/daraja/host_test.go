@@ -615,3 +615,26 @@ func TestDarajaHostAppliesWorkspaceToolsOnRebuild(t *testing.T) {
 	second := collectStdout(t, h, "--disallowedTools "+wantList, 5*time.Second)
 	c.StrContains(second, "--model m2", "restart argv")
 }
+
+func TestHostTerminalStopWitness(t *testing.T) {
+	h := NewHost(HostOptions{})
+	if h.TerminalStopProven() {
+		t.Fatal("unsealed Host certified")
+	}
+	if _, _, err := h.Shutdown(0); err != nil || !h.TerminalStopProven() {
+		t.Fatalf("safe no-start stop: %v", err)
+	}
+	h = NewHost(HostOptions{})
+	h.mu.Lock()
+	_ = h.recordExitLocked(ExitInfo{ExitCode: -1})
+	h.finishLocked()
+	h.mu.Unlock()
+	if _, _, err := h.Shutdown(0); err != errReapUnknown || h.TerminalStopProven() {
+		t.Fatalf("unknown wait certified: %v", err)
+	}
+	h = NewHost(HostOptions{})
+	h.shutdownFailed = true
+	if _, _, err := h.Shutdown(0); err != nil || h.TerminalStopProven() {
+		t.Fatalf("past failure certified: %v", err)
+	}
+}

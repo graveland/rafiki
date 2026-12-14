@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"io"
@@ -233,16 +234,17 @@ while read -r line; do :; done
 	}
 	srv := daraja.NewServer(host)
 	_, handler := srv.Routes()
-	// The loop takes no context, so a refusal that stopped being terminal would
-	// retry until go test's own timeout. Running it beside a deadline turns that
-	// regression into a failure naming the cause.
+	// A refusal that stopped being terminal would retry. The test deadline
+	// names that regression and cancels reconnects on cleanup.
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	loopErr := make(chan error, 1)
 	go func() {
-		loopErr <- runDarajaConnectLoop(host, srv, daraja.ConnectOptions{
+		loopErr <- serveDarajaConnection(ctx, cancel, nil, nil, host, srv, daraja.ConnectOptions{
 			Addr:    strings.TrimPrefix(httpSrv.URL, "https://"),
 			PinCert: fmt.Sprintf("%x", sha256.Sum256(httpSrv.Certificate().Raw)),
 			ChildID: "c-retired", Credential: "retired", Handler: handler,
-		})
+		}, time.After, (&darajaHostStop{host: host}).stop)
 	}()
 	select {
 	case err := <-loopErr:

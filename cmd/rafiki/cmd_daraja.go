@@ -9,9 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"connectrpc.com/connect"
@@ -59,8 +57,9 @@ func newDarajaServeCmd() *cobra.Command {
 			"Trailing positional arguments after a bare \"--\" are passed to the\n" +
 			"child verbatim — the operator escape hatch for flags daraja does\n" +
 			"not map itself.",
-		Args: cobra.ArbitraryArgs,
-		RunE: runDarajaServe,
+		Args:        validateDarajaControlKind,
+		Annotations: map[string]string{"daraja-control": "serve"},
+		RunE:        runDarajaServe,
 	}
 	cmd.Flags().String("connect", "", "rafi kID address to connect to (host:port)")
 	cmd.Flags().String("connect-socket", "", "rafi kID Unix socket path")
@@ -101,6 +100,11 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	}
 	cwd := mustGetString(cmd, "cwd")
 	kind := mustGetString(cmd, "kind")
+	control, err := takeDarajaControl(cmd, kind)
+	if err != nil {
+		return err
+	}
+	ctx := cmd.Context()
 	pinCert := mustGetString(cmd, "pin-cert")
 	serverName := mustGetString(cmd, "server-name")
 
@@ -109,7 +113,7 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	// machinery does not apply, and the per-child Connect socket is served
 	// HERE so the script can talk to its daemon.
 	if kind == daraja.KindScript {
-		return runDarajaScriptServe(childID, binary, cwd, args, pinCert, serverName,
+		return runDarajaScriptServe(ctx, control, childID, binary, cwd, args, pinCert, serverName,
 			connect, connectSocket)
 	}
 
@@ -155,7 +159,7 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	// local-subprocess daemon path can only ever APPEND to its own inherited
 	// env (proxyChildEnv), which can never unset ANTHROPIC_API_KEY. See
 	// proxyenv.ClaudeEnv's own doc comment.
-	env, values := proxyenv.ClaudeEnv(os.Environ(), proxyenv.ClaudeOptions{
+	env, values := proxyenv.ClaudeEnv(scrubDarajaControlEnv(os.Environ()), proxyenv.ClaudeOptions{
 		ManagedChild:      true,
 		URL:               proxyURL,
 		Token:             proxyToken,
@@ -199,9 +203,6 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 			ExtraArgs: args,
 		},
 	})
-	if err := host.Start(); err != nil {
-		return fmt.Errorf("start child: %w", err)
-	}
 
 	srv := daraja.NewServer(host)
 	mux := http.NewServeMux()
@@ -224,24 +225,45 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	// anyone on the machine can read.
 	opts.Ticket = os.Getenv("RAFIKI_DARAJA_TICKET")
 
-	return runDarajaConnectLoop(host, srv, opts)
+	return runDarajaHosted(ctx, control, host, srv, opts)
 }
 
 // darajaRelayTailGrace bounds the wait for the daemon to close the inverted
 // connection after a Shutdown reply or the natural relay's final frames.
 const darajaRelayTailGrace = 5 * time.Second
 
-func runDarajaConnectLoop(host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions) error {
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
+func runDarajaHosted(ctx context.Context, control *darajaControl, host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions) (err error) {
+	stop := &darajaHostStop{host: host}
+	life, join := control.watch(stop)
+	defer func() {
+		// Stop first, to keep the latch closed during watcher cancellation.
+		stopErr := stop.stop()
+		join()
+		control.finish(stopErr == nil && host.TerminalStopProven())
+		if !errors.Is(err, stopErr) {
+			err = errors.Join(err, stopErr)
+		}
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-life:
+		return stop.stop()
+	default:
+	}
+	if err := host.Start(); err != nil {
+		return fmt.Errorf("start child: %w", err)
+	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	// Cancellation from main is only a stop request. Do not let it cancel
+	// Connect before an already-owed Shutdown reply can go out.
+	dialCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
-	return serveDarajaConnection(ctx, cancel, sigCh, host, srv, opts, time.After)
+	return serveDarajaConnection(dialCtx, cancel, ctx.Done(), life, host, srv, opts, time.After, stop.stop)
 }
 
-func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh <-chan os.Signal, host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions, after func(time.Duration) <-chan time.Time) error {
+func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, signal, life <-chan struct{}, host *daraja.Host, srv *daraja.Server, opts daraja.ConnectOptions, after func(time.Duration) <-chan time.Time, stop func() error) error {
 	errCh := make(chan error, 1)
 	go func() { errCh <- daraja.Connect(ctx, opts) }()
 
@@ -252,14 +274,18 @@ func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh
 	case <-host.Done():
 		// Natural termination drains the relay (including a script's final
 		// Exited). An RPC stop instead holds Relay open to protect its reply.
-	case <-sigCh:
-		_, _, stopErr = host.Shutdown(0)
+	case <-signal:
+		stopErr = stop()
 		if !srv.KeepShutdownTail() {
-			return stopErr // no peer reply to wait for on an ordinary signal
+			return stopErr
 		}
-		// A concurrent RPC owns a reply, even if this signal reaped first.
+	case <-life:
+		stopErr = stop()
+		if !srv.KeepShutdownTail() {
+			return stopErr
+		}
 	case err := <-errCh:
-		_, _, stopErr := host.Shutdown(0)
+		stopErr := stop()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "daraja: %v\n", err)
 		}
@@ -296,7 +322,7 @@ func serveDarajaConnection(ctx context.Context, cancel context.CancelFunc, sigCh
 // environment they travel in is scrubbed out of the child's own env by
 // darajaScriptEnv — the script gets a socket path (RAFIKI_CHILD_CONNECT),
 // never a token.
-func runDarajaScriptServe(childID, interpreter, cwd string, argv []string, pinCert, serverName, connect, connectSocket string) error {
+func runDarajaScriptServe(ctx context.Context, control *darajaControl, childID, interpreter, cwd string, argv []string, pinCert, serverName, connect, connectSocket string) error {
 	// Held in memory only, like the reconnect credential: it lives in this
 	// process's environment and in the childsock proxy's closure, and it dies
 	// with the child. A script child without one could not authenticate a
@@ -366,10 +392,6 @@ func runDarajaScriptServe(childID, interpreter, cwd string, argv []string, pinCe
 			ExtraArgs: argv,
 		},
 	})
-	if err := host.Start(); err != nil {
-		_ = sock.Close()
-		return fmt.Errorf("start script child: %w", err)
-	}
 	defer func() { _ = sock.Close() }()
 
 	srv := daraja.NewServer(host)
@@ -385,7 +407,7 @@ func runDarajaScriptServe(childID, interpreter, cwd string, argv []string, pinCe
 		SocketPath: connectSocket,
 		Ticket:     os.Getenv("RAFIKI_DARAJA_TICKET"),
 	}
-	return runDarajaConnectLoop(host, srv, opts)
+	return runDarajaHosted(ctx, control, host, srv, opts)
 }
 
 // darajaScriptEnv builds a script child's COMPLETE environment from the

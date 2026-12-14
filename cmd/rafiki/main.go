@@ -16,8 +16,17 @@ import (
 )
 
 func main() {
-	if code, ok := reapAsInit(); ok {
-		os.Exit(code)
+	// Managed pipes are private to the real serve process, not the PID 1
+	// re-exec wrapper (which does not forward ExtraFiles).
+	if _, managed := os.LookupEnv(darajaControlEnv); managed {
+		if os.Getpid() == 1 {
+			fmt.Fprintln(os.Stderr, "error: managed daraja cannot be PID 1")
+			os.Exit(1)
+		}
+	} else {
+		if code, ok := reapAsInit(); ok {
+			os.Exit(code)
+		}
 	}
 
 	// The one context.Background() for the whole process, wrapped in the one
@@ -31,7 +40,7 @@ func main() {
 	defer cancel()
 
 	root := newRootCmd()
-	if err := root.ExecuteContext(ctx); err != nil {
+	if err := executeDarajaAware(ctx, root); err != nil {
 		// Cobra's RunE error path: print to stderr, exit 1.
 		// Connection errors get exit 2 via direct os.Exit in subcommands.
 		fmt.Fprintln(os.Stderr, "error:", withTokenAdvice(err))

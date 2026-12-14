@@ -216,12 +216,13 @@ type Host struct {
 	// successful startLocked so a spec-less Restart reuses it. Guarded by mu.
 	spec ChildSpec
 
-	mu            sync.Mutex
-	runner        child.Runner // non-nil until its one Wait result is collected
-	stdin         io.WriteCloser
-	exitCh        chan ExitInfo // also the identity of the current generation
-	lastExit      ExitInfo      // cached outcome when runner is nil
-	stopAttempted bool          // a timed-out deliberate stop must not trigger respawn
+	mu             sync.Mutex
+	runner         child.Runner // non-nil until its one Wait result is collected
+	stdin          io.WriteCloser
+	exitCh         chan ExitInfo // also the identity of the current generation
+	lastExit       ExitInfo      // cached outcome when runner is nil
+	shutdownFailed bool          // a failed terminal stop cannot yield a proof later
+	stopAttempted  bool          // a timed-out deliberate stop must not trigger respawn
 
 	// Closed under mu to permanently bar all starts and cancel respawn backoff.
 	// Separate from done: a natural exit still has a tail to deliver, and a
@@ -609,10 +610,20 @@ func (h *Host) Shutdown(grace time.Duration) (int, string, error) {
 	defer h.mu.Unlock()
 	h.sealLocked()
 	if err := h.stopLocked(grace, false); err != nil {
+		h.shutdownFailed = true
 		return -1, "", err
 	}
 	h.finishLocked()
 	return h.lastExit.ExitCode, h.lastExit.Signal, nil
+}
+
+// TerminalStopProven is the private-pipe witness predicate, not a relay
+// status. A past failed terminal stop (including timeout) withholds proof
+// even if a later retry obtains an ordinary Shutdown outcome.
+func (h *Host) TerminalStopProven() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.sealedLocked() && h.runner == nil && h.lastExit.ExitCode != -1 && !h.shutdownFailed
 }
 
 func (h *Host) sealedLocked() bool {

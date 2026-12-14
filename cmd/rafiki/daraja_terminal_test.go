@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -68,7 +67,7 @@ func (p *relayResponseProbe) Flush() {
 
 func (p *relayResponseProbe) Unwrap() http.ResponseWriter { return p.ResponseWriter }
 
-func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler http.Handler, after func(time.Duration) <-chan time.Time) (*darajapool.Pool, chan<- os.Signal, <-chan struct{}, <-chan error) {
+func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler http.Handler, life <-chan struct{}, after func(time.Duration) <-chan time.Time) (*darajapool.Pool, chan<- struct{}, <-chan struct{}, <-chan error) {
 	t.Helper()
 	c := assert.NewAborting(t)
 	pool := darajapool.New(darajapool.NewRegistry())
@@ -87,14 +86,14 @@ func terminalLink(t *testing.T, host *daraja.Host, srv *daraja.Server, handler h
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	sig := make(chan os.Signal)
+	sig := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		done <- serveDarajaConnection(ctx, cancel, sig, host, srv, daraja.ConnectOptions{
+		done <- serveDarajaConnection(ctx, cancel, sig, life, host, srv, daraja.ConnectOptions{
 			Addr:    strings.TrimPrefix(listener.URL, "https://"),
 			PinCert: fmt.Sprintf("%x", sha256.Sum256(listener.Certificate().Raw)),
 			ChildID: "c_test", Ticket: ticket, Handler: handler,
-		}, after)
+		}, after, (&darajaHostStop{host: host}).stop)
 	}()
 	select {
 	case <-live:
@@ -124,13 +123,15 @@ func terminalChild(t *testing.T, body string) *daraja.Host {
 }
 
 func TestDarajaInvertedShutdownACK(t *testing.T) {
-	for i := range 13 {
+	for i := range 14 {
 		name := fmt.Sprint(i)
 		switch i {
 		case 11:
 			name = "signal"
 		case 12:
 			name = "nonclosing"
+		case 13:
+			name = "lifeline"
 		}
 		t.Run(name, func(t *testing.T) {
 			c := assert.NewAborting(t)
@@ -143,7 +144,7 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 				// escape cleanup. SIG_IGN survives exec, requiring SIGKILL.
 				body = `trap '' TERM; echo ready; while read -r line; do :; done; exec /bin/sleep 30`
 				wantCode, wantSignal = 0, "killed"
-			case "signal":
+			case "signal", "lifeline":
 				fifo := filepath.Join(t.TempDir(), "exit-gate")
 				c.NoError(unix.Mkfifo(fifo, 0600))
 				fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0600)
@@ -181,7 +182,20 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 			// pass by waiting five seconds and falling out of the loop.
 			tail := make(chan time.Time, 1)
 			tailArmed := make(chan time.Duration, 1)
-			pool, sigCh, reconnectStopped, loop := terminalLink(t, host, srv, handler, func(d time.Duration) <-chan time.Time {
+			var life <-chan struct{}
+			stopLife := func() {}
+			if name == "lifeline" {
+				r, w, err := os.Pipe()
+				c.NoError(err)
+				control := &darajaControl{lifeFD: int(r.Fd()), proofFD: -1}
+				var join func()
+				life, join = control.watch(&darajaHostStop{host: host})
+				defer r.Close()
+				defer join()
+				defer w.Close()
+				stopLife = func() { c.NoError(w.Close()); <-life }
+			}
+			pool, sigCh, reconnectStopped, loop := terminalLink(t, host, srv, handler, life, func(d time.Duration) <-chan time.Time {
 				tailArmed <- d
 				return tail
 			})
@@ -220,10 +234,14 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 							t.Fatal("child did not observe stdin EOF from the admitted Shutdown")
 						}
 					}
-					select {
-					case sigCh <- syscall.SIGTERM: // unbuffered: the loop took the signal branch
-					case <-ctx.Done():
-						t.Fatal("serve loop did not take the signal while Shutdown was pending")
+					if name == "lifeline" {
+						stopLife()
+					} else {
+						select {
+						case sigCh <- struct{}{}: // unbuffered: the loop took the signal branch
+						case <-ctx.Done():
+							t.Fatal("serve loop did not take the signal while Shutdown was pending")
+						}
 					}
 					_, err := exitGate.WriteString("exit\n")
 					c.NoError(err)
@@ -273,7 +291,9 @@ func TestDarajaInvertedShutdownACK(t *testing.T) {
 			resp, err := cli.Health(ctx, connect.NewRequest(&darajapb.HealthRequest{}))
 			c.NoError(err, "peer still serves the exact connection with Shutdown reply pending")
 			c.False(resp.Msg.GetRunning(), "only actual reap can construct the ACK")
-			if name != "signal" {
+			// The signal and lifeline rows deliberately drive Relay to
+			// observe stdout EOF from the admitted Shutdown.
+			if exitGate == nil {
 				c.False(relayWrote.Load(), "quiet Relay must not have sent response headers")
 			}
 			select {
@@ -340,15 +360,15 @@ func TestDarajaSignalStopsCrashBackoff(t *testing.T) {
 	// No daemon is reachable; the process signal must still stop the host.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	sig := make(chan os.Signal, 1)
+	sig := make(chan struct{}, 1)
 	loop := make(chan error, 1)
 	socket := filepath.Join(t.TempDir(), "absent.sock")
 	go func() {
-		loop <- serveDarajaConnection(ctx, cancel, sig, host, srv, daraja.ConnectOptions{
+		loop <- serveDarajaConnection(ctx, cancel, sig, nil, host, srv, daraja.ConnectOptions{
 			SocketPath: socket, Ticket: "test-ticket",
-		}, time.After)
+		}, time.After, (&darajaHostStop{host: host}).stop)
 	}()
-	sig <- syscall.SIGTERM
+	sig <- struct{}{}
 	select {
 	case err := <-loop:
 		c.NoError(err)
