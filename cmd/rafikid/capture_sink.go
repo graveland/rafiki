@@ -56,7 +56,9 @@ func (c *Controller) gateFor(childID string) (heldEventReleaser, bool) {
 // child's stdout armed the gate behind, and dropping that report is what left
 // the child's event stream silent until it exited.
 func (c *Controller) CaptureReported(r server.CaptureReport) {
-	c.captureFlights.reported(r.Session, r.Generation)
+	// A successful drain must include the report's effects, not just its arrival.
+	// Register first so this runs after the deferred live-effects unlock.
+	defer c.captureFlights.reported(r.Session, r.Generation)
 	childID := r.Session
 	if r.ThreadID != "" {
 		childID = threadChildID(r.Session, r.ThreadID)
