@@ -536,6 +536,7 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		// child inherits its spawner's", which Controller.Spawn resolves once at
 		// spawn. Dereferencing it here would collapse that into "none".
 		Secrets:          p.Secrets,
+		Pins:             p.Pins,
 		SkipDerivedIndex: p.SkipDerivedIndex,
 		Notify:           p.Notify,
 		// Raw, un-normalized: Controller.Spawn is the one place an absent choice

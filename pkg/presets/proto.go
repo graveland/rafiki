@@ -6,6 +6,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // ToProto converts a Record to its wire form. A nil slice becomes a nil
@@ -26,6 +27,7 @@ func ToProto(r Record) *rafikiv1.PresetRow {
 		Tools:              stringList(r.Tools),
 		Skills:             stringList(r.Skills),
 		McpServers:         stringList(r.MCPServers),
+		Pins:               PinsToProto(r.Pins),
 		Secrets:            stringList(r.Secrets),
 		ContextFiles:       copyPtr(r.ContextFiles),
 		SystemPrompt:       r.SystemPrompt,
@@ -64,6 +66,7 @@ func FromProto(p *rafikiv1.PresetRow) Record {
 		Tools:              items(p.GetTools()),
 		Skills:             items(p.GetSkills()),
 		MCPServers:         items(p.GetMcpServers()),
+		Pins:               PinsFromProto(p.GetPins()),
 		Secrets:            items(p.GetSecrets()),
 		ContextFiles:       copyPtr(p.ContextFiles),
 		SystemPrompt:       p.GetSystemPrompt(),
@@ -82,6 +85,25 @@ func FromProto(p *rafikiv1.PresetRow) Record {
 		r.DeletedAt = &v
 	}
 	return r
+}
+
+// PinsToProto converts unresolved specs shared by SpawnRequest and PresetRow.
+func PinsToProto(specs []protocol.PinSpec) []*rafikiv1.PinSpec {
+	var out []*rafikiv1.PinSpec
+	for _, spec := range specs {
+		out = append(out, &rafikiv1.PinSpec{Text: spec.Text, MemoryPath: spec.MemoryPath, Why: spec.Why})
+	}
+	return out
+}
+
+// PinsFromProto preserves order and even empty entries, so validation can
+// report the original index. No origin is carried in a PinSpec.
+func PinsFromProto(specs []*rafikiv1.PinSpec) []protocol.PinSpec {
+	var out []protocol.PinSpec
+	for _, spec := range specs {
+		out = append(out, protocol.PinSpec{Text: spec.GetText(), MemoryPath: spec.GetMemoryPath(), Why: spec.GetWhy()})
+	}
+	return out
 }
 
 // stringList wraps a tri-state slice for the wire: nil stays nil (absent =

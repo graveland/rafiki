@@ -542,9 +542,9 @@ class Client:
         bare string raises ``TypeError``.
 
         ``pins`` is a list of pinned instructions. Each dict (or generated
-        ``PinSpec``) sets exactly one of ``text`` and ``memory_path``, and can
-        include ``why``. The new child must be allowed to read any named
-        memory. Pins are rendered at each launch; a fork also copies its
+        ``PinSpec``) sets exactly one of ``text`` and ``memory_path`` and a
+        nonempty ``why``. Supply at most 32 entries. The new child must be
+        allowed to read any named memory, and explicit paths must resolve. Pins are rendered at each launch; a fork also copies its
         source's pins.
 
         ``home_executor`` names (machine label or id) the executor where

@@ -99,6 +99,8 @@ type SpawnSpec struct {
 	MCPServers *[]string
 	// ContextFiles: nil = no request; false = skip context files.
 	ContextFiles *bool
+	// Pins are caller-supplied, not preset or fork pins.
+	Pins []protocol.PinSpec
 
 	// Prefill lists files (or globs) the child reads through its own Read
 	// tool before its first turn, recorded as real tool_use/tool_result

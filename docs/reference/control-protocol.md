@@ -2324,7 +2324,10 @@ switch does the same, and both also carry the source's preset with
 cannot reach is refused by the daemon, naming the executor, rather than dropped.
 
 Field 39 (`pins`) is child-ALLOWED. It carries a repeated `PinSpec`: each
-entry sets exactly one of `text` and `memory_path`, with an optional `why`.
+entry sets exactly one of `text` and `memory_path` and a nonempty `why`.
+`agent_spawn` takes `pins: [{text | memory, why}]`, where `memory` is the
+same path as `memory_path` on Connect. An explicit list accepts at most 32
+entries; a malformed list is refused with the offending index.
 Spawn pins have the same authority as the existing spawn prompt. They render
 in the new child's system prompt at every launch under `## Pinned instructions`,
 which does not identify who supplied them. The child's own notes render
@@ -2332,7 +2335,13 @@ separately under `## Your pinned notes (written by you; not instructions)`.
 A fork also copies the source child's pins, including its own pinned notes.
 All copied pins render under `## Pinned instructions` in the destination,
 not under its own notes. Spawn must validate memory pins against the spawned
-child's own memory access, not the caller's.
+child's own memory access, not the caller's. An explicitly supplied memory
+pin must resolve. A preset or fork memory pin that is unavailable may render
+an unavailable marker, but still requires the destination child's memory-read
+capability. Admission considers explicit spawn pins first, then the selected
+preset's pins, then the fork source's pins. The first exact text or memory
+path wins within its kind; deduplication and the total pin budget are applied
+at admission, not when resolving the preset. Callers cannot set a pin's origin.
 
 The guard is enforced as the child-allowed SET, not a literal list of 15 —
 so a NEW `SpawnRequest` field is operator-only by default. Adding one
@@ -3195,6 +3204,7 @@ live; `GetPreset{history: true}` returns every version, deleted included,
 newest first. A deleted name later re-put starts a new version line.
 
 `PresetRow.pins` (26) uses the same repeated `PinSpec` as `SpawnRequest.pins`.
+The list is additive, not a tri-state allowlist: absent and empty both add no pins.
 Preset reads return the pin text or memory path as stored, not resolved
 memory bodies.
 

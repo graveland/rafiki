@@ -555,6 +555,8 @@ the question for every kind in one vocabulary:
 | `--no-local-executor` | — | Do not offer this machine as a workspace at all |
 | `--notify <all\|result>` | — | Spawn with `SpawnRequest.notify` (field 34, child-allowed): `all` (the default) wakes the spawner on every settle and heartbeat; `result` wakes it only for a recorded result, a question the child asked or revised since its last settle, a turn error, the child's own budget cap, or exit/failure. Any other value is `InvalidArgument`. Fixed at spawn, not inherited, not a preset field |
 | `--skip-derived-index` | — | Spawn with `SpawnRequest.skip_derived_index` (field 30, child-allowed) true: the recall indexer then does not embed or summarise this child's conversations or any descendant's, while windows and keyword (BM25) search still work. OR-inherited down the subtree at spawn and never clearable beneath a parent that set it; a resumed child keeps its stored value |
+| `--pin WHY=TEXT` | — | Add a verbatim standing instruction (repeatable) |
+| `--pin-memory WHY=PATH` | — | Add a memory-backed standing instruction (repeatable) |
 | `--workspace-tools <rafiki\|native>` | — | claude only: `SpawnRequest.workspace_tools` (field 36, child-allowed). `rafiki` disallows Claude Code's built-in file and shell tools and has the MCP face serve rafiki's executor-routed ones in their place; `native` keeps the built-ins. **Left off is the daemon's default: rafiki mode wherever that daemon can serve it (executor pool plus a proxied claude), the built-ins where it cannot** — so the same command can land either way on two machines, and `-J`/`GetChild` reports what was resolved. Both names are pins and are never re-made; an explicit `rafiki` this daemon cannot honour is refused rather than downgraded. Resolved once at spawn and refused for any other kind — see "Workspace tools mode" below |
 
 Tab-completion: `--executor` and `--executors` (per list element, plus `all`) complete machine names (ids for unlabeled
@@ -630,6 +632,23 @@ is dispatched:
 rafiki preset put default:implementer -f seat.json --workspace-tools rafiki
 rafiki preset get default:implementer      # shows a workspace_tools row when set
 ```
+
+`rafiki create` and `rafiki preset put` both accept repeatable pin flags:
+
+```sh
+rafiki create --pin 'Regression coverage=Run the focused tests.' \
+  --pin-memory 'Team rules=projects.example.rules'
+rafiki preset put default:implementer -f seat.json \
+  --pin 'Regression coverage=Run the focused tests.'
+```
+
+Each value splits at the first `=`; both parts are required. Pin flags keep
+command-line order, including when the two flags are interleaved. With
+`preset put`, flags append to any JSON `pins` array (entries use `text` or
+`memory_path`, plus `why`). Omit `-f` to make a preset from pin flags alone.
+Spawn pins precede preset pins, which precede fork-source pins; at admission,
+the first exact text or memory path wins. The worker needs memory-read access
+for any memory pin, and a path explicitly passed to `create` must resolve.
 
 `--workspace-tools` on `preset put` overrides the file's own `workspace_tools`
 key without rewriting the file, and on a preset `native` is a real pin (the

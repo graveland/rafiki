@@ -8,9 +8,17 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/presets"
+	"go.graveland.dev/rafiki/pkg/presetsdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -687,4 +695,65 @@ func TestApplyPresetKindOverrideCarriesOnlyWhatTheTargetHonours(t *testing.T) {
 	// A script is never overridable, in either direction.
 	_, _, err = c.applyPreset(ctx, protocol.SpawnRequest{Preset: "claude:coordinator", Kind: protocol.KindScript, PresetKindOverride: true}, "owner-1")
 	wantInvalidArgs(t, err)
+}
+
+func TestApplyPresetKeepsTrustedPinGroups(t *testing.T) {
+	c := assert.NewAborting(t)
+	inherited := []protocol.PinSpec{{MemoryPath: "user.missing", Why: "preset reason"}, {Text: "preset only", Why: "also keep"}}
+	ctl := &Controller{presetStore: newFakePresetStore("owner-1", presets.Record{Name: "seat", Kind: presets.KindFundi, Pins: inherited})}
+	direct := []protocol.PinSpec{{MemoryPath: "user.missing", Why: "caller reason"}, {Text: "caller only", Why: "also keep"}}
+	spec := tools.SpawnSpec{Preset: "seat", Pins: direct}
+	for _, req := range []protocol.SpawnRequest{
+		agentSpawnRequest(presets.KindFundi, "/work", "c_self", spec),
+		userSpawnRequest(presets.KindFundi, spec),
+		buildProtocolSpawnRequest(connectapi.SpawnParams{Preset: "seat", ParentChildID: "c_self", Pins: direct}),
+	} {
+		got, rec, err := ctl.applyPreset(t.Context(), req, "owner-1")
+		c.NoError(err)
+		c.NotNil(rec)
+		c.EqDeep(direct, got.Pins, "only explicit pins may be in req.Pins; no deduplication")
+		c.EqDeep(inherited, rec.Pins, "preset group must come from store and preserve duplicates across groups")
+	}
+	var wire rafikiv1.SpawnRequest
+	c.Error(protojson.Unmarshal([]byte(`{"cwd":"/work","pins":[{"memoryPath":"user.missing","why":"explicit","origin":"preset"}]}`), &wire),
+		"a child cannot supply a pin origin on Connect")
+}
+
+func TestPersistedPutGetPresetPinsRoundTrip(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := openTestPool(t)
+	ctl := &Controller{presetStore: presetsdb.NewPostgresStore(pool)}
+	srv := connectapi.NewServer(nil)
+	srv.SetPresetManager(connectPresets{c: ctl})
+	row := &rafikiv1.PresetRow{Name: fmt.Sprintf("wave-two-pin-roundtrip-%d", time.Now().UnixNano()), Kind: presets.KindFundi, Pins: []*rafikiv1.PinSpec{
+		{Text: "verbatim, = value\n", Why: "first"}, {MemoryPath: "user.not-required-to-exist", Why: "second"},
+	}}
+	put, err := srv.PutPreset(t.Context(), connect.NewRequest(&rafikiv1.PutPresetRequest{Preset: row}))
+	c.NoError(err)
+	version := put.Msg.GetPreset().GetVersion()
+	t.Cleanup(func() {
+		_, err := pool.Exec(context.Background(), "DELETE FROM conversations.presets WHERE id = $1", version)
+		assert.NewCollecting(t).NoError(err)
+	})
+	got, err := srv.GetPreset(t.Context(), connect.NewRequest(&rafikiv1.GetPresetRequest{Name: row.GetName()}))
+	c.NoError(err)
+	c.Len(got.Msg.GetRows(), 1)
+	c.Eq(version, got.Msg.GetRows()[0].GetVersion())
+	for _, result := range []*rafikiv1.PresetRow{put.Msg.GetPreset(), got.Msg.GetRows()[0]} {
+		c.Len(result.GetPins(), len(row.GetPins()))
+		for i, pin := range result.GetPins() {
+			c.True(proto.Equal(row.Pins[i], pin), "pin %d must be returned exactly as stored", i)
+		}
+	}
+}
+
+func TestPutPresetPinsRefusesSecret(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctl := scrubOwnerController(t)
+	ctl.presetStore = newFakePresetStore("u1")
+	_, err := ctl.putPreset(t.Context(), "u1", "", presets.Spec{Name: "seat", Pins: []protocol.PinSpec{{Text: scrubSecret, Why: "reason"}}})
+	c.ErrorIs(err, errPresetInvalid)
+	c.NotStrContains(err.Error(), scrubSecret)
+	_, err = ctl.presetStore.Get(t.Context(), "u1", "seat")
+	c.ErrorIs(err, presets.ErrNotFound)
 }

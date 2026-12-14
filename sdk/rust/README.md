@@ -199,8 +199,9 @@ widen it.
 
 Set `SpawnRequest.pins` to supply pinned instructions rendered into the
 child's system prompt at each launch. Each `pb::PinSpec` sets exactly one of
-`text` or `memory_path`, and may include `why`. The new child must be allowed
-to read the named memory. `PresetRow.pins` takes the same list.
+`text` or `memory_path` and a nonempty `why`. The new child must be allowed
+to read the named memory, and explicit paths must resolve. `PresetRow.pins`
+takes the same list.
 
 ```rust
 let child = client.spawn(&pb::SpawnRequest {
@@ -213,6 +214,7 @@ let child = client.spawn(&pb::SpawnRequest {
         },
         pb::PinSpec {
             memory_path: "projects.example.rules".into(),
+            why: "Team rules".into(),
             ..Default::default()
         },
     ],

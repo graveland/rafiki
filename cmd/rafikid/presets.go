@@ -265,6 +265,9 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 		req.NoContextFiles = req.NoContextFiles || (rec.ContextFiles != nil && !*rec.ContextFiles)
 	}
 
+	// Leave req.Pins untouched: those specs are all caller-supplied. The
+	// trusted, owner-scoped rec.Pins stays separate until ordered admission,
+	// where a missing preset memory and a missing caller memory differ.
 	// req.Preset stays set: harmless, nothing downstream reads it.
 	if override {
 		// The returned record feeds routing resolution and the spawn's labels.
@@ -372,6 +375,13 @@ func (c *Controller) putPreset(ctx context.Context, ownerUserID, childID string,
 		for _, name := range rec.Tools {
 			if !known[name] {
 				return presets.Record{}, fmt.Errorf("%w: unknown tool %q", errPresetInvalid, name)
+			}
+		}
+	}
+	for i, pin := range rec.Pins {
+		for _, text := range []string{pin.Text, pin.MemoryPath, pin.Why} {
+			if err := c.refuseSecretInput(ownerUserID, text); err != nil {
+				return presets.Record{}, fmt.Errorf("%w: pins[%d]: %w", errPresetInvalid, i, err)
 			}
 		}
 	}

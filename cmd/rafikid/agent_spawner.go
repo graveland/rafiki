@@ -639,6 +639,7 @@ func spawnKind(spec tools.SpawnSpec) string {
 // through verbatim: the controller validates both (a script kind requires a
 // spec; the rafiki/ prefix and the owner key are reserved on labels).
 func applySpawnSpecShaping(req *protocol.SpawnRequest, spec tools.SpawnSpec) {
+	req.Pins = spec.Pins
 	req.Preset = spec.Preset
 	req.Thinking = spec.Thinking
 	req.AppendSystemPrompt = spec.AppendSystemPrompt

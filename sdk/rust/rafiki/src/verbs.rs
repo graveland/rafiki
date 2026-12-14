@@ -264,8 +264,9 @@ impl Client {
     ///
     /// Set `req.pins` to a list of [`pb::PinSpec`] values to pass pinned
     /// instructions to the child. Each sets exactly one of `text` and
-    /// `memory_path`, with an optional `why`. The new child must be allowed
-    /// to read any named memory. Pins render at each launch; a fork also
+    /// `memory_path` and a nonempty `why`. Supply at most 32 entries. The new
+    /// child must be allowed to read any named memory, and explicit paths
+    /// must resolve. Pins render at each launch; a fork also
     /// copies its source's pins.
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await

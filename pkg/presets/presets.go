@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,6 +48,8 @@ type Record struct {
 	Tools       []string          // TRI-STATE: nil = kind default (all), non-nil empty = none
 	Skills      []string          // TRI-STATE, same rule
 	MCPServers  []string          // TRI-STATE, same rule
+	// Pins are unresolved and additive at spawn; nil and empty are equivalent.
+	Pins []protocol.PinSpec
 	// Secrets is the preset's secret set as patterns ("all", names, globs).
 	// TRI-STATE, same rule as the allowlists: nil = the preset does not set
 	// it, so a spawn inherits its spawner's set; non-nil empty = none;
@@ -73,25 +76,26 @@ type Record struct {
 // put -f` file and the preset_put tool's input. Pointer-to-slice keeps the
 // tri-state: absent/null = unset, [] = none.
 type Spec struct {
-	Name               string            `json:"name,omitempty"`
-	Description        string            `json:"description,omitempty"`
-	Kind               string            `json:"kind,omitempty"`
-	Provider           string            `json:"provider,omitempty"`
-	Model              string            `json:"model,omitempty"`
-	Thinking           string            `json:"thinking,omitempty"`
-	Executor           string            `json:"executor,omitempty"`
-	Labels             map[string]string `json:"labels,omitempty"`
-	Tools              *[]string         `json:"tools,omitempty"`
-	Skills             *[]string         `json:"skills,omitempty"`
-	MCPServers         *[]string         `json:"mcp_servers,omitempty"`
-	Secrets            *[]string         `json:"secrets,omitempty"`
-	ContextFiles       *bool             `json:"context_files,omitempty"`
-	SystemPrompt       string            `json:"system_prompt,omitempty"`
-	AppendSystemPrompt string            `json:"append_system_prompt,omitempty"`
-	MaxCost            *float64          `json:"max_cost,omitempty"`
-	MaxDepth           *int              `json:"max_depth,omitempty"`
-	MaxChildren        *int              `json:"max_children,omitempty"`
-	WorkspaceTools     *string           `json:"workspace_tools,omitempty"`
+	Name               string             `json:"name,omitempty"`
+	Description        string             `json:"description,omitempty"`
+	Kind               string             `json:"kind,omitempty"`
+	Provider           string             `json:"provider,omitempty"`
+	Model              string             `json:"model,omitempty"`
+	Thinking           string             `json:"thinking,omitempty"`
+	Executor           string             `json:"executor,omitempty"`
+	Labels             map[string]string  `json:"labels,omitempty"`
+	Tools              *[]string          `json:"tools,omitempty"`
+	Skills             *[]string          `json:"skills,omitempty"`
+	MCPServers         *[]string          `json:"mcp_servers,omitempty"`
+	Pins               []protocol.PinSpec `json:"pins,omitempty"`
+	Secrets            *[]string          `json:"secrets,omitempty"`
+	ContextFiles       *bool              `json:"context_files,omitempty"`
+	SystemPrompt       string             `json:"system_prompt,omitempty"`
+	AppendSystemPrompt string             `json:"append_system_prompt,omitempty"`
+	MaxCost            *float64           `json:"max_cost,omitempty"`
+	MaxDepth           *int               `json:"max_depth,omitempty"`
+	MaxChildren        *int               `json:"max_children,omitempty"`
+	WorkspaceTools     *string            `json:"workspace_tools,omitempty"`
 }
 
 // ParseSpec decodes one JSON object with DisallowUnknownFields and rejects
@@ -138,6 +142,7 @@ func (s Spec) Record() Record {
 		Tools:              specSlice(s.Tools),
 		Skills:             specSlice(s.Skills),
 		MCPServers:         specSlice(s.MCPServers),
+		Pins:               slices.Clone(s.Pins),
 		Secrets:            specSlice(s.Secrets),
 	}
 	if r.Kind == "" {
@@ -188,6 +193,7 @@ func SpecOf(r Record) Spec {
 		Tools:              recordSlice(r.Tools),
 		Skills:             recordSlice(r.Skills),
 		MCPServers:         recordSlice(r.MCPServers),
+		Pins:               slices.Clone(r.Pins),
 		Secrets:            recordSlice(r.Secrets),
 	}
 	if len(r.Labels) > 0 {
@@ -335,6 +341,9 @@ func Validate(r Record) error {
 	}
 	if r.MaxChildren != nil && *r.MaxChildren < 0 {
 		return fmt.Errorf("field %q must be >= 0, got %d", "max_children", *r.MaxChildren)
+	}
+	if err := ValidatePinSpecs(r.Pins); err != nil {
+		return err
 	}
 	for _, pattern := range r.Secrets {
 		if err := secrets.ValidPattern(pattern); err != nil {

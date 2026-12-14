@@ -244,3 +244,19 @@ func TestPresetParseSpecRejectsUnknownField(t *testing.T) {
 	_, err := ParseSpec([]byte(`{"name":"a","tool":["x"]}`))
 	assert.NewAborting(t).Error(err, "ParseSpec with unknown field \"tool\" = nil error, want DisallowUnknownFields rejection")
 }
+
+func TestPresetJSONPinsRoundTripAndValidation(t *testing.T) {
+	c := assert.NewAborting(t)
+	spec, err := ParseSpec([]byte(`{"name":"seat","pins":[{"text":"word","why":"first"},{"memory_path":"user.rules","why":"second"}]}`))
+	c.NoError(err)
+	want := []protocol.PinSpec{{Text: "word", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}}
+	row := spec.Record()
+	c.NoError(Validate(row))
+	c.EqDeep(want, row.Pins)
+	c.EqDeep(want, SpecOf(row).Pins)
+	row.Pins[1].Why = ""
+	c.StrContains(Validate(row).Error(), "pins[1]")
+	c.EqDeep(want, spec.Pins, "Record pins must be detached")
+	_, err = ParseSpec([]byte(`{"pins":[{"memory_path":"user.rules","why":"reason","origin":"preset"}]}`))
+	c.Error(err, "origin is not part of the preset document")
+}

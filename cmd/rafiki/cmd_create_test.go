@@ -1940,3 +1940,33 @@ func TestExecutorsCompletionKeepsTheCommaHead(t *testing.T) {
 	got, _ = fn(cmd, nil, "al")
 	c.EqDeep([]string{"all"}, got, "a bare element completes without a head")
 }
+
+func TestCreatePinFlags(t *testing.T) {
+	c := assert.NewAborting(t)
+	isolateProfiles(t)
+	cmd := newTestCreateCmd()
+	c.NoError(cmd.ParseFlags([]string{"--pin", "first= keep, = all ", "--pin-memory", "second=user.rules", "--pin", "third=next"}))
+	req, err := buildSpawnRequest(cmd, nil)
+	c.NoError(err)
+	want := []protocol.PinSpec{{Text: " keep, = all ", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}, {Text: "next", Why: "third"}}
+	c.EqDeep(want, req.Pins)
+	c.EqDeep(want, presets.PinsFromProto(connectSpawnRequest(req).GetPins()))
+	for _, pair := range [][]string{{"--pin", "missing-separator"}, {"--pin", "=text"}, {"--pin-memory", "reason="}} {
+		cmd := newTestCreateCmd()
+		c.NoError(cmd.ParseFlags(pair))
+		_, err := buildSpawnRequest(cmd, nil)
+		c.Error(err)
+		c.StrContains(err.Error(), pair[0])
+	}
+}
+
+func TestCreateAndPresetPutSharePinFlagSyntax(t *testing.T) {
+	c := assert.NewAborting(t)
+	cmd := newPresetPutCmd()
+	c.NoError(cmd.ParseFlags([]string{"--pin-memory", "second=user.rules", "--pin", "third=x=y"}))
+	pins, err := parsePinFlags(cmd)
+	c.NoError(err)
+	req, err := presetPutRequest("seat", []byte(`{"pins":[{"text":"from file","why":"first"}]}`), nil, pins...)
+	c.NoError(err)
+	c.EqDeep([]protocol.PinSpec{{Text: "from file", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}, {Text: "x=y", Why: "third"}}, presets.FromProto(req.GetPreset()).Pins)
+}

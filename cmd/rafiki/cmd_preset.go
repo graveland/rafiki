@@ -240,28 +240,32 @@ func emitPresetHistory(w io.Writer, rows []*rafikiv1.PresetRow, mode outputMode,
 func newPresetPutCmd() *cobra.Command {
 	var file string
 	cmd := &cobra.Command{
-		Use:   "put <name> -f FILE",
-		Short: "Save a new version of a preset from a file or stdin",
+		Use:   "put <name> [-f FILE] [--pin WHY=TEXT] [--pin-memory WHY=PATH]",
+		Short: "Save a new version of a preset from a file, stdin or pin flags",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			name := args[0]
-			if file == "" {
-				return fmt.Errorf("-f is required (-f - reads stdin)")
+			pins, err := parsePinFlags(cmd)
+			if err != nil {
+				return err
+			}
+			if file == "" && len(pins) == 0 {
+				return fmt.Errorf("-f is required unless pin flags are supplied (-f - reads stdin)")
 			}
 			workspaceTools, err := presetPutWorkspaceToolsFlag(cmd)
 			if err != nil {
 				return err
 			}
-			var data []byte
+			data := []byte(`{}`)
 			if file == "-" {
 				data, err = io.ReadAll(os.Stdin)
-			} else {
+			} else if file != "" {
 				data, err = os.ReadFile(file)
 			}
 			if err != nil {
 				return err
 			}
-			req, err := presetPutRequest(name, data, workspaceTools)
+			req, err := presetPutRequest(name, data, workspaceTools, pins...)
 			if err != nil {
 				return err
 			}
@@ -277,6 +281,7 @@ func newPresetPutCmd() *cobra.Command {
 			return nil
 		},
 	}
+	addPinFlags(cmd)
 	cmd.Flags().StringVarP(&file, "file", "f", "", "path to the preset JSON (-f - reads stdin)")
 	cmd.Flags().String("workspace-tools", "",
 		"claude only: pin the child's workspace tools — native (Claude Code's built-in file and shell tools) or rafiki (rafiki's executor-routed ones, which needs the executor pool)")
@@ -311,7 +316,7 @@ func presetPutWorkspaceToolsFlag(cmd *cobra.Command) (*string, error) {
 // workspaceTools, when non-nil, overrides the file's workspace_tools: the flag
 // is a declaration made on the command line, and the file it edits may be a
 // shared or generated one the caller does not want to rewrite.
-func presetPutRequest(name string, data []byte, workspaceTools *string) (*rafikiv1.PutPresetRequest, error) {
+func presetPutRequest(name string, data []byte, workspaceTools *string, pins ...protocol.PinSpec) (*rafikiv1.PutPresetRequest, error) {
 	spec, err := presets.ParseSpec(data)
 	if err != nil {
 		return nil, err
@@ -322,6 +327,10 @@ func presetPutRequest(name string, data []byte, workspaceTools *string) (*rafiki
 	spec.Name = name
 	if workspaceTools != nil {
 		spec.WorkspaceTools = workspaceTools
+	}
+	spec.Pins = append(spec.Pins, pins...)
+	if err := presets.ValidatePinSpecs(spec.Pins); err != nil {
+		return nil, err
 	}
 	rec := spec.Record()
 	return &rafikiv1.PutPresetRequest{Preset: presets.ToProto(rec)}, nil

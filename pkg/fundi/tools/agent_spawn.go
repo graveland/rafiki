@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"go.graveland.dev/rafiki/pkg/prefill"
+	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -131,6 +132,13 @@ func (AgentSpawnBlueprint) InputSchema() Schema {
 				Description: "Narrow the preset: a subset of what it allows, or [] for none. Cannot widen it."},
 			{Name: "context_files", Type: "boolean",
 				Description: "false to skip CLAUDE.md/AGENTS.md context files. Cannot re-enable them if the preset disables them."},
+			{Name: "pins", Type: "array",
+				Description: "Standing rules for the worker, rendered into its system prompt at every launch so they survive its compactions; text or a memory path the worker can read.",
+				Items: &Schema{Type: "object", Properties: []SchemaProperty{
+					{Name: "text", Type: "string", Description: "Verbatim text; exclusive with memory."},
+					{Name: "memory", Type: "string", Description: "Memory path; exclusive with text."},
+					{Name: "why", Type: "string", Description: "Why this pin should persist."},
+				}, Required: []string{"why"}}},
 			{Name: "prefill", Type: "array", Items: &Schema{Type: "string"},
 				Description: "Files the agent starts having already read, one entry each: a path resolved against " +
 					"the SPAWNED agent's cwd (not yours; use an absolute path for files outside that cwd), " +
@@ -210,30 +218,35 @@ type agentSpawnTool struct {
 
 func (t *agentSpawnTool) Execute(ctx context.Context, input ToolInput) (ToolResult, error) {
 	var params struct {
-		Prompt             string             `json:"prompt"`
-		Name               string             `json:"name,omitempty"`
-		Model              string             `json:"model,omitempty"`
-		Cwd                string             `json:"cwd,omitempty"`
-		Task               string             `json:"task,omitempty"`
-		Kind               string             `json:"kind,omitempty"`
-		MaxDepth           *int               `json:"max_depth,omitempty"`
-		MaxCost            *float64           `json:"max_cost,omitempty"`
-		MaxChildren        *int               `json:"max_children,omitempty"`
-		Executor           string             `json:"executor,omitempty"`
-		Workspace          string             `json:"workspace,omitempty"`
-		Preset             string             `json:"preset,omitempty"`
-		Thinking           string             `json:"thinking,omitempty"`
-		AppendSystemPrompt string             `json:"append_system_prompt,omitempty"`
-		Tools              *[]string          `json:"tools,omitempty"`
-		Skills             *[]string          `json:"skills,omitempty"`
-		MCPServers         *[]string          `json:"mcp_servers,omitempty"`
-		ContextFiles       *bool              `json:"context_files,omitempty"`
-		Prefill            []string           `json:"prefill,omitempty"`
-		ForkFrom           *forkFromParam     `json:"fork_from,omitempty"`
-		FromTag            string             `json:"from_tag,omitempty"`
-		Sandbox            *spawnSandboxParam `json:"sandbox,omitempty"`
-		Notify             string             `json:"notify,omitempty"`
-		Executors          []string           `json:"executors,omitempty"`
+		Prompt             string    `json:"prompt"`
+		Name               string    `json:"name,omitempty"`
+		Model              string    `json:"model,omitempty"`
+		Cwd                string    `json:"cwd,omitempty"`
+		Task               string    `json:"task,omitempty"`
+		Kind               string    `json:"kind,omitempty"`
+		MaxDepth           *int      `json:"max_depth,omitempty"`
+		MaxCost            *float64  `json:"max_cost,omitempty"`
+		MaxChildren        *int      `json:"max_children,omitempty"`
+		Executor           string    `json:"executor,omitempty"`
+		Workspace          string    `json:"workspace,omitempty"`
+		Preset             string    `json:"preset,omitempty"`
+		Thinking           string    `json:"thinking,omitempty"`
+		AppendSystemPrompt string    `json:"append_system_prompt,omitempty"`
+		Tools              *[]string `json:"tools,omitempty"`
+		Skills             *[]string `json:"skills,omitempty"`
+		MCPServers         *[]string `json:"mcp_servers,omitempty"`
+		ContextFiles       *bool     `json:"context_files,omitempty"`
+		Pins               []struct {
+			Text   string `json:"text"`
+			Memory string `json:"memory"`
+			Why    string `json:"why"`
+		} `json:"pins,omitempty"`
+		Prefill   []string           `json:"prefill,omitempty"`
+		ForkFrom  *forkFromParam     `json:"fork_from,omitempty"`
+		FromTag   string             `json:"from_tag,omitempty"`
+		Sandbox   *spawnSandboxParam `json:"sandbox,omitempty"`
+		Notify    string             `json:"notify,omitempty"`
+		Executors []string           `json:"executors,omitempty"`
 	}
 	if err := input.Unmarshal(&params); err != nil {
 		return ToolResult{}, fmt.Errorf("agent_spawn: invalid input: %w", err)
@@ -290,6 +303,14 @@ func (t *agentSpawnTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		return ToolResult{}, fmt.Errorf("agent_spawn: %w", err)
 	}
 
+	var pins []protocol.PinSpec
+	for _, p := range params.Pins {
+		pins = append(pins, protocol.PinSpec{Text: p.Text, MemoryPath: p.Memory, Why: p.Why})
+	}
+	if err := presets.ValidatePinSpecs(pins); err != nil {
+		return ToolResult{}, fmt.Errorf("agent_spawn: %w", err)
+	}
+
 	// SpawnSpec carries no parent. The implementation supplies the caller's
 	// own id, which it closed over at construction.
 	info, err := t.agents.Spawn(ctx, SpawnSpec{
@@ -314,6 +335,7 @@ func (t *agentSpawnTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		MCPServers:         params.MCPServers,
 		ContextFiles:       params.ContextFiles,
 		Prefill:            prefillReads,
+		Pins:               pins,
 		ForkFrom:           forkFrom,
 		FromTag:            params.FromTag,
 		Sandbox:            sandbox,

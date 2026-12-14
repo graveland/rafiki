@@ -43,6 +43,7 @@ const selectCols = `id,
 	mcp_servers,
 	secrets,
 	context_files,
+	pins,
 	COALESCE(system_prompt, ''),
 	COALESCE(append_system_prompt, ''),
 	max_cost,
@@ -61,7 +62,7 @@ func scanRecord(row pgx.Row) (presets.Record, error) {
 	err := row.Scan(&r.ID, &r.OwnerUserID, &r.Name, &r.Description, &r.Kind,
 		&r.Provider, &r.Model, &r.Thinking, &r.Executor,
 		&r.Labels, &r.Tools, &r.Skills, &r.MCPServers, &r.Secrets,
-		&r.ContextFiles, &r.SystemPrompt, &r.AppendSystemPrompt,
+		&r.ContextFiles, &r.Pins, &r.SystemPrompt, &r.AppendSystemPrompt,
 		&r.MaxCost, &r.MaxDepth, &r.MaxChildren,
 		&r.WrittenByChild, &r.WorkspaceTools, &r.DeletedAt, &r.CreatedAt)
 	if err == nil && r.Labels == nil {
@@ -103,17 +104,17 @@ func (s *pgStore) Put(ctx context.Context, ownerUserID string, r presets.Record)
 			owner_user_id, name, description, kind, provider, model, thinking,
 			executor, labels, tools, skills, mcp_servers, secrets, context_files,
 			system_prompt, append_system_prompt, max_cost, max_depth, max_children,
-			written_by_child, workspace_tools)
+			written_by_child, workspace_tools, pins)
 		 VALUES ($1, $2, $3, $4, NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
 			NULLIF($8, ''), $9, $10, $11, $12, $13, $14,
 			NULLIF($15, ''), NULLIF($16, ''), $17, $18, $19,
-			NULLIF($20, ''), NULLIF($21, ''))
+			NULLIF($20, ''), NULLIF($21, ''), $22)
 		 RETURNING `+selectCols,
 		ownerArg(ownerUserID), r.Name, r.Description, r.Kind,
 		r.Provider, r.Model, r.Thinking, r.Executor, labels,
 		r.Tools, r.Skills, r.MCPServers, r.Secrets, r.ContextFiles,
 		r.SystemPrompt, r.AppendSystemPrompt, r.MaxCost, r.MaxDepth, r.MaxChildren,
-		r.WrittenByChild, workspaceTools))
+		r.WrittenByChild, workspaceTools, r.Pins))
 	if err != nil {
 		return presets.Record{}, fmt.Errorf("put preset: %w", err)
 	}

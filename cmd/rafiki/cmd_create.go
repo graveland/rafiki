@@ -159,6 +159,7 @@ Set these defaults on a profile, not an environment variable: see
 
 // addSpawnFlags registers the shared spawn-related flags on cmd.
 func addSpawnFlags(cmd *cobra.Command) {
+	addPinFlags(cmd)
 	cmd.Flags().String("cwd", "", "Working directory, must be absolute (defaults to current directory)")
 	cmd.Flags().String("kind", "", "Agent kind: fundi (default; native fundi runtime, needs a provider-qualified --model) or claude (Claude Code); also settable via a profile's `kind` field")
 	cmd.Flags().String("config-dir", "", "CLAUDE_CONFIG_DIR for --kind claude ONLY; ignored by --kind fundi")
@@ -431,6 +432,53 @@ func resolveSecrets(flagSet *[]string, presetSet *[]string, profileSet []string,
 	return nil
 }
 
+// Both repeatable flags share one accumulator so interleaved text and memory
+// flags preserve order. Parsing is deferred to avoid pflag echoing pin bodies
+// in flag-value errors.
+func addPinFlags(cmd *cobra.Command) {
+	var values []pinFlagValue
+	cmd.Flags().Var(&pinFlag{values: &values}, "pin", "pinned instruction as WHY=TEXT (repeatable)")
+	cmd.Flags().Var(&pinFlag{values: &values, memory: true}, "pin-memory", "pinned memory as WHY=PATH (repeatable)")
+}
+
+type pinFlagValue struct {
+	raw    string
+	memory bool
+}
+
+type pinFlag struct {
+	values *[]pinFlagValue
+	memory bool
+}
+
+func (*pinFlag) String() string { return "" }
+func (*pinFlag) Type() string   { return "string" }
+func (f *pinFlag) Set(raw string) error {
+	*f.values = append(*f.values, pinFlagValue{raw: raw, memory: f.memory})
+	return nil
+}
+
+func parsePinFlags(cmd *cobra.Command) ([]protocol.PinSpec, error) {
+	var specs []protocol.PinSpec
+	for i, value := range *cmd.Flags().Lookup("pin").Value.(*pinFlag).values {
+		why, body, ok := strings.Cut(value.raw, "=")
+		flag, form := "--pin", "WHY=TEXT"
+		spec := protocol.PinSpec{Why: why, Text: body}
+		if value.memory {
+			flag, form = "--pin-memory", "WHY=PATH"
+			spec.Text, spec.MemoryPath = "", body
+		}
+		if !ok || strings.TrimSpace(why) == "" || body == "" {
+			return nil, fmt.Errorf("pins[%d]: %s requires %s with both parts nonempty", i, flag, form)
+		}
+		specs = append(specs, spec)
+	}
+	if err := presets.ValidatePinSpecs(specs); err != nil {
+		return nil, err
+	}
+	return specs, nil
+}
+
 // parseSecretsFlag reads --secrets. A nil result means the flag was not given,
 // so the chain moves on; a non-nil result is the set to send, and an explicit
 // `none` is a non-nil empty set.
@@ -654,7 +702,12 @@ func buildSpawnRequest(cmd *cobra.Command, args []string) (protocol.SpawnRequest
 
 	parent, _ := cmd.Flags().GetString("parent")
 
+	pins, err := parsePinFlags(cmd)
+	if err != nil {
+		return protocol.SpawnRequest{}, err
+	}
 	req := protocol.SpawnRequest{
+		Pins:               pins,
 		Name:               name,
 		Cwd:                cwd,
 		Kind:               kind,
@@ -769,6 +822,7 @@ func buildSpawnRequest(cmd *cobra.Command, args []string) (protocol.SpawnRequest
 // convert one meaning into the other.
 func connectSpawnRequest(req protocol.SpawnRequest) *rafikiv1.SpawnRequest {
 	out := &rafikiv1.SpawnRequest{
+		Pins:               presets.PinsToProto(req.Pins),
 		Cwd:                req.Cwd,
 		Name:               req.Name,
 		Model:              req.Model,

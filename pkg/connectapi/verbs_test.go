@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
@@ -173,7 +174,7 @@ func TestSpawnRequestFieldsAreClassified(t *testing.T) {
 	t.Run("pins admitted from child", func(t *testing.T) {
 		c := assert.NewAborting(t)
 		s := childScopedServer(&fakeLifecycle{})
-		req := &rafikiv1.SpawnRequest{Cwd: "/tmp", Pins: []*rafikiv1.PinSpec{{Text: "Run the focused tests."}}}
+		req := &rafikiv1.SpawnRequest{Cwd: "/tmp", Pins: []*rafikiv1.PinSpec{{Text: "Run the focused tests.", Why: "Regression coverage"}}}
 		_, err := s.Spawn(context.Background(), connect.NewRequest(req))
 		c.NoError(err, "child Spawn with pins refused")
 	})
@@ -575,3 +576,44 @@ func (s subtreeChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []protoc
 }
 
 func (subtreeChildScope) AgentMessage(text string) (string, error) { return text, nil }
+
+func TestSpawnPinsValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		pin   *rafikiv1.PinSpec
+		index int
+	}{
+		{"both", &rafikiv1.PinSpec{Text: "text", MemoryPath: "user.rules", Why: "reason"}, 1},
+		{"neither", &rafikiv1.PinSpec{Why: "reason"}, 1},
+		{"nil", nil, 1},
+		{"missing why", &rafikiv1.PinSpec{Text: "text"}, 1},
+		{"blank why", &rafikiv1.PinSpec{Text: "text", Why: "  "}, 1},
+		{"too many", &rafikiv1.PinSpec{Text: "text", Why: "reason"}, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := &fakeLifecycle{}
+			pins := make([]*rafikiv1.PinSpec, tc.index+1)
+			for i := range tc.index {
+				pins[i] = &rafikiv1.PinSpec{Text: "text", Why: "reason"}
+			}
+			pins[tc.index] = tc.pin
+			_, err := childScopedServer(f).Spawn(t.Context(), connect.NewRequest(&rafikiv1.SpawnRequest{Cwd: "/tmp", Pins: pins}))
+			c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err))
+			c.StrContains(err.Error(), fmt.Sprintf("pins[%d]", tc.index))
+			c.Eq("", f.got.Cwd, "invalid pins reached lifecycle")
+		})
+	}
+}
+
+func TestSpawnPinsRoundTripFromChild(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &fakeLifecycle{}
+	_, err := childScopedServer(f).Spawn(t.Context(), connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd: "/tmp", Pins: []*rafikiv1.PinSpec{
+			{MemoryPath: "user.rules", Why: "first"}, {Text: "keep exact\n", Why: "second"}, {MemoryPath: "user.rules", Why: "third"},
+		},
+	}))
+	c.NoError(err)
+	c.EqDeep([]protocol.PinSpec{{MemoryPath: "user.rules", Why: "first"}, {Text: "keep exact\n", Why: "second"}, {MemoryPath: "user.rules", Why: "third"}}, f.got.Pins)
+}

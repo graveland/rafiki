@@ -16,6 +16,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/imagefit"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
 )
@@ -511,13 +512,15 @@ func (s *Server) Spawn(
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
+	sp := connectapiSpawnParams(req.Msg)
+	if err := presets.ValidatePinSpecs(sp.Pins); err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
 	p := s.lifecycle.Load()
 	if p == nil {
 		return nil, connect.NewError(connect.CodeUnavailable,
 			errors.New("child lifecycle not yet wired"))
 	}
-
-	sp := connectapiSpawnParams(req.Msg)
 	if sc != nil {
 		if sc.ChildID() == "" {
 			// A per-child credential that names no child must not spawn — and
@@ -590,6 +593,7 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		ExecutorSelector:   m.GetExecutorSelector(),
 		Executors:          m.GetExecutors(),
 		Secrets:            stringListPtr(m.GetSecrets()),
+		Pins:               presets.PinsFromProto(m.GetPins()),
 		SkipDerivedIndex:   m.GetSkipDerivedIndex(),
 		Notify:             m.GetNotify(),
 		ExecutorRef:        m.GetExecutorRef(),

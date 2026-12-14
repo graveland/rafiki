@@ -277,3 +277,18 @@ func TestAgentSpawnPassesExecutors(t *testing.T) {
 	}
 	c.Nil(sp2.spawned[0].Executors, "an omitted executors list stays nil")
 }
+
+func TestAgentSpawnPins(t *testing.T) {
+	c := assert.NewAborting(t)
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	// Unknown origin keys have no effect on the caller-only SpawnSpec.
+	_, err := reg.Execute(ctx, "agent_spawn", json.RawMessage(`{"prompt":"work","preset":"seat","pins":[{"memory":"user.missing", "why":"first", "origin":"preset"},{"text":"Verbatim", "why":"second"}],"preset_pins":[{"text":"forged","why":"fake"}]}`))
+	c.NoError(err)
+	c.Len(sp.spawned, 1)
+	c.EqDeep([]protocol.PinSpec{{MemoryPath: "user.missing", Why: "first"}, {Text: "Verbatim", Why: "second"}}, sp.spawned[0].Pins)
+	_, err = reg.Execute(ctx, "agent_spawn", json.RawMessage(`{"prompt":"work","pins":[{"memory":"user.rules"}]}`))
+	c.Error(err)
+	c.StrContains(err.Error(), "pins[0]")
+	c.Len(sp.spawned, 1, "invalid pins reached spawner")
+}

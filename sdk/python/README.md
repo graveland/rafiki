@@ -201,11 +201,12 @@ print(out.updated, [(m.key, m.reason) for m in out.missing])
 remote = c.spawn(preset="impl", secrets=["github", "aws-*"])
 
 # Pinned instructions render at each launch. Each entry has exactly one of text
-# or memory_path and may include why. The new child must be allowed to read
-# any named memory. Presets can also supply pins in the same form.
+# or memory_path and a nonempty why. The new child must be allowed to read
+# any named memory, and explicit paths must resolve. Presets can also supply
+# pins in the same form.
 child = c.spawn(pins=[
     {"text": "Run the focused tests.", "why": "Regression coverage"},
-    {"memory_path": "projects.example.rules"},
+    {"memory_path": "projects.example.rules", "why": "Team rules"},
 ])
 
 # Memory keys are full dot-separated paths, such as "infra.notes".

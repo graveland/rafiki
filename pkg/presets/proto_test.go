@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/protocol"
+
 	"github.com/multigres/testkit/assert"
 )
 
@@ -176,3 +178,11 @@ func assertPtrEqual[T comparable](t *testing.T, name string, want, got *T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestPresetProtoPinsRoundTrip(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, pins := range [][]protocol.PinSpec{nil, {}, {{Text: "keep", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}}} {
+		got := FromProto(ToProto(Record{Pins: pins}))
+		c.True(slices.Equal(pins, got.Pins))
+	}
+}

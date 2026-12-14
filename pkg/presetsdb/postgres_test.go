@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/presets"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/users"
 	"go.graveland.dev/rafiki/pkg/usersdb"
@@ -432,5 +434,19 @@ func TestPresetStoreWorkspaceToolsNull(t *testing.T) {
 		c.Require().NoError(err, "get %s", name)
 		c.Require().NotNil(got.WorkspaceTools, "%s.WorkspaceTools = nil, want %q", name, want)
 		c.Eq(want, *got.WorkspaceTools, "%s.WorkspaceTools", name)
+	}
+}
+
+func TestPresetStorePinsRoundTrip(t *testing.T) {
+	c := assert.NewAborting(t)
+	s, _ := testStore(t)
+	for i, pins := range [][]protocol.PinSpec{nil, {}, {{Text: "keep", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}}} {
+		name := fmt.Sprintf("pin-seat-%d", i)
+		row, err := s.Put(t.Context(), "", presets.Record{Name: name, Kind: presets.KindFundi, Pins: pins})
+		c.NoError(err)
+		c.True(slices.Equal(pins, row.Pins))
+		got, err := s.Get(t.Context(), "", name)
+		c.NoError(err)
+		c.True(slices.Equal(pins, got.Pins))
 	}
 }

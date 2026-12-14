@@ -535,3 +535,9 @@ func TestConnectLifecycleSetBudgetRoutesChange(t *testing.T) {
 	snap, _ = c.st.Get("c_d2")
 	ck.Eq(9, snap.MaxChildren, "c_d2.MaxChildren")
 }
+
+func TestConnectAdapterCarriesSpawnPins(t *testing.T) {
+	c := assert.NewAborting(t)
+	pins := []protocol.PinSpec{{Text: "first", Why: "reason"}, {MemoryPath: "user.rules", Why: "another reason"}}
+	c.EqDeep(pins, buildProtocolSpawnRequest(connectapi.SpawnParams{Pins: pins}).Pins)
+}

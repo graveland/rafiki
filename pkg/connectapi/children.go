@@ -134,6 +134,8 @@ type SpawnParams struct {
 	// from "none" (non-nil empty). Never expanded here: the daemon stores the
 	// patterns and checks them at use.
 	Secrets *[]string
+	// Pins are the caller's own instructions, never inherited pins.
+	Pins []protocol.PinSpec
 	// SkipDerivedIndex: see SpawnRequest.skip_derived_index; child-allowed.
 	SkipDerivedIndex bool
 	// Notify: see SpawnRequest.notify; child-allowed.
