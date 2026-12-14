@@ -42,6 +42,94 @@ func TestPinSnapshotV1Literal(t *testing.T) {
 	c.NoError(err)
 }
 
+func TestPinSnapshotWithheldLiteral(t *testing.T) {
+	const fixture = `{"version":2,"operator":"[pin section withheld: contains a secret value]","agent":"","entries":null,"over_budget":null,"withheld":true}`
+	t.Run("valid_withheld", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		got, err := DecodeSnapshot([]byte(fixture), "child")
+		c.NoError(err)
+		c.EqDeep(Snapshot{Operator: "[pin section withheld: contains a secret value]", Withheld: true}, got)
+	})
+	// Each refusal is otherwise valid when its individual guard is removed.
+	// In particular, [] is non-null even though its length is zero.
+	for _, tc := range []struct{ name, raw string }{
+		{"v1_withheld", `{"version":1,"operator":"[pin section withheld: contains a secret value]","agent":"","entries":null,"over_budget":null,"withheld":true}`},
+		{"v1_explicit_false", `{"version":1,"operator":"","agent":"","entries":null,"over_budget":null,"withheld":false}`},
+		{"v2_withheld_agent", `{"version":2,"operator":"[pin section withheld: contains a secret value]","agent":"unexpected note","entries":null,"over_budget":null,"withheld":true}`},
+		{"v2_withheld_entries", `{"version":2,"operator":"[pin section withheld: contains a secret value]","agent":"","entries":[],"over_budget":null,"withheld":true}`},
+		{"v2_withheld_over_budget", `{"version":2,"operator":"[pin section withheld: contains a secret value]","agent":"","entries":null,"over_budget":[],"withheld":true}`},
+		{"v2_withheld_operator", `{"version":2,"operator":"unexpected marker","agent":"","entries":null,"over_budget":null,"withheld":true}`},
+		{"v2_non_withheld_null_entries", `{"version":2,"operator":"","agent":"","entries":null,"over_budget":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			got, err := DecodeSnapshot([]byte(tc.raw), "child")
+			c.True(errors.Is(err, ErrSnapshot), "got error %v, want ErrSnapshot", err)
+			c.EqDeep(Snapshot{}, got)
+		})
+	}
+}
+
+func TestPinBuildLaunchRefusesMixedChildrenBeforeRedaction(t *testing.T) {
+	c := assert.NewAborting(t)
+	policy := Policy{Check: func(_ context.Context, value string) error {
+		if value == "child-a" || value == "child-b" {
+			return ErrSecret
+		}
+		return nil
+	}}
+	current := []Pin{
+		{ID: "first", ChildID: "child-a", Source: SourceOperator, Kind: KindText, Body: "instruction"},
+		{ID: "second", ChildID: "child-a", Source: SourceAgent, Kind: KindText, Body: "note"},
+	}
+	// The pins are valid for one child, and either child's ID is redacted.
+	for _, childID := range []string{"child-a", "child-b"} {
+		current[0].ChildID, current[1].ChildID = childID, childID
+		launch, err := policy.BuildLaunch(t.Context(), current)
+		c.NoError(err)
+		entries := launch.Snapshot().Entries
+		c.Eq(2, len(entries))
+		c.Eq("", entries[0].Pin.ChildID)
+		c.Eq("", entries[1].Pin.ChildID)
+	}
+	// Real identities still differ even though their projections would match.
+	current[0].ChildID = "child-a"
+	launch, err := policy.BuildLaunch(t.Context(), current)
+	c.True(errors.Is(err, ErrInvalid), "got error %v, want ErrInvalid", err)
+	c.False(launch.Checked())
+	c.EqDeep(Snapshot{}, launch.Snapshot())
+}
+
+func TestPinRecheckWithheldMarker(t *testing.T) {
+	const marker = "[pin section withheld: contains a secret value]"
+	historical := Snapshot{Operator: marker, Withheld: true}
+	outage := errors.New("check backend unavailable")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"safe_marker", nil},
+		{"flagged_marker", ErrSecret},
+		{"checker_outage", outage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			policy := Policy{Check: func(_ context.Context, value string) error {
+				c.Eq(marker, value)
+				return tc.err
+			}}
+			got, err := policy.Recheck(t.Context(), historical)
+			if tc.err == nil {
+				c.NoError(err)
+				c.EqDeep(historical, got)
+				return
+			}
+			c.True(errors.Is(err, tc.err), "got error %v, want %v", err, tc.err)
+			c.EqDeep(Snapshot{}, got)
+		})
+	}
+}
+
 func TestPinHistoricalRecheck(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := t.Context()
