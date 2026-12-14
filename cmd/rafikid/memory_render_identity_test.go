@@ -3,10 +3,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -155,10 +153,7 @@ func TestMemoryRenderMalformedRemote(t *testing.T) {
 	}, recall.PutOpts{})
 	ck.NoError(err)
 
-	var logs bytes.Buffer
-	prior := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	t.Cleanup(func() { slog.SetDefault(prior) })
+	logs := captureLogs(t)
 	assertSafe := func(text string) {
 		t.Helper()
 		for _, marker := range []string{bad, badPath, good, file, local, "private-user", "private-password", "bad-host.invalid", "private-repo", "private-token", "file-secret"} {
@@ -177,7 +172,7 @@ func TestMemoryRenderMalformedRemote(t *testing.T) {
 	client := rafikiv1connect.NewControlClient(epochClient(ts.Client()), ts.URL)
 	preview := func(facts *pb.MemoryProjectFacts, wantProblem bool) {
 		t.Helper()
-		logs.Reset()
+		logStart := len(logs.String())
 		req := connect.NewRequest(&pb.RenderMemoryRequest{Facts: facts})
 		req.Header().Set("Authorization", "Bearer "+proxyUserToken)
 		reply, err := client.RenderMemory(ctx, req)
@@ -185,19 +180,20 @@ func TestMemoryRenderMalformedRemote(t *testing.T) {
 		ck.Eq("remote-policy", reply.Msg.GetProject())
 		ck.Eq(string(recall.RuleLinkedRemote), reply.Msg.GetRule())
 		ck.StrContains(reply.Msg.GetText(), "linked remote instructions")
+		logged := logs.String()[logStart:]
 		if wantProblem {
 			ck.EqDeep([]string{problem}, reply.Msg.GetProblems())
 			ck.StrContains(reply.Msg.GetText(), "## Memory problems\n- "+problem+"\nReport these to the user.")
-			ck.Eq(1, strings.Count(logs.String(), problem))
+			ck.Eq(1, strings.Count(logged, problem))
 		} else {
 			ck.Eq(0, len(reply.Msg.GetProblems()))
 			ck.NotStrContains(reply.Msg.GetText(), "## Memory problems")
-			ck.NotStrContains(logs.String(), problem)
+			ck.NotStrContains(logged, problem)
 		}
 		wire, err := proto.Marshal(reply.Msg)
 		ck.NoError(err)
 		assertSafe(string(wire))
-		assertSafe(logs.String())
+		assertSafe(logged)
 	}
 	valid := &pb.MemoryProjectRemote{Url: good}
 	localFacts := []*pb.MemoryProjectRemote{{Url: file}, {Url: local}, valid}
@@ -228,14 +224,15 @@ func TestMemoryRenderMalformedRemote(t *testing.T) {
 		wireRemotes = append(wireRemotes, &pb.MemoryProjectRemote{Name: r.Name, Url: r.URL})
 	}
 	preview(&pb.MemoryProjectFacts{Cwd: cwd, Remotes: wireRemotes}, true)
-	logs.Reset()
+	logStart := len(logs.String())
 	prompt, err := f.ctrl.spawnMemoryBlock(ctx, protocol.SpawnRequest{Cwd: cwd}, uniqueForkName("remote-prompt"), f.owner, true, true, false, load)
 	ck.NoError(err)
 	ck.StrContains(prompt, "linked remote instructions")
 	// The design exposes the problem in the top-level prompt only. Child
 	// prompts still use the valid match without asking every child to report it.
 	ck.NotStrContains(prompt, "## Memory problems")
-	ck.Eq(1, strings.Count(logs.String(), problem))
+	logged := logs.String()[logStart:]
+	ck.Eq(1, strings.Count(logged, problem))
 	assertSafe(prompt)
-	assertSafe(logs.String())
+	assertSafe(logged)
 }

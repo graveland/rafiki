@@ -2,12 +2,17 @@ package main
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/tasks"
 
 	"github.com/multigres/testkit/assert"
@@ -16,6 +21,90 @@ import (
 // These tests exercise delegation, not alias lookup. A concrete model makes
 // agent bootstrap independent of the external model catalog.
 const grantLedgerModel = "anthropic/claude-sonnet-4-5"
+
+// grantLedgerSpawnFixture owns the real in-process child started by Spawn.
+// Keep its model request in flight so teardown must stop and join the engine,
+// rather than succeeding because a canned turn happened to finish first.
+func grantLedgerSpawnFixture(t *testing.T) (*Controller, func()) {
+	t.Helper()
+	c := selectFixture(t, "env=home", ex("exec-home", map[string]string{"env": "home"}, ""))
+	arrived, cancelled := make(chan struct{}), make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" {
+			t.Errorf("unexpected fixture request: %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		// Read the request so net/http observes the client's disconnect even
+		// while the handler withholds its response.
+		if _, err := io.Copy(io.Discard, r.Body); err != nil {
+			return
+		}
+		if calls.Add(1) != 1 {
+			t.Error("model request retried")
+			http.Error(w, "unexpected retry", http.StatusBadRequest)
+			return
+		}
+		close(arrived)
+		select {
+		case <-r.Context().Done():
+			close(cancelled)
+		case <-release: // backstop so a cleanup regression cannot hang srv.Close
+		}
+	}))
+	t.Cleanup(srv.Close)
+	// No credentials, alternate providers or fallback to a public endpoint.
+	c.providers = &providers.Set{DefaultProvider: "anthropic", Providers: map[string]providers.Provider{
+		"anthropic": {Name: "anthropic", Kind: providers.KindAnthropic, BaseURL: srv.URL},
+	}}
+	base, cancel := context.WithCancel(context.WithoutCancel(t.Context()))
+	c.baseCtx = base
+	t.Cleanup(func() {
+		defer close(release)
+		ids := c.cm.LiveIDs()
+		cancel()
+		ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		for _, id := range ids {
+			ch, ok := c.cm.Get(id)
+			if !ok {
+				continue
+			}
+			res, err := ch.Shutdown(time.Second, time.Second)
+			if err != nil || res.Abandoned {
+				t.Errorf("child %s not reaped: result=%+v err=%v", id, res, err)
+			}
+			select {
+			case <-ch.Done(): // non-abandoned Done implies Runner.Wait and engine shutdown
+			default:
+				t.Errorf("child %s still running after shutdown", id)
+			}
+			waitForChildRemoval(c.cm, id, exitPersistDeadline)
+		}
+		select {
+		case <-arrived:
+			select {
+			case <-cancelled:
+			case <-ctx.Done():
+				t.Error("in-flight fake model request survived child teardown")
+			}
+		default: // Spawn or the request-arrival assertion already failed.
+		}
+		if ids := c.cm.LiveIDs(); len(ids) != 0 {
+			t.Errorf("children survived grant-ledger teardown: %v", ids)
+		}
+	})
+	return c, func() {
+		t.Helper()
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("spawned child's prompt did not reach the loopback model")
+		}
+	}
+}
 
 // A spawn refused for its executor set must leave the task ledger untouched:
 // the refusal happens before the child exists, so nothing may be assigned.
@@ -155,7 +244,7 @@ func TestSpawnRefusesAnUnknownTaskHandle(t *testing.T) {
 
 func TestSpawnWithAKnownTaskHandleAssignsIt(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	c := selectFixture(t, "env=home", ex("exec-home", map[string]string{"env": "home"}, ""))
+	c, awaitModel := grantLedgerSpawnFixture(t)
 	store := tasks.NewMemoryStore()
 	c.tasks = store
 	ctx := context.Background()
@@ -173,10 +262,11 @@ func TestSpawnWithAKnownTaskHandleAssignsIt(t *testing.T) {
 	ck.Require().NoError(err, "a known handle must spawn")
 	rows, _ := store.List(ctx, tasks.ListFilter{Ledger: ledgerFilter("", "c_parent")})
 	ck.Eq(got.ChildID, rows[0].Assignee, "the task is assigned to the new child")
+	awaitModel()
 }
 
 func TestSpawnWithoutATaskIgnoresTheLedger(t *testing.T) {
-	c := selectFixture(t, "env=home", ex("exec-home", map[string]string{"env": "home"}, ""))
+	c, awaitModel := grantLedgerSpawnFixture(t)
 	c.tasks = tasks.NewMemoryStore()
 	sp := newControllerSpawner(c, "c_parent")
 
@@ -184,14 +274,15 @@ func TestSpawnWithoutATaskIgnoresTheLedger(t *testing.T) {
 		Prompt: "x", Cwd: t.TempDir(), Model: grantLedgerModel,
 	})
 
-	assert.NewCollecting(t).NoError(err, "no task handle means nothing to validate")
+	assert.NewAborting(t).NoError(err, "no task handle means nothing to validate")
+	awaitModel()
 }
 
 // Handles are dotted ordinal paths, so a subtask's handle ("1.1") must pass the
 // same check a top-level one does.
 func TestSpawnAcceptsANestedTaskHandle(t *testing.T) {
 	ck := assert.NewCollecting(t)
-	c := selectFixture(t, "env=home", ex("exec-home", map[string]string{"env": "home"}, ""))
+	c, awaitModel := grantLedgerSpawnFixture(t)
 	store := tasks.NewMemoryStore()
 	c.tasks = store
 	ctx := context.Background()
@@ -218,4 +309,5 @@ func TestSpawnAcceptsANestedTaskHandle(t *testing.T) {
 		}
 	}
 	ck.Eq(got.ChildID, assignee, "the subtask is assigned to the new child")
+	awaitModel()
 }
