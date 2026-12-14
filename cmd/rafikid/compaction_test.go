@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,6 +21,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/compactopsdb"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -27,6 +30,44 @@ import (
 	"go.graveland.dev/rafiki/pkg/store"
 	"golang.org/x/sys/unix"
 )
+
+func TestCompactionFileReadCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts fundi.RuntimeOptions
+		want bool
+	}{
+		{name: "no_executor", opts: fundi.RuntimeOptions{Tools: "read", ExecutorTools: []string{"read"}}},
+		{name: "builtin_read_excluded", opts: fundi.RuntimeOptions{Executor: &boundExecutor{}, Tools: "compact", ExecutorTools: []string{"read"}}},
+		{name: "builtins_disabled", opts: fundi.RuntimeOptions{Executor: &boundExecutor{}, NoBuiltinTools: true, ExecutorTools: []string{"read"}}},
+		{name: "executor_read_excluded", opts: fundi.RuntimeOptions{Executor: &boundExecutor{}, Tools: "read", ExecutorTools: []string{"bash"}}},
+		{name: "executor_serves_nothing", opts: fundi.RuntimeOptions{Executor: &boundExecutor{}, Tools: "read", ExecutorTools: []string{}}},
+		{name: "unknown_executor_tools", opts: fundi.RuntimeOptions{Executor: &boundExecutor{}, Tools: "compact,read"}, want: true},
+		{name: "executor_serves_read", opts: fundi.RuntimeOptions{Executor: &boundExecutor{}, Tools: "compact,read", ExecutorTools: []string{"read"}}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compactionFileReadAllowed(tc.opts); got != tc.want {
+				t.Fatalf("compactionFileReadAllowed = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompactionAdmissionLocalSecretPath(t *testing.T) {
+	// The relative name is clean; only the resolved path contains the secret.
+	// This workspace does not exist, so an early open would fail instead.
+	c := &Controller{}
+	c.secrets.scrubSources = []secrets.ScrubSource{&fakeScrubSource{values: []secrets.ScrubValue{scrubValue()}}}
+	snap := childstore.Snapshot{Kind: protocol.KindClaude, Cwd: filepath.Join(t.TempDir(), scrubSecret), OwnerUserID: "owner"}
+	text, _, ref, err := (compactService{c: c, fileRead: true}).resolve(t.Context(), snap, "", "missing", "")
+	if err == nil || !strings.Contains(err.Error(), "contains the value of secret") {
+		t.Fatalf("want secret refusal before opening workspace, got %v", err)
+	}
+	a := assert.NewAborting(t)
+	a.False(strings.Contains(err.Error(), scrubSecret))
+	a.Eq("", text)
+	a.Eq("", ref)
+}
 
 func TestCompactionAdmissionSources(t *testing.T) {
 	c := &Controller{}
@@ -526,7 +567,12 @@ func TestCompactionAdmissionExecutorFile(t *testing.T) {
 	a.NoError(os.Symlink(filepath.Join(dir, "good"), filepath.Join(dir, "leaf")))
 	a.NoError(unix.Mkfifo(filepath.Join(dir, "fifo"), 0600))
 	// A real executor.Server connected over the reverse HTTP/2 pool transport.
-	wireCloseResumeExecutor(t, c, root, "executor", "executor-owner")
+	var readTreeCalls atomic.Int32
+	wireCloseResumeExecutor(t, c, root, "executor", "executor-owner", func(r *http.Request) {
+		if r.URL.Path == executorpbconnect.ExecutorServiceReadTreeProcedure {
+			readTreeCalls.Add(1)
+		}
+	})
 	c.execPoolConn.SetScrubber(func(owner string) *scrub.Scrubber {
 		a.Eq("executor-owner", owner)
 		return scrub.New([]scrub.Value{{Name: "fixture", Field: "token", Value: []byte(scrubSecret)}})
@@ -534,7 +580,6 @@ func TestCompactionAdmissionExecutorFile(t *testing.T) {
 	const childSecret = "fixture-child-owner-only-value"
 	c.secrets.scrubSources = []secrets.ScrubSource{&fakeScrubSource{onlyOwner: "child-owner", values: []secrets.ScrubValue{{Name: "fixture", Field: "value", Value: []byte(childSecret)}}}}
 	a.NoError(os.WriteFile(filepath.Join(dir, "child-secret"), []byte(childSecret), 0600))
-	a.NoError(os.WriteFile(filepath.Join(dir, childSecret), []byte(body), 0600))
 
 	for _, tc := range []struct {
 		name, file, want, executor string
@@ -570,7 +615,16 @@ func TestCompactionAdmissionExecutorFile(t *testing.T) {
 			}
 			snap := childstore.Snapshot{Kind: protocol.KindFundi, Cwd: dir, OwnerUserID: "child-owner", Labels: map[string]string{"rafiki/executor": id}}
 			s := compactService{c: c, fileRead: !tc.denyRead}
+			before := readTreeCalls.Load()
 			text, source, ref, err := s.resolve(t.Context(), snap, "", tc.file, "")
+			switch tc.name {
+			case "secret_ref":
+				a.Eq(before, readTreeCalls.Load())
+			case "missing":
+				// A missing nonsecret file still reaches ReadTree; prove the
+				// observer would see a request for the missing secret path too.
+				a.Eq(before+1, readTreeCalls.Load())
+			}
 			switch tc.name {
 			case "relative", "absolute", "symlinked_ancestor", "exact_byte_limit":
 				a.NoError(err)

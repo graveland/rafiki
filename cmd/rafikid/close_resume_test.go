@@ -69,7 +69,7 @@ func TestCloseExcludesResumeAtTombstone(t *testing.T) {
 				var admin *executor.AdminServer
 				if managed {
 					const execID = "close-resume-executor"
-					admin = wireCloseResumeExecutor(t, c, root, execID, "")
+					admin = wireCloseResumeExecutor(t, c, root, execID, "", nil)
 					snap.Labels = map[string]string{"rafiki/executor": execID, "owner": "close-test", childstore.DarajaLaunchLabel: "prior-" + id}
 					snap.ExecutorSet = []string{execID}
 				} else {
@@ -215,7 +215,7 @@ func TestCloseAllExitedRechecksSelectionAfterResume(t *testing.T) {
 	ck.False(tombstone)
 }
 
-func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id, ownerID string) *executor.AdminServer {
+func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id, ownerID string, observe func(*http.Request)) *executor.AdminServer {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	bin := filepath.Join(root, "test-daraja")
@@ -237,6 +237,13 @@ func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id, ownerID stri
 	mux.Handle(executorpbconnect.NewExecutorServiceHandler(srv))
 	pool := execpool.New(nil)
 	c.execPool, c.execPoolConn = pool, pool
+	var handler http.Handler = mux
+	if observe != nil {
+		handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			observe(r)
+			mux.ServeHTTP(w, r)
+		})
+	}
 	live := make(chan struct{}, 1)
 	pool.SetOnConnect(func(string) { live <- struct{}{} })
 	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{ExecutorID: id, Owner: "close-test", OwnerUserID: ownerID})
@@ -245,7 +252,7 @@ func wireCloseResumeExecutor(t *testing.T, c *Controller, root, id, ownerID stri
 	t.Cleanup(func() { _ = host.Close(); _ = guest.Close() })
 	go func() { _ = pool.ServeConn(t.Context(), host) }()
 	go func() {
-		_ = execpool.Connect(t.Context(), execpool.ConnectOptions{Conn: guest, Ticket: ticket, Handler: mux})
+		_ = execpool.Connect(t.Context(), execpool.ConnectOptions{Conn: guest, Ticket: ticket, Handler: handler})
 	}()
 	select {
 	case <-live:

@@ -122,6 +122,12 @@ func agentSpawnHasExplicitDB(extraArgs []string) bool {
 	return false
 }
 
+// compactionFileReadAllowed mirrors the effective fundi read capability for
+// compact's raw file read, which does not go through the tool registry.
+func compactionFileReadAllowed(ro fundi.RuntimeOptions) bool {
+	return ro.Executor != nil && ro.AllowsBuiltin("read") && (ro.ExecutorTools == nil || slices.Contains(ro.ExecutorTools, "read"))
+}
+
 // agentRunner builds the in-process runner for a fundi child, or a
 // daraja-backed one for a claude child with an executor pool configured (see
 // claudeRunner). Returns a nil Runner (and nil error) for every other case,
@@ -163,8 +169,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			if _, held := c.compactionHeld(childID); held {
 				ro.AutoResume = false
 			}
-			fileRead := ro.Executor != nil && ro.AllowsBuiltin("read") && (ro.ExecutorTools == nil || slices.Contains(ro.ExecutorTools, "read"))
-			ro.Compact = compactService{c, childID, ro.Recall != nil && ro.AllowsBuiltin("memory_get"), fileRead}
+			ro.Compact = compactService{c, childID, ro.Recall != nil && ro.AllowsBuiltin("memory_get"), compactionFileReadAllowed(ro)}
 			ro.CommitCompaction = func(ctx context.Context, x conv.TxExec, op, boundary string) error {
 				return c.commitCompaction(ctx, x, op, boundary, childID)
 			}

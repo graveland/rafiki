@@ -37,6 +37,11 @@ func (c *Controller) readCompactionFile(ctx context.Context, snap childstore.Sna
 		return "", "", errors.New("compact: file is outside the workspace")
 	}
 	path = filepath.Clean(path)
+	// Check the resolved reference (including Cwd) before sending it to an
+	// executor or opening anything locally, even if the file does not exist.
+	if err := c.refuseSecretInput(snap.OwnerUserID, path); err != nil {
+		return "", "", err
+	}
 	if executorID := snap.Labels["rafiki/executor"]; executorID != "" {
 		// The lexical workspace check is for usability, not confinement.
 		// ReadTree and bash share the executor user; an ancestor symlink can

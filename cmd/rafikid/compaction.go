@@ -306,9 +306,6 @@ func (s compactService) resolve(ctx context.Context, snap childstore.Snapshot, h
 	if err := s.c.refuseSecretInput(snap.OwnerUserID, text); err != nil {
 		return "", "", "", err
 	}
-	if err := s.c.refuseSecretInput(snap.OwnerUserID, ref); err != nil {
-		return "", "", "", err
-	}
 	return text, source, ref, nil
 }
 
