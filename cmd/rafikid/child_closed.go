@@ -10,6 +10,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -67,10 +68,17 @@ func (c *Controller) tombstoneChild(childID string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := c.children.Delete(ctx, childID); err != nil {
+	var err error
+	if db, ok := c.children.(*childstoredb.Store); ok {
+		err = db.DeleteOwned(ctx, childID, c.daemonID)
+	} else {
+		err = c.children.Delete(ctx, childID)
+	}
+	if err != nil {
 		slog.Warn("close: child not tombstoned", "childId", childID, "errorType", fmt.Sprintf("%T", err))
 		return fmt.Errorf("close %s: %w", childID, err)
 	}
+	c.releaseCompaction(childID)
 	return nil
 }
 

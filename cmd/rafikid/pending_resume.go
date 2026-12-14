@@ -352,6 +352,11 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 	rctx, cancel := context.WithTimeout(c.baseCtx, 60*time.Second)
 	defer cancel()
 
+	compacting, err := c.checkRecoveryCompaction(rctx, id)
+	if err != nil {
+		c.clearRecoveryPlaceholder(id)
+		return
+	}
 	if pr.rec.Kind == protocol.KindClaude {
 		// A claude child has no engine to re-issue its interrupted turn;
 		// its unconfirmed inbox rows must be returned to pending BEFORE
@@ -398,6 +403,9 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 			return
 		}
 		c.recoveryResumeFailed(pr.rec, err)
+		if compacting {
+			c.kickCompaction(id)
+		}
 		return
 	}
 	// Readiness is not the authority to replay. Lease ownership can still
@@ -411,6 +419,10 @@ func (c *Controller) runRecoveryResume(pr pendingResume) {
 	rctx2, cancel2 := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel2()
 	c.registerSchedules(rctx2, id, true)
+	if compacting {
+		c.kickCompaction(id)
+		return
+	}
 	c.replayInbox(rctx2, id)
 }
 

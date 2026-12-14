@@ -1,0 +1,664 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/compactops"
+	"go.graveland.dev/rafiki/pkg/compactopsdb"
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inject"
+	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/tags"
+	"go.graveland.dev/rafiki/pkg/tagsdb"
+)
+
+const maxHandover = 32 << 10
+const compactionWindow = 5 * time.Minute
+const withheldHandover = "[hand-over withheld: contains a secret]"
+
+var errInboxCompactionHeld = errors.New("inbox: held, the child is compacting")
+
+func compactBusy() error {
+	return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "the child is compacting"}
+}
+
+type compactionRun struct {
+	// runner, retry counters and deadlines are owned by the lifecycle claim.
+	runner         *child.Child
+	deadline, next time.Time
+	attempts       int
+	// stamp is immutable (including across Finalize transaction retries).
+	stamp time.Time
+	// installed is written by the runtime's synchronous native boundary event.
+	installed  bool // guarded by compactMu
+	completed  int  // framed compaction_end count, guarded by compactMu
+	dispatched int  // completed count at the last accepted write, plus one
+}
+
+func (c *Controller) holdCompaction(id, opID string) {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	if c.compactHold == nil {
+		c.compactHold = make(map[string]string)
+		c.compactRuns = make(map[string]*compactionRun)
+	}
+	if c.compactHold[id] != opID {
+		c.compactHold[id] = opID
+		stamp := time.Now()
+		c.compactRuns[id] = &compactionRun{stamp: stamp, deadline: c.now().Add(compactionWindow)}
+	}
+}
+
+func (c *Controller) compactionHeld(id string) (string, bool) {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	op, ok := c.compactHold[id]
+	return op, ok
+}
+
+func (c *Controller) compactionExemptRow(childID, rowID string) bool { return false }
+
+func (c *Controller) releaseCompaction(id string) []inbox.Inbound {
+	c.compactMu.Lock()
+	orphans := c.compactOrphans[id]
+	op, held := c.compactHold[id]
+	delete(c.compactHold, id)
+	delete(c.compactRuns, id)
+	delete(c.compactOrphans, id)
+	c.compactMu.Unlock()
+	if held {
+		c.cancelTimer("compact:" + op)
+	}
+	if s, ok := c.st.Get(id); ok && held {
+		c.publishCompactionStatus(id, s.Status)
+		c.refreshDisplayState(id)
+	}
+	return orphans
+}
+
+func (c *Controller) parkCompactionOrphans(id string, in []inbox.Inbound) bool {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	if _, held := c.compactHold[id]; !held {
+		return false
+	}
+	if c.compactOrphans == nil {
+		c.compactOrphans = make(map[string][]inbox.Inbound)
+	}
+	const capOrphans = 256
+	pending := c.compactOrphans[id]
+	if len(pending)+len(in) > capOrphans {
+		slog.Warn("oldest compaction orphans evicted", "childId", id)
+	}
+	if len(in) >= capOrphans {
+		pending = append(pending[:0], in[len(in)-capOrphans:]...)
+	} else {
+		if excess := len(pending) + len(in) - capOrphans; excess > 0 {
+			pending = append(pending[:0], pending[excess:]...)
+		}
+		pending = append(pending, in...)
+	}
+	c.compactOrphans[id] = pending
+	return true
+}
+
+func (c *Controller) publishedChildStatus(id string, real protocol.Status) protocol.Status {
+	if _, held := c.compactionHeld(id); held {
+		return protocol.StatusCompacting
+	}
+	return real
+}
+
+func (c *Controller) publishCompactionStatus(id string, status protocol.Status) {
+	c.publishEvent(id, &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now(), Payload: &rafikiv1.Event_AgentStatus{
+		AgentStatus: &rafikiv1.AgentStatus{State: string(status)},
+	}})
+}
+
+type compactService struct {
+	c                    *Controller
+	childID              string
+	memoryRead, fileRead bool
+}
+
+var _ tools.CompactService = compactService{}
+
+func (s compactService) Compact(ctx context.Context, handover, file, memory string) (string, bool, error) {
+	c, id := s.c, s.childID
+	if !c.spawnClaims.tryClaimStopped(id) {
+		return "", false, errors.New("compact: child lifecycle operation in progress")
+	}
+	defer c.spawnClaims.release(id)
+	snap, ok := c.st.Get(id)
+	runner, live := c.cm.Get(id)
+	if !ok || !live || !isPinAgent(snap) || snap.Status == protocol.StatusExited || snap.Status == protocol.StatusShuttingDown || c.stopping.Load() {
+		return "", false, errors.New("compact: requires a live registered agent")
+	}
+	c.claudeDeliveries.mu.Lock()
+	aborting := c.claudeDeliveries.aborting[id]
+	c.claudeDeliveries.mu.Unlock()
+	if aborting {
+		return "", false, errors.New("compact: abort is in progress")
+	}
+	if snap.Kind == protocol.KindClaude {
+		return "", false, errors.New("compact is not available for claude children yet")
+	}
+	if c.compactions == nil {
+		return "", false, errors.New("compact: operation storage unavailable")
+	}
+	if _, halted := c.budgetHalted(id); halted {
+		return "", false, errors.New("compact: child is budget-halted")
+	}
+	if err := c.checkCompactionOpen(ctx, id, false); err != nil {
+		return "", false, err
+	}
+	text, source, ref, err := s.resolve(ctx, snap, handover, file, memory)
+	if err != nil {
+		return "", false, err
+	}
+	cid, ok := c.ConversationID(id)
+	if !ok {
+		return "", false, errors.New("compact: no conversation")
+	}
+	state, err := c.convs.Open(cid).State(ctx)
+	head := state.HeadID
+	if err != nil || head == "" {
+		return "", false, errors.New("compact: no conversation head")
+	}
+	var section string
+	if c.pins != nil {
+		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, s.memoryRead)
+		if err != nil {
+			return "", false, err
+		}
+		section = launch.Snapshot().Section()
+	}
+	if _, halted := c.budgetHalted(id); halted {
+		return "", false, errors.New("compact: child is budget-halted")
+	}
+	input := compactops.Op{ID: "cop_" + uuid.NewString(), ChildID: id, OwnerUserID: snap.OwnerUserID, DaemonID: c.daemonID, ChildKind: snap.Kind, Handover: text, HandoverSource: source, HandoverRef: ref, PinsDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(section))), HeadNodeID: head}
+	op, err := c.compactions.Admit(ctx, input)
+	if err != nil && !errors.Is(err, compactops.ErrBusy) && !errors.Is(err, compactops.ErrOwnership) && !errors.Is(err, compactops.ErrIDConflict) {
+		// Retry the identical input on a fresh context to resolve a lost response.
+		rctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+		op, err = c.compactions.Admit(rctx, input)
+		cancel()
+		if err != nil && !errors.Is(err, compactops.ErrBusy) && !errors.Is(err, compactops.ErrOwnership) && !errors.Is(err, compactops.ErrIDConflict) {
+			// Do not return a nonterminal result to this runner while admission is uncertain.
+			c.startCompactionHold(id, input.ID, runner)
+			_ = runner.StopRunner()
+			return "", false, errors.New("compact: admission could not be confirmed")
+		}
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, compactops.ErrBusy):
+			return "", false, compactBusy()
+		case errors.Is(err, compactops.ErrIDConflict):
+			return "", false, errors.New("compact: operation ID conflicts")
+		case errors.Is(err, compactops.ErrOwnership):
+			return "", false, errors.New("compact: child ownership changed")
+		default:
+			return "", false, errors.New("compact: admission failed")
+		}
+	}
+	if op.Phase != compactops.PhaseAdmitted {
+		return "", false, errors.New("compact: operation is no longer admitted")
+	}
+	rctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+	defer cancel()
+	if owned, err := c.compactionOwned(rctx, id); !owned || err != nil {
+		_ = runner.StopRunner()
+		return "", false, errors.New("compact: admission ownership could not be confirmed")
+	}
+	c.startCompactionHold(id, op.ID, runner)
+	if err := c.ensureCompactionTag(rctx, op, cid); err != nil {
+		// The admission is already durable. The frame driver will retry the tag;
+		// a nonterminal tool reply here would let the old turn keep running.
+		slog.Warn("compaction tag not confirmed", "childId", id)
+	}
+	return fmt.Sprintf("Compaction %s accepted; your context restarts from your pins and the hand-over.", op.ID), true, nil
+}
+
+func (s compactService) resolve(ctx context.Context, snap childstore.Snapshot, handover, file, memory string) (string, string, string, error) {
+	count := 0
+	for _, v := range []string{handover, file, memory} {
+		if v != "" {
+			count++
+		}
+	}
+	if count != 1 {
+		return "", "", "", errors.New("compact: select exactly one hand-over source")
+	}
+	text, source, ref := handover, "text", ""
+	switch {
+	case memory != "":
+		if !s.memoryRead || snap.OwnerUserID == "" || s.c.recall == nil || s.c.recall.st == nil {
+			return "", "", "", errors.New("compact: memory read capability required")
+		}
+		b := newRecallBinding(s.c, recallOwner(&server.Identity{UserID: snap.OwnerUserID, Via: server.ProvenanceChildToken}), s.childID)
+		m, err := b.MemoryGet(ctx, memory)
+		if err != nil {
+			return "", "", "", errors.New("compact: cannot resolve hand-over memory")
+		}
+		text, source = m.Body, "memory"
+	case file != "":
+		if !s.fileRead {
+			return "", "", "", errors.New("compact: file read capability required")
+		}
+		var err error
+		text, ref, err = s.c.readCompactionFile(ctx, snap, file)
+		if err != nil {
+			return "", "", "", err
+		}
+		source = "file"
+	}
+	if len(text) > maxHandover || !utf8.ValidString(text) || strings.TrimSpace(text) == "" {
+		return "", "", "", errors.New("compact: hand-over must be nonempty UTF-8 of at most 32 KiB")
+	}
+	if err := s.c.refuseSecretInput(snap.OwnerUserID, text); err != nil {
+		return "", "", "", err
+	}
+	if err := s.c.refuseSecretInput(snap.OwnerUserID, ref); err != nil {
+		return "", "", "", err
+	}
+	return text, source, ref, nil
+}
+
+func (c *Controller) startCompactionHold(id, opID string, runner *child.Child) {
+	c.holdCompaction(id, opID)
+	c.compactMu.Lock()
+	c.compactRuns[id].runner = runner
+	c.compactMu.Unlock()
+	c.publishCompactionStatus(id, protocol.StatusCompacting)
+	c.refreshDisplayState(id)
+	c.kickCompaction(id)
+}
+
+func (c *Controller) ensureCompactionTag(ctx context.Context, op compactops.Op, cid string) error {
+	if c.tagStore == nil {
+		return errors.New("compaction tag store unavailable")
+	}
+	_, err := c.tagStore.Create(ctx, tags.Tag{OwnerUserID: op.OwnerUserID, Name: "compact-" + op.ID, Scope: tags.ScopeLineage, ScopeRoot: op.ChildID, SourceChildID: op.ChildID, ConversationID: cid, NodeID: op.HeadNodeID, CreatorChildID: op.ChildID}, false)
+	if errors.Is(err, tagsdb.ErrNameTaken) {
+		return nil
+	}
+	return err
+}
+
+func (c *Controller) compactionOwned(ctx context.Context, id string) (bool, error) {
+	if c.pool == nil {
+		return false, errors.New("compact: child ownership unavailable")
+	}
+	var owned bool
+	err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.child WHERE child_id=$1 AND coalesce(daemon_id,'')=$2 AND closed_at IS NULL)`, id, c.daemonID).Scan(&owned)
+	return owned, err
+}
+
+func (c *Controller) checkCompactionOpen(ctx context.Context, id string, resume bool) error {
+	if c.compactions == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	op, open, err := c.compactions.Open(ctx, id)
+	if err != nil {
+		return errors.New("compact: cannot check operation state")
+	}
+	if !open {
+		return nil
+	}
+	if op.Phase == compactops.PhaseFailed && resume {
+		return c.cancelCompaction(ctx, id, "operator resumed")
+	}
+	return compactBusy()
+}
+
+// Under the lifecycle claim. A no-op is safe only after rechecking the open
+// operation, not by treating a fenced CancelOpen as confirmation.
+func (c *Controller) cancelCompaction(ctx context.Context, id, reason string) error {
+	if c.compactions == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	_, open, err := c.compactions.Open(ctx, id)
+	if err == nil && open {
+		var cancelled bool
+		_, cancelled, err = c.compactions.CancelOpen(ctx, id, c.daemonID, reason)
+		if err == nil && !cancelled {
+			if owned, e := c.compactionOwned(ctx, id); e != nil || !owned {
+				return compactops.ErrOwnership
+			}
+			_, open, err = c.compactions.Open(ctx, id)
+			if err == nil && open {
+				return errors.New("compact: cancellation was not confirmed")
+			}
+		}
+	}
+	if err != nil {
+		return errors.New("compact: cancellation was not confirmed")
+	}
+	return nil
+}
+
+func (c *Controller) seedCompactionHolds(ctx context.Context) error {
+	if c.compactions == nil {
+		return nil
+	}
+	ops, err := c.compactions.ForDaemon(ctx, c.daemonID)
+	if err != nil {
+		return err
+	}
+	for _, op := range ops {
+		if op.Phase.Unfinished() {
+			c.holdCompaction(op.ChildID, op.ID)
+		}
+	}
+	return nil
+}
+
+// Recovery calls this with the lifecycle claim, after adoption and before
+// it can build a runtime. Only the current child owner may recover an op.
+func (c *Controller) checkRecoveryCompaction(ctx context.Context, id string) (bool, error) {
+	if c.compactions == nil {
+		return false, nil
+	}
+	op, open, err := c.compactions.Open(ctx, id)
+	if err != nil || !open {
+		return false, err
+	}
+	if owned, err := c.compactionOwned(ctx, id); err != nil || !owned {
+		return false, compactops.ErrOwnership
+	}
+	if op.Phase == compactops.PhaseFailed {
+		return false, errors.New("compaction failed; use Resume to retry the child")
+	}
+	if op.Phase.Unfinished() {
+		c.holdCompaction(id, op.ID)
+	}
+	if op.Phase != compactops.PhaseAdmitted || op.ChildKind != protocol.KindFundi {
+		return false, errors.New("compaction phase cannot be recovered by fundi")
+	}
+	return true, nil
+}
+
+func (c *Controller) commitCompaction(ctx context.Context, x conv.TxExec, opID, boundary, id string) error {
+	c.compactMu.Lock()
+	var stamp time.Time
+	if c.compactHold[id] == opID && c.compactRuns[id] != nil {
+		stamp = c.compactRuns[id].stamp
+	}
+	c.compactMu.Unlock()
+	if stamp.IsZero() {
+		return compactops.ErrPhase
+	}
+	return compactopsdb.AdvanceTx(ctx, x, opID, c.daemonID, compactops.PhaseAdmitted, compactops.PhaseDone, compactops.Fields{BoundaryNodeID: &boundary, UpdatedAt: &stamp})
+}
+
+func (c *Controller) observeCompactBoundary(id string, b *rafikiv1.CompactionBoundary) {
+	if b.GetTrigger() != "compact" || b.GetOperationId() == "" {
+		return
+	}
+	c.compactMu.Lock()
+	if c.compactHold[id] == b.GetOperationId() {
+		c.compactRuns[id].installed = true
+	}
+	c.compactMu.Unlock()
+	c.kickCompaction(id)
+}
+
+// CompactionEnd is execution evidence (not commit evidence). A timer seeing
+// the old idle snapshot before stdout reports CompactionStart cannot infer
+// a lost acknowledgement or enqueue a retry behind an attempt still running.
+func (c *Controller) noteCompactAttemptEnded(id string) {
+	c.compactMu.Lock()
+	if run := c.compactRuns[id]; run != nil {
+		run.completed++
+	}
+	c.compactMu.Unlock()
+}
+
+func (c *Controller) kickCompaction(id string) {
+	if op, held := c.compactionHeld(id); held {
+		c.scheduleCompaction(id, op, 0)
+	}
+}
+
+func (c *Controller) scheduleCompaction(id, op string, wait time.Duration) {
+	c.at("compact:"+op, c.now().Add(wait), func() { c.driveCompaction(id, op) })
+}
+
+// One scheduler job per op plus the lifecycle claim serialize retry writes,
+// Kill/Close, and replacement of a runner whose commit reply was lost.
+func (c *Controller) driveCompaction(id, opID string) {
+	if current, held := c.compactionHeld(id); !held || current != opID || c.stopping.Load() {
+		return
+	}
+	if !c.spawnClaims.tryClaimStopped(id) {
+		c.scheduleCompaction(id, opID, time.Second)
+		return
+	}
+	defer c.spawnClaims.release(id)
+	ctx, cancel := context.WithTimeout(c.baseCtx, 10*time.Second)
+	defer cancel()
+	c.compactMu.Lock()
+	run := c.compactRuns[id]
+	c.compactMu.Unlock()
+	if run == nil {
+		return
+	}
+	c.schedGate.mu.Lock()
+	ready := c.schedGate.open
+	c.schedGate.mu.Unlock()
+	if !ready {
+		c.scheduleCompaction(id, opID, time.Second)
+		return
+	}
+	op, err := c.compactions.Get(ctx, opID)
+	if errors.Is(err, compactops.ErrNotFound) {
+		c.releaseCompaction(id)
+		return
+	}
+	if err != nil {
+		c.retryCompaction(id, opID, run)
+		return
+	}
+	owned, err := c.compactionOwned(ctx, id)
+	if err != nil {
+		c.retryCompaction(id, opID, run)
+		return
+	}
+	if !owned || op.ChildID != id {
+		if runner, live := c.cm.Get(id); live && runner == run.runner {
+			_ = runner.StopRunner()
+		}
+		c.releaseCompaction(id)
+		return
+	}
+	runner, live := c.cm.Get(id)
+	if run.runner == nil && live {
+		run.runner = runner
+	}
+	if live && run.runner != runner {
+		return
+	}
+	c.compactMu.Lock()
+	installed, completed := run.installed, run.completed
+	c.compactMu.Unlock()
+	inFlight := run.dispatched > completed
+	snap, known := c.st.Get(id)
+	if !known {
+		return
+	}
+	cid, _ := c.ConversationID(id)
+	switch op.Phase {
+	case compactops.PhaseDone:
+		if !c.verifyCompaction(ctx, op, cid) {
+			if !c.now().Before(run.deadline) {
+				if live {
+					_ = runner.StopRunner()
+					if !waitForChildRemoval(c.cm, id, exitPersistDeadline) {
+						c.retryCompaction(id, opID, run)
+						return
+					}
+				}
+				slog.Error("compaction durable boundary could not be verified; child left stopped", "childId", id, "operationId", opID)
+				c.releaseCompaction(id)
+				return
+			}
+			c.retryCompaction(id, opID, run)
+			return
+		}
+		// A successful live frame emits the boundary before its final idle.
+		if live && !installed && inFlight && c.now().Before(run.deadline) {
+			c.scheduleCompaction(id, opID, time.Second)
+			return
+		}
+		if !installed || !live {
+			if live {
+				_ = runner.StopRunner()
+				if !waitForChildRemoval(c.cm, id, exitPersistDeadline) {
+					c.retryCompaction(id, opID, run)
+					return
+				}
+			}
+			// Reopen from the durable working set, not Resume's provider continuation.
+			if owned, err := c.compactionOwned(ctx, id); !owned || err != nil {
+				return
+			}
+			relaunchCtx, stop := context.WithTimeout(c.baseCtx, 60*time.Second)
+			_, err := c.resumeClaimed(relaunchCtx, id, "", false)
+			stop()
+			if err != nil {
+				if !c.now().Before(run.deadline) {
+					slog.Error("compaction committed but child could not reattach; use Resume", "childId", id, "operationId", opID)
+					c.releaseCompaction(id)
+					return
+				}
+				c.retryCompaction(id, opID, run)
+				return
+			}
+			run.runner, _ = c.cm.Get(id)
+			c.compactMu.Lock()
+			run.installed = true
+			c.compactMu.Unlock() // positive readiness of replacement on the verified durable root
+		}
+		replayCtx, stop := context.WithTimeout(c.baseCtx, 10*time.Second)
+		defer stop()
+		if owned, err := c.compactionOwned(replayCtx, id); err != nil || !owned {
+			c.retryCompaction(id, opID, run)
+			return
+		}
+		orphans := c.releaseCompaction(id)
+		c.replayInbox(replayCtx, id)
+		c.releaseVolatileSettles(id)
+		c.kickPeerInbox(id)
+		c.deliverOrphans(id, orphans)
+	case compactops.PhaseAdmitted:
+		if (!live && run.runner != nil) || !c.now().Before(run.deadline) {
+			reason := "fundi compaction did not complete"
+			if _, err := c.compactions.Advance(ctx, opID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason}); err != nil {
+				c.retryCompaction(id, opID, run)
+				return
+			}
+			if live {
+				_ = runner.StopRunner()
+				_ = waitForChildRemoval(c.cm, id, exitPersistDeadline)
+			}
+			c.releaseCompaction(id)
+			return
+		}
+		if !live || snap.Status != protocol.StatusIdle || runner.Status() != protocol.StatusIdle || inFlight {
+			c.scheduleCompaction(id, opID, time.Second)
+			return
+		}
+		if wait := run.next.Sub(c.now()); wait > 0 {
+			c.scheduleCompaction(id, opID, wait)
+			return
+		}
+		if err := c.ensureCompactionTag(ctx, op, cid); err == nil {
+			text := op.Handover
+			if c.refuseSecretInput(op.OwnerUserID, text) != nil {
+				text = withheldHandover
+			}
+			message := compactionEnvelope(op, text)
+			if c.refuseSecretInput(op.OwnerUserID, message) == nil {
+				frame, _ := json.Marshal(map[string]any{"type": "compact", "id": opID, "operation_id": opID, "message": message, "handover_bytes": len(text), "handover_source": op.HandoverSource})
+				if owns, err := c.compactionOwned(ctx, id); err == nil && owns {
+					if err := c.sendChildFrame(id, frame); err == nil {
+						run.dispatched = completed + 1
+					}
+				}
+			}
+		}
+		c.retryCompaction(id, opID, run)
+	case compactops.PhaseFailed, compactops.PhaseCancelled:
+		if live {
+			_ = runner.StopRunner()
+			_ = waitForChildRemoval(c.cm, id, exitPersistDeadline)
+		}
+		c.releaseCompaction(id)
+	}
+}
+
+func (c *Controller) retryCompaction(id, op string, run *compactionRun) {
+	wait := 30 * time.Second
+	if run.attempts < 4 {
+		wait = time.Second << run.attempts
+		run.attempts++
+	}
+	run.next = c.now().Add(wait)
+	c.scheduleCompaction(id, op, wait)
+}
+
+func compactionEnvelope(op compactops.Op, text string) string {
+	rendered, _ := inject.Render(inject.KindHandover, "compaction "+op.ID+" from "+op.HandoverSource+"\n\n"+text)
+	return rendered
+}
+
+func (c *Controller) verifyCompaction(ctx context.Context, op compactops.Op, cid string) bool {
+	if cid == "" || c.convs == nil {
+		return false
+	}
+	boundary, err := c.compactions.DoneBoundary(ctx, op.ID, c.daemonID)
+	if err != nil || boundary == "" {
+		return false
+	}
+	root, err := c.convs.FetchNode(ctx, cid, boundary)
+	if err != nil || !conv.IsClearBoundary(root) || root.ParentID != "" {
+		return false
+	}
+	var id string
+	err = c.pool.QueryRow(ctx, `SELECT id::text FROM conversations.conversation_message WHERE conversation_id=$1::uuid AND parent_id=$2::uuid AND ordinal=$3`, cid, boundary, root.Ordinal+1).Scan(&id)
+	if err != nil {
+		return false
+	}
+	n, err := c.convs.FetchNode(ctx, cid, id)
+	if err != nil || n.Msg.Role != msg.User || len(n.Msg.Content) != 1 {
+		return false
+	}
+	text, ok := n.Msg.Content[0].(msg.Text)
+	return ok && (text.Text == compactionEnvelope(op, op.Handover) || text.Text == compactionEnvelope(op, withheldHandover))
+}

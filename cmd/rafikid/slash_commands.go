@@ -47,6 +47,9 @@ func (c *Controller) handleSlashCommand(ctx context.Context, in inbox.Inbound) (
 		_, err := c.Kill(ctx, in.ChildID, 5*time.Second, 5*time.Second)
 		return true, err
 	case slashcmd.Clear:
+		if err := c.checkCompactionOpen(ctx, in.ChildID, false); err != nil {
+			return true, err
+		}
 		if snap.Kind != protocol.KindClaude {
 			// A fundi engine owns its history and moves its own horizon when the
 			// prompt reaches it (pkg/fundi Engine.runSlash); there is no session
@@ -63,6 +66,9 @@ func (c *Controller) handleSlashCommand(ctx context.Context, in inbox.Inbound) (
 		c.clearExpected.Store(in.ChildID, struct{}{})
 		return false, nil
 	case slashcmd.Model:
+		if err := c.checkCompactionOpen(ctx, in.ChildID, false); err != nil {
+			return true, err
+		}
 		return true, c.switchClaudeModel(ctx, snap, args)
 	case slashcmd.Compact:
 		// claude passthrough, or the fundi engine's own manual compaction:

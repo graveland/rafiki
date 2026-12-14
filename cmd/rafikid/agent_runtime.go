@@ -19,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/claudeargv"
+	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
@@ -157,6 +158,15 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			var suppress bool
 			ro.MemoryBlock, suppress = c.relaunchMemory(childID, artifact, ownerUserID, fundiMemoryTools(ro), warnOut...)
 			ro.SuppressRecallNudge = suppress
+		}
+		if c.compactions != nil {
+			if _, held := c.compactionHeld(childID); held {
+				ro.AutoResume = false
+			}
+			ro.Compact = compactService{c, childID, ro.Recall != nil && ro.AllowsBuiltin("memory_get"), ro.AllowsBuiltin("read")}
+			ro.CommitCompaction = func(ctx context.Context, x conv.TxExec, op, boundary string) error {
+				return c.commitCompaction(ctx, x, op, boundary, childID)
+			}
 		}
 		opts := inproc.Options{ChildID: childID, Parent: c.baseCtx, Runtime: ro}
 		if c.pins != nil {
@@ -1355,6 +1365,9 @@ func (s controllerNativeSink) PublishMessageRef(ev *rafikiv1.Event, ref eventlog
 		}
 	}
 	s.c.publishEventWithRef(s.childID, ev, ref)
+	if b := ev.GetCompactionBoundary(); b != nil {
+		s.c.observeCompactBoundary(s.childID, b)
+	}
 }
 
 // toRuntimeOptions converts parsed agent flags into the options an in-process

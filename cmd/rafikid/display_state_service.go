@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/compactops"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
@@ -74,8 +75,19 @@ func (c *Controller) displayFactsWith(childID string, batch *displayBatch) (disp
 		return displayFacts{}, false
 	}
 	f := displayFacts{
-		Status:        snap.Status,
+		Status:        c.publishedChildStatus(childID, snap.Status),
 		LastTurnError: snap.LastTurnError,
+	}
+	if c.compactions != nil && snap.Status == protocol.StatusExited {
+		ctx, cancel := context.WithTimeout(c.baseCtx, 2*time.Second)
+		op, open, err := c.compactions.Open(ctx, childID)
+		cancel()
+		if err == nil && open && op.Phase == compactops.PhaseFailed {
+			f.CompactionError = op.Error
+			if f.CompactionError == "" {
+				f.CompactionError = "unknown error"
+			}
+		}
 	}
 	if raw := snap.Labels[rateLimitResumeLabel]; raw != "" {
 		if at, err := time.Parse(time.RFC3339, raw); err == nil {

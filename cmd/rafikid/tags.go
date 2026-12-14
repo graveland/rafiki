@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -81,6 +82,9 @@ func (m *tagManager) Tag(ctx context.Context, caller connectapi.TagCaller, in co
 }
 
 func (m *tagManager) create(ctx context.Context, caller connectapi.TagCaller, in connectapi.TagInput) (tags.Tag, error) {
+	if strings.HasPrefix(in.Name, "compact-") {
+		return tags.Tag{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "compact- tag prefix is reserved"}
+	}
 	if in.ChildID == "" {
 		return tags.Tag{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
@@ -180,6 +184,9 @@ func (m *tagManager) scopeRoot(ctx context.Context, caller connectapi.TagCaller,
 }
 
 func (m *tagManager) move(ctx context.Context, caller connectapi.TagCaller, in connectapi.TagInput) (tags.Tag, error) {
+	if strings.HasPrefix(in.Name, "compact-") {
+		return tags.Tag{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "compact- tag prefix is reserved"}
+	}
 	if in.ExpectNodeID == "" {
 		return tags.Tag{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,

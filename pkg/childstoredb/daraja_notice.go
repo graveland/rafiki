@@ -7,6 +7,8 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/inbox"
 )
@@ -34,11 +36,16 @@ func (s *Store) CommitDarajaIntent(ctx context.Context, rec childstore.ChildReco
 // CancelUnsentDarajaIntent releases an exact fresh reservation after a
 // failed commit acknowledgement, before Admin.Launch could be invoked.
 func (s *Store) CancelUnsentDarajaIntent(ctx context.Context, rec childstore.ChildRecord) error {
-	_, err := s.pool.Exec(ctx, `UPDATE conversations.child SET closed_at=now()
+	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at=now()
  WHERE child_id=$1 AND closed_at IS NULL AND status='spawning'
  AND coalesce(daemon_id,'')=$2 AND owner_user_id IS NOT DISTINCT FROM $3
  AND labels->>'rafiki/daraja-notice-launch'=$4 AND labels->>'rafiki/daraja-initial-intent'='true'`, rec.ChildID, rec.DaemonID, nullString(rec.OwnerUserID), rec.Labels[childstore.DarajaLaunchLabel])
-	return err
+		if err != nil || tag.RowsAffected() == 0 {
+			return err
+		}
+		return cancelTombstonedCompaction(ctx, tx, rec.ChildID)
+	})
 }
 
 // QueueDarajaNotice commits the inbox row and string dedup label together.

@@ -37,6 +37,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/claudeargv"
 	"go.graveland.dev/rafiki/pkg/clock"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/convlist"
@@ -160,7 +161,12 @@ type Controller struct {
 	// tagStore is the tag persistence a from_tag spawn resolves through, wired
 	// once at startup beside the Connect tag manager (wireTagManager), which
 	// shares the same instance. Nil on a DB-less daemon, where from_tag refuses.
-	tagStore tagStore
+	tagStore       tagStore
+	compactions    compactops.Store
+	compactMu      sync.Mutex
+	compactHold    map[string]string
+	compactRuns    map[string]*compactionRun
+	compactOrphans map[string][]inbox.Inbound
 
 	// secrets is the daemon's secrets bookkeeping: the store behind the
 	// definitions, the resolved-value cache and the per-owner scrubbers (see
@@ -1235,6 +1241,9 @@ func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref
 	// See publishLocks.
 	unlock := c.publishLocks.lock(childID)
 	defer unlock()
+	if status := ev.GetAgentStatus(); status != nil {
+		status.State = string(c.publishedChildStatus(childID, protocol.Status(status.State)))
+	}
 	if eventlog.TierOf(ev) == eventlog.TierDurable && c.evlog != nil {
 		spanCtx, endSpan := c.trace.EventAppend(childID, turnSC, eventlog.TypeName(ev))
 		ctx, cancel := context.WithTimeout(spanCtx, 5*time.Second)
@@ -1381,7 +1390,7 @@ func (c *Controller) List(filter protocol.ListFilter) []childstore.Snapshot {
 	}
 	out := snaps[:0]
 	for _, s := range snaps {
-		if filter.Status != "" && string(s.Status) != filter.Status {
+		if filter.Status != "" && string(c.publishedChildStatus(s.ChildID, s.Status)) != filter.Status {
 			continue
 		}
 		if filter.Name != "" && s.Name != filter.Name {
@@ -3852,6 +3861,9 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 		}
 	}
 	defer c.spawnClaims.release(childID)
+	if err := c.checkCompactionOpen(ctx, childID, true); err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
 	return c.resumeClaimed(ctx, childID, apiKey, autoResume)
 }
 
@@ -4137,6 +4149,9 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		}
 	}
 	defer c.spawnClaims.release(childID)
+	if err := c.checkCompactionOpen(ctx, childID, false); err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
 
 	snap, ok := c.st.Get(childID)
 	if !ok {
@@ -4392,6 +4407,23 @@ const (
 )
 
 func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
+	if !c.spawnClaims.tryClaimStopped(childID) {
+		return protocol.KillResponseData{}, closeLifecycleBusy(childID)
+	}
+	defer c.spawnClaims.release(childID)
+	if err := c.cancelCompaction(ctx, childID, "killed"); err != nil {
+		return protocol.KillResponseData{}, err
+	}
+	if _, held := c.compactionHeld(childID); held {
+		if ch, live := c.cm.Get(childID); live {
+			_ = ch.StopRunner()
+		}
+		defer c.releaseCompaction(childID)
+	}
+	return c.killClaimed(childID, shutdownTimeout, killTimeout)
+}
+
+func (c *Controller) killClaimed(childID string, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
 	// A native thread child has no process: it is a thread inside its parent's
 	// claude process, so there is nothing here to stop and nothing that could
 	// outlive the parent. Refuse BEFORE the side effects below (the daraja
@@ -5155,6 +5187,18 @@ func (c *Controller) sendCaused(childID string, frame json.RawMessage, cause sen
 	if err := c.refuseNativeSend(childID); err != nil {
 		return err
 	}
+	var header struct {
+		Type string `json:"type"`
+	}
+	_ = json.Unmarshal(frame, &header)
+	if header.Type == "compact" {
+		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "compact is an internal frame"}
+	}
+	if _, held := c.compactionHeld(childID); held {
+		if in, queued := inboundFromFrame(childID, frame); !queued || in.Mode == inbox.ModeAbort || c.inbox == nil {
+			return compactBusy()
+		}
+	}
 	if c.inbox == nil {
 		// With no queue, the write is the acceptance and a turn can open from
 		// it at once, so the link is armed first and withdrawn if the write
@@ -5735,6 +5779,12 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	storePrev, ok := c.st.SetStatus(childID, newStatus)
 	// Held peer rows go out when the target turns idle, and for free when it
 	// starts a turn for any other reason.
+	if ok && prev == protocol.StatusCompacting && newStatus != protocol.StatusCompacting {
+		c.noteCompactAttemptEnded(childID)
+	}
+	if ok && newStatus == protocol.StatusIdle {
+		c.kickCompaction(childID)
+	}
 	if ok && newStatus != storePrev && (newStatus == protocol.StatusIdle || (peerMidTurn(newStatus) && !peerMidTurn(storePrev))) {
 		c.kickTrackedPeerInbox(childID)
 	}
@@ -6384,6 +6434,7 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 		}
 	}
 	c.cm.Remove(childID)
+	c.kickCompaction(childID)
 	if relaunch != nil {
 		c.relaunchLostDaraja(*relaunch)
 	}

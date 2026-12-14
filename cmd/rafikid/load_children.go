@@ -281,6 +281,15 @@ func (c *Controller) loadChildren(ctx context.Context) {
 		return
 	}
 
+	if err := c.seedCompactionHolds(ctx); err != nil {
+		slog.Error("load compaction holds failed; recovering no children this cycle")
+		for _, rec := range recs {
+			sess := childstore.SessionFromRecord(rec)
+			sess.Status = protocol.StatusExited
+			c.st.Insert(sess)
+		}
+		return
+	}
 	// One query, not one per row. loadChildren walks the whole table — a
 	// Valid() round trip per row would be ~100 of them before the daemon
 	// serves anything.
@@ -541,6 +550,17 @@ func (c *Controller) recoverOneWithStop(rec childstore.ChildRecord, live map[str
 	c.st.Insert(sess)
 
 	if plan == planStayExited {
+		// An admitted operation on a row the ordinary recovery policy won't
+		// launch must still terminate; leave it failed for an explicit Resume.
+		claimCtx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+		if c.spawnClaims.tryClaimStopped(rec.ChildID) {
+			admitted, _ := c.checkRecoveryCompaction(claimCtx, rec.ChildID)
+			if admitted {
+				c.kickCompaction(rec.ChildID)
+			}
+			c.spawnClaims.release(rec.ChildID)
+		}
+		cancel()
 		if own == foreignLapsed {
 			// A terminal row from a dead daemon still classifies foreignLapsed —
 			// that names who wrote the row, not what happens to it. It is loaded

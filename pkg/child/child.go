@@ -1422,6 +1422,9 @@ func (c *Child) abandon() {
 		"child", c.ID, "waited", c.abandonAfter)
 }
 
+// StopRunner immediately cancels a runner that must not drain its input queue.
+func (c *Child) StopRunner() error { return c.runner.Kill() }
+
 // Interrupt sends SIGINT to the child's process group. For a claude child this
 // makes claude flush a "[Request interrupted by user]" frame plus a
 // result:error_during_execution, persist the (possibly partial) turn to its

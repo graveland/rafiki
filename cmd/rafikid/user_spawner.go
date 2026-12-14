@@ -85,6 +85,7 @@ func (s *userSpawner) List(context.Context, tools.ListOpts) ([]tools.AgentInfo, 
 		if g != nil && !g.Owns(snap.ChildID) {
 			continue
 		}
+		snap.Status = s.c.publishedChildStatus(snap.ChildID, snap.Status)
 		out = append(out, snapshotInfo(snap, s.c.st.AbsoluteDepth(snap.ChildID)))
 	}
 	sortAgents(out)

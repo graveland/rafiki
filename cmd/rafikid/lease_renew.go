@@ -185,6 +185,15 @@ func (c *Controller) onLeaseLost(childID string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// Lease loss stops this process, not the durable operation. Its new
+	// owner may be reconciling the admitted operation already.
+	if _, held := c.compactionHeld(childID); held {
+		if current, ok := c.cm.Get(childID); ok {
+			_ = current.StopRunner()
+		}
+		c.kickCompaction(childID)
+		return
+	}
 	if _, err := c.Kill(ctx, childID, leaseLossShutdownGrace, leaseLossKillGrace); err != nil {
 		slog.Error("stopping a child after lease loss failed", "childId", childID, "error", err)
 	}

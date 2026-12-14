@@ -20,9 +20,10 @@ type displayFacts struct {
 	// HasOpenOperatorTurn), never from a per-child string: a question is a
 	// record the operator opens, and an edit or an answer is visible here the
 	// moment it commits.
-	OpenQuestion  bool
-	QuestionTitle string
-	LastTurnError string
+	OpenQuestion    bool
+	QuestionTitle   string
+	LastTurnError   string
+	CompactionError string
 	// RateLimitResumeAt is the fire instant of an armed claude rate-limit
 	// auto-resume (the child row's rateLimitResumeLabel); zero when none is
 	// owed. It outranks LastTurnError: the 429 that set the error is the very
@@ -54,6 +55,9 @@ type displayFacts struct {
 // It always returns a non-empty DisplayState; DisplayState("") is never
 // returned. WaitingOn is non-empty exactly when the state is DisplayWaiting.
 func computeDisplayState(f displayFacts) (protocol.DisplayState, protocol.WaitingOn) {
+	if f.CompactionError != "" {
+		return protocol.DisplayFailed, ""
+	}
 	if f.Status == protocol.StatusExited {
 		return protocol.DisplayExited, ""
 	}
@@ -97,6 +101,9 @@ func computeDisplayState(f displayFacts) (protocol.DisplayState, protocol.Waitin
 // message is the last turn's error. Every message is one line: the first line is
 // taken, trimmed, and truncated to 200 runes.
 func displayMessage(f displayFacts, ds protocol.DisplayState, on protocol.WaitingOn) string {
+	if f.CompactionError != "" {
+		return "compaction failed: " + f.CompactionError
+	}
 	switch ds {
 	case protocol.DisplayWaiting:
 		if on == protocol.WaitingOnOperator && f.BudgetHalted {

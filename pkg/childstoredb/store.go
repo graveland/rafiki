@@ -289,19 +289,54 @@ SELECT child_id, status
 // transaction. Scripts are never pruned. The sweep handles the remainder. A
 // missing or already closed child requires no prune.
 func (s *Store) Delete(ctx context.Context, childID string) error {
+	return s.delete(ctx, childID, nil)
+}
+
+// DeleteOwned fences the daemon-local Close claim against cross-daemon adoption.
+func (s *Store) DeleteOwned(ctx context.Context, childID, daemonID string) error {
+	return s.delete(ctx, childID, &daemonID)
+}
+
+func (s *Store) delete(ctx context.Context, childID string, daemonID *string) error {
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at = now()
-		  WHERE child_id = $1 AND closed_at IS NULL`, childID)
+		if daemonID != nil {
+			var mine bool
+			err := tx.QueryRow(ctx, `SELECT coalesce(daemon_id,'')=$2 FROM conversations.child WHERE child_id=$1 FOR UPDATE`, childID, *daemonID).Scan(&mine)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !mine {
+				return errors.New("childstoredb: close fenced by child ownership")
+			}
+		}
+		tag, err := tx.Exec(ctx, `UPDATE conversations.child SET closed_at=now() WHERE child_id=$1 AND closed_at IS NULL`, childID)
 		if err != nil {
 			return fmt.Errorf("childstoredb: tombstone %s: %w", childID, err)
 		}
 		if tag.RowsAffected() != 0 {
+			if err := cancelTombstonedCompaction(ctx, tx, childID); err != nil {
+				return err
+			}
 			if err := eventlogdb.PruneClosedChild(ctx, tx, childID); err != nil {
 				return fmt.Errorf("childstoredb: prune event log for %s: %w", childID, err)
 			}
 		}
 		return ctx.Err()
 	})
+}
+
+// cancelTombstonedCompaction runs after the tombstone has locked the child
+// row, in the same transaction. An admitted or failed operation cannot survive
+// either a normal close or an exact unsent Daraja reservation cleanup.
+func cancelTombstonedCompaction(ctx context.Context, tx pgx.Tx, childID string) error {
+	_, err := tx.Exec(ctx, `UPDATE conversations.child_compaction op SET phase='cancelled',
+   daemon_id=coalesce(c.daemon_id,''), error='closed', updated_at=now()
+  FROM conversations.child c WHERE c.child_id=$1 AND op.child_id=c.child_id
+    AND op.phase IN ('admitted','draining','relaunching','delivering','failed')`, childID)
+	return err
 }
 
 // IsClosed reports whether childID's row exists with a close tombstone. A

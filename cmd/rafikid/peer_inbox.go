@@ -337,6 +337,9 @@ func (c *Controller) flushPeers(q *inbox.Queue, id string) {
 		c.at(peerTimerKey(id), c.now().Add(peerRetry), func() { c.flushPeers(q, id) })
 		return
 	}
+	if _, held := c.compactionHeld(id); held {
+		return
+	}
 	target, ok := c.st.Get(id)
 	if !ok || target.Kind == protocol.KindScript || !c.ownsRefreshRecipient(id) {
 		return

@@ -148,6 +148,7 @@ func (s *controllerSpawner) List(_ context.Context, opts tools.ListOpts) ([]tool
 func boolPtr(v bool) *bool { return &v }
 
 func (s *controllerSpawner) infoFor(snap childstore.Snapshot) tools.AgentInfo {
+	snap.Status = s.c.publishedChildStatus(snap.ChildID, snap.Status)
 	return snapshotInfo(snap, s.hopsTo(snap.ChildID))
 }
 

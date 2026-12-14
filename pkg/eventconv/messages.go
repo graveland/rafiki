@@ -29,8 +29,13 @@ import (
 // an opaque-by-type block a raw-row reader could not name.
 func EventsFromNodes(childID string, nodes []*conv.Node) []*rafikiv1.Event {
 	out := make([]*rafikiv1.Event, 0, len(nodes))
-	for _, n := range nodes {
+	for i, n := range nodes {
 		if ev := EventFromNode(childID, n); ev != nil {
+			if conv.IsClearBoundary(n) && i+1 < len(nodes) {
+				if boundary := compactHandoverBoundary(nodes[i+1]); boundary != nil {
+					ev.Payload = &rafikiv1.Event_CompactionBoundary{CompactionBoundary: boundary}
+				}
+			}
 			out = append(out, ev)
 		}
 	}
@@ -94,6 +99,34 @@ func EventFromNode(childID string, n *conv.Node) *rafikiv1.Event {
 		}
 	}
 	return ev
+}
+
+func compactHandoverBoundary(n *conv.Node) *rafikiv1.CompactionBoundary {
+	if n == nil || n.Msg.Role != msg.User || len(n.Msg.Content) != 1 {
+		return nil
+	}
+	text, ok := n.Msg.Content[0].(msg.Text)
+	if !ok {
+		return nil
+	}
+	kind, body, ok := inject.Classify(text.Text)
+	if !ok || kind != inject.KindHandover {
+		return nil
+	}
+	header, handover, ok := strings.Cut(body, "\n\n")
+	if !ok || handover == "" {
+		return nil
+	}
+	parts := strings.Split(header, " ")
+	if len(parts) != 4 || parts[0] != "compaction" || parts[1] == "" || parts[2] != "from" {
+		return nil
+	}
+	switch parts[3] {
+	case "text", "memory", "file":
+	default:
+		return nil
+	}
+	return &rafikiv1.CompactionBoundary{Trigger: "compact", OperationId: parts[1], HandoverBytes: proto.Int32(int32(len(handover))), HandoverSource: parts[3]}
 }
 
 // CompactionSummaryText is the summary a compaction_summary message carries, as

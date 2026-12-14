@@ -14,6 +14,8 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/slashcmd"
+
 	"go.graveland.dev/rafiki/pkg/store"
 
 	"github.com/multigres/testkit/assert"
@@ -603,4 +605,22 @@ func TestUserMessageFromMultipleClaudeRelayBlocks(t *testing.T) {
 		ck.Eq(body, cb.GetText().GetText())
 	}
 	ck.Eq("output\n\n"+relay(first), blocks[0].(msg.ToolResult).Content[0].(msg.Text).Text, "stored content is untouched")
+}
+
+func TestEventsFromNodesAnnotatesCompactBoundary(t *testing.T) {
+	c := assert.NewAborting(t)
+	root := node(1, msg.User, slashcmd.ClearBoundaryText)
+	root.Kind = conv.KindClear
+	const handover = "resume from π"
+	rendered, err := inject.Render(inject.KindHandover, "compaction cop_test from memory\n\n"+handover)
+	c.NoError(err)
+	events := eventconv.EventsFromNodes("child", []*conv.Node{root, node(2, msg.User, rendered)})
+	b := events[0].GetCompactionBoundary()
+	c.Eq("compact", b.GetTrigger())
+	c.Eq("cop_test", b.GetOperationId())
+	c.Eq("memory", b.GetHandoverSource())
+	c.Eq(int32(len(handover)), b.GetHandoverBytes())
+	c.Eq("clear", eventconv.EventFromNode("child", root).GetCompactionBoundary().GetTrigger())
+	events = eventconv.EventsFromNodes("child", []*conv.Node{root, node(2, msg.User, "ordinary message")})
+	c.Eq("clear", events[0].GetCompactionBoundary().GetTrigger())
 }

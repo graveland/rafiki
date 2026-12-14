@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package integration_test
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/google/uuid"
+	"github.com/multigres/testkit/assert"
+
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
+)
+
+func TestCompactionFundi(t *testing.T) {
+	for _, crash := range []bool{false, true} {
+		name := "live"
+		if crash {
+			name = "crash_after_terminal_tool_result"
+		}
+		t.Run(name, func(t *testing.T) { testCompactionFundi(t, crash) })
+	}
+}
+
+func testCompactionFundi(t *testing.T, crash bool) {
+	a := assert.NewAborting(t)
+	daemonID := nextDaemonID()
+	d := bootDaemonDB(t, daemonID, noRealProviderEnv()...)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	defer pool.Close()
+	ctx := t.Context()
+	const handover = "handover from the abandoned context"
+	const after = "operator follow-up held until handover"
+	const compact = `{"id":"msg_compact","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"` + handover + `"}}],"usage":{"input_tokens":4,"output_tokens":2}}`
+	const reply = `{"id":"msg_reply","type":"message","role":"assistant","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"after compact"}],"usage":{"input_tokens":4,"output_tokens":2}}`
+	path := filepath.Join(t.TempDir(), "fake-turns.ndjson")
+	a.NoError(os.WriteFile(path, []byte(compact+"\n"+reply+"\n"), 0600))
+	ctl := d.control(t)
+	res, err := ctl.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-x", Cwd: t.TempDir(), NoSession: true, ExtraArgs: []string{"--fake-turns", path}}))
+	a.NoError(err, "spawn")
+	id := res.Msg.GetChildId()
+	suffix := strings.ReplaceAll(uuid.NewString(), "-", "")
+	fn := "conversations.test_compact_" + suffix
+	tr := "test_compact_" + suffix
+	// The fixture rejects just this child's admitted -> done CAS, AFTER the
+	// engine has persisted its tool result. No production hook or sleep decides
+	// when we hit the crash window. An advisory lock lets the test lift the cut.
+	conn, err := pool.Acquire(ctx)
+	a.NoError(err)
+	defer conn.Release()
+	key := time.Now().UnixNano()
+	_, err = conn.Exec(ctx, `SELECT pg_advisory_lock($1)`, key)
+	a.NoError(err)
+	_, err = pool.Exec(ctx, fmt.Sprintf(`CREATE FUNCTION %s() RETURNS trigger LANGUAGE plpgsql AS $$
+ BEGIN IF NEW.child_id=%s AND NEW.phase='done' AND NOT pg_try_advisory_xact_lock(%d)
+ THEN RAISE EXCEPTION 'compaction integration transaction barrier'; END IF; RETURN NEW; END $$;
+ CREATE TRIGGER %s BEFORE UPDATE ON conversations.child_compaction FOR EACH ROW EXECUTE FUNCTION %s()`, fn, "'"+id+"'", key, tr, fn))
+	a.NoError(err)
+	defer func() {
+		_, _ = pool.Exec(ctx, `DROP TRIGGER IF EXISTS `+tr+` ON conversations.child_compaction; DROP FUNCTION IF EXISTS `+fn+`()`)
+	}()
+	defer func() {
+		_, _ = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, key)
+		_, _ = pool.Exec(ctx, `DELETE FROM conversations.child_compaction WHERE child_id=$1`, id)
+	}()
+	sendPrompt(t, ctl, id, "old working set")
+	var op, head, cid string
+	waitCompaction(t, d, "durable terminal tool result", func() bool {
+		return pool.QueryRow(ctx, `SELECT op.id,op.head_node_id,c.id::text FROM conversations.child_compaction op JOIN conversations.conversation c ON c.external_ref=op.child_id WHERE op.child_id=$1 AND op.phase='admitted' AND EXISTS (SELECT 1 FROM conversations.conversation_message m WHERE m.conversation_id=c.id AND m.content::text LIKE '%' || 'Compaction ' || op.id || ' accepted%' )`, id).Scan(&op, &head, &cid) == nil
+	})
+	waitForStatus(t, d, id, string(protocol.StatusCompacting), 5*time.Second)
+	sendPrompt(t, ctl, id, after)
+	if crash {
+		// A new fake sender starts at record zero. Its first reply must belong to
+		// the queued prompt, never a resumed call from the old tool-result tail.
+		a.NoError(d.proc.Process.Kill())
+		_ = d.proc.Wait()
+		a.NoError(os.WriteFile(path, []byte(reply+"\n"), 0600))
+		d = restartResumeDaemon(t, d, daemonID, "")
+	}
+	_, err = conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, key)
+	a.NoError(err)
+	waitCompaction(t, d, "compaction followed by operator turn", func() bool {
+		var yes bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.conversation_message WHERE conversation_id=$1::uuid AND content::text LIKE '%after compact%')`, cid).Scan(&yes)
+		return err == nil && yes
+	})
+	var phase, boundary string
+	a.NoError(pool.QueryRow(ctx, `SELECT phase,boundary_node_id FROM conversations.child_compaction WHERE id=$1`, op).Scan(&phase, &boundary))
+	a.Eq("done", phase)
+	var roots, calls int
+	a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_message WHERE conversation_id=$1::uuid AND kind='clear' AND parent_id IS NULL`, cid).Scan(&roots))
+	a.Eq(1, roots)
+	a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_turn WHERE conversation_id=$1::uuid`, cid).Scan(&calls))
+	a.Eq(2, calls, "any old-context auto-resume adds a call")
+	var hand, prompt string
+	a.NoError(pool.QueryRow(ctx, `SELECT h.content::text,p.content::text FROM conversations.conversation_message h JOIN conversations.conversation_message p ON p.parent_id=h.id WHERE h.parent_id=$1::uuid`, boundary).Scan(&hand, &prompt))
+	a.StrContains(hand, handover)
+	a.StrContains(hand, "compaction "+op+" from text")
+	a.StrContains(prompt, after)
+	var tag string
+	a.NoError(pool.QueryRow(ctx, `SELECT node_id::text FROM conversations.agent_tag WHERE name=$1`, "compact-"+op).Scan(&tag))
+	a.Eq(head, tag)
+}
+
+func waitCompaction(t *testing.T, d *daemon, what string, ready func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if ready() {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("waiting for %s\n%s", what, d.stderr.tail(8000))
+}

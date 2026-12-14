@@ -3805,6 +3805,30 @@ frame (not a slash command or inbox entry):
 {"type":"compact","id":"frame-id","operation_id":"cop_...","message":"<rendered hand-over envelope>","handover_bytes":123,"handover_source":"text"}
 ```
 
+The fundi `compact` tool must be the only tool call in its response. A live child
+can hand over nonempty UTF-8 text (at most 32 KiB) as `handover`, or resolve it
+with its own memory-read capability via `memory`. Secret values are refused at
+admission and checked again before delivery. `file` is not available for fundi pending confined executor reads.
+Claude admission is not enabled
+by the fundi operation.
+
+Admission reserves a durable operation and saves the old head as a lineage tag
+`compact-<operation-id>`. The `compact-` tag prefix is reserved. While the op
+is unfinished, the daemon publishes `compacting` and holds durable inbox and
+peer messages and volatile orphan deliveries. `admitted` goes directly to
+`done` for fundi: the clear root, its hand-over (first message), and the phase
+advance commit together. `draining`, `relaunching`, and `delivering` are
+reserved for Claude. Kill and Close cancel open operations; a `failed`
+operation is visible as `compaction failed: <error>` and does not hold input.
+Operator Resume cancels a failed operation and reopens the recorded session.
+Recovery dispatches admitted fundi work before replay, without running the old
+context's automatic continuation.
+
+Before downgrading to a daemon without compaction support, wait until
+`SELECT count(*) FROM conversations.child_compaction WHERE phase IN ('admitted','draining','relaunching','delivering')`
+is zero.
+
+
 `handover_source` is `text`, `file`, or `memory`. The frame runs after the
 in-flight turn and ahead of already-queued prompts. The runtime first prepares
 its new prompt with current pins, without calling the model. If preparation

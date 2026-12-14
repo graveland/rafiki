@@ -74,7 +74,7 @@ var errInboxBudgetHeld = errors.New("inbox: held, the child is over its budget")
 // quietDeferral reports whether a delivery error is a queued-not-failed
 // outcome: the batch stays pending and the caller has nothing to warn about.
 func quietDeferral(err error) bool {
-	return errors.Is(err, errInboxDeferred) || errors.Is(err, errInboxBudgetHeld)
+	return errors.Is(err, errInboxDeferred) || errors.Is(err, errInboxBudgetHeld) || errors.Is(err, errInboxCompactionHeld)
 }
 
 // newInboxQueue builds the controller's queue. Validation runs before persist
@@ -345,6 +345,9 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		return false, err
 	}
 
+	if _, held := c.compactionHeld(b.ChildID); held && (len(b.IDs) != 1 || !c.compactionExemptRow(b.ChildID, b.IDs[0])) {
+		return false, errInboxCompactionHeld
+	}
 	snap, ok := c.st.Get(b.ChildID)
 	// This source never bypasses idle or budget through DeliverSteer.
 	if b.Source == inbox.WorkerSilenceSource && b.Mode != inbox.ModePrompt {
@@ -688,6 +691,9 @@ func (c *Controller) deliverOrphans(childID string, orphans []inbox.Inbound) {
 	if len(orphans) == 0 {
 		return
 	}
+	if c.parkCompactionOrphans(childID, orphans) {
+		return
+	}
 	// Serialize storing an outage fallback with budget-release draining, so a
 	// release cannot run just before a held fragment becomes visible to it.
 	c.heldSettleMu.Lock()
@@ -770,6 +776,9 @@ func (a connectAccepter) Accept(ctx context.Context, in inbox.Inbound) (string, 
 		return "", err
 	}
 	if in.Mode == inbox.ModeAbort && a.c.isClaudeAbortTarget(in.ChildID) {
+		if _, held := a.c.compactionHeld(in.ChildID); held {
+			return "", compactBusy()
+		}
 		return "", a.c.handleClaudeAbort(in.ChildID)
 	}
 	// The command layer classifies BEFORE the message is persisted, exactly as
@@ -1013,6 +1022,9 @@ func (c *Controller) releaseHeldInbox(rootID string) {
 	defer cancel()
 	for _, id := range ids {
 		if _, halted := c.budgetHalted(id); halted {
+			continue
+		}
+		if _, held := c.compactionHeld(id); held {
 			continue
 		}
 		if snap, ok := c.st.Get(id); !ok || snap.Status == protocol.StatusExited {
