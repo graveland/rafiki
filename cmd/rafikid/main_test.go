@@ -3,11 +3,22 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
 	"os"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/routing"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -39,9 +50,86 @@ func TestMain(m *testing.M) {
 	// and without this a test that exercises resolveSpawnPlan writes launch
 	// files into the developer's real ~/.local/state/rafiki.
 	os.Setenv("XDG_STATE_HOME", dir)
+	// Bare controllers leave Catalog nil. Fundi warms its fallback catalog
+	// via http.DefaultClient, even if no prompt is sent. Keep that client
+	// synthetic/loopback-only without overriding explicitly injected clients
+	// or http.DefaultTransport (which some isolated tests replace).
+	loopback := &http.Transport{DialContext: (&net.Dialer{Control: func(_, addr string, _ syscall.RawConn) error {
+		host, _, err := net.SplitHostPort(addr)
+		if err != nil || !testLoopbackIP(host) {
+			return errUnexpectedTestHTTPHost
+		}
+		return nil
+	}}).DialContext}
+	http.DefaultClient.Transport = offlineCatalogTransport{loopback: loopback}
 	code := m.Run()
+	loopback.CloseIdleConnections()
 	os.RemoveAll(dir)
 	os.Exit(code)
+}
+
+var errUnexpectedTestHTTPHost = errors.New("daemon test default HTTP client refuses non-loopback requests")
+
+type offlineCatalogTransport struct{ loopback http.RoundTripper }
+
+func testLoopbackIP(host string) bool {
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().IsLoopback()
+}
+
+func (tr offlineCatalogTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method == http.MethodGet && r.URL.String() == "https://openrouter.ai/api/v1/models" {
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Request: r,
+			Body: io.NopCloser(strings.NewReader(`{"data":[{"id":"fixture/offline-model","context_length":12345}]}`)),
+		}, nil
+	}
+	// This applies to each redirect hop too. The private transport has no
+	// proxy and its dialer checks the actual address (including localhost).
+	if host := r.URL.Hostname(); !strings.EqualFold(host, "localhost") && !testLoopbackIP(host) {
+		return nil, errUnexpectedTestHTTPHost
+	}
+	return tr.loopback.RoundTrip(r)
+}
+
+func TestDefaultModelCatalogIsOffline(t *testing.T) {
+	cat := routing.NewModelCatalog(http.DefaultClient, time.Hour, slog.Default())
+	got, _, ok := cat.ContextWindow("fixture/offline-model")
+	ck := assert.NewAborting(t)
+	ck.True(ok, "default in-process catalog must read the synthetic snapshot")
+	ck.Eq(12345, got)
+}
+
+func TestDefaultHTTPClientRefusesExternalRequests(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const external = "http://192.0.2.1/unexpected"
+	// Make an actual request through DefaultClient, not just a predicate
+	// check. A local fixture must work, but its external redirect must not.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, external, http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	get := func(url string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		ck.NoError(err)
+		resp, err := http.DefaultClient.Do(req)
+		if resp != nil {
+			defer resp.Body.Close()
+		}
+		return resp, err
+	}
+	resp, err := get(srv.URL)
+	ck.NoError(err)
+	ck.Eq(http.StatusNoContent, resp.StatusCode)
+	for _, url := range []string{external, "https://openrouter.ai/api/v1/providers", srv.URL + "/redirect"} {
+		_, err := get(url)
+		ck.True(errors.Is(err, errUnexpectedTestHTTPHost), "expected fixture refusal for %s, got %v", url, err)
+	}
 }
 
 // TestParseControlListenAddr covers every spelling of RAFIKI_CONTROL_LISTEN
