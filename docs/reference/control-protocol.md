@@ -3355,6 +3355,9 @@ fork N from I with an empty cursor, which resolves to I's last completed turn �
 the boundary itself when the tail is empty; then `Kill`s and `Close`s I with
 `TARGET_ONLY` — the stop comes first because `Close` finalizes an EXITED child
 and refuses a live one (`ErrNotExited`).
+The helper omits the destination preset and explicit request pins so they do
+not change its compaction prompt. It inherits source pins through the normal
+fork path; the destination preset and request pins go to N.
 I is closed, never deleted: N's fork edge names a node in its conversation, and
 that conversation is the audit record of the summary. Nothing mutates the
 source — it is named as the first fork edge and read for its model, and only a

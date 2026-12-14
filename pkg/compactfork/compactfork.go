@@ -132,15 +132,16 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	}
 
 	// Spawn the intermediate: a fork of the source's last completed turn, on the
-	// source's own model. Preset and FromTag are cleared because the
-	// intermediate must not use the destination preset, and from_tag is
-	// exclusive with fork_from. The caller's explicit pins still apply to
-	// both spawns and can shape the intermediate's summary.
+	// source's own model. Leave the destination preset and explicit pins for
+	// the final fork: they can break the source prompt cache and add tokens
+	// to the near-window compaction request. The intermediate inherits source
+	// pins through its normal fork edge. FromTag is exclusive with ForkFrom.
 	intermediateReq := cloneRequest(req)
 	intermediateReq.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{ChildId: source}
 	intermediateReq.Model = opt.SourceModel
 	intermediateReq.Name = name
 	intermediateReq.Preset = ""
+	intermediateReq.Pins = nil
 	intermediateReq.SkipDerivedIndex = true
 	intermediateReq.FromTag = ""
 	spawned, err := c.Spawn(ctx, connect.NewRequest(intermediateReq))
@@ -369,7 +370,7 @@ func estimateText(text string) int {
 
 // cloneRequest copies every field of a SpawnRequest so Run can rewrite the fork
 // edge without touching the caller's message. Deep-copy the pin slice and
-// its messages so each spawn and the caller own their pins independently.
+// its messages so any spawn retaining explicit pins owns them independently.
 // Run only replaces top-level fields; other nested data is shared read-only.
 // TestRunCloneRequestKeepsEveryField checks the field list against the descriptor.
 func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {

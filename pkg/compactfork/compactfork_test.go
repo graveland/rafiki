@@ -670,7 +670,7 @@ func TestCompactForkKeepsNotify(t *testing.T) {
 	c.Eq("result", f.spawns[1].GetNotify(), "fork notify")
 }
 
-func TestCompactForkKeepsIndependentExplicitPins(t *testing.T) {
+func TestCompactForkAppliesDestinationPinsOnlyToFinalFork(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := &fakeControl{
 		spawnIDs: []string{intermediateID, forkID},
@@ -687,31 +687,27 @@ func TestCompactForkKeepsIndependentExplicitPins(t *testing.T) {
 
 	request := baseRequest()
 	request.Pins = []*rafikiv1.PinSpec{
-		{Text: "Keep the handover brief"},
-		{MemoryPath: "projects.rafiki.testing.gates"},
+		{Text: "Keep the handover brief", Why: "destination instructions"},
+		{MemoryPath: "projects.rafiki.testing.gates", Why: "destination reference"},
 	}
+	want := proto.CloneOf(request)
 	_, err := Run(context.Background(), f, request, opt)
 	c.Require().NoError(err, "run")
 	c.Require().Len(f.spawns, 2, "one intermediate and one fork")
 	intermediate, fork := f.spawns[0], f.spawns[1]
+	c.Eq(sourceID, intermediate.GetForkFrom().GetChildId(), "normal source fork supplies inherited pins")
+	c.Eq(sourceModel, intermediate.GetModel(), "compact on the source model")
 	c.Eq("", intermediate.GetPreset(), "the destination preset does not shape the summary")
-	c.Eq("implementer", fork.GetPreset(), "destination preset")
-	for i, spawn := range f.spawns {
-		c.Len(spawn.GetPins(), len(request.Pins), "spawn %d pin count", i)
-		for j, pin := range spawn.GetPins() {
-			c.True(proto.Equal(request.Pins[j], pin), "spawn %d pin %d", i, j)
-			c.True(pin != request.Pins[j], "spawn %d shares caller's pin %d", i, j)
-		}
-	}
-	for i := range request.Pins {
-		c.True(intermediate.Pins[i] != fork.Pins[i], "spawns share pin %d", i)
-	}
+	c.Len(intermediate.GetPins(), 0, "destination pins must not change the near-window compaction prompt")
 
-	// Replace a slice slot on each spawn to also detect shared backing arrays.
-	intermediate.Pins[0] = &rafikiv1.PinSpec{Text: "only intermediate"}
+	c.Eq(intermediateID, fork.GetForkFrom().GetChildId(), "destination forks the compacted helper")
+	c.Eq(want.GetPreset(), fork.GetPreset(), "destination preset")
+	c.True(proto.Equal(want, request), "Run must not change the caller's request")
+	c.Require().Len(fork.GetPins(), len(want.GetPins()), "destination receives all explicit pins")
+	for i, pin := range fork.GetPins() {
+		c.True(proto.Equal(want.Pins[i], pin), "destination pin %d content and order", i)
+		c.True(pin != request.Pins[i], "destination shares caller's pin %d", i)
+	}
 	fork.Pins[1] = &rafikiv1.PinSpec{Text: "only fork"}
-	c.Eq("Keep the handover brief", fork.Pins[0].GetText(), "fork slot independent of intermediate")
-	c.Eq("projects.rafiki.testing.gates", intermediate.Pins[1].GetMemoryPath(), "intermediate slot independent of fork")
-	c.Eq("Keep the handover brief", request.Pins[0].GetText(), "caller slot independent of intermediate")
-	c.Eq("projects.rafiki.testing.gates", request.Pins[1].GetMemoryPath(), "caller slot independent of fork")
+	c.True(proto.Equal(want, request), "destination must own its pin slice")
 }
