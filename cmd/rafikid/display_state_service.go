@@ -42,26 +42,37 @@ func (c *Controller) displayFacts(childID string) (displayFacts, bool) {
 
 // displayBatch holds per-list answers computed once for a whole listing, so
 // each child's display state is a map lookup instead of its own tree scan and
-// database round trip. A nil batch (or a nil field) makes displayFactsWith
-// compute that fact for the single child.
+// database round trip. A nil batch (or a nil schedule field) makes
+// displayFactsWith compute that fact for the single child.
 type displayBatch struct {
-	liveCounts    map[string]int
-	openSchedules map[string]int
+	liveCounts        map[string]int
+	openSchedules     map[string]int
+	failedCompactions map[string]string
 }
 
 // newDisplayBatch computes the list-wide facts for ids. A failed schedule
 // count is logged and leaves openSchedules nil, which falls back to the
 // per-child lookup rather than reading as "no schedules".
-func (c *Controller) newDisplayBatch(ids []string) *displayBatch {
+func (c *Controller) newDisplayBatch(ids, exited []string) *displayBatch {
 	b := &displayBatch{liveCounts: c.st.DescendantCounts(isLiveDescendantStatus)}
+	ctx, cancel := context.WithTimeout(context.Background(), displayStateScheduleTimeout)
+	defer cancel()
 	if c.schedules != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), displayStateScheduleTimeout)
-		defer cancel()
 		counts, err := c.schedules.CountOpen(ctx, ids)
 		if err != nil {
 			slog.Warn("display state: count open schedules", "children", len(ids), "error", err)
 		} else {
 			b.openSchedules = counts
+		}
+	}
+	if c.compactions != nil && len(exited) != 0 {
+		// A failed batch read means the display fact is unavailable, not that
+		// we should retry the same store once for every child in the listing.
+		failed, err := c.compactions.FailedErrors(ctx, exited)
+		if err != nil {
+			slog.Warn("display state: failed compactions unavailable", "children", len(ids))
+		} else {
+			b.failedCompactions = failed
 		}
 	}
 	return b
@@ -79,14 +90,19 @@ func (c *Controller) displayFactsWith(childID string, batch *displayBatch) (disp
 		LastTurnError: snap.LastTurnError,
 	}
 	if c.compactions != nil && snap.Status == protocol.StatusExited {
-		ctx, cancel := context.WithTimeout(c.baseCtx, 2*time.Second)
-		op, open, err := c.compactions.Open(ctx, childID)
-		cancel()
-		if err == nil && open && op.Phase == compactops.PhaseFailed {
-			f.CompactionError = op.Error
-			if f.CompactionError == "" {
-				f.CompactionError = "unknown error"
+		var failed bool
+		if batch != nil {
+			f.CompactionError, failed = batch.failedCompactions[childID]
+		} else {
+			ctx, cancel := context.WithTimeout(c.baseCtx, displayStateScheduleTimeout)
+			op, open, err := c.compactions.Open(ctx, childID)
+			cancel()
+			if err == nil && open && op.Phase == compactops.PhaseFailed {
+				f.CompactionError, failed = op.Error, true
 			}
+		}
+		if failed && f.CompactionError == "" {
+			f.CompactionError = "unknown error"
 		}
 	}
 	if raw := snap.Labels[rateLimitResumeLabel]; raw != "" {

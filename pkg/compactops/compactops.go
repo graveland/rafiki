@@ -63,6 +63,7 @@ type Store interface {
 	Admit(ctx context.Context, op Op) (Op, error)
 	Get(ctx context.Context, id string) (Op, error)
 	Open(ctx context.Context, childID string) (Op, bool, error) // includes failed
+	FailedErrors(ctx context.Context, childIDs []string) (map[string]string, error)
 	Advance(ctx context.Context, id, daemonID string, from, to Phase, set Fields) (Op, error)
 	CancelOpen(ctx context.Context, childID, daemonID, reason string) (Op, bool, error)
 	ForDaemon(ctx context.Context, daemonID string) ([]Op, error) // current child ownership, including failed

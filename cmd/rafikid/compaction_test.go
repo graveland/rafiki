@@ -6,9 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +19,11 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/compactopsdb"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/store"
 )
 
 func TestCompactionAdmissionSources(t *testing.T) {
@@ -61,8 +66,20 @@ func TestCompactionAdmissionSources(t *testing.T) {
 	a.Eq(filepath.Join(dir, "good"), ref)
 }
 
+type noOpenCompaction struct {
+	compactops.Store
+	opens atomic.Int32
+}
+
+func (s *noOpenCompaction) Open(context.Context, string) (compactops.Op, bool, error) {
+	s.opens.Add(1)
+	return compactops.Op{}, false, nil
+}
+
 func TestCompactionAdmissionLifecycleAndBudget(t *testing.T) {
 	c := newTestController(t)
+	storage := &noOpenCompaction{}
+	c.compactions = storage
 	a := assert.NewAborting(t)
 	id := spawnTestChild(t, c, nil)
 	s := compactService{c: c, childID: id}
@@ -82,9 +99,9 @@ func TestCompactionAdmissionLifecycleAndBudget(t *testing.T) {
 	refuse("lifecycle operation")
 	c.spawnClaims.release(id)
 	a.NoError(c.st.Update(id, func(s *childstore.Session) { s.Kind = protocol.KindFundi }))
-	c.compactions = compactopsdb.New(nil) // halted admission must never reach storage
 	c.breaches.mark(id)
 	refuse("budget-halted")
+	a.Eq(int32(0), storage.opens.Load(), "halted admission must never reach storage")
 	c.breaches.clear(id)
 	for _, kind := range []string{protocol.KindScript, protocol.KindFundi} {
 		a.NoError(c.st.Update(id, func(s *childstore.Session) { s.Kind = kind; s.Native = kind == protocol.KindFundi }))
@@ -92,7 +109,6 @@ func TestCompactionAdmissionLifecycleAndBudget(t *testing.T) {
 	}
 	s.childID = "missing"
 	refuse("live registered agent")
-	c.compactions = nil
 }
 
 func TestCompactionHoldDelivery(t *testing.T) {
@@ -155,24 +171,208 @@ func TestCompactionRecoverySeedsHoldBeforeReplay(t *testing.T) {
 	a.False(held, "failed operations are open but not holds")
 }
 
+func liveCompaction(t *testing.T, c *Controller, id string) compactops.Op {
+	t.Helper()
+	ch, live := c.cm.Get(id)
+	a := assert.NewAborting(t)
+	a.True(live)
+	snap, _ := c.st.Get(id)
+	op, err := c.compactions.Admit(t.Context(), compactops.Op{ChildID: id, OwnerUserID: snap.OwnerUserID, DaemonID: c.daemonID, ChildKind: protocol.KindFundi, Handover: "test", HandoverSource: "text"})
+	a.NoError(err)
+	// Install the live association without scheduling the first attempt.
+	// Kill and exit will kick the driver through the normal paths.
+	c.holdCompaction(id, op.ID)
+	c.compactMu.Lock()
+	c.compactRuns[id].runner = ch
+	c.compactMu.Unlock()
+	return op
+}
+
 func TestCompactionKillWins(t *testing.T) {
 	a := assert.NewAborting(t)
-	f, id, op := compactionFixture(t)
+	f := newForkFixture(t)
 	c := f.ctrl
-	c.holdCompaction(id, op.ID)
-	c.schedGate.open = true
-	writes := 0
-	c.sendFrameFn = func(string, json.RawMessage) error { writes++; return nil }
-	// The durable child exists but has no attached process; Kill still has to
-	// win over a pending recovery's compact frame.
-	_, _ = c.Kill(t.Context(), id, 0, 0)
+	c.compactions = compactopsdb.New(f.pool)
+	id := spawnFundiChild(t, c)
+	ch, _ := c.cm.Get(id)
+	op := liveCompaction(t, c, id)
+	var writes atomic.Int32
+	c.sendFrameFn = func(string, json.RawMessage) error { writes.Add(1); return nil }
+	_, end, err := (compactService{c: c, childID: id}).Compact(t.Context(), "second handover", "", "")
+	a.EqualError(err, compactBusy().Error())
+	a.False(end)
+	res, err := c.Kill(t.Context(), id, 0, 0)
+	a.NoError(err)
+	a.False(res.Abandoned)
+	assertRunnerStopped(t, ch.Done())
 	c.driveCompaction(id, op.ID)
 	got, err := c.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)
 	a.Eq(compactops.PhaseCancelled, got.Phase)
 	_, held := c.compactionHeld(id)
 	a.False(held)
-	a.Eq(0, writes)
+	a.Eq(int32(0), writes.Load())
+}
+
+type compactionOpenFault struct {
+	compactops.Store
+	unavailable atomic.Bool
+	started     chan struct{}
+	once        sync.Once
+}
+
+func (s *compactionOpenFault) Open(ctx context.Context, id string) (compactops.Op, bool, error) {
+	if s.unavailable.Load() {
+		s.once.Do(func() { close(s.started) })
+		<-ctx.Done()
+		return compactops.Op{}, false, ctx.Err()
+	}
+	return s.Store.Open(ctx, id)
+}
+
+func assertRunnerStopped(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runner remained live")
+	}
+}
+
+func TestCompactionKillStopsBeforeStorageTimeout(t *testing.T) {
+	for _, state := range []string{"no_op", "admitted", "done"} {
+		t.Run(state, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f := newForkFixture(t)
+			c := f.ctrl
+			db := compactopsdb.New(f.pool)
+			fault := &compactionOpenFault{Store: db, started: make(chan struct{})}
+			c.compactions = fault
+			id := spawnFundiChild(t, c)
+			ch, _ := c.cm.Get(id)
+			var op compactops.Op
+			if state != "no_op" {
+				op = liveCompaction(t, c, id)
+			}
+			fault.unavailable.Store(true)
+			killed := make(chan error, 1)
+			go func() { _, err := c.Kill(t.Context(), id, 0, 0); killed <- err }()
+			assertRunnerStopped(t, ch.Done())
+			select {
+			case <-fault.started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Kill never checked cancellation")
+			}
+			a.StrContains(connectapi.ConnectErr(<-killed).Error(), "child stopped; compaction cancellation was not confirmed")
+			_, held := c.compactionHeld(id)
+			a.Eq(state != "no_op", held)
+			if !held {
+				return
+			}
+			got, err := db.Get(t.Context(), op.ID)
+			a.NoError(err)
+			a.Eq(compactops.PhaseAdmitted, got.Phase)
+			fault.unavailable.Store(false)
+			if state == "done" {
+				// A commit can win before cancellation has a durable answer.
+				boundary := "committed-but-unwitnessed"
+				_, err := db.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDone, compactops.Fields{BoundaryNodeID: &boundary})
+				a.NoError(err)
+			}
+			c.openScheduleGate(t.Context())
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				if _, held = c.compactionHeld(id); !held {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			a.False(held, "reconcile the stopped operation without dispatch or reattach")
+			got, err = db.Get(t.Context(), op.ID)
+			a.NoError(err)
+			want := compactops.PhaseCancelled
+			if state == "done" {
+				want = compactops.PhaseDone
+			}
+			a.Eq(want, got.Phase)
+			_, live := c.cm.Get(id)
+			a.False(live)
+		})
+	}
+}
+
+func TestCompactionKillStopsUnderLifecycleContention(t *testing.T) {
+	c := newTestController(t)
+	a := assert.NewAborting(t)
+	id := spawnFundiChild(t, c)
+	ch, _ := c.cm.Get(id)
+	a.True(c.spawnClaims.tryClaim(id))
+	released := false
+	defer func() {
+		if !released {
+			c.spawnClaims.release(id)
+		}
+	}()
+	done := make(chan error, 1)
+	go func() { _, err := c.Kill(t.Context(), id, 0, 0); done <- err }()
+	assertRunnerStopped(t, ch.Done())
+	a.True(c.spawnClaims.relaunching(id), "Kill did not steal the active claim")
+	c.spawnClaims.release(id)
+	released = true
+	select {
+	case err := <-done:
+		a.NoError(err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Kill did not complete after claim release")
+	}
+}
+
+func TestCompactionLeaseLossStopsUnderLifecycleContention(t *testing.T) {
+	for _, held := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unheld", true: "held"}[held], func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f := newForkFixture(t)
+			c := f.ctrl
+			c.daemonID = "test-old-holder"
+			c.leases = store.NewLeases(f.pool)
+			c.compactions = compactopsdb.New(f.pool)
+			id := spawnFundiChild(t, c)
+			ch, _ := c.cm.Get(id)
+			c.heldLeasesMu.Lock()
+			old := c.heldLeases[id]
+			c.heldLeasesMu.Unlock()
+			a.True(old.Held())
+			var op compactops.Op
+			if held {
+				op = liveCompaction(t, c, id)
+			}
+			a.True(c.spawnClaims.tryClaim(id))
+			defer c.spawnClaims.release(id)
+			_, err := f.pool.Exec(t.Context(), `UPDATE conversations.conversation_lease SET expires_at=now()-interval '1 second' WHERE conversation_id=$1::uuid`, old.ConversationID)
+			a.NoError(err)
+			peer, won, err := c.leases.Acquire(t.Context(), old.ConversationID, "test-new-holder", time.Minute)
+			a.NoError(err)
+			a.True(won)
+			_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id=$2 WHERE child_id=$1`, id, peer.Holder)
+			a.NoError(err)
+			c.renewLeasesOnce(t.Context())
+			assertRunnerStopped(t, ch.Done())
+			a.True(waitForChildRemoval(c.cm, id, 3*time.Second))
+			a.True(c.spawnClaims.relaunching(id))
+			a.False(c.holdsLease(id))
+			won, err = c.leases.Renew(t.Context(), peer, time.Minute)
+			a.NoError(err)
+			a.True(won, "the old runner cannot release the successor's lease")
+			var currentOwner string
+			a.NoError(f.pool.QueryRow(t.Context(), `SELECT daemon_id FROM conversations.child WHERE child_id=$1`, id).Scan(&currentOwner))
+			a.Eq(peer.Holder, currentOwner, "exit cannot overwrite the adopted row")
+			if held {
+				got, err := c.compactions.Get(t.Context(), op.ID)
+				a.NoError(err)
+				a.Eq(compactops.PhaseAdmitted, got.Phase, "lease loss is not an operator cancel")
+			}
+		})
+	}
 }
 
 func TestCompactionResumeOfFailedCancels(t *testing.T) {
@@ -289,4 +489,93 @@ func TestCompactionUnsentDarajaTombstoneCancelsExactReservation(t *testing.T) {
 	closed, err := f.store.IsClosed(t.Context(), id)
 	a.NoError(err)
 	a.True(closed)
+}
+
+func TestCompactionCloseOwnership(t *testing.T) {
+	for _, owner := range []string{"unclaimed", "foreign"} {
+		t.Run(owner, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f, id, op := compactionFixture(t)
+			c := f.ctrl
+			var daemonID any
+			if owner == "foreign" {
+				daemonID = "another-daemon"
+			}
+			_, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id=$2 WHERE child_id=$1`, id, daemonID)
+			a.NoError(err)
+			// Exercise the common production tombstone, after the in-memory
+			// gate, as if the row's owner changed before DeleteOwned took its lock.
+			err = c.tombstoneChild(id)
+			want := compactops.PhaseCancelled
+			if owner == "foreign" {
+				a.EqualError(err, "close "+id+": childstoredb: close fenced by child ownership")
+				want = compactops.PhaseAdmitted
+			} else {
+				a.NoError(err)
+			}
+			got, err := c.compactions.Get(t.Context(), op.ID)
+			a.NoError(err)
+			a.Eq(want, got.Phase)
+			closed, err := f.store.IsClosed(t.Context(), id)
+			a.NoError(err)
+			a.Eq(owner == "unclaimed", closed)
+		})
+	}
+}
+
+type displayCompactionReads struct {
+	compactops.Store
+	calls, singles int
+	timeout        bool
+	deadline       time.Duration
+}
+
+func (s *displayCompactionReads) FailedErrors(ctx context.Context, ids []string) (map[string]string, error) {
+	s.calls++
+	if d, ok := ctx.Deadline(); ok {
+		s.deadline = time.Until(d)
+	}
+	if s.timeout {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.Store.FailedErrors(ctx, ids)
+}
+
+func (s *displayCompactionReads) Open(ctx context.Context, id string) (compactops.Op, bool, error) {
+	s.singles++
+	return s.Store.Open(ctx, id)
+}
+
+func TestDisplayStateCompactionBatch(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	reason := "fixture failure"
+	_, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason})
+	a.NoError(err)
+	a.NoError(c.st.Update(id, func(s *childstore.Session) { s.Status = protocol.StatusExited }))
+	for i := range 40 {
+		c.st.Insert(&childstore.Session{ChildID: fmt.Sprintf("c_batch_%d", i), Status: protocol.StatusExited})
+	}
+	store := &displayCompactionReads{Store: c.compactions}
+	c.compactions = store
+	kept := c.st.List()
+	for _, timeout := range []bool{false, true} {
+		store.timeout = timeout
+		start := time.Now()
+		sums := c.summariesFor(kept)
+		a.True(time.Since(start) < displayStateScheduleTimeout+time.Second, "one shared read deadline for the listing")
+		a.True(store.deadline > 0 && store.deadline <= displayStateScheduleTimeout)
+		a.Eq(0, store.singles)
+		a.Eq(len(kept), len(sums))
+		for _, sum := range sums {
+			if !timeout && sum.ChildID == id {
+				a.Eq(protocol.DisplayFailed, sum.DisplayState)
+			} else {
+				a.Eq(protocol.DisplayExited, sum.DisplayState)
+			}
+		}
+	}
+	a.Eq(2, store.calls, "one query per list, including timeout")
 }

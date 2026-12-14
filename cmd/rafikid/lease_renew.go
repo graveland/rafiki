@@ -116,16 +116,15 @@ func (c *Controller) renewLeasesOnce(ctx context.Context) {
 		defer cancel()
 		return c.leases.Renew(rctx, snapshot[childID], leaseTTL)
 	}
-	renewThenKill(snapshot, renew, c.onLeaseLost)
+	renewThenKill(snapshot, renew, func(id string) { c.onLeaseLost(id, snapshot[id]) })
 }
 
 // renewThenKill renews every lease FIRST, then stops the lost children
 // concurrently.
 //
-// Both halves matter. onLeaseLost blocks on Kill, which waits for the process
-// to be reaped and then for handleChildExit to finish; a takeover invalidates
-// leases in bulk, so killing inline while still iterating lets the unrenewed
-// remainder expire behind the kills, turning a partial takeover into a total one.
+// Both halves matter. onLeaseLost can block while stopping a runner; a
+// takeover invalidates leases in bulk, so killing inline while still iterating
+// lets the unrenewed remainder expire behind the kills.
 func renewThenKill(
 	held map[string]store.Lease,
 	renew func(childID string) (bool, error),
@@ -157,6 +156,8 @@ func renewThenKill(
 	wg.Wait()
 }
 
+const leaseLostReason = "lease lost"
+
 // onLeaseLost stops a child whose conversation was taken over.
 //
 // The database guard fences WRITES; it does not fence SIDE EFFECTS. An engine
@@ -167,8 +168,19 @@ func renewThenKill(
 //
 // No steer frame and no graceful wind-down: the child cannot record a farewell,
 // because recording is exactly what it has lost the right to do.
-func (c *Controller) onLeaseLost(childID string) {
-	c.dropLease(childID)
+func (c *Controller) onLeaseLost(childID string, lost store.Lease) {
+	// Renew worked from a snapshot. Never stop a successor that acquired a
+	// new lease while that network request was in flight.
+	c.heldLeasesMu.Lock()
+	current, held := c.heldLeases[childID]
+	if !held || current.Token != lost.Token {
+		c.heldLeasesMu.Unlock()
+		return
+	}
+	runner, live := c.cm.Get(childID)
+	c.markCompactionStop(childID, false)
+	delete(c.heldLeases, childID)
+	c.heldLeasesMu.Unlock()
 
 	snap, ok := c.st.Get(childID)
 	if !ok {
@@ -178,25 +190,19 @@ func (c *Controller) onLeaseLost(childID string) {
 		"childId", childID, "conversationId", snap.SessionID)
 
 	if err := c.st.Update(childID, func(s *childstore.Session) {
-		s.LastRetryError = "lease lost"
+		s.LastRetryError = leaseLostReason
 	}); err != nil {
 		slog.Warn("record lease-lost reason", "childId", childID, "error", err)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	// Lease loss stops this process, not the durable operation. Its new
-	// owner may be reconciling the admitted operation already.
-	if _, held := c.compactionHeld(childID); held {
-		if current, ok := c.cm.Get(childID); ok {
-			_ = current.StopRunner()
+	// No lifecycle claim and no storage call: the runner that lost its
+	// conversation fence must stop immediately, even under contention.
+	if live {
+		if err := runner.StopRunner(); err != nil {
+			slog.Error("stopping a child after lease loss failed", "childId", childID, "error", err)
 		}
-		c.kickCompaction(childID)
-		return
 	}
-	if _, err := c.Kill(ctx, childID, leaseLossShutdownGrace, leaseLossKillGrace); err != nil {
-		slog.Error("stopping a child after lease loss failed", "childId", childID, "error", err)
-	}
+	c.kickCompaction(childID)
 }
 
 // ReleaseAllLeases drops every held lease on clean shutdown, so a restarting

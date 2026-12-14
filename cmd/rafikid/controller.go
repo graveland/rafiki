@@ -4407,32 +4407,70 @@ const (
 )
 
 func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
-	if !c.spawnClaims.tryClaimStopped(childID) {
-		return protocol.KillResponseData{}, closeLifecycleBusy(childID)
-	}
-	defer c.spawnClaims.release(childID)
-	if err := c.cancelCompaction(ctx, childID, "killed"); err != nil {
-		return protocol.KillResponseData{}, err
-	}
-	if _, held := c.compactionHeld(childID); held {
-		if ch, live := c.cm.Get(childID); live {
-			_ = ch.StopRunner()
-		}
-		defer c.releaseCompaction(childID)
-	}
-	return c.killClaimed(childID, shutdownTimeout, killTimeout)
-}
-
-func (c *Controller) killClaimed(childID string, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
-	// A native thread child has no process: it is a thread inside its parent's
-	// claude process, so there is nothing here to stop and nothing that could
-	// outlive the parent. Refuse BEFORE the side effects below (the daraja
-	// forget, the rate-limit and pending-resume drops) so a refused kill
-	// changes nothing at all, and name the parent the operator has to address.
+	// Native threads have no process; reject before touching the operation or
+	// any pending resume state.
 	if snap, ok := c.st.Get(childID); ok && snap.Native {
 		return protocol.KillResponseData{}, nativeSubagentRefusal(snap)
 	}
 
+	claimed := c.spawnClaims.tryClaimStopped(childID)
+	ch, _ := c.cm.Get(childID)
+	var res protocol.KillResponseData
+	var stopErr error
+	if !claimed {
+		// Stop the local runner now, without revoking another goroutine's
+		// claim. A launch already in flight can publish a replacement, which
+		// we check again after acquiring the claim.
+		held := c.markCompactionStop(childID, true)
+		if ch != nil {
+			snap, _ := c.st.Get(childID)
+			res, stopErr = c.stopForKill(childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
+		}
+		waitCtx, cancel := context.WithTimeout(c.baseCtx, 75*time.Second)
+		defer cancel()
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		for !c.spawnClaims.tryClaimStopped(childID) {
+			select {
+			case <-waitCtx.Done():
+				return res, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "kill: lifecycle reconciliation timed out; cancellation was not confirmed", Err: stopErr}
+			case <-ticker.C:
+			}
+		}
+		current, _ := c.cm.Get(childID)
+		if (current != nil && current != ch) || ch == nil || stopErr != nil || res.Abandoned {
+			ch = current
+			res, stopErr = c.stopForKill(childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
+		} else {
+			// Admission may have installed the hold while we were stopping.
+			c.markCompactionStop(childID, true)
+		}
+		defer c.spawnClaims.release(childID)
+	} else {
+		defer c.spawnClaims.release(childID)
+		res, stopErr = c.stopForKill(childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
+	}
+	// Use the same bounded storage check even for a disconnected caller: the
+	// process has already been stopped, and cancellation is still owed.
+	if err := c.cancelCompaction(context.WithoutCancel(ctx), childID, "killed"); err != nil {
+		c.kickCompaction(childID)
+		message := "child stopped; compaction cancellation was not confirmed"
+		if stopErr != nil || res.Abandoned {
+			message = "child stop was not confirmed; compaction cancellation was not confirmed"
+		}
+		return res, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: message, Err: errors.Join(stopErr, err)}
+	}
+	if (stopErr == nil && !res.Abandoned) || ch == nil {
+		c.releaseCompaction(childID)
+	} else {
+		c.kickCompaction(childID)
+	}
+	return res, stopErr
+}
+
+// Capture ch before stopping it: a held fundi runner can disappear from the
+// manager immediately after lifetime cancellation, and that is a successful stop.
+func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
 	// Revoke the daraja's reconnect credential so a dead child cannot
 	// re-authenticate on a later port scan or stale-connection replay. The
 	// belt dies with the credential: a killed child is settled by the kill
@@ -4457,8 +4495,7 @@ func (c *Controller) killClaimed(childID string, shutdownTimeout, killTimeout ti
 	// while it waited for its executor.
 	c.dropPendingResume(childID)
 
-	ch, ok := c.cm.Get(childID)
-	if !ok {
+	if ch == nil {
 		if snap, ok2 := c.st.Get(childID); ok2 && snap.Status == protocol.StatusExited {
 			return protocol.KillResponseData{}, &connectapi.ControllerError{
 				Code:    protocol.ErrChildExited,
@@ -4468,6 +4505,12 @@ func (c *Controller) killClaimed(childID string, shutdownTimeout, killTimeout ti
 		return protocol.KillResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrChildNotFound,
 			Message: "child not found: " + childID,
+		}
+	}
+
+	if force {
+		if err := ch.StopRunner(); err != nil {
+			slog.Warn("stop runner before lifecycle reconciliation", "childId", childID, "error", err)
 		}
 	}
 
@@ -6131,7 +6174,8 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// record it" — and lastStatus rides along as observability. Skipped during
 	// the daemon's own shutdown (see c.stopping): the rows must keep saying
 	// idle/streaming so the next daemon resumes them.
-	if !c.stopping.Load() {
+	// Definitive lease loss is not authority to overwrite an adopted row.
+	if !c.stopping.Load() && snap.LastRetryError != leaseLostReason {
 		if err := c.writeRecordLastStatus(childID, lastStatus); err != nil {
 			slog.Warn("write state record on exit", "childId", childID, "error", err)
 		}

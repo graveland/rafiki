@@ -3818,8 +3818,12 @@ is unfinished, the daemon publishes `compacting` and holds durable inbox and
 peer messages and volatile orphan deliveries. `admitted` goes directly to
 `done` for fundi: the clear root, its hand-over (first message), and the phase
 advance commit together. `draining`, `relaunching`, and `delivering` are
-reserved for Claude. Kill and Close cancel open operations; a `failed`
-operation is visible as `compaction failed: <error>` and does not hold input.
+reserved for Claude. Kill stops the local runner even when operation storage
+is unavailable. If it cannot confirm cancellation, it reports that separately
+and keeps any known hold for reconciliation without reattaching the stopped
+runner. Close fails closed if it cannot tombstone the child and cancel the open
+operation together. A `failed` operation is visible as
+`compaction failed: <error>` and does not hold input.
 Operator Resume cancels a failed operation and reopens the recorded session.
 Recovery dispatches admitted fundi work before replay, without running the old
 context's automatic continuation.

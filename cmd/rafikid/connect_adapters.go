@@ -96,10 +96,14 @@ func (c *Controller) summariesFor(kept []childstore.Snapshot) []protocol.ChildSu
 	scriptCosts := c.scriptSpends(ctx, kept)
 
 	ids := make([]string, len(kept))
+	var exited []string
 	for i, s := range kept {
 		ids[i] = s.ChildID
+		if s.Status == protocol.StatusExited {
+			exited = append(exited, s.ChildID)
+		}
 	}
-	batch := c.newDisplayBatch(ids)
+	batch := c.newDisplayBatch(ids, exited)
 	displayState := func(id string) (protocol.DisplayState, protocol.WaitingOn, string) {
 		return c.displayStateWith(id, batch)
 	}

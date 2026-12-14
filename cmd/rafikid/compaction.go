@@ -51,9 +51,11 @@ type compactionRun struct {
 	// stamp is immutable (including across Finalize transaction retries).
 	stamp time.Time
 	// installed is written by the runtime's synchronous native boundary event.
-	installed  bool // guarded by compactMu
-	completed  int  // framed compaction_end count, guarded by compactMu
-	dispatched int  // completed count at the last accepted write, plus one
+	installed     bool // guarded by compactMu
+	completed     int  // framed compaction_end count, guarded by compactMu
+	killRequested bool // guarded by compactMu; an operator stop beats reattach
+	leaseLost     bool // guarded by compactMu; never reconcile on behalf of the new lease holder
+	dispatched    int  // completed count at the last accepted write, plus one
 }
 
 func (c *Controller) holdCompaction(id, opID string) {
@@ -75,6 +77,30 @@ func (c *Controller) compactionHeld(id string) (string, bool) {
 	defer c.compactMu.Unlock()
 	op, ok := c.compactHold[id]
 	return op, ok
+}
+
+// Mark only the existing hold, not the child ID forever: an explicit later
+// Resume or a new op has its own lifecycle. This is safe without the claim so
+// a stop can fence a driver currently waiting on the database or reaping.
+func (c *Controller) markCompactionStop(id string, killed bool) bool {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	run := c.compactRuns[id]
+	if run == nil {
+		return false
+	}
+	if killed {
+		run.killRequested = true
+	} else {
+		run.leaseLost = true
+	}
+	return true
+}
+
+func (c *Controller) compactionStop(run *compactionRun) (killed, leaseLost bool) {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	return run.killRequested, run.leaseLost
 }
 
 func (c *Controller) compactionExemptRow(childID, rowID string) bool { return false }
@@ -497,6 +523,23 @@ func (c *Controller) driveCompaction(id, opID string) {
 		c.releaseCompaction(id)
 		return
 	}
+	if killed, lost := c.compactionStop(run); killed || lost {
+		// Do not send, replay or reattach a runner stopped by Kill or lease loss.
+		// Only an operator Kill can cancel here, and only under the owner fence.
+		if runner, live := c.cm.Get(id); live {
+			_ = runner.StopRunner()
+			if !waitForChildRemoval(c.cm, id, exitPersistDeadline) {
+				c.retryCompaction(id, opID, run)
+				return
+			}
+		}
+		if killed && !lost && c.cancelCompaction(ctx, id, "killed") != nil {
+			c.retryCompaction(id, opID, run)
+			return
+		}
+		c.releaseCompaction(id)
+		return
+	}
 	runner, live := c.cm.Get(id)
 	if run.runner == nil && live {
 		run.runner = runner
@@ -548,6 +591,10 @@ func (c *Controller) driveCompaction(id, opID string) {
 			if owned, err := c.compactionOwned(ctx, id); !owned || err != nil {
 				return
 			}
+			if killed, lost := c.compactionStop(run); killed || lost {
+				c.kickCompaction(id)
+				return
+			}
 			relaunchCtx, stop := context.WithTimeout(c.baseCtx, 60*time.Second)
 			_, err := c.resumeClaimed(relaunchCtx, id, "", false)
 			stop()
@@ -561,6 +608,13 @@ func (c *Controller) driveCompaction(id, opID string) {
 				return
 			}
 			run.runner, _ = c.cm.Get(id)
+			if killed, lost := c.compactionStop(run); killed || lost {
+				if run.runner != nil {
+					_ = run.runner.StopRunner()
+				}
+				c.kickCompaction(id)
+				return
+			}
 			c.compactMu.Lock()
 			run.installed = true
 			c.compactMu.Unlock() // positive readiness of replacement on the verified durable root
@@ -569,6 +623,10 @@ func (c *Controller) driveCompaction(id, opID string) {
 		defer stop()
 		if owned, err := c.compactionOwned(replayCtx, id); err != nil || !owned {
 			c.retryCompaction(id, opID, run)
+			return
+		}
+		if killed, lost := c.compactionStop(run); killed || lost {
+			c.kickCompaction(id)
 			return
 		}
 		orphans := c.releaseCompaction(id)
@@ -607,6 +665,10 @@ func (c *Controller) driveCompaction(id, opID string) {
 			if c.refuseSecretInput(op.OwnerUserID, message) == nil {
 				frame, _ := json.Marshal(map[string]any{"type": "compact", "id": opID, "operation_id": opID, "message": message, "handover_bytes": len(text), "handover_source": op.HandoverSource})
 				if owns, err := c.compactionOwned(ctx, id); err == nil && owns {
+					if killed, lost := c.compactionStop(run); killed || lost {
+						c.kickCompaction(id)
+						return
+					}
 					if err := c.sendChildFrame(id, frame); err == nil {
 						run.dispatched = completed + 1
 					}

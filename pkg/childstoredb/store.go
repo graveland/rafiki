@@ -301,7 +301,7 @@ func (s *Store) delete(ctx context.Context, childID string, daemonID *string) er
 	return pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		if daemonID != nil {
 			var mine bool
-			err := tx.QueryRow(ctx, `SELECT coalesce(daemon_id,'')=$2 FROM conversations.child WHERE child_id=$1 FOR UPDATE`, childID, *daemonID).Scan(&mine)
+			err := tx.QueryRow(ctx, `SELECT coalesce(daemon_id,'') IN ('',$2) FROM conversations.child WHERE child_id=$1 FOR UPDATE`, childID, *daemonID).Scan(&mine)
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil
 			}

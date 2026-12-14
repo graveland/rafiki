@@ -101,6 +101,24 @@ func (s *Store) Open(ctx context.Context, childID string) (compactops.Op, bool, 
 	return optionalRow(s.pool.QueryRow(ctx, selectOp+` WHERE child_id = $1 AND `+open, childID))
 }
 
+// FailedErrors supplies only the display fact, not the stored hand-over.
+func (s *Store) FailedErrors(ctx context.Context, childIDs []string) (map[string]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT child_id, error FROM `+table+` WHERE phase = 'failed' AND child_id = ANY($1)`, childIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]string)
+	for rows.Next() {
+		var id, message string
+		if err := rows.Scan(&id, &message); err != nil {
+			return nil, err
+		}
+		out[id] = message
+	}
+	return out, rows.Err()
+}
+
 func optionalRow(row pgx.Row) (compactops.Op, bool, error) {
 	op, err := scan(row)
 	if errors.Is(err, pgx.ErrNoRows) {
