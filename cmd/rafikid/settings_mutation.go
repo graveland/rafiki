@@ -111,6 +111,11 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			rows = c.offlineEnrolledRows(executorOwner{UserID: snap.OwnerUserID})
 		}
 		rows = dropChildOwnedSandboxes(rows)
+		// Pool.Live() holds every owner's executors and every executor-disabled
+		// or non-admitting row: narrow to the rows that admit THIS child of its
+		// owner before resolving refs, so the refusal text names only the
+		// operator's usable executors and no foreign row can enter a stored set.
+		rows = admittedBySet(rows, snap.Labels, snap.OwnerUserID, true, nil, "")
 		if slices.Contains(named, childstore.ExecutorSetAll) {
 			if len(named) != 1 {
 				return protocol.SettingsResult{}, setRefusal(`"all" cannot be combined with other names`)

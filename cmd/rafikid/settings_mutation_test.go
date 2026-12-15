@@ -156,6 +156,46 @@ func TestSetChildSettingsRefusesAllWithOtherNames(t *testing.T) {
 	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "the stored set must be unchanged")
 }
 
+func TestSetChildSettingsRefusesForeignLiveAndNonAdmittingExecutors(t *testing.T) {
+	f, log, _ := settingsExecutorFixture(t, []string{"exec-A"})
+	// exec-F is another owner's LIVE executor and exec-picky is the child owner's
+	// own LIVE executor whose admission selector excludes this child. Neither
+	// may resolve, and neither may appear in the refusal's "yours:" list.
+	f.pool.live = append(f.pool.live,
+		exOwned("exec-F", map[string]string{"machine": "foreign-machine"}, "", settingsOtherOwner),
+		exOwned("exec-picky", map[string]string{"machine": "picky-machine"}, "owner=someone-else", installTestOwner),
+	)
+
+	cases := []struct {
+		name string
+		ref  string
+	}{
+		{name: "foreign live executor id", ref: "exec-F"},
+		{name: "foreign live executor machine", ref: "foreign-machine"},
+		{name: "own non-admitting executor id", ref: "exec-picky"},
+		{name: "own non-admitting executor machine", ref: "picky-machine"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			refs := []string{tc.ref}
+			_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+			msg := wantInvalidArgs(t, err)
+			ck.Eq("executor set: executor \""+tc.ref+"\" is not one of your executors; yours: alpha, beta, gamma, greyshift",
+				msg, "the refusal lists only the owner's admitted executors")
+			if tc.ref != "foreign-machine" {
+				ck.False(strings.Contains(msg, "foreign-machine"), "a foreign live executor's name must not reach the refusal")
+			}
+			if tc.ref != "picky-machine" {
+				ck.False(strings.Contains(msg, "picky-machine"), "a non-admitting executor's name must not reach the refusal")
+			}
+			ck.EqDeep([]string{"exec-A"}, settingsSnapshot(t, f.ctrl, "c_kid").ExecutorSet, "nothing may be stored")
+		})
+	}
+	ck := assert.NewAborting(t)
+	ck.Empty(log.of("c_kid"), "refused edits send no notice")
+}
+
 func TestSetChildSettingsRefusesAnExecutorOutsideTheOwnersRows(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f, _, _ := settingsExecutorFixture(t, []string{"exec-A"})
