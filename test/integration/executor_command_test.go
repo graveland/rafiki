@@ -234,7 +234,12 @@ func TestExecutorCommandGuardRejectsUnsafeEnv(t *testing.T) {
 // Likewise, inventory raw command access and executor serve literals, even
 // when the executable comes from PATH, an SDK symlink, or another build path.
 func checkTestCLICallSites(dir string) error {
-	allowed := map[string]int{
+	return checkTestCLICallSitesAgainst(dir, testCLIAllowedSites())
+}
+
+// testCLIAllowedSites returns a fresh inventory: the scan consumes its counts.
+func testCLIAllowedSites() map[string]int {
+	return map[string]int{
 		"buildinputs_test.go:cliBinary:cliBinary":                                        1, // declaration
 		"buildinputs_test.go:cliBinary:cliPath":                                          1, // tracked build path
 		"integration_test.go::cliPath":                                                   1, // declaration
@@ -249,11 +254,8 @@ func checkTestCLICallSites(dir string) error {
 		"executor_command_test.go:Start:unguardedCmd":                                    1,
 		"executor_command_test.go:Wait:unguardedCmd":                                     1,
 		"executor_command_test.go:TestExecutorCommandGuardRejectsUnsafeEnv:unguardedCmd": 3, // inert argv / executable edits
+		"python_sdk_test.go:sdkBinDir:cliBinary":                                         1, // SDK executable symlink
 	}
-	// The Python SDK fixture links the CLI for the SDK's executable lookup.
-	// Pin that call site's enclosing function as well.
-	allowed["python_sdk_test.go:sdkBinDir:cliBinary"] = 1
-	return checkTestCLICallSitesAgainst(dir, allowed)
 }
 
 func checkTestCLICallSitesAgainst(dir string, allowed map[string]int) error {
@@ -340,7 +342,7 @@ func TestExecutorCommandInventoryRejectsRawAccess(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, tc.file), []byte(source), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if err := checkTestCLICallSitesAgainst(dir, nil); err == nil || !strings.Contains(err.Error(), "unreviewed unguardedCmd access") {
+			if err := checkTestCLICallSites(dir); err == nil || !strings.Contains(err.Error(), "unreviewed unguardedCmd access") {
 				t.Fatalf("wanted raw command access refusal, got %v", err)
 			}
 		})
@@ -349,31 +351,36 @@ func TestExecutorCommandInventoryRejectsRawAccess(t *testing.T) {
 
 func TestExecutorCommandInventoryChecksServe(t *testing.T) {
 	for _, tc := range []struct {
-		name, source string
-		wantRefusal  bool
+		name, file, source string
+		wantRefusal        bool
 	}{
-		{"PATH", `func launch() { exec.Command("rafiki", "executor", "serve").Run() }`, true},
-		{"SDK symlink", `func launch() {
+		{"PATH", "caller_test.go", `func launch() { exec.Command("rafiki", "executor", "serve").Run() }`, true},
+		{"SDK symlink", "caller_test.go", `func launch() {
 			bin := filepath.Join(sdkBinDir(t), "rafiki")
 			args := []string{"executor"}
 			args = append(args, ` + "`serve`" + `)
 			exec.CommandContext(ctx, bin, args...).Start()
 		}`, true},
-		{"unrelated serve", `func web() { exec.Command("web-fixture", "serve").Run() }
+		{"same-file bypass", "sandbox_fakedocker_test.go", `func bypass() { exec.Command("rafiki", "executor", "serve").Run() }`, true},
+		{"unrelated serve", "caller_test.go", `func web() { exec.Command("web-fixture", "serve").Run() }
 		func deleteExecutor() { cliCmd(t, d, "executor", "delete", id) }`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			file := filepath.Join(dir, "caller_test.go")
+			file := filepath.Join(dir, tc.file)
 			if err := os.WriteFile(file, []byte("package integration_test\n"+tc.source), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			err := checkTestCLICallSitesAgainst(dir, nil)
 			if tc.wantRefusal {
-				if err == nil || !strings.Contains(err.Error(), "unreviewed executor serve access") {
+				// Use TestMain's allowance, so the same-file bypass must be
+				// rejected even though handleStart is an approved declaration.
+				if err := checkTestCLICallSites(dir); err == nil || !strings.Contains(err.Error(), "unreviewed executor serve access") {
 					t.Fatalf("wanted executor argv refusal, got %v", err)
 				}
-			} else if err != nil {
+				return
+			}
+			// This fixture has no approved sites to account for.
+			if err := checkTestCLICallSitesAgainst(dir, nil); err != nil {
 				t.Fatalf("wanted unrelated serve to pass inventory, got %v", err)
 			}
 		})
