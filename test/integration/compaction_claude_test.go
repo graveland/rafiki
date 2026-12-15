@@ -203,7 +203,9 @@ func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 		ck.NoError(err)
 	}
 	stream := d.openEvents(t, childEventsSubject(id), nil, eventWatermark(t, client, id))
-	ledger := tasks.ChildLedger(owner, id)
+	// Track a delegated assignment without making the fixture's own
+	// task-residue nudge an extra turn racing the later /clear.
+	ledger := tasks.Ledger{OwnerUserID: owner, Scope: "projects.cut"}
 	ts := tasksdb.NewPostgresStore(pool)
 	added, err := ts.Add(ctx, ledger, "", []tasks.NewTask{{Content: "preserve claimed assignment across managed cut", ActiveForm: "running"}})
 	ck.NoError(err)
