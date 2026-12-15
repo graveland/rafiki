@@ -43,12 +43,14 @@ func (ClaudeProvider) BusFrames(_ []byte, _ int64) [][]byte { return nil }
 
 // claudeFrame is the minimal envelope shared by claude stream-json objects.
 type claudeFrame struct {
-	Type          string   `json:"type"`
-	Subtype       string   `json:"subtype,omitempty"`
-	Status        string   `json:"status,omitempty"`
-	SessionID     string   `json:"session_id,omitempty"`
-	Model         string   `json:"model,omitempty"`
-	SlashCommands []string `json:"slash_commands,omitempty"`
+	Type            string          `json:"type"`
+	Subtype         string          `json:"subtype,omitempty"`
+	Status          string          `json:"status,omitempty"`
+	ClaudeVersion   json.RawMessage `json:"claude_code_version,omitempty"`
+	CompactMetadata json.RawMessage `json:"compact_metadata,omitempty"`
+	SessionID       string          `json:"session_id,omitempty"`
+	Model           string          `json:"model,omitempty"`
+	SlashCommands   []string        `json:"slash_commands,omitempty"`
 	// UUID and IsReplay mark the acceptance echo of a user message the daemon
 	// sent (see replayDeliveryUUID). Every other frame carries neither.
 	UUID          string `json:"uuid,omitempty"`
@@ -98,11 +100,19 @@ func (ClaudeProvider) Normalizes() bool { return true }
 //     "compacting" (re-sent every 30s as a heartbeat), compaction_end once it
 //     reports null
 //   - result                      → agent_end (+ session id)
-func (ClaudeProvider) Parse(line []byte) ParseResult {
+func (p ClaudeProvider) Parse(line []byte) ParseResult {
+	return p.parse(line, nil)
+}
+
+func (ClaudeProvider) parse(line []byte, observe func(claudeFrame)) ParseResult {
 	var res ParseResult
 	var f claudeFrame
 	if err := json.Unmarshal(line, &f); err != nil {
 		return res
+	}
+
+	if observe != nil {
+		observe(f)
 	}
 
 	switch f.Type {

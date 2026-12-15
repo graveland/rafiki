@@ -22,7 +22,8 @@ import (
 // single-goroutine (readStdout), so no locking is needed.
 type claudeProvider struct {
 	ClaudeProvider
-	st claudeState
+	st    claudeState
+	guard claudeFrameGuard
 }
 
 // claudeState holds the per-child translation accumulators:

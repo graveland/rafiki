@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","claude_code_version":"2.1.316"}
+{"type":"system","subtype":"status","status":"compacting"}
+{"type":"system","subtype":"status","compact_result":"success","status":null}
+{"type":"system","subtype":"init","claude_code_version":"2.1.316"}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"manual","pre_tokens":2765,"post_tokens":846,"cumulative_dropped_tokens":1919,"duration_ms":5218},"logical_parent_uuid":"0867f8a8-edbb-40a7-b4b5-cd4ae5610249"}
+{"type":"result","subtype":"success","local_command":"compact","result":""}
+{"type":"system","subtype":"init","claude_code_version":"2.1.316"}

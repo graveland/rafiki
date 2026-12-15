@@ -1091,7 +1091,12 @@ func frameType(line []byte) string {
 // machine: it is a delivery acknowledgement, handed straight to OnUserReplay
 // after metaMu is dropped.
 func (c *Child) handleFrame(line []byte) {
-	res := c.provider.Parse(line)
+	var res ParseResult
+	if p, ok := c.provider.(*claudeProvider); ok {
+		res = p.ClaudeProvider.parse(line, func(f claudeFrame) { p.guard.observe(c.ID, f) })
+	} else {
+		res = c.provider.Parse(line)
+	}
 
 	var sniffed *SnifferMetadata
 
