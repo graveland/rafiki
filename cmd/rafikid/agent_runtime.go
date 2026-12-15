@@ -348,6 +348,25 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 			return nil
 		}
 	}
+	// The scoped intent must be durable *before* the clear marker. Otherwise
+	// a crash between MarkClearPending and CommitDarajaIntent strands a clear
+	// that neither an ordinary Resume nor boot recovery can attribute. The
+	// callback is still before the executor RPC and therefore before capture.
+	if cut, ok := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch); ok {
+		commit := before
+		before = func(ctx context.Context, digest [sha256.Size]byte) error {
+			if err := commit(ctx, digest); err != nil {
+				return err
+			}
+			if ctx.Err() != nil || !c.drivingClaudeCompaction(childID, cut.run) {
+				return context.Canceled
+			}
+			if err := c.captureStore.MarkClearPending(ctx, childID); err != nil {
+				return err
+			}
+			return ctx.Err()
+		}
+	}
 	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
 	result, err := darajapool.Launch(launchCtx, darajapool.LaunchParams{

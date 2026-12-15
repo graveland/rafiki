@@ -154,7 +154,7 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 		return err
 	}
 	previous := snap.Labels[claudeCutHeadLabel]
-	if !state.ClearPending || previous == "" || previous != state.HeadID {
+	if previous == "" || previous != state.HeadID {
 		return errors.New("Claude compaction clear was consumed or its predecessor changed")
 	}
 	// An unbound successor never supplied an adopted session. Its durable child
@@ -303,10 +303,7 @@ func (c *Controller) driveClaudeCompaction(op compactops.Op, run *compactionRun)
 			if ctx.Err() != nil || !c.drivingClaudeCompaction(id, run) {
 				return
 			}
-			if err := c.captureStore.MarkClearPending(ctx, id); err != nil {
-				c.failClaudeCompaction(op, run, "cannot mark Claude capture clear pending")
-				return
-			}
+
 			if err := c.launchClaudeCut(ctx, op, run, bindingOf(snap)); err != nil {
 				c.failClaudeCompaction(op, run, "Claude replacement launch failed; use explicit Resume")
 				return

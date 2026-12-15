@@ -103,9 +103,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if err != nil {
 		return true, result, err
 	}
-	if err = c.captureStore.MarkClearPending(ctx, id); err != nil {
-		return true, result, err
-	}
+
 	if !c.drivingClaudeCompaction(id, run) {
 		return true, result, context.Canceled
 	}
