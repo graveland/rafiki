@@ -105,9 +105,35 @@ func chunk64(b []byte) string {
 	return out.String()
 }
 
+// newGrantDaemonCommand constructs the grant fixture launch without starting it.
+func newGrantDaemonCommand(t *testing.T, binary, homeDir, dsn, daemonID, listenAddr, certPath, keyPath string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(binary)
+	cmd.Dir = homeDir // Do not launch from a checkout that may contain a .env.
+	// Preserve executable discovery (including fixture tools on PATH), not
+	// ambient settings or credentials. In particular, an inherited
+	// RAFIKI_ENV_FILE would bypass even a private XDG_CONFIG_HOME.
+	cmd.Env = append([]string{
+		"PATH=" + os.Getenv("PATH"),
+		"TMPDIR=" + homeDir,
+		"RAFIKI_PROFILE=",
+		"HOME=" + homeDir,
+		"XDG_RUNTIME_DIR=" + homeDir,
+		"XDG_STATE_HOME=" + homeDir,
+		"XDG_DATA_HOME=" + homeDir,
+		"RAFIKI_DB=" + dsn,
+		"RAFIKI_DAEMON_ID=" + daemonID,
+		"RAFIKI_EXECUTORS_ENABLED=1",
+		"RAFIKI_CONTROL_LISTEN=" + listenAddr,
+		"RAFIKI_CONTROL_TLS_CERT=" + certPath,
+		"RAFIKI_CONTROL_TLS_KEY=" + keyPath,
+		"RAFIKI_PROXY_LISTEN=127.0.0.1:0",
+		"RAFIKI_PPROF_LISTEN=off",
+	}, daemonFixtureEnv(t, homeDir)...)
+	return cmd
+}
+
 // bootGrantDaemon starts rafikid with the executor listener wired to postgres.
-// It reuses bootDaemon's env setup but additionally sets RAFIKI_DB, the
-// executor listener, and the TLS cert/key.
 func bootGrantDaemon(t *testing.T, dsn string) *grantDaemon {
 	t.Helper()
 
@@ -127,19 +153,18 @@ func bootGrantDaemon(t *testing.T, dsn string) *grantDaemon {
 	}
 	homeDir, err := os.MkdirTemp(base, "rafiki-grant")
 	assert.NewAborting(t).NoError(err, "mkdirtemp")
+	t.Cleanup(func() { os.RemoveAll(homeDir) })
 	certPath, keyPath, fp := grantCert(t, homeDir)
 
 	appDir := filepath.Join(homeDir, "rafiki")
 	socketPath := filepath.Join(appDir, "controller.sock")
 	if len(socketPath) > 100 {
-		os.RemoveAll(homeDir)
 		t.Fatalf("socket path too long: %s", socketPath)
 	}
 
 	// A free port for the executor listener.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		os.RemoveAll(homeDir)
 		t.Fatalf("listen: %v", err)
 	}
 	port := ln.Addr().(*net.TCPAddr).Port
@@ -154,25 +179,10 @@ func bootGrantDaemon(t *testing.T, dsn string) *grantDaemon {
 	// listen is an ephemeral loopback port (the daemon logs the real port),
 	// so two grant daemons in one suite never fight over the fixed default.
 	stderr := &stderrBuf{}
-	cmd := exec.Command(daemonBinary())
+	cmd := newGrantDaemonCommand(t, daemonBinary(), homeDir, dsn, daemonID, listenAddr, certPath, keyPath)
 	cmd.Stderr = stderr
-	cmd.Env = subprocessEnv(
-		"HOME="+homeDir,
-		"XDG_RUNTIME_DIR="+homeDir,
-		"XDG_STATE_HOME="+homeDir,
-		"XDG_DATA_HOME="+homeDir,
-		"RAFIKI_DB="+dsn,
-		"RAFIKI_DAEMON_ID="+daemonID,
-		"RAFIKI_EXECUTORS_ENABLED=1",
-		"RAFIKI_CONTROL_LISTEN="+listenAddr,
-		"RAFIKI_CONTROL_TLS_CERT="+certPath,
-		"RAFIKI_CONTROL_TLS_KEY="+keyPath,
-		"RAFIKI_PROXY_LISTEN=127.0.0.1:0",
-		"RAFIKI_PPROF_LISTEN=off",
-	)
 
 	if err := cmd.Start(); err != nil {
-		os.RemoveAll(homeDir)
 		t.Fatalf("start daemon: %v", err)
 	}
 
@@ -361,6 +371,65 @@ func (g *grantDaemon) grantSpawnResp(t *testing.T, parent, selector, model strin
 		return nil, err
 	}
 	return resp.Msg, nil
+}
+
+// TestGrantDaemonCommandIsolatesEnvironment checks what Start would use,
+// without starting a daemon or executor, binding a port, or opening a database.
+func TestGrantDaemonCommandIsolatesEnvironment(t *testing.T) {
+	host := t.TempDir()
+	home := t.TempDir()
+	for _, key := range []string{
+		"HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR",
+		"RAFIKI_PROFILE", "RAFIKI_CONFIG", "RAFIKI_PROVIDERS", "RAFIKI_DB", "RAFIKI_DAEMON_ID",
+		"RAFIKI_EXECUTORS_ENABLED", "RAFIKI_CONTROL_LISTEN", "RAFIKI_CONTROL_TLS_CERT", "RAFIKI_CONTROL_TLS_KEY",
+		"RAFIKI_PROXY_LISTEN", "RAFIKI_PPROF_LISTEN", "RAFIKI_URL", "ANTHROPIC_BASE_URL",
+		"ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
+	} {
+		t.Setenv(key, filepath.Join(host, key))
+	}
+	t.Setenv("RAFIKI_ENV_FILE", filepath.Join(host, ".env"))
+	for _, key := range []string{"ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS", "OPENAI_API_KEY", "PGPASSWORD", "BASH_ENV", "https_proxy"} {
+		t.Setenv(key, "host-value")
+	}
+	toolPath := filepath.Join(host, "fixture-bin")
+	t.Setenv("PATH", toolPath)
+
+	binary := filepath.Join(home, "unused-daemon")
+	dsn := "postgres://fixture@127.0.0.1:1/grant_test?sslmode=disable"
+	certPath, keyPath := filepath.Join(home, "executor.crt"), filepath.Join(home, "executor.key")
+	cmd := newGrantDaemonCommand(t, binary, home, dsn, "grant-fixture-id", "127.0.0.1:12345", certPath, keyPath)
+	c := assert.NewAborting(t)
+	c.Eq(home, cmd.Dir, "daemon must not start in the checkout")
+	c.Eq(binary, cmd.Path, "use the supplied harness binary")
+	c.EqDeep([]string{binary}, cmd.Args, "start the daemon with no subcommand or flags")
+	cache := filepath.Join(home, "cache")
+	want := map[string]string{
+		"PATH": toolPath, "TMPDIR": home, "HOME": home,
+		"XDG_CONFIG_HOME": home, "XDG_CACHE_HOME": cache,
+		"XDG_DATA_HOME": home, "XDG_STATE_HOME": home, "XDG_RUNTIME_DIR": home,
+		"RAFIKI_PROFILE": "", "RAFIKI_CONFIG": "", "RAFIKI_PROVIDERS": "",
+		"ANTHROPIC_API_KEY": "", "OPENROUTER_API_KEY": "", "ANTHROPIC_BASE_URL": "", "RAFIKI_URL": "",
+		"HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0", "NO_PROXY": "localhost,127.0.0.1,::1",
+		"RAFIKI_DB": dsn, "RAFIKI_DAEMON_ID": "grant-fixture-id", "RAFIKI_EXECUTORS_ENABLED": "1",
+		"RAFIKI_CONTROL_LISTEN": "127.0.0.1:12345", "RAFIKI_CONTROL_TLS_CERT": certPath, "RAFIKI_CONTROL_TLS_KEY": keyPath,
+		"RAFIKI_PROXY_LISTEN": "127.0.0.1:0", "RAFIKI_PPROF_LISTEN": "off",
+	}
+	got := testProcessEnvValues(cmd.Environ())
+	// Do not print values from a regressed environment: they may be secrets.
+	for key, value := range want {
+		actual, ok := got[key]
+		if !ok || actual != value {
+			t.Errorf("missing or incorrect grant daemon setting: %s", key)
+		}
+	}
+	for key := range got {
+		if _, ok := want[key]; !ok {
+			t.Errorf("unexpected grant daemon environment key: %s", key)
+		}
+	}
+	catalog, err := os.ReadFile(filepath.Join(cache, "rafiki", "openrouter_catalog.json"))
+	c.NoError(err, "read private model catalog")
+	c.StrContains(string(catalog), "anthropic/claude-sonnet-4.6", "synthetic model for offline resolution")
 }
 
 // TestGrantFixtureMigratesFreshDatabase uses a database no other test can
