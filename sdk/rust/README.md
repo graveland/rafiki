@@ -1064,3 +1064,6 @@ Use a stable upgraded endpoint, never a mixed-version pool. Drain all old
 writers and renderers before enabling the new behavior; the stopped-writer
 fence is mandatory. Unprobed legacy deletes cannot prove cap enforcement or
 restorability.
+
+An unconfirmed executor-hosted Claude stop returns an RPC error, not a
+successful Kill response. A wrapper exit alone does not confirm the stop.

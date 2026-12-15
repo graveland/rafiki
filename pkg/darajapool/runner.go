@@ -321,6 +321,9 @@ func (r *Runner) shutdown(grace time.Duration) error {
 	return r.shutdownErr
 }
 
+// LaunchID identifies the managed launch owned by this runner.
+func (r *Runner) LaunchID() string { return r.launchID }
+
 // TerminalLaunchID returns only the exact launch proved by our Shutdown ACK.
 // On a lost ACK the caller may separately query the executor by the same key.
 func (r *Runner) TerminalLaunchID() string {

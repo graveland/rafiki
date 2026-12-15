@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/proto"
@@ -297,7 +298,23 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	} else {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, mcp, warnOut...)
 	}
-	before := c.beforeDarajaLaunch(req, childID, ownerUserID, exec.ID, snap)
+	launchID := uuid.NewString()
+	before := c.commitDarajaLaunch(req, childID, ownerUserID, exec.ID, snap, launchID)
+	predecessor, guarded := ctx.Value(exactClaudePredecessorKey{}).(claudeLaunchBinding)
+	launchCtx := c.controlContext()
+	if guarded {
+		launchCtx = ctx
+		commit := before
+		before = func(ctx context.Context, digest [sha256.Size]byte) error {
+			if snap == nil || bindingOf(*snap) != predecessor || exec.ID != predecessor.executor {
+				return fmt.Errorf("guarded relaunch: Claude launch binding changed")
+			}
+			if err := c.checkDarajaBinding(ctx, *snap); err != nil {
+				return err
+			}
+			return commit(ctx, digest)
+		}
+	}
 	var pinGeneration string
 	if c.pins != nil {
 		launch, err := c.preparePinLaunch(ctx, childID, ownerUserID, mcp)
@@ -327,17 +344,19 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	}
 	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
-	result, err := darajapool.Launch(c.controlContext(), darajapool.LaunchParams{
-		ManagedRelaunch: snap != nil,
-		BeforeLaunch:    before,
-		ExecPool:        c.execPoolConn,
-		Pool:            c.darajaPool,
-		Registry:        c.darajaReg,
-		DialAddr:        c.darajaDialAddr,
-		ExecutorID:      exec.ID,
-		ChildID:         childID,
-		Cwd:             req.Cwd,
-		Spec:            spec,
+	result, err := darajapool.Launch(launchCtx, darajapool.LaunchParams{
+		LaunchID:                   launchID,
+		RequireTerminalPredecessor: guarded,
+		ManagedRelaunch:            snap != nil,
+		BeforeLaunch:               before,
+		ExecPool:                   c.execPoolConn,
+		Pool:                       c.darajaPool,
+		Registry:                   c.darajaReg,
+		DialAddr:                   c.darajaDialAddr,
+		ExecutorID:                 exec.ID,
+		ChildID:                    childID,
+		Cwd:                        req.Cwd,
+		Spec:                       spec,
 	})
 	if err != nil {
 		if snap != nil && errors.Is(err, darajapool.ErrLaunchMayHaveStarted) {

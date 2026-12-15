@@ -3914,6 +3914,14 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		return protocol.SpawnResponseData{}, err
 	}
 
+	if err := ctx.Err(); err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+	modelOverride, modelSwitch := ctx.Value(claudeModelOverrideKey{}).(claudeModelOverride)
+	if modelSwitch {
+		snap.SessionID = modelOverride.session
+		snap.Provider, snap.Model = splitModel(modelOverride.model)
+	}
 	kind := snap.Kind
 	if kind == "" {
 		kind = protocol.KindFundi
@@ -3931,10 +3939,6 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	if kind == protocol.KindClaude {
 		// A recovered remote generation cannot safely resume as a local
 		// subprocess if executor routing was disabled after its launch.
-		if snap.Labels[darajaInitialIntentLabel] == "true" {
-			return protocol.SpawnResponseData{}, &connectapi.ControllerError{Code: protocol.ErrNotResumable,
-				Message: "initial remote launch unverified; inspect the child and verify the execution boundary before starting replacement work"}
-		}
 		if childstore.IsDaraja(snap.Labels) && !c.claudeExecutorRouted() {
 			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 				Code: protocol.ErrNotResumable, Message: "cannot resume an executor-hosted Claude child without executor routing",
@@ -4117,6 +4121,14 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	}
 	c.claudeDeliveries.attach(ch, claudeGen)
 
+	if modelSwitch {
+		snap.Labels = copyLabels(snap.Labels)
+		if snap.Labels == nil {
+			snap.Labels = make(map[string]string)
+		}
+		snap.Labels["rafiki/model"] = snap.Model
+		snap.Labels["rafiki/provider"] = snap.Provider
+	}
 	// activateLiveChild (baseSnap != nil path): waits for Idle, replaces the
 	// old exited entry, builds the full Session from snap with Resume's
 	// session-continuity values, inserts it,
@@ -4436,7 +4448,7 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		held := c.markCompactionStop(childID, true)
 		if ch != nil {
 			snap, _ := c.st.Get(childID)
-			res, stopErr = c.stopForKill(childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
+			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
 		}
 		waitCtx, cancel := context.WithTimeout(c.baseCtx, 75*time.Second)
 		defer cancel()
@@ -4452,7 +4464,7 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		current, _ := c.cm.Get(childID)
 		if (current != nil && current != ch) || ch == nil || stopErr != nil || res.Abandoned {
 			ch = current
-			res, stopErr = c.stopForKill(childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
+			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
 		} else {
 			// Admission may have installed the hold while we were stopping.
 			c.markCompactionStop(childID, true)
@@ -4465,8 +4477,12 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		c.endVaultAsync(childID)
 	}()
 	if claimed {
-		res, stopErr = c.stopForKill(childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
+		res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
 	}
+	return res, c.finishClaimedKill(ctx, childID, ch, res, stopErr)
+}
+
+func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *child.Child, res protocol.KillResponseData, stopErr error) error {
 	// Use the same bounded storage check even for a disconnected caller: the
 	// process has already been stopped, and cancellation is still owed.
 	if err := c.cancelCompaction(context.WithoutCancel(ctx), childID, "killed"); err != nil {
@@ -4475,19 +4491,19 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		if stopErr != nil || res.Abandoned {
 			message = "child stop was not confirmed; compaction cancellation was not confirmed"
 		}
-		return res, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: message, Err: errors.Join(stopErr, err)}
+		return &connectapi.ControllerError{Code: protocol.ErrInternal, Message: message, Err: errors.Join(stopErr, err)}
 	}
 	if (stopErr == nil && !res.Abandoned) || ch == nil {
 		c.releaseCompaction(childID)
 	} else {
 		c.kickCompaction(childID)
 	}
-	return res, stopErr
+	return stopErr
 }
 
 // Capture ch before stopping it: a held fundi runner can disappear from the
 // manager immediately after lifetime cancellation, and that is a successful stop.
-func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
+func (c *Controller) stopForKill(ctx context.Context, childID string, ch *child.Child, force bool, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
 	// Revoke the daraja's reconnect credential so a dead child cannot
 	// re-authenticate on a later port scan or stale-connection replay. The
 	// belt dies with the credential: a killed child is settled by the kill
@@ -4513,6 +4529,9 @@ func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, sh
 	c.dropPendingResume(childID)
 
 	if ch == nil {
+		if snap, ok := c.st.Get(childID); ok && snap.Kind == protocol.KindClaude && (childstore.IsDaraja(snap.Labels) || bindingOf(snap).executor != "") {
+			return c.stopUnwrappedDaraja(ctx, snap)
+		}
 		if snap, ok2 := c.st.Get(childID); ok2 && snap.Status == protocol.StatusExited {
 			return protocol.KillResponseData{}, &connectapi.ControllerError{
 				Code:    protocol.ErrChildExited,
@@ -4525,12 +4544,6 @@ func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, sh
 		}
 	}
 
-	if force {
-		if err := ch.StopRunner(); err != nil {
-			slog.Warn("stop runner before lifecycle reconciliation", "childId", childID, "error", err)
-		}
-	}
-
 	// Drive the SM to shutting_down so every watcher sees the
 	// transition before the graceful-shutdown sequence begins (spec §6.5).
 	if changed, prev := ch.BeginShutdown(); changed {
@@ -4540,9 +4553,19 @@ func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, sh
 	shutdown := durOrDefault(shutdownTimeout, defaultKillShutdown)
 	kill := durOrDefault(killTimeout, defaultKillTimeout)
 
+	var stopErr error
+	if force {
+		stopErr = ch.StopRunner()
+	}
 	res, err := ch.Shutdown(shutdown, kill)
-	if err != nil {
-		return protocol.KillResponseData{}, fmt.Errorf("shutdown: %w", err)
+	if ch.IsManagedClaudeRunner() {
+		// A wrapper may reach Done before the Host (e.g. a relay failure or
+		// a spontaneous exit which the Host intends to restart). Still make
+		// the digest-bound Shutdown attempt. Runner makes it idempotent.
+		stopErr = errors.Join(stopErr, ch.StopRunner())
+		if res.Abandoned || res.ExitCode == -1 {
+			err = errors.Join(err, errors.New("remote Claude stop was not confirmed"))
+		}
 	}
 
 	// ch.Shutdown returns when the child PROCESS is reaped, but the status
@@ -4553,7 +4576,11 @@ func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, sh
 	// caller can observe said otherwise, so the operation reported itself
 	// complete before it was. Forget and ShutdownAllChildren already wait on
 	// exactly this; Kill was the one caller that did not.
-	waitForChildRemoval(c.cm, childID, exitPersistDeadline)
+	settle, cancel := context.WithTimeout(ctx, exitPersistDeadline)
+	defer cancel()
+	if !waitForClaimedStop(settle, c.cm, ch) {
+		err = errors.Join(err, errors.New("child wrapper has not finished settling"))
+	}
 
 	var exitCode *int
 	if res.Signal == "" {
@@ -4566,7 +4593,7 @@ func (c *Controller) stopForKill(childID string, ch *child.Child, force bool, sh
 		Duration:  res.Duration,
 		Escalated: res.Escalated,
 		Abandoned: res.Abandoned,
-	}, nil
+	}, errors.Join(stopErr, err)
 }
 
 // ShutdownAllChildren gracefully shuts down every live child concurrently.

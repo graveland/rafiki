@@ -1516,7 +1516,9 @@ unregistered `/foo` is an ordinary prompt; a registered command a child kind
 does not support is `InvalidArgument`. `/exit` kills the child (resumable,
 `Kill`'s `childScoped` rule) and queues nothing; `claude` and `fundi` support
 the first three, `script` only `/exit`; `/model <id>` (claude only, operator
-only) restarts the child on another Anthropic model, see
+only) restarts the child on another Anthropic model only after it can
+confirm the old process stopped. On `UNKNOWN`, no replacement starts; check
+the pinned executor and stop any surviving process before ordinary `resume`. See
 `docs/reference/control-protocol.md`. On a `fundi` child `/compact [text]` and
 `/clear` are queued like any prompt and run by the engine in queue order, after
 any turn in flight, producing no turn of their own (`/compact`'s text is extra

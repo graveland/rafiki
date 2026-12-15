@@ -3778,23 +3778,24 @@ reports no `maintenance` status.
 
 `/model` is an operator command: a child credential is refused
 (`permission_denied`), so an agent cannot move a conversation to another model.
-It rewrites the child's stored model (and its `rafiki/model` label), then
-relaunches the process from that snapshot with `--resume` of the live session
-id, else the recorded one (a child resumed after a daemon restart announces
-none until its next prompt); a child with neither is refused. A local child
-goes through the abort cycle (interrupt, then resume). A child hosted by an
-executor's daraja goes through Kill and Resume instead of `Pool.Restart`,
-because the host builds its argv from launch-wide options (the proxied
-`--model`, the registered custom model option) that a restart spec cannot
-change, so a restart there comes back on the old model. The command always
-relaunches, even onto the stored model. The current and the requested model
-must both be ones Claude Code accepts as a plain `--model`
-(`proxyenv.RestartModel` / `AnthropicModel`: a concrete `claude-*` id,
-`anthropic/` prefix optional); anything else is `InvalidArgument` naming
-`rafiki models switch`, and a failed relaunch of a still-running child puts the
-previous model back. The in-flight turn is lost and the prompt cache starts
-cold. The cockpit's `/model` line and `M` form send it for a live claude child
-switching between such ids, and fork otherwise.
+It stops and relaunches under one lifecycle claim. The replacement uses
+`--resume` with the live session ID, else the recorded one; a child with
+neither is refused. Local Claude must be reaped by its owning daemon. Hosted
+Claude must have exact stop proof for the current launch on the pinned
+executor, and the old executor slot must retire before replacement. Wrapper
+exit and a remembered process group are not proof. An `UNKNOWN` stop leaves
+the prior model unchanged and starts no replacement. Inspect the pinned
+executor, stop any surviving process, then use ordinary `Resume` to establish
+a fresh launch ID if the prior launch cannot be proved dead. Ordinary `Kill`
+still attempts to stop the tracked Host and reports an error if it cannot
+confirm the remote stop; `Resume` does not require a prior proof record.
+
+A successful `/model` changes the model even when the child was already on
+the requested ID (it still relaunches). Both models must be concrete
+`claude-*` IDs accepted by Claude Code, with optional `anthropic/` prefix;
+other models require `rafiki models switch`. The in-flight turn is lost and
+the prompt cache starts cold. The cockpit sends `/model` for this concrete
+Anthropic case and forks otherwise.
 
 For a fundi child the daemon does no side effect: the queued prompt reaches
 `Engine.runSlash` (`pkg/fundi/engine.go`), which runs it against the

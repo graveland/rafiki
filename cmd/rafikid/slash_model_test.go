@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+
 	"errors"
 	"os"
 	"path/filepath"
@@ -229,4 +231,48 @@ func TestSlashModelRefusesAChildWithNoSessionAtAll(t *testing.T) {
 	ck.StrContains(ce.Message, "no session yet", "message")
 	after, _ := c.st.Get(id)
 	ck.Eq(before.Model, after.Model, "model untouched")
+}
+
+func TestSlashModelConcurrentKillStopsReplacement(t *testing.T) {
+	ck := assert.NewAborting(t)
+	binary, _ := argvLoggingClaude(t)
+	// The old process ignores the interrupt long enough to admit a Kill
+	// during model's actual claimed stop. Both paths use the real owned Wait.
+	raw, err := os.ReadFile(binary)
+	ck.NoError(err)
+	ck.NoError(os.WriteFile(binary, []byte(strings.Replace(string(raw), "#!/bin/bash\n", "#!/bin/bash\ntrap '' INT\n", 1)), 0o755))
+	c, id := newClaudeTestChild(t, binary)
+	old, _ := c.cm.Get(id)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	model := make(chan error, 1)
+	go func() { _, err := c.handleSlashCommand(ctx, modelCommand(id, "/model claude-sonnet-5")); model <- err }()
+	for old.Status() != protocol.StatusShuttingDown {
+		select {
+		case err := <-model:
+			t.Fatalf("model returned before Kill could overlap: %v", err)
+		case <-ctx.Done():
+			t.Fatal("never observed shutting_down")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	killed := make(chan error, 1)
+	go func() { _, err := c.Kill(ctx, id, time.Second, time.Second); killed <- err }()
+	select {
+	case err := <-model:
+		ck.NoError(err)
+	case <-ctx.Done():
+		t.Fatal("model blocked while Kill contended")
+	}
+	select {
+	case err := <-killed:
+		ck.NoError(err)
+	case <-ctx.Done():
+		t.Fatal("operator Kill did not reconcile replacement")
+	}
+	_, live := c.cm.Get(id)
+	ck.False(live)
+	snap, _ := c.st.Get(id)
+	ck.Eq(protocol.StatusExited, snap.Status)
+	ck.Eq("claude-sonnet-5", snap.Model)
 }

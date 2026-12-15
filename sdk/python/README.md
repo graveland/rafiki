@@ -887,3 +887,6 @@ into an exception (`-W error` or an `error` filter). That exception is raised
 it does not roll back the side effect. Do not retry the write or call the
 receipt method to recover the discarded receipt. Use the full receipt on the
 first call when handling pending review must not depend on warning filters.
+
+An unconfirmed executor-hosted Claude stop returns an RPC error, not a
+successful Kill response. A wrapper exit alone does not confirm the stop.

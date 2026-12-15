@@ -28,16 +28,16 @@ const darajaInitialIntentLabel = "rafiki/daraja-initial-intent"
 // exclusive and reserved by an insert (never an overwrite). Postgres fences
 // competing daemon/owner/generation/close writes before any Launch RPC.
 func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, executor string, snap *childstore.Snapshot) func(context.Context, [sha256.Size]byte) error {
+	return c.commitDarajaLaunch(req, id, owner, executor, snap, uuid.NewString())
+}
+
+func (c *Controller) commitDarajaLaunch(req protocol.SpawnRequest, id, owner, executor string, snap *childstore.Snapshot, launch string) func(context.Context, [sha256.Size]byte) error {
 	return func(ctx context.Context, digest [sha256.Size]byte) error {
 		db, ok := c.children.(interface {
 			CommitDarajaIntent(context.Context, childstore.ChildRecord, string, bool) error
 		})
 		if !ok {
 			return errors.New("managed executor launch requires a durable child store")
-		}
-		launch, err := uuid.NewRandom()
-		if err != nil {
-			return fmt.Errorf("mint remote launch identity: %w", err)
 		}
 		notify, notifyOK := protocol.NormalizeNotify(req.Notify)
 		if !notifyOK {
@@ -56,11 +56,12 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 			rec.OwnerUserID = snap.OwnerUserID // use the durable owner, not credential fallback
 			rec.Labels = copyLabels(snap.Labels)
 			prior = rec.Labels[darajaNoticeLaunchLabel]
+			delete(rec.Labels, darajaInitialIntentLabel)
 		}
 		if rec.Labels == nil {
 			rec.Labels = make(map[string]string)
 		}
-		rec.Labels[darajaNoticeLaunchLabel] = launch.String()
+		rec.Labels[darajaNoticeLaunchLabel] = launch
 		rec.Labels[childstore.DarajaIntentLabel] = "true"
 		rec.Labels["rafiki/executor"] = executor
 		if c.daemonID != "" {
@@ -99,7 +100,7 @@ func (c *Controller) beforeDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 			// message (store errors can contain connection details).
 			return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: message, Err: err}
 		}
-		c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch.String(), digest})
+		c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch, digest})
 		if snap != nil {
 			snap.Labels = rec.Labels
 			// The old in-memory placeholder must name the new generation even if

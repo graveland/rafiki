@@ -1307,7 +1307,16 @@ func (c *Child) Shutdown(shutdownTimeout, killTimeout time.Duration) (ShutdownRe
 		c.exit.ByShutdown = true
 		c.mu.Unlock()
 	}
-	closeStream(c.ID, "stdin", c.stdin)
+	var stopErr error
+	if stdinStops {
+		// For a managed runner, closing stdin sends the actual Shutdown RPC.
+		// A lost acknowledgement can still close the wrapper's Done channel.
+		if err := c.stdin.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+			stopErr = err
+		}
+	} else {
+		closeStream(c.ID, "stdin", c.stdin)
+	}
 
 	if alreadyClosed {
 		// Process already exited; copy the stored result.
@@ -1315,7 +1324,7 @@ func (c *Child) Shutdown(shutdownTimeout, killTimeout time.Duration) (ShutdownRe
 		res := c.exit
 		c.mu.Unlock()
 		res.Duration = time.Since(start)
-		return res, nil
+		return res, stopErr
 	}
 
 	// escalated is local state; only readStdout writes to c.exit (under c.mu)
@@ -1335,13 +1344,13 @@ func (c *Child) Shutdown(shutdownTimeout, killTimeout time.Duration) (ShutdownRe
 		c.exit.ByShutdown = true
 		c.mu.Unlock()
 		if terr := c.runner.Terminate(); terr != nil {
-			slog.Warn("terminate runner", "child", c.ID, "error", terr)
+			stopErr = errors.Join(stopErr, terr)
 		}
 		select {
 		case <-c.done:
 		case <-time.After(killTimeout):
 			if kerr := c.runner.Kill(); kerr != nil {
-				slog.Warn("kill runner", "child", c.ID, "error", kerr)
+				stopErr = errors.Join(stopErr, kerr)
 			}
 			// Kill() is the last thing we can do TO the child; it is not proof
 			// the child stopped. Bound the wait rather than hanging the caller
@@ -1359,7 +1368,7 @@ func (c *Child) Shutdown(shutdownTimeout, killTimeout time.Duration) (ShutdownRe
 	c.mu.Unlock()
 	res.Escalated = escalated
 	res.Duration = time.Since(start)
-	return res, nil
+	return res, stopErr
 }
 
 // abandon gives up on a reap that is not coming and puts the child into a state
@@ -1420,6 +1429,38 @@ func (c *Child) abandon() {
 	// whatever it is blocked in) for the daemon's remaining lifetime.
 	slog.Error("child never reaped after kill; abandoning the wait and leaking its execution context",
 		"child", c.ID, "waited", c.abandonAfter)
+}
+
+// ManagedLaunch exposes identities of the actual wrapped managed runner, not
+// a snapshot label or a wrapper exit status.
+func (c *Child) ManagedLaunch() (launch, terminal string) {
+	if r, ok := c.runner.(interface {
+		LaunchID() string
+		TerminalLaunchID() string
+	}); ok {
+		return r.LaunchID(), r.TerminalLaunchID()
+	}
+	return "", ""
+}
+
+func (c *Child) IsManagedClaudeRunner() bool {
+	_, ok := c.runner.(interface{ RelaunchMCPConfigured() bool })
+	return ok
+}
+
+// WaitedForLocalProcess requires the owned processRunner's Wait result, not
+// Done (which also closes on abandonment) or a remote runner's Wait surrogate.
+func (c *Child) WaitedForLocalProcess() bool {
+	if _, ok := c.runner.(*processRunner); !ok {
+		return false
+	}
+	select {
+	case <-c.processDone:
+		res := c.ExitResult()
+		return !res.Abandoned && res.ExitCode != -1
+	default:
+		return false
+	}
 }
 
 // StopRunner immediately cancels a runner that must not drain its input queue.

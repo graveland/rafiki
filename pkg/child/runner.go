@@ -260,7 +260,7 @@ func (r *OwnedProcessReaper) poll() bool {
 		return false
 	}
 	r.terminal = true
-	if err == nil && (pid != r.pid || !(status.Exited() || status.Signaled())) {
+	if err == nil && (pid != r.pid || (!status.Exited() && !status.Signaled())) {
 		err = errors.New("unexpected owned process wait result")
 	}
 	r.status, r.err = syscall.WaitStatus(status), err
