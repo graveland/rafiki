@@ -620,7 +620,13 @@ func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
-	f := newManagedCutFixture(t, ctx, up)
+	cache := t.TempDir()
+	dir := filepath.Join(cache, "rafiki")
+	ck.NoError(os.MkdirAll(dir, 0700))
+	// The generic test catalog intentionally has no prices. Use real
+	// catalog-shaped prices for the exact captured provider-local model.
+	ck.NoError(os.WriteFile(filepath.Join(dir, "openrouter_catalog.json"), fmt.Appendf(nil, `{"fetched":%q,"models":[{"id":"anthropic/claude-sonnet-4.6","context_length":200000,"supported_parameters":["tools"]},{"id":"anthropic/claude-haiku-4-5","context_length":200000,"pricing":{"prompt":"0.001","completion":"0.001"}}]}`, time.Now().UTC().Format(time.RFC3339Nano)), 0600))
+	f := newManagedCutFixture(t, ctx, up, "XDG_CACHE_HOME="+cache)
 	id := f.spawn("pin stays on the explicit retry")
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "old history before intent crash")
@@ -644,6 +650,8 @@ func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
 	ck.NoError(f.d.proc.Process.Kill())
 	_ = f.d.proc.Wait()
 	unlock()
+	_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET max_cost=0.0001 WHERE child_id=$1`, id)
+	ck.NoError(err)
 	f.d = restartDaemon(t, f.d, f.daemonID)
 	f.client = f.d.control(t)
 	f.awaitPhase(id, "failed")
@@ -652,6 +660,18 @@ func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
 	}
 	_, err = f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
 	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	f.awaitPhase(id, "delivering")
+
+	select {
+	case got := <-up.arrived:
+		t.Fatalf("request %d reached the model while the cut was budget-held", got)
+	case <-time.After(2200 * time.Millisecond): // two delivery-driver ticks
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	unlimited := 0.0
+	_, err = f.client.SetBudget(ctx, authorize(f.token, connect.NewRequest(&pb.SetBudgetRequest{ChildId: id, MaxCost: &unlimited})))
+	ck.NoError(err)
 	up.expectRequest(t, 1)
 	ck.StrContains(up.body(1), "hand-over read after exact intent crash")
 	ck.NotStrContains(up.body(1), "old history before intent crash")
