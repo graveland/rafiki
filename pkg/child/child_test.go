@@ -3,6 +3,7 @@ package child_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -216,65 +217,89 @@ func TestChild_ProcessExits_ReadyStillFires(t *testing.T) {
 	}
 }
 
+const (
+	interruptHelperEnv = "RAFIKI_TEST_CHILD_INTERRUPT_HELPER"
+	interruptReady     = "sigint-handler-ready"
+	interruptReceived  = "received-sigint"
+)
+
 func TestChild_InterruptSendsSIGINT(t *testing.T) {
-	c := assert.NewAborting(t)
-	// The fake child installs NO signal trap, so a default-disposition SIGINT
-	// terminates it and is recorded as exit signal "interrupt". Asserting on the
-	// recorded exit signal proves Interrupt() delivers SIGINT specifically,
-	// without depending on a shell trap firing — trapped-SIGINT delivery to bash
-	// subprocesses is unreliable under the `go test` harness (an externally sent
-	// SIGINT terminates the shell but its INT trap does not run, while a
-	// self-sent one does). The graceful claude-interrupt behavior (the
-	// "[Request interrupted by user]" result) is covered by the live smoke test.
-	//
-	// A test binary started with SIGINT ignored (e.g. backgrounded by a
-	// non-job-control shell) passes SIG_IGN through exec to the fake child,
-	// which then survives the signal. Installing a handler makes exec reset
-	// SIGINT to its default disposition in the child.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT)
-	t.Cleanup(func() { signal.Stop(sigCh) })
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fake.sh")
-	body := "#!/bin/bash\n" +
-		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}'\n" +
-		"while true; do sleep 0.05; done\n"
-	c.NoError(os.WriteFile(script, []byte(body), 0o755), "write script")
-	cwd, _ := os.Getwd()
-	ch, err := child.Spawn(context.Background(), child.SpawnSpec{
-		ChildID:  "c_int",
-		Cwd:      cwd,
-		PiBinary: script,
-		Provider: child.ClaudeProvider{},
+	ck := assert.NewAborting(t)
+	binary, err := os.Executable()
+	ck.NoError(err)
+	ready := make(chan struct{})
+	received := make(chan struct{})
+	ch, err := child.Spawn(t.Context(), child.SpawnSpec{
+		ChildID:     "c_int",
+		Cwd:         t.TempDir(),
+		PiBinary:    binary,
+		Argv:        []string{"-test.run=^TestInterruptSignalHelper$"},
+		EnvOverride: true,
+		Env:         []string{interruptHelperEnv + "=1", "GORACE=atexit_sleep_ms=0"},
+		Provider:    child.ScriptProvider{}, // No bootstrap or other stdin input.
+		OnScriptOutput: func(stream, line string, terminated bool) {
+			if stream != "stdout" || !terminated {
+				return
+			}
+			switch line {
+			case interruptReady:
+				close(ready)
+			case interruptReceived:
+				close(received)
+			}
+		},
 	})
-	c.NoError(err, "spawn")
-	t.Cleanup(func() { _, _ = ch.Shutdown(100*time.Millisecond, 100*time.Millisecond) })
+	ck.NoError(err, "spawn SIGINT helper")
+	t.Cleanup(func() {
+		res, err := ch.Shutdown(100*time.Millisecond, time.Second)
+		ck.NoError(err, "clean up SIGINT helper")
+		ck.False(res.Abandoned, "SIGINT helper was not reaped")
+	})
 
+	const timeout = 15 * time.Second
+	// Child.Ready only means the supervisor started. This marker comes from
+	// the subprocess after signal.Notify has installed its SIGINT handler.
 	select {
-	case <-ch.Idle():
-	case <-time.After(15 * time.Second):
-		// Generous for the same reason as the exit deadline below: the fixture
-		// is a bash loop with a 50ms sleep, and what is being asserted is that
-		// it STARTS, not that it starts quickly.
-		t.Fatal("never idle")
+	case <-ready:
+	case <-ch.Done():
+		t.Fatalf("SIGINT helper exited before readiness: %+v; stderr: %s", ch.ExitResult(), ch.StderrSnapshot())
+	case <-time.After(timeout):
+		t.Fatal("SIGINT helper never reported readiness")
 	}
-	time.Sleep(100 * time.Millisecond) // ensure the process is fully running
+	ck.NoError(ch.Interrupt(), "interrupt")
 
-	c.NoError(ch.Interrupt(), "interrupt")
-
-	// Generous: the assertion is that SIGINT TERMINATES the child, not that it
-	// does so within any particular time. The loop returns as soon as the
-	// signal is recorded, so a longer deadline costs nothing on a healthy run
-	// and stops a loaded machine from failing the test on scheduling alone.
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		if sig := ch.ExitResult().Signal; sig != "" {
-			c.Eq(syscall.SIGINT.String(), sig, "child exit signal")
-			return // exited via SIGINT — Interrupt() delivered the right signal
-		}
-		time.Sleep(20 * time.Millisecond)
+	// Done closes after Wait and the stdout drain in the normal exit path.
+	select {
+	case <-ch.Done():
+	case <-time.After(timeout):
+		t.Fatal("child did not report SIGINT and exit after Interrupt()")
 	}
-	t.Fatal("child did not exit after Interrupt()")
+	select {
+	case <-received:
+	default:
+		t.Fatalf("child exited without reporting SIGINT after Interrupt(): %+v; stderr: %s", ch.ExitResult(), ch.StderrSnapshot())
+	}
+	res := ch.ExitResult()
+	ck.Eq(0, res.ExitCode, "SIGINT helper exit code")
+	ck.Eq("", res.Signal, "SIGINT helper should handle SIGINT and exit normally")
+}
+
+// Re-exec only this test inside the child. It does not read stdin or rely on
+// ambient signal dispositions: Notify enables SIGINT even if exec inherited
+// SIG_IGN. No other signal can produce the receipt marker.
+func TestInterruptSignalHelper(t *testing.T) {
+	if os.Getenv(interruptHelperEnv) != "1" {
+		return
+	}
+	ck := assert.NewAborting(t)
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT)
+	defer signal.Stop(sig)
+	_, err := fmt.Fprintln(os.Stdout, interruptReady)
+	ck.NoError(err)
+	<-sig
+	_, err = fmt.Fprintln(os.Stdout, interruptReceived)
+	ck.NoError(err)
 }
 
 func TestChild_InterruptAfterExitIsNoOp(t *testing.T) {
