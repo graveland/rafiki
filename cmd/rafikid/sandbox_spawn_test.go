@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/nativebus"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/sandbox"
 
 	"github.com/multigres/testkit/assert"
@@ -437,6 +439,11 @@ func TestSandboxSpawnKillLeavesSandbox(t *testing.T) {
 	t.Parallel()
 	ck := assert.NewAborting(t)
 	env := newSandboxSpawnEnv(t)
+	// Build the in-process engine without fetching a catalog or sending a turn.
+	const model = "anthropic/claude-sandbox-fixture"
+	catalog := routing.NewModelCatalog(nil, time.Hour, slog.Default())
+	catalog.SeedForTest([]routing.CatalogEntry{{ID: model, ContextLength: 32768}})
+	env.ctrl.SetCatalog(catalog)
 	owner := sandboxOwner()
 	sandboxSeedParent(env, "parent-1")
 	env.pool.live = []execpool.LiveExecutor{
@@ -446,7 +453,7 @@ func TestSandboxSpawnKillLeavesSandbox(t *testing.T) {
 
 	res, err := env.ctrl.Spawn(context.Background(), protocol.SpawnRequest{
 		Kind:          protocol.KindFundi,
-		Model:         "anthropic/sonnet-latest",
+		Model:         model,
 		Cwd:           t.TempDir(),
 		ParentChildID: "parent-1",
 		Sandbox:       spawnBlockSpec(),
@@ -454,12 +461,45 @@ func TestSandboxSpawnKillLeavesSandbox(t *testing.T) {
 	ck.Require().NoError(err, "spawn")
 	childID := res.ChildID
 
-	_, err = env.ctrl.Kill(context.Background(), childID, 5*time.Second, 2*time.Second)
-	ck.NoError(err, "kill")
+	ch, live := env.ctrl.cm.Get(childID)
+	ck.Require().True(live, "spawn must leave a live child to kill")
+	t.Cleanup(func() {
+		select {
+		case <-ch.Done():
+		default:
+			ck.NoError(ch.StopRunner(), "clean up the runner if the test failed before stopping it")
+			select {
+			case <-ch.Done():
+			case <-time.After(2 * time.Second):
+				t.Error("cleanup: runner did not stop")
+			}
+		}
+	})
+	// Spawn waits for the in-process frontend's bootstrap reply, but it can
+	// also return on early exit. Require the successful startup transition.
+	ck.Require().Eq(protocol.StatusIdle, ch.Status(), "in-process child is idle before Kill")
+	select {
+	case <-ch.Done():
+		t.Fatal("child exited before Kill")
+	default:
+	}
 
-	_, ok, oerr := env.ctrl.ownedSandbox(context.Background(), childID, "", owner.UserID)
-	ck.NoError(oerr, "ownedSandbox")
-	ck.True(ok, "a killed child keeps its sandbox")
+	killed, err := env.ctrl.Kill(context.Background(), childID, 5*time.Second, 2*time.Second)
+	ck.Require().NoError(err, "kill the live child")
+	ck.False(killed.Abandoned, "Kill confirmed the stop")
+	select {
+	case <-ch.Done():
+	default:
+		t.Fatal("Kill returned without stopping the child")
+	}
+	snap, ok := env.ctrl.st.Get(childID)
+	ck.Require().True(ok, "killed child is still stored for resume")
+	ck.Eq(protocol.StatusExited, snap.Status, "child settled as exited")
+
+	row, ok, err := env.ctrl.ownedSandbox(context.Background(), childID, "", owner.UserID)
+	ck.Require().NoError(err, "ownedSandbox")
+	ck.Require().True(ok, "a killed child keeps its sandbox")
+	ck.Eq(sandboxStateReady, row.State, "the retained sandbox is ready for resume")
 }
 
 // --- binding ----------------------------------------------------------------

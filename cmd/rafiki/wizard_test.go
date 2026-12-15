@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -187,35 +188,64 @@ func TestWaitForSocketAlreadyThere(t *testing.T) {
 	}
 }
 
+// waitForSocket checks Done in its event loop, after arming the watch and
+// doing the initial readiness check. Use that point as the publication barrier.
+type socketWatchContext struct {
+	context.Context
+	armed func()
+}
+
+func (c socketWatchContext) Done() <-chan struct{} {
+	c.armed()
+	return c.Context.Done()
+}
+
 func TestWaitForSocketCreatedLater(t *testing.T) {
+	ck := assert.NewAborting(t)
+	// Keep both Unix socket paths short, including on macOS.
 	dir, err := os.MkdirTemp("/tmp", "ws")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ck.Require().NoError(err, "create watch directory")
 	defer os.RemoveAll(dir)
 
+	staging, err := os.MkdirTemp(dir, "u")
+	ck.Require().NoError(err, "create private staging directory")
+	stagedPath := filepath.Join(staging, "s.sock")
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: stagedPath, Net: "unix"})
+	ck.Require().NoError(err, "listen in staging directory")
+	defer ln.Close()
+
 	path := filepath.Join(dir, "s.sock")
-	lnCh := make(chan net.Listener, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	armed, done := make(chan struct{}), make(chan struct{})
+	var waitErr error
 	go func() {
-		time.Sleep(50 * time.Millisecond)
-		ln, err := net.Listen("unix", path)
-		if err != nil {
-			t.Errorf("listen: %v", err)
-			lnCh <- nil
-			return
-		}
-		lnCh <- ln
+		defer close(done)
+		waitErr = waitForSocket(socketWatchContext{ctx, sync.OnceFunc(func() { close(armed) })}, path)
 	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-
-	if err := waitForSocket(ctx, path); err != nil {
-		t.Fatalf("waitForSocket on a socket created after the watch: %v", err)
+	defer func() {
+		cancel()
+		<-done
+	}()
+	select {
+	case <-armed:
+	case <-done:
+		t.Fatalf("waitForSocket returned before the watch was armed: %v", waitErr)
+	case <-ctx.Done():
+		t.Fatalf("waiting for socket watch: %v", ctx.Err())
 	}
-	if ln := <-lnCh; ln != nil {
-		ln.Close()
-	}
+
+	// Match listenUnixReady: publish only after listen has succeeded. A bare
+	// bind at path could send a Linux Create event before the socket accepts.
+	ck.Require().NoError(os.Rename(stagedPath, path), "publish listening socket")
+	<-done
+	ck.Require().NoError(waitErr, "wait for the published socket")
+
+	// Accept the waiter's probe, not an extra dial by the test.
+	deadline, _ := ctx.Deadline()
+	ck.Require().NoError(ln.SetDeadline(deadline), "bound accept")
+	conn, err := ln.AcceptUnix()
+	ck.Require().NoError(err, "accept waitForSocket's connection")
+	ck.NoError(conn.Close(), "close accepted connection")
 }
 
 func TestWaitForSocketContextDeadline(t *testing.T) {
