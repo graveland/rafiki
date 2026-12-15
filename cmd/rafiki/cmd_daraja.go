@@ -15,6 +15,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
 
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childsock"
 	"go.graveland.dev/rafiki/pkg/daraja"
@@ -182,7 +183,16 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	// both expect, with Build prepending the flag — so the rendered child argv
 	// carries exactly one --mcp-config element, never a doubled prefix.
 
+	var launchKey launchevidence.Key
+	var launchDir string
+	if control != nil && control.lifeFD == 3 && kind == daraja.KindClaude {
+		launchKey = launchevidence.Key{ChildID: childID, LaunchID: os.Getenv(launchevidence.IDEnv)}
+		launchDir = os.Getenv(launchevidence.DirEnv)
+	}
 	host := daraja.NewHost(daraja.HostOptions{
+		LaunchKey:   launchKey,
+		LaunchDir:   launchDir,
+		BeforeStart: control.canStart,
 		Binary:      binary,
 		Cwd:         cwd,
 		Env:         env,
@@ -239,7 +249,11 @@ func runDarajaHosted(ctx context.Context, control *darajaControl, host *daraja.H
 		// Stop first, to keep the latch closed during watcher cancellation.
 		stopErr := stop.stop()
 		join()
-		control.finish(stopErr == nil && host.TerminalStopProven())
+		proven := host.TerminalStopProven()
+		if host.HasLaunchIdentity() {
+			proven = host.TerminalLaunchID() != ""
+		}
+		control.finish(stopErr == nil && proven)
 		if !errors.Is(err, stopErr) {
 			err = errors.Join(err, stopErr)
 		}

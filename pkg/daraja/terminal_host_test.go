@@ -3,7 +3,10 @@
 package daraja
 
 import (
+	"connectrpc.com/connect"
 	"errors"
+	"go.graveland.dev/rafiki/internal/launchevidence"
+	"go.graveland.dev/rafiki/pkg/darajapb"
 	"io"
 	"testing"
 	"testing/synctest"
@@ -222,7 +225,7 @@ func TestHostTerminalStopWitnessAfterShutdownTimeout(t *testing.T) {
 	defer stdout.Close()
 	defer stderr.Close()
 
-	h := NewHost(HostOptions{})
+	h := NewHost(HostOptions{LaunchKey: launchevidence.Key{ChildID: "c_failed", LaunchID: "1245bdab-64ae-4440-a7de-2bbbd2f9416e"}})
 	synctest.Test(t, func(t *testing.T) {
 		c := assert.NewAborting(t)
 		release := make(chan struct{})
@@ -241,8 +244,11 @@ func TestHostTerminalStopWitnessAfterShutdownTimeout(t *testing.T) {
 			h.watch(held, exitCh, nil, nil)
 		}()
 
-		_, _, err := h.Shutdown(0)
-		c.Eq(errReapTimeout, err)
+		resp, stopErr := NewServer(h).Shutdown(t.Context(), connect.NewRequest(&darajapb.ShutdownRequest{}))
+		c.Eq(connect.CodeInternal, connect.CodeOf(stopErr))
+		c.True(errors.Is(stopErr, errReapTimeout))
+		c.True(resp == nil, "failed RPC carries no receipt")
+		c.Eq("", h.TerminalLaunchID())
 		c.Eq(runner.PID(), h.PID(), "track the same process until Wait")
 		c.False(h.TerminalStopProven(), "timeout must not certify an unreaped child")
 	})
@@ -254,4 +260,8 @@ func TestHostTerminalStopWitnessAfterShutdownTimeout(t *testing.T) {
 	c.NoError(err, "retry after genuine reap")
 	c.Eq(0, code, "cat exited on EOF or was signalled")
 	c.False(h.TerminalStopProven(), "past failed Shutdown certified a later reap")
+	reply, err := NewServer(h).Shutdown(t.Context(), connect.NewRequest(&darajapb.ShutdownRequest{}))
+	c.NoError(err)
+	c.False(reply.Msg.GetReaped())
+	c.Eq("", reply.Msg.GetLaunchId())
 }

@@ -225,6 +225,9 @@ message ShutdownRequest {
 message ShutdownResponse {
   int32 exit_code = 1;
   string signal = 2;
+  // Set only for a sealed managed Host that has collected its own Wait.
+  string launch_id = 3;
+  bool reaped = 4;
 }
 
 message HealthRequest {}

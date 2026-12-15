@@ -11,6 +11,7 @@ package daraja
 import (
 	"errors"
 	"fmt"
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"io"
 	"log/slog"
 	"sync"
@@ -178,6 +179,13 @@ func (s ChildSpec) StagedArgv(mcpConfig string, modelArgs []string, dir string) 
 
 // HostOptions describes the process to host.
 type HostOptions struct {
+	// LaunchKey and LaunchDir come from the executor, never from a Restart spec.
+	LaunchKey launchevidence.Key
+	LaunchDir string
+	// BeforeStart samples the inherited lifeline without blocking. It runs
+	// under mu, AFTER invalidating any prior PID and immediately before Start.
+	BeforeStart func() bool
+
 	Binary string
 	Spec   ChildSpec
 	Cwd    string
@@ -216,13 +224,15 @@ type Host struct {
 	// successful startLocked so a spec-less Restart reuses it. Guarded by mu.
 	spec ChildSpec
 
-	mu             sync.Mutex
-	runner         child.Runner // non-nil until its one Wait result is collected
-	stdin          io.WriteCloser
-	exitCh         chan ExitInfo // also the identity of the current generation
-	lastExit       ExitInfo      // cached outcome when runner is nil
-	shutdownFailed bool          // a failed terminal stop cannot yield a proof later
-	stopAttempted  bool          // a timed-out deliberate stop must not trigger respawn
+	mu               sync.Mutex
+	evidence         launchevidence.Record // guarded by mu
+	stdoutGeneration chan struct{}         // exact pump identity; guarded by mu
+	runner           child.Runner          // non-nil until its one Wait result is collected
+	stdin            io.WriteCloser
+	exitCh           chan ExitInfo // also the identity of the current generation
+	lastExit         ExitInfo      // cached outcome when runner is nil
+	shutdownFailed   bool          // a failed terminal stop cannot yield a proof later
+	stopAttempted    bool          // a timed-out deliberate stop must not trigger respawn
 
 	// Closed under mu to permanently bar all starts and cancel respawn backoff.
 	// Separate from done: a natural exit still has a tail to deliver, and a
@@ -332,6 +342,9 @@ func (h *Host) startLocked(spec ChildSpec) (io.ReadCloser, chan struct{}, error)
 	if err != nil {
 		return nil, nil, fmt.Errorf("daraja: build runner: %w", err)
 	}
+	if err := h.admitStartLocked(); err != nil {
+		return nil, nil, err
+	}
 	stdin, stdout, stderr, err := runner.Start()
 	if err != nil {
 		return nil, nil, fmt.Errorf("daraja: start: %w", err)
@@ -344,6 +357,8 @@ func (h *Host) startLocked(spec ChildSpec) (io.ReadCloser, chan struct{}, error)
 	// watch drains BOTH before emitting Exited, bounded by pumpDrainGrace.
 	stdoutDone := make(chan struct{})
 	stderrDone := make(chan struct{})
+	h.stdoutGeneration = stdoutDone
+	h.publishPIDLocked(runner.PID())
 	go h.watch(runner, exitCh, stdoutDone, stderrDone)
 	// EVERY hosted kind relays stderr, for the same reason on both sides: it is
 	// the only place the process's own words about its failure exist.
@@ -470,11 +485,19 @@ func (h *Host) pump(stdout io.ReadCloser, done chan struct{}) {
 	defer close(done)
 	defer stdout.Close()
 	buf := make([]byte, stdoutChunk)
+	var observer initObserver
+	observe := h.opts.LaunchKey.Valid()
 	for {
 		n, err := stdout.Read(buf)
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
+			if observe {
+				if session := observer.feed(chunk); session != "" {
+					h.recordSession(done, session)
+					observe = false
+				}
+			}
 			if !h.emit(Event{Stdout: chunk}) {
 				return
 			}
@@ -623,6 +646,10 @@ func (h *Host) Shutdown(grace time.Duration) (int, string, error) {
 func (h *Host) TerminalStopProven() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.terminalStopProvenLocked()
+}
+
+func (h *Host) terminalStopProvenLocked() bool {
 	return h.sealedLocked() && h.runner == nil && h.lastExit.ExitCode != -1 && !h.shutdownFailed
 }
 

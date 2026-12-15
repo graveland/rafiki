@@ -212,6 +212,15 @@ The wire carries a version so a stale peer fails loudly instead of silently
 exchanging incompatible fields. `protocol.Epoch` is **7**, and a peer that
 sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
 bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
+Epoch 8 adds private `AdminService.QueryLaunch(child_id, launch_id)`, the
+launch ID on `AdminService.Launch`, and exact `launch_id`/`reaped` evidence on
+Daraja `Shutdown`. Upgrade the daemon, executors, Daraja and clients/SDKs
+as a matched set. Drain unfinished Claude compactions before downgrading.
+There is no new public Control RPC. A successful ordinary stop does not itself
+authorize a relaunch: only the matching Host's reaped ACK or the executor's
+exact volatile `REAPED` result qualifies. Missing, mismatched, or unavailable
+evidence is `UNKNOWN`; ordinary manual Resume uses a fresh launch ID.
+
 Epoch 7 removes the separate peer-message RPC and its request and response
 messages, and adds
 `SendResponse.effective_mode`: agents message each other through `Send` (see

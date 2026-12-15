@@ -143,7 +143,11 @@ func (s *Server) Shutdown(
 		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	s.shutdownOnce.Do(func() { close(s.shutdownCh) })
-	return connect.NewResponse(&darajapb.ShutdownResponse{ExitCode: int32(code), Signal: sig}), nil
+	response := &darajapb.ShutdownResponse{ExitCode: int32(code), Signal: sig}
+	if id := s.host.TerminalLaunchID(); id != "" {
+		response.LaunchId, response.Reaped = id, true
+	}
+	return connect.NewResponse(response), nil
 }
 
 // KeepShutdownTail reports whether a Shutdown RPC may have a reply to

@@ -13,10 +13,11 @@ import (
 	"github.com/spf13/cobra"
 	"golang.org/x/sys/unix"
 
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/daraja"
 )
 
-const darajaControlEnv = "RAFIKI_DARAJA_CONTROL_FDS"
+const darajaControlEnv = launchevidence.ControlEnv
 
 type darajaControlKey struct{}
 
@@ -173,6 +174,22 @@ func (c *darajaControl) watch(stop *darajaHostStop) (<-chan struct{}, func()) {
 	return ended, func() { close(cancel); <-joined }
 }
 
+// Check again at the actual start boundary; the watcher may not have run
+// yet, or may be waiting on the Host's start/stop mutex.
+func (c *darajaControl) canStart() bool {
+	if c == nil {
+		return true
+	}
+	fds := []unix.PollFd{{Fd: int32(c.lifeFD), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(fds, 0)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		return err == nil && n == 0
+	}
+}
+
 func (c *darajaControl) finish(proven bool) {
 	if c == nil {
 		return
@@ -188,7 +205,8 @@ func (c *darajaControl) finish(proven bool) {
 func scrubDarajaControlEnv(env []string) []string {
 	out := env[:0]
 	for _, entry := range env {
-		if !strings.HasPrefix(entry, darajaControlEnv+"=") {
+		if !strings.HasPrefix(entry, darajaControlEnv+"=") &&
+			!strings.HasPrefix(entry, launchevidence.IDEnv+"=") && !strings.HasPrefix(entry, launchevidence.DirEnv+"=") {
 			out = append(out, entry)
 		}
 	}

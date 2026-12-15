@@ -97,6 +97,54 @@ func acquireInstanceLock(dir string) (*os.File, bool, error) {
 	return f, true, nil
 }
 
+// Store the serving PID on the locked inode, separate from executor.pid
+// (which uninstall interprets as a detached process-group leader).
+func ownExecutorInstance(dir string, inherited int) (*os.File, error) {
+	var lock *os.File
+	var err error
+	path := filepath.Join(dir, "executor.lock")
+	if inherited >= 0 {
+		lock, err = holdInheritedLock(inherited)
+		if err == nil {
+			// A mere open --lock-fd is not authority to sweep this instance.
+			fi, fdErr := lock.Stat()
+			expected, pathErr := os.Lstat(path)
+			if fdErr != nil || pathErr != nil || !os.SameFile(fi, expected) {
+				lock.Close()
+				return nil, fmt.Errorf("--lock-fd does not name the instance lock (%s)", path)
+			}
+			err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			if err != nil {
+				lock.Close()
+				return nil, fmt.Errorf("cannot adopt inherited executor lock %s: %w", path, err)
+			}
+		}
+	} else {
+		var held bool
+		lock, held, err = acquireInstanceLock(dir)
+		if err == nil && !held {
+			if holder, readErr := os.ReadFile(path); readErr == nil {
+				if pid, parseErr := strconv.Atoi(strings.TrimSpace(string(holder))); parseErr == nil && pid > 0 {
+					return nil, fmt.Errorf("executor instance already held by pid %d (%s)", pid, path)
+				}
+			}
+			return nil, fmt.Errorf("executor instance already held by another process (%s)", path)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := lock.Truncate(0); err == nil {
+		_, err = lock.WriteAt([]byte(strconv.Itoa(os.Getpid())+"\n"), 0)
+		if err != nil {
+			slog.Warn("executor: cannot write lock holder", "error", err)
+		}
+	} else {
+		slog.Warn("executor: cannot truncate lock holder", "error", err)
+	}
+	return lock, nil
+}
+
 // readPID reads <dir>/executor.pid: the detached executor this instance last
 // recorded. 0 when the file is absent or malformed — a pid that cannot be read
 // is reported as "no pid", never as an error that would block a launch.

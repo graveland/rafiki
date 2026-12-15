@@ -211,7 +211,9 @@ func TestDarajaLaunchGenerationLateExitDoesNotTouchSuccessor(t *testing.T) {
 	ck.True(pool.installLive(next, lc, nil))
 	old.reportExit(0, "")
 	ck.True(pool.reg.CheckCredential(next.credential, id), "old exit revoked successor")
-	ck.NoError(old.Terminate())
+	ck.ErrorIs(old.Terminate(), ErrDarajaLost)
+	ck.ErrorIs(old.Kill(), ErrDarajaLost)
+	ck.Eq("", old.TerminalLaunchID())
 	ck.True(pool.reg.CheckCredential(next.credential, id), "old shutdown revoked successor")
 	ck.Eq(lc, pool.connectionForLaunch(id, next.digest), "old exit displaced successor")
 }

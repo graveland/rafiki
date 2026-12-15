@@ -71,7 +71,7 @@ the URL. For `http://` it is plain TCP to `addr`. A unix-socket endpoint is
 ## The token is attached in the transport
 
 Every request — unary and streaming alike — carries `Connect-Protocol-Version:
-1`, `Rafiki-Protocol: 7` and, when a token was given, `Authorization: Bearer
+1`, `Rafiki-Protocol: 8` and, when a token was given, `Authorization: Bearer
 <token>`. That happens in ONE place, the request builder both codecs go
 through, and never at an individual call site: a token attached per call is a
 token some call forgets, and the stream the cockpit holds would be the one
@@ -615,7 +615,7 @@ it (`Send` has no idempotency key; a resend can queue the message twice).
 A daemon speaking another wire epoch is refused on EVERY response, unary or
 stream (the stream's response headers included): a different
 `Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch`:
-"daemon speaks rafiki protocol N; this client speaks 7, upgrade the daemon",
+"daemon speaks rafiki protocol N; this client speaks 8, upgrade the daemon",
 or "upgrade this client" when N is the newer one. A MISSING header is a
 mismatch only when a Connect server answered (a 200, or an error body naming a
 Connect code: a daemon from before the epoch). A non-200 that is neither came
@@ -624,7 +624,7 @@ restarts — and is that status's error (`unavailable` for 502–504), so an out
 stays retryable instead of looking terminal. The daemon's own
 `protocol_mismatch` refusal is passed through unchanged, since its message
 ("upgrade your rafiki client") is the more specific one. This client pins
-epoch 7, which removes the `Control.Note` RPC. Epoch 6 made
+epoch 8 for the private managed-Claude launch proof changes. Epoch 7 removed `Control.Note`. Epoch 6 made
 `SetBudgetRequest.max_cost` `optional`: an omitted field is left unchanged and
 an explicit 0 is still unlimited, so an old client's explicit 0 cannot be told
 from "leave the cap alone".

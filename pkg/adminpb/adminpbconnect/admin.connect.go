@@ -41,6 +41,9 @@ const (
 	AdminServiceReapLaunchProcedure = "/rafiki.admin.v1.AdminService/ReapLaunch"
 	// AdminServiceStatusProcedure is the fully-qualified name of the AdminService's Status RPC.
 	AdminServiceStatusProcedure = "/rafiki.admin.v1.AdminService/Status"
+	// AdminServiceQueryLaunchProcedure is the fully-qualified name of the AdminService's QueryLaunch
+	// RPC.
+	AdminServiceQueryLaunchProcedure = "/rafiki.admin.v1.AdminService/QueryLaunch"
 )
 
 // AdminServiceClient is a client for the rafiki.admin.v1.AdminService service.
@@ -60,6 +63,8 @@ type AdminServiceClient interface {
 	// dies before its reverse dial lands fails the launch at once with the
 	// daraja's own diagnostics instead of waiting out the full timeout.
 	Status(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error)
+	// QueryLaunch checks only the exact managed Claude launch for terminal proof.
+	QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error)
 }
 
 // NewAdminServiceClient constructs a client for the rafiki.admin.v1.AdminService service. By
@@ -97,15 +102,22 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("Status")),
 			connect.WithClientOptions(opts...),
 		),
+		queryLaunch: connect.NewClient[adminpb.QueryLaunchRequest, adminpb.QueryLaunchResponse](
+			httpClient,
+			baseURL+AdminServiceQueryLaunchProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("QueryLaunch")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // adminServiceClient implements AdminServiceClient.
 type adminServiceClient struct {
-	launch     *connect.Client[adminpb.LaunchRequest, adminpb.LaunchResponse]
-	reap       *connect.Client[adminpb.ReapRequest, adminpb.ReapResponse]
-	reapLaunch *connect.Client[adminpb.ReapLaunchRequest, adminpb.ReapResponse]
-	status     *connect.Client[adminpb.StatusRequest, adminpb.StatusResponse]
+	launch      *connect.Client[adminpb.LaunchRequest, adminpb.LaunchResponse]
+	reap        *connect.Client[adminpb.ReapRequest, adminpb.ReapResponse]
+	reapLaunch  *connect.Client[adminpb.ReapLaunchRequest, adminpb.ReapResponse]
+	status      *connect.Client[adminpb.StatusRequest, adminpb.StatusResponse]
+	queryLaunch *connect.Client[adminpb.QueryLaunchRequest, adminpb.QueryLaunchResponse]
 }
 
 // Launch calls rafiki.admin.v1.AdminService.Launch.
@@ -128,6 +140,11 @@ func (c *adminServiceClient) Status(ctx context.Context, req *connect.Request[ad
 	return c.status.CallUnary(ctx, req)
 }
 
+// QueryLaunch calls rafiki.admin.v1.AdminService.QueryLaunch.
+func (c *adminServiceClient) QueryLaunch(ctx context.Context, req *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error) {
+	return c.queryLaunch.CallUnary(ctx, req)
+}
+
 // AdminServiceHandler is an implementation of the rafiki.admin.v1.AdminService service.
 type AdminServiceHandler interface {
 	// Launch starts one daraja hosting one child and returns the handles needed
@@ -145,6 +162,8 @@ type AdminServiceHandler interface {
 	// dies before its reverse dial lands fails the launch at once with the
 	// daraja's own diagnostics instead of waiting out the full timeout.
 	Status(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error)
+	// QueryLaunch checks only the exact managed Claude launch for terminal proof.
+	QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error)
 }
 
 // NewAdminServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -178,6 +197,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("Status")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceQueryLaunchHandler := connect.NewUnaryHandler(
+		AdminServiceQueryLaunchProcedure,
+		svc.QueryLaunch,
+		connect.WithSchema(adminServiceMethods.ByName("QueryLaunch")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.admin.v1.AdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AdminServiceLaunchProcedure:
@@ -188,6 +213,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceReapLaunchHandler.ServeHTTP(w, r)
 		case AdminServiceStatusProcedure:
 			adminServiceStatusHandler.ServeHTTP(w, r)
+		case AdminServiceQueryLaunchProcedure:
+			adminServiceQueryLaunchHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -211,4 +238,8 @@ func (UnimplementedAdminServiceHandler) ReapLaunch(context.Context, *connect.Req
 
 func (UnimplementedAdminServiceHandler) Status(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.admin.v1.AdminService.Status is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.admin.v1.AdminService.QueryLaunch is not implemented"))
 }

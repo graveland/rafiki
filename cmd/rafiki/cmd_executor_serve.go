@@ -864,6 +864,15 @@ every existing install already has; any other name lives under profiles/<name>.`
 				})
 			}
 
+			// A reverse-dial supervisor owns recovery for this instance. Adopt the
+			// detached parent's flock or acquire it before opening Admin routes.
+			instanceDir := paths.DataDir()
+			instanceLock, err := ownExecutorInstance(instanceDir, lockFD)
+			if err != nil {
+				return err
+			}
+			defer instanceLock.Close()
+
 			pinnedEnv := executorPinnedEnv()
 
 			// The one-shot install ticket this process presents on its FIRST connect,
@@ -892,19 +901,6 @@ every existing install already has; any other name lives under profiles/<name>.`
 			var onEnrolled func()
 			if installTicket != "" {
 				onEnrolled = installEnrollHook(&installTicket, installID)
-			}
-
-			// The detached child holds the instance lock for its whole life. The
-			// descriptor is ADOPTED, never re-opened: the flock lives on the open
-			// file description, so this process must keep its copy open until it
-			// exits or a second launch would start a second executor.
-			var instanceLock *os.File
-			if lockFD >= 0 {
-				l, err := holdInheritedLock(lockFD)
-				if err != nil {
-					return err
-				}
-				instanceLock = l
 			}
 
 			// After executorPinnedEnv, so a CLAUDE_CONFIG_DIR the operator put in
@@ -1060,6 +1056,7 @@ every existing install already has; any other name lives under profiles/<name>.`
 				ChildBinary:   childBin,
 				LaunchKinds:   launchKinds,
 				SocketDir:     darajaSockets,
+				LaunchDir:     filepath.Join(instanceDir, "claude-launches"),
 				ConnectAddr:   target.SelfAddr,
 				ConnectSocket: target.Socket,
 				ProxyURL:      proxyURL,
@@ -1078,10 +1075,7 @@ every existing install already has; any other name lives under profiles/<name>.`
 			// set, or returned an error above.
 			err = serveWithRelay(cmdCtx(cmd), target.Addr, target.Socket, pinnedFingerprint, serverName,
 				enrollToken, credential, credentialFile, installTicket, resolvedRelayDir, footholdLn, onEnrolled, handler)
-			// The inherited lock descriptor must stay open until serve returns: the
-			// flock lives on the open file description, so a finalizer closing it
-			// here would release this instance's claim while the executor runs.
-			runtime.KeepAlive(instanceLock)
+
 			return err
 		},
 	}

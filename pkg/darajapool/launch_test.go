@@ -47,6 +47,10 @@ func (f *fakeAdminClient) Status(ctx context.Context, req *connect.Request[admin
 	return f.statusFn(ctx, req)
 }
 
+func (f *fakeAdminClient) QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, nil)
+}
+
 func (f *fakeAdminClient) ReapLaunch(context.Context, *connect.Request[adminpb.ReapLaunchRequest]) (*connect.Response[adminpb.ReapResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, nil)
 }
@@ -551,4 +555,30 @@ func installTestLaunch(t *testing.T, pool *Pool, ticket string) {
 	identity, _, err := pool.reg.rotate(upgradeconn.SchemeTicket, ticket, "")
 	ck.NoError(err)
 	ck.True(pool.installLive(identity, &liveConn{childID: identity.childID, digest: identity.digest, done: make(chan struct{})}, nil))
+}
+
+func TestLaunchRequiresTerminalPredecessorDoesNotReapByChild(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := New(NewRegistry())
+	const launchID = "e1a9752b-4008-43a0-94d8-dda1ceeebaa1"
+	var committed [sha256.Size]byte
+	launches := 0
+	client := &fakeAdminClient{
+		launchFn: func(_ context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
+			launches++
+			c.Eq(launchID, req.Msg.GetLaunchId())
+			c.Eq(sha256.Sum256([]byte(req.Msg.GetTicket())), committed, "intent must already be committed")
+			return nil, connect.NewError(connect.CodeAlreadyExists, errors.New("predecessor remains"))
+		},
+		reapFn: func(context.Context, *connect.Request[adminpb.ReapRequest]) (*connect.Response[adminpb.ReapResponse], error) {
+			t.Error("non-exact Reap must not run")
+			return connect.NewResponse(&adminpb.ReapResponse{}), nil
+		},
+	}
+	_, err := Launch(t.Context(), LaunchParams{
+		ExecPool: &fakeExecPool{client: client}, Pool: pool, Registry: pool.Reg(), DialAddr: "/tmp/unused", ExecutorID: "exec-1", ChildID: "c1", Spec: validSpec(), LaunchID: launchID, RequireTerminalPredecessor: true,
+		BeforeLaunch: func(_ context.Context, digest [sha256.Size]byte) error { committed = digest; return nil },
+	})
+	c.Eq(connect.CodeAlreadyExists, connect.CodeOf(err))
+	c.Eq(1, launches)
 }

@@ -336,6 +336,8 @@ class ShutdownRequest:
 class ShutdownResponse:
     exit_code: int = 0
     signal: str = ""
+    launch_id: str = ""
+    reaped: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -343,6 +345,10 @@ class ShutdownResponse:
             out["exitCode"] = self.exit_code
         if self.signal != "":
             out["signal"] = self.signal
+        if self.launch_id != "":
+            out["launchId"] = self.launch_id
+        if self.reaped != False:
+            out["reaped"] = self.reaped
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ShutdownResponse":
@@ -353,6 +359,12 @@ class ShutdownResponse:
         _v = _d.get("signal")
         if _v is not None:
             obj.signal = _v
+        _v = _d.get("launchId")
+        if _v is not None:
+            obj.launch_id = _v
+        _v = _d.get("reaped")
+        if _v is not None:
+            obj.reaped = _v
         return obj
 
 @dataclasses.dataclass

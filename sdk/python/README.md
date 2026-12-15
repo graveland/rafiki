@@ -520,8 +520,8 @@ an unset field is `None`, which is the sentinel callers pass to mean
 "unbounded" (`since=None`, `until=None`). Timestamps cross the boundary as
 stored protos, so no epoch-int arithmetic is needed on either side.
 
-The client also carries the **protocol epoch**: every request sends the
-`Rafiki-Protocol: 7` header and every response is checked for it, so a stale daemon
+The client also carries the **protocol epoch** (8, for private managed-Claude launch evidence): every request sends the
+`Rafiki-Protocol: 8` header and every response is checked for it, so a stale daemon
 or a stale client fails with a clear "upgrade" message instead of silently
 exchanging fields the two sides no longer agree on. The epoch is bumped on any
 wire-breaking change (see "The protocol epoch" in

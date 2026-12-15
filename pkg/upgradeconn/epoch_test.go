@@ -65,6 +65,7 @@ func TestUpgradeEpochMismatchIsAPlain400AndNeverHijacks(t *testing.T) {
 		peer  string
 	}{
 		{"missing header is epoch 1", "", "none"},
+		{"previous epoch rejected", "7", "7"},
 		{"wrong value", wrongEpoch, wrongEpoch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

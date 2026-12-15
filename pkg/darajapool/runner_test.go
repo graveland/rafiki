@@ -407,3 +407,55 @@ func TestRunnerRefusesMissingLaunchGeneration(t *testing.T) {
 	_, _, _, err = (LaunchResult{}).NewRunner(pool).Start()
 	ck.ErrorIs(err, ErrDarajaLost)
 }
+
+type proofDaraja struct {
+	*scriptedDaraja
+	reply *darajapb.ShutdownResponse
+	err   error
+}
+
+func (d *proofDaraja) Shutdown(context.Context, *connect.Request[darajapb.ShutdownRequest]) (*connect.Response[darajapb.ShutdownResponse], error) {
+	if d.err != nil {
+		return nil, d.err
+	}
+	return connect.NewResponse(d.reply), nil
+}
+
+func TestRunnerRequiresExactLaunchEvidence(t *testing.T) {
+	const id = "151fab5f-70dc-466b-b8ed-af5549cc6714"
+	for _, tt := range []struct {
+		name, idInReply string
+		reaped          bool
+		code            int32
+		err             error
+		want            string
+	}{
+		{name: "mismatch", idInReply: "3e9e641a-599d-42c2-a48e-6c297e904234", reaped: true},
+		{name: "missing-id", reaped: true},
+		{name: "missing-reap", idInReply: id},
+		{name: "indeterminate-exit", idInReply: id, reaped: true, code: -1},
+		{name: "exact", idInReply: id, reaped: true, want: id},
+		{name: "rpc-failed", err: connect.NewError(connect.CodeInternal, io.ErrUnexpectedEOF)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := &proofDaraja{scriptedDaraja: newScriptedDaraja(), reply: &darajapb.ShutdownResponse{LaunchId: tt.idInReply, Reaped: tt.reaped, ExitCode: tt.code}, err: tt.err}
+			pool, childID, teardown := connectFakeDaraja(t, stub)
+			defer teardown()
+			r := mustRunner(t, pool, childID)
+			r.launchID = id
+			first := r.Kill()
+			second := r.Terminate()
+			if first != second || connect.CodeOf(first) != connect.CodeOf(tt.err) {
+				t.Fatalf("stop outcomes: %v %v", first, second)
+			}
+			if got := r.TerminalLaunchID(); got != tt.want {
+				t.Fatalf("qualified %q, want %q", got, tt.want)
+			}
+			if tt.err != nil {
+				if code, _ := r.Wait(); code != -1 {
+					t.Fatalf("uncertain Wait code=%d", code)
+				}
+			}
+		})
+	}
+}

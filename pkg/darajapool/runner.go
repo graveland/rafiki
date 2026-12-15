@@ -61,9 +61,13 @@ type exitInfo struct {
 // events resume (the pool's own reconnect machinery re-establishes the relay
 // holder transparently) or Terminate/Kill tells it to give up for good.
 type Runner struct {
-	pool    *Pool
-	childID string
-	digest  [sha256.Size]byte
+	pool          *Pool
+	childID       string
+	launchID      string
+	shutdownOnce  sync.Once
+	shutdownErr   error
+	terminalProof atomic.Bool
+	digest        [sha256.Size]byte
 
 	pr *io.PipeReader
 	pw *io.PipeWriter
@@ -144,10 +148,8 @@ func newRunner(pool *Pool, childID string, digest [sha256.Size]byte) *Runner {
 // signalling — pkg/daraja's stopLocked). So every kill silently sat idle for
 // the full graceful window before Terminate ever ran. Close instead triggers
 // the real shutdown sequence immediately — the same one Terminate itself
-// uses — which is safe to invoke early since shutdown() is idempotent on the
-// "already told to stop" part (doneOnce) and a redundant later Terminate() call
-// (if the escalation timer fires before this one completes) just repeats the
-// same RPC against an already-gone connection.
+// uses. Later Terminate/Kill callers join it and receive the same result;
+// a failed first RPC is never converted to success after the link is retired.
 type darajaStdin struct {
 	runner *Runner
 }
@@ -300,20 +302,32 @@ func (r *Runner) Terminate() error { return r.shutdown(child.TermGrace) }
 func (r *Runner) Kill() error      { return r.shutdown(0) }
 
 func (r *Runner) shutdown(grace time.Duration) error {
-	r.doneOnce.Do(func() { close(r.done) })
-	r.pool.retire(r.childID, r.digest)
-	ctx, cancel := context.WithTimeout(context.Background(), darajaShutdownTimeout)
-	defer cancel()
-	code, signal, err := r.pool.shutdownRunner(ctx, r.childID, r.digest, grace)
-	if err != nil {
-		// Unreachable (no live connection) — give up locally rather than
-		// hang. -1 matches child.Runner's documented "could not be
-		// determined" sentinel.
-		r.reportExit(-1, "")
-		return nil
+	r.shutdownOnce.Do(func() {
+		r.doneOnce.Do(func() { close(r.done) })
+		r.pool.retire(r.childID, r.digest)
+		ctx, cancel := context.WithTimeout(context.Background(), darajaShutdownTimeout)
+		defer cancel()
+		resp, err := r.pool.shutdownRunner(ctx, r.childID, r.digest, grace)
+		r.shutdownErr = err
+		if err != nil {
+			r.reportExit(-1, "")
+			return
+		}
+		if r.launchID != "" && resp.GetLaunchId() == r.launchID && resp.GetReaped() && resp.GetExitCode() != -1 {
+			r.terminalProof.Store(true)
+		}
+		r.reportExit(int(resp.GetExitCode()), resp.GetSignal())
+	})
+	return r.shutdownErr
+}
+
+// TerminalLaunchID returns only the exact launch proved by our Shutdown ACK.
+// On a lost ACK the caller may separately query the executor by the same key.
+func (r *Runner) TerminalLaunchID() string {
+	if r.terminalProof.Load() {
+		return r.launchID
 	}
-	r.reportExit(int(code), signal)
-	return nil
+	return ""
 }
 
 func (r *Runner) Interrupt() error { return ErrInterruptNotSupported }

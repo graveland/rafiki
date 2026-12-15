@@ -18,12 +18,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
 	"go.graveland.dev/rafiki/pkg/child"
@@ -63,6 +65,8 @@ type AdminOptions struct {
 	LaunchKinds []string
 	// SocketDir is where daraja's unix sockets are created.
 	SocketDir string
+	// LaunchDir is the instance-owned private recovery directory (not the tools root).
+	LaunchDir string
 
 	// Env is the pinned environment the launched child runs under — the
 	// executor's startup snapshot (Options.Env), NOT the process environment
@@ -127,6 +131,10 @@ type AdminOptions struct {
 // The status pointer is set when the entry is built and never re-pointed; the
 // pointee it names is mutable and guarded by AdminServer.mu.
 type launched struct {
+	hostExited   atomic.Bool // stop claiming the PGID as soon as Wait returns
+	key          launchevidence.Key
+	lifeline     *os.File
+	proof        *os.File
 	launchDigest [sha256.Size]byte
 	cmd          *exec.Cmd
 	pgid         int
@@ -182,12 +190,16 @@ func (r *launchRecord) appendStderrLine(line string) {
 type AdminServer struct {
 	opts AdminOptions
 
-	mu sync.Mutex
-	m  map[string]*launched
+	mu            sync.Mutex
+	m             map[string]*launched
+	closing       bool
+	closeTimedOut bool
+	starting      sync.WaitGroup
 	// records answers Status: one per child id ever launched here, keyed by
 	// child id, surviving the process's exit (see launchRecord). Only Launch
 	// writes a key; supervise and the stderr relay mutate a record's fields.
-	records map[string]*launchRecord
+	records        map[string]*launchRecord
+	reapedLaunches map[launchevidence.Key]struct{}
 	// supDoneChannels is every LIVE supervise goroutine's done channel,
 	// appended at launch. The a.m entry is deleted by supervise right after
 	// Wait, so the map can no longer serve the join that Close needs; this
@@ -197,7 +209,8 @@ type AdminServer struct {
 }
 
 func NewAdminServer(o AdminOptions) *AdminServer {
-	return &AdminServer{opts: o, m: map[string]*launched{}, records: map[string]*launchRecord{}}
+	return &AdminServer{opts: o, m: map[string]*launched{}, records: map[string]*launchRecord{},
+		reapedLaunches: sweepLaunches(o.LaunchDir)}
 }
 
 // environBase is the environment a launched child inherits from this process
@@ -214,30 +227,42 @@ func (a *AdminServer) Routes() (string, http.Handler) {
 	return adminpbconnect.NewAdminServiceHandler(a)
 }
 
-// Close reaps everything still running and waits for the supervise goroutine
-// to settle, so this process never leaves a stray daraja behind.
-//
-// Without waiting, supervise may still be executing its delete+syscall.Kill
-// when Close returns, and TestLaunchGivesDarajaItsOwnGroup can strand a daraja
-// whose group the executor cannot reach. The supervised goroutine holds no locks,
-// so it proceeds without blocking on Close's own lock; we just wait for it to
-// finish before returning.
-func (a *AdminServer) Close() {
+// Close seals admission, gives admitted Launch handlers a bounded time to
+// register supervise, then reaps the Hosts. A slow pre-Start claim cannot
+// leave a live lifeline behind when executor serve releases its flock.
+func (a *AdminServer) Close() { a.closeWithStartGrace(2 * time.Second) }
+
+func (a *AdminServer) closeWithStartGrace(grace time.Duration) {
 	a.mu.Lock()
+	a.closing = true
+	a.mu.Unlock()
+	joined := make(chan struct{})
+	go func() { a.starting.Wait(); close(joined) }()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	timedOut := false
+	select {
+	case <-joined:
+	case <-timer.C:
+		timedOut = true
+		slog.Warn("admin: in-flight daraja launch did not settle before close")
+	}
+	a.mu.Lock()
+	a.closeTimedOut = timedOut
 	ids := make([]string, 0, len(a.m))
-	for id := range a.m {
-		ids = append(ids, id)
+	for id, l := range a.m {
+		if l.cmd != nil {
+			ids = append(ids, id)
+		} else if l.lifeline != nil {
+			// It cannot be inherited or reopened by the pending Start. The Host
+			// will see EOF even if Start eventually succeeds.
+			_ = l.lifeline.Close()
+		}
 	}
 	a.mu.Unlock()
-	// reap's nil-cmd guard covers entries that are still launch claims: Close
-	// must never signal one, because its pgid is zero and kill(-0, ...) would
-	// signal this process's OWN group.
 	for _, id := range ids {
 		a.reap(id, defaultReapGrace)
 	}
-	// Wait until every supervise goroutine has finished. supervise runs outside
-	// the lock (delete+syscall/Kill), so it makes progress regardless of who
-	// calls Close; we join it here rather than dropping untracked goroutines.
 	a.waitSupervise()
 }
 
@@ -275,6 +300,10 @@ func (a *AdminServer) Launch(
 	}
 
 	a.mu.Lock()
+	if a.closing {
+		a.mu.Unlock()
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("executor is closing"))
+	}
 	if _, dup := a.m[childID]; dup {
 		a.mu.Unlock()
 		return nil, connect.NewError(connect.CodeAlreadyExists,
@@ -287,9 +316,18 @@ func (a *AdminServer) Launch(
 	// (Close would never signal it) while its supervise unlinked the second's
 	// live socket. The claim makes the second Launch see AlreadyExists.
 	digest := sha256.Sum256([]byte(req.Msg.GetTicket()))
-	claim := &launched{launchDigest: digest}
+	var key launchevidence.Key
+	if kind == "claude" {
+		key = launchevidence.Key{ChildID: childID, LaunchID: req.Msg.GetLaunchId()}
+		if key.Valid() {
+			delete(a.reapedLaunches, key)
+		}
+	}
+	claim := &launched{launchDigest: digest, key: key}
 	a.m[childID] = claim
+	a.starting.Add(1)
 	a.mu.Unlock()
+	defer a.starting.Done()
 
 	c := req.Msg.GetSpec().GetClaude()
 	argv := []string{
@@ -501,7 +539,20 @@ func (a *AdminServer) Launch(
 	// rafiki credentials are credentials whose inherited copies are stale by
 	// definition — this executor's copy belongs to whatever process launched
 	// IT. Everything else (PATH, HOME, ...) passes through unchanged.
-	cmd.Env = append(scrubEnvNames(scrubRafikiCredentialEnv(a.opts.environBase()), scrubNames...), envVars...)
+	cmd.Env = scrubEnvNames(append(scrubEnvNames(scrubRafikiCredentialEnv(a.opts.environBase()), scrubNames...), envVars...),
+		launchevidence.ControlEnv, launchevidence.IDEnv, launchevidence.DirEnv)
+	var pipes launchControlPipes
+	if kind == "claude" && key.Valid() {
+		if err := pipes.open(); err != nil {
+			// Never hand a Host a durable PID path unless it also has a lifeline.
+			slog.Warn("admin: cannot attach Claude launch control", "launchID", key.LaunchID, "error", err)
+		} else {
+			defer pipes.closeHostEnds()
+			cmd.ExtraFiles = []*os.File{pipes.lifeR, pipes.proofW}
+			cmd.Env = append(cmd.Env, launchevidence.ControlEnv+"=3,4", launchevidence.IDEnv+"="+key.LaunchID,
+				launchevidence.DirEnv+"="+a.opts.LaunchDir)
+		}
+	}
 	// daraja LEADS a new group and its claude joins it, so this pgid is the one
 	// handle that reaches the whole child — and keeps reaching claude after a
 	// SIGKILLed daraja orphans it to launchd. Without Setpgid, daraja would sit
@@ -520,6 +571,7 @@ func (a *AdminServer) Launch(
 	// decides when the tail has drained — see stderrDrainGrace.
 	stderrR, stderrW, err := os.Pipe()
 	if err != nil {
+		pipes.closeSupervisorEnds()
 		a.mu.Lock()
 		if a.m[childID] == claim {
 			delete(a.m, childID)
@@ -529,7 +581,20 @@ func (a *AdminServer) Launch(
 	}
 	cmd.Stderr = stderrW
 
+	a.mu.Lock()
+	if a.closing {
+		delete(a.m, childID)
+		a.mu.Unlock()
+		pipes.closeSupervisorEnds()
+		stderrR.Close()
+		stderrW.Close()
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("executor is closing"))
+	}
+	claim.lifeline = pipes.lifeW
+	a.mu.Unlock()
+
 	if err := cmd.Start(); err != nil {
+		pipes.closeSupervisorEnds()
 		// Release the claim: the slot must not outlive a failed start, or every
 		// later Launch of this child is refused with AlreadyExists forever.
 		stderrR.Close()
@@ -546,6 +611,7 @@ func (a *AdminServer) Launch(
 	// death. The parent's copy must go now: held open, it would keep the read
 	// end from ever reaching EOF.
 	stderrW.Close()
+	pipes.closeHostEnds()
 	// Same for the repo hold: the child inherited it at Start, so the
 	// parent's copy goes now and the lock lasts exactly as long as the child
 	// does.
@@ -565,14 +631,21 @@ func (a *AdminServer) Launch(
 	// replaces any left by an earlier daraja of this child id: Status must
 	// describe the daraja that is alive NOW.
 	done := make(chan struct{})
-	l := &launched{launchDigest: digest, cmd: cmd, pgid: pid, supDone: done, status: rec, stderrDone: stderrDone}
+	l := &launched{key: key, lifeline: pipes.lifeW, proof: pipes.proofR, launchDigest: digest, cmd: cmd, pgid: pid, supDone: done, status: rec, stderrDone: stderrDone}
 	a.mu.Lock()
+	closing := a.closeTimedOut
 	a.m[childID] = l
 	a.records[childID] = rec
 	a.supDoneChannels = append(a.supDoneChannels, done)
 	a.mu.Unlock()
 
 	go a.supervise(childID, l)
+	if closing {
+		// A close whose bounded join already elapsed might not have seen the
+		// real Host entry. Stop this exact launch even without a lifeline.
+		a.reapMatching(childID, defaultReapGrace, digest[:])
+		return nil, connect.NewError(connect.CodeUnavailable, errors.New("executor closed during launch"))
+	}
 
 	slog.Info("admin: launched daraja", "childID", childID, "pid", pid, "pgid", pid)
 	return connect.NewResponse(&adminpb.LaunchResponse{
@@ -671,7 +744,7 @@ func (a *AdminServer) reapMatching(childID string, grace time.Duration, digest [
 	a.mu.Lock()
 	l := a.m[childID]
 	a.mu.Unlock()
-	if l == nil || (digest != nil && !slices.Equal(digest, l.launchDigest[:])) {
+	if l == nil || l.hostExited.Load() || (digest != nil && !slices.Equal(digest, l.launchDigest[:])) {
 		return false
 	}
 	// A nil cmd is a launch claim still in flight (see Launch): its pgid is
@@ -722,17 +795,20 @@ func (a *AdminServer) reapMatching(childID string, grace time.Duration, digest [
 // process group is what covers that case, not this goroutine.
 func (a *AdminServer) supervise(childID string, l *launched) {
 	err := l.cmd.Wait()
+	l.hostExited.Store(true)
 	code := l.cmd.ProcessState.ExitCode()
 	slog.Info("admin: daraja exited", "childID", childID, "pid", l.pgid, "exitCode", code, "error", err)
 
-	// Drop the entry right after Wait, BEFORE the stderr drain: once the group
-	// is likely empty, this executor no longer claims its pgid, so a recycled
-	// pgid is never signalled later — and a same-id relaunch during the drain
-	// is not refused with AlreadyExists for stderrDrainGrace. The record
-	// deliberately survives the deletion — Status answers for an exited
-	// daraja, which is the whole point of the record — and the stamp below
-	// targets the RECORD POINTER, so a relaunch's fresh record is never
-	// clobbered by this drain.
+	// Stop claiming the PGID immediately, but reserve the launch slot until
+	// its private proof (if any) is published. Do not hold the global mutex
+	// over the read or file removal. The later Status stamp targets this
+	// launch's record pointer, never a successor's record.
+	if l.collectTerminalWitness() {
+		a.mu.Lock()
+		a.reapedLaunches[l.key] = struct{}{}
+		a.mu.Unlock()
+		forgetRecord(a.opts.LaunchDir, l.key)
+	}
 	a.mu.Lock()
 	if a.m[childID] == l {
 		delete(a.m, childID)

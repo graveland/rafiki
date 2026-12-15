@@ -752,3 +752,21 @@ context is empty), so it cannot go stale against `go.mod`. Pass it per sandbox
 (`rafiki sandbox create --image rafiki-sandbox-dev:latest`, or the spawn block's
 `image`) — not as `RAFIKI_SANDBOX_IMAGE`, since it exists only in the engine that
 built it. The daemon pulls an image only when it is missing locally.
+
+### Instance ownership and Claude launch recovery
+
+Foreground `executor serve` (including an installed service) and detached
+serve hold the same exclusive lock for the instance's data directory. If a
+second serve reports an existing holder, stop the service or use a different
+executor instance; changing `--root` alone does not change instance ownership.
+
+Managed Claude launch records live in `claude-launches/` inside that data
+directory, not in a workspace or socket directory. A supervisor checks them
+once at startup, before reconnecting: it verifies the recorded boot and
+process-start identity and, for a matching survivor, signals just that PID
+and waits briefly to confirm it is gone. OpenBSD does not supply this boot UUID
+check; crash recovery there cannot confirm launch evidence. This is not a
+process-tree census. A missing or unresolved record does not block ordinary
+operations. If the daemon cannot confirm the old launch for a managed relaunch,
+use ordinary Resume when the child is stopped; it starts a fresh launch, not
+a proof that an uncertain old process was reaped.

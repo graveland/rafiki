@@ -54,8 +54,12 @@ type LaunchParams struct {
 	DialAddr   string
 	ExecutorID string
 	ChildID    string
-	Cwd        string
-	Spec       *darajapb.ChildSpec
+	// LaunchID is the preallocated managed Claude UUID, persisted by BeforeLaunch.
+	LaunchID string
+	// RequireTerminalPredecessor forbids the child-ID reap/retry on AlreadyExists.
+	RequireTerminalPredecessor bool
+	Cwd                        string
+	Spec                       *darajapb.ChildSpec
 	// Timeout overrides defaultLaunchTimeout. Zero means the default; tests
 	// set this short to avoid a real 30s wait on the failure path.
 	Timeout time.Duration
@@ -66,16 +70,19 @@ type LaunchParams struct {
 }
 
 type LaunchResult struct {
-	Pid     int32
-	Pgid    int32
-	childID string
-	digest  [sha256.Size]byte
-	Abort   func() // non-nil for a successful managed relaunch not yet wrapped
+	Pid      int32
+	Pgid     int32
+	childID  string
+	launchID string
+	digest   [sha256.Size]byte
+	Abort    func() // non-nil for a successful managed relaunch not yet wrapped
 }
 
 // NewRunner binds the wrapper to the ticket digest accepted by Launch.
 func (r LaunchResult) NewRunner(pool *Pool) *Runner {
-	return newRunner(pool, r.childID, r.digest)
+	runner := newRunner(pool, r.childID, r.digest)
+	runner.launchID = r.launchID
+	return runner
 }
 
 // ErrLaunchMayHaveStarted marks uncertainty after invoking Admin.Launch.
@@ -172,6 +179,7 @@ func Launch(ctx context.Context, p LaunchParams) (_ LaunchResult, err error) {
 
 	launchReq := &adminpb.LaunchRequest{
 		ChildId:  p.ChildID,
+		LaunchId: p.LaunchID,
 		Cwd:      p.Cwd,
 		Spec:     p.Spec,
 		DialAddr: p.DialAddr,
@@ -187,7 +195,7 @@ func Launch(ctx context.Context, p LaunchParams) (_ LaunchResult, err error) {
 	}
 	invoked = true
 	launchResp, err := adminCLI.Launch(ctx, connect.NewRequest(launchReq))
-	if connect.CodeOf(err) == connect.CodeAlreadyExists {
+	if connect.CodeOf(err) == connect.CodeAlreadyExists && !p.RequireTerminalPredecessor {
 		// The executor still tracks a daraja for this child. If it is
 		// connected to us, the child is genuinely running: refuse. Otherwise
 		// it is an orphan from a lost link (its reconnect loop outlived the
@@ -251,11 +259,12 @@ func Launch(ctx context.Context, p LaunchParams) (_ LaunchResult, err error) {
 			}
 			launched = true
 			return LaunchResult{
-				childID: p.ChildID,
-				digest:  digest,
-				Pid:     int32(launchResp.Msg.GetPid()),
-				Pgid:    int32(launchResp.Msg.GetPgid()),
-				Abort:   abort,
+				childID:  p.ChildID,
+				launchID: p.LaunchID,
+				digest:   digest,
+				Pid:      int32(launchResp.Msg.GetPid()),
+				Pgid:     int32(launchResp.Msg.GetPgid()),
+				Abort:    abort,
 			}, nil
 		case <-timeoutC:
 			if abort != nil {

@@ -34,6 +34,9 @@ service AdminService {
   // dies before its reverse dial lands fails the launch at once with the
   // daraja's own diagnostics instead of waiting out the full timeout.
   rpc Status(StatusRequest) returns (StatusResponse);
+
+  // QueryLaunch checks only the exact managed Claude launch for terminal proof.
+  rpc QueryLaunch(QueryLaunchRequest) returns (QueryLaunchResponse);
 }
 
 message LaunchRequest {
@@ -55,6 +58,8 @@ message LaunchRequest {
   // arrive instead by environment (set from the server). Replaced by a durable
   // credential on first successful connection.
   string ticket = 5;
+  // UUID preallocated by the daemon for managed Claude.
+  string launch_id = 6;
 }
 
 message LaunchResponse {
@@ -112,4 +117,20 @@ message StatusResponse {
   // stderr_tail is the last few KiB of the daraja process's stderr — the
   // connection-failure diagnostics it logged on the way out.
   string stderr_tail = 4;
+}
+
+message QueryLaunchRequest {
+  string child_id = 1;
+  string launch_id = 2;
+}
+
+enum LaunchOutcome {
+  LAUNCH_OUTCOME_UNKNOWN = 0;
+  LAUNCH_OUTCOME_REAPED = 1;
+}
+
+message QueryLaunchResponse {
+  string child_id = 1;
+  string launch_id = 2;
+  LaunchOutcome outcome = 3;
 }

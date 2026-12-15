@@ -535,28 +535,29 @@ func (p *Pool) Shutdown(ctx context.Context, childID string, grace time.Duration
 	if err != nil {
 		return 0, "", err
 	}
-	return shutdownHost(ctx, cli, grace)
+	resp, err := shutdownHost(ctx, cli, grace)
+	return resp.GetExitCode(), resp.GetSignal(), err
 }
 
 // shutdownRunner never targets a successor. Retirement blocks new installs
 // but deliberately leaves the current relay available for this final RPC.
-func (p *Pool) shutdownRunner(ctx context.Context, childID string, digest [sha256.Size]byte, grace time.Duration) (int32, string, error) {
+func (p *Pool) shutdownRunner(ctx context.Context, childID string, digest [sha256.Size]byte, grace time.Duration) (*darajapb.ShutdownResponse, error) {
 	lc := p.connectionForLaunch(childID, digest)
 	if lc == nil || lc.daraja == nil {
-		return 0, "", ErrDarajaLost
+		return nil, ErrDarajaLost
 	}
-	code, signal, err := shutdownHost(ctx, lc.daraja, grace)
+	resp, err := shutdownHost(ctx, lc.daraja, grace)
 	// A completed Shutdown must not block a subsequent launch while the
 	// old socket is still open. On failure, closing also forces a redial:
 	// the retired host receives 401 and stops its local subprocess.
 	p.disconnect(childID, lc)
-	return code, signal, err
+	return resp, err
 }
 
-func shutdownHost(ctx context.Context, cli darajapbconnect.DarajaServiceClient, grace time.Duration) (int32, string, error) {
+func shutdownHost(ctx context.Context, cli darajapbconnect.DarajaServiceClient, grace time.Duration) (*darajapb.ShutdownResponse, error) {
 	resp, err := cli.Shutdown(ctx, connect.NewRequest(&darajapb.ShutdownRequest{Grace: durationpb.New(grace)}))
 	if err != nil {
-		return 0, "", err
+		return nil, err
 	}
-	return resp.Msg.GetExitCode(), resp.Msg.GetSignal(), nil
+	return resp.Msg, nil
 }

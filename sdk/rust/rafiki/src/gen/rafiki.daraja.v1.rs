@@ -213,6 +213,11 @@ pub struct ShutdownResponse {
     pub exit_code: i32,
     #[prost(string, tag = "2")]
     pub signal: ::prost::alloc::string::String,
+    /// Set only for a sealed managed Host that has collected its own Wait.
+    #[prost(string, tag = "3")]
+    pub launch_id: ::prost::alloc::string::String,
+    #[prost(bool, tag = "4")]
+    pub reaped: bool,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct HealthRequest {}
