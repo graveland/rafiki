@@ -140,7 +140,7 @@ func (c *Controller) checkSecretLiterals(ctx context.Context, parentChildID stri
 
 	defs, err := c.secrets.store.ListDefinitions(ctx, ownerUserID)
 	if err != nil {
-		return fmt.Errorf("spawn: list secret definitions: %w", err)
+		return fmt.Errorf("list secret definitions: %w", err)
 	}
 	live := make(map[string]bool, len(defs))
 	for _, d := range defs {
