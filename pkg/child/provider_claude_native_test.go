@@ -265,6 +265,21 @@ func TestBusFramesNativeEmitsCompactionBoundary(t *testing.T) {
 	c.Eq(int64(1000), evs[0].GetTs().AsTime().UnixMilli(), "ts")
 }
 
+func TestBusFramesNativeEmitsRecordedClaudeCompactBoundary(t *testing.T) {
+	// Captured from a real headless Claude Code 2.1.316 /compact turn.
+	line := []byte(`{"type":"system","subtype":"compact_boundary","session_id":"7c620df6-e8e5-43eb-92c6-7f8cabe8c970","uuid":"f6b5b376-f55c-424f-ba14-b6ff642ff59c","compact_metadata":{"trigger":"manual","pre_tokens":2765,"post_tokens":846,"cumulative_dropped_tokens":1919,"duration_ms":5218},"logical_parent_uuid":"0867f8a8-edbb-40a7-b4b5-cd4ae5610249"}`)
+
+	evs := newClaudeProvider().BusFramesNative(line, 1000)
+
+	assertTypes(t, nativeTypeNames(evs), []string{"compaction_boundary"})
+	c := assert.NewAborting(t)
+	cb := evs[0].GetCompactionBoundary()
+	c.NotNil(cb, "event is not a CompactionBoundary")
+	c.Eq("manual", cb.GetTrigger(), "trigger")
+	c.Eq(2765, cb.GetPreTokens(), "pre_tokens")
+	c.Eq(846, cb.GetPostTokens(), "post_tokens")
+}
+
 // microcompact_boundary is a different subtype string entirely: it matches
 // neither the init branch nor the compact_boundary branch and falls through to
 // the default nil. No dedicated case is added for it.
