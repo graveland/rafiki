@@ -163,7 +163,7 @@ type Session struct {
 	// request and the parent) and never re-resolved on resume.
 	SkipDerivedIndex bool
 
-	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is resolved once at spawn and never changes.
+	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is set at spawn and changed afterwards only by the operator's SetSettings.
 	NotifyPolicy string
 
 	// WorkspaceTools is protocol.WorkspaceToolsRafiki for a claude child using
@@ -307,7 +307,7 @@ type Snapshot struct {
 	// SkipDerivedIndex mirrors Session.SkipDerivedIndex — see its doc comment.
 	SkipDerivedIndex bool
 
-	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is resolved once at spawn and never changes.
+	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is set at spawn and changed afterwards only by the operator's SetSettings.
 	NotifyPolicy string
 
 	// WorkspaceTools mirrors Session.WorkspaceTools — see its doc comment.

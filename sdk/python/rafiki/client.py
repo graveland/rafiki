@@ -515,9 +515,11 @@ class Client:
         child may fork only what it could already read, and a foreign or
         unknown tag answers the same permission_denied as one it cannot see.
 
-        ``notify`` is the child's wake policy for its spawner, fixed at spawn
-        and not inherited. ``None`` leaves it unset, which the daemon reads as
-        ``"all"``: every settle and heartbeat wakes the spawner. ``"result"``
+        ``notify`` is the child's wake policy for its spawner, set at spawn and
+        changed afterwards only by the operator's ``set_settings``; it is not
+        inherited and a resume never re-resolves it. ``None`` leaves it unset,
+        which the daemon reads as ``"all"``: every settle and heartbeat wakes
+        the spawner. ``"result"``
         wakes it only for a recorded result (``agent_result``), a pending
         question, a turn error, the child's own budget cap, or the child
         exiting or failing; plain turn ends and heartbeats are dropped. It

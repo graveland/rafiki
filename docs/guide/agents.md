@@ -298,8 +298,9 @@ therefore end its work with `agent_result` (or ask the operator with
 `question_create`; a top-level `agent_report kind=question` is refused): an
 ending with neither wakes nobody, and a quiet agent that went idle without a
 result looks stalled, so check `agent_list` and `agent_view` before assuming it
-hung. The policy is fixed at spawn and not
-inherited: workers under a quiet coordinator stay on the default `all` so
+hung. The policy is set at spawn and not
+inherited (changed afterwards only by the operator's `rafiki settings` /
+`SetSettings`): workers under a quiet coordinator stay on the default `all` so
 their settles still wake that coordinator. Budget, executor and job
 notifications go to the agents they concern whatever the policy, and the
 displayed state is unchanged: a launcher of a quiet child still shows

@@ -125,6 +125,17 @@ literals `all` and `none` (`none` is the empty set, and it cannot be combined
 with other entries). The set is stored as the patterns you gave, never expanded
 at spawn, so `aws-*` covers an `aws-prod` definition created tomorrow.
 
+The set is not fixed for a child's lifetime: the operator can also replace it
+on a running agent with `rafiki settings <agent> --secrets ...` or `e` in the
+cockpit (the cockpit's blank secrets row means unchanged and `none` clears; a
+present-empty set means none, not inherit). Only the operator may edit it: a
+child credential is refused. A live child is steered with one
+`SECRET SET CHANGED` notice naming the new patterns, never a value, and a
+secret already delivered to a running background job stays in that job's
+environment. The edit changes the one child only: descendants are not
+rewritten, and the ancestor chain still narrows them at use time. An exited
+child's edit applies on resume without a notice.
+
 The field is tri-state, on a spawn and on a preset alike:
 
 | Value | Means |
@@ -164,8 +175,9 @@ and `none`.
 A preset may carry `secrets` in its JSON, for any kind, with the same tri-state
 as its `tools`/`skills`/`mcp_servers` allowlists. A researcher seat that should
 touch no credential sets `[]`. The daemon fills a preset's set into a spawn only
-when the spawn's own field is absent, and a resume never re-resolves either: the
-set lives on the child's row.
+when the spawn's own field is absent; a resume never re-resolves it, and the
+operator's `SetSettings` is the only later writer: the set lives on the child's
+row.
 
 ### What a child can actually use
 
@@ -175,13 +187,14 @@ set to its own children and narrow them further, and can never widen what it was
 given. A script child may carry a set like any other kind, so a script
 coordinator can hand its workers a smaller set than its own.
 
-At spawn the set is refused for a typo: a LITERAL name (one with no `*` or `?`)
-that matches no definition the parent's chain currently allows is refused, which
-is how `gihtub` is caught before a paid turn. A glob is accepted because it may
-match a definition created later. Two more refusals exist: a non-empty set on a
-lineage with no owner (`secrets require an owned agent`), and a non-empty set on
-a claude child in native workspace mode, which is refused at spawn and on
-resume with `secrets need rafiki workspace tools; this claude child runs Claude
+At spawn and on an operator edit the set is refused for a typo: a LITERAL
+name (one with no `*` or `?`) that matches no definition the parent's chain
+currently allows is refused, which is how `gihtub` is caught before a paid
+turn. A glob is accepted because it may match a definition created later. Two
+more refusals exist: a non-empty set on a lineage with no owner (`secrets
+require an owned agent`), and a non-empty set on a claude child in native
+workspace mode, which is refused at spawn, on an operator edit and on resume
+with `secrets need rafiki workspace tools; this claude child runs Claude
 Code's native tools`, because that child's `Bash` and `Read` act on the launch
 host and never pass through the daemon's scrubbing.
 

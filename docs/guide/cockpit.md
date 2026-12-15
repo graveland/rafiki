@@ -153,6 +153,7 @@ unaffected — it still stops the turn.
 | `X` | Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept |
 | `r` | Resume an exited agent (a live one is left alone) |
 | `b` | Set the agent's cost budget and live-agent cap |
+| `e` | Edit the agent's executor set, secret set, notify policy and routing delta |
 | `R` | Rename the agent |
 | `f` | Fork the agent into a new conversation that borrows its history |
 | `t` | Tag the agent's last completed turn, making that point forkable by name |
@@ -161,6 +162,26 @@ unaffected — it still stops the turn.
 | `A` | Mark every agent as read |
 | `s` | Open the secret definitions: add a definition, edit one, write a field's value (masked, and never shown again) or delete one. Values are never displayed |
 | `esc` | Back to the input box, leaving focus where it was |
+
+The **`e` settings modal** has four rows: executors (a comma list of machine
+names or ids, or `all`), secrets (a comma list of patterns, or `none`), notify
+(`all` or `result`) and a routing delta. Only rows you changed are sent: a
+blank executors or secrets row means unchanged, while `none` in secrets clears
+the set to present-empty; the routing row adds or overrides a spec key and
+offers no clear (the stored spec is shown above it as a hint). `⇥` completes
+the executor and secret rows, `↑`/`↓` moves between rows, `⏎` saves and `esc`
+cancels. The edit is operator-only (a child credential is refused), and the
+same command is `rafiki settings` from the CLI. A live agent receives an
+`executor` notice when its executor or secret set actually changed:
+`EXECUTOR SET CHANGED` names the added, removed and resulting executors, and
+`SECRET SET CHANGED` names only the patterns, never a value. Removing an
+executor stops no job already running there. A notify change sends no notice,
+and an exited agent's edit applies when it resumes. The modal sends
+`SetSettings` (rows 1-3) and `SetRouting` (row 4) as two RPCs: if routing fails
+while the settings landed, the modal stays open, says what landed and what
+failed, and a retry sends only what failed. On success it closes and patches
+the rail row from the response's stored values; the 15-second reseed heals any
+drift.
 
 Siblings under one parent are ordered by state, then by name: working agents
 first, then one waiting on you, then one whose last turn failed, then one parked

@@ -182,7 +182,9 @@ the executors in it.
 - **A sandboxed child addresses its own sandbox and nothing else.**
 - **A resumed child keeps the set stored on its row.** Neither a changed preset
   nor a shrunk parent set alters it, and a spawner's set shrinking later changes
-  no descendant.
+  no descendant. The operator can also replace a running agent's set with
+  `rafiki settings <agent> --executors ...` or `e` in the cockpit; only the
+  operator may do so (a child credential is refused).
 - **No daemon-local fallback for a bounded child.** When no executor can launch
   a `claude` or `script` child, the daemon would fork it on its own host; that
   is refused for any child whose set is not `all`.
@@ -203,6 +205,18 @@ The set changes while the agent runs, and each change reaches a live agent as an
   disabled executor, and enabling restores it); live `all` agents are told. The
   state change and its notice are serialised per executor, so two disables
   produce one notice and a notice never contradicts the final state.
+- **Operator edit (`rafiki settings --executors`, the cockpit's `e`).** The
+  operator may replace one child's stored set with an explicit list of machine
+  names or ids, or `all`; an empty list is refused, and the set may not drop the
+  child's home executor. A legacy selector row is converted to an explicit set
+  and its selector cleared. Only this child changes: descendants keep their own
+  stored sets. A live child is steered with one `EXECUTOR SET CHANGED` notice
+  (an `executor` notice) naming the added, removed and resulting executors;
+  removing an executor stops no job already running there, the child simply
+  cannot address it afterwards. A notify or secret edit rides the same
+  operator-only verb; a secret change gets its own `SECRET SET CHANGED` notice
+  (see `docs/guide/secrets.md`). An exited child's edit applies on resume
+  without a notice.
 
 A set change is written to the child's row as the `executor_set` column alone,
 never as a whole-row write, so a late write cannot reopen a closed child or

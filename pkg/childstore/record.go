@@ -82,7 +82,7 @@ type ChildRecord struct {
 	// child's conversations. See childstore.Session.SkipDerivedIndex.
 	SkipDerivedIndex bool
 
-	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is resolved once at spawn and never changes.
+	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is set at spawn and changed afterwards only by the operator's SetSettings.
 	NotifyPolicy string
 
 	// WorkspaceTools is protocol.WorkspaceToolsRafiki for a claude child using
