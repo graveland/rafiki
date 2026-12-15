@@ -22,19 +22,20 @@ type captureCut struct {
 }
 
 type captureFlight struct {
-	compactCalls    map[compactCallKey]bool // value: at least one matching Task request
-	compactOverflow bool
-	generation      uint64
-	count           int
-	drained         chan struct{}
-	closing         *captureCut
-	cut             *captureCut
-	replacement     string
-	metadata        chan struct{} // non-nil only while awaiting bind for this generation
-	handover        captureHandoverSpec
-	witness         *captureHandoverWitness
-	finished        bool
-	aborting        bool // sealed until marker cleanup succeeds
+	compactCalls   map[compactCallKey]compactCallWitness
+	compactCallSeq uint64
+	compactEvicted bool
+	generation     uint64
+	count          int
+	drained        chan struct{}
+	closing        *captureCut
+	cut            *captureCut
+	replacement    string
+	metadata       chan struct{} // non-nil only while awaiting bind for this generation
+	handover       captureHandoverSpec
+	witness        *captureHandoverWitness
+	finished       bool
+	aborting       bool // sealed until marker cleanup succeeds
 }
 
 type captureFlights struct {
@@ -314,7 +315,7 @@ func (c *Controller) bumpCaptureGenerationSaving(cut *captureCut, spec captureHa
 		prior.closing = nil
 	}
 	s.generation++
-	s.compactCalls, s.compactOverflow = nil, false
+	s.compactCalls, s.compactCallSeq, s.compactEvicted = nil, 0, false
 	s.cut, s.replacement, s.metadata, s.handover, s.witness, s.finished = cut, "", make(chan struct{}), spec, nil, false
 	f.save(cut.child, s)
 	return true

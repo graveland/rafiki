@@ -5,10 +5,10 @@ package main
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
-
 	"go.graveland.dev/rafiki/pkg/compactops"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/server"
@@ -25,8 +25,15 @@ type compactCallKey struct {
 	args    [32]byte
 }
 
+type compactCallWitness struct {
+	order   uint64
+	hasTask bool
+}
+
+const compactCallLimit = 64
+
 // Before each permit's Done, retain exact tool requests from the committed
-// response. Do not drop entries on overflow: that could hide a competing match.
+// response. The oldest argument key yields to a new one when the map is full.
 // A restart loses only authority, never grants it.
 func (f *captureFlights) recordCompactCalls(r server.CaptureReport) {
 	if r.Generation == 0 || r.ClaudeSession == "" || len(r.CompactCalls) == 0 {
@@ -35,22 +42,35 @@ func (f *captureFlights) recordCompactCalls(r server.CaptureReport) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(r.Session)
-	if s.generation != r.Generation || s.compactOverflow {
+	if s.generation != r.Generation {
 		return
 	}
 	if s.compactCalls == nil {
-		s.compactCalls = make(map[compactCallKey]bool)
+		s.compactCalls = make(map[compactCallKey]compactCallWitness)
 	}
 	for _, args := range r.CompactCalls {
 		k := compactCallKey{session: r.ClaudeSession, args: args}
-		if hasTask, exists := s.compactCalls[k]; exists {
-			s.compactCalls[k] = hasTask || r.CompactSubagent
-		} else if len(s.compactCalls) >= 64 {
-			s.compactOverflow = true
-			break
-		} else {
-			s.compactCalls[k] = r.CompactSubagent
+		if witness, exists := s.compactCalls[k]; exists {
+			witness.hasTask = witness.hasTask || r.CompactSubagent
+			s.compactCalls[k] = witness
+			continue
 		}
+		if len(s.compactCalls) == compactCallLimit {
+			var oldest compactCallKey
+			first := s.compactCallSeq
+			for key, witness := range s.compactCalls {
+				if witness.order <= first {
+					oldest, first = key, witness.order
+				}
+			}
+			delete(s.compactCalls, oldest)
+			if !s.compactEvicted {
+				s.compactEvicted = true
+				slog.Debug("evicted oldest Claude compaction invocation witness", "childId", r.Session)
+			}
+		}
+		s.compactCallSeq++
+		s.compactCalls[k] = compactCallWitness{order: s.compactCallSeq, hasTask: r.CompactSubagent}
 	}
 	f.save(r.Session, s)
 }
@@ -60,15 +80,16 @@ func (f *captureFlights) consumeCompactCall(cut *captureCut, args [32]byte) erro
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
 	k := compactCallKey{session: cut.retired, args: args}
-	hasTask, ok := s.compactCalls[k]
-	if args == ([32]byte{}) || s.closing != cut || s.count != 0 || s.compactOverflow || !ok {
+	witness, ok := s.compactCalls[k]
+	if args == ([32]byte{}) || s.closing != cut || s.count != 0 || !ok {
 		return errCompactWitness
 	}
-	if hasTask {
+	// A key represents all pending matching requests. Even a refusal
+	// answers the call, so later calls need a newly captured witness.
+	delete(s.compactCalls, k)
+	if witness.hasTask {
 		return errCompactTask
 	}
-	// A key represents all pending matching requests, not just the latest.
-	delete(s.compactCalls, k)
 	return nil
 }
 

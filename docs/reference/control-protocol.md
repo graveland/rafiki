@@ -3901,9 +3901,11 @@ A Daraja-hosted Claude child with an established capture session can use
 operation; it does not authorize a stop. After capture drains, the daemon
 requires at least one unused tool request with matching arguments in the
 current capture generation and session. Any matching Task subagent request
-causes an asynchronous refusal, as does having no match. Otherwise, all
-matching main-thread requests are consumed together. The parent keeps running
-on refusal. After validating a main-thread request the daemon requests exact
+causes an asynchronous refusal, as does having no match. The check consumes
+all matching requests, including main-thread and Task subagent matches on
+refusal. A later call needs a newly captured request. The daemon keeps up to
+64 argument keys for the child’s capture generation, evicting the oldest key
+when full. The parent keeps running on refusal. After validating a main-thread request the daemon requests exact
 stop proof, then starts
 a fresh session with the pins and delivers the hand-over first. In recovery,
 `done` records a durable hand-over witness, not the retirement of its inbox row.

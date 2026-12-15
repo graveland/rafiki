@@ -163,5 +163,6 @@ This is distinct from Claude Code's `/compact` command and is not available to
 local Claude processes. A Task subagent’s call can be accepted into the queue,
 but fails after capture drains without stopping the parent. At least one
 unused main-thread tool request must match the arguments, and there must be
-no matching Task subagent request. Matching main-thread retries are consumed
-together.
+no matching Task subagent request. All matches are consumed together, even
+on refusal, so a later main-thread call with the same arguments can proceed
+with its own new captured request.
