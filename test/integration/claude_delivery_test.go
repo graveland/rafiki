@@ -102,6 +102,7 @@ func claudeDeliveryDaemon(t *testing.T, env ...string) (*daemon, string) {
 
 // fakeEvent is one observation line the fixture wrote.
 type fakeEvent struct {
+	Cwd      string          `json:"cwd"`
 	Event    string          `json:"event"`
 	UUID     string          `json:"uuid"`
 	Text     string          `json:"text"`

@@ -121,7 +121,8 @@ func main() {
 func run() int {
 	argv := os.Args[1:]
 	replay := hasFlag(argv, replayFlag)
-	record(map[string]any{"event": "launch", "pid": os.Getpid(), "argv": argv, "replay_flag": replay})
+	cwd, _ := os.Getwd()
+	record(map[string]any{"event": "launch", "pid": os.Getpid(), "argv": argv, "replay_flag": replay, "cwd": cwd})
 
 	// The deliberate rejection. An old binary dies on argv; so does this one, in
 	// both shapes: the flag genuinely absent, or the flag present but the build
