@@ -297,6 +297,10 @@ func (c *Controller) setPendingCaptureHead(cut *captureCut, head string) bool {
 // bumpCaptureGeneration makes an exact replacement eligible to wait on its
 // authenticated init, without admitting any capture until it is bound.
 func (c *Controller) bumpCaptureGeneration(cut *captureCut, spec captureHandoverSpec) bool {
+	return c.bumpCaptureGenerationSaving(cut, spec, nil)
+}
+
+func (c *Controller) bumpCaptureGenerationSaving(cut *captureCut, spec captureHandoverSpec, prior *captureFlight) bool {
 	f := &c.captureFlights
 	defer f.live.lock(cut.child)()
 	f.mu.Lock()
@@ -304,6 +308,10 @@ func (c *Controller) bumpCaptureGeneration(cut *captureCut, spec captureHandover
 	s := f.flight(cut.child)
 	if s.closing != cut || s.count != 0 || s.metadata != nil || s.aborting || s.cut == cut || (s.cut != nil && s.replacement != cut.retired) {
 		return false
+	}
+	if prior != nil {
+		*prior = s
+		prior.closing = nil
 	}
 	s.generation++
 	s.compactCalls, s.compactOverflow = nil, false

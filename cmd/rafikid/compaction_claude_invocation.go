@@ -3,7 +3,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/compactops"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -70,17 +72,60 @@ func (f *captureFlights) consumeCompactCall(cut *captureCut, args [32]byte) erro
 
 func (c *Controller) failClaudePreStop(op compactops.Op, run *compactionRun, err error, drainFailure string) {
 	if errors.Is(err, errCompactTask) || errors.Is(err, errCompactWitness) {
-		c.publishClaudeCompactionFailure(op, run, err.Error())
-		return
+		drainFailure = err.Error()
 	}
 	c.failClaudeCompaction(op, run, drainFailure)
 }
 
-func (c *Controller) publishCompactInvocationRefusal(id, reason string) {
-	if reason != errCompactTask.Error() && reason != errCompactWitness.Error() {
+// Called under the lifecycle claim, only when no stop has been attempted.
+// Once we choose cancellation, a lost database reply must not send the
+// driver back through the stop path.
+func (c *Controller) cancelClaudePreStop(op compactops.Op, run *compactionRun, reason string) {
+	if !c.drivingClaudeCompaction(op.ChildID, run) {
 		return
 	}
+	cr := run.claude
+	cr.preStopReason = reason
+	id := op.ChildID
+	ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+	defer cancel()
+	if op.Phase != compactops.PhaseCancelled {
+		if _, err := c.compactions.Advance(ctx, op.ID, c.daemonID, op.Phase, compactops.PhaseCancelled, compactops.Fields{Error: &reason}); err != nil {
+			c.retryCompaction(id, op.ID, run)
+			return
+		}
+	}
+	if cr.cut != nil {
+		c.captureFlights.restoreUnlaunchedCut(cr.cut, cr.preStopCapture)
+	}
+	if c.inboxStore != nil {
+		_, _ = c.inboxStore.Reject(ctx, []string{op.ID}, reason)
+	}
+	orphans := c.releaseCompaction(id)
+	code := "compaction_cancelled"
+	if reason == errCompactTask.Error() || reason == errCompactWitness.Error() {
+		code = "invalid_argument"
+	}
 	c.publishEvent(id, &pb.Event{ChildId: id, Ts: timestamppb.Now(), Payload: &pb.Event_Error{Error: &pb.ErrorEvent{
-		Code: "invalid_argument", Message: reason,
+		Code: code, Message: reason,
 	}}})
+	c.drainInbox(c.inbox, id)
+	c.kickPeerInbox(id)
+	c.releaseVolatileSettles(id)
+	c.deliverOrphans(id, orphans)
+}
+
+// The generation was armed, but the old launch was never stopped, and no
+// replacement metadata or durable clear marker was installed. Restore the
+// preceding policy, never its generation number.
+func (f *captureFlights) restoreUnlaunchedCut(cut *captureCut, prior captureFlight) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(cut.child)
+	if s.cut != cut || s.closing != cut || s.metadata == nil || s.count != 0 {
+		return
+	}
+	close(s.metadata)
+	prior.generation = s.generation + 1
+	f.save(cut.child, prior)
 }

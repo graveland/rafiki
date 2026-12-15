@@ -36,6 +36,9 @@ type claudeCompactionRun struct {
 	handoverAttempt *child.Child // claimed writer; an ambiguous Send still counts
 	adoption        sync.Mutex   // serializes the callback and driver's exact adoption retry
 	retiredProven   bool
+	stopAttempted   bool
+	preStopReason   string
+	preStopCapture  captureFlight
 	retiringBinding claudeLaunchBinding
 	pins            pins.Launch
 	pinsPrepared    bool
@@ -78,11 +81,6 @@ func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op
 			c.reopenCaptureIntake(cut)
 		}
 	}()
-	if requireInvocation {
-		if err := c.captureFlights.consumeCompactCall(cut, run.invocation); err != nil {
-			return err
-		}
-	}
 	state, err := c.convs.Open(cid).State(ctx)
 	if err != nil {
 		return err
@@ -93,8 +91,13 @@ func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if requireInvocation {
+		if err := c.captureFlights.consumeCompactCall(cut, run.invocation); err != nil {
+			return err
+		}
+	}
 	spec := captureHandoverSpec{Conversation: cid, PreviousHead: state.HeadID, Text: envelope}
-	if !c.bumpCaptureGeneration(cut, spec) {
+	if !c.bumpCaptureGenerationSaving(cut, spec, &run.preStopCapture) {
 		return errors.New("compact: capture generation changed during drain")
 	}
 	armed = true
@@ -270,6 +273,10 @@ func (c *Controller) driveClaudeCompaction(parent context.Context, op compactops
 	cr.cancel = cancel
 	c.compactMu.Unlock()
 	defer func() { cancel(); c.compactMu.Lock(); cr.cancel = nil; c.compactMu.Unlock() }()
+	if cr.preStopReason != "" {
+		c.cancelClaudePreStop(op, run, cr.preStopReason)
+		return
+	}
 	snap, known := c.st.Get(id)
 	if !known {
 		c.failClaudeCompaction(op, run, "Claude child is not tracked")
@@ -349,6 +356,8 @@ func (c *Controller) driveClaudeCompaction(parent context.Context, op compactops
 			c.compactMu.Lock()
 			cr.retiring = ch
 			c.compactMu.Unlock()
+			cr.stopAttempted = true
+			cr.preStopCapture = captureFlight{}
 			if err := c.stopClaudeExactClaimed(ctx, snap, ch); err != nil {
 				c.failClaudeCompaction(op, run, "Claude stop unconfirmed; no replacement started")
 				return
@@ -582,6 +591,12 @@ func (c *Controller) failClaudeCompaction(op compactops.Op, run *compactionRun, 
 	if !c.drivingClaudeCompaction(op.ChildID, run) {
 		return
 	}
+	if op.Phase == compactops.PhaseAdmitted || op.Phase == compactops.PhaseDraining ||
+		(op.Phase == compactops.PhaseRelaunching && run.claude != nil &&
+			run.claude.invocation != ([32]byte{}) && !run.claude.stopAttempted) {
+		c.cancelClaudePreStop(op, run, reason)
+		return
+	}
 	// Stop or seal capture before making failure visible. Do not allow a
 	// later ordinary Resume to inherit a replacement's unconfirmed UUID.
 	ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
@@ -606,7 +621,6 @@ func (c *Controller) publishClaudeCompactionFailure(op compactops.Op, run *compa
 		_, _ = c.inboxStore.Reject(writeCtx, []string{op.ID}, reason)
 	}
 	c.releaseCompaction(op.ChildID)
-	c.publishCompactInvocationRefusal(op.ChildID, reason)
 }
 
 func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op compactops.Op, run *compactionRun) {

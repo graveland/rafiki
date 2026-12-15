@@ -126,9 +126,14 @@ func (u *captureUpstream) expectRequest(t *testing.T, n int) {
 }
 
 func (u *captureUpstream) compactReply(n int, handover string) {
+	args, _ := json.Marshal(map[string]string{"handover": handover})
+	u.compactReplyRaw(n, string(args))
+}
+
+func (u *captureUpstream) compactReplyRaw(n int, args string) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	u.compactReplies[n] = handover
+	u.compactReplies[n] = args
 }
 
 func (u *captureUpstream) serve(w http.ResponseWriter, r *http.Request) {
@@ -168,8 +173,7 @@ func (u *captureUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	stop := "end_turn"
 	if compact != "" {
 		block = fmt.Sprintf(`{"type":"tool_use","name":"mcp__rafiki__compact","id":"toolu_compact_%d","input":{}}`, n)
-		args, _ := json.Marshal(map[string]string{"handover": compact})
-		delta = fmt.Sprintf(`{"type":"input_json_delta","partial_json":%q}`, args)
+		delta = fmt.Sprintf(`{"type":"input_json_delta","partial_json":%q}`, compact)
 		stop = "tool_use"
 	}
 

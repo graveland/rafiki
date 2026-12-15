@@ -3864,7 +3864,10 @@ reserved for Claude. Kill stops the local runner even when operation storage
 is unavailable. If it cannot confirm cancellation, it reports that separately
 and keeps any known hold for reconciliation without reattaching the stopped
 runner. Close fails closed if it cannot tombstone the child and cancel the open
-operation together. A `failed` operation is visible as
+operation together. A refusal before any Claude stop is attempted is
+`cancelled`; its reason is recorded and emitted as an Error event, but it
+does not set failed display state or block a new operation, `/clear`,
+`/model`, or ordinary recovery. A `failed` operation is visible as
 `compaction failed: <error>` and does not hold input.
 Operator Resume cancels a failed operation and reopens the recorded session.
 Recovery dispatches admitted fundi work before replay, without running the old

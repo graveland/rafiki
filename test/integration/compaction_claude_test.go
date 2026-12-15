@@ -184,7 +184,7 @@ func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 	dsn := requireExecutorDB(t)
 	daemonID := nextDaemonID()
 	up := newCaptureUpstream(t)
-	up.compactReply(1, "continue from here")
+	up.compactReplyRaw(1, `{"handover":"continue from here","file":""}`)
 	up.compactReply(4, "cancel this drain")
 	firstGate := up.gate(1)
 	secondGate := up.gate(2)
@@ -277,7 +277,7 @@ func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 	ck.NoError(err)
 	ck.NotEq("", string(raw))
 	sess := mcpConnect(t, d.proxyURL, string(raw))
-	reply := mcpOK(t, sess, "compact", map[string]any{"handover": "continue from here"})
+	reply := mcpOK(t, sess, "compact", map[string]any{"handover": "continue from here", "file": ""})
 	ck.StrContains(reply, "accepted")
 	send("operator row accepted during the drain")
 	for _, e := range fakeEvents(t, events) {
@@ -1239,7 +1239,10 @@ func TestCompactionClaudeManagedRefusesTaskSubagent(t *testing.T) {
 	defer cancel()
 	up := newCaptureUpstream(t)
 	const handover = "subagent handover must not replace parent's context"
+	up.compactReply(0, handover) // the matching main-thread request must not override Task evidence
 	up.compactReply(1, handover)
+	const retry = "main thread retries after refused compaction"
+	up.compactReply(2, retry)
 	f := newManagedCutFixture(t, ctx, up)
 	id := f.spawn("parent pin")
 	initial := waitFakeEvent(t, f.events, "parent launch", func(e fakeEvent) bool { return e.Event == "launch" })
@@ -1274,15 +1277,64 @@ func TestCompactionClaudeManagedRefusesTaskSubagent(t *testing.T) {
 	f.compact(initial.Pid, handover)
 	var phase, reason string
 	cutEventually(t, ctx, "compaction reaches a terminal phase", func() bool {
-		return f.pool.QueryRow(ctx, `SELECT phase,coalesce(error,'') FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&phase, &reason) == nil && (phase == "failed" || phase == "done" || phase == "relaunching")
+		return f.pool.QueryRow(ctx, `SELECT phase,coalesce(error,'') FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&phase, &reason) == nil && (phase == "cancelled" || phase == "failed" || phase == "done" || phase == "relaunching")
 	}, f.d.stderr)
-	ck.Eq("failed", phase)
+	ck.Eq("cancelled", phase)
 	ck.Eq("compact acts on the main conversation; a Task subagent cannot call it", reason)
 	ck.NoError(syscall.Kill(initial.Pid, 0), "the exact original runner is still live")
 	for _, event := range fakeEvents(t, f.events) {
 		ck.False(event.Event == "launch" && event.Pid != initial.Pid)
 	}
-	f.send(id, "same session continues after refusal")
+	f.send(id, "/clear")
+	waitFakeEvent(t, f.events, "clear after refusal", func(e fakeEvent) bool { return e.Event == "init" && e.Text != init.Text })
+	f.send(id, "same runner continues after refusal")
 	up.expectRequest(t, 2)
-	f.awaitCapturedPrompt(id, "same session continues after refusal")
+	f.awaitCapturedPrompt(id, "same runner continues after refusal")
+	f.compact(initial.Pid, retry)
+	up.expectRequest(t, 3)
+	f.awaitPhase(id, "done")
+	ck.StrContains(up.body(3), retry)
+}
+
+// A tool call can queue while its originating capture is still draining. A
+// drain timeout must preserve that witness and must not make the row open.
+func TestCompactionClaudeManagedRetriesAfterDrainTimeout(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	const handover = "retry the exact same handover"
+	up.compactReply(1, handover)
+	up.compactReply(2, handover)
+	gate := up.holdCompletion(1)
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	f := newManagedCutFixture(t, ctx, up)
+	id := f.spawn("parent pin")
+	initial := waitFakeEvent(t, f.events, "parent launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "main thread seed")
+	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, "main thread seed")
+	f.send(id, "first tool attempt")
+	up.expectRequest(t, 1)
+	f.compact(initial.Pid, handover)
+	f.awaitPhase(id, "cancelled")
+	var reason string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT error FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&reason))
+	ck.StrContains(reason, "capture did not drain")
+	ck.NoError(syscall.Kill(initial.Pid, 0), "the original runner survives the timeout")
+	release()
+	f.awaitCapturedPrompt(id, "first tool attempt")
+	f.awaitIdle(id)
+	f.send(id, "second tool attempt")
+	up.expectRequest(t, 2)
+	f.awaitCapturedPrompt(id, "second tool attempt")
+	f.compact(initial.Pid, handover)
+	up.expectRequest(t, 3)
+	f.awaitPhase(id, "done")
+	ck.StrContains(up.body(3), handover)
+	next := waitFakeEvent(t, f.events, "replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != initial.Pid })
+	init := waitFakeEvent(t, f.events, "replacement init", func(e fakeEvent) bool { return e.Event == "init" && e.Pid == next.Pid })
+	f.send(id, "/clear")
+	waitFakeEvent(t, f.events, "clear after retry", func(e fakeEvent) bool { return e.Event == "init" && e.Pid == next.Pid && e.Text != init.Text })
 }
