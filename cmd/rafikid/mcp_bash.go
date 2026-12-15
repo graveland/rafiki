@@ -80,7 +80,15 @@ func (p *mcpBashPosts) middleware(childID string, interval time.Duration, lost f
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			call, ok := req.(*mcp.CallToolRequest)
-			if !ok || call.Params.Name != "Bash" || call.Extra == nil {
+			if !ok || call.Extra == nil {
+				return next(ctx, method, req)
+			}
+			// Bash is moved to a background job after the promote budget;
+			// pymodule_run only gets progress and disconnect cancellation, since
+			// a run holds state (a repo checkout's flock) that a job would not.
+			name := call.Params.Name
+			promotes := name == "Bash"
+			if !promotes && name != mcpPyModuleRunToolName {
 				return next(ctx, method, req)
 			}
 			v, ok := p.posts.Load(call.Extra.Header.Get(mcpBashPostHeader))
@@ -97,11 +105,13 @@ func (p *mcpBashPosts) middleware(childID string, interval time.Duration, lost f
 			if err := post.ctx.Err(); err != nil {
 				return nil, err
 			}
-			ctx = execpool.WithPromoteDeadline(ctx, post.arrived.Add(mcpBashPromoteBudget))
 			var handle, text string
-			ctx = execpool.WithPromotedJobObserver(ctx, func(h, s string) { handle, text = h, s })
+			if promotes {
+				ctx = execpool.WithPromoteDeadline(ctx, post.arrived.Add(mcpBashPromoteBudget))
+				ctx = execpool.WithPromotedJobObserver(ctx, func(h, s string) { handle, text = h, s })
+			}
 			if token := call.Params.GetProgressToken(); token != nil {
-				go mcpBashProgress(ctx, call.Session, token, interval)
+				go mcpProgress(ctx, call.Session, token, interval, "Waiting for "+name)
 			}
 			result, err := next(ctx, method, req)
 			if handle != "" && (ctx.Err() != nil || post.ctx.Err() != nil) {
@@ -112,7 +122,9 @@ func (p *mcpBashPosts) middleware(childID string, interval time.Duration, lost f
 	}
 }
 
-func mcpBashProgress(ctx context.Context, session *mcp.ServerSession, token any, interval time.Duration) {
+// mcpProgress sends a progress notification on token every interval until ctx
+// ends, so a client's request timeout is reset while a long call is waiting.
+func mcpProgress(ctx context.Context, session *mcp.ServerSession, token any, interval time.Duration, message string) {
 	start := time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -127,7 +139,7 @@ func mcpBashProgress(ctx context.Context, session *mcp.ServerSession, token any,
 			if err := session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{
 				ProgressToken: token,
 				Progress:      now.Sub(start).Seconds(),
-				Message:       "Waiting for Bash",
+				Message:       message,
 			}); err != nil {
 				return
 			}

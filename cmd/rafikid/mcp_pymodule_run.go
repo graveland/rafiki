@@ -19,6 +19,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 )
 
+// mcpPyModuleRunToolName is the MCP tool name the progress middleware
+// (mcpBashPosts.middleware) keys on.
+const mcpPyModuleRunToolName = "pymodule_run"
+
 // newMCPPyModuleExecutor resolves childID's live executor binding and
 // returns a tools.PyModuleExecutor proxying pymodule_run calls to it. ok is
 // false when the child has no "rafiki/executor" label, or that executor is
@@ -222,11 +226,13 @@ const mcpPymoduleRunDescription = "Run a Python script you saved with pymodule_p
 	"PYTHONPATH for the run and the script's own venv interpreter is used (script only). " +
 	"`cwd` optionally sets the working directory -- absolute, or " +
 	"relative to your working directory; the default is your working directory. Returns " +
-	"combined stdout/stderr and the exit code."
+	"combined stdout/stderr and the exit code. The call blocks until the run ends " +
+	"(progress notifications keep the request alive when the client sent a progress token); " +
+	"it is never moved to a background job, so use pymodule_start for work that outlives your turn."
 
 type mcpPyModuleRunBlueprint struct{}
 
-func (mcpPyModuleRunBlueprint) Name() string        { return "pymodule_run" }
+func (mcpPyModuleRunBlueprint) Name() string        { return mcpPyModuleRunToolName }
 func (mcpPyModuleRunBlueprint) Description() string { return mcpPymoduleRunDescription }
 func (mcpPyModuleRunBlueprint) InputSchema() tools.Schema {
 	return tools.Schema{

@@ -685,7 +685,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 			return result, err
 		}
 	})
-	if opts.ClaudeShapedWorkspace {
+	if opts.ClaudeShapedWorkspace || opts.PyModuleExecutor != nil {
 		srv.AddReceivingMiddleware(f.bashPosts.middleware(id.ChildID, mcpBashProgressInterval, ctrl.noteMCPLostBashHandoff))
 	}
 	return srv
