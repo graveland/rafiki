@@ -16,9 +16,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/spf13/pflag"
-
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/test/executorflags"
 )
 
 // testExecutorCommand owns the only Start path for a native executor fixture.
@@ -158,37 +157,14 @@ func guardTestExecutor(scratch string, args, env []string) error {
 }
 
 // guardTestExecutorArgs parses only the tail after the fixed command words.
-// Mirror the serve registrations in cmd/rafiki/cmd_executor_serve.go and the
-// root persistent flags in cmd/rafiki/main.go. Use pflag itself: a required
-// value can start with '-', a bool doesn't consume the next word, and a
-// shorthand with a value consumes the remainder of its bundle.
+// Use the test-only grammar checked against production by
+// TestExecutorServeFlagGrammar in cmd/rafiki. In pflag a required value can
+// start with '-', and a value-taking shorthand can consume its bundle's tail.
 func guardTestExecutorArgs(args []string) error {
-	flags := pflag.NewFlagSet("test executor", pflag.ContinueOnError)
-	flags.SetOutput(io.Discard)
-	for _, name := range []string{
-		"connect", "connect-socket", "root", "rtk", "spill-dir", "lsp-config",
-		"enroll-token", "credential-file", "credential", "pin-cert", "server-name",
-		"relay-dir", "relay-foothold-image", "install-id",
-	} {
-		flags.String(name, "", "")
+	flags, err := executorflags.NewFlagSet()
+	if err != nil {
+		return fmt.Errorf("load test executor flag grammar: %w", err)
 	}
-	for _, name := range []string{"proxy", "mcp-command", "launch", "sandbox-mount-root"} {
-		flags.StringArray(name, nil, "")
-	}
-	for _, name := range []string{"no-lsp", "skills-sync", "pymodules-sync", "repo-sync", "pymodule-git-sync", "stdio", "ticket-stdin", "detach"} {
-		flags.Bool(name, false, "")
-	}
-	for _, name := range []string{"concurrency", "ticket-fd", "lock-fd"} {
-		flags.Int(name, 0, "")
-	}
-	flags.Int64("job-output-budget-mb", 0, "")
-	flags.Duration("bash-promote-after", 0, "")
-	flags.StringP("output", "o", "", "")
-	flags.StringP("color", "c", "", "")
-	flags.BoolP("json", "j", false, "")
-	flags.BoolP("jsonl", "J", false, "")
-	flags.BoolP("help", "h", false, "") // added by Cobra
-	flags.StringP("profile", "P", "", "")
 
 	if err := flags.Parse(args); err != nil {
 		// Unknown options fail closed: guessing their arity could hide a
@@ -271,6 +247,7 @@ func TestExecutorCommandGuardRejectsUnsafeInputs(t *testing.T) {
 		{"profile after bool", []string{"--repo-sync", "-Poperator"}, "profile flags are not supported"},
 		{"profile after dash-leading value", []string{"--enroll-token", "-abcPsynthetic", "--profile=operator"}, "profile flags are not supported"},
 		{"profile after double dash used as a value", []string{"--root", "--", "-Poperator"}, "profile flags are not supported"},
+		{"profile with help", []string{"-hPoperator"}, "profile flags are not supported"},
 		{"unknown long before profile", []string{"--unknown", "--profile=operator"}, "invalid test executor arguments"},
 		{"unknown short in a bundle", []string{"-xPoperator"}, "invalid test executor arguments"},
 		{"missing value", []string{"--enroll-token"}, "invalid test executor arguments"},
@@ -317,6 +294,7 @@ func TestExecutorCommandGuardAcceptsServeArgs(t *testing.T) {
 		{"attached string shorthand value", []string{"-oPvalue"}},
 		{"explicit bool and bundled bools", []string{"--no-lsp=false", "-jJ"}},
 		{"repeatable and typed flags", []string{"--launch=claude", "--launch", "script", "--concurrency", "2", "--bash-promote-after=1s"}},
+		{"help", []string{"--help", "-h"}},
 		{"empty positional tail", []string{"--repo-sync", "--"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
