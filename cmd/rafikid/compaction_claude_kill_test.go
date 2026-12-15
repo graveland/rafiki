@@ -519,7 +519,7 @@ func testCompactionClaudePermanentUnknownFreshResume(t *testing.T, dropped bool)
 	boot, clk := restartKillController(t, f)
 	const fresh = "33333333-3333-4333-8333-333333333333"
 	dir, admin := wireHostedModelPeer(t, boot, f.owner, fmt.Sprintf(`#!/bin/sh
-printf '%%s\n' "$@" > argv
+printf '%%s\n' "$@" > argv.tmp && mv argv.tmp argv
 printf '%%s\n' '{"type":"system","subtype":"init","session_id":%q}'
 while read -r line; do printf '%%s\n' "$line" >> inputs; done
 `, fresh))
