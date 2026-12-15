@@ -362,6 +362,16 @@ install's. The target's login shell must be **POSIX sh** — a csh or fish login
 shell fails opaquely. Wire detail: `docs/reference/executor-protocol.md` →
 "Installing over ssh".
 
+For ordinary reverse-dial `executor serve`, `--launch` is opt-in: no flags
+means no hosted children. Repeat it for both `claude` and `script`; other
+values are refused. An executor hosting Claude acquires the instance flock
+before sweeping its Claude launch evidence and serving Admin; a second Claude
+executor using that instance is refused. Without Claude, foreground serve does
+not open the lock or sweep launch evidence. In particular, the sandbox's
+`--launch script` command with an injected credential needs no writable data
+directory at startup (its work root still needs to be writable). This does not
+change the detached install handshake above or the stdio transport.
+
 **OpenBSD** archives carry `rafiki` and `rafikid` (not `rafiki-hooks`).
 `pkg/embedpg` has no OpenBSD build, so `rafikid` there needs an external
 PostgreSQL DSN, never `RAFIKI_DB=embedded`. `rafiki service`, `rafiki upgrade`

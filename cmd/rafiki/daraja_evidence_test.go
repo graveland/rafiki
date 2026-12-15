@@ -290,7 +290,7 @@ func TestExecutorForegroundRefusesInstanceHolder(t *testing.T) {
 			}
 			defer lock.Close()
 			cmd := newRootCmd()
-			cmd.SetArgs([]string{"executor", "serve", "--root", t.TempDir(), "--connect-socket", filepath.Join(dir, "not-running.sock")})
+			cmd.SetArgs([]string{"executor", "serve", "--root", t.TempDir(), "--connect-socket", filepath.Join(dir, "not-running.sock"), "--launch", "claude"})
 			err := cmd.ExecuteContext(t.Context())
 			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("already held by pid %d", os.Getpid())) {
 				t.Fatalf("did not name instance holder: %v", err)

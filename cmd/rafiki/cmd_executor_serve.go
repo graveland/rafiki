@@ -839,6 +839,16 @@ every existing install already has; any other name lives under profiles/<name>.`
 				return err
 			}
 
+			// Stdio has no Admin or child launches. Reverse-dial serve uses
+			// exactly the declared kinds (none by default).
+			if !stdio {
+				for _, kind := range launchKinds {
+					if kind != "claude" && kind != "script" {
+						return fmt.Errorf("invalid --launch %q: want claude or script", kind)
+					}
+				}
+			}
+
 			// --detach is the launcher-facing half of a direct install: take the
 			// instance lock, read the one ticket line, re-exec detached and return.
 			// Nothing below runs in the parent, and the parent reads no stdin except
@@ -864,14 +874,22 @@ every existing install already has; any other name lives under profiles/<name>.`
 				})
 			}
 
-			// A reverse-dial supervisor owns recovery for this instance. Adopt the
-			// detached parent's flock or acquire it before opening Admin routes.
-			instanceDir := paths.DataDir()
-			instanceLock, err := ownExecutorInstance(instanceDir, lockFD)
-			if err != nil {
-				return err
+			hostsClaude := slices.Contains(launchKinds, "claude")
+			var launchDir string
+			if hostsClaude || lockFD >= 0 {
+				// Only Claude recovery needs a new flock. A detached install
+				// already owns one for launcher idempotence; adopt that FD even
+				// when this child won't run the sweep. Close, never LOCK_UN.
+				instanceDir := paths.DataDir()
+				instanceLock, err := ownExecutorInstance(instanceDir, lockFD)
+				if err != nil {
+					return err
+				}
+				defer instanceLock.Close()
+				if hostsClaude {
+					launchDir = filepath.Join(instanceDir, "claude-launches")
+				}
 			}
-			defer instanceLock.Close()
 
 			pinnedEnv := executorPinnedEnv()
 
@@ -1031,7 +1049,7 @@ every existing install already has; any other name lives under profiles/<name>.`
 			// interpreter is resolved per launch (the script's venv python
 			// when one was built, else python3), not here.
 			var childBin string
-			if slices.Contains(launchKinds, "claude") {
+			if hostsClaude {
 				childBin, err = exec.LookPath("claude")
 				if err != nil {
 					return fmt.Errorf("--launch claude given but claude is not on PATH: %w", err)
@@ -1039,7 +1057,7 @@ every existing install already has; any other name lives under profiles/<name>.`
 			}
 
 			var proxyURL string
-			if slices.Contains(launchKinds, "claude") {
+			if hostsClaude {
 				proxyURL = executorProfileProxy(cmd)
 			}
 			// daraja's Relay carries the child's stdio both ways, so its socket
@@ -1056,7 +1074,7 @@ every existing install already has; any other name lives under profiles/<name>.`
 				ChildBinary:   childBin,
 				LaunchKinds:   launchKinds,
 				SocketDir:     darajaSockets,
-				LaunchDir:     filepath.Join(instanceDir, "claude-launches"),
+				LaunchDir:     launchDir,
 				ConnectAddr:   target.SelfAddr,
 				ConnectSocket: target.Socket,
 				ProxyURL:      proxyURL,

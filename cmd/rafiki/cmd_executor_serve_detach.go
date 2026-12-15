@@ -355,10 +355,9 @@ func readInheritedTicket(fd int) (string, error) {
 	return ticketFromReader(f, fmt.Sprintf("fd %d", fd))
 }
 
-// holdInheritedLock adopts the inherited lock descriptor, after probing it. It is
-// never closed: the lock is this instance's claim to "an executor is running
-// here", and releasing it early would let a second launch start a second
-// executor.
+// holdInheritedLock adopts the inherited lock descriptor, after probing it. The
+// caller closes it when the supervisor stops (or adoption fails), without
+// explicitly unlocking the file description shared with the detaching parent.
 //
 // The descriptor is marked close-on-exec. It arrives as a dup of the parent's —
 // exec's ExtraFiles clears FD_CLOEXEC in the child — so without this every

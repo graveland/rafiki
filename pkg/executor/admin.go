@@ -66,6 +66,7 @@ type AdminOptions struct {
 	// SocketDir is where daraja's unix sockets are created.
 	SocketDir string
 	// LaunchDir is the instance-owned private recovery directory (not the tools root).
+	// Empty disables the startup sweep; a caller supplying it must hold the instance flock.
 	LaunchDir string
 
 	// Env is the pinned environment the launched child runs under — the
@@ -209,8 +210,11 @@ type AdminServer struct {
 }
 
 func NewAdminServer(o AdminOptions) *AdminServer {
-	return &AdminServer{opts: o, m: map[string]*launched{}, records: map[string]*launchRecord{},
-		reapedLaunches: sweepLaunches(o.LaunchDir)}
+	reaped := make(map[launchevidence.Key]struct{})
+	if o.LaunchDir != "" {
+		reaped = sweepLaunches(o.LaunchDir)
+	}
+	return &AdminServer{opts: o, m: map[string]*launched{}, records: map[string]*launchRecord{}, reapedLaunches: reaped}
 }
 
 // environBase is the environment a launched child inherits from this process

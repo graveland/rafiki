@@ -1644,7 +1644,12 @@ waiting for the Host, or from startup recovery confirming that the recorded
 direct Claude process is no longer live. `Status`, relay `Exited`,
 `ReapLaunch`, and the presence or absence of a record file are not proof.
 The in-memory answer is lost on supervisor restart; if the record was
-already deleted, a later startup sweep cannot reconstruct it.
+already deleted, a later startup sweep cannot reconstruct it. Only a
+reverse-dial executor configured to host Claude sweeps `<data dir>/claude-launches`.
+It takes or adopts the instance flock before the sweep and holds it through
+Admin shutdown. Script-only and launch-disabled foreground executors neither
+acquire this lock nor sweep; the detached install handshake still uses its
+inherited lock for launcher idempotence.
 
 ### The `socket` field is retired
 
