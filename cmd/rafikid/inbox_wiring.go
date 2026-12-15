@@ -352,11 +352,28 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 
 	// The driver writes its own durable row. General queue admission may
 	// neither coalesce it nor replay it after losing the phase hold.
-	if b.Source == claudeHandoverSource {
-		return false, errInboxCompactionHeld
-	}
 	if _, held := c.compactionHeld(b.ChildID); held {
 		return false, errInboxCompactionHeld
+	}
+	if b.Source == claudeHandoverSource {
+		if !claudeCompactionAvailable || c.pool == nil {
+			return false, errInboxCompactionHeld
+		}
+		// Already inside the queue's child lock. Retire only inactive reserved
+		// rows, with a durable owner/phase check against a concurrent re-drive.
+		tag, err := c.pool.Exec(ctx, `WITH owned AS MATERIALIZED (
+ SELECT child_id FROM conversations.child WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL FOR UPDATE
+ ) UPDATE conversations.agent_inbox i SET state='dropped', drop_reason='inactive compaction hand-over',updated_at=now()
+ WHERE i.child_id=(SELECT child_id FROM owned) AND i.id=ANY($3) AND i.source='handover' AND i.state='pending'
+ AND NOT EXISTS (SELECT 1 FROM conversations.child_compaction op WHERE op.child_id=i.child_id AND op.id=i.id
+ AND op.phase NOT IN ('cancelled','failed','done'))`, b.ChildID, c.daemonID, b.IDs)
+		if err != nil {
+			return false, err
+		}
+		if tag.RowsAffected() != int64(len(b.IDs)) {
+			return false, errInboxCompactionHeld
+		}
+		return false, nil // Queue's MarkConsumed is a no-op on dropped rows.
 	}
 	snap, ok := c.st.Get(b.ChildID)
 	// This source never bypasses idle or budget through DeliverSteer.

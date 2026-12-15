@@ -487,7 +487,7 @@ type captureCutFixture struct {
 	child, convID, text, oldHead string
 }
 
-func newCaptureCutFixture(t *testing.T, h *captureHarness, trace pgx.QueryTracer, mark bool) captureCutFixture {
+func newCaptureCutFixture(t *testing.T, h *captureHarness, trace pgx.QueryTracer, mark bool, body ...string) captureCutFixture {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	pool := openTestPool(t)
@@ -505,7 +505,11 @@ func newCaptureCutFixture(t *testing.T, h *captureHarness, trace pgx.QueryTracer
 	ck.NoError(pool.QueryRow(t.Context(), `SELECT id::text, head_id::text FROM conversations.conversation WHERE external_ref=$1`, child).Scan(&convID, &oldHead))
 	cut, err := h.c.closeCaptureIntake(t.Context(), child, captureOld, time.Second)
 	ck.NoError(err)
-	text := compactionEnvelope(compactops.Op{ID: "cop_capture_fixture", HandoverSource: "text"}, "take over")
+	message := "take over"
+	if len(body) > 0 {
+		message = body[0]
+	}
+	text := compactionEnvelope(compactops.Op{ID: "cop_capture_fixture", HandoverSource: "text"}, message)
 	ck.True(h.c.bumpCaptureGeneration(cut, captureHandoverSpec{Conversation: convID, PreviousHead: oldHead, Text: text}))
 	if mark {
 		ck.NoError(cs.MarkClearPending(t.Context(), child))

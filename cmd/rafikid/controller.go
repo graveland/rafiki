@@ -233,7 +233,8 @@ type Controller struct {
 
 	// recoveryWalk gates the pending sweep on the boot walk's completion: an
 	// executor connecting DURING the walk must not sweep a half-filled set.
-	recoveryWalk recoveryGate
+	recoveryWalk      recoveryGate
+	claudeCaptureBoot recoveryGate
 
 	// claimRetryDelay and claimRetryWindow bound how a recovery resume waits
 	// for a lifecycle claim another verb holds (see spawnRecoveryResume).
@@ -4546,7 +4547,10 @@ func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *
 	// stopped. The command is no longer eligible for redelivery.
 	c.disarmFencedClear(childID, nil)
 	if _, held := c.compactionHeld(childID); held && claudeCompactionAvailable {
-		c.finishKilledClaudeCut(ctx, childID, stopErr)
+		if err := c.finishKilledClaudeCut(ctx, childID, stopErr); err != nil {
+			c.kickCompaction(childID)
+			return &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "Claude compaction Kill reconciliation was not confirmed", Err: errors.Join(stopErr, err)}
+		}
 	}
 
 	// Use the same bounded storage check even for a disconnected caller: the
@@ -4897,6 +4901,11 @@ func (c *Controller) Close(childID string) error {
 
 	if _, tracked := c.cm.Get(childID); tracked || finalizing {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child exit is still being finalized: " + childID}
+	}
+	if _, held := c.compactionHeld(childID); claudeCompactionAvailable && snap.Kind == protocol.KindClaude && held {
+		// A boot/retry placeholder is not a terminal observation. Keep Close
+		// finalize-only; Kill reconciles the exact launch and the operation.
+		return closeLifecycleBusy(childID)
 	}
 
 	// A native thread child has no process, inbox, daraja binding or log dump.
@@ -6430,6 +6439,8 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 		c.heartbeats.stopWorking(childID)
 		c.cancelTimer(heartbeatKey(childID))
 		c.turnOutcomes.take(childID)
+		// The claimed cut, not generic relay-loss recovery, owns this exit.
+		c.darajaLost.Delete(childID)
 		c.cm.Remove(childID)
 		c.kickCompaction(childID)
 		return

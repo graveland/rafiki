@@ -7,6 +7,8 @@ import (
 	"errors"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
+
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/server"
@@ -34,6 +36,28 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 		return true, result, errors.New("cannot verify Claude compaction association")
 	}
 	if op.Phase != compactops.PhaseFailed && op.Phase != compactops.PhaseCancelled {
+		c.captureFlights.mu.Lock()
+		sealed := c.captureFlights.flight(id).bootSealed()
+		c.captureFlights.mu.Unlock()
+		if sealed {
+			// Exited is the local boot placeholder, not evidence that a
+			// done op has no pending witness reconciliation.
+			rec := childstore.RecordFromSnapshot(snap)
+			rec.Status = string(protocol.StatusIdle)
+			_, drive, seal, err := c.claudeBootDecision(ctx, rec, ownedByMe)
+			if err != nil || drive || seal {
+				if err == nil {
+					err = compactBusy()
+				}
+				return true, result, err
+			}
+			if err := c.prepareOwnedClaudeCut(ctx, snap); err != nil {
+				return true, result, err
+			}
+			if snap.Labels[claudeCutStrictCaptureLabel] != "true" || !c.restoreClaudeBootCapture(ctx, rec) {
+				c.unsealClaudeBootFence(id)
+			}
+		}
 		return false, result, nil
 	}
 	if err = c.prepareOwnedClaudeCut(ctx, snap); err != nil {

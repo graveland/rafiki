@@ -5,6 +5,8 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,6 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/compactops"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
@@ -146,6 +149,21 @@ func TestCompactionClaudeDeliveryAssociationLossFailsAndReleases(t *testing.T) {
 	a.False(held)
 }
 
+func TestCompactionClaudeMissingLocalChildFailsAndReleases(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	c.holdCompaction(id, op.ID)
+	c.st.Delete(id)
+	c.driveClaudeCompaction(op, c.compactRuns[id])
+	got, err := c.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseFailed, got.Phase)
+	a.StrContains(got.Error, "not tracked")
+	_, held := c.compactionHeld(id)
+	a.False(held)
+}
+
 func TestCompactionClaudeClearDisarmIsExactAndRestoresCapture(t *testing.T) {
 	a := assert.NewAborting(t)
 	f := newCaptureCutFixture(t, newCaptureHarness(t), nil, true)
@@ -234,4 +252,130 @@ func TestCompactionClaudeRependFencesOwnershipAndPhase(t *testing.T) {
 	a.NoError(err)
 	a.NoError(c.rependClaudeHandover(t.Context(), op, "explicit retry"))
 	a.Eq("pending", state())
+}
+
+func TestCompactionClaudeBootWitnessFindsWithheldEnvelope(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newCaptureCutFixture(t, newCaptureHarness(t), nil, true, withheldHandover)
+	f.c.pool = f.pool
+	a.True(f.c.bindCaptureReplacement(f.cut, captureNew))
+	a.Eq(http.StatusOK, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureNew)))
+	op := compactops.Op{ID: "cop_capture_fixture", HandoverSource: "text", Handover: "text withheld by launch"}
+	bootSpec := captureHandoverSpec{Conversation: f.convID, PreviousHead: f.oldHead, Text: compactionEnvelope(op, op.Handover)}
+	_, found, err := f.c.readClaudeCutWitness(t.Context(), op, bootSpec)
+	a.NoError(err)
+	a.True(found)
+}
+
+func TestCompactionClaudeNoChildStoreOpensCaptureStartupGate(t *testing.T) {
+	a := assert.NewAborting(t)
+	c := newTestController(t)
+	c.loadChildren(c.baseCtx)
+	a.True(c.claudeCaptureBoot.isDone())
+}
+
+func TestCompactionClaudeStaleReservedRowDoesNotPoisonReplay(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires the enabled candidate overlay")
+	}
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	c.inboxStore = inboxdb.New(f.pool)
+	op, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	a.NoError(c.ensureClaudeHandoverRow(t.Context(), op, "reserved"))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.agent_inbox WHERE child_id=$1`, id)
+	})
+	var writes []string
+	q := inbox.NewQueue(inbox.QueueConfig{Store: c.inboxStore, Deliver: func(ctx context.Context, b inbox.Batch) (bool, error) {
+		if b.Source == claudeHandoverSource {
+			return c.deliverInbox(ctx, b)
+		}
+		writes = append(writes, b.Frags...)
+		return false, nil
+	}})
+	a.True(errors.Is(q.DeliverAll(t.Context(), id), errInboxCompactionHeld))
+	_, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseCancelled, compactops.Fields{})
+	a.NoError(err)
+	_, err = q.Accept(t.Context(), inbox.Inbound{ChildID: id, Text: "later operator prompt"})
+	a.NoError(err)
+	a.NoError(q.DeliverAll(t.Context(), id))
+	a.EqDeep([]string{"later operator prompt"}, writes)
+	var state string
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT state FROM conversations.agent_inbox WHERE id=$1`, op.ID).Scan(&state))
+	a.Eq("dropped", state)
+}
+
+type unavailableCompactionSeed struct{ compactops.Store }
+
+func (unavailableCompactionSeed) ForDaemon(context.Context, string) ([]compactops.Op, error) {
+	return nil, errors.New("fixture compaction seed read failed")
+}
+
+type oneFailedBootInventory struct {
+	seedChildStore
+	failed bool // only the caller and its subsequent scheduler retry use this
+}
+
+func (s *oneFailedBootInventory) List(ctx context.Context) ([]childstore.ChildRecord, error) {
+	if !s.failed {
+		s.failed = true
+		return nil, errors.New("fixture inventory read failed")
+	}
+	return s.seedChildStore.List(ctx)
+}
+
+func TestCompactionClaudeBootDegradedGateKeepsSuspectSealed(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires the enabled candidate overlay")
+	}
+	for _, listFailed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inventory-failure=%t", listFailed), func(t *testing.T) {
+			a := assert.NewAborting(t)
+			c := newTestController(t)
+			ordinary, suspect := "c_"+uuid.NewString(), "c_"+uuid.NewString()
+			recs := []childstore.ChildRecord{
+				{ChildID: ordinary, Kind: protocol.KindClaude, SessionID: captureOld},
+				{ChildID: suspect, Kind: protocol.KindClaude, SessionID: captureNew, Labels: map[string]string{claudeCutOpLabel: "cop_suspect"}},
+			}
+			c.compactions = unavailableCompactionSeed{}
+			c.children = &seedChildStore{recs: recs}
+			if listFailed {
+				c.children = &oneFailedBootInventory{seedChildStore: seedChildStore{recs: recs}}
+			}
+			mux, _ := captureMounted(t, c, capture.NewCaptureStore(openTestPool(t)), nil, nil)
+			h := captureStartupGate(c.claudeCaptureBoot.isDone, mux)
+			probe := func(id, session string) int {
+				return captureServe(h, captureHTTPRequest(t.Context(), id, "", "startup request", true, session))
+			}
+			c.loadChildren(c.baseCtx)
+			if listFailed {
+				a.Eq(http.StatusServiceUnavailable, probe(suspect, captureNew))
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for !c.claudeCaptureBoot.isDone() && time.Now().Before(deadline) {
+				time.Sleep(10 * time.Millisecond)
+			}
+			a.Eq(http.StatusOK, probe(ordinary, captureOld))
+			a.Eq(http.StatusServiceUnavailable, probe(suspect, captureNew))
+		})
+	}
+}
+
+func TestCompactionClaudeCloseRefusesExitedBootPlaceholder(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires the enabled candidate overlay")
+	}
+	a := assert.NewAborting(t)
+	c := newTestController(t)
+	const id = "c_recovering"
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusExited})
+	c.holdCompaction(id, "cop_recovering")
+	a.Error(c.Close(id))
+	_, exists := c.st.Get(id)
+	a.True(exists)
+	c.releaseCompaction(id)
+	a.NoError(c.Close(id))
 }

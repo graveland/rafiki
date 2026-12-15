@@ -135,18 +135,47 @@ func (c *Controller) releaseCompaction(id string) []inbox.Inbound {
 		c.cancelTimer("compact:" + op)
 	}
 	if teardown != nil {
-		ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
-		owned, err := c.compactionOwned(ctx, id)
-		cancel()
-		if err == nil && owned {
-			teardown()
-		}
+		snap, _ := c.st.Get(id)
+		c.finishDeferredClaudeExit(id, bindingOf(snap), teardown)
 	}
 	if s, ok := c.st.Get(id); ok && held {
 		c.publishCompactionStatus(id, s.Status)
 		c.refreshDisplayState(id)
 	}
 	return orphans
+}
+
+// Initial call is under the lifecycle claim. A failed ownership read preserves
+// the tail as an in-memory retry, never as authority to clean up a successor.
+func (c *Controller) finishDeferredClaudeExit(id string, binding claudeLaunchBinding, teardown func()) {
+	if c.baseCtx.Err() != nil || c.stopping.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+	owned, err := c.compactionOwned(ctx, id)
+	cancel()
+	if err == nil {
+		if owned {
+			teardown()
+		}
+		return
+	}
+	c.retryDeferredClaudeExit(id, binding, teardown)
+}
+
+func (c *Controller) retryDeferredClaudeExit(id string, binding claudeLaunchBinding, teardown func()) {
+	c.at("compact-exit:"+id, c.now().Add(time.Second), func() {
+		if !c.spawnClaims.tryClaimStopped(id) {
+			c.retryDeferredClaudeExit(id, binding, teardown)
+			return
+		}
+		defer c.spawnClaims.release(id)
+		snap, known := c.st.Get(id)
+		_, live := c.cm.Get(id)
+		if known && !live && snap.Status == protocol.StatusExited && bindingOf(snap) == binding {
+			c.finishDeferredClaudeExit(id, binding, teardown)
+		}
+	})
 }
 
 func (c *Controller) parkCompactionOrphans(id string, in []inbox.Inbound) bool {
@@ -587,6 +616,16 @@ func (c *Controller) driveCompaction(id, opID string) {
 		if runner, live := c.cm.Get(id); live {
 			_ = runner.StopRunner()
 			if !waitForChildRemoval(c.cm, id, exitPersistDeadline) {
+				c.retryCompaction(id, opID, run)
+				return
+			}
+		}
+		if killed && !lost && claudeCompactionAvailable && op.ChildKind == protocol.KindClaude {
+			var stopErr error
+			if snap, ok := c.st.Get(id); ok && snap.Labels[claudeCutOpLabel] == op.ID {
+				stopErr = c.stopClaudeExactClaimed(ctx, snap, nil)
+			}
+			if err := c.finishKilledClaudeCut(ctx, id, stopErr); err != nil {
 				c.retryCompaction(id, opID, run)
 				return
 			}

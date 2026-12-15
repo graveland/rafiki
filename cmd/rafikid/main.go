@@ -905,7 +905,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// down while the daemon is up.
 	var captureReady func() bool
 	if claudeCompactionAvailable {
-		captureReady = ctrl.recoveryWalk.isDone
+		captureReady = ctrl.claudeCaptureBoot.isDone
 	}
 	face, err := startProxyFace(baseCtx, faceOptions{
 		Pool:         pool,

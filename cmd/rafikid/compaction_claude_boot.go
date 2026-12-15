@@ -105,10 +105,10 @@ func (c *Controller) recoverClaudeCompaction(ctx context.Context, rec childstore
 		if rec.Labels[claudeCutStrictCaptureLabel] != "true" {
 			return false
 		}
-		if c.restoreClaudeBootCapture(ctx, rec) {
-			return false
-		}
-		seal = true
+		// The strict label alone enforces exact admission even if loading
+		// the finished /clear machinery cannot find the conversation yet.
+		c.restoreClaudeBootCapture(ctx, rec)
+		return false
 	}
 	if seal {
 		c.installClaudeBootFence(rec)
@@ -146,8 +146,13 @@ func (c *Controller) restoreClaudeBootCapture(ctx context.Context, rec childstor
 	return true
 }
 
-// Only the claimed recovery driver may remove a boot-only seal, after exact
-// proof. A normal armed cut carries its conversation and is never removed here.
+func (c *Controller) sealDegradedClaudeBoot(rec childstore.ChildRecord) {
+	if claudeCompactionAvailable && rec.Kind == protocol.KindClaude && rec.Labels[claudeCutOpLabel] != "" {
+		c.installClaudeBootFence(rec)
+	}
+}
+
+// A normal armed cut carries its conversation and is never removed here.
 func (c *Controller) unsealClaudeBootFence(id string) {
 	f := &c.captureFlights
 	f.mu.Lock()

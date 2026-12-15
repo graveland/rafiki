@@ -123,7 +123,7 @@ func (c *Controller) deferClaudeCompactionExit(id string, ch *child.Child, teard
 		return false
 	}
 	cr := run.claude
-	if cr.retiring != ch || run.killRequested || run.leaseLost {
+	if (cr.retiring != ch && cr.replacement != ch) || run.killRequested || run.leaseLost {
 		// A final exit owns its normal tail; don't run the retiring tail as well.
 		cr.deferredExit = nil
 		return false
@@ -409,7 +409,9 @@ func (c *Controller) abandonClaudeCut(ctx context.Context, op compactops.Op, cr 
 			return false
 		}
 	}
+	c.compactMu.Lock()
 	cr.cut = nil
+	c.compactMu.Unlock()
 	return true
 }
 
@@ -460,25 +462,78 @@ func (c *Controller) restoreClaudeCutSession(ctx context.Context, op compactops.
 	})
 }
 
-func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopErr error) {
+// Called after the claimed Kill attempted to stop the exact current launch.
+// A read error is not absence of a witness: leave the hold for reconciliation.
+func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopErr error) error {
 	c.compactMu.Lock()
 	run, opID := c.compactRuns[id], c.compactHold[id]
 	c.compactMu.Unlock()
-	if run == nil || run.claude == nil {
-		return
+	if run == nil {
+		return nil
 	}
 	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	op, err := c.compactions.Get(cleanup, opID)
 	if err != nil || op.ChildKind != protocol.KindClaude {
-		return
+		return err
 	}
-	if stopErr != nil || !c.abandonClaudeCut(cleanup, op, run.claude) {
-		c.sealPendingCaptureCut(run.claude.cut)
+	cr := run.claude
+	if snap, ok := c.st.Get(id); ok && snap.Labels[claudeCutOpLabel] == op.ID &&
+		(op.Phase == compactops.PhaseRelaunching || op.Phase == compactops.PhaseDelivering || op.Phase == compactops.PhaseDone) {
+		if cr != nil && cr.cut != nil {
+			c.sealPendingCaptureCut(cr.cut)
+			c.captureFlights.mu.Lock()
+			drained := c.captureFlights.flight(id).drained
+			c.captureFlights.mu.Unlock()
+			if drained != nil {
+				select {
+				case <-drained:
+				case <-cleanup.Done():
+					return cleanup.Err()
+				}
+			}
+		}
+		spec, err := c.claudeCutWitnessSpec(cleanup, op, snap)
+		if err != nil {
+			return err
+		}
+		w, found, err := c.readClaudeCutWitness(cleanup, op, spec)
+		if err != nil {
+			return err
+		}
+		if found || op.Phase == compactops.PhaseDone {
+			if !found || op.NewSessionID == "" || op.NewSessionID != snap.SessionID {
+				return errors.New("cannot verify the witnessed Claude session")
+			}
+			if op.Phase != compactops.PhaseDone {
+				op, err = c.compactions.Advance(cleanup, op.ID, c.daemonID, op.Phase, compactops.PhaseDone, compactops.Fields{BoundaryNodeID: &w.Boundary})
+				if err != nil {
+					return err
+				}
+			}
+			if err := c.stopClaudeExactClaimed(cleanup, snap, nil); err != nil {
+				c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
+				reason := "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume"
+				_, err := c.compactions.Advance(cleanup, op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason})
+				return err
+			}
+			if cr != nil && cr.cut != nil {
+				if !c.finishDurableCaptureCut(cr.cut, w) {
+					return errors.New("cannot settle the witnessed Claude capture cut")
+				}
+			} else if snap.Labels[claudeCutStrictCaptureLabel] != "true" || !c.restoreClaudeBootCapture(cleanup, childstore.RecordFromSnapshot(snap)) {
+				c.unsealClaudeBootFence(id)
+			}
+			return c.consumeClaudeHandover(cleanup, op, snap)
+		}
+	}
+	if cr != nil && (stopErr != nil || !c.abandonClaudeCut(cleanup, op, cr)) {
+		c.sealPendingCaptureCut(cr.cut)
 	}
 	if c.inboxStore != nil {
 		_, _ = c.inboxStore.Reject(cleanup, []string{opID}, "compaction cancelled by Kill")
 	}
+	return nil
 }
 
 func (c *Controller) failClaudeCompaction(op compactops.Op, run *compactionRun, reason string) {
@@ -492,6 +547,10 @@ func (c *Controller) failClaudeCompaction(op compactops.Op, run *compactionRun, 
 	if !c.abandonClaudeCut(ctx, op, run.claude) {
 		c.sealPendingCaptureCut(run.claude.cut)
 	}
+	c.publishClaudeCompactionFailure(op, run, reason)
+}
+
+func (c *Controller) publishClaudeCompactionFailure(op compactops.Op, run *compactionRun, reason string) {
 	if !c.drivingClaudeCompaction(op.ChildID, run) {
 		return
 	}
@@ -520,12 +579,12 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 	}
 	spec := cr.spec
 	if spec.Conversation == "" {
-		cid, err := c.lookupChildConversation(ctx, snap)
-		if err != nil || cid == "" {
+		var err error
+		spec, err = c.claudeCutWitnessSpec(ctx, op, snap)
+		if err != nil {
 			c.retryCompaction(id, op.ID, run)
 			return
 		}
-		spec = captureHandoverSpec{Conversation: cid, PreviousHead: snap.Labels[claudeCutHeadLabel], Text: compactionEnvelope(op, op.Handover)}
 	}
 	// Retry a lost/early adoption even if Claude already emitted its only init.
 	if session := c.retryClaudeInit(op, run); session != "" {
@@ -534,7 +593,7 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			snap = latest
 		}
 	}
-	witness, found, err := c.readClaudeHandoverWitness(ctx, spec, op.BoundaryNodeID)
+	witness, found, err := c.readClaudeCutWitness(ctx, op, spec)
 	if err != nil {
 		c.retryCompaction(id, op.ID, run)
 		return
@@ -555,11 +614,6 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			}
 			op = next
 		}
-		if cr.cut != nil && !c.finishDurableCaptureCut(cr.cut, witness) {
-			c.retryCompaction(id, op.ID, run)
-			return
-		}
-
 		var resumeErr error
 		if _, live := c.cm.Get(id); !live && op.NewSessionID == snap.SessionID {
 			if !c.claudeExecutorLive(bindingOf(snap).executor) && c.now().Before(run.deadline) {
@@ -574,14 +628,20 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 				// Keep the operation attached and the row unconsumed until
 				// failure is durable; boot must not see an ordinary done op.
 				c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
-				c.failClaudeCompaction(op, run, "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume")
+				c.sealPendingCaptureCut(cr.cut)
+				c.publishClaudeCompactionFailure(op, run, "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume")
 				c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + err.Error()})
 				return
 			}
 			if !c.drivingClaudeCompaction(id, run) || ctx.Err() != nil {
 				return
 			}
-			if snap.Labels[claudeCutStrictCaptureLabel] == "true" {
+			if cr.cut != nil {
+				if !c.finishDurableCaptureCut(cr.cut, witness) {
+					c.retryCompaction(id, op.ID, run)
+					return
+				}
+			} else if snap.Labels[claudeCutStrictCaptureLabel] == "true" {
 				if !c.restoreClaudeBootCapture(ctx, childstore.RecordFromSnapshot(snap)) {
 					c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
 					c.retryCompaction(id, op.ID, run)
@@ -592,15 +652,21 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			}
 			// Consume the witnessed event before the ordinary launch clears
 			// its association, not after a successful launch.
-			if err := c.inboxStore.MarkConsumed(ctx, []string{op.ID}); err != nil {
+			if err := c.consumeClaudeHandover(ctx, op, snap); err != nil {
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
 			resumed := context.WithValue(ctx, exactClaudePredecessorKey{}, bindingOf(snap))
 			_, resumeErr = c.resumeClaimed(resumed, id, "", false)
-		} else if err := c.inboxStore.MarkConsumed(ctx, []string{op.ID}); err != nil {
-			c.retryCompaction(id, op.ID, run)
-			return
+		} else {
+			if cr.cut != nil && !c.finishDurableCaptureCut(cr.cut, witness) {
+				c.retryCompaction(id, op.ID, run)
+				return
+			}
+			if err := c.consumeClaudeHandover(ctx, op, snap); err != nil {
+				c.retryCompaction(id, op.ID, run)
+				return
+			}
 		}
 		if resumeErr != nil && c.drivingClaudeCompaction(id, run) {
 			c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + resumeErr.Error()})
@@ -664,13 +730,53 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 	c.scheduleCompaction(id, op.ID, time.Second)
 }
 
+func (c *Controller) consumeClaudeHandover(ctx context.Context, op compactops.Op, snap childstore.Snapshot) error {
+	b := bindingOf(snap)
+	tag, err := c.pool.Exec(ctx, `WITH current_child AS (
+ UPDATE conversations.child SET labels=labels - 'rafiki/compaction-op' - 'rafiki/compaction-head'
+ WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL AND labels->>'rafiki/executor'=$3
+ AND labels->>'rafiki/daraja-notice-launch'=$4 AND coalesce(labels->>'rafiki/compaction-op',$5)=$5
+ AND session_id=$6 AND coalesce(owner_user_id::text,'')=$7
+ RETURNING child_id
+ ) UPDATE conversations.agent_inbox SET state='consumed',updated_at=now()
+ WHERE child_id=(SELECT child_id FROM current_child) AND id=$5 AND source='handover' AND state IN ('pending','sent','consumed')`,
+		op.ChildID, c.daemonID, b.executor, b.launch, op.ID, snap.SessionID, snap.OwnerUserID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errDarajaBindingMismatch
+	}
+	return c.st.Update(op.ChildID, func(s *childstore.Session) {
+		delete(s.Labels, claudeCutOpLabel)
+		delete(s.Labels, claudeCutHeadLabel)
+	})
+}
+
+// The durable attachment may predate or follow the redaction decision. Match
+// only these exact envelopes; today's secret set is not historical evidence.
+func (c *Controller) claudeCutWitnessSpec(ctx context.Context, op compactops.Op, snap childstore.Snapshot) (captureHandoverSpec, error) {
+	cid, err := c.lookupChildConversation(ctx, snap)
+	if err != nil || cid == "" {
+		return captureHandoverSpec{}, errors.New("cannot locate the Claude compaction conversation")
+	}
+	return captureHandoverSpec{Conversation: cid, PreviousHead: snap.Labels[claudeCutHeadLabel], Text: compactionEnvelope(op, op.Handover)}, nil
+}
+
+func (c *Controller) readClaudeCutWitness(ctx context.Context, op compactops.Op, spec captureHandoverSpec) (captureHandoverWitness, bool, error) {
+	return c.readClaudeHandoverWitness(ctx, spec, op.BoundaryNodeID, compactionEnvelope(op, withheldHandover), compactionEnvelope(op, op.Handover))
+}
+
 func (c *Controller) retryClaudeInit(op compactops.Op, run *compactionRun) string {
 	ch := run.claude.replacement
-	if op.NewSessionID != "" || ch == nil {
+	if ch == nil {
 		return ""
 	}
 	launch, _ := ch.ManagedLaunch()
 	session := ch.ClaudeInitSession()
+	if op.NewSessionID != "" && op.NewSessionID != session {
+		return ""
+	}
 	if c.adoptClaudeCompactionInit(claudeCutLaunch{op, run}, launch, session) {
 		return session
 	}
@@ -698,22 +804,33 @@ func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID,
 	if !server.ValidClaudeCaptureSession(session) || launchID == "" {
 		return false
 	}
+	validRun := func() bool { // under compactMu
+		return c.compactRuns[op.ChildID] == run && !run.killRequested && !run.leaseLost && run.claude != nil
+	}
 	c.compactMu.Lock()
-	defer c.compactMu.Unlock()
-	if c.compactRuns[op.ChildID] != run || run.killRequested || run.leaseLost || run.claude == nil {
+	if !validRun() {
+		c.compactMu.Unlock()
 		return false
 	}
-	rc := run.claude
-	ch, cut := rc.replacement, rc.cut
-
+	ch, cut := run.claude.replacement, run.claude.cut
 	current, _ := c.cm.Get(op.ChildID)
 	if ch == nil || current != ch || cut == nil || session == cut.retired {
+		c.compactMu.Unlock()
 		return false
 	}
 	actual, _ := ch.ManagedLaunch()
 	if actual != launchID {
+		c.compactMu.Unlock()
 		return false
 	}
+	c.captureFlights.mu.Lock()
+	flight := c.captureFlights.flight(op.ChildID)
+	c.captureFlights.mu.Unlock()
+	if flight.cut == cut && flight.replacement == session && flight.closing == nil {
+		c.compactMu.Unlock()
+		return true // already committed and published locally
+	}
+	c.compactMu.Unlock()
 	ctx, cancel := context.WithTimeout(c.baseCtx, 3*time.Second)
 	defer cancel()
 	// Lock the child first, in the same order as the phase CAS.
@@ -727,6 +844,12 @@ func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID,
  ) UPDATE conversations.child SET session_id=$7 WHERE child_id=(SELECT child_id FROM adopted)`,
 		op.ChildID, c.daemonID, childstore.DarajaLaunchLabel, launchID, claudeCutOpLabel, op.ID, session)
 	if err != nil || tag.RowsAffected() != 1 {
+		return false
+	}
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	current, _ = c.cm.Get(op.ChildID)
+	if !validRun() || current != ch || run.claude.replacement != ch || run.claude.cut != cut {
 		return false
 	}
 	_ = c.st.Update(op.ChildID, func(s *childstore.Session) { s.SessionID = session })

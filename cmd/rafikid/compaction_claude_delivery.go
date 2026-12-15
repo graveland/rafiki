@@ -82,7 +82,7 @@ func (c *Controller) writeClaudeHandover(ctx context.Context, op compactops.Op, 
 // envelope and the completed request attachment in one transaction. Start
 // from the cut's actual predecessor, not the current head or a window of
 // new messages. Later turns may have moved the conversation head away.
-func (c *Controller) readClaudeHandoverWitness(ctx context.Context, spec captureHandoverSpec, boundary string) (captureHandoverWitness, bool, error) {
+func (c *Controller) readClaudeHandoverWitness(ctx context.Context, spec captureHandoverSpec, boundary string, alternateText ...string) (captureHandoverWitness, bool, error) {
 	rows, err := c.pool.Query(ctx, `WITH RECURSIVE cut_path AS (
  SELECT id, ordinal FROM conversations.conversation_message
  WHERE conversation_id=$1::uuid AND parent_id IS NULL AND derived_from_id=$2::uuid
@@ -120,6 +120,12 @@ func (c *Controller) readClaudeHandoverWitness(ctx context.Context, spec capture
 			return captureHandoverWitness{}, false, fmt.Errorf("read hand-over attachment: %w", err)
 		}
 		root, user := a.HandoverNodes(spec.Text, spec.PreviousHead)
+		for _, text := range alternateText {
+			if root != nil {
+				break
+			}
+			root, user = a.HandoverNodes(text, spec.PreviousHead)
+		}
 		if root == nil || (boundary != "" && boundary != root.ID) {
 			continue
 		}

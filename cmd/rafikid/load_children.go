@@ -260,6 +260,10 @@ func stripStaleWorkspace(labels map[string]string) map[string]string {
 // With no database pool, children live in memory only and do not survive a
 // restart — the store starts empty.
 func (c *Controller) loadChildren(ctx context.Context) {
+	c.loadChildrenInventory(ctx, false)
+}
+
+func (c *Controller) loadChildrenInventory(ctx context.Context, retry bool) {
 	// The deferred seed runs at function END — after the walk, by which point
 	// launchRecoveryResume may already have launched a resumed child's first
 	// turn. That residual lag is accepted by design: the steer for a tree
@@ -272,18 +276,37 @@ func (c *Controller) loadChildren(ctx context.Context) {
 	// so the defer covers every return below.
 	defer c.openScheduleGate(ctx)
 	if c.children == nil {
+		c.claudeCaptureBoot.markDone()
 		return
 	}
 
 	recs, err := c.children.List(ctx)
 	if err != nil {
 		slog.Error("load children from database failed", "error", err)
+		// No inventory means we cannot distinguish an old suspect session
+		// from an ordinary one. Retry the walk, without opening intake.
+		if claudeCompactionAvailable && ctx.Err() == nil {
+			c.at("claude:boot-inventory", c.now().Add(time.Second), func() { c.loadChildrenInventory(ctx, true) })
+		}
 		return
 	}
 
+	defer c.claudeCaptureBoot.markDone()
+	if retry {
+		// The API may already have accepted new spawns while intake was
+		// closed. Do not recover over a child this incarnation registered.
+		kept := recs[:0]
+		for _, rec := range recs {
+			if _, known := c.st.Get(rec.ChildID); !known {
+				kept = append(kept, rec)
+			}
+		}
+		recs = kept
+	}
 	if err := c.seedCompactionHolds(ctx); err != nil {
 		slog.Error("load compaction holds failed; recovering no children this cycle")
 		for _, rec := range recs {
+			c.sealDegradedClaudeBoot(rec)
 			sess := childstore.SessionFromRecord(rec)
 			sess.Status = protocol.StatusExited
 			c.st.Insert(sess)
@@ -311,6 +334,7 @@ func (c *Controller) loadChildren(ctx context.Context) {
 					c.st.Insert(nativeRecoverySession(rec))
 					continue
 				}
+				c.sealDegradedClaudeBoot(rec)
 				sess := childstore.SessionFromRecord(rec)
 				sess.Status = protocol.StatusExited
 				c.st.Insert(sess)
