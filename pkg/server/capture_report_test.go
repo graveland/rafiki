@@ -39,12 +39,16 @@ func (s *recordingSink) all() []CaptureReport {
 
 type recordingBeginSink struct {
 	*recordingSink
-	begins [][2]string
+	begins []string
+	done   int
 }
 
-func (s *recordingBeginSink) CaptureBegan(session, threadID string) uint64 {
-	s.begins = append(s.begins, [2]string{session, threadID})
-	return 7
+func (s *recordingBeginSink) ReserveCapture(_ context.Context, in CaptureIntake) (CapturePermit, bool) {
+	if !in.HasStore || in.Session == "" {
+		return CapturePermit{}, true
+	}
+	s.begins = append(s.begins, in.Session)
+	return CapturePermit{Generation: 7, Done: func() { s.done++ }}, true
 }
 
 // disconnectWriter simulates a client abandoning the response as the proxy
@@ -90,7 +94,8 @@ func TestCaptureBeginReportsOnceEvenOnDisconnect(t *testing.T) {
 			} else {
 				p.ServeHTTP(httptest.NewRecorder(), req)
 			}
-			c.EqDeep([][2]string{{"sess-1", ""}}, sink.begins)
+			c.EqDeep([]string{"sess-1"}, sink.begins)
+			c.Eq(1, sink.done)
 			got := reports.all()
 			c.Require().Len(got, 1, "exactly one report for the begin")
 			c.Eq(uint64(7), got[0].Generation)
@@ -280,12 +285,13 @@ func TestProxyRefusesSessionRequestWhenCaptureCannotBegin(t *testing.T) {
 
 			c.Eq(http.StatusServiceUnavailable, rec.Code, "status")
 			c.Eq(0, *calls, "upstream calls")
-			c.Len(sink.begins, 0, "a refused capture was never begun")
+			c.EqDeep([]string{"sess-1"}, sink.begins)
+			c.Eq(1, sink.done)
 			got := sink.all()
 			c.Require().Len(got, 1, "reports")
 			c.True(strings.HasPrefix(got[0].Err, tc.prefix), "Err = %q, want prefix %q", got[0].Err, tc.prefix)
 			c.Eq("sess-1", got[0].Session)
-			c.Eq(uint64(0), got[0].Generation)
+			c.Eq(uint64(7), got[0].Generation)
 		})
 	}
 }

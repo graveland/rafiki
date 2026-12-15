@@ -356,9 +356,11 @@ func TestCaptureGenerationStaleReportSparesTheNewGate(t *testing.T) {
 	ck := assert.NewAborting(t)
 	h := newCaptureHarness(t)
 	const child = "c_1"
-	failed := h.c.CaptureBegan(child, "")
-	succeeded := h.c.CaptureBegan(child, "")
-	h.c.bumpCaptureGeneration(child)
+	cut, err := h.c.closeCaptureIntake(t.Context(), child, captureOld, time.Second)
+	ck.NoError(err)
+	ck.True(h.c.bumpCaptureGeneration(cut, captureHandoverSpec{}))
+	ck.True(h.c.bindCaptureReplacement(cut, captureNew))
+	failed, succeeded := uint64(1), uint64(1)
 	ck.NoError(h.c.st.Update(child, func(s *childstore.Session) { s.LastTurnError = "new launch error" }))
 	seedBound(t, &h.c.claudeDeliveries, child, "msg_ok", claudeDelivery{rowID: "new-row", text: "m1"})
 
@@ -377,8 +379,7 @@ func TestCaptureGenerationStaleReportSparesTheNewGate(t *testing.T) {
 	snap, _ = h.c.st.Get(child)
 	ck.Eq("new launch error", snap.LastTurnError, "a stale success cannot clear the current error")
 	ck.Len(h.looked, 0, "no lookup or release of the replacement gate")
-	ck.EqDeep([]string{"user:0", "error:turn_failed", "user:1", "assistant:2"}, h.log, "old capture rows and error still publish")
-	ck.Eq("", h.got[2].GetUserMessage().GetMessageId(), "the old row does not link to a replacement delivery")
+	ck.Len(h.log, 0, "stale reports publish neither rows nor errors")
 	ck.Eq(1, h.c.claudeDeliveries.acceptedCount(child), "the replacement delivery is still queued")
 }
 
@@ -386,13 +387,11 @@ func TestCaptureGenerationCurrentReportUnchanged(t *testing.T) {
 	ck := assert.NewAborting(t)
 	h := newCaptureHarness(t)
 	const child = "c_1"
-	gen := h.c.bumpCaptureGeneration(child)
-	ck.Eq(gen, h.c.CaptureBegan(child, ""))
+	gen := firstCaptureGeneration
 	h.c.CaptureReported(server.CaptureReport{Session: child, Generation: gen, ConversationID: "conv", TurnErr: "current error"})
 	snap, _ := h.c.st.Get(child)
 	ck.Eq("current error", snap.LastTurnError)
 
-	ck.Eq(gen, h.c.CaptureBegan(child, ""))
 	seedBound(t, &h.c.claudeDeliveries, child, "msg_ok", claudeDelivery{rowID: "current-row", text: "m0"})
 	h.c.CaptureReported(server.CaptureReport{
 		Session: child, Generation: gen, ConversationID: "conv", ResponseMessageID: "msg_ok",
@@ -403,8 +402,7 @@ func TestCaptureGenerationCurrentReportUnchanged(t *testing.T) {
 	ck.EqDeep([]string{"error:turn_failed", "released", "user:0", "persisted:msg_ok"}, h.log)
 	ck.Eq("current-row", h.got[1].GetUserMessage().GetMessageId())
 
-	// Legacy/refused reports (unstamped) keep driving the live gate even
-	// after the child has advanced its generation.
+	// Unstamped reports keep driving the ordinary live gate outside a cut.
 	h.c.CaptureReported(server.CaptureReport{Session: child, ConversationID: "conv", Err: "capture refused"})
 	ck.EqDeep([]string{"error:turn_failed", "released", "user:0", "persisted:msg_ok", "error:capture_not_persisted", "released"}, h.log)
 }

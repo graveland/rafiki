@@ -9,107 +9,80 @@ import (
 	"time"
 
 	"github.com/multigres/testkit/assert"
-
-	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
-func TestCaptureInFlightCountsAndDrains(t *testing.T) {
+const captureOld = "c8e8e680-20dd-4f32-a59e-65d48666f186"
+const captureNew = "7d8a9142-50e5-4ba7-971c-bdb77b1a221d"
+
+func TestCaptureInFlightCloseTimeoutReopensAndRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ck := assert.NewAborting(t)
-		h := newCaptureHarness(t)
-		c := h.c
-		const child, thread = "c_1", "th"
-		gen := c.CaptureBegan(child, "")
-		ck.NotEq(uint64(0), gen, "even the first launch stamps reports")
-		ck.Eq(gen, c.CaptureBegan(child, thread), "the helper shares the launch")
-		ck.NotEq(gen, c.bumpCaptureGeneration(child), "the new launch has a distinct generation")
-
-		// Refusals and unstamped reports must not drain someone else's work.
-		// The stale main report counts; the still-open helper counts against the
-		// parent, even though no native child exists for the helper.
-		c.CaptureReported(server.CaptureReport{Session: child, ThreadID: thread, ReleaseOnly: true})
-		c.CaptureReported(server.CaptureReport{Session: child, Generation: gen, ReleaseOnly: true})
-		ck.Eq(0, c.waitCapturesDrained(t.Context(), "other-child", 0))
-		start := time.Now()
-		ck.Eq(1, c.waitCapturesDrained(t.Context(), child, time.Second))
-		ck.Eq(time.Second, time.Since(start), "an open capture waits until the deadline")
-
-		ctx, cancel := context.WithCancel(t.Context())
-		cancel()
-		ck.Eq(1, c.waitCapturesDrained(ctx, child, time.Hour), "cancellation returns the open count")
-
-		drained := make(chan int, 1)
-		start = time.Now()
-		go func() { drained <- c.waitCapturesDrained(t.Context(), child, time.Hour) }()
+		c := &Controller{}
+		in := server.CaptureIntake{Session: "child", ClaudeSession: captureOld, Authenticated: true, HasStore: true}
+		permit, ok := c.ReserveCapture(t.Context(), in)
+		ck.True(ok)
+		done := make(chan error, 1)
+		go func() { _, err := c.closeCaptureIntake(t.Context(), in.Session, captureOld, time.Second); done <- err }()
 		synctest.Wait()
-		c.CaptureReported(server.CaptureReport{Session: child, ThreadID: thread, Generation: gen, ReleaseOnly: true})
-		ck.Eq(0, <-drained)
-		ck.Eq(time.Duration(0), time.Since(start), "the final report wakes a waiter without a timer tick")
-		ck.Eq(0, c.waitCapturesDrained(t.Context(), child, time.Hour))
+		_, ok = c.ReserveCapture(t.Context(), in)
+		ck.False(ok, "closed intake rejects even while the admitted writer remains")
+		ck.ErrorIs(<-done, context.DeadlineExceeded)
+		next, ok := c.ReserveCapture(t.Context(), in)
+		ck.True(ok, "old intake reopened on timeout")
+		ck.Eq(permit.Generation, next.Generation)
+		permit.Done()
+		permit.Done()
+		next.Done()
+		cut, err := c.closeCaptureIntake(t.Context(), in.Session, captureOld, time.Second)
+		ck.NoError(err)
+		ck.True(c.bumpCaptureGeneration(cut, captureHandoverSpec{}))
+		ck.False(c.bindCaptureReplacement(cut, captureOld), "resumed UUID is ambiguous")
+		pending := make(chan bool, 1)
+		nextIn := in
+		nextIn.ClaudeSession = captureNew
+		go func() {
+			p, ok := c.ReserveCapture(t.Context(), nextIn)
+			if ok {
+				p.Done()
+			}
+			pending <- ok
+		}()
+		synctest.Wait()
+		select {
+		case <-pending:
+			t.Fatal("candidate did not wait for binding")
+		default:
+		}
+		ck.True(c.bindCaptureReplacement(cut, captureNew))
+		ck.True(<-pending)
+		_, ok = c.ReserveCapture(t.Context(), in)
+		ck.False(ok)
 	})
 }
 
-func TestCaptureInFlightDrainWaitsForReportEffects(t *testing.T) {
+func TestCaptureMetadataWaitTimesOutOrRevalidates(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ck := assert.NewCollecting(t)
-		h := newCaptureHarness(t)
-		c := h.c
-		const childID, responseID = "c_1", "msg_old"
-		gen := c.CaptureBegan(childID, "")
-
-		log := &blockingEventLog{entered: make(chan struct{}, 1), release: make(chan struct{})}
-		c.evlog = log
-		gateEntered, releaseGate := make(chan struct{}), make(chan struct{})
-		lookup := c.gateLookup
-		c.gateLookup = func(id string) (heldEventReleaser, bool) {
-			close(gateEntered)
-			<-releaseGate
-			return lookup(id)
-		}
-
-		reported := make(chan struct{})
+		ck := assert.NewAborting(t)
+		c := &Controller{}
+		cut, err := c.closeCaptureIntake(t.Context(), "child", captureOld, time.Second)
+		ck.NoError(err)
+		ck.True(c.bumpCaptureGeneration(cut, captureHandoverSpec{}))
+		input := server.CaptureIntake{Session: "child", ClaudeSession: captureNew, Authenticated: true, HasStore: true}
+		before := time.Now()
+		_, ok := c.ReserveCapture(t.Context(), input)
+		ck.False(ok)
+		ck.Eq(captureMetadataWait, time.Since(before))
+		result := make(chan bool, 1)
 		go func() {
-			c.CaptureReported(server.CaptureReport{
-				Session: childID, Generation: gen, ConversationID: "conv", ResponseMessageID: responseID,
-				Rows: []*conv.Node{capRow(1, "assistant", time.Now(), "end_turn")},
-			})
-			close(reported)
+			p, ok := c.ReserveCapture(t.Context(), input)
+			if ok {
+				p.Done()
+			}
+			result <- ok
 		}()
 		synctest.Wait()
-		ck.Require().Eq(1, len(log.entered), "report is blocked in publication")
-
-		drained := make(chan struct{})
-		remaining, nextGeneration := 0, uint64(0)
-		bumped := make(chan struct{})
-		go func() {
-			remaining = c.waitCapturesDrained(t.Context(), childID, time.Hour)
-			close(drained)
-			nextGeneration = c.bumpCaptureGeneration(childID)
-			close(bumped)
-		}()
-		checkStillDraining := func(phase string) {
-			synctest.Wait()
-			select {
-			case <-drained:
-				t.Errorf("drain returned while %s was blocked", phase)
-			default:
-			}
-		}
-		checkStillDraining("publication")
-		close(log.release)
-		checkStillDraining("gate release")
-		select {
-		case <-gateEntered:
-		default:
-			t.Error("post-drain bump stranded the old gate before release")
-		}
-		close(releaseGate)
-
-		<-bumped
-		<-reported
-		ck.Eq(0, remaining, "report completion drains the capture")
-		ck.Eq(gen+1, nextGeneration, "generation advances after drain")
-		ck.EqDeep([]string{"assistant:0", "persisted:" + responseID}, h.log, "publication and the old gate release finish before relaunch")
+		ck.True(c.resetCaptureIntake(cut))
+		ck.False(<-result, "a waiter cannot fall back into ordinary intake after reset")
 	})
 }

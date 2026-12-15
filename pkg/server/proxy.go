@@ -904,6 +904,9 @@ type captureRef struct {
 	recordRequests bool // per-session recording opt-in (X-Rafiki-Record-Requests)
 	threadID       string
 	generation     uint64
+	claudeSession  string
+	replacement    bool
+	handover       string
 	// refused is non-empty when capture could not begin for a session request:
 	// the reason. ServeHTTP answers 503 rather than forward a turn nothing records.
 	refused string
@@ -918,6 +921,7 @@ type captureOutcome struct {
 	failure           string
 	turnFailure       string
 	responseMessageID string
+	complete          bool
 }
 
 // parseRequest decodes a /v1/messages body ONCE for the whole request. A body
@@ -934,6 +938,19 @@ func (p *MessagesProxy) parseRequest(body []byte) *anthropicreq.Request {
 
 func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	var permit CapturePermit
+	in := captureIntake(r, p.store != nil)
+	if sink, ok := p.captureSink.(CaptureAdmitter); ok {
+		var admitted bool
+		permit, admitted = sink.ReserveCapture(r.Context(), in)
+		if !admitted {
+			http.Error(w, "rafiki capture intake unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if permit.Done != nil {
+			defer permit.Done()
+		}
+	}
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
 		http.Error(w, "read body", http.StatusBadRequest)
@@ -971,10 +988,9 @@ func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer span.End()
 
 	// Best-effort capture setup (never blocks the proxy on failure).
-	cr := p.beginCapture(r, req, model, prefixpart.Key)
-	if sink, ok := p.captureSink.(CaptureBeginner); ok && cr.on && cr.session != "" {
-		cr.generation = sink.CaptureBegan(cr.session, cr.threadID)
-	}
+	cr := p.beginCapture(r, req, model, prefixpart.Key, permit)
+	cr.generation, cr.claudeSession, cr.replacement = permit.Generation, in.ClaudeSession, permit.Replacement
+	cr.handover = permit.Handover
 	defer p.reportCapture(r, cr, req)
 	if cr.refused != "" {
 		http.Error(w, "rafiki capture unavailable: "+cr.refused, http.StatusServiceUnavailable)
@@ -1580,6 +1596,13 @@ func (p *MessagesProxy) streamAndCapture(w http.ResponseWriter, r *http.Request,
 		CacheReadTokens: usage.CacheReadTokens, CacheCreationTokens: usage.CacheCreationTokens,
 		LatencyMS: int(elapsed.Milliseconds()),
 	}
+	if cr.replacement && cr.threadID == "" {
+		handover := cr.handover
+		if cr.outcome.turnFailure != "" {
+			handover = ""
+		}
+		capCtx = capture.WithReplacementClear(capCtx, handover)
+	}
 	if cerr := p.store.CompleteCapturedTurn(capCtx, capture.TurnCompletion{
 		TurnResult: result, Session: cr.session, PrevMessageID: cr.prevMessageID, OwnMessageID: ownMsg,
 		IsSubagent: cr.isSubagent, Req: cr.req, PrefixHash: cr.prefixHash, PrefixKey: cr.prefixKey, Canonical: canonical,
@@ -1589,6 +1612,7 @@ func (p *MessagesProxy) streamAndCapture(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	cr.outcome.responseMessageID = ownMsg
+	cr.outcome.complete = true
 }
 
 // failTurn resolves a begun capture turn as errored (best-effort) so a handled
@@ -1641,9 +1665,7 @@ func (p *MessagesProxy) failCompletion(r *http.Request, cr captureRef, result ca
 	if terr := p.store.RecordThread(ctx, cr.session, cr.convID, cr.turnID, cr.createdAt, cr.prevMessageID, ownMsg, cr.isSubagent); terr != nil {
 		p.logger.WarnContext(ctx, "proxy capture: record thread failed", "conversation", cr.convID, "error", terr)
 	}
-	if _, derr := p.store.DecomposeRequest(ctx, cr.convID, cr.turnID, cr.createdAt, cr.prefixKey, cr.req, cr.prevMessageID); derr != nil {
-		p.logger.WarnContext(ctx, "proxy capture: decompose request failed", "conversation", cr.convID, "error", derr)
-	}
+	_ = p.decomposeRequestCtx(ctx, cr)
 }
 
 // failTurnCtx is failTurn against a caller-supplied context, so a fail path that
@@ -1689,6 +1711,9 @@ func boundedErrorBody(b []byte) string {
 func (p *MessagesProxy) decomposeRequestCtx(ctx context.Context, cr captureRef) error {
 	if !cr.on {
 		return nil
+	}
+	if cr.replacement && cr.threadID == "" {
+		ctx = capture.WithReplacementClear(ctx, "")
 	}
 	if _, derr := p.store.DecomposeRequest(ctx, cr.convID, cr.turnID, cr.createdAt, cr.prefixKey, cr.req, cr.prevMessageID); derr != nil {
 		p.logger.WarnContext(ctx, "proxy capture: decompose request (failed turn) failed", "conversation", cr.convID, "error", derr)
@@ -1802,7 +1827,7 @@ func (p *MessagesProxy) notifyRateLimited(cr captureRef, resp *http.Response) {
 // no X-Rafiki-Session at all (a hand-configured client). For a daemon-spawned
 // child the session header IS the child id (see proxyChildEnv / cmd_daraja.go).
 func rateLimitWatchable(cr captureRef) string {
-	if !cr.on || cr.isSubagent || cr.session == "" {
+	if !cr.on || cr.isSubagent || cr.session == "" || (cr.replacement && cr.threadID != "") {
 		return ""
 	}
 	return cr.session
@@ -2003,7 +2028,7 @@ func authorAttributionParsed(b claudethread.Billing, ok bool, source string) (au
 //     main thread continues" from "an independent thread starts". A founder
 //     that omits the flag keeps the pre-fix behavior (root row), never a
 //     spuriously forked main thread.
-func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request, model string, keyForEnvelope func([]byte) (string, error)) captureRef {
+func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request, model string, keyForEnvelope func([]byte) (string, error), permit CapturePermit) captureRef {
 	if p.store == nil {
 		return captureRef{} // capture-less (no store configured)
 	}
@@ -2078,6 +2103,13 @@ func (p *MessagesProxy) beginCapture(r *http.Request, req *anthropicreq.Request,
 			}
 		}
 	}
+	// At cutover, helper traffic cannot claim the main conversation's
+	// clear marker even if there is no thread hint or the predecessor is main.
+	if permit.Replacement && threadID == "" && (isSubagent || !req.DeclaresClientTools()) {
+		mintedTurnID = uuid.Must(uuid.NewV7()).String()
+		threadID = mintedTurnID
+	}
+
 	convID, err := p.store.ResolveThreadConversation(r.Context(), baseRef, threadID)
 	if err != nil {
 		p.logger.WarnContext(r.Context(), "proxy capture: ensure-conversation failed", "error", err)

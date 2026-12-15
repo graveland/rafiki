@@ -56,9 +56,15 @@ func (c *Controller) gateFor(childID string) (heldEventReleaser, bool) {
 // child's stdout armed the gate behind, and dropping that report is what left
 // the child's event stream silent until it exited.
 func (c *Controller) CaptureReported(r server.CaptureReport) {
-	// A successful drain must include the report's effects, not just its arrival.
-	// Register first so this runs after the deferred live-effects unlock.
-	defer c.captureFlights.reported(r.Session, r.Generation)
+	unlock, flight, current := c.captureFlights.lockReport(r)
+	if !current {
+		return
+	}
+	defer unlock()
+	if flight.cut != nil && r.ReleaseOnly {
+		return
+	}
+	witness := qualifyCaptureHandover(flight, r)
 	childID := r.Session
 	if r.ThreadID != "" {
 		childID = threadChildID(r.Session, r.ThreadID)
@@ -75,6 +81,9 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 		r.Rows = nil
 	}
 
+	// Projection may use an overlapping read-back (either request can see
+	// the committed pair first); the witness above never does.
+	boundary, handover := captureDisplayPair(flight, r)
 	c.capturePub.mu.Lock()
 	if c.capturePub.mark == nil {
 		c.capturePub.mark = make(map[string]int)
@@ -88,14 +97,19 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 			}
 		}
 	}
-	// The translator already published this compaction's boundary live.
+	// Claude Code auto-compaction summaries are already published by the
+	// translator. A daemon-requested clear pair is projected here instead.
 	evs := make([]*rafikiv1.Event, 0, len(kept))
 	refs := make([]eventlog.MessageRef, 0, len(kept))
 	for _, n := range kept {
 		if n.Kind == conv.KindCompactionSummary {
 			continue
 		}
-		if ev := eventconv.EventFromNode(childID, n); ev != nil {
+		ev := eventconv.EventFromNode(childID, n)
+		if boundary != nil && n.ID == boundary.ID {
+			ev = eventconv.EventsFromNodes(childID, []*conv.Node{boundary, handover})[0]
+		}
+		if ev != nil {
 			evs = append(evs, ev)
 			refs = append(refs, eventlog.MessageRef{ConversationID: n.ConversationID, NodeID: n.ID})
 		}
@@ -104,10 +118,7 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 	// subagent thread is a different conversation whose messages this child's
 	// stream never carried, and a release-only report has no rows at all.
 	if r.ThreadID == "" && !r.ReleaseOnly {
-		if unlock, current := c.captureFlights.lockCurrent(childID, r.Generation); current {
-			c.linkCapturedUserMessages(childID, r.ResponseMessageID, evs)
-			unlock()
-		}
+		c.linkCapturedUserMessages(childID, r.ResponseMessageID, evs)
 	}
 	for i, ev := range evs {
 		c.publishEventWithRef(childID, ev, refs[i])
@@ -138,13 +149,7 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 	if r.ThreadID != "" {
 		return
 	}
-	// Check again after publication: the launch can advance during the writes
-	// above. Keep the check and the live effects atomic with respect to a bump.
-	unlock, current := c.captureFlights.lockCurrent(childID, r.Generation)
-	if !current {
-		return
-	}
-	defer unlock()
+
 	if !r.ReleaseOnly {
 		switch {
 		case r.TurnErr != "":
@@ -153,6 +158,11 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 			c.clearClaudeTurnFailure(childID)
 		}
 	}
+	c.releaseCapturedGate(childID, r)
+	c.captureFlights.recordWitness(r.Session, witness)
+}
+
+func (c *Controller) releaseCapturedGate(childID string, r server.CaptureReport) {
 	g, ok := c.gateFor(childID)
 	if !ok {
 		return

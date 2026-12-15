@@ -139,6 +139,12 @@ func (a *UserTokenAuth) Middleware(next http.Handler) http.Handler {
 		}
 
 		ctx := WithIdentity(r.Context(), &id)
+		// The shared boot credential authenticates the existing managed
+		// proxy lane, including ownerless children. Keep this attribution
+		// private to capture; it confers no Control/MCP child authority.
+		if id.Via != ProvenanceChildToken && a.isBootChildToken(token) {
+			ctx = context.WithValue(ctx, captureBootSessionKey{}, r.Header.Get("X-Rafiki-Session"))
+		}
 		if passthrough {
 			// X-Rafiki-Token means "Authorization is mine, bill it
 			// upstream", so both of these fail CLOSED. Proceeding would
@@ -243,6 +249,10 @@ func (a *UserTokenAuth) ForgetUser(userID string) {
 	}
 }
 
+func (a *UserTokenAuth) isBootChildToken(token string) bool {
+	return a.childToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(a.childToken)) == 1
+}
+
 // resolve returns the identity for token; the per-child and per-boot child
 // credentials are both checked before any cache access.
 func (a *UserTokenAuth) resolve(ctx context.Context, token string, childID string) (Identity, error) {
@@ -262,8 +272,7 @@ func (a *UserTokenAuth) resolve(ctx context.Context, token string, childID strin
 	// The child secret never reaches the store: it is a daemon-internal
 	// credential minted per boot, and it must keep working in bootstrap mode
 	// when no users exist at all. Constant-time so it is not timing-probeable.
-	if a.childToken != "" &&
-		subtle.ConstantTimeCompare([]byte(token), []byte(a.childToken)) == 1 {
+	if a.isBootChildToken(token) {
 		if a.childOwnerLookup != nil && childID != "" {
 			if uid, ok := a.childOwnerLookup(childID); ok && uid != "" {
 				// Attribution, not authority: the UserID bills the child's LLM

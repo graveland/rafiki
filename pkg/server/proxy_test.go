@@ -2586,7 +2586,7 @@ func TestBeginCapturePrefixKeyErrorKeepsUnkeyedIntent(t *testing.T) {
 	cr := p.beginCapture(r, req, "claude", func(envelope []byte) (string, error) {
 		c.Eq(`{"model":"claude"}`, string(envelope))
 		return "", errors.New("key computation failed")
-	})
+	}, CapturePermit{})
 	c.True(cr.on)
 	c.Eq(1, fs.intents)
 	c.Eq("", cr.prefixKey)

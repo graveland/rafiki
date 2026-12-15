@@ -7,7 +7,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
+
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
+	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/conv"
 )
 
@@ -16,8 +19,11 @@ import (
 type CaptureReport struct {
 	Session           string // X-Rafiki-Session: the claude child's id
 	ThreadID          string // routed thread; "" is the main thread
-	Generation        uint64 // launch generation; zero when no begin hook stamped the report
+	Generation        uint64 // zero when the sink does not reserve
+	ClaudeSession     string
+	Attachment        *capture.RequestAttachment
 	ConversationID    string
+	TurnID            string
 	ResponseMessageID string // the response's message id; "" when it was not stored
 	Rows              []*conv.Node
 	Err               string // non-empty: the capture failed
@@ -28,7 +34,7 @@ type CaptureReport struct {
 	// client tool. None of its rows may publish, but the report is still sent,
 	// because the response id in it is what releases the child's message gate:
 	// a frame that arms the gate and never reports wedges that child's whole
-	// event stream until it exits. A sink must release the gate on a
+	// event stream until it exits. Outside cutover a sink releases the gate on a
 	// release-only report that names a response, and publish nothing.
 	ReleaseOnly bool
 }
@@ -38,11 +44,43 @@ type CaptureSink interface {
 	CaptureReported(CaptureReport)
 }
 
-// CaptureBeginner is an optional CaptureSink hook called after a session
-// capture begins, before forwarding upstream. The returned generation comes
-// back on that capture's report. The hook should not perform I/O.
-type CaptureBeginner interface {
-	CaptureBegan(session, threadID string) (generation uint64)
+// CaptureIntake describes the existing request identity, not a new credential.
+type CaptureIntake struct {
+	Session, ClaudeSession, CredentialChild string
+	Authenticated, HasStore                 bool
+}
+
+type CapturePermit struct {
+	Generation  uint64
+	Replacement bool
+	Handover    string
+	Done        func() // runs after every write and report effect; may be nil
+}
+
+type CaptureAdmitter interface {
+	ReserveCapture(context.Context, CaptureIntake) (CapturePermit, bool)
+}
+
+// ValidClaudeCaptureSession accepts only the canonical, non-nil UUID form.
+func ValidClaudeCaptureSession(s string) bool {
+	id, err := uuid.Parse(s)
+	return err == nil && id != uuid.Nil && s == id.String()
+}
+
+type captureBootSessionKey struct{}
+
+func captureIntake(r *http.Request, hasStore bool) CaptureIntake {
+	in := CaptureIntake{Session: r.Header.Get("X-Rafiki-Session"), HasStore: hasStore}
+	if id := IdentityFromContext(r.Context()); id != nil && id.Via == ProvenanceChildToken {
+		in.CredentialChild = id.ChildID
+	}
+	bootSession, _ := r.Context().Value(captureBootSessionKey{}).(string)
+	in.Authenticated = in.Session != "" && len(r.Header.Values("X-Rafiki-Session")) == 1 &&
+		(in.Session == bootSession || in.Session == in.CredentialChild)
+	if ids := r.Header.Values("X-Claude-Code-Session-Id"); len(ids) == 1 && ValidClaudeCaptureSession(ids[0]) {
+		in.ClaudeSession = ids[0]
+	}
+	return in
 }
 
 // SetCaptureSink attaches the report receiver. A nil sink is refused (the
@@ -93,10 +131,24 @@ func (p *MessagesProxy) reportCapture(r *http.Request, cr captureRef, req *anthr
 	}
 	report := CaptureReport{
 		Session: cr.session, ThreadID: cr.threadID, ConversationID: cr.convID, Generation: cr.generation,
-		Rows: rows, Err: errText, TurnErr: cr.outcome.turnFailure, ReleaseOnly: releaseOnly,
+		ClaudeSession: cr.claudeSession, TurnID: cr.turnID, Rows: rows, Err: errText, TurnErr: cr.outcome.turnFailure, ReleaseOnly: releaseOnly,
 	}
 	if errText == "" && report.TurnErr == "" {
 		report.ResponseMessageID = cr.outcome.responseMessageID
+		if cr.replacement && !releaseOnly && !cr.isSubagent && cr.threadID == "" && cr.outcome.complete && cr.handover != "" {
+			if store, ok := p.store.(interface {
+				CompletedRequestAttachment(context.Context, string, string, time.Time) (*capture.RequestAttachment, error)
+			}); ok {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Second)
+				defer cancel()
+				attachment, err := store.CompletedRequestAttachment(ctx, cr.convID, cr.turnID, cr.createdAt)
+				if err != nil {
+					report.Err = "read request attachment: " + err.Error()
+				} else if attachment.MatchesHandoverRequest(cr.req) {
+					report.Attachment = attachment
+				}
+			}
+		}
 	}
 	p.captureSink.CaptureReported(report)
 }

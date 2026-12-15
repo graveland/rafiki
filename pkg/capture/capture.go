@@ -747,6 +747,17 @@ func (s *CaptureStore) planAttach(ctx context.Context, h *conv.Handle, convID st
 		if d := node.depth; d < len(msgs) && msgs[d].Role == "assistant" && store.SameMessage(node.msg, msgs[d]) {
 			return conv.Append{ParentID: node.id, Nodes: nodes[d+1:]}, nil
 		}
+		// The synthetic marker shifts stored depths by one, not wire depth.
+		if d := node.depth - 1; d >= 0 && d < len(msgs) && msgs[d].Role == "assistant" && store.SameMessage(node.msg, msgs[d]) {
+			path, err := h.RequestAt(ctx, node.id, nil, nil)
+			if err != nil {
+				return conv.Append{}, err
+			}
+			if len(path) > 1 && conv.IsClearBoundary(path[0]) &&
+				convtree.Equal(msgs[0], convtree.Msg{Role: path[1].Msg.Role.String(), Content: path[1].Content}) {
+				return conv.Append{ParentID: node.id, Nodes: nodes[d+1:]}, nil
+			}
+		}
 		if looksLikeCompactionSummary(msgs[0].Content) {
 			inTok, ierr := s.priorTurnInputTokens(ctx, convID, createdAt)
 			if ierr != nil {
@@ -793,6 +804,16 @@ func (s *CaptureStore) planWithoutPredecessor(ctx context.Context, h *conv.Handl
 		return conv.Append{}, fmt.Errorf("attach: read clear_pending: %w", err)
 	}
 	if st.ClearPending {
+		msgs, err = replacementClearMessages(ctx, msgs)
+		if err != nil {
+			return conv.Append{}, err
+		}
+		if len(msgs) != len(nodes) {
+			nodes, err = chainNodes(msgs)
+			if err != nil {
+				return conv.Append{}, err
+			}
+		}
 		return conv.Append{
 			Root:                convtree.RootKindClear,
 			DerivedFromHead:     true,
@@ -817,6 +838,24 @@ func (s *CaptureStore) rootMatching(ctx context.Context, h *conv.Handle, m convt
 	if err != nil {
 		return "", false, fmt.Errorf("attach: read roots: %w", err)
 	}
+	// A predecessor-less retransmission never carries the synthetic marker.
+	for _, n := range roots {
+		if !conv.IsClearBoundary(n) {
+			continue
+		}
+		hash, err := convtree.NodeHash(n.PathHash, m)
+		if err != nil {
+			return "", false, err
+		}
+		hits, err := h.NodesByHash(ctx, []convtree.Hash{hash})
+		if err != nil {
+			return "", false, err
+		}
+		if ref, ok := hits[hash]; ok {
+			return ref.ID, true, nil
+		}
+	}
+
 	for _, n := range roots {
 		if convtree.Equal(convtree.Msg{Role: n.Msg.Role.String(), Content: n.Content}, m) {
 			return n.ID, true, nil

@@ -20,5 +20,22 @@ func (s *CaptureStore) MessagesSince(ctx context.Context, convID string, since t
 		out, lerr = store.NewMessages(s.pool).LoadSince(ctx, convID, since)
 		return lerr
 	})
-	return out, err
+	if err != nil {
+		return nil, err
+	}
+	// The live projection needs tree edges for the synthetic clear pair.
+	// The ordinary read-back is flat; hydrate only these rare candidates.
+	for i, n := range out {
+		if n.Origin != conv.OriginClaudeCode || !conv.IsClearBoundary(n) || i+1 == len(out) {
+			continue
+		}
+		pair, _, err := s.convs.FetchNodes(ctx, convID, []string{n.ID, out[i+1].ID})
+		if err != nil {
+			return nil, err
+		}
+		if root, child := pair[n.ID], pair[out[i+1].ID]; root != nil && child != nil {
+			out[i], out[i+1] = root, child
+		}
+	}
+	return out, nil
 }
