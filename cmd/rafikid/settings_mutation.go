@@ -4,14 +4,266 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"strings"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secrets"
 )
 
-// SetChildSettings applies an operator's partial update to childID's
-// executor set, secret set and notify policy. See settings_mutation.go's
-// real body.
+// SetChildSettings applies an operator's partial update to childID's executor
+// set, secret set and notify policy. Operator authority only: the Connect
+// handler's policy row is the gate; this method trusts its caller. Every field
+// is validated before anything is written, so an invalid field stores nothing.
+//
+// Scope is the one child; descendants are untouched. The secret chain still
+// narrows them at use time, while an executor set does not propagate. Removing
+// an executor does not stop a job already running there. An exited child's edit
+// takes effect on resume and sends no notice.
 func (c *Controller) SetChildSettings(ctx context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error) {
-	return protocol.SettingsResult{}, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "settings: not implemented"}
+	snap, ok := c.st.Get(childID)
+	if !ok {
+		return protocol.SettingsResult{}, notRegisteredErr(childID)
+	}
+	if snap.Native {
+		return protocol.SettingsResult{}, &connectapi.ControllerError{
+			Code:    protocol.ErrInvalidArgs,
+			Message: "native subagents have no settings of their own; change their parent",
+		}
+	}
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil {
+		return protocol.SettingsResult{}, &connectapi.ControllerError{
+			Code:    protocol.ErrInvalidArgs,
+			Message: "set at least one of executors, secrets, notify",
+		}
+	}
+
+	var (
+		normNotify   string
+		storedNotify string
+	)
+	if change.Notify != nil {
+		norm, ok := protocol.NormalizeNotify(*change.Notify)
+		if !ok {
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrInvalidArgs,
+				Message: fmt.Sprintf("notify %q is not one of %q, %q", *change.Notify, protocol.NotifyAll, protocol.NotifyResult),
+			}
+		}
+		normNotify = norm
+		if norm == protocol.NotifyResult {
+			storedNotify = protocol.NotifyResult
+		}
+	}
+
+	var ownSecrets []string
+	if change.Secrets != nil {
+		ownSecrets = append([]string{}, (*change.Secrets)...)
+		for _, pattern := range ownSecrets {
+			if err := secrets.ValidPattern(pattern); err != nil {
+				return protocol.SettingsResult{}, &connectapi.ControllerError{
+					Code:    protocol.ErrInvalidArgs,
+					Message: err.Error(),
+				}
+			}
+		}
+		if len(ownSecrets) > 0 {
+			if snap.OwnerUserID == "" {
+				return protocol.SettingsResult{}, &connectapi.ControllerError{
+					Code:    protocol.ErrInvalidArgs,
+					Message: "secrets require an owned agent",
+				}
+			}
+			if snap.Kind == protocol.KindClaude && snap.WorkspaceTools != protocol.WorkspaceToolsRafiki {
+				return protocol.SettingsResult{}, &connectapi.ControllerError{
+					Code:    protocol.ErrInvalidArgs,
+					Message: secretSetNativeRefusal,
+				}
+			}
+			parent, _ := childstore.ParentLabel(snap.Labels)
+			if err := c.checkSecretLiterals(ctx, parent, ownSecrets, snap.OwnerUserID); err != nil {
+				return protocol.SettingsResult{}, err
+			}
+		}
+	}
+
+	var newExecutors []string
+	var rows []executors.Executor
+	if change.Executors != nil {
+		var named []string
+		for _, entry := range *change.Executors {
+			if entry = strings.TrimSpace(entry); entry != "" {
+				named = append(named, entry)
+			}
+		}
+		if len(named) == 0 {
+			return protocol.SettingsResult{}, setRefusal("an executor set cannot be empty; name at least one executor or all")
+		}
+		if c.execPool != nil {
+			rows = c.spawnerCandidateRows(executorOwner{UserID: snap.OwnerUserID})
+		} else {
+			rows = c.offlineEnrolledRows(executorOwner{UserID: snap.OwnerUserID})
+		}
+		rows = dropChildOwnedSandboxes(rows)
+		if slices.Contains(named, childstore.ExecutorSetAll) {
+			if len(named) != 1 {
+				return protocol.SettingsResult{}, setRefusal(`"all" cannot be combined with other names`)
+			}
+			newExecutors = []string{childstore.ExecutorSetAll}
+		} else {
+			newExecutors = make([]string, 0, len(named))
+			for _, entry := range named {
+				hit, ok := matchExecutorRef(entry, rows)
+				if !ok {
+					return protocol.SettingsResult{}, setRefusal("executor %q is not one of your executors; yours: %s", entry, executorDisplayNames(rows))
+				}
+				if !slices.Contains(newExecutors, hit.ID) {
+					newExecutors = append(newExecutors, hit.ID)
+				}
+			}
+		}
+		if !(len(newExecutors) == 1 && newExecutors[0] == childstore.ExecutorSetAll) {
+			if home := c.persistedHome(childID); home != "" {
+				if hit, ok := matchExecutorRef(home, rows); ok && !slices.Contains(newExecutors, hit.ID) {
+					return protocol.SettingsResult{}, setRefusal("%s is this agent's home executor and must stay in its set; include it", c.binderDisplayName(hit.ID))
+				}
+			}
+		}
+	}
+
+	var legacyIDs []string
+	var legacyOK bool
+	if change.Executors != nil && snap.ExecutorSet == nil && snap.ExecutorSelector != "" {
+		legacyIDs, legacyOK = (&legacyMaterializer{c: c}).ids(snap)
+	}
+
+	var (
+		beforeSet    []string
+		beforeSecret []string
+	)
+	err := c.st.Update(childID, func(s *childstore.Session) {
+		beforeSet = slices.Clone(s.ExecutorSet)
+		if beforeSet == nil {
+			switch {
+			case snap.ExecutorSelector != "" && legacyOK:
+				beforeSet = slices.Clone(legacyIDs)
+			case snap.ExecutorSelector != "":
+				beforeSet = []string{}
+			default:
+				beforeSet = []string{childstore.ExecutorSetAll}
+			}
+		}
+		beforeSecret = slices.Clone(s.SecretSet)
+		if change.Executors != nil {
+			s.ExecutorSet = slices.Clone(newExecutors)
+			s.ExecutorSelector = ""
+		}
+		if change.Secrets != nil {
+			s.SecretSet = slices.Clone(ownSecrets)
+		}
+		if change.Notify != nil {
+			s.NotifyPolicy = storedNotify
+		}
+	})
+	if errors.Is(err, childstore.ErrNotFound) {
+		return protocol.SettingsResult{}, notRegisteredErr(childID)
+	}
+	if err != nil {
+		return protocol.SettingsResult{}, fmt.Errorf("set settings: %w", err)
+	}
+
+	if change.Executors != nil {
+		c.persistExecutorSets([]string{childID})
+	}
+	if change.Secrets != nil || change.Notify != nil {
+		if err := c.writeRecord(childID); err != nil {
+			slog.Error("settings: persist", "childId", childID, "error", err)
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrInternal,
+				Message: "settings applied but could not be persisted; they will be lost on a daemon restart: " + err.Error(),
+			}
+		}
+	}
+
+	if noticeRecipient(snap) {
+		if change.Executors != nil && !sameStringSet(beforeSet, newExecutors) {
+			added := c.displayNames(onlyIn(newExecutors, beforeSet))
+			removed := c.displayNames(onlyIn(beforeSet, newExecutors))
+			var now []string
+			if len(newExecutors) == 1 && newExecutors[0] == childstore.ExecutorSetAll {
+				now = []string{childstore.ExecutorSetAll}
+			} else {
+				now = c.displayNames(newExecutors)
+			}
+			c.sendSteer(childID, executorSetChangedNotice(added, removed, now))
+		}
+		if change.Secrets != nil && !sameStringSet(beforeSecret, ownSecrets) {
+			c.sendSteer(childID, secretSetChangedNotice(ownSecrets))
+		}
+	}
+
+	var result protocol.SettingsResult
+	if change.Executors != nil {
+		cp := slices.Clone(newExecutors)
+		result.Executors = &cp
+	}
+	if change.Secrets != nil {
+		cp := append([]string{}, ownSecrets...)
+		result.Secrets = &cp
+	}
+	if change.Notify != nil {
+		n := normNotify
+		result.Notify = &n
+	}
+	return result, nil
+}
+
+// executorSetChangedNotice tells an agent its executor set was replaced by an
+// operator. now, added and removed are display names; an all set is named all.
+func executorSetChangedNotice(added, removed, now []string) string {
+	return fmt.Sprintf("EXECUTOR SET CHANGED: your executor set is now %s. Added: %s. Removed: %s. With more than one executor, every workspace tool call must pass executor: \"<name>\".",
+		strings.Join(now, ", "), listOrNone(added), listOrNone(removed))
+}
+
+// secretSetChangedNotice tells an agent its secret patterns changed. It names
+// patterns only, never a value.
+func secretSetChangedNotice(patterns []string) string {
+	return fmt.Sprintf("SECRET SET CHANGED: your secret patterns are now: %s. A secret already handed to a running background job stays in that job's environment.", listOrNone(patterns))
+}
+
+// listOrNone joins names with a comma, or answers "none" when there are none.
+func listOrNone(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
+}
+
+// onlyIn returns the entries of a missing from b, in a's order.
+func onlyIn(a, b []string) []string {
+	var out []string
+	for _, item := range a {
+		if !slices.Contains(b, item) {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// sameStringSet reports whether a and b hold the same entries, ignoring order
+// but not multiplicity.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	sa, sb := slices.Clone(a), slices.Clone(b)
+	slices.Sort(sa)
+	slices.Sort(sb)
+	return slices.Equal(sa, sb)
 }

@@ -1,0 +1,491 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/users"
+
+	"github.com/multigres/testkit/assert"
+)
+
+const settingsOtherOwner = "u_settings_other"
+
+// settingsStoredLineage answers a lineage read from the live child store,
+// including each row's stored SecretSet, the way the production lineage source
+// reads the child table. A secret chain test needs the own set to change after
+// the settings write without rebuilding the fixture.
+type settingsStoredLineage struct{ c *Controller }
+
+func (l settingsStoredLineage) Lineage(_ context.Context, childID string) ([]childstore.LineageRow, error) {
+	if childID == "" {
+		return nil, nil
+	}
+	var rows []childstore.LineageRow
+	add := func(snap childstore.Snapshot) {
+		rows = append(rows, childstore.LineageRow{
+			Member: childstore.LineageMember{
+				ChildID:   snap.ChildID,
+				SessionID: snap.SessionID,
+				SecretSet: snap.SecretSet,
+			},
+			Labels: snap.Labels,
+		})
+	}
+	if snap, ok := l.c.st.Get(childID); ok {
+		add(snap)
+	}
+	for _, snap := range l.c.st.Descendants(childID) {
+		add(snap)
+	}
+	return rows, nil
+}
+
+// settingsExecutorFixture is an install fixture with exec-A/exec-B/exec-C of
+// the fixture owner and one child holding childSet. The child is built through
+// seedSetChild, the production spawn resolver's stored set.
+func settingsExecutorFixture(t *testing.T, childSet []string) (*installFixture, *steerLog, *setRecordStore) {
+	t.Helper()
+	f := newInstallFixture(t)
+	log := attachSteerLog(f.ctrl)
+	store := &setRecordStore{}
+	f.ctrl.setWriter = store
+	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
+	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
+	seedSetExecutor(f, "exec-C", "gamma", installTestOwner)
+	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, childSet)
+	return f, log, store
+}
+
+func settingsSnapshot(t *testing.T, c *Controller, childID string) childstore.Snapshot {
+	t.Helper()
+	snap, ok := c.st.Get(childID)
+	assert.NewAborting(t).True(ok, "child %s not found", childID)
+	return snap
+}
+
+func settingsControllerError(t *testing.T, err error) *connectapi.ControllerError {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ck.Error(err, "expected an error, got nil")
+	ce, ok := err.(*connectapi.ControllerError)
+	ck.True(ok, "expected *connectapi.ControllerError, got %T: %v", err, err)
+	return ce
+}
+
+func TestSetChildSettingsAtomicOnInvalidField(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, log, _ := settingsExecutorFixture(t, []string{"exec-A"})
+
+	newExecs := []string{"exec-B"}
+	badNotify := "sometimes"
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{
+		Executors: &newExecs,
+		Notify:    &badNotify,
+	})
+	msg := wantInvalidArgs(t, err)
+	ck.Eq(`notify "sometimes" is not one of "all", "result"`, msg, "notify refusal")
+
+	snap := settingsSnapshot(t, f.ctrl, "c_kid")
+	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "a valid executor edit must not be stored when notify is invalid")
+	ck.Eq("", snap.NotifyPolicy, "the invalid notify must not be stored")
+	ck.Empty(log.of("c_kid"), "nothing changed, so no notice may be sent")
+}
+
+func TestSetChildSettingsRequiresAField(t *testing.T) {
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", nil)
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{})
+	msg := wantInvalidArgs(t, err)
+	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify", msg, "empty change refusal")
+}
+
+func TestSetChildSettingsRefusesDroppingHomeExecutor(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, log, _ := settingsExecutorFixture(t, []string{"exec-A", "exec-B"})
+	_, err := f.ctrl.st.SetLabels("c_kid", map[string]string{homeExecutorLabel: "exec-A"}, nil)
+	ck.Require().NoError(err, "seed home executor")
+
+	newExecs := []string{"exec-B"}
+	_, err = f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &newExecs})
+	msg := wantInvalidArgs(t, err)
+	ck.Eq("executor set: alpha is this agent's home executor and must stay in its set; include it", msg, "home refusal")
+
+	snap := settingsSnapshot(t, f.ctrl, "c_kid")
+	ck.EqDeep([]string{"exec-A", "exec-B"}, snap.ExecutorSet, "the stored set must be unchanged")
+	ck.Empty(log.of("c_kid"), "a refused edit sends no notice")
+}
+
+func TestSetChildSettingsRefusesEmptyExecutorSet(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, log, _ := settingsExecutorFixture(t, []string{"exec-A"})
+
+	for name, refs := range map[string][]string{
+		"empty":  {},
+		"blanks": {" ", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sub := assert.NewAborting(t)
+			_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+			msg := wantInvalidArgs(t, err)
+			sub.Eq("executor set: an executor set cannot be empty; name at least one executor or all", msg, "empty refusal")
+			snap := settingsSnapshot(t, f.ctrl, "c_kid")
+			sub.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "the stored set must be unchanged")
+		})
+	}
+	ck.Empty(log.of("c_kid"), "refused edits send no notice")
+}
+
+func TestSetChildSettingsRefusesAllWithOtherNames(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, _, _ := settingsExecutorFixture(t, []string{"exec-A"})
+
+	refs := []string{"all", "exec-A"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	msg := wantInvalidArgs(t, err)
+	ck.Eq(`executor set: "all" cannot be combined with other names`, msg, "all combined refusal")
+	snap := settingsSnapshot(t, f.ctrl, "c_kid")
+	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "the stored set must be unchanged")
+}
+
+func TestSetChildSettingsRefusesAnExecutorOutsideTheOwnersRows(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, _, _ := settingsExecutorFixture(t, []string{"exec-A"})
+	seedSetExecutor(f, "exec-F", "foreign", settingsOtherOwner)
+
+	refs := []string{"foreign"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	msg := wantInvalidArgs(t, err)
+	ck.StrContains(msg, `executor "foreign" is not one of your executors`, "outside row refusal")
+	snap := settingsSnapshot(t, f.ctrl, "c_kid")
+	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "the stored set must be unchanged")
+}
+
+func TestSetChildSettingsExecutorsReplaceAndClearLegacySelector(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
+	seedLegacyChild(t, f, "c_kid", "role=w")
+
+	refs := []string{"exec-A"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	ck.Require().NoError(err, "set executors")
+
+	snap := settingsSnapshot(t, f.ctrl, "c_kid")
+	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "a legacy selector child gets an explicit set")
+	ck.Eq("", snap.ExecutorSelector, "the legacy selector must be cleared")
+}
+
+func TestSetChildSettingsCombinedExecutorEditSendsOneNotice(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, log, store := settingsExecutorFixture(t, []string{"exec-A", "exec-B"})
+
+	refs := []string{"exec-B", "exec-C"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	ck.Require().NoError(err, "set executors")
+	waitPersists(t, f.ctrl)
+
+	ck.EqDeep([]string{"exec-B", "exec-C"}, settingsSnapshot(t, f.ctrl, "c_kid").ExecutorSet, "stored set")
+	want := executorSetChangedNotice([]string{"gamma"}, []string{"alpha"}, []string{"beta", "gamma"})
+	ck.EqDeep([]string{want}, log.of("c_kid"), "one notice naming both the added and removed executor")
+	stored, ok := store.stored("c_kid")
+	ck.True(ok, "the set must be persisted")
+	ck.EqDeep([]string{"exec-B", "exec-C"}, stored, "persisted set")
+}
+
+func TestSetChildSettingsExecutorsPersist(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, _, store := settingsExecutorFixture(t, []string{"exec-A"})
+
+	refs := []string{"exec-B", "exec-C"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	ck.Require().NoError(err, "set executors")
+	waitPersists(t, f.ctrl)
+
+	stored, ok := store.stored("c_kid")
+	ck.True(ok, "the child's row must be written")
+	ck.EqDeep([]string{"exec-B", "exec-C"}, stored, "the stored executor_set column reflects the edit")
+}
+
+func TestSetChildSettingsAllChildNarrowsReach(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, log, _ := settingsExecutorFixture(t, []string{childstore.ExecutorSetAll})
+
+	refs := []string{"exec-A"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	ck.Require().NoError(err, "set executors")
+
+	all, ids, selector := f.ctrl.executorSetSpec("c_kid")
+	ck.False(all, "the child must not address every executor after the edit")
+	ck.Eq("", selector, "no selector")
+	ck.EqDeep([]string{"exec-A"}, ids, "the reach is now the named executor only")
+	ck.Len(log.of("c_kid"), 1, "the narrowing is announced once")
+}
+
+func TestSetChildSettingsSecretTypoRefused(t *testing.T) {
+	t.Run("without a database", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		c := secretTestController(nil)
+		insertSecretChild(c, "c_kid", "", "c_kid", nil)
+		ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+
+		literal := []string{"github"}
+		_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &literal})
+		msg := wantInvalidArgs(t, err)
+		ck.Eq("secrets need a database", msg, "a literal with no store is refused")
+		ck.True(settingsSnapshot(t, c, "c_kid").SecretSet == nil, "nothing is stored on refusal")
+	})
+
+	t.Run("unknown literal against live definitions", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		st, owner := secretTestStore(t)
+		putSecretDefinition(t, st, owner, "github")
+		c := secretTestController(st)
+		insertSecretChild(c, "c_kid", "", "c_kid", nil)
+		ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = owner }))
+
+		typo := []string{"gihtub"}
+		_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &typo})
+		msg := wantInvalidArgs(t, err)
+		ck.StrContains(msg, `unknown secret "gihtub"`, "typo refusal")
+		ck.True(settingsSnapshot(t, c, "c_kid").SecretSet == nil, "the typo must not be stored")
+
+		known := []string{"github"}
+		res, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &known})
+		ck.Require().NoError(err, "a live literal is accepted")
+		ck.Require().NotNil(res.Secrets, "result echoes the secrets")
+		ck.EqDeep(known, *res.Secrets, "result secrets")
+		ck.EqDeep(known, settingsSnapshot(t, c, "c_kid").SecretSet, "stored secret set")
+	})
+}
+
+func TestSetChildSettingsSecretsStillNarrowedByAncestors(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_parent", "", "c_parent", []string{"github"})
+	insertSecretChild(c, "c_child", "c_parent", "c_parent", []string{"github"})
+	ck.Require().NoError(c.st.Update("c_child", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+	c.lineage = settingsStoredLineage{c: c}
+
+	all := []string{"all"}
+	_, err := c.SetChildSettings(context.Background(), "c_child", protocol.SettingsChange{Secrets: &all})
+	ck.Require().NoError(err, "widen the child's own set")
+
+	owner, chain, err := c.secretChain(context.Background(), "c_child")
+	ck.Require().NoError(err, "secret chain")
+	ck.Eq("u_settings", owner, "chain owner")
+	ck.Require().Len(chain, 2, "own set then the parent's")
+	ck.EqDeep([]string{"all"}, chain[0], "the child's widened own set")
+	ck.EqDeep([]string{"github"}, chain[1], "the parent's narrowing")
+	ck.False(secrets.ChainAllows(chain, "npm"), "a name the parent does not hold stays refused")
+	ck.True(secrets.ChainAllows(chain, "github"), "a name the parent holds is allowed")
+}
+
+func TestSetChildSettingsSecretsRefusedForNativeClaudeAndOwnerless(t *testing.T) {
+	ctx := context.Background()
+	secretSet := []string{"all"}
+
+	t.Run("ownerless", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl := newTestController(t)
+		res, err := ctrl.Spawn(ctx, spawnNotifyReq(t, "", ""), users.Identity{})
+		ck.Require().NoError(err, "spawn ownerless claude child")
+		ck.Eq("", settingsSnapshot(t, ctrl, res.ChildID).OwnerUserID, "the fixture child must be ownerless")
+
+		_, err = ctrl.SetChildSettings(ctx, res.ChildID, protocol.SettingsChange{Secrets: &secretSet})
+		msg := wantInvalidArgs(t, err)
+		ck.Eq("secrets require an owned agent", msg, "ownerless refusal")
+	})
+
+	t.Run("native claude", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl := newTestController(t)
+		res, err := ctrl.Spawn(ctx, spawnNotifyReq(t, "", ""), users.Identity{UserID: "u_owner"})
+		ck.Require().NoError(err, "spawn owned claude child")
+		snap := settingsSnapshot(t, ctrl, res.ChildID)
+		ck.Eq(protocol.KindClaude, snap.Kind, "fixture kind")
+		ck.NotEq(protocol.WorkspaceToolsRafiki, snap.WorkspaceTools, "fixture child must be in native mode")
+
+		_, err = ctrl.SetChildSettings(ctx, res.ChildID, protocol.SettingsChange{Secrets: &secretSet})
+		msg := wantInvalidArgs(t, err)
+		ck.Eq(secretSetNativeRefusal, msg, "native claude refusal")
+	})
+}
+
+func TestSetChildSettingsSecretsApplyToNextChainRead(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", []string{"github"})
+	ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+	c.lineage = settingsStoredLineage{c: c}
+
+	all := []string{"all"}
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &all})
+	ck.Require().NoError(err, "set secrets")
+
+	owner, chain, err := c.secretChain(context.Background(), "c_kid")
+	ck.Require().NoError(err, "the next chain read")
+	ck.Eq("u_settings", owner, "chain owner")
+	ck.Require().Len(chain, 1, "own set only")
+	ck.EqDeep([]string{"all"}, chain[0], "the chain read sees the new own set with no restart")
+}
+
+func TestSetChildSettingsPresentEmptySecretsClears(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", []string{"github"})
+	ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+	c.lineage = settingsStoredLineage{c: c}
+
+	notify := protocol.NotifyAll
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Notify: &notify})
+	ck.Require().NoError(err, "absent secrets change")
+	ck.EqDeep([]string{"github"}, settingsSnapshot(t, c, "c_kid").SecretSet, "absent secrets must leave the stored set")
+
+	empty := []string{}
+	res, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &empty})
+	ck.Require().NoError(err, "present-empty secrets clears")
+	ck.Require().NotNil(res.Secrets, "result echoes the cleared set")
+	ck.Len(*res.Secrets, 0, "result secrets are empty")
+	snap := settingsSnapshot(t, c, "c_kid")
+	ck.True(snap.SecretSet != nil, "the stored set must be non-nil empty, not absent")
+	ck.Len(snap.SecretSet, 0, "the stored set is cleared")
+}
+
+func TestSetChildSettingsNotifyGatesTurnEnd(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, clk, cap := settleFixture(t)
+
+	quiet := protocol.NotifyResult
+	res, err := c.SetChildSettings(context.Background(), "c_w1", protocol.SettingsChange{Notify: &quiet})
+	ck.Require().NoError(err, "set notify result")
+	ck.Require().NotNil(res.Notify, "result echoes notify")
+	ck.Eq(protocol.NotifyResult, *res.Notify, "result notify")
+	ck.Eq(protocol.NotifyResult, settingsSnapshot(t, c, "c_w1").NotifyPolicy, "stored notify")
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+	ck.Empty(coordBatches(cap), "a quiet child's clean turn-end settle must be dropped")
+
+	all := protocol.NotifyAll
+	res, err = c.SetChildSettings(context.Background(), "c_w1", protocol.SettingsChange{Notify: &all})
+	ck.Require().NoError(err, "set notify all")
+	ck.Eq(protocol.NotifyAll, *res.Notify, "result notify is normalized")
+	ck.Eq("", settingsSnapshot(t, c, "c_w1").NotifyPolicy, "all is stored as the empty default")
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+	ck.Len(coordBatches(cap), 1, "clearing the quiet policy delivers the turn-end settle")
+}
+
+func TestSetChildSettingsNotifyInvalid(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, _ := settleFixture(t)
+
+	bad := "none"
+	_, err := c.SetChildSettings(context.Background(), "c_w1", protocol.SettingsChange{Notify: &bad})
+	msg := wantInvalidArgs(t, err)
+	ck.Eq(`notify "none" is not one of "all", "result"`, msg, "invalid notify refusal")
+	ck.Eq("", settingsSnapshot(t, c, "c_w1").NotifyPolicy, "the stored notify is unchanged")
+}
+
+func TestSetChildSettingsExitedChildSendsNoNotice(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	log := attachSteerLog(f.ctrl)
+	store := &setRecordStore{}
+	f.ctrl.setWriter = store
+	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
+	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
+	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusExited, []string{"exec-A"})
+
+	refs := []string{"exec-B"}
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Executors: &refs})
+	ck.Require().NoError(err, "edit an exited child")
+	waitPersists(t, f.ctrl)
+
+	ck.EqDeep([]string{"exec-B"}, settingsSnapshot(t, f.ctrl, "c_kid").ExecutorSet, "the edit lands on the row")
+	ck.Empty(log.of("c_kid"), "an exited child is sent no notice")
+	stored, ok := store.stored("c_kid")
+	ck.True(ok, "the exited child's set is persisted for resume")
+	ck.EqDeep([]string{"exec-B"}, stored, "persisted set")
+}
+
+func TestSetChildSettingsNativeRefused(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, _, _ := settingsExecutorFixture(t, []string{"exec-A"})
+	thread := seedNativeThread(t, f, "c_kid", "t1")
+
+	notify := protocol.NotifyResult
+	_, err := f.ctrl.SetChildSettings(context.Background(), thread, protocol.SettingsChange{Notify: &notify})
+	msg := wantInvalidArgs(t, err)
+	ck.Eq("native subagents have no settings of their own; change their parent", msg, "native refusal")
+	ck.Eq("", settingsSnapshot(t, f.ctrl, thread).NotifyPolicy, "nothing is stored")
+}
+
+func TestSetChildSettingsUnknownChildNotFound(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+
+	notify := protocol.NotifyResult
+	_, err := c.SetChildSettings(context.Background(), "c_missing", protocol.SettingsChange{Notify: &notify})
+	ce := settingsControllerError(t, err)
+	ck.Eq(protocol.ErrNotFound, ce.Code, "unknown child code")
+	ck.Eq("agent c_missing is not registered", ce.Message, "unknown child message")
+}
+
+func TestSetChildSettingsPersistFailureIsReported(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", nil)
+	c.children = &failingChildStore{}
+
+	notify := protocol.NotifyResult
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Notify: &notify})
+	ce := settingsControllerError(t, err)
+	ck.Eq(protocol.ErrInternal, ce.Code, "persist failure code")
+	ck.StrContains(ce.Message, "could not be persisted", "persist failure names the loss on restart")
+	ck.StrContains(ce.Message, "child store upsert failed", "persist failure carries the cause")
+	ck.Eq(protocol.NotifyResult, settingsSnapshot(t, c, "c_kid").NotifyPolicy, "the in-memory setting is applied")
+}
+
+func TestSetChildSettingsNoticeNeverCarriesAValue(t *testing.T) {
+	t.Run("patterns only", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		c := secretTestController(nil)
+		insertSecretChild(c, "c_kid", "", "c_kid", nil)
+		ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+		log := attachSteerLog(c)
+
+		all := []string{"all"}
+		_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &all})
+		ck.Require().NoError(err, "set secrets")
+		ck.EqDeep([]string{secretSetChangedNotice(all)}, log.of("c_kid"), "the notice names the patterns")
+	})
+
+	t.Run("definition value never reaches the notice", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		f := newSecretResolveFixture(t, nil)
+		log := attachSteerLog(f.c)
+		f.putSealedSecret(t, "github", "GitHub token",
+			[]secrets.Field{{Key: "token", Env: "GH_TOKEN", Scrub: true}},
+			map[string]string{"token": "ghp_secret_value"})
+
+		patterns := []string{"github"}
+		_, err := f.c.SetChildSettings(context.Background(), "c_child", protocol.SettingsChange{Secrets: &patterns})
+		ck.Require().NoError(err, "set secrets")
+		got := log.of("c_child")
+		ck.Require().Len(got, 1, "one secret notice")
+		ck.Eq(secretSetChangedNotice(patterns), got[0], "the notice names the pattern")
+		ck.StrContains(got[0], "github", "the notice names the pattern")
+		ck.False(strings.Contains(got[0], "ghp_secret_value"), "the notice must not carry a secret value")
+	})
+}
