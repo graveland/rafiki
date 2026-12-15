@@ -915,5 +915,6 @@ still checks and stops the current launch. For a tracked recovery runner,
 success requires exact executor reaping and settlement releases the hold.
 Explicit Resume can attempt a fresh session on the pinned executor without
 waiting for remote stop proof; the old session stays fenced and the stored
-hand-over goes first. If recovery Close already committed but local cleanup is
-pending, Kill returns `child_exited` without contacting the executor.
+hand-over goes first. The fresh attempt gets a new hand-over delivery window.
+If recovery Close already committed but local cleanup is pending, Kill returns
+`child_exited` without contacting the executor.

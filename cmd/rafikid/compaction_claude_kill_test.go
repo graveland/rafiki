@@ -474,6 +474,80 @@ func TestCompactionClaudeKillSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestCompactionClaudePermanentUnknownFreshResumeAfterExpiredUnwitnessedCut(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := seedCloseRecovery(t)
+	c := f.ctrl
+	clk := driveKillRecoveryOnClock(c)
+	t.Cleanup(c.sched.Stop)
+	c.captureStore = capture.NewCaptureStore(f.pool)
+	c.convs = c.captureStore.ConvStore()
+	c.inboxStore = inboxdb.New(f.pool)
+	c.inbox = c.newInboxQueue(c.inboxStore)
+	producer := newCaptureHarness(t).c
+	producer.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle})
+	mux, _ := captureMounted(t, producer, c.captureStore, nil, nil)
+	a.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), id, "", "retiring request", true, captureOld)))
+	var head string
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT head_id::text FROM conversations.conversation WHERE external_ref=$1`, id).Scan(&head))
+	a.NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.Labels["rafiki/executor"] = u1ExecutorID
+		s.Labels["owner"] = f.owner
+		s.Labels[claudeCutHeadLabel] = head
+		s.ExecutorSet = []string{u1ExecutorID}
+	}))
+	snap, _ := c.st.Get(id)
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$2,executor_set=$3 WHERE child_id=$1`, id, snap.Labels, snap.ExecutorSet)
+	a.NoError(err)
+	op, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{NewSessionID: ptrClaudeSession(captureNew)})
+	a.NoError(err)
+	_, err = c.Kill(t.Context(), id, 0, 0)
+	var refusal *connectapi.ControllerError
+	a.True(errors.As(err, &refusal), fmt.Sprint(err))
+	a.Eq(protocol.ErrExitedStopUnconfirmed, refusal.Code)
+	clk.Advance(compactionWindow + time.Second)
+	before, err := c.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseDelivering, before.Phase, "UNKNOWN must leave the unwitnessed cut held")
+	a.Empty(before.BoundaryNodeID)
+	heldID, held := c.compactionHeld(id)
+	a.True(held)
+	a.Eq(op.ID, heldID)
+
+	// Reconnect with empty launch inventory. The replacement is silent until
+	// stdin, so it can receive the first hand-over before announcing init.
+	dir, admin := wireHostedModelPeer(t, c, f.owner, `#!/bin/sh
+while read -r line; do printf '%s\n' "$line" > input.tmp && mv input.tmp input; done
+`)
+	t.Cleanup(func() {
+		c.sched.Stop()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := c.ShutdownAllChildren(ctx, time.Second, time.Second); err != nil {
+			t.Logf("hosted replacement shutdown: %v", err)
+		}
+	})
+	a.NoError(c.st.Update(id, func(s *childstore.Session) { s.Cwd = dir }))
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET cwd=$2 WHERE child_id=$1`, id, dir)
+	a.NoError(err)
+	_, err = c.Resume(t.Context(), id, "")
+	a.NoError(err)
+	a.Eq(int32(1), admin.launches.Load())
+	a.Eq(int32(0), admin.reaps.Load())
+	clk.Advance(time.Second)
+	after, err := c.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseDelivering, after.Phase, after.Error)
+	state, err := c.claudeHandoverState(t.Context(), op)
+	a.NoError(err)
+	a.Eq("pending", state, "stdin write is not a durable witness")
+	input := filepath.Join(dir, "input")
+	waitForVaultLifecycle(t, "fresh hand-over on hosted stdin", func() bool { return hostedFileExists(input) })
+	body, err := os.ReadFile(input)
+	a.NoError(err)
+	a.StrContains(string(body), "compaction "+op.ID+" from "+op.HandoverSource)
+}
+
 func TestCompactionClaudePermanentUnknownFreshResume(t *testing.T) {
 	testCompactionClaudePermanentUnknownFreshResume(t, false)
 }

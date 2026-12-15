@@ -129,6 +129,10 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	}
 	c.holdCompactionLocked(id, op.ID)
 	run := c.compactRuns[id]
+	// An unwitnessed cut can reuse its op ID and outlive its original window.
+	// Explicit Resume owns the claim and starts a fresh delivery attempt.
+	run.deadline = c.now().Add(compactionWindow)
+	run.attempts, run.next = 0, time.Time{}
 	cr := &claudeCompactionRun{strictCapture: true}
 	run.claude = cr
 	// The claim now belongs to explicit Resume, not the background driver.
