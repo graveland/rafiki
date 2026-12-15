@@ -130,6 +130,7 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"GetChild":     ownerGuarded,
 	"SetBudget":    ownerGuarded,
 	"SetRouting":   ownerGuarded,
+	"SetSettings":  ownerGuarded,
 	"Rename":       ownerGuarded,
 	"Resume":       ownerGuarded,
 	"SetLabels":    ownerGuarded,

@@ -299,6 +299,14 @@ func snapshotToSummary(snap childstore.Snapshot, contextWindow func(model string
 		maxCost := snap.MaxCost
 		cs.MaxCost = &maxCost
 	}
+	if snap.ExecutorSet != nil {
+		set := append([]string{}, snap.ExecutorSet...)
+		cs.ExecutorSet = &set
+	}
+	if len(snap.SecretSet) > 0 {
+		cs.SecretSet = append([]string{}, snap.SecretSet...)
+	}
+	cs.Notify = snap.NotifyPolicy
 	// MaxChildren is always set: 0 is a real cap meaning the child may not
 	// spawn, so an unset field would be indistinguishable from it.
 	maxChildren := snap.MaxChildren
@@ -615,6 +623,12 @@ func (l connectLifecycle) SetRouting(ctx context.Context, childID, delta string)
 		return l.c.SetChildRouting(ctx, id.ChildID, childID, delta)
 	}
 	return l.c.SetChildRoutingAsOperator(ctx, childID, delta)
+}
+
+// SetSettings is operator authority only: the policy gate admits only a user
+// credential or the socket's nil identity.
+func (l connectLifecycle) SetSettings(ctx context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error) {
+	return l.c.SetChildSettings(ctx, childID, change)
 }
 
 // connectModels adapts *Controller to connectapi.ModelLister. A distinct type

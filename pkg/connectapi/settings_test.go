@@ -1,0 +1,155 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package connectapi_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"connectrpc.com/connect"
+
+	"go.graveland.dev/rafiki/pkg/connectapi"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
+
+	"github.com/multigres/testkit/assert"
+)
+
+func settingsStringList(items ...string) *rafikiv1.StringList {
+	return &rafikiv1.StringList{Items: items}
+}
+
+func strp(s string) *string { return &s }
+
+func TestSetSettingsRequiresChildID(t *testing.T) {
+	f := &fakeLifecycle{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "", Notify: strp("result"),
+	}))
+	assert.NewAborting(t).Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+	if f.settingsCalls != 0 || f.settingsChildID != "" {
+		t.Fatalf("an empty child_id reached the lifecycle %d time(s), childID=%q", f.settingsCalls, f.settingsChildID)
+	}
+}
+
+func TestSetSettingsRequiresAField(t *testing.T) {
+	f := &fakeLifecycle{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_target",
+	}))
+	assert.NewAborting(t).Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+	if f.settingsCalls != 0 {
+		t.Fatalf("a request with no field reached the lifecycle %d time(s)", f.settingsCalls)
+	}
+}
+
+func TestSetSettingsSecretsPresentEmptyIsNotAbsent(t *testing.T) {
+	f := &fakeLifecycle{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_target", Secrets: settingsStringList(),
+	}))
+	assert.NewAborting(t).NoError(err, "SetSettings")
+	if f.settingsChange.Secrets == nil {
+		t.Fatal("present-empty secrets must reach the lifecycle as a non-nil empty slice")
+	}
+	if len(*f.settingsChange.Secrets) != 0 {
+		t.Fatalf("secrets = %v, want empty", *f.settingsChange.Secrets)
+	}
+	if f.settingsChange.Executors != nil {
+		t.Fatalf("absent executors must stay nil, got %v", *f.settingsChange.Executors)
+	}
+	if f.settingsChange.Notify != nil {
+		t.Fatalf("absent notify must stay nil, got %q", *f.settingsChange.Notify)
+	}
+}
+
+func TestSetSettingsAbsentFieldsStayNil(t *testing.T) {
+	f := &fakeLifecycle{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_target", Notify: strp("result"),
+	}))
+	assert.NewAborting(t).NoError(err, "SetSettings")
+	if f.settingsChange.Executors != nil {
+		t.Fatalf("absent executors must stay nil, got %v", *f.settingsChange.Executors)
+	}
+	if f.settingsChange.Secrets != nil {
+		t.Fatalf("absent secrets must stay nil, got %v", *f.settingsChange.Secrets)
+	}
+	if f.settingsChange.Notify == nil || *f.settingsChange.Notify != "result" {
+		t.Fatalf("notify = %v, want result", f.settingsChange.Notify)
+	}
+}
+
+func TestSetSettingsResponseEchoesOnlyCarriedFields(t *testing.T) {
+	executors := []string{"e1"}
+	notify := "result"
+	f := &fakeLifecycle{settingsResult: protocol.SettingsResult{
+		Executors: &executors,
+		Notify:    &notify,
+	}}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	resp, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId:   "c_target",
+		Executors: settingsStringList("requested"),
+		Notify:    strp("all"),
+	}))
+	c := assert.NewAborting(t)
+	c.NoError(err, "SetSettings")
+	c.Eq("c_target", resp.Msg.GetChildId(), "child_id")
+	c.NotNil(resp.Msg.Executors, "executors echo")
+	c.EqDeep([]string{"e1"}, resp.Msg.GetExecutors().GetItems(), "executors echo must hold the stored ids")
+	c.Nil(resp.Msg.Secrets, "secrets was not carried, so it must not be echoed")
+	c.NotNil(resp.Msg.Notify, "notify echo")
+	c.Eq("result", resp.Msg.GetNotify(), "notify echo must hold the stored value")
+}
+
+func TestSetSettingsOwnerGuardRefusesBeforeTheLifecycle(t *testing.T) {
+	f := &fakeLifecycle{}
+	guard := &fakeOwnerGuard{owned: map[string]bool{}, convs: map[string]bool{}}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+	s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard { return guard })
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_foreign", Notify: strp("result"),
+	}))
+	assert.NewAborting(t).Eq(connect.CodePermissionDenied, connect.CodeOf(err), "code")
+	if f.settingsCalls != 0 || f.settingsChildID != "" {
+		t.Fatalf("a refused SetSettings reached the lifecycle %d time(s), childID=%q", f.settingsCalls, f.settingsChildID)
+	}
+}
+
+func TestSetSettingsWithoutLifecycleFailsClosed(t *testing.T) {
+	s := connectapi.NewServer(nil)
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_x", Notify: strp("result"),
+	}))
+	assert.NewAborting(t).Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
+}
+
+func TestSetSettingsErrorBecomesInternal(t *testing.T) {
+	f := &fakeLifecycle{settingsErr: errors.New("boom")}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_x", Notify: strp("result"),
+	}))
+	assert.NewAborting(t).Eq(connect.CodeInternal, connect.CodeOf(err), "code")
+}

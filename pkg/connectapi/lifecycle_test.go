@@ -44,6 +44,12 @@ type fakeLifecycle struct {
 	routingDelta   string
 	routingResult  string
 	routingErr     error
+
+	settingsChildID string
+	settingsChange  protocol.SettingsChange
+	settingsResult  protocol.SettingsResult
+	settingsCalls   int
+	settingsErr     error
 }
 
 func (f *fakeLifecycle) Spawn(_ context.Context, p connectapi.SpawnParams) (connectapi.SpawnResult, error) {
@@ -86,6 +92,13 @@ func (f *fakeLifecycle) SetRouting(_ context.Context, childID, delta string) (st
 	f.routingChildID = childID
 	f.routingDelta = delta
 	return f.routingResult, f.routingErr
+}
+
+func (f *fakeLifecycle) SetSettings(_ context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error) {
+	f.settingsChildID = childID
+	f.settingsChange = change
+	f.settingsCalls++
+	return f.settingsResult, f.settingsErr
 }
 
 func TestSpawnPassesFieldsThrough(t *testing.T) {

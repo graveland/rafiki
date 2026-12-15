@@ -712,6 +712,9 @@ class ChildSummary:
     in_subtree: Optional[bool] = None
     workspace_tools: str = ""
     max_children: Optional[int] = None
+    executor_set: Optional[StringList] = None
+    secret_set: list[str] = dataclasses.field(default_factory=list)
+    notify: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -773,6 +776,12 @@ class ChildSummary:
             out["workspaceTools"] = self.workspace_tools
         if self.max_children is not None:
             out["maxChildren"] = self.max_children
+        if self.executor_set is not None:
+            out["executorSet"] = self.executor_set.to_dict()
+        if self.secret_set:
+            out["secretSet"] = [x for x in self.secret_set]
+        if self.notify != "":
+            out["notify"] = self.notify
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -864,6 +873,15 @@ class ChildSummary:
         _v = _d.get("maxChildren")
         if _v is not None:
             obj.max_children = _int_in(_v)
+        _v = _d.get("executorSet")
+        if _v is not None:
+            obj.executor_set = StringList.from_dict(_v)
+        _v = _d.get("secretSet")
+        if _v is not None:
+            obj.secret_set = [x for x in _v]
+        _v = _d.get("notify")
+        if _v is not None:
+            obj.notify = _v
         return obj
 
 @dataclasses.dataclass
@@ -1551,6 +1569,76 @@ class SetBudgetResponse:
         _v = _d.get("maxChildren")
         if _v is not None:
             obj.max_children = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class SetSettingsRequest:
+    child_id: str = ""
+    executors: Optional[StringList] = None
+    secrets: Optional[StringList] = None
+    notify: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.child_id != "":
+            out["childId"] = self.child_id
+        if self.executors is not None:
+            out["executors"] = self.executors.to_dict()
+        if self.secrets is not None:
+            out["secrets"] = self.secrets.to_dict()
+        if self.notify is not None:
+            out["notify"] = self.notify
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetSettingsRequest":
+        obj = cls()
+        _v = _d.get("childId")
+        if _v is not None:
+            obj.child_id = _v
+        _v = _d.get("executors")
+        if _v is not None:
+            obj.executors = StringList.from_dict(_v)
+        _v = _d.get("secrets")
+        if _v is not None:
+            obj.secrets = StringList.from_dict(_v)
+        _v = _d.get("notify")
+        if _v is not None:
+            obj.notify = _v
+        return obj
+
+@dataclasses.dataclass
+class SetSettingsResponse:
+    child_id: str = ""
+    executors: Optional[StringList] = None
+    secrets: Optional[StringList] = None
+    notify: Optional[str] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.child_id != "":
+            out["childId"] = self.child_id
+        if self.executors is not None:
+            out["executors"] = self.executors.to_dict()
+        if self.secrets is not None:
+            out["secrets"] = self.secrets.to_dict()
+        if self.notify is not None:
+            out["notify"] = self.notify
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetSettingsResponse":
+        obj = cls()
+        _v = _d.get("childId")
+        if _v is not None:
+            obj.child_id = _v
+        _v = _d.get("executors")
+        if _v is not None:
+            obj.executors = StringList.from_dict(_v)
+        _v = _d.get("secrets")
+        if _v is not None:
+            obj.secrets = StringList.from_dict(_v)
+        _v = _d.get("notify")
+        if _v is not None:
+            obj.notify = _v
         return obj
 
 @dataclasses.dataclass

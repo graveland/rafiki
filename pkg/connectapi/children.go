@@ -93,6 +93,11 @@ func toProtoChild(c protocol.ChildSummary, elog eventlog.Store, ctx context.Cont
 	// absence: set only by a child caller's owner-scope list, nil everywhere
 	// else (an operator has no position in the tree for it to describe).
 	out.InSubtree = c.InSubtree
+	if c.ExecutorSet != nil {
+		out.ExecutorSet = &rafikiv1.StringList{Items: append([]string{}, (*c.ExecutorSet)...)}
+	}
+	out.SecretSet = c.SecretSet
+	out.Notify = c.Notify
 	if elog != nil && ctx != nil {
 		if latest, err := elog.Latest(ctx, c.ChildID); err == nil {
 			out.LatestOrdinal = &latest
@@ -232,6 +237,10 @@ type ChildLifecycle interface {
 	// per-child credential it is bounded to the caller's subtree and may set
 	// only prefer/sort/quant — never only= (see SetRoutingRequest).
 	SetRouting(ctx context.Context, childID, delta string) (string, error)
+	// SetSettings applies a partial settings change to childID with OPERATOR
+	// authority only: it replaces the executor set, secret set and/or notify
+	// policy. A child credential never reaches it.
+	SetSettings(ctx context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error)
 }
 
 // SpawnResult is what a successful spawn reports: the new child's id, plus

@@ -578,6 +578,25 @@ type BudgetChange struct {
 	MaxChildren *int
 }
 
+// SettingsChange is a partial update to a child's executor set, secret set
+// and notify policy. A nil field is left as stored. Executors holds
+// machine labels or ids, or the single entry "all". A non-nil empty Secrets
+// is the empty set (none). Notify is "", "all" or "result".
+type SettingsChange struct {
+	Executors *[]string
+	Secrets   *[]string
+	Notify    *string
+}
+
+// SettingsResult echoes what SettingsChange stored, field for field: a nil
+// field was not part of the change. Executors holds ids or "all"; Notify is
+// the normalized "all" or "result".
+type SettingsResult struct {
+	Executors *[]string
+	Secrets   *[]string
+	Notify    *string
+}
+
 // NormalizeNotify resolves a spawn's notify value: "" and "all" are NotifyAll,
 // NotifyResult is itself, and any other value reports ok=false. This is the one
 // place the empty string is read as "all".
@@ -711,6 +730,13 @@ type ChildSummary struct {
 	// model switch — re-declares the mode it reads here rather than leaving the
 	// field empty for the daemon to decide again.
 	WorkspaceTools string `json:"workspaceTools,omitempty"`
+	// ExecutorSet is the child's stored executor set: ids, or the single entry
+	// "all". Nil for a legacy selector row.
+	ExecutorSet *[]string `json:"executorSet,omitempty"`
+	// SecretSet is the child's stored secret patterns.
+	SecretSet []string `json:"secretSet,omitempty"`
+	// Notify is the child's stored notify policy: "" or "result".
+	Notify string `json:"notify,omitempty"`
 }
 
 // SpawnResponseData is the data payload of a Spawn/Resume answer (§6.3).

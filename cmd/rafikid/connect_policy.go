@@ -152,6 +152,8 @@ var controlPolicyTable = map[string]controlPolicy{
 	// routes it to SetChildBudget (direct parentage, bounded by the caller's
 	// own remaining grant) — the agent_set_budget tool's rule.
 	"SetBudget": policyChildScoped,
+	// Operator only: a child must never widen or rewrite another agent's executor or secret set.
+	"SetSettings": policyUserOnly,
 
 	// Task scopes are bound to the caller's owner.
 	"AddTasks":         policyUserOnly,

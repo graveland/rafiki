@@ -1050,6 +1050,16 @@ pub struct ChildSummary {
     /// it, and 0 is a real value meaning the child may not spawn.
     #[prost(int32, optional, tag = "31")]
     pub max_children: ::core::option::Option<i32>,
+    /// executor_set is the child's stored executor set: ids, or the literal
+    /// "all"; absent for a legacy selector row.
+    #[prost(message, optional, tag = "32")]
+    pub executor_set: ::core::option::Option<StringList>,
+    /// secret_set is the child's stored secret patterns.
+    #[prost(string, repeated, tag = "33")]
+    pub secret_set: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// notify is the child's stored notify policy: "" or "result".
+    #[prost(string, tag = "34")]
+    pub notify: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1460,6 +1470,39 @@ pub struct SetBudgetResponse {
     pub max_cost: ::core::option::Option<f64>,
     #[prost(int32, optional, tag = "3")]
     pub max_children: ::core::option::Option<i32>,
+}
+/// SetSettingsRequest replaces a child's executor set, secret set and/or
+/// notify policy with OPERATOR authority only (a child credential is
+/// refused: a child must never widen or rewrite another agent's sets).
+/// Every field is optional: absent means unchanged. executors names
+/// machine labels or ids, or the single entry "all"; present-empty is not
+/// allowed for executors. secrets are patterns; present-empty means none.
+/// notify is "" or "all" (the default) or "result". At least one field must
+/// be present. The write is atomic across the present fields.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetSettingsRequest {
+    #[prost(string, tag = "1")]
+    pub child_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub executors: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "3")]
+    pub secrets: ::core::option::Option<StringList>,
+    #[prost(string, optional, tag = "4")]
+    pub notify: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// SetSettingsResponse echoes only the fields the request carried, holding
+/// the value now stored: executors as ids (or \["all"\]), secrets as
+/// patterns, notify as "all" or "result".
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetSettingsResponse {
+    #[prost(string, tag = "1")]
+    pub child_id: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "2")]
+    pub executors: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "3")]
+    pub secrets: ::core::option::Option<StringList>,
+    #[prost(string, optional, tag = "4")]
+    pub notify: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).

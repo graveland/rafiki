@@ -64,6 +64,8 @@ const (
 	ControlNotifyProcedure = "/rafiki.v1.Control/Notify"
 	// ControlSetRoutingProcedure is the fully-qualified name of the Control's SetRouting RPC.
 	ControlSetRoutingProcedure = "/rafiki.v1.Control/SetRouting"
+	// ControlSetSettingsProcedure is the fully-qualified name of the Control's SetSettings RPC.
+	ControlSetSettingsProcedure = "/rafiki.v1.Control/SetSettings"
 	// ControlListTasksProcedure is the fully-qualified name of the Control's ListTasks RPC.
 	ControlListTasksProcedure = "/rafiki.v1.Control/ListTasks"
 	// ControlAddTasksProcedure is the fully-qualified name of the Control's AddTasks RPC.
@@ -377,6 +379,7 @@ type ControlClient interface {
 	Rename(context.Context, *connect.Request[v1.RenameRequest]) (*connect.Response[v1.RenameResponse], error)
 	Notify(context.Context, *connect.Request[v1.NotifyRequest]) (*connect.Response[v1.NotifyResponse], error)
 	SetRouting(context.Context, *connect.Request[v1.SetRoutingRequest]) (*connect.Response[v1.SetRoutingResponse], error)
+	SetSettings(context.Context, *connect.Request[v1.SetSettingsRequest]) (*connect.Response[v1.SetSettingsResponse], error)
 	ListTasks(context.Context, *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error)
 	AddTasks(context.Context, *connect.Request[v1.AddTasksRequest]) (*connect.Response[v1.AddTasksResponse], error)
 	UpdateTasks(context.Context, *connect.Request[v1.UpdateTasksRequest]) (*connect.Response[v1.UpdateTasksResponse], error)
@@ -675,6 +678,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlSetRoutingProcedure,
 			connect.WithSchema(controlMethods.ByName("SetRouting")),
+			connect.WithClientOptions(opts...),
+		),
+		setSettings: connect.NewClient[v1.SetSettingsRequest, v1.SetSettingsResponse](
+			httpClient,
+			baseURL+ControlSetSettingsProcedure,
+			connect.WithSchema(controlMethods.ByName("SetSettings")),
 			connect.WithClientOptions(opts...),
 		),
 		listTasks: connect.NewClient[v1.ListTasksRequest, v1.ListTasksResponse](
@@ -1492,6 +1501,7 @@ type controlClient struct {
 	rename                   *connect.Client[v1.RenameRequest, v1.RenameResponse]
 	notify                   *connect.Client[v1.NotifyRequest, v1.NotifyResponse]
 	setRouting               *connect.Client[v1.SetRoutingRequest, v1.SetRoutingResponse]
+	setSettings              *connect.Client[v1.SetSettingsRequest, v1.SetSettingsResponse]
 	listTasks                *connect.Client[v1.ListTasksRequest, v1.ListTasksResponse]
 	addTasks                 *connect.Client[v1.AddTasksRequest, v1.AddTasksResponse]
 	updateTasks              *connect.Client[v1.UpdateTasksRequest, v1.UpdateTasksResponse]
@@ -1685,6 +1695,11 @@ func (c *controlClient) Notify(ctx context.Context, req *connect.Request[v1.Noti
 // SetRouting calls rafiki.v1.Control.SetRouting.
 func (c *controlClient) SetRouting(ctx context.Context, req *connect.Request[v1.SetRoutingRequest]) (*connect.Response[v1.SetRoutingResponse], error) {
 	return c.setRouting.CallUnary(ctx, req)
+}
+
+// SetSettings calls rafiki.v1.Control.SetSettings.
+func (c *controlClient) SetSettings(ctx context.Context, req *connect.Request[v1.SetSettingsRequest]) (*connect.Response[v1.SetSettingsResponse], error) {
+	return c.setSettings.CallUnary(ctx, req)
 }
 
 // ListTasks calls rafiki.v1.Control.ListTasks.
@@ -2366,6 +2381,7 @@ type ControlHandler interface {
 	Rename(context.Context, *connect.Request[v1.RenameRequest]) (*connect.Response[v1.RenameResponse], error)
 	Notify(context.Context, *connect.Request[v1.NotifyRequest]) (*connect.Response[v1.NotifyResponse], error)
 	SetRouting(context.Context, *connect.Request[v1.SetRoutingRequest]) (*connect.Response[v1.SetRoutingResponse], error)
+	SetSettings(context.Context, *connect.Request[v1.SetSettingsRequest]) (*connect.Response[v1.SetSettingsResponse], error)
 	ListTasks(context.Context, *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error)
 	AddTasks(context.Context, *connect.Request[v1.AddTasksRequest]) (*connect.Response[v1.AddTasksResponse], error)
 	UpdateTasks(context.Context, *connect.Request[v1.UpdateTasksRequest]) (*connect.Response[v1.UpdateTasksResponse], error)
@@ -2660,6 +2676,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlSetRoutingProcedure,
 		svc.SetRouting,
 		connect.WithSchema(controlMethods.ByName("SetRouting")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlSetSettingsHandler := connect.NewUnaryHandler(
+		ControlSetSettingsProcedure,
+		svc.SetSettings,
+		connect.WithSchema(controlMethods.ByName("SetSettings")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlListTasksHandler := connect.NewUnaryHandler(
@@ -3486,6 +3508,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlNotifyHandler.ServeHTTP(w, r)
 		case ControlSetRoutingProcedure:
 			controlSetRoutingHandler.ServeHTTP(w, r)
+		case ControlSetSettingsProcedure:
+			controlSetSettingsHandler.ServeHTTP(w, r)
 		case ControlListTasksProcedure:
 			controlListTasksHandler.ServeHTTP(w, r)
 		case ControlAddTasksProcedure:
@@ -3807,6 +3831,10 @@ func (UnimplementedControlHandler) Notify(context.Context, *connect.Request[v1.N
 
 func (UnimplementedControlHandler) SetRouting(context.Context, *connect.Request[v1.SetRoutingRequest]) (*connect.Response[v1.SetRoutingResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetRouting is not implemented"))
+}
+
+func (UnimplementedControlHandler) SetSettings(context.Context, *connect.Request[v1.SetSettingsRequest]) (*connect.Response[v1.SetSettingsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetSettings is not implemented"))
 }
 
 func (UnimplementedControlHandler) ListTasks(context.Context, *connect.Request[v1.ListTasksRequest]) (*connect.Response[v1.ListTasksResponse], error) {

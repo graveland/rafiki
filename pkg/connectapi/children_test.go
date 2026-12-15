@@ -525,3 +525,33 @@ func (s readScopeChildScope) AuthorizeSend(target string, _ inbox.Mode, _ []prot
 }
 
 func (readScopeChildScope) AgentMessage(text string) (string, error) { return text, nil }
+
+func TestToProtoChildCarriesSettingsFields(t *testing.T) {
+	c := assert.NewAborting(t)
+	empty := []string{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLister(&fakeLister{all: []protocol.ChildSummary{
+		{ChildID: "c_legacy", SecretSet: []string{"all"}, Notify: "result"},
+		{ChildID: "c_empty", ExecutorSet: &empty},
+	}})
+
+	resp, err := s.ListChildren(context.Background(),
+		connect.NewRequest(&rafikiv1.ListChildrenRequest{}))
+	c.Require().NoError(err, "ListChildren")
+	c.Require().Len(resp.Msg.GetChildren(), 2, "children")
+	byID := map[string]*rafikiv1.ChildSummary{}
+	for _, row := range resp.Msg.GetChildren() {
+		byID[row.GetChildId()] = row
+	}
+
+	legacy := byID["c_legacy"]
+	c.Require().NotNil(legacy, "c_legacy row")
+	c.Nil(legacy.ExecutorSet, "a nil ExecutorSet must leave the proto field absent")
+	c.EqDeep([]string{"all"}, legacy.GetSecretSet(), "SecretSet")
+	c.Eq("result", legacy.GetNotify(), "Notify")
+
+	emptyRow := byID["c_empty"]
+	c.Require().NotNil(emptyRow, "c_empty row")
+	c.Require().NotNil(emptyRow.ExecutorSet, "an empty non-nil ExecutorSet must be a present message")
+	c.Len(emptyRow.GetExecutorSet().GetItems(), 0, "ExecutorSet items")
+}

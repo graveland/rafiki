@@ -381,6 +381,13 @@ message ChildSummary {
   // max_children is the child's live-descendant cap. The daemon always sets
   // it, and 0 is a real value meaning the child may not spawn.
   optional int32 max_children = 31;
+  // executor_set is the child's stored executor set: ids, or the literal
+  // "all"; absent for a legacy selector row.
+  optional StringList executor_set = 32;
+  // secret_set is the child's stored secret patterns.
+  repeated string secret_set = 33;
+  // notify is the child's stored notify policy: "" or "result".
+  string notify = 34;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -728,6 +735,30 @@ message SetBudgetResponse {
   // that field, and hold the value now stored.
   optional double max_cost = 2;
   optional int32 max_children = 3;
+}
+
+// SetSettingsRequest replaces a child's executor set, secret set and/or
+// notify policy with OPERATOR authority only (a child credential is
+// refused: a child must never widen or rewrite another agent's sets).
+// Every field is optional: absent means unchanged. executors names
+// machine labels or ids, or the single entry "all"; present-empty is not
+// allowed for executors. secrets are patterns; present-empty means none.
+// notify is "" or "all" (the default) or "result". At least one field must
+// be present. The write is atomic across the present fields.
+message SetSettingsRequest {
+  string child_id = 1;
+  optional StringList executors = 2;
+  optional StringList secrets = 3;
+  optional string notify = 4;
+}
+// SetSettingsResponse echoes only the fields the request carried, holding
+// the value now stored: executors as ids (or ["all"]), secrets as
+// patterns, notify as "all" or "result".
+message SetSettingsResponse {
+  string child_id = 1;
+  optional StringList executors = 2;
+  optional StringList secrets = 3;
+  optional string notify = 4;
 }
 
 // RenameRequest renames a live child and every conversation linked to it
@@ -1706,6 +1737,7 @@ service Control {
   rpc Rename(RenameRequest) returns (RenameResponse);
   rpc Notify(NotifyRequest) returns (NotifyResponse);
   rpc SetRouting(SetRoutingRequest) returns (SetRoutingResponse);
+  rpc SetSettings(SetSettingsRequest) returns (SetSettingsResponse);
   rpc ListTasks(ListTasksRequest) returns (ListTasksResponse);
   rpc AddTasks(AddTasksRequest) returns (AddTasksResponse);
   rpc UpdateTasks(UpdateTasksRequest) returns (UpdateTasksResponse);
