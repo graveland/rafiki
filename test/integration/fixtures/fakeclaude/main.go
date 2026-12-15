@@ -278,6 +278,9 @@ readFrames:
 			continue
 		}
 		text := contentText(in.Message.Content)
+		if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" {
+			record(map[string]any{"event": "stdin", "pid": os.Getpid(), "text": text})
+		}
 		if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" && strings.TrimSpace(text) == "/clear" {
 			f.drain()
 			// A fixture can withhold the trusted reset/init pair without

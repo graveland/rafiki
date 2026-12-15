@@ -94,8 +94,14 @@ func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake
 		}
 		if s.metadata != nil {
 			ready, cut, gen := s.metadata, s.cut, s.generation
+			wait := captureMetadataWait
+			if s.handover.Text != "" {
+				// Quiet replacements emit init only after receiving stdin.
+				// Give exact init adoption time for its two bounded CAS attempts.
+				wait = claudeMetadataWait
+			}
 			f.mu.Unlock()
-			timer := time.NewTimer(captureMetadataWait)
+			timer := time.NewTimer(wait)
 			defer timer.Stop()
 			select {
 			case <-ready:

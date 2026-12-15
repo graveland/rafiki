@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+//go:build claude_compaction_candidate
+
+package integration_test
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	"github.com/multigres/testkit/assert"
+	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+)
+
+func TestCompactionClaudeFaultLateInitFirstStdinLostAdoption(t *testing.T) {
+	requireCutFaults(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	files := t.TempDir()
+	adopt, witness := filepath.Join(files, "adopt"), filepath.Join(files, "witness")
+	f := newManagedCutFixture(t, ctx, up, "C313_LATE_ADOPT="+adopt, "C313_WITNESS_BLOCK="+witness)
+	id := f.spawn("quiet replacement pins")
+	first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "retiring session")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	ck.NoError(os.WriteFile(witness, nil, 0600))
+	const text = "one quiet replacement hand-over"
+	f.compact(first.Pid, text)
+	waitRecoveryFile(t, f, adopt+".lost")
+	waitRecoveryFile(t, f, adopt+".bound")
+	replacement := waitFakeEvent(t, f.events, "quiet replacement init", func(e fakeEvent) bool { return e.Event == "init" && e.Pid != first.Pid })
+	seen := false
+	for _, e := range fakeEvents(t, f.events) {
+		if e.Event == "stdin" && e.Pid == replacement.Pid && strings.Contains(e.Text, text) {
+			seen = true
+		}
+		if e.Event == "init" && e.Pid == replacement.Pid {
+			ck.True(seen, "replacement must read stdin before init")
+			break
+		}
+	}
+	up.expectRequest(t, 1)
+	ck.Eq(1, strings.Count(up.body(1), text))
+	waitRecoveryFile(t, f, witness+".seen")
+	// The exact witness is unavailable to the driver for longer than the old
+	// resend interval. The replacement is idle; a timed resend would be read.
+	select {
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	case <-time.After(11 * time.Second):
+	}
+	ck.NoError(os.Remove(witness))
+	f.awaitPhase(id, "done")
+	f.awaitIdle(id)
+	count := 0
+	for _, e := range fakeEvents(t, f.events) {
+		if e.Event == "stdin" && e.Pid == replacement.Pid && strings.Contains(e.Text, text) {
+			count++
+		}
+	}
+	ck.Eq(1, count, "no second stdin write to one replacement")
+	var state, boundary string
+	var rows int
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*),min(i.state),min(o.boundary_node_id) FROM conversations.child_compaction o JOIN conversations.agent_inbox i ON i.child_id=o.child_id WHERE o.child_id=$1 AND i.source='handover'`, id).Scan(&rows, &state, &boundary))
+	ck.Eq(1, rows)
+	ck.Eq("consumed", state)
+	ck.NotEq("", boundary)
+	f.send(id, "operator after the cut")
+	up.expectRequest(t, 2)
+	ck.StrContains(up.body(2), "operator after the cut")
+}
+
+func waitRecoveryFile(t *testing.T, f *managedCutFixture, path string) {
+	t.Helper()
+	cutEventually(t, f.ctx, filepath.Base(path), func() bool { _, err := os.Stat(path); return err == nil }, f.d.stderr)
+}
+
+func TestCompactionClaudeFaultKillWitnessUnknownThenProof(t *testing.T) {
+	requireCutFaults(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	gate := up.gate(1)
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	block := filepath.Join(t.TempDir(), "done")
+	ck.NoError(os.WriteFile(block, nil, 0600))
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_DONE_BLOCK="+block)
+	id := f.spawn("pin for delayed exact stop")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "original context")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	var old string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&old))
+	const text = "retain this witnessed cut after UNKNOWN"
+	f.compact(first.Pid, text)
+	newLaunch := waitFakeEvent(t, f.events, "replacement launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	up.expectRequest(t, 1)
+	release()
+	var replacement string
+	cutEventually(t, ctx, "durable witnessed request and adopted UUID", func() bool {
+		err := f.pool.QueryRow(ctx, `SELECT c.session_id FROM conversations.child c JOIN conversations.conversation k ON k.external_ref=c.child_id JOIN conversations.conversation_turn t ON t.conversation_id=k.id JOIN conversations.conversation_message m ON m.id=t.request_head_id WHERE c.child_id=$1 AND t.status='complete' AND strpos(m.content::text,$2)>0`, id, text).Scan(&replacement)
+		return err == nil && replacement != "" && replacement != old
+	}, f.d.stderr)
+	ck.NoError(f.executorProc.Kill())
+	f.stopExecutor()
+	cutEventually(t, ctx, "pinned Admin disconnected", func() bool {
+		rows, err := f.client.ListExecutors(ctx, authorize(f.token, connect.NewRequest(&pb.ListExecutorsRequest{Kind: "claude"})))
+		return err == nil && !slices.ContainsFunc(rows.Msg.GetRows(), func(row *pb.ExecutorRow) bool { return row.GetId() == f.executor && row.GetConnected() })
+	}, f.d.stderr)
+	// First Kill has no connected Admin to query. Let the witness CAS
+	// through only when Kill claims the cut (the fault-overlay seam).
+	_, err := f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	ck.Error(err)
+	ck.StrContains(err.Error(), "not confirmed")
+	var phase, session, boundary, inboxState string
+	read := func() error {
+		return f.pool.QueryRow(ctx, `SELECT o.phase,c.session_id,o.boundary_node_id,i.state FROM conversations.child c JOIN conversations.child_compaction o USING(child_id) JOIN conversations.agent_inbox i ON i.id=o.id WHERE c.child_id=$1`, id).Scan(&phase, &session, &boundary, &inboxState)
+	}
+	ck.NoError(read())
+	beforePhase, beforeState := phase, inboxState
+	ck.NotEq("", boundary)
+	f.startExecutor()
+	cutEventually(t, ctx, "exact terminal proof settles witnessed inbox", func() bool {
+		return read() == nil && (inboxState == "consumed" || session == old)
+	}, f.d.stderr)
+	ck.Eq(replacement, session, "terminal proof must not restore the retired UUID")
+	ck.Eq("done", phase)
+	ck.Eq("done", beforePhase)
+	ck.Eq("pending", beforeState)
+	cutEventually(t, ctx, "Resume after killed driver releases the lifecycle claim", func() bool {
+		_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+		if err != nil && strings.Contains(err.Error(), "lifecycle operation already in progress") {
+			return false
+		}
+		ck.NoError(err, "%s", f.d.stderr.tail(6000))
+		return true
+	}, f.d.stderr)
+	resumed := waitFakeEvent(t, f.events, "resume witnessed session", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != newLaunch.Pid })
+	ck.Eq(replacement, argvValue(resumed.Argv, "--resume"))
+}
+
+func TestCompactionClaudeFaultNonAdoptableInitDeadline(t *testing.T) {
+	requireCutFaults(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	marker := filepath.Join(t.TempDir(), "nonadoptable")
+	f := newManagedCutFixture(t, ctx, up, "C313_DENY_ADOPTION="+marker)
+	f.stopExecutor()
+	f.executorEnv = append(f.executorEnv, "FAKE_CLAUDE_EARLY_INIT=1")
+	f.startExecutor()
+	id := f.spawn("pin for bounded adoption")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "old context")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "init is not adoptable")
+	waitRecoveryFile(t, f, marker)
+	f.awaitPhase(id, "failed")
+	var reason string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT error FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&reason))
+	ck.StrContains(reason, "not durably witnessed")
+	_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	f.awaitIdle(id)
+	f.send(id, "hold released")
+	up.expectRequest(t, 1)
+	ck.StrContains(up.body(1), "hold released")
+}
+
+func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
+	requireCutFaults(t)
+	for _, tc := range []struct{ phase, fault string }{
+		{"delivering", "scoped-read"}, {"done", "scoped-read"}, {"done", "seed"},
+	} {
+		t.Run(tc.phase+"/"+tc.fault, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+			defer cancel()
+			up := newCaptureUpstream(t)
+			files := t.TempDir()
+			block := filepath.Join(files, "block")
+			mark := filepath.Join(files, "fault")
+			ck.NoError(os.WriteFile(block, nil, 0600))
+			knob := "C31_TEST_DONE_BLOCK"
+			if tc.phase == "done" {
+				knob = "C313_CONSUME_BLOCK"
+			}
+			f := newManagedCutFixture(t, ctx, up, knob+"="+block)
+			id := f.spawn("pin survives degraded boot")
+			first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
+			f.send(id, "old context")
+			up.expectRequest(t, 0)
+			f.awaitIdle(id)
+			const text = "boot reconciles the durable cut"
+			f.compact(first.Pid, text)
+			replacement := waitFakeEvent(t, f.events, "replacement launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+			up.expectRequest(t, 1)
+			var op, adopted string
+			cutEventually(t, ctx, "durable witness", func() bool {
+				return f.pool.QueryRow(ctx, `SELECT o.id,o.new_session_id FROM conversations.child_compaction o JOIN conversations.conversation k ON k.external_ref=o.child_id JOIN conversations.conversation_turn t ON t.conversation_id=k.id JOIN conversations.conversation_message m ON m.id=t.request_head_id WHERE o.child_id=$1 AND t.status='complete' AND strpos(m.content::text,$2)>0`, id, text).Scan(&op, &adopted) == nil && adopted != ""
+			}, f.d.stderr)
+			f.awaitPhase(id, tc.phase)
+			ck.NoError(f.d.proc.Process.Kill())
+			_ = f.d.proc.Wait()
+			ck.NoError(f.executorProc.Kill())
+			f.stopExecutor()
+			ck.NoError(os.Remove(block))
+			args := []string{knob + "="}
+			if tc.fault == "seed" {
+				args = append(args, "C313_SEED_FAIL="+mark)
+			} else if tc.phase == "done" {
+				args = append(args, "C31_TEST_BOOT_GET_OP="+op, "C31_TEST_BOOT_GET_MARK="+mark)
+			} else {
+				args = append(args, "C313_BOOT_OPEN_ID="+id, "C313_BOOT_OPEN_MARK="+mark)
+			}
+			f.d = restartDaemon(t, f.d, f.daemonID, args...)
+			f.client = f.d.control(t)
+			if tc.fault == "seed" {
+				waitRecoveryFile(t, f, mark)
+			} else {
+				waitRecoveryFile(t, f, mark+".2")
+			}
+			f.startExecutor()
+			if tc.phase == "done" {
+				// An otherwise valid boot observation cannot install a hold after the
+				// row has changed daemon. Change only this fixture's durable owner.
+				_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET daemon_id=$2 WHERE child_id=$1`, id, "foreign-"+f.daemonID)
+				ck.NoError(err)
+				_, err = f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+				ck.Error(err)
+				ck.StrContains(err.Error(), "cannot verify current owned Claude launch binding")
+				var state string
+				ck.NoError(f.pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE id=$1`, op).Scan(&state))
+				ck.Eq("pending", state)
+				_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET daemon_id=$2 WHERE child_id=$1`, id, f.daemonID)
+				ck.NoError(err)
+				_, err = f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+				ck.Error(err)
+				ck.StrContains(err.Error(), "compact") // delegated to the claimed driver; no blind generic Resume
+			}
+			resumed := waitFakeEvent(t, f.events, "witnessed session recovered after degraded boot", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != replacement.Pid })
+			ck.Eq(adopted, argvValue(resumed.Argv, "--resume"))
+			f.awaitPhase(id, "done")
+			f.awaitIdle(id)
+			var state string
+			ck.NoError(f.pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE id=$1`, op).Scan(&state))
+			ck.Eq("consumed", state)
+			f.send(id, "operator after boot reconciliation")
+			up.expectRequest(t, 2)
+			ck.StrContains(up.body(2), "operator after boot reconciliation")
+		})
+	}
+}

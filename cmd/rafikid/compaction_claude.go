@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/child"
@@ -22,6 +23,8 @@ import (
 const claudeCompactionAvailable = false
 
 const claudeCompactionDrain = 30 * time.Second
+const claudeAdoptionAttempt = 3 * time.Second
+const claudeMetadataWait = 2*claudeAdoptionAttempt + time.Second
 
 type claudeCompactionRun struct {
 	strictCapture bool // explicit fresh Resume: previous session may survive
@@ -31,6 +34,8 @@ type claudeCompactionRun struct {
 	retiring        *child.Child
 	deferredExit    func() // guarded by compactMu
 	replacement     *child.Child
+	handoverAttempt *child.Child // claimed writer; an ambiguous Send still counts
+	adoption        sync.Mutex   // serializes the callback and driver's exact adoption retry
 	retiredProven   bool
 	retiringBinding claudeLaunchBinding
 	pins            pins.Launch
@@ -375,6 +380,10 @@ func (c *Controller) driveClaudeCompaction(op compactops.Op, run *compactionRun)
 // stopped before its intent. Never use that predecessor proof for the current
 // launch. In the UNKNOWN case keep intake sealed for explicit fresh Resume.
 func (c *Controller) abandonClaudeCut(ctx context.Context, op compactops.Op, cr *claudeCompactionRun) bool {
+	// A proven boundary is irreversible, irrespective of the current phase.
+	if op.BoundaryNodeID != "" {
+		return false
+	}
 	if cr == nil || cr.cut == nil {
 		return true
 	}
@@ -512,9 +521,20 @@ func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopE
 				}
 			}
 			if err := c.stopClaudeExactClaimed(cleanup, snap, nil); err != nil {
+				// Keep done and the association while retrying this exact
+				// launch. Never send this through generic cancellation.
 				c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
-				reason := "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume"
-				_, err := c.compactions.Advance(cleanup, op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason})
+				if !c.now().Before(run.deadline) {
+					// Exhausted proof window: retain the committed boundary and
+					// sealed association for the explicit fresh-Resume path.
+					write, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+					defer stop()
+					reason := "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume"
+					if _, writeErr := c.compactions.Advance(write, op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason}); writeErr != nil {
+						return errors.Join(err, writeErr)
+					}
+					c.releaseCompaction(id)
+				}
 				return err
 			}
 			if cr != nil && cr.cut != nil {
@@ -526,6 +546,11 @@ func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopE
 			}
 			return c.consumeClaudeHandover(cleanup, op, snap)
 		}
+	}
+	if op.BoundaryNodeID != "" {
+		// A witnessed cut that could not be verified in the branch above
+		// is not a pre-witness cancellation. Keep its association and fence.
+		return errors.New("cannot reconcile witnessed Claude Kill")
 	}
 	if cr != nil && (stopErr != nil || !c.abandonClaudeCut(cleanup, op, cr)) {
 		c.sealPendingCaptureCut(cr.cut)
@@ -710,6 +735,10 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 		c.scheduleCompaction(id, op.ID, time.Second)
 		return
 	}
+	if !c.now().Before(run.deadline) {
+		c.failClaudeCompaction(op, run, "Claude hand-over was not durably witnessed")
+		return
+	}
 	if err := c.ensureClaudeHandoverRow(ctx, op, spec.Text); err != nil {
 		c.retryCompaction(id, op.ID, run)
 		return
@@ -717,23 +746,13 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 	c.compactMu.Lock()
 	run.handoverRow = op.ID
 	c.compactMu.Unlock()
-	if run.dispatched >= 3 || !c.now().Before(run.deadline) {
-		if !c.now().Before(run.deadline) {
-			c.failClaudeCompaction(op, run, "Claude hand-over was not durably witnessed")
-			return
-		}
-	} else if ch.Status() == protocol.StatusIdle && !c.now().Before(run.next) {
+	if cr.handoverAttempt != ch && ch.Status() == protocol.StatusIdle {
 		// Quiet Claude needs stdin to emit init. But if it has already
 		// announced its UUID, wait for the exact adoption before writing the
 		// first hand-over (a refused request can leave it in Claude's history).
-		if adopted == "" && server.ValidClaudeCaptureSession(ch.ClaudeInitSession()) {
-			c.retryCompaction(id, op.ID, run)
-			return
+		if adopted != "" || !server.ValidClaudeCaptureSession(ch.ClaudeInitSession()) {
+			_ = c.writeClaudeHandover(ctx, op, run, ch, spec.Text)
 		}
-		if err := c.writeClaudeHandover(ctx, op, run, ch, spec.Text); err == nil {
-			run.dispatched++
-		}
-		run.next = c.now().Add(10 * time.Second)
 	}
 	c.scheduleCompaction(id, op.ID, time.Second)
 }
@@ -812,34 +831,53 @@ func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID,
 	if !server.ValidClaudeCaptureSession(session) || launchID == "" {
 		return false
 	}
+	c.compactMu.Lock()
+	cr := run.claude
+	c.compactMu.Unlock()
+	if cr == nil || !cr.adoption.TryLock() {
+		return false // the other path owns the same adoption (including retry)
+	}
+	defer cr.adoption.Unlock()
+	for range 2 {
+		bound, err := c.tryAdoptClaudeCompactionInit(launch, launchID, session)
+		if err == nil {
+			return bound
+		}
+	}
+	c.kickCompaction(op.ChildID)
+	return false
+}
+
+func (c *Controller) tryAdoptClaudeCompactionInit(launch claudeCutLaunch, launchID, session string) (bool, error) {
+	op, run := launch.op, launch.run
 	validRun := func() bool { // under compactMu
 		return c.compactRuns[op.ChildID] == run && !run.killRequested && !run.leaseLost && run.claude != nil
 	}
 	c.compactMu.Lock()
 	if !validRun() {
 		c.compactMu.Unlock()
-		return false
+		return false, nil
 	}
 	ch, cut := run.claude.replacement, run.claude.cut
 	current, _ := c.cm.Get(op.ChildID)
 	if ch == nil || current != ch || cut == nil || session == cut.retired {
 		c.compactMu.Unlock()
-		return false
+		return false, nil
 	}
 	actual, _ := ch.ManagedLaunch()
 	if actual != launchID {
 		c.compactMu.Unlock()
-		return false
+		return false, nil
 	}
 	c.captureFlights.mu.Lock()
 	flight := c.captureFlights.flight(op.ChildID)
 	c.captureFlights.mu.Unlock()
 	if flight.cut == cut && flight.replacement == session && flight.closing == nil {
 		c.compactMu.Unlock()
-		return true // already committed and published locally
+		return true, nil // already committed and published locally
 	}
 	c.compactMu.Unlock()
-	ctx, cancel := context.WithTimeout(c.baseCtx, 3*time.Second)
+	ctx, cancel := context.WithTimeout(c.baseCtx, claudeAdoptionAttempt)
 	defer cancel()
 	// Lock the child first, in the same order as the phase CAS.
 	tag, err := c.pool.Exec(ctx, `WITH current_child AS MATERIALIZED (
@@ -851,22 +889,22 @@ func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID,
  AND new_session_id IN ('',$7) RETURNING child_id
  ) UPDATE conversations.child SET session_id=$7 WHERE child_id=(SELECT child_id FROM adopted)`,
 		op.ChildID, c.daemonID, childstore.DarajaLaunchLabel, launchID, claudeCutOpLabel, op.ID, session)
-	if err != nil || tag.RowsAffected() != 1 {
-		if err != nil {
-			c.kickCompaction(op.ChildID)
-		}
-		return false
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() != 1 {
+		return false, nil
 	}
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	current, _ = c.cm.Get(op.ChildID)
 	if !validRun() || current != ch || run.claude.replacement != ch || run.claude.cut != cut {
-		return false
+		return false, nil
 	}
 	_ = c.st.Update(op.ChildID, func(s *childstore.Session) { s.SessionID = session })
 	if c.bindCaptureReplacement(cut, session) {
 		c.scheduleCompaction(op.ChildID, op.ID, 0)
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }

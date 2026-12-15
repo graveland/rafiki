@@ -25,41 +25,62 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 		return false, result, nil
 	}
 	snap, ok := c.st.Get(id)
-	if !ok || snap.Kind != protocol.KindClaude || snap.Status != protocol.StatusExited || snap.Labels[claudeCutOpLabel] == "" {
+	if !ok || snap.Kind != protocol.KindClaude || snap.Native || snap.Status != protocol.StatusExited {
 		return false, result, nil
 	}
-	op, err := c.compactions.Get(ctx, snap.Labels[claudeCutOpLabel])
+	// Inventory seeding can fail before the current intent gets an op label
+	// (admitted/draining). Explicit Resume must find that op as well.
+	read, cancelRead := context.WithTimeout(ctx, 5*time.Second)
+	defer cancelRead()
+	label := snap.Labels[claudeCutOpLabel]
+	if label == "" {
+		op, open, err := c.compactions.Open(read, id)
+		if err != nil {
+			return true, result, errors.New("compact: cannot check operation state")
+		}
+		if open && op.Phase.Unfinished() {
+			return true, result, c.resumeClaudeDriver(read, snap, op)
+		}
+		return false, result, nil
+	}
+	op, err := c.compactions.Get(read, label)
 	if err != nil {
 		return true, result, err
 	}
 	if op.ChildID != id || op.ChildKind != protocol.KindClaude {
 		return true, result, errors.New("cannot verify Claude compaction association")
 	}
-	if op.Phase != compactops.PhaseFailed && op.Phase != compactops.PhaseCancelled {
-		c.captureFlights.mu.Lock()
-		sealed := c.captureFlights.flight(id).bootSealed()
-		c.captureFlights.mu.Unlock()
-		if sealed {
-			// Exited is the local boot placeholder, not evidence that a
-			// done op has no pending witness reconciliation.
-			rec := childstore.RecordFromSnapshot(snap)
-			rec.Status = string(protocol.StatusIdle)
-			_, drive, seal, err := c.claudeBootDecision(ctx, rec, ownedByMe)
-			if err != nil || drive || seal {
-				if err == nil {
-					err = compactBusy()
-				}
-				return true, result, err
-			}
-			if err := c.prepareOwnedClaudeCut(ctx, snap); err != nil {
-				return true, result, err
-			}
-			if snap.Labels[claudeCutStrictCaptureLabel] != "true" || !c.restoreClaudeBootCapture(ctx, rec) {
-				c.unsealClaudeBootFence(id)
-			}
+	if op.Phase.Unfinished() {
+		return true, result, c.resumeClaudeDriver(read, snap, op)
+	}
+	if op.Phase == compactops.PhaseDone {
+		// Exited is a local placeholder, not evidence that the hand-over was
+		// consumed. Explicit Resume may drive reconciliation, but only a verified
+		// exact stop permits reusing the witnessed session.
+		rec := childstore.RecordFromSnapshot(snap)
+		rec.Status = string(protocol.StatusIdle)
+		_, drive, seal, err := c.claudeBootPhase(read, rec, ownedByMe, op)
+		if err != nil {
+			return true, result, err
+		}
+		if drive {
+			return true, result, c.resumeClaudeDriver(read, snap, op)
+		}
+		if seal {
+			return true, result, compactBusy()
+		}
+		if err := c.checkDarajaBinding(read, snap); err != nil {
+			return true, result, err
+		}
+		if snap.Labels[claudeCutStrictCaptureLabel] != "true" || !c.restoreClaudeBootCapture(read, rec) {
+			c.unsealClaudeBootFence(id)
 		}
 		return false, result, nil
 	}
+	if op.Phase != compactops.PhaseFailed && op.Phase != compactops.PhaseCancelled {
+		return true, result, compactBusy()
+	}
+	cancelRead()
 	if err = c.prepareOwnedClaudeCut(ctx, snap); err != nil {
 		return true, result, err
 	}
@@ -160,6 +181,20 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	failed = false
 	c.kickCompaction(id)
 	return true, result, nil
+}
+
+// Resume holds the lifecycle claim. Installing a hold from an unverified
+// observation would let a foreign row disturb capture and inbox admission.
+func (c *Controller) resumeClaudeDriver(ctx context.Context, snap childstore.Snapshot, op compactops.Op) error {
+	if op.ChildID != snap.ChildID || op.ChildKind != protocol.KindClaude {
+		return errors.New("cannot verify Claude compaction association")
+	}
+	if err := c.checkDarajaBinding(ctx, snap); err != nil {
+		return err
+	}
+	c.holdCompaction(snap.ChildID, op.ID)
+	c.kickCompaction(snap.ChildID)
+	return compactBusy()
 }
 
 func (c *Controller) rependClaudeHandover(ctx context.Context, op compactops.Op, envelope string) error {

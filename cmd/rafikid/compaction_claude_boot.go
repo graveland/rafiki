@@ -42,9 +42,13 @@ func (c *Controller) claudeBootDecision(ctx context.Context, rec childstore.Chil
 	if err != nil || !found {
 		return op, false, false, err
 	}
+	return c.claudeBootPhase(ctx, rec, own, op)
+}
+
+func (c *Controller) claudeBootPhase(ctx context.Context, rec childstore.ChildRecord, own ownership, op compactops.Op) (compactops.Op, bool, bool, error) {
 	switch op.Phase {
 	case compactops.PhaseDone:
-		if rec.Labels[claudeCutOpLabel] != op.ID || own != ownedByMe || !shouldAutoResume(rec) {
+		if rec.Labels[claudeCutOpLabel] != op.ID || own != ownedByMe {
 			break
 		}
 		// A fully settled older cut must not stop a healthy live launch on boot.
@@ -54,7 +58,7 @@ func (c *Controller) claudeBootDecision(ctx context.Context, rec childstore.Chil
 		}
 		for _, row := range rows {
 			if row.ID == op.ID && row.Source == claudeHandoverSource {
-				return op, true, true, nil
+				return op, shouldAutoResume(rec), true, nil
 			}
 		}
 	case compactops.PhaseFailed, compactops.PhaseCancelled:
@@ -118,6 +122,10 @@ func (c *Controller) recoverClaudeCompaction(ctx context.Context, rec childstore
 	c.st.Insert(sess)
 	if drive {
 		c.holdCompaction(rec.ChildID, op.ID)
+		c.kickCompaction(rec.ChildID)
+	} else if err != nil && !errors.Is(err, compactops.ErrNotFound) && rec.DaemonID == c.daemonID {
+		// A successfully seeded hold already identifies this child's unfinished
+		// op. The driver re-reads it and checks current durable ownership.
 		c.kickCompaction(rec.ChildID)
 	}
 	return true

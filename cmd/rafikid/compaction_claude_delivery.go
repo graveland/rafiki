@@ -69,6 +69,9 @@ func (c *Controller) writeClaudeHandover(ctx context.Context, op compactops.Op, 
 		} else if _, halted := c.budgetHalted(op.ChildID); halted {
 			err = errInboxBudgetHeld
 		} else {
+			// Stdin has no consumption ACK. Even an error can mean the
+			// bytes landed, so only a new exact instance can redrive this row.
+			run.claude.handoverAttempt = ch
 			err = ch.Send(frame)
 		}
 	}

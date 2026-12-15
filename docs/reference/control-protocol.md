@@ -224,6 +224,16 @@ on its own. Missing, mismatched, or unavailable evidence is treated as
 `UNKNOWN`; ordinary manual Resume uses a fresh launch ID and does not require
 this proof.
 
+The managed Claude compaction candidate remains disabled. Its recovery uses
+one durable hand-over row and at most one stdin attempt per exact replacement
+instance: a transport error is not proof the stdin write was missed. A quiet
+replacement may announce its UUID after stdin; the first request waits a
+bounded interval for durable adoption of that exact UUID. Only the exact
+completed main-thread request can witness the cut. Kill preserves a witnessed
+cut and retries stop proof for that replacement, not the retiring session. An
+unconfirmed stop after the reconciliation window leaves the capture fence
+closed and requires an explicit fresh-session Resume.
+
 Epoch 7 removes the separate peer-message RPC and its request and response
 messages, and adds
 `SendResponse.effective_mode`: agents message each other through `Send` (see
