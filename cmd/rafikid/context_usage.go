@@ -140,7 +140,7 @@ func (c *Controller) contextWarningSample(childID string, ev *rafikiv1.Event) (n
 	return n, w
 }
 
-func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Event, n int64, w int) {
+func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Event, n int64, w int, claudeSession *string) {
 	boundary := ev.GetCompactionBoundary() != nil
 	if c.pool == nil || (!boundary && w == 0) {
 		return
@@ -149,8 +149,22 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 	defer cancel()
 	// One indexed conditional write provides both the durable dedup and the
 	// daemon fence. A stale daemon must not reset the new daemon's warning.
-	tag, err := c.pool.Exec(ctx, `UPDATE conversations.child SET context_warned=$2
- WHERE child_id=$1 AND closed_at IS NULL AND daemon_id=$3 AND context_warned<>$2`, childID, !boundary, c.daemonID)
+	query := `UPDATE conversations.child SET context_warned=$2
+ WHERE child_id=$1 AND closed_at IS NULL AND daemon_id=$3 AND context_warned<>$2`
+	args := []any{childID, !boundary, c.daemonID}
+	if claudeSession != nil {
+		// Adoption uses the same publication stripe. Compare the live root
+		// even if persisting the clear failed, then require that same root,
+		// owner and launch in the conditional durable write.
+		snap, ok := c.st.Get(childID)
+		if !ok || snap.Kind != protocol.KindClaude || snap.SessionID != *claudeSession {
+			return
+		}
+		query += ` AND kind='claude' AND coalesce(session_id,'')=$4
+   AND coalesce(owner_user_id::text,'')=$5 AND coalesce(labels->>($6::text),'')=$7`
+		args = append(args, *claudeSession, snap.OwnerUserID, childstore.DarajaLaunchLabel, snap.Labels[childstore.DarajaLaunchLabel])
+	}
+	tag, err := c.pool.Exec(ctx, query, args...)
 	if err != nil {
 		warnDBFailure("context warning update", err, "childId", childID)
 		return // do not manufacture a new dedup cycle on a failed reset

@@ -1219,6 +1219,12 @@ func (c *Controller) publishEvent(childID string, ev *rafikiv1.Event) {
 // publishEventWithRef accepts an optional candidate from the committed-message
 // publishers. Only replayable messages use it; live subscribers get the full event.
 func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref eventlog.MessageRef) {
+	c.publishEventWithSource(childID, ev, ref, nil)
+}
+
+// claudeSession, when present, is the stdout session at enqueue, not the
+// active session at publication. It scopes only the warning side effect.
+func (c *Controller) publishEventWithSource(childID string, ev *rafikiv1.Event, ref eventlog.MessageRef, claudeSession *string) {
 	// The turn this event belongs to, captured before the span builder sees it:
 	// the event that ends a turn closes the span, and its own log append is
 	// still part of that turn.
@@ -1268,7 +1274,7 @@ func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref
 			warnDBFailure("event log append", err, "childId", childID, "type", eventlog.TypeName(ev))
 		} else {
 			ev.Ordinal = &ord
-			c.contextWarningAfterAppend(childID, ev, promptSize, window)
+			c.contextWarningAfterAppend(childID, ev, promptSize, window, claudeSession)
 		}
 	}
 	if c.native != nil {
@@ -1369,6 +1375,10 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 		spec.OnScriptOutput = c.scriptOutputHook(spec.ChildID)
 	}
 	if kind == protocol.KindClaude {
+		childID := spec.ChildID
+		spec.NativeTurnEndSink = func(ev *rafikiv1.Event, sessionID string) {
+			c.publishEventWithSource(childID, ev, eventlog.MessageRef{}, &sessionID)
+		}
 		// beginLaunch retires the previous launch's outstanding deliveries
 		// before the new process exists, so the callback below and the entries
 		// a delivery registers can only ever agree on one generation.

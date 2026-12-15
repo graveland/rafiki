@@ -3890,7 +3890,10 @@ reopen from the verified root rather than unblocking the old worker.
 `/clear` on a claude child marks the child's main conversation
 (`conversation.clear_pending`, migration 0049) and arms the session-id guard for
 one intentional change (`Controller.clearExpected`); the guard and capture's
-boundary are in the daemon-state-and-recovery skill.
+boundary are in the daemon-state-and-recovery skill. Adoption resets the
+context warning without dropping queued pins. A pre-clear turn end held
+behind capture still publishes in order, but cannot warn or set the durable
+warning bit for the adopted session.
 
 Because the command layer sits inside `Controller.Send`, a spawn's initial
 `prompt` is classified too: `agent_spawn` with `prompt: "/exit"` kills the child

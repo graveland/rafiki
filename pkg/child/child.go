@@ -56,6 +56,10 @@ type SpawnSpec struct {
 	// this child's stdout. Only the claude provider translates native events
 	// today; pi and fundi children use their own paths.
 	NativeSink func(*rafikiv1.Event)
+	// NativeTurnEndSink, when set with NativeSink, receives stdout TurnEnds
+	// instead, with the session ID observed before they entered the gate.
+	// It runs at the same publication point as NativeSink, not at enqueue.
+	NativeTurnEndSink func(*rafikiv1.Event, string)
 	// OnWorkerProgress receives actual stdout work events before capture gates.
 	OnWorkerProgress func(*Child)
 	// ShouldObserveWorkerProgress gates the optional classifier before JSON
@@ -337,6 +341,7 @@ type Child struct {
 	sm                          *StateMachine
 	provider                    ProtocolProvider
 	nativeSink                  func(*rafikiv1.Event)
+	nativeTurnEndSink           func(*rafikiv1.Event, string)
 	onWorkerProgress            func(*Child)
 	shouldObserveWorkerProgress func(*Child) bool
 	gate                        *messageGate
@@ -461,6 +466,7 @@ func Spawn(ctx context.Context, spec SpawnSpec) (*Child, error) {
 		sm:                          sm,
 		provider:                    prov,
 		nativeSink:                  spec.NativeSink,
+		nativeTurnEndSink:           spec.NativeTurnEndSink,
 		onWorkerProgress:            spec.OnWorkerProgress,
 		shouldObserveWorkerProgress: spec.ShouldObserveWorkerProgress,
 		onMeta:                      spec.OnMeta,
@@ -995,7 +1001,19 @@ func (c *Child) readStdout() {
 			}
 			for _, ev := range c.busFramesNative(line, ts) {
 				ev.ChildId = c.ID
-				c.emitNative(ev)
+				if c.nativeTurnEndSink != nil && ev.GetTurnEnd() != nil {
+					// Take the stamp on stdout, not when the capture goroutine
+					// (or a failure/backstop) eventually publishes the event.
+					sessionID := c.Metadata().SessionID
+					deliver := func() { c.nativeTurnEndSink(ev, sessionID) }
+					if c.gate != nil {
+						c.gate.emitWith(ev, deliver)
+					} else {
+						deliver()
+					}
+				} else {
+					c.emitNative(ev)
+				}
 			}
 		}
 		c.handleFrame(line)

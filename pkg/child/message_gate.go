@@ -31,8 +31,9 @@ const (
 )
 
 type heldEvent struct {
-	tag string // the awaited message id when held; "" = releasable
-	ev  *rafikiv1.Event
+	tag     string // the awaited message id when held; "" = releasable
+	ev      *rafikiv1.Event
+	deliver func() // optional bound sink preserving enqueue-time metadata
 }
 
 // messageGate holds native events behind the response message they follow
@@ -57,13 +58,26 @@ type messageGate struct {
 }
 
 func (g *messageGate) emit(ev *rafikiv1.Event) {
+	g.emitWith(ev, nil)
+}
+
+func (g *messageGate) emitWith(ev *rafikiv1.Event, deliver func()) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	h := heldEvent{tag: g.key, ev: ev, deliver: deliver}
 	if g.key == "" && len(g.held) == 0 {
-		g.sink(ev)
+		g.publish(h)
 		return
 	}
-	g.held = append(g.held, heldEvent{tag: g.key, ev: ev})
+	g.held = append(g.held, h)
+}
+
+func (g *messageGate) publish(h heldEvent) {
+	if h.deliver != nil {
+		h.deliver()
+	} else {
+		g.sink(h.ev)
+	}
 }
 
 func (g *messageGate) await(id string) {
@@ -107,7 +121,7 @@ func (g *messageGate) releaseAll() {
 	}
 	g.key = ""
 	for _, h := range g.held {
-		g.sink(h.ev)
+		g.publish(h)
 	}
 	g.held = nil
 }
@@ -162,9 +176,10 @@ func (g *messageGate) flush() {
 		if tag != "" && !slices.Contains(g.persisted, tag) {
 			break
 		}
-		g.sink(g.held[n].ev)
+		g.publish(g.held[n])
 		n++
 	}
+	clear(g.held[:n])
 	g.held = g.held[n:]
 	if len(g.held) == 0 {
 		g.held = nil
