@@ -5009,19 +5009,35 @@ func (c *Cockpit) View() tea.View {
 		}
 	}
 
-	statusLine := c.displayStatus()
+	statusStyle := c.statusStyle()
+	base := c.displayStatus()
 	if c.notice != "" {
-		statusLine = c.notice
+		base = c.notice
 	}
-	// The question count rides on the status line whatever else it says: an
-	// open question is a decision the operator owes somebody, and a notice
-	// that hid it for six seconds would be a notice that lost the work.
-	if label := c.questionStatus(); label != "" {
-		if statusLine == "" {
-			statusLine = label
-		} else {
-			statusLine += "  " + label
+	// The question badge sits at the LEFT EDGE of the status line whatever
+	// else the line says: an open question is a decision the operator owes
+	// somebody, and a notice that hid it for six seconds would be a notice
+	// that lost the work. A fixed position matters as much as the styling --
+	// a badge that trails the status text moves every time the status or a
+	// notice changes, and then it is a word to hunt for in a line instead of
+	// an anchor. It is rendered as its own segment so the line's own style
+	// (including an alert notice's red bold) never repaints the chip.
+	badge := c.questionBadge()
+	badgeW := ansi.StringWidth(badge)
+	if badgeW > c.width {
+		badge = clip(badge, c.width)
+		badgeW = ansi.StringWidth(badge)
+	}
+	var statusLine string
+	if badge != "" {
+		statusLine = badge
+		// The badge never gives up room to the status text, so the count
+		// cannot wrap or push the identity off the line.
+		if room := c.width - badgeW - 1; room > 0 && base != "" {
+			statusLine += " " + statusStyle.Render(clip(base, room))
 		}
+	} else if base != "" {
+		statusLine = statusStyle.Render(base)
 	}
 	id := c.agentIdentity()
 	if q := c.quotaReadout(); q != "" {
@@ -5091,7 +5107,7 @@ func (c *Cockpit) View() tea.View {
 		out += "\n" + strings.Join(banner, "\n")
 	}
 	out += "\n" + c.ta.View() + "\n" +
-		c.statusStyle().Render(statusLine) + "\n" + styleMeta.Render(footer)
+		statusLine + "\n" + styleMeta.Render(footer)
 
 	v := tea.NewView(out)
 	v.AltScreen = true

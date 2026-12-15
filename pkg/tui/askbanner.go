@@ -67,6 +67,19 @@ func (c *Cockpit) askBannerLines() []string {
 	return out
 }
 
+// questionBadge is the status line's question chip, "" when no question is
+// the operator's to answer. It carries styleAskBanner -- the same reversed
+// warning look as a standing question -- so "a decision is waiting on you"
+// reads the same whether that question owns the keyboard or waits in the
+// inbox.
+func (c *Cockpit) questionBadge() string {
+	label := c.questionStatus()
+	if label == "" {
+		return ""
+	}
+	return styleAskBanner.Render(" ‼ " + label + " ")
+}
+
 // confirmAsk is a yes/no question: the binding that raised it (or y) confirms,
 // any other key cancels. It replaces a press-twice-within-a-window arm, whose
 // prompt vanished with the window while the arm stayed live.

@@ -1156,13 +1156,75 @@ func TestStatusLineCountsOpenOperatorTurnQuestions(t *testing.T) {
 	)
 	c.closeQuestions()
 	ck.Eq("2 questions · ^Q", c.questionStatus(), "two are the operator's to answer")
-	ck.StrContains(ansi.Strip(c.View().Content), "2 questions · ^Q", "the count is on the status line")
+	view := c.View().Content
+	ck.StrContains(ansi.Strip(view), "2 questions · ^Q", "the count is on the status line")
+	// The count is a reversed warning chip -- the ask banner's own look -- so
+	// it is not grey status text and cannot be mistaken for one.
+	badge := styleAskBanner.Render(" ‼ 2 questions · ^Q ")
+	ck.StrContains(view, badge, "the count carries the ask banner's styling")
+	// It sits at the LEFT EDGE, ahead of the status text, so its position is a
+	// stable anchor rather than trailing whatever the line happens to say.
+	statusLine := statusLineContaining(t, view, "2 questions · ^Q")
+	ck.True(strings.HasPrefix(ansi.Strip(statusLine), " ‼ 2 questions · ^Q "),
+		"badge must be leftmost on the status line: %q", ansi.Strip(statusLine))
+	ck.StrContains(ansi.Strip(statusLine), "connecting", "the status text follows the badge")
 
 	c.questionView.remove("q_02")
 	ck.Eq("1 question · ^Q", c.questionStatus(), "one reads singular")
+	ck.StrContains(c.View().Content, styleAskBanner.Render(" ‼ 1 question · ^Q "), "the singular badge is styled too")
 	c.questionView.remove("q_01")
 	ck.Eq("", c.questionStatus(), "hidden at zero")
 	ck.NotStrContains(ansi.Strip(c.View().Content), "question · ^Q", "nothing is drawn at zero")
+	ck.NotStrContains(c.View().Content, "‼", "no badge survives at zero")
+}
+
+// The badge keeps its own reversed style beside an alert notice's red bold, and
+// the status text is clipped to make room for it rather than the badge wrapping.
+func TestQuestionBadgeSurvivesAlertNoticeAndClipsStatusText(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	c.closeQuestions()
+	c.Update(tea.WindowSizeMsg{Width: 44, Height: 32})
+	long := strings.Repeat("x", 200)
+	c.setAlert(long)
+
+	view := c.View().Content
+	statusLine := statusLineContaining(t, view, "1 question · ^Q")
+	badge := styleAskBanner.Render(" ‼ 1 question · ^Q ")
+	room := 44 - ansi.StringWidth(badge) - 1
+	ck.StrContains(statusLine, badge, "the chip keeps its own style beside an alert")
+	ck.StrContains(statusLine, styleError.Bold(true).Render(clip(long, room)),
+		"the alert text is clipped to the room left, keeping its red bold style")
+	ck.LessOrEqual(ansi.StringWidth(ansi.Strip(statusLine)), 44,
+		"status line must not exceed the window: %q", ansi.Strip(statusLine))
+}
+
+// At a width narrower than the badge itself the badge clips rather than wrapping
+// or shoving the line past the window; the status text is dropped.
+func TestQuestionBadgeClipsWhenNarrowerThanTheWindow(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	c.closeQuestions()
+	c.Update(tea.WindowSizeMsg{Width: 12, Height: 32})
+
+	view := c.View().Content
+	statusLine := statusLineContaining(t, view, "‼")
+	ck.LessOrEqual(ansi.StringWidth(ansi.Strip(statusLine)), 12,
+		"narrow status line must stay within 12 columns: %q", ansi.Strip(statusLine))
+	ck.StrContains(ansi.Strip(statusLine), "‼", "the badge still leads the line")
+}
+
+// statusLineContaining returns the rendered row (still carrying its styles)
+// whose visible text holds needle.
+func statusLineContaining(t *testing.T, view, needle string) string {
+	t.Helper()
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(ansi.Strip(line), needle) {
+			return line
+		}
+	}
+	t.Fatalf("no rendered line contains %q:\n%s", needle, ansi.Strip(view))
+	return ""
 }
 
 // ── answered history ─────────────────────────────────────────────────────────
