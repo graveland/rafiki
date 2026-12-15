@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -316,7 +315,7 @@ func TestCompactionClaudeCloseCLIWithDisconnectedExecutor(t *testing.T) {
 	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock)
 	a.NoError(err)
 	t.Cleanup(func() { _ = ln.Close() })
-	cmd := exec.CommandContext(t.Context(), filepath.Join(runtime.GOROOT(), "bin", "go"), "test", "-count=1", "-v", "../rafiki", "-run", "^TestCloseRecoveryMountedRoutePeer$")
+	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-v", "../rafiki", "-run", "^TestCloseRecoveryMountedRoutePeer$")
 	cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "TMPDIR=/tmp", "PATH=" + os.Getenv("PATH"), "RAFIKI_TEST_CLOSE_SOCKET=" + sock, "RAFIKI_TEST_CLOSE_CHILD=" + id}
 	out, err := cmd.CombinedOutput()
 	a.NoError(err, string(out))

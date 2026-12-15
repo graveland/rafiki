@@ -5,21 +5,21 @@ package main
 import (
 	"context"
 	"errors"
-	"github.com/google/uuid"
-	"go.graveland.dev/rafiki/pkg/capture"
-	"go.graveland.dev/rafiki/pkg/protocol"
-	"go.graveland.dev/rafiki/pkg/server"
 	"net/http"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/multigres/testkit/assert"
 
+	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
 )
 
 func TestCompactionClaudeHandoverDurableWitness(t *testing.T) {

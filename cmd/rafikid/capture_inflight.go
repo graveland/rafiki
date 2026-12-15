@@ -240,7 +240,7 @@ func (c *Controller) rotatePendingCaptureCut(ctx context.Context, previous *capt
 	f := &c.captureFlights
 	f.mu.Lock()
 	s := f.flight(previous.child)
-	if s.cut != previous || (s.finished && !(s.closing == previous && s.aborting)) {
+	if s.cut != previous || (s.finished && (s.closing != previous || !s.aborting)) {
 		f.mu.Unlock()
 		return nil, errors.New("capture candidate changed")
 	}
@@ -362,7 +362,7 @@ func (c *Controller) finishDurableCaptureCut(cut *captureCut, w captureHandoverW
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
-	if s.cut != cut || (s.closing != nil && !(s.closing == cut && s.aborting)) || s.count != 0 || s.replacement == "" || w.Conversation != s.handover.Conversation || w.RequestHead == "" || w.Handover == "" || w.Boundary == "" {
+	if s.cut != cut || (s.closing != nil && (s.closing != cut || !s.aborting)) || s.count != 0 || s.replacement == "" || w.Conversation != s.handover.Conversation || w.RequestHead == "" || w.Handover == "" || w.Boundary == "" {
 		return false
 	}
 	if s.witness != nil && !sameClaudeHandoverWitness(*s.witness, w) {

@@ -151,7 +151,7 @@ func (c *Controller) launchClaudeCut(ctx context.Context, op compactops.Op, run 
 		return context.Canceled
 	}
 	if run.claude.launchAttempts >= 3 {
-		return errors.New("Claude compaction launch retry limit reached")
+		return errors.New("compact: Claude compaction launch retry limit reached")
 	}
 	run.claude.launchAttempts++
 	ctx = context.WithValue(ctx, exactClaudePredecessorKey{}, predecessor)
@@ -181,7 +181,7 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 	}
 	previous := snap.Labels[claudeCutHeadLabel]
 	if previous == "" || previous != state.HeadID {
-		return errors.New("Claude compaction clear was consumed or its predecessor changed")
+		return errors.New("compact: Claude compaction clear was consumed or its predecessor changed")
 	}
 	// An unbound successor never supplied an adopted session. Its durable child
 	// row still carries the original retired UUID, which also remains fenced.
@@ -215,7 +215,7 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 		return err
 	}
 	if cr.spec.PreviousHead != previous {
-		return errors.New("Claude cut predecessor changed")
+		return errors.New("compact: Claude cut predecessor changed")
 	}
 	if err := c.prepareClaudeCutPins(ctx, op, cr); err != nil {
 		return err
@@ -243,7 +243,7 @@ func (c *Controller) prepareClaudeCutPins(ctx context.Context, op compactops.Op,
 		section = launch.Snapshot().Section()
 	}
 	if op.PinsDigest != fmt.Sprintf("%x", sha256.Sum256([]byte(section))) {
-		return errors.New("Claude replacement pins changed since admission")
+		return errors.New("compact: Claude replacement pins changed since admission")
 	}
 	cr.pinsPrepared = true
 	return nil
