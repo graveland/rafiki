@@ -651,7 +651,10 @@ This also applies after the daemon re-adopts a live child. Replays of the same
 summary do not queue another notice within the launch. Daemon-initiated
 compaction has its own pin delivery and does not use these triggers. Claude
 stream shape and signal mismatches warn once per Claude Code version and
-problem (bounded per daemon); the warnings do not include frame or request text.
+problem (bounded per daemon). An unknown system subtype is also identified and
+deduplicated by its name, limited to 64 ASCII letters, digits, underscores,
+periods or hyphens (`invalid` otherwise). The warnings do not include frame
+or request text.
 
 **One envelope, two writers.** `pkg/inject` owns the shape rafiki's daemon uses
 — `<rafiki-event source="KIND">body</rafiki-event>` — and it is recognised for

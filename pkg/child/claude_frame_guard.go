@@ -12,7 +12,7 @@ import (
 
 const claudeWarningLimit = 128
 
-type claudeWarningKey struct{ version, problem string }
+type claudeWarningKey struct{ version, problem, subtype string }
 
 var claudeWarnings struct {
 	sync.Mutex
@@ -24,10 +24,14 @@ var claudeWarnings struct {
 // process budget is exhausted, further distinct keys are suppressed rather
 // than evicting keys and repeatedly warning for the same shape.
 func WarnClaudeFrameShape(id, version, problem string) {
+	warnClaudeFrameShape(id, version, problem, "")
+}
+
+func warnClaudeFrameShape(id, version, problem, subtype string) {
 	if version == "" {
 		version = "unknown"
 	}
-	key := claudeWarningKey{version, problem}
+	key := claudeWarningKey{version: version, problem: problem, subtype: subtype}
 	claudeWarnings.Lock()
 	if _, seen := claudeWarnings.seen[key]; seen || len(claudeWarnings.seen) >= claudeWarningLimit {
 		claudeWarnings.Unlock()
@@ -38,10 +42,23 @@ func WarnClaudeFrameShape(id, version, problem string) {
 	}
 	claudeWarnings.seen[key] = struct{}{}
 	claudeWarnings.Unlock()
-	slog.Warn("Claude Code compaction frame shape", "child", id, "claude_code_version", version, "problem", problem)
+	attrs := []any{"child", id, "claude_code_version", version, "problem", problem}
+	if subtype != "" {
+		attrs = append(attrs, "subtype", subtype)
+	}
+	slog.Warn("Claude Code compaction frame shape", attrs...)
 }
 
 var claudeVersionPattern = regexp.MustCompile(`^[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,8}([-+][A-Za-z0-9.-]{1,24})?$`)
+
+var claudeSubtypePattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func claudeDiagnosticSubtype(subtype string) string {
+	if !claudeSubtypePattern.MatchString(subtype) {
+		return "invalid"
+	}
+	return subtype[:min(len(subtype), 64)]
+}
 
 type claudeFrameGuard struct {
 	version atomic.Pointer[string] // read by the controller off the stdout goroutine
@@ -60,13 +77,11 @@ func (c *Child) ClaudeCodeVersion() string {
 }
 
 func (g *claudeFrameGuard) observe(id string, f claudeFrame) {
-	warn := func(problem string) {
-		var version string
-		if v := g.version.Load(); v != nil {
-			version = *v
-		}
-		WarnClaudeFrameShape(id, version, problem)
+	var version string
+	if v := g.version.Load(); v != nil {
+		version = *v
 	}
+	warn := func(problem string) { WarnClaudeFrameShape(id, version, problem) }
 	if f.Type == "result" {
 		if g.started {
 			warn("missing_compact_boundary")
@@ -116,6 +131,6 @@ func (g *claudeFrameGuard) observe(id string, f claudeFrame) {
 	case "thinking_tokens", "hook_started", "hook_response", "commands_changed":
 		// Known informational frames (see testdata/claude).
 	default:
-		warn("unknown_system_subtype")
+		warnClaudeFrameShape(id, version, "unknown_system_subtype", claudeDiagnosticSubtype(f.Subtype))
 	}
 }

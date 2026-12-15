@@ -92,3 +92,23 @@ func TestClaudeFrameGuardTripwires(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeFrameGuardUnknownSubtypeNamesAndDeduplicates(t *testing.T) {
+	a := assert.NewAborting(t)
+	logs := frameGuardLogs(t)
+	for _, version := range []string{"2.1.316", "2.1.317"} {
+		var g claudeFrameGuard
+		g.version.Store(&version)
+		for _, subtype := range []string{"first.shape", "first.shape", "other-shape", "do not log this", "\n", strings.Repeat("x", 65)} {
+			g.observe("test", claudeFrame{Type: "system", Subtype: subtype})
+		}
+	}
+	out := logs.String()
+	a.Eq(8, strings.Count(out, "level=WARN"))
+	a.Eq(2, strings.Count(out, "subtype=first.shape"))
+	a.Eq(2, strings.Count(out, "subtype=other-shape"))
+	a.Eq(2, strings.Count(out, "subtype=invalid"))
+	a.Eq(2, strings.Count(out, "subtype="+strings.Repeat("x", 64)))
+	a.Eq(0, strings.Count(out, strings.Repeat("x", 65)))
+	a.Eq(0, strings.Count(out, "do not log this"))
+}
