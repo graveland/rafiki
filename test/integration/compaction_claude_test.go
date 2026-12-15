@@ -153,6 +153,22 @@ func (f *managedCutFixture) awaitPhase(id, phase string) {
 	}, f.d.stderr)
 }
 
+// awaitCapturedPrompt waits for the actual persisted initial turn. An upstream
+// request and an idle snapshot do not establish that a head has committed.
+func (f *managedCutFixture) awaitCapturedPrompt(id, text string) {
+	f.t.Helper()
+	cutEventually(f.t, f.ctx, "initial captured prompt "+text, func() bool {
+		var committed bool
+		err := f.pool.QueryRow(f.ctx, `SELECT EXISTS (
+			SELECT 1 FROM conversations.conversation c
+			JOIN conversations.conversation_turn t ON t.conversation_id=c.id
+			JOIN conversations.conversation_message m ON m.id=t.request_head_id
+			WHERE c.external_ref=$1 AND c.head_id IS NOT NULL AND t.status='complete'
+			AND strpos(m.content::text,$2)>0)`, id, text).Scan(&committed)
+		return err == nil && committed
+	}, f.d.stderr)
+}
+
 func (f *managedCutFixture) awaitIdle(id string) {
 	f.t.Helper()
 	cutEventually(f.t, f.ctx, "idle child", func() bool {
@@ -372,8 +388,10 @@ func managedUnknownResume(t *testing.T, witnessed, restart bool) {
 	const pin = "pin survives the unknown replacement"
 	id := f.spawn(pin)
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
-	f.send(id, "the original context")
+	const initialPrompt = "the original context"
+	f.send(id, initialPrompt)
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, initialPrompt)
 	f.awaitIdle(id)
 	f.compact(first.Pid, "carry only this hand-over")
 	lost := waitFakeEvent(t, f.events, "cut replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
@@ -664,8 +682,10 @@ func managedRetiringExitOnLaunchRefusal(t *testing.T, mode string) {
 			_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.vault_token DROP CONSTRAINT "+deny)
 		})
 	}
-	f.send(id, "the child sounds out the original history")
+	const initialPrompt = "the child sounds out the original history"
+	f.send(id, initialPrompt)
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, initialPrompt)
 	f.awaitIdle(id)
 	launched := waitFakeEvent(t, f.events, "worker launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != parentLaunch.Pid })
 	// This row-scoped scratch constraint only refuses the candidate's intent.
@@ -734,8 +754,10 @@ func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
 	f := newManagedCutFixture(t, ctx, up, "XDG_CACHE_HOME="+cache)
 	id := f.spawn("pin stays on the explicit retry")
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
-	f.send(id, "old history before intent crash")
+	const initialPrompt = "old history before intent crash"
+	f.send(id, initialPrompt)
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, initialPrompt)
 	f.awaitIdle(id)
 	tx, err := f.pool.Begin(ctx)
 	ck.NoError(err)
