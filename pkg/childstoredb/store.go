@@ -18,6 +18,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
+	"go.graveland.dev/rafiki/pkg/inject"
 )
 
 // Store persists child records to conversations.child.
@@ -296,6 +297,56 @@ func (s *Store) Delete(ctx context.Context, childID string) error {
 // DeleteOwned fences the daemon-local Close claim against cross-daemon adoption.
 func (s *Store) DeleteOwned(ctx context.Context, childID, daemonID string) error {
 	return s.delete(ctx, childID, &daemonID)
+}
+
+// CloseClaudeRecovery finalizes an owned Claude recovery placeholder for the
+// exact held operation. Recovery may have loaded Exited from a durable row
+// that still says idle; this tombstone is not a receipt from its executor.
+func (s *Store) CloseClaudeRecovery(ctx context.Context, childID, daemonID, opID string) (unconfirmed bool, err error) {
+	err = pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var labels map[string]string
+		var closed bool
+		// Use the same child -> operation lock order as phase and init writes.
+		if err := tx.QueryRow(ctx, `SELECT labels, closed_at IS NOT NULL FROM conversations.child
+ WHERE child_id=$1 AND coalesce(daemon_id,'')=$2 AND kind='claude' FOR UPDATE`, childID, daemonID).Scan(&labels, &closed); err != nil {
+			return fmt.Errorf("lock owned Claude recovery child: %w", err)
+		}
+		unconfirmed = childstore.IsDaraja(labels) && labels["rafiki/daraja-exit-confirmed"] != "true"
+		if closed {
+			return nil // a retry after losing the tombstone commit acknowledgment
+		}
+		reason := "closed during Claude compaction recovery"
+		if unconfirmed {
+			reason += "; remote Claude stop unconfirmed; check the pinned executor"
+		}
+		// Keep a committed boundary and any earlier diagnostic; Close cancels
+		// recovery, not the already committed conversation change.
+		tag, err := tx.Exec(ctx, `UPDATE conversations.child_compaction o
+ SET phase=CASE WHEN phase='done' THEN phase ELSE 'cancelled' END,
+     daemon_id=$3, error=concat_ws('; ', NULLIF(error,''), $4::text), updated_at=now()
+ WHERE o.child_id=$1 AND o.id=$2 AND o.child_kind='claude'
+   AND NOT EXISTS (SELECT 1 FROM conversations.child_compaction other
+       WHERE other.child_id=$1 AND other.id<>$2 AND other.phase NOT IN ('done','cancelled'))`, childID, opID, daemonID, reason)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return errors.New("close fenced by Claude recovery operation")
+		}
+		// Do not record delivery/consumption without a witness. Later normal
+		// close cleanup handles the rest of the inbox, including after crash.
+		if _, err := tx.Exec(ctx, `UPDATE conversations.agent_inbox
+ SET state='dropped', drop_reason=$4, updated_at=now()
+ WHERE child_id=$1 AND id=$2 AND source=$3 AND state IN ('pending','sent')`, childID, opID, string(inject.KindHandover), reason); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE conversations.child SET status='exited', closed_at=now()
+ WHERE child_id=$1`, childID); err != nil {
+			return err
+		}
+		return eventlogdb.PruneClosedChild(ctx, tx, childID)
+	})
+	return unconfirmed, err
 }
 
 func (s *Store) delete(ctx context.Context, childID string, daemonID *string) error {

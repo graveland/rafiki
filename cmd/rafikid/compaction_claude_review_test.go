@@ -364,22 +364,6 @@ func TestCompactionClaudeBootDegradedGateKeepsSuspectSealed(t *testing.T) {
 	}
 }
 
-func TestCompactionClaudeCloseRefusesExitedBootPlaceholder(t *testing.T) {
-	if !claudeCompactionAvailable {
-		t.Skip("requires the enabled candidate overlay")
-	}
-	a := assert.NewAborting(t)
-	c := newTestController(t)
-	const id = "c_recovering"
-	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusExited})
-	c.holdCompaction(id, "cop_recovering")
-	a.Error(c.Close(id))
-	_, exists := c.st.Get(id)
-	a.True(exists)
-	c.releaseCompaction(id)
-	a.NoError(c.Close(id))
-}
-
 func TestCompactionClaudeDoneReservedRowSurvivesGenericDelivery(t *testing.T) {
 	if !claudeCompactionAvailable {
 		t.Skip("requires the enabled candidate overlay")

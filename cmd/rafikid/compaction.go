@@ -563,8 +563,9 @@ func (c *Controller) driveCompaction(id, opID string) {
 	defer cancel()
 	c.compactMu.Lock()
 	run := c.compactRuns[id]
+	current := c.compactHold[id]
 	c.compactMu.Unlock()
-	if run == nil {
+	if run == nil || current != opID {
 		return
 	}
 	c.schedGate.mu.Lock()

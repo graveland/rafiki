@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -79,6 +80,32 @@ func (c *Controller) tombstoneChild(childID string) error {
 		return fmt.Errorf("close %s: %w", childID, err)
 	}
 	c.releaseCompaction(childID)
+	return nil
+}
+
+// Direct Close holds the lifecycle claim. Retire the op and its inbox row
+// with the tombstone, not with a Kill or a stop-proof wait. The tombstone and
+// phase fence callbacks already in SQL; release retires queued drivers and
+// callbacks that have yet to enter. Leave capture sealed and the remote launch
+// to the executor's stop/sweep path.
+func (c *Controller) closeClaudeRecovery(id, opID string) error {
+	db, ok := c.children.(*childstoredb.Store)
+	if !ok {
+		return errors.New("close: Claude compaction recovery store unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unconfirmed, err := db.CloseClaudeRecovery(ctx, id, c.daemonID, opID)
+	if err != nil {
+		return fmt.Errorf("close %s: %w", id, err)
+	}
+	c.releaseCompaction(id)
+	if unconfirmed {
+		const warning = "remote Claude stop unconfirmed; check the pinned executor"
+		slog.Warn(warning, "childId", id)
+		c.publishEvent(id, &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now(),
+			Payload: &rafikiv1.Event_Error{Error: &rafikiv1.ErrorEvent{Code: protocol.ErrExitedStopUnconfirmed, Message: warning}}})
+	}
 	return nil
 }
 

@@ -4902,9 +4902,9 @@ func (c *Controller) Close(childID string) error {
 	if _, tracked := c.cm.Get(childID); tracked || finalizing {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child exit is still being finalized: " + childID}
 	}
-	if _, held := c.compactionHeld(childID); claudeCompactionAvailable && snap.Kind == protocol.KindClaude && held {
-		// A boot/retry placeholder is not a terminal observation. Keep Close
-		// finalize-only; Kill reconciles the exact launch and the operation.
+	opID, recovering := c.compactionHeld(childID)
+	recovering = claudeCompactionAvailable && snap.Kind == protocol.KindClaude && recovering
+	if recovering && (!claimed || !c.ownsChildRow(snap)) {
 		return closeLifecycleBusy(childID)
 	}
 
@@ -4937,7 +4937,7 @@ func (c *Controller) Close(childID string) error {
 	// which is why EnsureThreadChild's refusal of a tombstoned row is a real path,
 	// not a hypothetical one.)
 	owns := c.ownsChildRow(snap)
-	if owns {
+	if owns && !recovering {
 		if err := c.writeRecord(childID); err != nil && !errors.Is(err, childstore.ErrClosed) {
 			// A persist that keeps failing would otherwise leave no trace once the
 			// error is discarded: the caller sees one refusal, and a sweep's
@@ -4958,7 +4958,13 @@ func (c *Controller) Close(childID string) error {
 	}
 
 	if owns {
-		if err := c.tombstoneChild(childID); err != nil {
+		if recovering {
+			// The recovery placeholder is backed by an existing durable row.
+			// Do not overwrite its launch/session association with a snapshot.
+			if err := c.closeClaudeRecovery(childID, opID); err != nil {
+				return err
+			}
+		} else if err := c.tombstoneChild(childID); err != nil {
 			return err
 		}
 		c.retireClosedPinLaunch(childID)
@@ -5046,11 +5052,6 @@ func (c *Controller) Close(childID string) error {
 	}
 	if c.children != nil && owns {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		// No remote-stop notice here: Close only finalizes an already exited
-		// row, and the notice's one actionable fact is unreleased task
-		// assignments. reconcileExitedAssignments sends it for a closed child
-		// that still holds open assignments, and only then.
-
 		// A closed child's schedules go with it: tombstone every open job so a
 		// stale timer finds a closed row rather than firing for a child that no
 		// longer exists.
