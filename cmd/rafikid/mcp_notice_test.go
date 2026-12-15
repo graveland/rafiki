@@ -12,10 +12,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
@@ -305,4 +308,51 @@ func TestMCPNoticeFlushDoesNotWitnessLaterClaim(t *testing.T) {
 	c.NoError(retry.FlushError())
 	retry.close()
 	c.Eq([3]int{3, 1, 2}, snapshot(), "a later marked flush acknowledges once")
+}
+
+func TestMCPNoticeBoundaryWaitsForFlush(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{false: "success", true: "failure"}[fail], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := assert.NewAborting(t)
+				c := &Controller{st: childstore.New()}
+				const id = "c_mcp"
+				c.queueToolNotice(id, inject.KindPins, "pending pin")
+				c.queueToolNotice(id, inject.KindContextUsage, "old root")
+				var posts mcpBashPosts
+				decorate := posts.noticeDecorator(id, c.toolNoticesFor(id), nil)
+				var w http.ResponseWriter = httptest.NewRecorder()
+				if fail {
+					w = &failNoticeFlush{ResponseWriter: w, failures: new(atomic.Int32)}
+				}
+				posts.serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					block := &mcp.TextContent{Text: "ordinary result"}
+					result := &mcp.CallToolResult{Content: []mcp.Content{block}}
+					decorate(t.Context(), &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: r.Header}}, result)
+					a.StrContains(block.Text, "old root")
+					payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+					a.NoError(err)
+					_, err = w.Write([]byte("data: " + string(payload) + "\n\n"))
+					a.NoError(err)
+					boundary := make(chan struct{})
+					go func() { c.resetContextNotices(id); close(boundary) }()
+					synctest.Wait()
+					select {
+					case <-boundary:
+						t.Error("write alone must not let the boundary overtake the flush")
+					default:
+					}
+					err = http.NewResponseController(w).Flush()
+					a.Eq(fail, err != nil)
+					<-boundary
+				}), w, httptest.NewRequest(http.MethodPost, "/", nil), id, time.Now(), true)
+				text, finish := c.toolNoticesFor(id)(t.Context(), 2048)
+				if finish != nil {
+					finish(true)
+				}
+				a.False(strings.Contains(text, "old root"))
+				a.Eq(fail, strings.Contains(text, "pending pin"))
+			})
+		})
+	}
 }

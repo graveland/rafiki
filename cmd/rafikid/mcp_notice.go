@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
@@ -80,9 +81,20 @@ func (w *mcpNoticeWriter) close() {
 	}
 }
 
+// Bound each write/flush on this POST, including preceding progress frames:
+// the SDK serializes them with the tool result. A client not reading its
+// response must not hold a context-boundary fence indefinitely. No deadline
+// runs while the tool itself is executing.
+func (w *mcpNoticeWriter) writeDeadline() func() {
+	rc := http.NewResponseController(w.ResponseWriter)
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return func() { _ = rc.SetWriteDeadline(time.Time{}) }
+}
+
 func (w *mcpNoticeWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer w.writeDeadline()()
 	n, err := w.ResponseWriter.Write(p)
 	if w.finish != nil && matchesNoticeResult(p) {
 		if err == nil && n == len(p) {
@@ -100,6 +112,7 @@ func (w *mcpNoticeWriter) Write(p []byte) (int, error) {
 func (w *mcpNoticeWriter) FlushError() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	defer w.writeDeadline()()
 	err := http.NewResponseController(w.ResponseWriter).Flush()
 	if w.written && w.finish != nil {
 		w.finish(err == nil)

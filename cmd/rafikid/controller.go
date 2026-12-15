@@ -1241,6 +1241,11 @@ func (c *Controller) publishEventWithRef(childID string, ev *rafikiv1.Event, ref
 	// See publishLocks.
 	unlock := c.publishLocks.lock(childID)
 	defer unlock()
+	if ev.GetCompactionBoundary() != nil {
+		// The runtime already changed roots. Drop local advice even if the
+		// event append or the daemon-fenced dedup update cannot be written.
+		c.resetContextNotices(childID)
+	}
 	if status := ev.GetAgentStatus(); status != nil {
 		status.State = string(c.publishedChildStatus(childID, protocol.Status(status.State)))
 	}

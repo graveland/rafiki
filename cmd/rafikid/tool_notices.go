@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"log/slog"
-
 	"sync"
 
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -20,6 +19,11 @@ type toolNotice struct {
 type toolNoticeQueue struct {
 	entries []toolNotice
 	busy    bool
+	// Keep the reserved prefix intact while a renderer or delivery owns it.
+	// A reset marks a prefix for filtering at settlement, not a new slice
+	// for finish to accidentally consume using offsets from the old slice.
+	dropContextBefore int
+	contextDelivery   chan struct{}
 }
 
 type toolNoticeQueues struct {
@@ -46,6 +50,57 @@ func (c *Controller) queueToolNoticeRender(childID string, kind inject.Kind, ren
 	child.entries = append(child.entries, toolNotice{kind: kind, render: render})
 }
 
+// resetContextNotices is called in publication order, before appending the
+// boundary. A root-scoped response already handed to a caller can't be
+// rewritten: order its actual delivery (or failure) before the boundary.
+// Rendering alone does not hold this fence, nor does a pin-only response.
+func (c *Controller) resetContextNotices(childID string) {
+	q := &c.toolNotices
+	q.mu.Lock()
+	child := q.children[childID]
+	if child == nil {
+		q.mu.Unlock()
+		return
+	}
+	child.dropContextBefore = len(child.entries)
+	delivery := child.contextDelivery
+	if !child.busy {
+		q.release(childID, child, 0)
+	}
+	q.mu.Unlock()
+	if delivery != nil {
+		<-delivery
+	}
+}
+
+// release settles the original prefix, then removes invalidated warnings
+// even on failure. Appends made after the reset aren't part of that prefix.
+// q.mu must be held and no renderer may still read the slice.
+func (q *toolNoticeQueues) release(childID string, child *toolNoticeQueue, consumed int) {
+	clear(child.entries[:consumed])
+	child.entries = child.entries[consumed:]
+	end := max(0, child.dropContextBefore-consumed)
+	if end != 0 {
+		kept := child.entries[:0]
+		for i, entry := range child.entries {
+			if i >= end || entry.kind != inject.KindContextUsage {
+				kept = append(kept, entry)
+			}
+		}
+		clear(child.entries[len(kept):])
+		child.entries = kept
+	}
+	child.dropContextBefore = 0
+	if child.contextDelivery != nil {
+		close(child.contextDelivery)
+		child.contextDelivery = nil
+	}
+	child.busy = false
+	if len(child.entries) == 0 {
+		delete(q.children, childID)
+	}
+}
+
 func (c *Controller) toolNoticesFor(childID string) toolmeta.NoticeSource {
 	return func(ctx context.Context, maxBytes int) (string, func(bool)) {
 		q := &c.toolNotices
@@ -70,16 +125,14 @@ func (c *Controller) toolNoticesFor(childID string) toolmeta.NoticeSource {
 			once.Do(func() {
 				q.mu.Lock()
 				defer q.mu.Unlock()
+				consumed := 0
 				if delivered {
-					clear(child.entries[:n])
-					child.entries = child.entries[n:]
+					consumed = n
 				}
-				child.busy = false
-				if len(child.entries) == 0 {
-					delete(q.children, childID)
-				}
+				q.release(childID, child, consumed)
 			})
 		}
+		hasContext := false
 		for _, entry := range entries {
 			if ctx.Err() != nil {
 				finish(false)
@@ -117,12 +170,23 @@ func (c *Controller) toolNoticesFor(childID string) toolmeta.NoticeSource {
 			if len(candidate) > maxBytes || scrub(candidate) != candidate {
 				break
 			}
+			hasContext = hasContext || entry.kind == inject.KindContextUsage
 			out = candidate
 			n++
 		}
 		if out == "" {
 			finish(n != 0)
 			return "", nil
+		}
+		if hasContext {
+			q.mu.Lock()
+			if child.dropContextBefore != 0 {
+				q.mu.Unlock()
+				finish(false)
+				return "", nil // the boundary won during rendering; retry pins later
+			}
+			child.contextDelivery = make(chan struct{})
+			q.mu.Unlock()
 		}
 		return out, finish
 	}

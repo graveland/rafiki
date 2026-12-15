@@ -150,7 +150,11 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 	// daemon fence. A stale daemon must not reset the new daemon's warning.
 	tag, err := c.pool.Exec(ctx, `UPDATE conversations.child SET context_warned=$2
  WHERE child_id=$1 AND closed_at IS NULL AND daemon_id=$3 AND context_warned<>$2`, childID, !boundary, c.daemonID)
-	if err == nil && !boundary && tag.RowsAffected() == 1 {
+	if err != nil {
+		warnDBFailure("context warning update", err, "childId", childID)
+		return // do not manufacture a new dedup cycle on a failed reset
+	}
+	if !boundary && tag.RowsAffected() == 1 {
 		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). Consider compact with a hand-over before the harness compacts on its own.", 100*float64(n)/float64(w), n, w))
 	}
 }

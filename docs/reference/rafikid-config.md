@@ -180,6 +180,10 @@ size when the RAM probe fails.
 | `agents.disable_memory_autoload` | `RAFIKI_DISABLE_MEMORY_AUTOLOAD` | off | Disable memory autoload for agent sessions. |
 | `agents.context_warning` | `RAFIKI_CONTEXT_WARNING` | 0.8 (0 disables) | Fraction of a child's context window at which it is warned once to compact. |
 
+A recorded context warning is offered on the next successful tool result.
+A context-root boundary (such as Fundi `/clear` or a successful compaction)
+discards warnings still pending for the previous root without discarding pin notices.
+
 ## `[tools]`
 
 | Key | Environment | Default | Description |
