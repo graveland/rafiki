@@ -500,6 +500,12 @@ func TestCompactionClaudeManagedKillAfterAdoptionRestoresRetired(t *testing.T) {
 }
 
 func TestCompactionClaudeManagedRetiringExitOnLaunchRefusal(t *testing.T) {
+	for _, mode := range []string{"live-token", "reopened-rollback", "reopen-refused"} {
+		t.Run(mode, func(t *testing.T) { managedRetiringExitOnLaunchRefusal(t, mode) })
+	}
+}
+
+func managedRetiringExitOnLaunchRefusal(t *testing.T, mode string) {
 	ck := assert.NewAborting(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
@@ -542,19 +548,33 @@ func TestCompactionClaudeManagedRetiringExitOnLaunchRefusal(t *testing.T) {
 	_, err = ts.Claim(ctx, ledger, added[0].Handle, id)
 	ck.NoError(err)
 	vs := vaultdb.New(f.pool, box)
-	ck.NoError(vs.PutToken(ctx, owner, id, "fixture-accessor", "fixture-token", time.Now().Add(time.Hour)))
+	expiry := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+	ck.NoError(vs.PutToken(ctx, owner, id, "fixture-accessor", "fixture-token", expiry))
+	if mode != "live-token" {
+		ck.NoError(vs.MarkTokenRevoked(ctx, id))
+	}
+	if mode == "reopen-refused" {
+		deny := pgx.Identifier{"cut_reopen_" + uniqueSuffix()}.Sanitize()
+		_, err = f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.vault_token ADD CONSTRAINT %s CHECK (child_id <> '%s' OR revoked_at IS NOT NULL) NOT VALID`, deny, id))
+		ck.NoError(err)
+		t.Cleanup(func() {
+			_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.vault_token DROP CONSTRAINT "+deny)
+		})
+	}
 	f.send(id, "the child sounds out the original history")
 	up.expectRequest(t, 0)
 	f.awaitIdle(id)
 	launched := waitFakeEvent(t, f.events, "worker launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != parentLaunch.Pid })
 	// This row-scoped scratch constraint only refuses the candidate's intent.
 	// The old managed process has to stop and its exact receipt retire first.
-	constraint := pgx.Identifier{"cut_fault_" + uniqueSuffix()}.Sanitize()
-	_, err = f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.child ADD CONSTRAINT %s CHECK (child_id <> '%s' OR NOT (labels ? 'rafiki/compaction-op')) NOT VALID`, constraint, id))
-	ck.NoError(err)
-	t.Cleanup(func() {
-		_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.child DROP CONSTRAINT "+constraint)
-	})
+	if mode != "reopen-refused" {
+		constraint := pgx.Identifier{"cut_fault_" + uniqueSuffix()}.Sanitize()
+		_, err = f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.child ADD CONSTRAINT %s CHECK (child_id <> '%s' OR NOT (labels ? 'rafiki/compaction-op')) NOT VALID`, constraint, id))
+		ck.NoError(err)
+		t.Cleanup(func() {
+			_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.child DROP CONSTRAINT "+constraint)
+		})
+	}
 	f.compact(launched.Pid, "terminates because the intent is refused")
 	f.awaitPhase(id, "failed")
 	cutEventually(t, ctx, "parent received the terminal settlement", func() bool {
@@ -562,11 +582,32 @@ func TestCompactionClaudeManagedRetiringExitOnLaunchRefusal(t *testing.T) {
 		defer up.mu.Unlock()
 		return slices.ContainsFunc(up.bodies, func(body []byte) bool { return strings.Contains(string(body), "agent "+id) })
 	}, f.d.stderr)
-	cutEventually(t, ctx, "orphaned task and Vault revoke", func() bool {
+	wantRevokes := int64(0)
+	if mode == "live-token" {
+		wantRevokes = 1
+	}
+	cutEventually(t, ctx, "orphaned task and ended Vault use", func() bool {
 		rows, err := ts.List(ctx, tasks.ListFilter{Ledger: &ledger})
-		return err == nil && len(rows) == 1 && rows[0].Status == tasks.StatusOrphaned && revokes.Load() == 1
+		var ended bool
+		return err == nil && len(rows) == 1 && rows[0].Status == tasks.StatusOrphaned && revokes.Load() == wantRevokes &&
+			f.pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM conversations.vault_token WHERE child_id=$1`, id).Scan(&ended) == nil && ended
 	}, f.d.stderr)
-	ck.Eq(int64(1), revokes.Load())
+	var finalExpiry time.Time
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT expires_at FROM conversations.vault_token WHERE child_id=$1`, id).Scan(&finalExpiry))
+	if mode == "reopened-rollback" {
+		// Only reopening expires the old empty ciphertext; a tombstone with
+		// this newer expiry proves both reopen and subsequent restoration.
+		ck.True(finalExpiry.Before(expiry))
+	} else {
+		ck.True(expiry.Equal(finalExpiry))
+	}
+	cutEventually(t, ctx, "no unexpected active replacement", func() bool {
+		row, e := f.client.GetChild(ctx, authorize(f.token, connect.NewRequest(&pb.GetChildRequest{ChildId: id})))
+		return e == nil && row.Msg.GetChild().GetStatus() == "exited"
+	}, f.d.stderr)
+	for _, e := range fakeEvents(t, f.events) {
+		ck.False(e.Event == "launch" && e.Pid != launched.Pid && e.Pid != parentLaunch.Pid, "failed Vault/intent transition spawned a successor")
+	}
 }
 
 // Hold the conversation's update lock after its first complete request.
