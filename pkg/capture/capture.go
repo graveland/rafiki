@@ -411,6 +411,19 @@ func (s *CaptureStore) MarkClearPending(ctx context.Context, externalRef string)
 	return nil
 }
 
+// ClearPendingForConversation disarms a cut's marker after capture is closed
+// and drained. It never moves the head or removes a committed clear root.
+func (s *CaptureStore) ClearPendingForConversation(ctx context.Context, convID string) error {
+	tag, err := s.pool.Exec(ctx, `UPDATE conversations.conversation SET clear_pending=false WHERE id=$1::uuid`, convID)
+	if err != nil {
+		return fmt.Errorf("disarm clear pending: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return errors.New("disarm clear pending: conversation not found")
+	}
+	return nil
+}
+
 type TurnIntent struct {
 	ID             string // optional pre-minted turn id (UUID); empty keeps the DB default (uuidv7())
 	ConversationID string

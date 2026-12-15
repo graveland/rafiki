@@ -21,7 +21,7 @@ type captureHandoverWitness struct {
 
 func qualifyCaptureHandover(s captureFlight, r server.CaptureReport) *captureHandoverWitness {
 	a := r.Attachment
-	if s.cut == nil || r.ThreadID != "" || r.ReleaseOnly || r.Err != "" || r.TurnErr != "" ||
+	if !s.pendingHandover() || r.ThreadID != "" || r.ReleaseOnly || r.Err != "" || r.TurnErr != "" || r.WitnessErr != nil ||
 		r.ResponseMessageID == "" || a == nil || a.TurnID != r.TurnID || r.ConversationID != s.handover.Conversation || a.ConversationID != r.ConversationID {
 		return nil
 	}
@@ -62,7 +62,7 @@ func (f *captureFlights) recordWitness(child string, witness *captureHandoverWit
 // captureDisplayPair is solely a projection of nodes already committed in the
 // same append, not evidence that this request carried the handover.
 func captureDisplayPair(s captureFlight, r server.CaptureReport) (*conv.Node, *conv.Node) {
-	if s.cut == nil || r.ThreadID != "" || r.ConversationID != s.handover.Conversation {
+	if !s.pendingHandover() || r.ThreadID != "" || r.ConversationID != s.handover.Conversation {
 		return nil, nil
 	}
 	for i, n := range r.Rows {

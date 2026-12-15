@@ -11,7 +11,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/convtree"
-	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/slashcmd"
 )
 
@@ -45,9 +45,9 @@ func (s *CaptureStore) CompletedRequestAttachment(ctx context.Context, convID, t
 // MatchesHandoverRequest checks the actual wire message as well as the
 // attachment. A predecessor attach can reuse unchecked prefix positions, and
 // an empty request can inherit a head without sending that prefix at all.
-func (a *RequestAttachment) MatchesHandoverRequest(req *anthropicreq.Request) bool {
+func (a *RequestAttachment) MatchesHandoverRequest(req *anthropicreq.Request, text string) bool {
 	ms, err := requestMessages(req)
-	return err == nil && len(ms) != 0 && len(a.Path) >= 2 &&
+	return err == nil && matchesHandoverEnvelope(ms, text) && len(a.Path) >= 2 &&
 		convtree.Equal(ms[0], convtree.Msg{Role: a.Path[1].Msg.Role.String(), Content: a.Path[1].Content})
 }
 
@@ -59,13 +59,46 @@ func (a *RequestAttachment) HandoverNodes(text, previousHead string) (boundary, 
 	}
 	root, user := a.Path[0], a.Path[1]
 	if !conv.IsClearBoundary(root) || root.ParentID != "" || root.DerivedFromID != previousHead || user.ParentID != root.ID ||
-		user.Msg.Role != msg.User || len(user.Msg.Content) != 1 {
-		return nil, nil
-	}
-	if block, ok := user.Msg.Content[0].(msg.Text); !ok || block.Text != text {
+		!matchesHandoverEnvelope([]convtree.Msg{{Role: user.Msg.Role.String(), Content: user.Content}}, text) {
 		return nil, nil
 	}
 	return root, user
+}
+
+// The recorded Claude /clear request has reminder and local-command blocks
+// before the prompt. Require its entire last block, not a substring or a
+// flattened transcript. Reject any competing handover envelope in the request.
+func matchesHandoverEnvelope(msgs []convtree.Msg, envelope string) bool {
+	if envelope == "" || len(msgs) == 0 || msgs[0].Role != "user" {
+		return false
+	}
+	found := false
+	for i, m := range msgs {
+		var blocks []struct {
+			Type string
+			Text string
+		}
+		if err := json.Unmarshal(m.Content, &blocks); err != nil {
+			var text string
+			if json.Unmarshal(m.Content, &text) != nil {
+				continue
+			}
+			blocks = append(blocks, struct{ Type, Text string }{"text", text})
+		}
+		for j, b := range blocks {
+			if b.Type != "text" {
+				continue
+			}
+			kind, _, _ := inject.Classify(b.Text)
+			if b.Text == envelope || kind == inject.KindHandover {
+				if i != 0 || j != len(blocks)-1 || b.Text != envelope {
+					return false
+				}
+				found = true
+			}
+		}
+	}
+	return found
 }
 
 type replacementClearKey struct{}
@@ -83,8 +116,7 @@ func replacementClearMessages(ctx context.Context, msgs []convtree.Msg) ([]convt
 	if !ok {
 		return msgs, nil
 	}
-	text, _ := json.Marshal(cfg.handover)
-	if cfg.handover == "" || !convtree.Equal(msgs[0], convtree.Msg{Role: "user", Content: text}) {
+	if !matchesHandoverEnvelope(msgs, cfg.handover) {
 		return nil, errors.New("capture: pending replacement clear requires the handover request")
 	}
 	marker, _ := json.Marshal(slashcmd.ClearBoundaryText)

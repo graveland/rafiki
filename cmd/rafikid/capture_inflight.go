@@ -31,6 +31,8 @@ type captureFlight struct {
 	metadata    chan struct{} // non-nil only while awaiting bind for this generation
 	handover    captureHandoverSpec
 	witness     *captureHandoverWitness
+	finished    bool
+	aborting    bool // sealed until marker cleanup succeeds
 }
 
 type captureFlights struct {
@@ -62,12 +64,13 @@ func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake
 	// A per-child credential cannot bypass a cut on its own child by omitting
 	// or substituting the routing header. Ordinary capture is unchanged.
 	f.mu.Lock()
-	if in.CredentialChild != "" && in.CredentialChild != child && f.flight(in.CredentialChild).cut != nil {
+	credentialFlight := f.flight(in.CredentialChild)
+	if in.CredentialChild != "" && in.CredentialChild != child && (credentialFlight.cut != nil || credentialFlight.closing != nil) {
 		f.mu.Unlock()
 		return server.CapturePermit{}, false
 	}
 	s := f.flight(child)
-	if s.closing != nil && s.metadata == nil {
+	if s.closing != nil && (s.metadata == nil || s.aborting) {
 		f.mu.Unlock()
 		return server.CapturePermit{}, false
 	}
@@ -111,10 +114,12 @@ func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake
 	f.save(child, s)
 	f.mu.Unlock()
 	return server.CapturePermit{
-		Generation: s.generation, Replacement: s.cut != nil, Handover: s.handover.Text,
+		Generation: s.generation, Replacement: s.pendingHandover(), Handover: s.handover.Text,
 		Done: sync.OnceFunc(func() { f.complete(child) }),
 	}, true
 }
+
+func (s captureFlight) pendingHandover() bool { return s.cut != nil && !s.finished }
 
 func (f *captureFlights) complete(child string) {
 	f.mu.Lock()
@@ -142,7 +147,7 @@ func (c *Controller) closeCaptureIntake(ctx context.Context, child, retired stri
 	f := &c.captureFlights
 	f.mu.Lock()
 	before := f.flight(child)
-	if before.closing != nil || (before.cut != nil && before.replacement != retired) {
+	if before.closing != nil || (before.cut != nil && (!before.finished || before.replacement != retired)) {
 		f.mu.Unlock()
 		return nil, errors.New("capture intake already closed or session mismatch")
 	}
@@ -176,7 +181,7 @@ func (c *Controller) reopenCaptureIntake(cut *captureCut) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
-	if s.closing == cut && s.metadata == nil {
+	if s.closing == cut && s.cut != cut && s.metadata == nil && !s.aborting {
 		s.closing = nil
 		f.save(cut.child, s)
 	}
@@ -190,11 +195,11 @@ func (c *Controller) bumpCaptureGeneration(cut *captureCut, spec captureHandover
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
-	if s.closing != cut || s.count != 0 || s.metadata != nil || s.cut == cut || (s.cut != nil && s.replacement != cut.retired) {
+	if s.closing != cut || s.count != 0 || s.metadata != nil || s.aborting || s.cut == cut || (s.cut != nil && s.replacement != cut.retired) {
 		return false
 	}
 	s.generation++
-	s.cut, s.replacement, s.metadata, s.handover, s.witness = cut, "", make(chan struct{}), spec, nil
+	s.cut, s.replacement, s.metadata, s.handover, s.witness, s.finished = cut, "", make(chan struct{}), spec, nil, false
 	f.save(cut.child, s)
 	return true
 }
@@ -209,11 +214,14 @@ func (c *Controller) bindCaptureReplacement(cut *captureCut, session string) boo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
-	if s.cut != cut {
+	if s.cut != cut || s.finished {
 		return false
 	}
 	if s.metadata == nil {
-		return s.replacement == session
+		return s.closing == nil && s.replacement == session
+	}
+	if s.closing != cut {
+		return false
 	}
 	close(s.metadata)
 	s.replacement, s.metadata, s.closing = session, nil, nil
@@ -221,23 +229,148 @@ func (c *Controller) bindCaptureReplacement(cut *captureCut, session string) boo
 	return true
 }
 
-// resetCaptureIntake restores ordinary admission after the phase driver has
-// established that the cut's attribution is no longer needed (e.g. a fresh
-// ordinary Resume). It never resets the generation or an active reservation.
-func (c *Controller) resetCaptureIntake(cut *captureCut) bool {
+// finishCaptureCut takes the exact accepted witness, after the driver has
+// committed its phase and verified the clear was consumed. New permits now use
+// ordinary capture behavior, but admission still fences the retired session.
+// Already admitted requests keep their original permit until Done.
+func (c *Controller) finishCaptureCut(cut *captureCut, witness captureHandoverWitness) bool {
 	f := &c.captureFlights
-	defer f.live.lock(cut.child)()
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
-	if s.cut != cut || s.count != 0 {
+	if s.cut != cut || s.closing != nil || s.witness == nil || *s.witness != witness {
 		return false
 	}
+	s.finished = true
+	s.handover.Text = ""
+	f.save(cut.child, s)
+	return true
+}
+
+// finishedCaptureSession tells the ordinary lifecycle whether a finished cut
+// still owns attribution. Use it under the same lifecycle claim as closure.
+func (c *Controller) finishedCaptureSession(child string) (string, bool) {
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(child)
+	return s.replacement, s.finished
+}
+
+// armCaptureClear bridges the first new HTTP request racing trusted /clear
+// metadata. Before sending /clear, close/drain the current binding, mark its
+// ordinary clear and arm this exact closure. Do not drain synchronously from
+// report effects or while holding locks those effects need.
+func (c *Controller) armCaptureClear(closure *captureCut) bool {
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(closure.child)
+	if !s.finished || s.closing != closure || s.count != 0 || s.metadata != nil || s.aborting {
+		return false
+	}
+	s.metadata = make(chan struct{})
+	f.save(closure.child, s)
+	return true
+}
+
+// rebindCaptureAfterClear takes only trusted metadata from the armed /clear's
+// current launch. Persist adoption before releasing waiting HTTP requests.
+// No drain or report lock is taken in the metadata callback.
+func (c *Controller) rebindCaptureAfterClear(closure *captureCut, session string) bool {
+	if !server.ValidClaudeCaptureSession(session) || session == closure.retired {
+		return false
+	}
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(closure.child)
+	if !s.finished || s.closing != closure || s.metadata == nil || session == s.cut.retired {
+		return false
+	}
+	close(s.metadata)
+	s.replacement, s.metadata, s.closing = session, nil, nil
+	f.save(closure.child, s)
+	return true
+}
+
+// resetCaptureIntake is only for a finished cut with a fresh, drained closure
+// (not the original cut handle or an armed clear). The ordinary Resume caller
+// must settle prior launches and any ordinary clear before dropping attribution.
+func (c *Controller) resetCaptureIntake(closure *captureCut) bool {
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(closure.child)
+	if !s.finished || s.closing != closure || s.count != 0 || s.metadata != nil || s.aborting {
+		return false
+	}
+	f.save(closure.child, captureFlight{generation: s.generation + 1})
+	return true
+}
+
+// rollbackCaptureCut seals the pending cut (bound or unbound), drains writes
+// and report effects, and clears its exact conversation marker before restoring
+// ordinary intake. A timeout or DB error leaves intake sealed for a retry.
+// The lifecycle owner must stop replacement use and serialize cleanup against
+// phase writes, marker creation and any new slash command. Never call from
+// a capture report effect, since it waits for that report's Done.
+func (c *Controller) rollbackCaptureCut(ctx context.Context, cut *captureCut, timeout time.Duration) error {
+	return c.rollbackCaptureMarker(ctx, cut, timeout, false)
+}
+
+// abortCaptureClear cancels an ordinary /clear before rebind, if the caller
+// knows the old binding still owns the launch (or the launch has been stopped).
+// Clear its marker while sealed, then restore the still-fenced old binding.
+func (c *Controller) abortCaptureClear(ctx context.Context, closure *captureCut, timeout time.Duration) error {
+	return c.rollbackCaptureMarker(ctx, closure, timeout, true)
+}
+
+func (c *Controller) rollbackCaptureMarker(ctx context.Context, cut *captureCut, timeout time.Duration, ordinaryClear bool) error {
+	f := &c.captureFlights
+	f.mu.Lock()
+	s := f.flight(cut.child)
+	matches := s.cut == cut && !s.finished
+	if ordinaryClear {
+		matches = s.finished && s.closing == cut
+	}
+	if !matches || c.captureStore == nil || s.handover.Conversation == "" {
+		f.mu.Unlock()
+		return errors.New("no pending capture cut to roll back")
+	}
+	s.closing, s.aborting = cut, true
 	if s.metadata != nil {
 		close(s.metadata)
+		s.metadata = nil
 	}
-	f.save(cut.child, captureFlight{generation: s.generation})
-	return true
+	f.save(cut.child, s)
+	f.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	if s.drained != nil {
+		select {
+		case <-s.drained:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := c.captureStore.ClearPendingForConversation(ctx, s.handover.Conversation); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s = f.flight(cut.child)
+	if s.closing != cut || !s.aborting || s.count != 0 {
+		return errors.New("capture cut changed during rollback")
+	}
+	if ordinaryClear {
+		s.closing, s.aborting = nil, false
+		f.save(cut.child, s)
+		return nil
+	}
+	f.save(cut.child, captureFlight{generation: s.generation + 1})
+	return nil
 }
 
 func (f *captureFlights) lockReport(r server.CaptureReport) (func(), captureFlight, bool) {

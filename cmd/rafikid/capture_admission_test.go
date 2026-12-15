@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -39,6 +41,18 @@ func (f captureSQLTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx
 	return ctx
 }
 func (f captureSQLTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+type failCaptureAttachmentTrace struct{ failed atomic.Bool }
+
+func (f *failCaptureAttachmentTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	if strings.Contains(d.SQL, "SELECT request_head_id::text") && f.failed.CompareAndSwap(false, true) {
+		ctx, cancel := context.WithCancel(ctx)
+		cancel()
+		return ctx
+	}
+	return ctx
+}
+func (*failCaptureAttachmentTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
 type captureHTTPTag struct{}
 
@@ -92,7 +106,11 @@ func captureMounted(t *testing.T, c *Controller, cs *capture.CaptureStore, upstr
 }
 
 func captureHTTPRequest(ctx context.Context, child, prev, text string, tools bool, ids ...string) *http.Request {
-	body := map[string]any{"model": "claude-test", "stream": true, "messages": []map[string]string{{"role": "user", "content": text}}}
+	return captureHTTPRequestMessages(ctx, child, prev, []map[string]any{{"role": "user", "content": text}}, tools, ids...)
+}
+
+func captureHTTPRequestMessages(ctx context.Context, child, prev string, messages []map[string]any, tools bool, ids ...string) *http.Request {
+	body := map[string]any{"model": "claude-test", "stream": true, "messages": messages}
 	if tools {
 		body["tools"] = []any{map[string]any{"name": "Bash", "input_schema": map[string]string{"type": "object"}}}
 	}
@@ -127,7 +145,7 @@ func (w *captureDisconnect) Write([]byte) (int, error) {
 	return 0, io.ErrClosedPipe
 }
 
-func captureTracedStore(t *testing.T, trace captureSQLTrace) *capture.CaptureStore {
+func captureTracedStore(t *testing.T, trace pgx.QueryTracer) *capture.CaptureStore {
 	t.Helper()
 	cfg, err := pgxpool.ParseConfig(os.Getenv("RAFIKI_TEST_DSN"))
 	if err != nil {
@@ -153,14 +171,14 @@ func TestCaptureMountedPairsSetupRefusalPanicDisconnectAndSuccess(t *testing.T) 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			var countAtFirst atomic.Int32
-			cs := captureTracedStore(t, func(_ context.Context, q string) {
+			cs := captureTracedStore(t, captureSQLTrace(func(_ context.Context, q string) {
 				if strings.Contains(q, "SELECT coalesce(t.thread_id") {
 					h.c.captureFlights.mu.Lock()
 					n := h.c.captureFlights.flight(child).count
 					h.c.captureFlights.mu.Unlock()
 					countAtFirst.Store(int32(n))
 				}
-			})
+			}))
 			entered, enter, release := captureBarrier(t)
 			defer release()
 			gateEntered, enterGate, releaseGate := captureBarrier(t)
@@ -242,18 +260,24 @@ func TestCaptureHandoverWitnessOwnTurnAndLateOldRequests(t *testing.T) {
 	h := newCaptureHarness(t)
 	child := "c_" + uuid.NewString()
 	h.c.st.Insert(&childstore.Session{ChildID: child, Kind: protocol.KindClaude, Status: protocol.StatusIdle})
-	h.c.convs = capture.NewCaptureStore(pool).ConvStore()
+	h.gate[child] = recordingGate{h: h}
+	h.c.captureStore = capture.NewCaptureStore(pool)
+	h.c.convs = h.c.captureStore.ConvStore()
 	h.c.evlog = eventlogdb.New(pool)
 	handoverRead, enterRead, releaseRead := captureBarrier(t)
 	defer releaseRead()
 	unrelatedUpstream, enterUpstream, releaseUpstream := captureBarrier(t)
 	defer releaseUpstream()
 	var gated atomic.Bool
-	cs := captureTracedStore(t, func(ctx context.Context, q string) {
+	var attachmentReads atomic.Int32
+	cs := captureTracedStore(t, captureSQLTrace(func(ctx context.Context, q string) {
+		if strings.Contains(q, "SELECT request_head_id::text") {
+			attachmentReads.Add(1)
+		}
 		if ctx.Value(captureHTTPTag{}) == "handover" && strings.Contains(q, "created_at >= $2") && gated.CompareAndSwap(false, true) {
 			enterRead()
 		}
-	})
+	}))
 	mux, calls := captureMounted(t, h.c, cs, func(n int, _ *http.Request) {
 		if n == 3 {
 			enterUpstream()
@@ -322,10 +346,11 @@ func TestCaptureHandoverWitnessOwnTurnAndLateOldRequests(t *testing.T) {
 		unrelated <- captureServe(mux, captureHTTPRequest(t.Context(), child, "msg_1", "unrelated branch", true, captureNew))
 	}()
 	captureAwait(t, unrelatedUpstream)
+	blocks := captureCorpusHandover(t, text)
 	witnessed := make(chan int, 1)
 	go func() {
 		ctx := context.WithValue(t.Context(), captureHTTPTag{}, "handover")
-		witnessed <- captureServe(mux, captureHTTPRequest(ctx, child, "", text, true, captureNew))
+		witnessed <- captureServe(mux, captureHTTPRequestMessages(ctx, child, "", []map[string]any{{"role": "user", "content": blocks}}, true, captureNew))
 	}()
 	captureAwait(t, handoverRead)
 	releaseUpstream()
@@ -351,6 +376,9 @@ func TestCaptureHandoverWitnessOwnTurnAndLateOldRequests(t *testing.T) {
 	ck.NotNil(user)
 	ck.Eq(proof.Boundary, boundary.ID)
 	ck.Eq(proof.Handover, user.ID)
+	var storedBlocks []map[string]any
+	ck.NoError(json.Unmarshal(user.Content, &storedBlocks))
+	ck.EqDeep(blocks, storedBlocks, "all recorded Claude blocks and fields are preserved")
 	ck.Eq(proof.RequestHead, attachment.HeadID)
 	_, err = cs.CompletedRequestAttachment(t.Context(), convID, proof.Turn, proof.CreatedAt.Add(time.Second))
 	ck.ErrorIs(err, pgx.ErrNoRows, "turn timestamp is part of the durable lookup key")
@@ -377,4 +405,215 @@ func TestCaptureHandoverWitnessOwnTurnAndLateOldRequests(t *testing.T) {
 		}
 	}
 	ck.Eq(1, count, "boundary replay deduplicated with monotonically assigned event ordinals")
+	wrong := proof
+	wrong.Turn = uuid.NewString()
+	ck.False(h.c.finishCaptureCut(cut, wrong))
+	ck.True(h.c.finishCaptureCut(cut, proof))
+	ck.False(h.c.resetCaptureIntake(cut), "finish alone does not lift the retired fence")
+	ck.Eq(http.StatusServiceUnavailable, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "late", true, captureOld)))
+	reads := attachmentReads.Load()
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "ordinary main", true, captureNew)))
+	ck.Eq(reads, attachmentReads.Load(), "no attachment walks after finish")
+	read()
+	beforeHelper := turns
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "ordinary helper", false, captureNew)))
+	read()
+	ck.Eq(beforeHelper+1, turns, "unmarked helper uses ordinary routing, not a minted branch")
+	h.drain()
+	ck.True(slices.Contains(h.log, "persisted:msg_6"), "ordinary release-only response drives its own gate")
+
+	clear, err := h.c.closeCaptureIntake(t.Context(), child, captureNew, time.Second)
+	ck.NoError(err)
+	ck.NoError(cs.MarkClearPending(t.Context(), child))
+	ck.True(h.c.armCaptureClear(clear))
+	ck.False(h.c.resetCaptureIntake(clear), "cannot lift a fence with ordinary clear armed")
+	h.c.reopenCaptureIntake(clear)
+	ck.False(h.c.rebindCaptureAfterClear(clear, captureOld))
+	adopted := uuid.NewString()
+	ck.True(h.c.rebindCaptureAfterClear(clear, adopted))
+	for _, retired := range []string{captureOld, captureNew} {
+		ck.Eq(http.StatusServiceUnavailable, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "old", true, retired)))
+	}
+	read()
+	ck.True(pending)
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "after ordinary clear", true, adopted)))
+	read()
+	ck.False(pending)
+	ck.Eq(reads, attachmentReads.Load())
+	failedClear, err := h.c.closeCaptureIntake(t.Context(), child, adopted, time.Second)
+	ck.NoError(err)
+	ck.NoError(cs.MarkClearPending(t.Context(), child))
+	ck.True(h.c.armCaptureClear(failedClear))
+	ck.NoError(h.c.abortCaptureClear(t.Context(), failedClear, time.Second))
+	read()
+	ck.False(pending, "failed ordinary clear must disarm before restoring the prior binding")
+	ck.Eq(http.StatusServiceUnavailable, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "retired", true, captureOld)))
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "after aborted /clear", true, adopted)))
+	resume, err := h.c.closeCaptureIntake(t.Context(), child, adopted, time.Second)
+	ck.NoError(err)
+	ck.True(h.c.resetCaptureIntake(resume))
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "ordinary Resume", true)))
+
+}
+
+func captureCorpusHandover(t *testing.T, text string) []map[string]any {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	raw, err := os.ReadFile(filepath.Join("..", "..", "testdata", "claude-capture", "000020-request.http"))
+	ck.NoError(err)
+	_, body, ok := strings.Cut(string(raw), "\r\n\r\n")
+	ck.True(ok)
+	var req struct {
+		Messages []struct {
+			Role    string
+			Content []map[string]any
+		}
+	}
+	ck.NoError(json.Unmarshal([]byte(body), &req))
+	ck.Eq("user", req.Messages[0].Role)
+	blocks := req.Messages[0].Content
+	ck.Eq(8, len(blocks))
+	ck.Eq("Reply with exactly one word: fresh", blocks[len(blocks)-1]["text"])
+	blocks[len(blocks)-1]["text"] = text
+	return blocks
+}
+
+type captureCutFixture struct {
+	http.Handler
+	c                            *Controller
+	store                        *capture.CaptureStore
+	pool                         *pgxpool.Pool
+	cut                          *captureCut
+	child, convID, text, oldHead string
+}
+
+func newCaptureCutFixture(t *testing.T, h *captureHarness, trace pgx.QueryTracer, mark bool) captureCutFixture {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	pool := openTestPool(t)
+	cs := capture.NewCaptureStore(pool)
+	if trace != nil {
+		cs = captureTracedStore(t, trace)
+	}
+	h.c.captureStore = cs
+	child := "c_" + uuid.NewString()
+	h.c.st.Insert(&childstore.Session{ChildID: child, Kind: protocol.KindClaude, Status: protocol.StatusIdle})
+	h.gate[child] = recordingGate{h: h}
+	mux, _ := captureMounted(t, h.c, cs, nil, nil)
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), child, "", "old", true, captureOld)))
+	var convID, oldHead string
+	ck.NoError(pool.QueryRow(t.Context(), `SELECT id::text, head_id::text FROM conversations.conversation WHERE external_ref=$1`, child).Scan(&convID, &oldHead))
+	cut, err := h.c.closeCaptureIntake(t.Context(), child, captureOld, time.Second)
+	ck.NoError(err)
+	text := compactionEnvelope(compactops.Op{ID: "cop_capture_fixture", HandoverSource: "text"}, "take over")
+	ck.True(h.c.bumpCaptureGeneration(cut, captureHandoverSpec{Conversation: convID, PreviousHead: oldHead, Text: text}))
+	if mark {
+		ck.NoError(cs.MarkClearPending(t.Context(), child))
+	}
+	return captureCutFixture{mux, h.c, cs, pool, cut, child, convID, text, oldHead}
+}
+
+func (f captureCutFixture) state(t *testing.T) (pending bool, head string) {
+	t.Helper()
+	assert.NewAborting(t).NoError(f.pool.QueryRow(t.Context(), `SELECT clear_pending, head_id::text FROM conversations.conversation WHERE id=$1`, f.convID).Scan(&pending, &head))
+	return pending, head
+}
+
+func TestCaptureHandoverWitnessRejectsAmbiguousCorpusEnvelope(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newCaptureCutFixture(t, newCaptureHarness(t), nil, true)
+	ck.True(f.c.bindCaptureReplacement(f.cut, captureNew))
+	blocks := captureCorpusHandover(t, f.text)
+	block := func(text string) map[string]any { return map[string]any{"type": "text", "text": text} }
+	user := func(content any) map[string]any { return map[string]any{"role": "user", "content": content} }
+	other := compactionEnvelope(compactops.Op{ID: "cop_other", HandoverSource: "text"}, "take over")
+	for name, messages := range map[string][]map[string]any{
+		"wrong-role":         {{"role": "assistant", "content": blocks}},
+		"wrong-message":      {user("earlier user"), user(blocks)},
+		"wrong-position":     {user(append(slices.Clone(blocks), block("not the envelope")))},
+		"duplicate-block":    {user(append([]map[string]any{block(f.text)}, blocks...))},
+		"duplicate-message":  {user(blocks), user(f.text)},
+		"other-envelope":     {user(append(slices.Clone(blocks[:7]), block(other)))},
+		"competing-envelope": {user(append([]map[string]any{block(other)}, blocks...))},
+		"wrapped":            {user(append(slices.Clone(blocks[:7]), block("prefix "+f.text)))},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ck.Eq(http.StatusOK, captureServe(f, captureHTTPRequestMessages(t.Context(), f.child, "", messages, true, captureNew)))
+			pending, head := f.state(t)
+			ck.True(pending, "unqualified request consumed the clear")
+			ck.Eq(f.oldHead, head)
+			_, ok := f.c.captureWitness(f.cut)
+			ck.False(ok)
+		})
+	}
+}
+
+func TestCaptureWitnessReadFailureKeepsPersistedGate(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newCaptureHarness(t)
+	trace := &failCaptureAttachmentTrace{}
+	f := newCaptureCutFixture(t, h, trace, true)
+	ck.True(f.c.bindCaptureReplacement(f.cut, captureNew))
+	h.drain()
+	before := len(h.log)
+	ck.Eq(http.StatusOK, captureServe(f, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureNew)))
+	ck.True(trace.failed.Load(), "fault reached exactly the attachment read")
+	var status string
+	ck.NoError(f.pool.QueryRow(t.Context(), `SELECT status FROM conversations.conversation_turn WHERE conversation_id=$1 AND response_message_id='msg_2'`, f.convID).Scan(&status))
+	ck.Eq("complete", status)
+	_, ok := h.c.captureWitness(f.cut)
+	ck.False(ok)
+	h.drain()
+	log := h.log[before:]
+	ck.True(slices.Contains(log, "persisted:msg_2"))
+	ck.False(slices.Contains(log, "error:capture_not_persisted"))
+	ck.False(slices.Contains(log, "released"))
+}
+
+func TestCaptureCutRollbackClearsBeforeReopening(t *testing.T) {
+	for _, phase := range []string{"before-mark", "unbound", "bound", "after-clear"} {
+		t.Run(phase, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			f := newCaptureCutFixture(t, newCaptureHarness(t), nil, phase != "before-mark")
+			if phase == "bound" || phase == "after-clear" {
+				ck.True(f.c.bindCaptureReplacement(f.cut, captureNew))
+			}
+			if phase == "after-clear" {
+				ck.Eq(http.StatusOK, captureServe(f, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureNew)))
+			}
+			pending, head := f.state(t)
+			ck.Eq(phase == "unbound" || phase == "bound", pending)
+			ck.False(f.c.resetCaptureIntake(f.cut))
+			f.c.reopenCaptureIntake(f.cut)
+			ck.Eq(http.StatusServiceUnavailable, captureServe(f, captureHTTPRequest(t.Context(), f.child, "", "late", true, captureOld)))
+
+			if phase == "bound" {
+				permit, ok := f.c.ReserveCapture(t.Context(), server.CaptureIntake{Session: f.child, ClaudeSession: captureNew, Authenticated: true, HasStore: true})
+				ck.True(ok)
+				defer permit.Done()
+				ck.ErrorIs(f.c.rollbackCaptureCut(t.Context(), f.cut, time.Millisecond), context.DeadlineExceeded)
+				ck.Eq(http.StatusServiceUnavailable, captureServe(f, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureNew)))
+				stillPending, _ := f.state(t)
+				ck.True(stillPending, "abort did not clear the marker under a running writer")
+				permit.Done()
+			}
+			// Lock the conversation row so the cleanup UPDATE deterministically
+			// times out; intake must stay sealed even after that failure.
+			tx, err := f.pool.Begin(t.Context())
+			ck.NoError(err)
+			defer func() { _ = tx.Rollback(t.Context()) }()
+			_, err = tx.Exec(t.Context(), `SELECT id FROM conversations.conversation WHERE id=$1 FOR UPDATE`, f.convID)
+			ck.NoError(err)
+			ck.ErrorIs(f.c.rollbackCaptureCut(t.Context(), f.cut, 100*time.Millisecond), context.DeadlineExceeded)
+			ck.False(f.c.bindCaptureReplacement(f.cut, captureNew))
+			ck.Eq(http.StatusServiceUnavailable, captureServe(f, captureHTTPRequest(t.Context(), f.child, "", "late", true, captureOld)))
+			ck.NoError(tx.Rollback(t.Context()))
+			ck.NoError(f.c.rollbackCaptureCut(t.Context(), f.cut, time.Second))
+			pending, after := f.state(t)
+			ck.False(pending)
+			ck.Eq(head, after, "cleanup never moves a stored head")
+			ck.Eq(http.StatusOK, captureServe(f, captureHTTPRequest(t.Context(), f.child, "", "ordinary after cleanup", true, captureOld)))
+		})
+	}
 }

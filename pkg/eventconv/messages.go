@@ -102,10 +102,18 @@ func EventFromNode(childID string, n *conv.Node) *rafikiv1.Event {
 }
 
 func compactHandoverBoundary(n *conv.Node) *rafikiv1.CompactionBoundary {
-	if n == nil || n.Msg.Role != msg.User || len(n.Msg.Content) != 1 {
+	if n == nil || n.Msg.Role != msg.User || len(n.Msg.Content) == 0 {
 		return nil
 	}
-	text, ok := n.Msg.Content[0].(msg.Text)
+	last := len(n.Msg.Content) - 1
+	for _, block := range n.Msg.Content[:last] {
+		if text, ok := block.(msg.Text); ok {
+			if kind, _, _ := inject.Classify(text.Text); kind == inject.KindHandover {
+				return nil
+			}
+		}
+	}
+	text, ok := n.Msg.Content[last].(msg.Text)
 	if !ok {
 		return nil
 	}

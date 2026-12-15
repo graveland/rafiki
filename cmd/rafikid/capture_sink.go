@@ -61,7 +61,7 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 		return
 	}
 	defer unlock()
-	if flight.cut != nil && r.ReleaseOnly {
+	if flight.pendingHandover() && r.ReleaseOnly {
 		return
 	}
 	witness := qualifyCaptureHandover(flight, r)

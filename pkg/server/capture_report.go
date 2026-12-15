@@ -22,6 +22,7 @@ type CaptureReport struct {
 	Generation        uint64 // zero when the sink does not reserve
 	ClaudeSession     string
 	Attachment        *capture.RequestAttachment
+	WitnessErr        error // attachment read failed; does not invalidate persistence or gate release
 	ConversationID    string
 	TurnID            string
 	ResponseMessageID string // the response's message id; "" when it was not stored
@@ -143,8 +144,8 @@ func (p *MessagesProxy) reportCapture(r *http.Request, cr captureRef, req *anthr
 				defer cancel()
 				attachment, err := store.CompletedRequestAttachment(ctx, cr.convID, cr.turnID, cr.createdAt)
 				if err != nil {
-					report.Err = "read request attachment: " + err.Error()
-				} else if attachment.MatchesHandoverRequest(cr.req) {
+					report.WitnessErr = err
+				} else if attachment.MatchesHandoverRequest(cr.req, cr.handover) {
 					report.Attachment = attachment
 				}
 			}
