@@ -182,6 +182,7 @@ func newRootCmd() *cobra.Command {
 		newRepoCmd(),
 		newProfileCmd(),
 		newBudgetCmd(),
+		newSettingsCmd(),
 		newRenameCmd(),
 		newNotifyCmd(),
 		newLoginCmd(),
