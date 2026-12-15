@@ -122,12 +122,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	}
 	// Reuse the exact row ID even if a previous attempt retired it. This is an
 	// explicit operator re-drive, never the automatic resend of a second row.
-	if _, err = c.pool.Exec(ctx, `WITH owned AS MATERIALIZED (
- SELECT c.child_id FROM conversations.child c JOIN conversations.child_compaction o USING (child_id)
- WHERE o.id=$1 AND c.child_id=$2 AND c.daemon_id=$5 AND c.closed_at IS NULL
-   AND o.phase='delivering' AND c.labels->>'rafiki/compaction-op'=$1 FOR SHARE OF c, o
- ) UPDATE conversations.agent_inbox SET state='pending',updated_at=now(),drop_reason=NULL,body=$4
- WHERE id=$1 AND child_id=(SELECT child_id FROM owned) AND source=$3`, op.ID, id, claudeHandoverSource, envelope, c.daemonID); err != nil {
+	if err = c.rependClaudeHandover(ctx, next, envelope); err != nil {
 		c.failClaudeCompaction(next, run, "cannot prepare explicit Claude recovery hand-over")
 		return true, result, err
 	}
@@ -141,4 +136,14 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	failed = false
 	c.kickCompaction(id)
 	return true, result, nil
+}
+
+func (c *Controller) rependClaudeHandover(ctx context.Context, op compactops.Op, envelope string) error {
+	_, err := c.pool.Exec(ctx, `WITH owned AS MATERIALIZED (
+ SELECT c.child_id FROM conversations.child c JOIN conversations.child_compaction o USING (child_id)
+ WHERE o.id=$1 AND c.child_id=$2 AND c.daemon_id=$5 AND c.closed_at IS NULL
+   AND o.phase='delivering' AND c.labels->>'rafiki/compaction-op'=$1 FOR SHARE OF c, o
+ ) UPDATE conversations.agent_inbox SET state='pending',updated_at=now(),drop_reason=NULL,body=$4
+ WHERE id=$1 AND child_id=(SELECT child_id FROM owned) AND source=$3`, op.ID, op.ChildID, claudeHandoverSource, envelope, c.daemonID)
+	return err
 }

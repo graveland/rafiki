@@ -201,3 +201,37 @@ func TestCompactionClaudeRetiringExitTailRunsOnceOnRelease(t *testing.T) {
 	c.releaseCompaction(id)
 	a.Eq(1, runs)
 }
+
+func TestCompactionClaudeRependFencesOwnershipAndPhase(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	c.inboxStore = inboxdb.New(f.pool)
+	op, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	a.NoError(c.ensureClaudeHandoverRow(t.Context(), op, "original"))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.agent_inbox WHERE id=$1`, op.ID)
+	})
+	_, err = c.inboxStore.Reject(t.Context(), []string{op.ID}, "fixture")
+	a.NoError(err)
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=labels||jsonb_build_object('rafiki/compaction-op',$1::text),daemon_id='foreign-repend-fixture' WHERE child_id=$2`, op.ID, id)
+	a.NoError(err)
+	state := func() string {
+		var state string
+		a.NoError(f.pool.QueryRow(t.Context(), `SELECT state FROM conversations.agent_inbox WHERE id=$1`, op.ID).Scan(&state))
+		return state
+	}
+	a.NoError(c.rependClaudeHandover(t.Context(), op, "wrong owner"))
+	a.Eq("dropped", state())
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id=$1 WHERE child_id=$2`, c.daemonID, id)
+	a.NoError(err)
+	_, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{})
+	a.NoError(err)
+	a.NoError(c.rependClaudeHandover(t.Context(), op, "wrong phase"))
+	a.Eq("dropped", state())
+	_, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, compactops.PhaseFailed, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	a.NoError(c.rependClaudeHandover(t.Context(), op, "explicit retry"))
+	a.Eq("pending", state())
+}
