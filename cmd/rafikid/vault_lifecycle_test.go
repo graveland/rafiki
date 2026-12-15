@@ -40,9 +40,8 @@ import (
 // renewer and the end-of-use path make, records what it was asked, and can force
 // a refusal or a slow renewal.
 //
-// The lock is never held across a sleep, so two concurrent renewals really are
-// concurrent: inFlight/maxInFlight is how a test observes that the renewer does
-// not serialise independent rows.
+// The lock is never held across a delay or barrier. inFlight/maxInFlight
+// records actual overlap at the fake Vault.
 type lifecycleVault struct {
 	server *httptest.Server
 
@@ -56,6 +55,7 @@ type lifecycleVault struct {
 	leaseStatus     int
 	revokeStat      int
 	renewDelay      time.Duration
+	renewTogether   chan struct{} // if set, hold responses until two renewals overlap
 	leaseRenewDelay time.Duration
 	revokeDelay     time.Duration
 	inFlight        int
@@ -91,21 +91,35 @@ func (f *lifecycleVault) handle(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/auth/token/renew-self"):
 		f.mu.Lock()
 		f.renews = append(f.renews, token)
-		status, delay := f.renewStatus, f.renewDelay
+		status, delay, together := f.renewStatus, f.renewDelay, f.renewTogether
 		f.inFlight++
 		if f.inFlight > f.maxInFlight {
 			f.maxInFlight = f.inFlight
+			if together != nil && f.inFlight == 2 {
+				close(together)
+			}
 		}
 		f.mu.Unlock()
+		defer func() {
+			f.mu.Lock()
+			f.inFlight--
+			f.mu.Unlock()
+		}()
 		select {
 		case f.renewStarted <- struct{}{}:
 		default:
+		}
+		if together != nil {
+			select {
+			case <-together:
+			case <-r.Context().Done():
+				return
+			}
 		}
 		if delay > 0 {
 			time.Sleep(delay)
 		}
 		f.mu.Lock()
-		f.inFlight--
 		ttl := f.ttl
 		f.mu.Unlock()
 		if status != 0 {
@@ -537,16 +551,25 @@ func TestVaultLifecycleRenewsRowsConcurrently(t *testing.T) {
 	f.putToken(t, second, f.now.Add(300*time.Second))
 	f.life.pass(t.Context()) // fix both baselines at their full lifetime
 
-	f.fv.setRenewDelay(200 * time.Millisecond)
+	// Neither response can finish until the second request is in flight.
+	// The deadline only unblocks a broken (e.g. serial) pass; it is not a
+	// performance assertion. Use one deadline for the whole barrier.
+	f.fv.mu.Lock()
+	f.fv.renewTogether = make(chan struct{})
+	f.fv.mu.Unlock()
 	f.advance(250 * time.Second)
-	began := time.Now()
-	f.life.pass(t.Context())
-	elapsed := time.Since(began)
+	ctx, cancel := context.WithTimeout(t.Context(), vaultCallTimeout)
+	defer cancel()
+	f.life.pass(ctx)
 
+	ck.True(f.fv.peakConcurrency() >= 2, "the two renewals never reached the barrier together, peak %d", f.fv.peakConcurrency())
 	renews, _, _ := f.fv.counts()
 	ck.Eq(2, renews, "both due rows are renewed in the one pass")
-	ck.True(f.fv.peakConcurrency() >= 2, "the two renewals were in flight together, peak %d", f.fv.peakConcurrency())
-	ck.True(elapsed < 350*time.Millisecond, "a serial sweep would take a full delay per row, took %s", elapsed)
+	for _, id := range []string{first, second} {
+		expires, revoked := f.tokenExpiry(t, id)
+		ck.False(revoked, "renewal must leave %s live", id)
+		ck.True(expires.Equal(f.now.Add(120*time.Second)), "renewal must persist the new expiry for %s, got %s", id, expires)
+	}
 }
 
 // TestVaultLifecyclePrunesStaleLifetimes pins the baseline map's bound: a row

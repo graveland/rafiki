@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strconv"
-
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +37,9 @@ import (
 	"go.graveland.dev/rafiki/pkg/users"
 	"go.graveland.dev/rafiki/pkg/usersdb"
 )
+
+// Match the bounded relay tail in cmd/rafiki.
+const hostedModelRelayTailGrace = 5 * time.Second
 
 // Re-exec the test binary via real Admin.Launch, with its real proof pipe.
 // Only the transport fault and the fixture's CLI/env plumbing are synthetic;
@@ -72,7 +74,6 @@ func TestDarajaHostedModelPeer(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
 	defer cancel()
 	go func() { _, _ = io.Copy(io.Discard, life); cancel() }()
-	completed := make(chan struct{})
 	_, handler := srv.Routes()
 	lost := filepath.Join(dir, key.LaunchID+".lost")
 	_, shutdown := darajapbconnect.NewDarajaServiceHandler(hostedShutdownFault{Server: srv, faultFile: lost})
@@ -84,17 +85,27 @@ func TestDarajaHostedModelPeer(t *testing.T) {
 		_ = os.WriteFile(filepath.Join(dir, key.LaunchID+".stopping"), nil, 0600)
 		time.Sleep(500 * time.Millisecond) // spend part of stop budget before first exact query
 		shutdown.ServeHTTP(w, r)
-		close(completed)
 	})
 	connected := make(chan error, 1)
 	go func() {
 		connected <- daraja.Connect(ctx, daraja.ConnectOptions{SocketPath: arg("--connect-socket"), ChildID: key.ChildID,
 			Ticket: os.Getenv("RAFIKI_DARAJA_TICKET"), Handler: mux})
 	}()
+	var connectErr error
 	select {
-	case <-completed:
+	case <-srv.ShutdownRequested():
+		// Like serveDarajaConnection, stop reconnects without closing the
+		// active inverted server. ShutdownRequested precedes the reply;
+		// even ServeHTTP returning doesn't guarantee the bytes were flushed.
+		cancel()
+		tail := time.NewTimer(hostedModelRelayTailGrace)
+		defer tail.Stop()
+		select {
+		case connectErr = <-connected: // daemon closed the relay
+		case <-tail.C:
+		}
 	case <-ctx.Done():
-	case <-connected:
+	case connectErr = <-connected:
 		// The busy-slot fixture models a detached but live Host. Let the
 		// executor, not the disconnected relay, own its remaining lifetime.
 		if hostedFileExists(filepath.Join(dir, key.LaunchID+".detached")) {
@@ -102,6 +113,9 @@ func TestDarajaHostedModelPeer(t *testing.T) {
 		}
 	}
 	cancel()
+	if connectErr != nil && !errors.Is(connectErr, context.Canceled) && !errors.Is(connectErr, daraja.ErrRejected) {
+		t.Errorf("hosted Daraja connection: %v", connectErr)
+	}
 	if hostedFileExists(lost) {
 		until := time.Now().Add(8 * time.Second)
 		for !hostedFileExists(lost+".release") && time.Now().Before(until) {
