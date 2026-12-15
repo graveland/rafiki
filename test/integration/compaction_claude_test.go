@@ -29,6 +29,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/tasksdb"
@@ -649,4 +650,43 @@ func TestCompactionClaudeManagedAdoptsEarlyInit(t *testing.T) {
 	up.expectRequest(t, 1)
 	ck.StrContains(up.body(1), "deliver once after adopting early init")
 	f.awaitPhase(id, "done")
+}
+
+// This optional fault run delays the daemon's return from a successful real
+// managed Launch RPC. The overlay creates the named marker after the executor
+// has accepted the launch and waits for cancellation rather than returning
+// the reply to the phase driver. The ordinary candidate suite uses no hook.
+func TestCompactionClaudeFaultKillCrossesLaunch(t *testing.T) {
+	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+		t.Skip("requires the managed Launch return barrier overlay")
+	}
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	mark := filepath.Join(t.TempDir(), "launch-reply-held")
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_LAUNCH_BARRIER="+mark)
+	id := f.spawn("candidate is cancelled before its first call")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "retiring context")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "must not reach the model")
+	var exact []byte
+	cutEventually(t, ctx, "successful managed launch reply held", func() bool { var err error; exact, err = os.ReadFile(mark); return err == nil }, f.d.stderr)
+	successor := waitFakeEvent(t, f.events, "actual successor process", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	var saved string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT labels->>'rafiki/daraja-notice-launch' FROM conversations.child WHERE child_id=$1`, id).Scan(&saved))
+	ck.Eq(string(exact), saved)
+	_, err := f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	if err != nil {
+		ck.Eq("child_exited", rpcreason.Reason(err), "only exact already-stopped is acceptable: %v", err)
+	}
+	f.awaitPhase(id, "cancelled")
+	cutEventually(t, ctx, "raced successor process no longer exists", func() bool { return errors.Is(syscall.Kill(successor.Pid, 0), syscall.ESRCH) }, f.d.stderr)
+	_, err = f.client.Close(ctx, authorize(f.token, connect.NewRequest(&pb.CloseRequest{ChildId: id})))
+	ck.NoError(err)
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	ck.Eq(1, len(up.bodies), "no cancelled successor request was forwarded")
 }
