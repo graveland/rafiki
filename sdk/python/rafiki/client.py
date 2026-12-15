@@ -949,7 +949,9 @@ class Client:
         ancestors, ``"tree"`` for everything under the tagger's top-level
         ancestor, ``"owner"`` for every agent of the owner. Anyone who can
         read a node may tag it; only the tag's creator, that creator's
-        ancestors or a user credential may move or untag it.
+        ancestors or a user credential may move or untag it. The daemon
+        reserves ``compact-``: creating, replacing, or moving those tags
+        raises invalid_argument for callers otherwise allowed to do so.
 
         With ``tag_id`` empty this CREATES: ``name`` (1-64 of
         ``[a-z0-9._-]``, starting with a letter or digit) names the node
@@ -984,7 +986,9 @@ class Client:
         """Tombstone a tag's live row — the tag is revoked; nothing it
         pointed at is deleted. Only the tag's creator, that creator's
         ancestors or a user credential may untag it (permission_denied).
-        An unknown tag id and another owner's look the same: not_found."""
+        The daemon refuses untagging a reserved ``compact-`` tag with
+        invalid_argument after checking authority. An unknown tag id and
+        another owner's look the same: not_found."""
         req = _gen.control_pb.UntagRequest(tag_id=tag_id)
         self._call("Untag", req, _gen.control_pb.UntagResponse)
 

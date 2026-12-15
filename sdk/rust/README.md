@@ -583,6 +583,10 @@ refused before anything is stored or delivered.
 
 ## Errors: nothing is retried
 
+The `compact-` tag prefix is reserved for pre-compaction anchors. Callers cannot
+create, replace, move, or untag those tags (`invalid_argument`); normal read and
+fork visibility still applies.
+
 Every failure is an `Error` carrying a Connect `Code` (snake_case on the wire,
 `Code::as_str()`), the peer's message, and — when the peer attached a
 `google.rpc.ErrorInfo` — its `reason`. Nothing in this crate retries.

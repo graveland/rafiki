@@ -11,6 +11,7 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -400,6 +401,72 @@ func TestAgentTagToolRoundTripMovesByReportedNode(t *testing.T) {
 	moved, err := sp.Tag(ctx, tools.TagSpec{TagID: created.TagID, ExpectNodeID: rows[0].NodeID, Cursor: cursorAt(nodes[0])})
 	ck.Require().NoError(err, "a move taking expect_node_id from the listing")
 	ck.Eq(nodes[0].ID, moved.NodeID, "the tag moved to the node the cursor named")
+
+	ck.Require().NoError(sp.Untag(ctx, moved.TagID), "untag an ordinary tag")
+	_, ok, err := f.tags.Get(ctx, f.owner, moved.TagID)
+	ck.Require().NoError(err, "check the tag after untag")
+	ck.False(ok, "the ordinary tag is no longer live")
+}
+
+func TestCompactionTagToolsRefuseMutation(t *testing.T) {
+	f := newForkFixture(t)
+	ctx := context.Background()
+	l := f.lineageTree(t)
+	nodes := f.turns(t, l.childConv, 2)
+	for _, id := range []string{l.child, l.parent, l.sibling} {
+		f.liveChild(t, id)
+	}
+	owner := users.Identity{UserID: f.owner}
+	other, _, err := usersdb.NewPostgresStore(f.pool).Create(ctx,
+		users.NewUser{Username: uniqueForkName("compact_foreign")})
+	assert.NewAborting(t).NoError(err, "create foreign owner")
+
+	for _, actor := range []struct {
+		name string
+		sp   tools.AgentSpawner
+	}{
+		{"creator", newControllerSpawner(f.ctrl, l.child)},
+		{"ancestor", newControllerSpawner(f.ctrl, l.parent)},
+		{"user", newUserSpawner(f.ctrl, owner)},
+		{"sibling", newControllerSpawner(f.ctrl, l.sibling)},
+		{"foreign_owner", newUserSpawner(f.ctrl, users.Identity{UserID: other.ID})},
+		{"unknown_tag", newUserSpawner(f.ctrl, owner)},
+	} {
+		t.Run(actor.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			op := compactops.Op{ID: "cop_" + uuid.NewString(), OwnerUserID: f.owner, ChildID: l.child, HeadNodeID: nodes[0].ID}
+			ck.NoError(f.ctrl.ensureCompactionTag(ctx, op, l.childConv), "write the daemon's pre-compaction tag")
+			name := "compact-" + op.ID
+			rows, err := f.tags.ByName(ctx, f.owner, name)
+			ck.NoError(err, "load the persisted tag")
+			ck.Eq(1, len(rows), "one compaction tag")
+			tag := rows[0]
+			ck.Eq(nodes[0].ID, tag.NodeID, "original pre-compaction head")
+
+			id := tag.TagID
+			code, message := protocol.ErrInvalidArgs, "compact- tag prefix is reserved"
+			switch actor.name {
+			case "unknown_tag":
+				id = uuid.NewString()
+				fallthrough
+			case "foreign_owner":
+				code, message = protocol.ErrNotFound, fmt.Sprintf("tag %s not found", id)
+			case "sibling":
+				code, message = protocol.ErrPermissionDenied, fmt.Sprintf("only the tag's creator, its ancestors or a user credential may move or delete tag %q", name)
+			}
+			t.Run("move", func(t *testing.T) {
+				_, err := actor.sp.Tag(ctx, tools.TagSpec{TagID: id, ExpectNodeID: tag.NodeID, Cursor: cursorAt(nodes[1])})
+				requireExactControllerError(t, err, code, message)
+			})
+			t.Run("untag", func(t *testing.T) {
+				requireExactControllerError(t, actor.sp.Untag(ctx, id), code, message)
+			})
+			live, ok, err := f.tags.Get(ctx, f.owner, tag.TagID)
+			ck.NoError(err, "read the live tag after refusal")
+			ck.True(ok, "the compaction tag is still live")
+			ck.Eq(tag.NodeID, live.NodeID, "the compaction tag still points at the old head")
+		})
+	}
 }
 
 // TestAgentTagsToolPathIsBounded pins that the tool face applies the same list

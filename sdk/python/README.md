@@ -543,6 +543,10 @@ are strings, not a closed decoder enum.
 
 ## Errors and the retry rule
 
+The `compact-` tag prefix is reserved for pre-compaction anchors. Callers cannot
+create, replace, move, or untag those tags (`invalid_argument`); normal read and
+fork visibility still applies.
+
 Every failure raises `ConnectError(code, message, status, reason)` — the code is
 one of Connect's (`"unavailable"`, `"permission_denied"`, ...), never a
 subclass hierarchy. `reason` is the daemon's machine-readable reason when the

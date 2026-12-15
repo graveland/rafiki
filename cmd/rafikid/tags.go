@@ -81,9 +81,17 @@ func (m *tagManager) Tag(ctx context.Context, caller connectapi.TagCaller, in co
 	return m.create(ctx, caller, in)
 }
 
+// Compaction uses the store directly to create its pre-compaction anchors.
+func refuseReservedTagName(name string) error {
+	if strings.HasPrefix(name, "compact-") {
+		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "compact- tag prefix is reserved"}
+	}
+	return nil
+}
+
 func (m *tagManager) create(ctx context.Context, caller connectapi.TagCaller, in connectapi.TagInput) (tags.Tag, error) {
-	if strings.HasPrefix(in.Name, "compact-") {
-		return tags.Tag{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "compact- tag prefix is reserved"}
+	if err := refuseReservedTagName(in.Name); err != nil {
+		return tags.Tag{}, err
 	}
 	if in.ChildID == "" {
 		return tags.Tag{}, &connectapi.ControllerError{
@@ -184,9 +192,6 @@ func (m *tagManager) scopeRoot(ctx context.Context, caller connectapi.TagCaller,
 }
 
 func (m *tagManager) move(ctx context.Context, caller connectapi.TagCaller, in connectapi.TagInput) (tags.Tag, error) {
-	if strings.HasPrefix(in.Name, "compact-") {
-		return tags.Tag{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "compact- tag prefix is reserved"}
-	}
 	if in.ExpectNodeID == "" {
 		return tags.Tag{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
@@ -207,6 +212,9 @@ func (m *tagManager) move(ctx context.Context, caller connectapi.TagCaller, in c
 		return tags.Tag{}, err
 	}
 	if err := m.authorizeModify(ctx, caller.ChildID, t); err != nil {
+		return tags.Tag{}, err
+	}
+	if err := refuseReservedTagName(t.Name); err != nil {
 		return tags.Tag{}, err
 	}
 	// A move that names no child re-points the tag inside the conversation it
@@ -248,6 +256,9 @@ func (m *tagManager) Untag(ctx context.Context, caller connectapi.TagCaller, tag
 		return err
 	}
 	if err := m.authorizeModify(ctx, caller.ChildID, t); err != nil {
+		return err
+	}
+	if err := refuseReservedTagName(t.Name); err != nil {
 		return err
 	}
 	if err := m.store.Untag(ctx, caller.Owner.UserID, tagID, caller.ChildID); err != nil {

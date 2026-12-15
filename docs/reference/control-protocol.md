@@ -3346,7 +3346,8 @@ The rules, in order:
   user may `replace`;
 - only the creator, its ancestors (closed included) or a user may move or
   untag; a move needs `expect_node_id` and fails `FailedPrecondition` when
-  stale;
+  stale. The `compact-` prefix is daemon-reserved: caller creation, replacement,
+  moves and untags are refused, without changing read or fork visibility;
 - resolution happens once, at spawn;
 - a source child with NO owner (`owner_user_id` is NULL — a pre-column row, or
   the anonymous unix-socket spawn shape) is readable only by the daemon's
@@ -3410,7 +3411,10 @@ time and is never stored (`tags.ScopeUnset` is not a storable value). Answers
 the stored `TagRow`.
 
 **`Untag`** tombstones one tag's live row by `tag_id` (`CodeNotFound` when
-none is live).
+none is live). Creating or replacing a tag with a `compact-` name, or moving
+or untagging one the caller otherwise has authority to modify, returns
+`CodeInvalidArgument`: `compact- tag prefix is reserved`. A foreign tag ID
+still answers `CodeNotFound`, just like an unknown ID.
 
 **`ListTags`** answers the live tags visible to the caller, in resolution order
 (the caller's own lineage, then its ancestors', then tree, then owner, then tags
@@ -3841,9 +3845,10 @@ text are refused at admission and checked again before delivery. Claude admissio
 by the fundi operation.
 
 Admission reserves a durable operation and saves the old head as a lineage tag
-`compact-<operation-id>`. The `compact-` tag prefix is reserved. While the op
-is unfinished, the daemon publishes `compacting` and holds durable inbox and
-peer messages and volatile orphan deliveries. `admitted` goes directly to
+`compact-<operation-id>`. Callers cannot move or untag this anchor, but can
+still fork from it where its lineage scope permits. While the op is unfinished,
+the daemon publishes `compacting` and holds durable inbox and peer messages and
+volatile orphan deliveries. `admitted` goes directly to
 `done` for fundi: the clear root, its hand-over (first message), and the phase
 advance commit together. `draining`, `relaunching`, and `delivering` are
 reserved for Claude. Kill stops the local runner even when operation storage
