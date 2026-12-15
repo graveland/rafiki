@@ -4496,6 +4496,10 @@ const (
 )
 
 func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
+	return c.killWithClaimTimeout(ctx, childID, shutdownTimeout, killTimeout, 75*time.Second)
+}
+
+func (c *Controller) killWithClaimTimeout(ctx context.Context, childID string, shutdownTimeout, killTimeout, claimTimeout time.Duration) (protocol.KillResponseData, error) {
 	// Native threads have no process; reject before touching the operation or
 	// any pending resume state.
 	if snap, ok := c.st.Get(childID); ok && snap.Native {
@@ -4507,6 +4511,7 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 	var res protocol.KillResponseData
 	var stopErr error
 	var deferredManagedStop bool
+	rekick := true
 	if !claimed {
 		// A managed cut must admit Kill under the claim before stopping its
 		// runner. Interrupt the attempt, not the durable operation. It can
@@ -4514,14 +4519,23 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		ch, _ := c.cm.Get(childID)
 		deferredManagedStop = c.isHeldManagedClaude(childID)
 		if deferredManagedStop {
-			c.interruptClaudeKillAttempt(childID)
+			if run := c.interruptClaudeKillAttempt(childID); run != nil {
+				// The cancelled attempt won't retry itself. Only a claim timeout
+				// or failed precheck leaves this retry to us; settlement, Close
+				// and Resume have their own disposition of the hold.
+				defer func() {
+					if rekick {
+						c.rekickInterruptedClaudeKill(childID, run)
+					}
+				}()
+			}
 		} else if ch != nil {
 			held := c.markCompactionStop(childID, true)
 			snap, _ := c.st.Get(childID)
 			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
 			stopped = ch
 		}
-		waitCtx, cancel := context.WithTimeout(c.baseCtx, 75*time.Second)
+		waitCtx, cancel := context.WithTimeout(c.baseCtx, claimTimeout)
 		defer cancel()
 		ticker := time.NewTicker(10 * time.Millisecond)
 		defer ticker.Stop()
@@ -4542,15 +4556,12 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 	ch, _ := c.cm.Get(childID)
 	if stopped == nil || (ch != nil && ch != stopped) || stopErr != nil || res.Abandoned || c.isHeldManagedClaude(childID) {
 		res, stopErr = c.stopForClaimedKill(context.WithoutCancel(ctx), childID, ch, deferredManagedStop, shutdownTimeout, killTimeout)
-		if deferredManagedStop && errors.Is(stopErr, errClaudeKillPrecheck) {
-			// A refused Kill must not strand the attempt it interrupted.
-			c.kickCompaction(childID)
-		}
 	} else {
 		// Admission may have installed the hold while we were stopping.
 		c.markCompactionStop(childID, true)
 		ch = stopped // preserve the tracked stop result after removal
 	}
+	rekick = errors.Is(stopErr, errClaudeKillPrecheck)
 	return res, c.finishClaimedKill(ctx, childID, ch, res, stopErr)
 }
 
@@ -4669,7 +4680,7 @@ func (c *Controller) stopForClaimedKill(ctx context.Context, childID string, ch 
 			res, err := c.stopForKill(ctx, childID, ch, true, shutdownTimeout, killTimeout)
 			// Keep the caller's stop result when the tracked generation
 			// was retired; an unwrapped reconciliation has no such result.
-			if c.probeCurrentClaudeKillReaped(ctx, snap) == nil {
+			if c.waitCurrentClaudeKillReaped(ctx, snap) == nil {
 				return res, errClaudeRecoveryReaped
 			}
 			if _, live := c.cm.Get(childID); live || res.Abandoned {

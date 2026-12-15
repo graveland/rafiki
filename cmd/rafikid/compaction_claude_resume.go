@@ -57,7 +57,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if kill == "" && op.Phase.Unfinished() {
 		return true, result, c.resumeClaudeDriver(read, snap, op)
 	}
-	if op.Phase == compactops.PhaseDone {
+	if kill == "" && op.Phase == compactops.PhaseDone {
 		// Exited is a local placeholder, not evidence that the hand-over was
 		// consumed. Explicit Resume may drive reconciliation, but only a verified
 		// exact stop permits reusing the witnessed session.

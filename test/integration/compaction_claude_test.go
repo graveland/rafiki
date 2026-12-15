@@ -996,7 +996,9 @@ func TestCompactionClaudeManagedKillAfterWitnessKeepsReplacement(t *testing.T) {
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
-	f := newManagedCutFixture(t, ctx, up)
+	block := filepath.Join(t.TempDir(), "done")
+	ck.NoError(os.WriteFile(block, nil, 0600))
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_DONE_BLOCK="+block)
 	id := f.spawn("pin for witnessed Kill")
 	first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "original session")
@@ -1027,10 +1029,20 @@ func TestCompactionClaudeManagedKillAfterWitnessKeepsReplacement(t *testing.T) {
 		_, err := f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
 		killed <- err
 	}()
+	// Wait for the intent's own lock, not a driver phase CAS. No executor
+	// stop is allowed while the durable intent is unable to commit.
+	blocker := tx.Conn().PgConn().PID()
+	cutEventually(t, ctx, "Kill waiting to persist exact intent", func() bool {
+		var blocked bool
+		return f.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+		 WHERE datname=current_database() AND query LIKE '%jsonb_build_object(''rafiki/compaction-kill-op''%'
+		 AND $1::int=ANY(pg_blocking_pids(pid)))`, int32(blocker)).Scan(&blocked) == nil && blocked
+	}, f.d.stderr)
+	ck.NoError(syscall.Kill(replacement.Pid, 0), "Kill must not stop a launch before committing intent")
+	unlock()
 	cutEventually(t, ctx, "Kill reached the exact replacement", func() bool {
 		return errors.Is(syscall.Kill(replacement.Pid, 0), syscall.ESRCH)
 	}, f.d.stderr)
-	unlock()
 	ck.NoError(<-killed, "%s", f.d.stderr.tail(6000))
 	f.awaitPhase(id, "done")
 	var sid, boundary string

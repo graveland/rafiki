@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -203,6 +204,168 @@ func TestCompactionClaudeKillPrecheckFailureDoesNotRequestStop(t *testing.T) {
 			a.Eq(op.Phase, got.Phase, "normal recovery still drives instead of cancelling as killed")
 			_, held := c.compactionHeld(id)
 			a.True(held)
+		})
+	}
+}
+
+// Pause the driver's ownership read before it can advance the operation.
+// A single read can instead fail with a cancelled query context; the next
+// attempt still has the real pool and durable state available to it.
+type traceClaudeKillOwnershipRead struct {
+	paused   chan context.Context
+	proceed  chan struct{}
+	failRead int32
+	reads    atomic.Int32
+}
+
+type claudeKillOwnershipReadKey struct{}
+
+func (p *traceClaudeKillOwnershipRead) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if !strings.HasPrefix(q.SQL, "SELECT closed_at IS NOT NULL FROM conversations.child") {
+		return ctx
+	}
+	n := p.reads.Add(1)
+	if n == p.failRead {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return failed
+	}
+	if n == 1 && p.paused != nil {
+		return context.WithValue(ctx, claudeKillOwnershipReadKey{}, true)
+	}
+	return ctx
+}
+
+func (p *traceClaudeKillOwnershipRead) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryEndData) {
+	if ctx.Value(claudeKillOwnershipReadKey{}) == true {
+		p.paused <- ctx
+		<-p.proceed
+	}
+}
+
+func TestCompactionClaudeInterruptedKillRekicks(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires enabled candidate overlay")
+	}
+	for _, mode := range []string{"precheck", "timeout", "uncontended-precheck", "committed-close", "lease-lost"} {
+		t.Run(mode, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f, id, op := seedWitnessedClaudeRecovery(t)
+			c := f.ctrl
+			clk := driveKillRecoveryOnClock(c)
+			t.Cleanup(c.sched.Stop)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			trace := &traceClaudeKillOwnershipRead{}
+			if mode == "uncontended-precheck" {
+				trace.failRead = 1
+			} else {
+				trace.paused, trace.proceed = make(chan context.Context, 1), make(chan struct{})
+				if mode == "precheck" {
+					trace.failRead = 2
+				}
+			}
+			cfg := f.pool.Config()
+			cfg.ConnConfig.Tracer = trace
+			pool, err := pgxpool.NewWithConfig(ctx, cfg)
+			a.NoError(err)
+			t.Cleanup(pool.Close)
+			c.pool = pool
+
+			// Seeded with no executor: recovery can commit the witness without
+			// launching, but may not consume it until the replacement is safe.
+			claimTimeout := 75 * time.Second
+			if mode == "timeout" || mode == "lease-lost" {
+				claimTimeout = 0 // expire only the claim wait, not the driver or daemon context
+			}
+			kill := func() error {
+				if claimTimeout == 0 {
+					_, err := c.killWithClaimTimeout(ctx, id, 0, 0, claimTimeout)
+					return err
+				}
+				_, err := c.Kill(ctx, id, 0, 0)
+				return err
+			}
+			if trace.paused == nil {
+				err = kill()
+			} else {
+				done := make(chan struct{})
+				go func() { c.driveCompaction(id, op.ID); close(done) }()
+				unpause := sync.OnceFunc(func() { close(trace.proceed) })
+				defer func() { unpause(); <-done }()
+				var attempt context.Context
+				select {
+				case attempt = <-trace.paused:
+				case <-ctx.Done():
+					t.Fatal("driver did not reach the ownership read")
+				}
+				attemptDone := attempt.Done()
+				if mode == "lease-lost" {
+					a.True(c.markCompactionStop(id, false))
+				}
+				result := make(chan error, 1)
+				go func() { result <- kill() }()
+				select {
+				case <-attemptDone:
+					a.ErrorIs(attempt.Err(), context.Canceled, "Kill must interrupt the production attempt")
+				case <-ctx.Done():
+					t.Fatal("Kill did not interrupt the paused driver")
+				}
+				if mode == "committed-close" {
+					_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET closed_at=now() WHERE child_id=$1`, id)
+					a.NoError(err)
+				}
+				if claimTimeout == 0 {
+					// Return while the cancelled attempt still owns the claim.
+					select {
+					case err = <-result:
+					case <-ctx.Done():
+						t.Fatal("Kill did not honor the claim deadline")
+					}
+				}
+				unpause()
+				<-done
+				if claimTimeout != 0 {
+					select {
+					case err = <-result:
+					case <-ctx.Done():
+						t.Fatal("Kill did not return after claim release")
+					}
+				}
+			}
+			a.True(err != nil, "Kill must refuse")
+			switch mode {
+			case "timeout", "lease-lost":
+				a.StrContains(err.Error(), "lifecycle reconciliation timed out")
+			case "committed-close":
+				a.ErrorIs(err, errClaudeRecoveryClosed)
+			default:
+				a.ErrorIs(err, errClaudeKillPrecheck)
+				a.StrContains(err.Error(), "cannot check Claude recovery child state")
+			}
+			c.compactMu.Lock()
+			run := c.compactRuns[id]
+			armed := run != nil && (run.killRequested || run.killNeedsExactStop)
+			c.compactMu.Unlock()
+			a.NotNil(run, "refusal must not release the hold")
+			a.False(armed, "refusal must not arm Kill in memory")
+			var marker string
+			a.NoError(f.pool.QueryRow(ctx, `SELECT coalesce(labels->>'rafiki/compaction-kill-op','') FROM conversations.child WHERE child_id=$1`, id).Scan(&marker))
+			a.Empty(marker, "refusal must not persist Kill intent")
+			before, err := c.compactions.Get(ctx, op.ID)
+			a.NoError(err)
+			a.Eq(compactops.PhaseDelivering, before.Phase, "the interrupted attempt must not advance the op")
+			reads := trace.reads.Load()
+			clk.Advance(0) // no manual kick
+			after, err := c.compactions.Get(ctx, op.ID)
+			a.NoError(err)
+			if mode == "precheck" || mode == "timeout" {
+				a.Eq(compactops.PhaseDone, after.Phase, "Kill must re-kick the interrupted driver")
+				a.NotEq("", after.BoundaryNodeID)
+			} else {
+				a.EqDeep(before, after)
+				a.Eq(reads, trace.reads.Load(), "unrelated Kill failure must not kick recovery")
+			}
 		})
 	}
 }
@@ -544,7 +707,7 @@ type pauseClaudeHandoverCommit struct {
 type claudeHandoverCommitKey struct{}
 
 func (p pauseClaudeHandoverCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
-	if strings.HasPrefix(q.SQL, "WITH current_child AS (") && strings.Contains(q.SQL, "id=$5 AND source='handover'") {
+	if strings.HasPrefix(q.SQL, "WITH current_child AS MATERIALIZED (") && strings.Contains(q.SQL, "id=$5 AND source='handover'") {
 		return context.WithValue(ctx, claudeHandoverCommitKey{}, true)
 	}
 	return ctx
@@ -637,7 +800,13 @@ while read -r line; do :; done
 				if req.GetChildId() != id || req.GetLaunchId() != b.launch {
 					return fmt.Errorf("unexpected stop query: %v", req)
 				}
-				queries.Add(1)
+				if queries.Add(1) == 1 {
+					// Hold back the first exact observation, even if the real
+					// executor already has proof. Only its later real REAPED
+					// answer can confirm Kill.
+					msg.Outcome = adminpb.LaunchOutcome_LAUNCH_OUTCOME_UNKNOWN
+					return nil
+				}
 				tick := time.NewTicker(5 * time.Millisecond)
 				defer tick.Stop()
 				for msg.Outcome != adminpb.LaunchOutcome_LAUNCH_OUTCOME_REAPED {
@@ -706,7 +875,7 @@ while read -r line; do :; done
 			_, held := c.compactionHeld(id)
 			a.False(held, "exact-REAPED Kill must release the recovery hold")
 			clk.Advance(time.Minute)
-			a.Eq(int32(1), queries.Load(), "settled Kill owes no further probe")
+			a.Eq(int32(2), queries.Load(), "retry the unknown observation, then never probe after settlement")
 			a.Eq(int32(0), admin.reaps.Load(), "Kill must not generically reap the executor slot")
 			a.Eq(int32(1), admin.launches.Load(), "Kill must not automatically launch a successor")
 			var marker, state string

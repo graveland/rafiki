@@ -105,20 +105,37 @@ func (c *Controller) isHeldManagedClaude(id string) bool {
 
 // Cancel only the in-flight work. The claimed durable precheck must still
 // succeed before Kill becomes an intention the driver can act on.
-func (c *Controller) interruptClaudeKillAttempt(id string) {
+func (c *Controller) interruptClaudeKillAttempt(id string) *compactionRun {
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	if run := c.compactRuns[id]; run != nil && run.attemptCancel != nil {
 		run.attemptCancel()
+		return run
+	}
+	return nil
+}
+
+func (c *Controller) rekickInterruptedClaudeKill(id string, run *compactionRun) {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	// Only retry the interrupted hold, not a later operation on this child.
+	// Close/Resume waiters take over retry ownership. The scheduled driver
+	// also rechecks durable ownership and the tombstone under the claim.
+	if op, held := c.compactHold[id]; held && c.compactRuns[id] == run &&
+		!run.leaseLost && !run.closeWaiting && !run.killResumeWaiting {
+		c.scheduleCompaction(id, op, 0)
 	}
 }
 
-func (c *Controller) probeCurrentClaudeKillReaped(ctx context.Context, stopped childstore.Snapshot) error {
+// The tracked runner was already asked to stop. Its Shutdown ACK can precede
+// the executor's slot retirement, so wait for exact proof without issuing a
+// second stop. The untracked/background path still makes one observation.
+func (c *Controller) waitCurrentClaudeKillReaped(ctx context.Context, stopped childstore.Snapshot) error {
 	snap, ok := c.st.Get(stopped.ChildID)
 	if !ok || bindingOf(snap) != bindingOf(stopped) || snap.OwnerUserID != stopped.OwnerUserID {
 		return errDarajaBindingMismatch
 	}
-	return c.probeClaudeKillReaped(ctx, snap)
+	return c.stopClaudeExactClaimed(ctx, snap, nil)
 }
 
 // An unwrapped reconcile only takes one observation. UNKNOWN is a reason to
