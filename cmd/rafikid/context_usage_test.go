@@ -3,14 +3,20 @@
 package main
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
 
@@ -160,6 +166,127 @@ func TestContextWarningBoundaryPreservesDurableFence(t *testing.T) {
 			check(false) // local stale text is dropped even when no flag write landed
 			c.publishEvent(id, usageTurn(id, 60))
 			check(name == "already-clear") // no bypass of the durable conditional write
+		})
+	}
+}
+
+func TestClaudeClearResetsContextWarning(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id := usageFixture(t)
+	c := f.ctrl
+	c.contextWarning = 0.8
+	const oldID = "7bd6b824-5b45-455f-95f7-36f7b34fc7aa"
+	const newID = "ec3af0b5-dc54-49e9-8b61-addfeb680cbb"
+	sink, onMeta, _ := c.childHooks(id)
+	onMeta(child.SnifferMetadata{SessionID: oldID})
+	readRow := func() (string, bool) {
+		var sid string
+		var warned bool
+		a.NoError(f.pool.QueryRow(t.Context(), `SELECT session_id,context_warned FROM conversations.child WHERE child_id=$1`, id).Scan(&sid, &warned))
+		return sid, warned
+	}
+	// Run the real MCP decoration and SSE settlement without starting a server
+	// or making the next result race the stdout hook.
+	nextTool := func() string {
+		var posts mcpBashPosts
+		decorate := posts.noticeDecorator(id, c.toolNoticesFor(id), nil)
+		recorder := httptest.NewRecorder()
+		posts.serve(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ordinary result"}}}
+			decorate(t.Context(), &mcp.CallToolRequest{Extra: &mcp.RequestExtra{Header: r.Header}}, result)
+			payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": result})
+			a.NoError(err)
+			_, err = w.Write([]byte("data: " + string(payload) + "\n\n"))
+			a.NoError(err)
+			a.NoError(http.NewResponseController(w).Flush())
+		}), recorder, httptest.NewRequest(http.MethodPost, "/", nil), id, time.Now(), true)
+		return recorder.Body.String()
+	}
+	c.queueToolNotice(id, inject.KindPins, "pin-before")
+	sink(usageTurn(id, 55))
+	c.queueToolNotice(id, inject.KindPins, "pin-after")
+	sid, warned := readRow()
+	a.Eq(oldID, sid)
+	a.True(warned, "old-root sample must set the durable bit")
+	handled, err := c.handleSlashCommand(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: "/clear"})
+	a.NoError(err)
+	a.False(handled, "Claude clear is forwarded as a prompt")
+	onMeta(child.SnifferMetadata{SessionID: oldID})
+	sid, warned = readRow()
+	a.Eq(oldID, sid)
+	a.True(warned, "admission or an unchanged ID must not reset the warning")
+	text, finish := c.toolNoticesFor(id)(t.Context(), 2048)
+	if finish != nil {
+		finish(false) // leave the old notice pending, as if delivery failed
+	}
+	a.StrContains(text, "Your context is 85.0% full", "admission alone must not discard the local warning")
+	onMeta(child.SnifferMetadata{SessionID: newID}) // trusted stdout hook for system/init
+	sid, warned = readRow()
+	a.Eq(newID, sid)
+	if warned {
+		t.Error("clear adoption left context_warned set")
+	}
+	result := nextTool()
+	if strings.Contains(result, "Your context is") {
+		t.Errorf("stale old-root warning reached the next MCP result: %s", result)
+	}
+	a.True(strings.Index(result, "pin-before") >= 0 && strings.Index(result, "pin-before") < strings.Index(result, "pin-after"), "pins must survive in order: %s", result)
+	sink(usageTurn(id, 60))
+	onMeta(child.SnifferMetadata{SessionID: newID}) // duplicate init must not rearm dedup
+	sink(usageTurn(id, 61))
+	result = nextTool()
+	if !strings.Contains(result, "Your context is 90.0% full") || strings.Count(result, "Your context is") != 1 {
+		t.Errorf("want exactly one fresh warning on the new root: %s", result)
+	}
+	a.False(strings.Contains(nextTool(), "Your context is"))
+	var boundaries int
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT count(*) FROM conversations.event_log WHERE child_id=$1 AND type='compaction_boundary'`, id).Scan(&boundaries))
+	a.Eq(0, boundaries, "Claude clear must not manufacture a compaction boundary")
+}
+
+func TestClaudeClearPreservesDurableFence(t *testing.T) {
+	for _, name := range []string{"adoption-error", "foreign-daemon", "foreign-owner", "other-launch", "closed"} {
+		t.Run(name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f, id := usageFixture(t)
+			c := f.ctrl
+			c.contextWarning = 0.8
+			const oldID, newID = "old-claude-session", "new-claude-session"
+			sink, onMeta, _ := c.childHooks(id)
+			onMeta(child.SnifferMetadata{SessionID: oldID})
+			sink(usageTurn(id, 55))
+			var err error
+			switch name {
+			case "adoption-error":
+				// Reject the session change but allow a standalone bit update: a failed
+				// adoption must not make the old durable dedup cycle look reset.
+				_, err = f.pool.Exec(t.Context(), `ALTER TABLE conversations.child ADD CHECK (session_id <> 'new-claude-session')`)
+			case "foreign-daemon":
+				_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id='another-daemon' WHERE child_id=$1`, id)
+			case "foreign-owner":
+				_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET owner_user_id=NULL WHERE child_id=$1`, id)
+			case "other-launch":
+				_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=labels || '{"rafiki/daraja-notice-launch":"another-launch"}'::jsonb WHERE child_id=$1`, id)
+			case "closed":
+				_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET closed_at=now() WHERE child_id=$1`, id)
+			}
+			a.NoError(err)
+			handled, err := c.handleSlashCommand(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: "/clear"})
+			a.NoError(err)
+			a.False(handled)
+			onMeta(child.SnifferMetadata{SessionID: newID})
+			a.Eq(newID, mustSnapshot(t, c, id).SessionID, "a rejected write does not undo the runtime clear")
+			var sid string
+			var warned bool
+			a.NoError(f.pool.QueryRow(t.Context(), `SELECT session_id,context_warned FROM conversations.child WHERE child_id=$1`, id).Scan(&sid, &warned))
+			a.Eq(oldID, sid)
+			a.True(warned)
+			sink(usageTurn(id, 60))
+			text, finish := c.toolNoticesFor(id)(t.Context(), 2048)
+			if finish != nil {
+				finish(true)
+			}
+			a.Eq("", text, "discard old local text without synthesizing a new durable dedup cycle")
 		})
 	}
 }

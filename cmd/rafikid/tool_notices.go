@@ -50,9 +50,9 @@ func (c *Controller) queueToolNoticeRender(childID string, kind inject.Kind, ren
 	child.entries = append(child.entries, toolNotice{kind: kind, render: render})
 }
 
-// resetContextNotices is called in publication order, before appending the
-// boundary. A root-scoped response already handed to a caller can't be
-// rewritten: order its actual delivery (or failure) before the boundary.
+// resetContextNotices is called in publication order, before appending a
+// boundary or adopting a new Claude session. A root-scoped response already
+// handed to a caller can't be rewritten: order its delivery (or failure) first.
 // Rendering alone does not hold this fence, nor does a pin-only response.
 func (c *Controller) resetContextNotices(childID string) {
 	q := &c.toolNotices

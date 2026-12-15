@@ -181,8 +181,9 @@ size when the RAM probe fails.
 | `agents.context_warning` | `RAFIKI_CONTEXT_WARNING` | 0.8 (0 disables) | Fraction of a child's context window at which it is warned once to compact. |
 
 A recorded context warning is offered on the next successful tool result.
-A context-root boundary (such as Fundi `/clear` or a successful compaction)
-discards warnings still pending for the previous root without discarding pin notices.
+A context-root change (Fundi `/clear`, Claude `/clear` once the new session ID
+is adopted, or a successful compaction) discards warnings still pending for the
+previous root without discarding pin notices.
 
 ## `[tools]`
 

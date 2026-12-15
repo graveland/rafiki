@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"math"
 	"os"
 	"strconv"
@@ -156,5 +157,28 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 	}
 	if !boundary && tag.RowsAffected() == 1 {
 		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). Consider compact with a hand-over before the harness compacts on its own.", 100*float64(n)/float64(w), n, w))
+	}
+}
+
+// persistClaudeClear records the new session and resets durable warning dedup
+// together. The runtime has already cleared regardless of persistence, so the
+// caller drops local advice even if this write can't attest a new root. Use an
+// UPDATE rather than a snapshot upsert: never recreate or claim a row here.
+func (c *Controller) persistClaudeClear(snap childstore.Snapshot, sessionID string) {
+	if c.pool == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.controlContext(), 5*time.Second)
+	defer cancel()
+	tag, err := c.pool.Exec(ctx, `UPDATE conversations.child
+ SET session_id=$2, context_warned=false, updated_at=now()
+ WHERE child_id=$1 AND closed_at IS NULL AND kind='claude'
+   AND daemon_id=$3 AND coalesce(owner_user_id::text,'')=$4
+   AND coalesce(labels->>($5::text),'')=$6`, snap.ChildID, sessionID, c.daemonID,
+		snap.OwnerUserID, childstore.DarajaLaunchLabel, snap.Labels[childstore.DarajaLaunchLabel])
+	if err != nil {
+		warnDBFailure("persist Claude /clear session id", err, "childId", snap.ChildID)
+	} else if tag.RowsAffected() == 0 {
+		slog.Warn("Claude /clear session id not persisted: no matching live child row", "childId", snap.ChildID)
 	}
 }

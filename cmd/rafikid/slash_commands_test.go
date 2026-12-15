@@ -324,7 +324,7 @@ func TestSendSlashExitViaFramedPathKillsAndQueuesNothing(t *testing.T) {
 // The OnMeta hook and monitorChild both report the same system/init. Their
 // concurrent calls to the guard must not let the stale report kill a child
 // whose /clear was just adopted: exactly one adoption, no kill, the row ends
-// on the new id and the arm is consumed. Fails without sessionIDMu serializing
+// on the new id and the arm is consumed. Fails without the publication stripe serializing
 // the store-holds check, the adoption and the store Update.
 func TestClaudeClearConcurrentReportsAdoptOnceAndDoNotKill(t *testing.T) {
 	ck := assert.NewAborting(t)
