@@ -133,7 +133,7 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 				}
 			}
 		}
-		if !(len(newExecutors) == 1 && newExecutors[0] == childstore.ExecutorSetAll) {
+		if len(newExecutors) != 1 || newExecutors[0] != childstore.ExecutorSetAll {
 			if home := c.persistedHome(childID); home != "" {
 				if hit, ok := matchExecutorRef(home, rows); ok && !slices.Contains(newExecutors, hit.ID) {
 					return protocol.SettingsResult{}, setRefusal("%s is this agent's home executor and must stay in its set; include it", c.binderDisplayName(hit.ID))

@@ -230,7 +230,7 @@ func (f *settingsForm) params() (change settingsChange, problem string) {
 					return settingsChange{}, `"all" cannot be combined with other names`
 				}
 			}
-			if !(f.origExecutorsKnown && slices.Equal(mapped, f.origExecutors)) {
+			if !f.origExecutorsKnown || !slices.Equal(mapped, f.origExecutors) {
 				set := append([]string{}, mapped...)
 				change.executors = &set
 			}
