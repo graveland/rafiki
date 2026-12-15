@@ -479,6 +479,8 @@ type Controller struct {
 	// publishLocks serializes append+publish per child, so a child's durable
 	// events reach subscribers in ordinal order (see publishEvent).
 	publishLocks publishLocks
+	// Serialize snapshot + Upsert per child, independently of event publication.
+	childRowWrites keyedMutex
 
 	// gateLookup resolves the live child whose message gate a capture report
 	// releases; nil means the child manager. A test seam.
@@ -6594,69 +6596,83 @@ func (c *Controller) noteConversationID(childID, conversationID string) {
 }
 
 func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) error {
-	snap, ok := c.st.Get(childID)
-	if !ok {
+	if c.children == nil {
 		return nil
 	}
-
-	if c.children != nil {
-		// Stamp the owning daemon label so Forgets can check ownership.
-		// Ordering matters: this must run before RecordFromSnapshot so
-		// the label reaches the row.
-		if c.daemonID != "" {
-			if err := c.st.Update(childID, func(s *childstore.Session) {
-				if s.Labels == nil {
-					s.Labels = map[string]string{}
-				}
-				s.Labels["rafiki/daemon"] = c.daemonID
-			}); err != nil {
-				slog.Warn("stamp owning daemon label", "childId", childID, "error", err)
-			}
-			snap, _ = c.st.Get(childID)
-		}
-
-		rec := childstore.RecordFromSnapshot(snap)
-		rec.LastStatus = lastStatus
-		rec.DaemonID = c.daemonID
-		rec.NSToken = c.nsToken
-		// A fundi child's SessionID IS its conversation id. A native thread child
-		// has no Claude Code session of its own — it runs inside its parent's
-		// process — so its SessionID slot carries the branch conversation the
-		// thread's turns land on, which is exactly what the row's conversation_id
-		// is (see EnsureThreadChild).
-		if snap.Kind == protocol.KindFundi || snap.Native {
-			rec.ConversationID = snap.SessionID
-		}
-		// A close commits before removing the in-memory entry. Late snapshot
-		// writers must not reopen a tombstone, even if they read the entry
-		// before it disappeared. Native ids can also be addressed by later
-		// turns, so the database is the authority in both cases.
-		rec.RefuseIfClosed = true
+	hasParent, err := c.upsertChildSnapshot(childID, lastStatus)
+	if err != nil {
+		return fmt.Errorf("write child row %s: %w", childID, err)
+	}
+	// Parent enrichment is best-effort and outside the snapshot write lock.
+	// A later row write retries if the parent conversation is not ready yet.
+	if hasParent {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := c.children.Upsert(ctx, rec)
-		cancel()
-		if err != nil {
-			// Returned, not just logged: the callers that must fail CLOSED on a
-			// lost row (Close/CloseAllExited/abortSpawn) decide their own fate
-			// from it, while the best-effort writers log and carry on.
-			return fmt.Errorf("write child row %s: %w", childID, err)
-		}
-		// The row write succeeded, so this is the first moment the child's
-		// conversation can learn its parent conversation. A spawned child's
-		// conversation row exists before the daemon knows which child it
-		// belongs to, so the link is stamped here, from the row, and retried
-		// on every later row write until it lands (a parent whose own
-		// conversation does not exist yet). Best-effort: the row write already
-		// succeeded and must not read as failed because an enrichment did.
-		if _, hasParent := childstore.ParentLabel(snap.Labels); hasParent {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			if err := c.stampConversationParent(ctx, childID); err != nil {
-				slog.Warn("stamp conversation parent", "childId", childID, "error", err)
-			}
-			cancel()
+		defer cancel()
+		if err := c.stampConversationParent(ctx, childID); err != nil {
+			slog.Warn("stamp conversation parent", "childId", childID, "error", err)
 		}
 	}
 	return nil
+}
+
+// upsertChildSnapshot serializes the read AND write for each child. Spawn and
+// the in-process conversation callback can both try the first insert: Postgres
+// arbitrates on child_id, not on the partial unique sibling-name index. A lock
+// taken after the read would still let a stale snapshot overwrite a newer one.
+func (c *Controller) upsertChildSnapshot(childID, lastStatus string) (bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	unlock, locked := c.childRowWrites.lock(ctx, childID)
+	if !locked {
+		return false, ctx.Err()
+	}
+	defer unlock()
+
+	snap, ok := c.st.Get(childID)
+	if !ok {
+		return false, nil
+	}
+
+	// Stamp the owning daemon label so Forgets can check ownership.
+	// Ordering matters: this must run before RecordFromSnapshot so
+	// the label reaches the row.
+	if c.daemonID != "" {
+		if err := c.st.Update(childID, func(s *childstore.Session) {
+			if s.Labels == nil {
+				s.Labels = map[string]string{}
+			}
+			s.Labels["rafiki/daemon"] = c.daemonID
+		}); err != nil {
+			slog.Warn("stamp owning daemon label", "childId", childID, "error", err)
+		}
+		snap, ok = c.st.Get(childID)
+		if !ok {
+			return false, nil
+		}
+	}
+
+	rec := childstore.RecordFromSnapshot(snap)
+	rec.LastStatus = lastStatus
+	rec.DaemonID = c.daemonID
+	rec.NSToken = c.nsToken
+	// A fundi child's SessionID IS its conversation id. A native thread child
+	// has no Claude Code session of its own — it runs inside its parent's
+	// process — so its SessionID slot carries the branch conversation the
+	// thread's turns land on, which is exactly what the row's conversation_id
+	// is (see EnsureThreadChild).
+	if snap.Kind == protocol.KindFundi || snap.Native {
+		rec.ConversationID = snap.SessionID
+	}
+	// A close commits before removing the in-memory entry. Late snapshot
+	// writers must not reopen a tombstone, even if they read the entry
+	// before it disappeared. Native ids can also be addressed by later
+	// turns, so the database is the authority in both cases.
+	rec.RefuseIfClosed = true
+	if err := c.children.Upsert(ctx, rec); err != nil {
+		return false, err
+	}
+	_, hasParent := childstore.ParentLabel(snap.Labels)
+	return hasParent, nil
 }
 
 // computeLineageLabels resolves the rafiki/parent and rafiki/root label

@@ -132,8 +132,9 @@ WHERE conversations.child.closed_at IS NULL
 // A write that would give a live child the name of a live sibling fails, and
 // the error wraps childstore.ErrNameTaken: the name rule is enforced by the
 // child_sibling_name_live index, not by a pre-read, so two racing spawns cannot
-// both pass a check and both write. Re-upserting a row with its own name is not
-// a conflict — ON CONFLICT (child_id) updates in place.
+// both pass a check and both write. ON CONFLICT (child_id) updates an existing
+// row in place, but concurrent first inserts of the same ID can still hit
+// the non-arbiter name index. The daemon serializes its snapshot writes per ID.
 func (s *Store) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
 	sql := upsertSQL + ` WHERE ` + unmanagedChildFence
 	if rec.RefuseIfClosed {
