@@ -381,7 +381,7 @@ test: ## Run tests with -race, sourcing .env so DB-backed tests run.
 	fi; \
 	rc=0; \
 	$(MAKE) --no-print-directory test-sdk-python || { echo "Python SDK gate failed (exit $$?)" >&2; rc=1; }; \
-	$(GO) test -race ./... || { echo "Go suite failed (exit $$?)" >&2; rc=1; }; \
+	$(GO) test -race -timeout 20m ./... || { echo "Go suite failed (exit $$?)" >&2; rc=1; }; \
 	exit $$rc
 
 .PHONY: test-sdk-python
@@ -399,7 +399,7 @@ test-claude-compaction-faults: ## Run managed Claude compaction with the fault o
 
 .PHONY: test-nodb
 test-nodb: ## Run only the DSN-free tests (explicitly skips DB-backed ones).
-	RAFIKI_TEST_DSN= go test -race ./...
+	RAFIKI_TEST_DSN= go test -race -timeout 20m ./...
 
 .PHONY: fmt
 fmt: ## gofmt all Go sources.

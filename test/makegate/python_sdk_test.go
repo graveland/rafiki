@@ -54,7 +54,7 @@ esac
 				}
 			}
 			ck := assert.NewCollecting(t)
-			ck.EqDiff([]string{"test -race -count=1 -v -run ^TestPythonSDKUnitTests$ ./test/integration", "test -race ./..."}, calls)
+			ck.EqDiff([]string{"test -race -count=1 -v -run ^TestPythonSDKUnitTests$ ./test/integration", "test -race -timeout 20m ./..."}, calls)
 			ck.EqDiff(tt.wantFailures, failures)
 			if tt.sdkExit == "0" && tt.suiteExit == "0" {
 				ck.NoError(err)
