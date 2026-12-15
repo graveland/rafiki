@@ -4,7 +4,10 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+
+	"go.graveland.dev/rafiki/pkg/compactops"
 )
 
 // CompactService admits a compaction for the child bound by the daemon.
@@ -51,22 +54,9 @@ type compactTool struct {
 }
 
 func (t *compactTool) Execute(ctx context.Context, in ToolInput) (ToolResult, error) {
-	var args struct {
-		Handover string `json:"handover"`
-		File     string `json:"file"`
-		Memory   string `json:"memory"`
-	}
-	if err := in.Unmarshal(&args); err != nil {
+	args, err := compactops.DecodeArguments(json.RawMessage(in))
+	if err != nil {
 		return ToolResult{}, fmt.Errorf("compact: %w", err)
-	}
-	sources := 0
-	for _, source := range []string{args.Handover, args.File, args.Memory} {
-		if source != "" {
-			sources++
-		}
-	}
-	if sources != 1 {
-		return ToolResult{}, fmt.Errorf("compact: provide exactly one of handover, file, or memory")
 	}
 	text, endTurn, err := t.service.Compact(ctx, args.Handover, args.File, args.Memory)
 	if err != nil {
