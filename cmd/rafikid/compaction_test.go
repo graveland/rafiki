@@ -406,6 +406,29 @@ func TestCompactionKillStopsUnderLifecycleContention(t *testing.T) {
 	}
 }
 
+// The driver owns the claim but hasn't installed its replacement runner.
+// A waiting Kill must leave a stop mark for the driver's pre-dispatch check,
+// even if Kill's wait times out before the driver releases the claim.
+func TestCompactionKillFundiBeforeReplacementIsTracked(t *testing.T) {
+	a := assert.NewAborting(t)
+	c := newTestController(t)
+	const id = "c_fundi_relaunch"
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindFundi, Status: protocol.StatusExited})
+	c.holdCompaction(id, "operation")
+	a.True(c.spawnClaims.tryClaimStopped(id))
+	defer c.spawnClaims.release(id)
+	base, cancel := context.WithCancel(t.Context())
+	cancel() // deterministically take the bounded wait's timeout branch
+	c.baseCtx = base
+	_, err := c.Kill(t.Context(), id, 0, 0)
+	a.True(err != nil)
+	a.StrContains(err.Error(), "lifecycle reconciliation timed out")
+	a.False(c.spawnClaims.tryClaimStopped(id), "Kill did not steal the driver claim")
+	killed, lost := c.compactionStop(c.compactRuns[id])
+	a.True(killed, "the driver must see Kill before it dispatches to a replacement")
+	a.False(lost)
+}
+
 func TestCompactionLeaseLossStopsUnderLifecycleContention(t *testing.T) {
 	for _, held := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unheld", true: "held"}[held], func(t *testing.T) {

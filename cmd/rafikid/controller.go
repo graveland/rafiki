@@ -4530,11 +4530,15 @@ func (c *Controller) killWithClaimTimeout(ctx context.Context, childID string, s
 					}
 				}()
 			}
-		} else if ch != nil {
+		} else {
+			// The driver may be between runners. Fence its dispatch even
+			// if there is nothing tracked for Kill to stop yet.
 			held := c.markCompactionStop(childID, true)
-			snap, _ := c.st.Get(childID)
-			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
-			stopped = ch
+			if ch != nil {
+				snap, _ := c.st.Get(childID)
+				res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
+				stopped = ch
+			}
 		}
 		waitCtx, cancel := context.WithTimeout(c.baseCtx, claimTimeout)
 		defer cancel()
