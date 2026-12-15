@@ -587,8 +587,9 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 		}
 	}
 	// Retry a lost/early adoption even if Claude already emitted its only init.
-	if session := c.retryClaudeInit(op, run); session != "" {
-		op.NewSessionID = session
+	adopted := c.retryClaudeInit(op, run)
+	if adopted != "" {
+		op.NewSessionID = adopted
 		if latest, ok := c.st.Get(id); ok {
 			snap = latest
 		}
@@ -722,6 +723,13 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			return
 		}
 	} else if ch.Status() == protocol.StatusIdle && !c.now().Before(run.next) {
+		// Quiet Claude needs stdin to emit init. But if it has already
+		// announced its UUID, wait for the exact adoption before writing the
+		// first hand-over (a refused request can leave it in Claude's history).
+		if adopted == "" && server.ValidClaudeCaptureSession(ch.ClaudeInitSession()) {
+			c.retryCompaction(id, op.ID, run)
+			return
+		}
 		if err := c.writeClaudeHandover(ctx, op, run, ch, spec.Text); err == nil {
 			run.dispatched++
 		}
@@ -844,6 +852,9 @@ func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID,
  ) UPDATE conversations.child SET session_id=$7 WHERE child_id=(SELECT child_id FROM adopted)`,
 		op.ChildID, c.daemonID, childstore.DarajaLaunchLabel, launchID, claudeCutOpLabel, op.ID, session)
 	if err != nil || tag.RowsAffected() != 1 {
+		if err != nil {
+			c.kickCompaction(op.ChildID)
+		}
 		return false
 	}
 	c.compactMu.Lock()

@@ -325,21 +325,16 @@ func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 // The real driver must surface UNKNOWN and fence the adopted UUID on both
 // boots before an operator starts the fresh replacement.
 func TestCompactionClaudeManagedUnknownResumeAcrossRestart(t *testing.T) {
-	t.Run("before-witness", func(t *testing.T) { managedUnknownResume(t, false, true, false) })
-	t.Run("after-witness", func(t *testing.T) { managedUnknownResume(t, true, true, false) })
+	t.Run("before-witness", func(t *testing.T) { managedUnknownResume(t, false, true) })
+	t.Run("after-witness", func(t *testing.T) { managedUnknownResume(t, true, true) })
 }
 
 func TestCompactionClaudeFaultUnknownResumeInSameDaemon(t *testing.T) {
 	requireCutFaults(t)
-	managedUnknownResume(t, true, false, false)
+	managedUnknownResume(t, true, false)
 }
 
-func TestCompactionClaudeFaultWitnessedResumeWarnsOnLaunchFailure(t *testing.T) {
-	requireCutFaults(t)
-	managedUnknownResume(t, true, false, true)
-}
-
-func managedUnknownResume(t *testing.T, witnessed, restart, refuseResume bool) {
+func managedUnknownResume(t *testing.T, witnessed, restart bool) {
 	ck := assert.NewAborting(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 115*time.Second)
 	defer cancel()
@@ -351,11 +346,7 @@ func managedUnknownResume(t *testing.T, witnessed, restart, refuseResume bool) {
 	if !restart {
 		ck.NoError(os.WriteFile(barrier, nil, 0600))
 	}
-	refuse := ""
-	if refuseResume {
-		refuse = filepath.Join(t.TempDir(), "refuse-witness-resume")
-	}
-	f := newManagedCutFixture(t, ctx, up, "C31_TEST_DONE_BLOCK="+barrier, "C31_TEST_REFUSE_WITNESS_RESUME="+refuse)
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_DONE_BLOCK="+barrier)
 	late := filepath.Join(t.TempDir(), "suspect-pid")
 	if witnessed {
 		f.stopExecutor()
@@ -420,10 +411,8 @@ func managedUnknownResume(t *testing.T, witnessed, restart, refuseResume bool) {
 	// The scratch state belongs exclusively to this fixture. Removing an exact
 	// receipt does not stop, fake or otherwise modify a runtime process.
 	record := (launchevidence.Key{ChildID: id, LaunchID: launch}).Path(filepath.Join(f.home, "data", "rafiki", "claude-launches"))
-	if !refuseResume {
-		if err := os.Remove(record); err != nil && !errors.Is(err, os.ErrNotExist) {
-			t.Fatal(err)
-		}
+	if err := os.Remove(record); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
 	}
 	if restart {
 		f.d = restartDaemon(t, f.d, f.daemonID)
@@ -431,25 +420,7 @@ func managedUnknownResume(t *testing.T, witnessed, restart, refuseResume bool) {
 	}
 	f.startExecutor()
 	unlock()
-	if refuseResume {
-		cutEventually(t, ctx, "warning naming failed post-proof Resume", func() bool {
-			return strings.Contains(f.d.stderr.tail(16000), "Claude cut committed but relaunch failed; use Resume: fixture post-witness launch refusal")
-		}, f.d.stderr)
-		f.awaitPhase(id, "done")
-		_, err := os.Stat(refuse)
-		ck.NoError(err)
-		cutEventually(t, ctx, "ordinary Resume after witnessed relaunch failure", func() bool {
-			_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
-			if err != nil && strings.Contains(err.Error(), "lifecycle operation already in progress") {
-				return false
-			}
-			ck.NoError(err)
-			return true
-		}, f.d.stderr)
-		next := waitFakeEvent(t, f.events, "Resume with witnessed UUID", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != lost.Pid })
-		ck.Eq(suspect, argvValue(next.Argv, "--resume"))
-		return
-	}
+
 	f.awaitPhase(id, "failed")
 	if restart {
 		f.d.stopDaemonNoRemove()
@@ -1073,19 +1044,31 @@ func TestCompactionClaudeFaultLostAdoptionAckDoesNotBlockSibling(t *testing.T) {
 	up := newCaptureUpstream(t)
 	mark := filepath.Join(t.TempDir(), "adoption")
 	f := newManagedCutFixture(t, ctx, up, "C31_TEST_ADOPTION="+mark)
+	f.stopExecutor()
+	f.executorEnv = append(f.executorEnv, "FAKE_CLAUDE_EARLY_INIT=1")
+	f.startExecutor()
 	id := f.spawn("cut pins")
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	other := f.spawn("sibling pins")
 	f.send(id, "old turn")
 	up.expectRequest(t, 0)
 	f.awaitIdle(id)
+	// Fault the phase commit as well so a late init or a just-expired HTTP
+	// metadata wait cannot obscure which adoption delivered the first prompt.
+	deny := pgx.Identifier{"cut_adoption_" + uniqueSuffix()}.Sanitize()
+	_, err := f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.child_compaction ADD CONSTRAINT %s CHECK (child_id <> '%s' OR phase <> 'delivering') NOT VALID`, deny, id))
+	ck.NoError(err)
+	allowDelivery := sync.OnceFunc(func() {
+		_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.child_compaction DROP CONSTRAINT "+deny)
+	})
+	defer allowDelivery()
 	f.compact(first.Pid, "hand-over survives lost adoption acknowledgment")
 	cutEventually(t, ctx, "adoption DB call reached", func() bool { _, err := os.Stat(mark); return err == nil }, f.d.stderr)
 	// Delivering to another child calls compactionHeld, so its real model
 	// request must arrive before allowing the paused adoption to proceed.
 	siblingCtx, stop := context.WithTimeout(ctx, 950*time.Millisecond)
 	defer stop()
-	_, err := f.client.Send(siblingCtx, authorize(f.token, connect.NewRequest(&pb.SendRequest{ChildId: other, Mode: pb.SendMode_SEND_MODE_PROMPT,
+	_, err = f.client.Send(siblingCtx, authorize(f.token, connect.NewRequest(&pb.SendRequest{ChildId: other, Mode: pb.SendMode_SEND_MODE_PROMPT,
 		Blocks: []*pb.ContentBlock{{Block: &pb.ContentBlock_Text{Text: &pb.TextBlock{Text: "sibling is not blocked by adoption"}}}}})))
 	ck.NoError(err)
 	for !strings.Contains(up.body(1), "sibling is not blocked by adoption") {
@@ -1097,6 +1080,8 @@ func TestCompactionClaudeFaultLostAdoptionAckDoesNotBlockSibling(t *testing.T) {
 	}
 	up.expectRequest(t, 1)
 	ck.NoError(os.WriteFile(mark+".release", nil, 0600))
+	cutEventually(t, ctx, "local binding after durable adoption ACK was lost", func() bool { _, err := os.Stat(mark + ".bound"); return err == nil }, f.d.stderr)
+	allowDelivery()
 	up.expectRequest(t, 2)
 	ck.StrContains(up.body(2), "hand-over survives lost adoption acknowledgment")
 	_, err = os.Stat(mark + ".lost")
@@ -1140,4 +1125,41 @@ func TestCompactionClaudeFaultBootConsumedDoneGetFailsThenResume(t *testing.T) {
 	f.send(id, "ordinary Resume reaches the model after boot read errors")
 	up.expectRequest(t, 2)
 	ck.StrContains(up.body(2), "ordinary Resume reaches the model")
+}
+
+func TestCompactionClaudeFaultWitnessedResumeWarnsOnLaunchFailure(t *testing.T) {
+	requireCutFaults(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	refuse := filepath.Join(t.TempDir(), "refuse-witness-resume")
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_REFUSE_WITNESS_RESUME="+refuse)
+	id := f.spawn("ordinary Resume pins")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "old session")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "durably witness before stopping exact replacement")
+	replacement := waitFakeEvent(t, f.events, "fresh candidate", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	up.expectRequest(t, 1)
+	cutEventually(t, ctx, "warning naming failed post-proof Resume", func() bool {
+		return strings.Contains(f.d.stderr.tail(16000), "Claude cut committed but relaunch failed; use Resume: fixture post-witness launch refusal")
+	}, f.d.stderr)
+	f.awaitPhase(id, "done")
+	_, err := os.Stat(refuse)
+	ck.NoError(err)
+	ck.True(errors.Is(syscall.Kill(replacement.Pid, 0), syscall.ESRCH))
+	var witnessed string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT new_session_id FROM conversations.child_compaction WHERE child_id=$1 AND phase='done'`, id).Scan(&witnessed))
+	cutEventually(t, ctx, "ordinary Resume after witnessed relaunch failure", func() bool {
+		_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+		if err != nil && strings.Contains(err.Error(), "lifecycle operation already in progress") {
+			return false
+		}
+		ck.NoError(err)
+		return true
+	}, f.d.stderr)
+	next := waitFakeEvent(t, f.events, "Resume with witnessed UUID", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != replacement.Pid })
+	ck.Eq(witnessed, argvValue(next.Argv, "--resume"))
 }
