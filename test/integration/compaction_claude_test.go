@@ -47,6 +47,7 @@ type managedCutFixture struct {
 	executor                            string
 	executorEnv                         []string
 	stopExecutor                        func()
+	executorProc                        *os.Process
 }
 
 func newManagedCutFixture(t *testing.T, ctx context.Context, up *captureUpstream, extra ...string) *managedCutFixture {
@@ -78,6 +79,7 @@ func (f *managedCutFixture) startExecutor() {
 	logs := &stderrBuf{}
 	ec.Stderr = logs
 	assert.NewAborting(f.t).NoError(ec.Start())
+	f.executorProc = ec.Process
 	f.stopExecutor = sync.OnceFunc(func() { _ = ec.Process.Signal(syscall.SIGTERM); _ = ec.Wait() })
 	f.t.Cleanup(f.stopExecutor)
 	cutEventually(f.t, f.ctx, "executor connected", func() bool {
@@ -730,4 +732,44 @@ func TestCompactionClaudeFaultKillCrossesLaunch(t *testing.T) {
 	up.mu.Lock()
 	defer up.mu.Unlock()
 	ck.Eq(1, len(up.bodies), "no cancelled successor request was forwarded")
+}
+
+func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
+	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+		t.Skip("requires the managed Launch return barrier overlay")
+	}
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	mark := filepath.Join(t.TempDir(), "launch-reply-held")
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_LAUNCH_BARRIER="+mark)
+	id := f.spawn("same pins across lost launch")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "retiring history")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "handover after lost launch reply")
+	var exact []byte
+	cutEventually(t, ctx, "successful managed launch reply held", func() bool { var err error; exact, err = os.ReadFile(mark); return err == nil }, f.d.stderr)
+	candidate := waitFakeEvent(t, f.events, "candidate process launched before reply", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	record := (launchevidence.Key{ChildID: id, LaunchID: string(exact)}).Path(filepath.Join(f.home, "data", "rafiki", "claude-launches"))
+	cutEventually(t, ctx, "exact executor-side launch record", func() bool { e, err := launchevidence.Read(record); return err == nil && e.PID == candidate.Pid }, f.d.stderr)
+	ck.NoError(f.d.proc.Process.Kill())
+	_ = f.d.proc.Wait()
+	ck.NoError(f.executorProc.Kill())
+	f.stopExecutor()
+	// The executor's startup sweep must verify the surviving exact receipt.
+	// No synthetic result is returned by the overlay and no label is changed.
+	f.d = restartDaemon(t, f.d, f.daemonID, "C31_TEST_LAUNCH_BARRIER=")
+	f.client = f.d.control(t)
+	f.startExecutor()
+	fresh := waitFakeEvent(t, f.events, "new launch following the exact recovery stop", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != candidate.Pid })
+	ck.False(slices.Contains(fresh.Argv, "--resume"))
+	appendix, err := os.ReadFile(argvValue(fresh.Argv, "--append-system-prompt-file"))
+	ck.NoError(err)
+	ck.StrContains(string(appendix), "same pins across lost launch")
+	up.expectRequest(t, 1)
+	ck.StrContains(up.body(1), "handover after lost launch reply")
+	f.awaitPhase(id, "done")
 }
