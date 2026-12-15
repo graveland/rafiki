@@ -309,3 +309,14 @@ func TestCloseRecursiveKeepsUnconfirmedStopWarning(t *testing.T) {
 	ck.EqDeep([]string{"kill", "close"}, rc.calls)
 	ck.StrContains(c.notice, "stop unconfirmed: c_unconfirmed")
 }
+
+func TestKillSweepOnlyWarnsForUnconfirmedTarget(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, rc := endScopeCockpit(t)
+	rc.stopWarnings = []string{"c_a"}
+	msg := c.killCmd("c_a", "alpha", false, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS)().(killedMsg)
+	ck.NoError(msg.err)
+	c.applyKilled(msg)
+	ck.EqDeep([]string{"kill"}, rc.calls)
+	ck.Eq("stop unconfirmed: c_a", c.notice)
+}

@@ -891,4 +891,5 @@ first call when handling pending review must not depend on warning filters.
 A target-only unconfirmed executor-hosted Claude stop returns an RPC error.
 Sweeps continue past exited rows with unconfirmed stops and return their IDs
 in `stop_unconfirmed_ids`, separate from the children the sweep stopped.
-A wrapper exit alone does not confirm the stop.
+This includes exited hosted rows owned by another daemon, whose Hosts are
+not contacted. A wrapper exit alone does not confirm the stop.

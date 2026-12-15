@@ -739,7 +739,8 @@ class Client:
         KillResponse (exit_code is None for a signalled child). The child's
         own daemon-managed descendants are NOT swept.
         A target-only unconfirmed remote Claude stop raises an RPC error.
-        Sweeps list exited rows with unconfirmed stops in stop_unconfirmed_ids.
+        Sweeps list exited rows with unconfirmed stops in stop_unconfirmed_ids,
+        including exited hosted rows owned by another daemon (no Host contact).
 
         ``shutdown_timeout`` and ``kill_timeout`` are each a ``timedelta`` or a
         number of seconds; None (or zero) leaves the daemon's own default —

@@ -140,20 +140,3 @@ func TestVaultLifecycleDarajaModelUnknownEndsUse(t *testing.T) {
 	}
 	ck.True(f.revoked(t, id), "refused model did not end Vault use after releasing its claim")
 }
-
-func TestDarajaKillForeignExitedRemainsTypedWithoutQuery(t *testing.T) {
-	ck := assert.NewAborting(t)
-	pool := execpool.New(nil)
-	var calls atomic.Int32
-	mountExactStopAdmin(t, pool, "pin", exactStopAdmin{query: func(*adminpb.QueryLaunchRequest) *adminpb.QueryLaunchResponse {
-		calls.Add(1)
-		return &adminpb.QueryLaunchResponse{}
-	}})
-	c := newTestController(t)
-	c.execPoolConn, c.daemonID = pool, "ours"
-	c.st.Insert(&childstore.Session{ChildID: "foreign", Kind: protocol.KindClaude,
-		Status: protocol.StatusExited, Labels: map[string]string{"rafiki/daemon": "theirs", "rafiki/executor": "pin", childstore.DarajaLaunchLabel: uuid.NewString()}})
-	_, err := c.Kill(t.Context(), "foreign", 0, 0)
-	ck.Eq(protocol.ErrChildExited, controllerError(t, err).Code)
-	ck.Eq(int32(0), calls.Load())
-}

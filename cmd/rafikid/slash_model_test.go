@@ -29,9 +29,9 @@ func argvLoggingClaude(t *testing.T) (script, log string) {
 	log = filepath.Join(dir, "argv.log")
 	body := "#!/bin/bash\n" +
 		"echo \"$*\" >> " + log + "\n" +
-		"SID=fresh\n" +
-		"for a in \"$@\"; do if [ \"$prev\" = \"--resume\" ]; then SID=$a; fi; prev=\"$a\"; done\n" +
-		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"claude-opus-4-8\\\"}\"\n" +
+		"SID=fresh MODEL=claude-opus-4-8\n" +
+		"for a in \"$@\"; do case \"$prev\" in --resume) SID=$a;; --model) MODEL=$a;; esac; prev=\"$a\"; done\n" +
+		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"$MODEL\\\"}\"\n" +
 		"while IFS= read -r line; do :; done\n" +
 		"while true; do sleep 0.05; done\n"
 	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
@@ -235,7 +235,7 @@ func TestSlashModelRefusesAChildWithNoSessionAtAll(t *testing.T) {
 
 func TestSlashModelConcurrentKillStopsReplacement(t *testing.T) {
 	ck := assert.NewAborting(t)
-	binary, _ := argvLoggingClaude(t)
+	binary, launches := argvLoggingClaude(t)
 	// The old process ignores the interrupt long enough to admit a Kill
 	// during model's actual claimed stop. Both paths use the real owned Wait.
 	raw, err := os.ReadFile(binary)
@@ -275,4 +275,9 @@ func TestSlashModelConcurrentKillStopsReplacement(t *testing.T) {
 	snap, _ := c.st.Get(id)
 	ck.Eq(protocol.StatusExited, snap.Status)
 	ck.Eq("claude-sonnet-5", snap.Model)
+	launched, err := os.ReadFile(launches)
+	ck.NoError(err)
+	lines := strings.Split(strings.TrimSpace(string(launched)), "\n")
+	ck.Len(lines, 2, "the replacement actually ran before Kill ended it")
+	ck.StrContains(lines[1], "--model claude-sonnet-5")
 }

@@ -3793,9 +3793,10 @@ For an exited row with an unconfirmed remote stop, target-only `Kill` returns
 `exited_stop_unconfirmed`. A `Kill` sweep continues past such rows and returns
 their IDs in `stop_unconfirmed_ids`, separate from the `descendant_ids` it
 actually stopped. The list can include the target of a target-and-descendants
-sweep. Recursive close and model-fork switch surface these warnings and can
-still close exited rows. The `Close` RPC itself only finalizes rows; it does
-not attempt or confirm a process stop.
+sweep. This includes exited hosted rows owned by another daemon: the serving
+daemon neither queries nor stops those Hosts. Recursive close and model-fork
+switch surface these warnings and can still close exited rows. The `Close` RPC
+itself only finalizes rows; it does not attempt or confirm a process stop.
 
 A successful `/model` changes the model even when the child was already on
 the requested ID (it still relaunches). Both models must be concrete

@@ -95,6 +95,11 @@ func TestDarajaHostedModelPeer(t *testing.T) {
 	case <-completed:
 	case <-ctx.Done():
 	case <-connected:
+		// The busy-slot fixture models a detached but live Host. Let the
+		// executor, not the disconnected relay, own its remaining lifetime.
+		if hostedFileExists(filepath.Join(dir, key.LaunchID+".detached")) {
+			<-ctx.Done()
+		}
 	}
 	cancel()
 	if hostedFileExists(lost) {
@@ -334,14 +339,25 @@ func TestDarajaHostedModelBusySlotLeavesSuccessorLive(t *testing.T) {
 		_, err := darajapool.Launch(ctx, darajapool.LaunchParams{ExecPool: f.c.execPoolConn, Pool: f.c.darajaPool,
 			Registry: f.c.darajaReg, DialAddr: f.c.darajaDialAddr, ExecutorID: u1ExecutorID, ChildID: f.id,
 			LaunchID: id, Cwd: f.dir, Spec: &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: &darajapb.ClaudeParams{}}})
-		return err
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(f.dir, id+".detached"), nil, 0600); err != nil {
+			return err
+		}
+		f.c.darajaReg.Forget(f.id) // prevent relay reconnection after eviction
+		f.c.darajaPool.Evict(f.id)
+		if _, err := f.c.darajaPool.ClientFor(f.id); err == nil {
+			return errors.New("successor still registered in the daemon pool")
+		}
+		return nil
 	})
 	f.admin.queryHook.Store(&hook)
 	err := f.model(t.Context())
-	ck.Error(err)
-	ck.StrContains(err.Error(), "already hosted")
 	ck.True(occupied.Load())
 	ck.Eq(int32(0), f.admin.reaps.Load(), "must not reap by child ID")
+	ck.Error(err)
+	ck.StrContains(err.Error(), "already hosted")
 	ck.Eq(int32(3), f.admin.launches.Load(), "only initial, competing, and guarded (refused) launches")
 	waitForVaultLifecycle(t, "successor process evidence", func() bool {
 		r, err := launchevidence.Read((launchevidence.Key{ChildID: f.id, LaunchID: id}).Path(filepath.Join(f.dir, "launches")))
@@ -439,4 +455,57 @@ func TestDarajaKillCascadeReportsUnconfirmedExitedChild(t *testing.T) {
 	closed, err := f.client.Close(t.Context(), connect.NewRequest(&pb.CloseRequest{ChildId: f.id, Scope: pb.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS}))
 	ck.NoError(err)
 	ck.EqDeep([]string{id}, closed.Msg.GetDescendantIds())
+}
+
+func TestDarajaKillCascadeReportsUnconfirmedRoot(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newHostedModelFixture(t)
+	root := f.id + "_root"
+	f.c.st.Insert(&childstore.Session{ChildID: root, Kind: protocol.KindClaude, Status: protocol.StatusExited,
+		OwnerUserID: f.snapshot().OwnerUserID, Labels: map[string]string{"rafiki/daemon": f.c.daemonID,
+			"rafiki/executor": u1ExecutorID, childstore.DarajaLaunchLabel: uuid.NewString()}})
+	_, err := f.c.st.SetLabels(f.id, map[string]string{childstore.LabelParent: root, childstore.LabelRoot: root}, nil)
+	ck.NoError(err)
+	res, err := f.client.Kill(t.Context(), connect.NewRequest(&pb.KillRequest{ChildId: root, Scope: pb.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS}))
+	ck.NoError(err)
+	ck.Eq(root, res.Msg.GetChildId())
+	ck.EqDeep([]string{root}, res.Msg.GetStopUnconfirmedIds())
+	ck.EqDeep([]string{f.id}, res.Msg.GetDescendantIds())
+	ck.Nil(res.Msg.ExitCode, "no exit code for an unconfirmed target")
+	ck.Empty(res.Msg.GetSignal(), "no stop signal for an unconfirmed target")
+	ck.Eq(protocol.StatusExited, f.snapshot().Status)
+}
+
+func TestDarajaKillCascadeReportsForeignExitedWithoutContact(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newHostedModelFixture(t)
+	id, launch := f.id+"_foreign", uuid.NewString()
+	// Give the foreign row a real, reachable Host, but no local runner.
+	_, err := darajapool.Launch(t.Context(), darajapool.LaunchParams{ExecPool: f.c.execPoolConn, Pool: f.c.darajaPool,
+		Registry: f.c.darajaReg, DialAddr: f.c.darajaDialAddr, ExecutorID: u1ExecutorID, ChildID: id, LaunchID: launch,
+		Cwd: f.dir, Spec: &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: &darajapb.ClaudeParams{}}})
+	ck.NoError(err)
+	f.c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusExited,
+		OwnerUserID: f.snapshot().OwnerUserID, Labels: map[string]string{childstore.LabelParent: f.id, childstore.LabelRoot: f.id,
+			"rafiki/daemon": "another-daemon", "rafiki/executor": u1ExecutorID, childstore.DarajaLaunchLabel: launch}})
+	var queries atomic.Int32
+	hook := hostedQueryHook(func(_ context.Context, req *adminpb.QueryLaunchRequest, _ *adminpb.QueryLaunchResponse) error {
+		if req.GetChildId() == id {
+			queries.Add(1)
+		}
+		return nil
+	})
+	f.admin.queryHook.Store(&hook)
+	res, err := f.client.Kill(t.Context(), connect.NewRequest(&pb.KillRequest{ChildId: f.id, Scope: pb.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS}))
+	ck.NoError(err)
+	ck.EqDeep([]string{id}, res.Msg.GetStopUnconfirmedIds())
+	ck.Empty(res.Msg.GetDescendantIds())
+	ck.Eq(protocol.StatusExited, f.snapshot().Status)
+	ck.Eq(int32(0), queries.Load(), "sweep must not query the foreign Host")
+	ck.False(hostedFileExists(filepath.Join(f.dir, launch+".stopping")), "sweep must not stop the foreign Host")
+	_, err = f.client.Kill(t.Context(), connect.NewRequest(&pb.KillRequest{ChildId: id}))
+	ck.Eq(int32(0), queries.Load(), "direct Kill must not query the foreign Host")
+	ck.False(hostedFileExists(filepath.Join(f.dir, launch+".stopping")), "direct Kill must not stop the foreign Host")
+	ck.Eq(protocol.ErrExitedStopUnconfirmed, rpcreason.Reason(err))
+	ck.ErrorContains(err, "stop was not confirmed; child is owned by another daemon")
 }

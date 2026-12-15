@@ -196,7 +196,7 @@ func waitForClaimedStop(ctx context.Context, cm *ChildManager, ch *child.Child) 
 func (c *Controller) stopUnwrappedDaraja(ctx context.Context, snap childstore.Snapshot) (protocol.KillResponseData, error) {
 	if !c.ownsChildRow(snap) {
 		if snap.Status == protocol.StatusExited {
-			return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrChildExited, Message: "child has already exited; remote stop was not verified by this daemon"}
+			return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrExitedStopUnconfirmed, Message: "remote Claude stop was not confirmed; child is owned by another daemon"}
 		}
 		return protocol.KillResponseData{}, errors.New("cannot stop a Claude child owned by another daemon")
 	}

@@ -331,7 +331,8 @@ impl Client {
     }
 
     /// A target-only unconfirmed remote Claude stop is an RPC error.
-    /// Sweeps list exited rows with unconfirmed stops in `stop_unconfirmed_ids`.
+    /// Sweeps list exited rows with unconfirmed stops in `stop_unconfirmed_ids`,
+    /// including exited hosted rows owned by another daemon (no Host contact).
     pub async fn kill(&self, req: &pb::KillRequest) -> Result<pb::KillResponse, Error> {
         self.unary("Kill", req).await
     }

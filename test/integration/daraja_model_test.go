@@ -4,6 +4,8 @@ package integration_test
 
 import (
 	"context"
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
@@ -122,7 +125,30 @@ func TestDarajaModelUnknownAfterRestartThenFreshResume(t *testing.T) {
 	ck.Eq(session, argvValue(recovered.Argv, "--resume"))
 	known, oldModel := state()
 	ck.NotEq(old, known)
+	record := (launchevidence.Key{ChildID: id, LaunchID: known}).Path(filepath.Join(home, "rafiki", "claude-launches"))
+	evidence, err := launchevidence.Read(record)
+	ck.NoError(err, "replacement must have recorded its actual process before Kill")
+	ck.Eq(recovered.Pid, evidence.PID)
 	ck.NoError(kill())
+	// Wrapper Kill can return before Admin collects the terminal byte and
+	// removes the file. If we crash the supervisor in that gap, its successor
+	// can legitimately recover the surviving evidence instead of saying UNKNOWN.
+	retireCtx, cancelRetire := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelRetire()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		_, err := os.Stat(record)
+		if errors.Is(err, fs.ErrNotExist) {
+			break
+		}
+		ck.NoError(err)
+		select {
+		case <-retireCtx.Done():
+			t.Fatalf("executor did not retire launch %s before restart:\n%s", known, execLogs.tail(4000))
+		case <-ticker.C:
+		}
+	}
 	second.stopDaemonNoRemove()
 	stopExecutor()
 	third := restartDaemon(t, second, daemonID, append(env, proxyOff)...)
