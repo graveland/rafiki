@@ -5,6 +5,7 @@ package capture
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -992,6 +993,17 @@ func (s *CaptureStore) setRequestHead(ctx context.Context, turnID string, create
 // out of context from being taken for a summary.
 func looksLikeCompactionSummary(content []byte) bool {
 	return claudecode.IsCompactionSummary(headText(content))
+}
+
+// CompactionSummaryKey recognizes the same opening as tree attachment, and
+// identifies the summary across requests without retaining its text. Ignore
+// leading reminders and content-block encoding differences.
+func CompactionSummaryKey(content []byte) [sha256.Size]byte {
+	text := headText(content)
+	if !claudecode.IsCompactionSummary(text) {
+		return [sha256.Size]byte{}
+	}
+	return sha256.Sum256([]byte(strings.TrimSpace(text)))
 }
 
 // headText returns the leading text of a message's content, accepting BOTH

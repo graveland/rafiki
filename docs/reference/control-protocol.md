@@ -642,7 +642,13 @@ its `index` in the stored message, so a client can put them back in order.
 
 `pins` re-delivers pins after a harness compaction; `handover` carries the
 agent-written hand-over which starts its new context; and `context-usage`
-warns the agent that its context window is nearly full.
+warns the agent that its context window is nearly full. For a `claude` child,
+the first of a stdout compaction status exit or a newly captured main-thread
+compaction summary queues the pin notice. Replayed summary history does not
+queue it again for that launch. Daemon-initiated compaction has its own pin
+delivery and does not use these triggers. Claude stream shape and signal
+mismatches warn once per Claude Code version and problem (bounded per daemon);
+the warnings do not include frame or request text.
 
 **One envelope, two writers.** `pkg/inject` owns the shape rafiki's daemon uses
 — `<rafiki-event source="KIND">body</rafiki-event>` — and it is recognised for

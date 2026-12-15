@@ -1093,7 +1093,7 @@ func frameType(line []byte) string {
 func (c *Child) handleFrame(line []byte) {
 	var res ParseResult
 	if p, ok := c.provider.(*claudeProvider); ok {
-		res = p.ClaudeProvider.parse(line, func(f claudeFrame) { p.guard.observe(c.ID, f) })
+		res = p.parse(line, func(f claudeFrame) { p.guard.observe(c.ID, f) })
 	} else {
 		res = c.provider.Parse(line)
 	}

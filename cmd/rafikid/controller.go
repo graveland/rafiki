@@ -161,12 +161,13 @@ type Controller struct {
 	// tagStore is the tag persistence a from_tag spawn resolves through, wired
 	// once at startup beside the Connect tag manager (wireTagManager), which
 	// shares the same instance. Nil on a DB-less daemon, where from_tag refuses.
-	tagStore       tagStore
-	compactions    compactops.Store
-	compactMu      sync.Mutex
-	compactHold    map[string]string
-	compactRuns    map[string]*compactionRun
-	compactOrphans map[string][]inbox.Inbound
+	tagStore            tagStore
+	compactions         compactops.Store
+	compactMu           sync.Mutex
+	compactHold         map[string]string
+	compactRuns         map[string]*compactionRun
+	compactOrphans      map[string][]inbox.Inbound
+	claudePinBoundaries map[string]claudePinBoundary // guarded by compactMu
 
 	// secrets is the daemon's secrets bookkeeping: the store behind the
 	// definitions, the resolved-value cache and the per-owner scrubbers (see
@@ -6074,10 +6075,8 @@ func (c *Controller) drainChildStatus(childID string, ch *child.Child) {
 }
 
 func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol.Status) {
-	if prev == protocol.StatusCompacting && newStatus != protocol.StatusCompacting {
-		if s, ok := c.st.Get(childID); ok && s.Kind == protocol.KindClaude {
-			c.queueClaudePins(childID)
-		}
+	if newStatus == protocol.StatusCompacting || prev == protocol.StatusCompacting {
+		c.observeClaudePinStatus(childID, newStatus, prev)
 	}
 	// now feeds only the transition announcement's timestamp — hoisted here
 	// because that is where every other status-change timestamp in this
@@ -6775,6 +6774,9 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 		}
 	}
 	c.cm.Remove(childID)
+	c.compactMu.Lock()
+	delete(c.claudePinBoundaries, childID)
+	c.compactMu.Unlock()
 	c.kickCompaction(childID)
 	if relaunch != nil {
 		c.relaunchLostDaraja(*relaunch)

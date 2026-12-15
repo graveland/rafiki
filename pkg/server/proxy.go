@@ -996,6 +996,7 @@ func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cr.authenticated = in.Authenticated
 	cr.handover = permit.Handover
 	defer p.reportCapture(r, cr, req)
+	p.observeCapturedMainRequest(in, cr, req)
 	if cr.refused != "" {
 		http.Error(w, "rafiki capture unavailable: "+cr.refused, http.StatusServiceUnavailable)
 		return

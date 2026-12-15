@@ -109,13 +109,14 @@ func TestAClearWinsOverAMatchingRoot(t *testing.T) {
 	c.NoError(s.MarkClearPending(ctx, ref), "MarkClearPending")
 
 	// "hi" is the existing root's message, so the root match would fire if it
-	// were consulted first.
+	// were consulted first. Read its ID before the second "hi" exists.
+	preClearRoot := mustNodeByContent(t, ctx, pool, convID, `"hi"`)
 	head := clearDecompose(t, ctx, s, convID, []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"}]}`))
 
 	kind, _, depth := mustNodeKind(t, ctx, pool, head)
 	c.Eq("clear", kind, "kind")
 	c.Eq(0, depth, "root depth")
-	c.NotEq(mustNodeByContent(t, ctx, pool, convID, `"hi"`), head, "the request did not attach to the pre-clear root")
+	c.NotEq(preClearRoot, head, "the request did not attach to the pre-clear root")
 	c.False(clearPendingOf(t, ctx, pool, convID), "clear_pending consumed")
 }
 
