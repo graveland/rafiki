@@ -26,11 +26,14 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if !ok || snap.Kind != protocol.KindClaude || snap.Status != protocol.StatusExited || snap.Labels[claudeCutOpLabel] == "" {
 		return false, result, nil
 	}
-	op, found, err := c.compactions.Open(ctx, id)
+	op, err := c.compactions.Get(ctx, snap.Labels[claudeCutOpLabel])
 	if err != nil {
 		return true, result, err
 	}
-	if !found || op.Phase != compactops.PhaseFailed || op.ID != snap.Labels[claudeCutOpLabel] {
+	if op.ChildID != id || op.ChildKind != protocol.KindClaude {
+		return true, result, errors.New("cannot verify Claude compaction association")
+	}
+	if op.Phase != compactops.PhaseFailed && op.Phase != compactops.PhaseCancelled {
 		return false, result, nil
 	}
 	if err = c.prepareOwnedClaudeCut(ctx, snap); err != nil {
@@ -119,7 +122,12 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	}
 	// Reuse the exact row ID even if a previous attempt retired it. This is an
 	// explicit operator re-drive, never the automatic resend of a second row.
-	if _, err = c.pool.Exec(ctx, `UPDATE conversations.agent_inbox SET state='pending',updated_at=now(),drop_reason=NULL,body=$4 WHERE id=$1 AND child_id=$2 AND source=$3`, op.ID, id, claudeHandoverSource, envelope); err != nil {
+	if _, err = c.pool.Exec(ctx, `WITH owned AS MATERIALIZED (
+ SELECT c.child_id FROM conversations.child c JOIN conversations.child_compaction o USING (child_id)
+ WHERE o.id=$1 AND c.child_id=$2 AND c.daemon_id=$5 AND c.closed_at IS NULL
+   AND o.phase='delivering' AND c.labels->>'rafiki/compaction-op'=$1 FOR SHARE OF c, o
+ ) UPDATE conversations.agent_inbox SET state='pending',updated_at=now(),drop_reason=NULL,body=$4
+ WHERE id=$1 AND child_id=(SELECT child_id FROM owned) AND source=$3`, op.ID, id, claudeHandoverSource, envelope, c.daemonID); err != nil {
 		c.failClaudeCompaction(next, run, "cannot prepare explicit Claude recovery hand-over")
 		return true, result, err
 	}

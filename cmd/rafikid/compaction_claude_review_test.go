@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/pkg/capture"
+	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/compactops"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
+	"go.graveland.dev/rafiki/pkg/protocol"
+)
+
+func TestCompactionClaudeBootOnlyDrivesUnconsumedDone(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	c.inboxStore = inboxdb.New(f.pool)
+	op, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	a.NoError(c.ensureClaudeHandoverRow(t.Context(), op, "hand-over"))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.agent_inbox WHERE id=$1`, op.ID)
+	})
+	_, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDone, compactops.Fields{})
+	a.NoError(err)
+	rec := childstore.ChildRecord{ChildID: id, Kind: protocol.KindClaude, Status: string(protocol.StatusIdle), Labels: map[string]string{claudeCutOpLabel: op.ID}}
+	_, drive, seal, err := c.claudeBootDecision(t.Context(), rec, ownedByMe)
+	a.NoError(err)
+	a.True(drive)
+	a.False(seal)
+	a.NoError(c.inboxStore.MarkConsumed(t.Context(), []string{op.ID}))
+	a.False(c.recoverClaudeCompaction(t.Context(), rec, ownedByMe), "ordinary recovery must rebind the live launch")
+}
+
+type bootCompactionOpenFault struct {
+	compactops.Store
+	calls int
+}
+
+func (s *bootCompactionOpenFault) Open(ctx context.Context, id string) (compactops.Op, bool, error) {
+	s.calls++
+	if s.calls == 1 {
+		return compactops.Op{}, false, errors.New("injected transient operation read failure")
+	}
+	return s.Store.Open(ctx, id)
+}
+
+func TestCompactionClaudeBootRetriesOnlyAffectedChild(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	wrapped := &bootCompactionOpenFault{Store: c.compactions}
+	c.compactions = wrapped
+	ordinary := childstore.ChildRecord{ChildID: "c_ordinary", Kind: protocol.KindClaude, Status: string(protocol.StatusIdle)}
+	a.False(c.recoverClaudeCompaction(t.Context(), ordinary, ownedByMe))
+	a.Eq(0, wrapped.calls)
+	c.holdCompaction(id, op.ID)
+	marked := ordinary
+	marked.ChildID = id
+	a.True(c.recoverClaudeCompaction(t.Context(), marked, ownedByMe))
+	a.Eq(2, wrapped.calls)
+	_, held := c.compactionHeld(id)
+	a.True(held)
+}
+
+func TestCompactionClaudeBootSealsFailedSessionBeforeCapture(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	_, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{})
+	a.NoError(err)
+	producer := newCaptureHarness(t).c
+	producer.compactions = c.compactions
+	producer.captureStore = capture.NewCaptureStore(f.pool)
+	mux, _ := captureMounted(t, producer, producer.captureStore, nil, nil)
+	a.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), id, "", "old session", true, captureOld)))
+	a.NoError(producer.captureStore.MarkClearPending(t.Context(), id))
+	rec := childstore.ChildRecord{ChildID: id, Kind: protocol.KindClaude, Status: string(protocol.StatusExited), SessionID: captureNew, Labels: map[string]string{claudeCutOpLabel: op.ID}}
+	a.True(producer.recoverClaudeCompaction(t.Context(), rec, ownedByMe))
+	a.Eq(http.StatusServiceUnavailable, captureServe(mux, captureHTTPRequest(t.Context(), id, "", "surviving replacement", true, captureNew)))
+	var pending bool
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT clear_pending FROM conversations.conversation WHERE external_ref=$1`, id).Scan(&pending))
+	a.True(pending)
+}
+
+func TestCompactionClaudeRestoreFencesOwnerAndIntent(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	producer := newCaptureHarness(t).c
+	producer.captureStore = capture.NewCaptureStore(f.pool)
+	mux, _ := captureMounted(t, producer, producer.captureStore, nil, nil)
+	a.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), id, "", "previous history", true, captureOld)))
+	var cid string
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT id::text FROM conversations.conversation WHERE external_ref=$1`, id).Scan(&cid))
+	a.NoError(producer.captureStore.MarkClearPending(t.Context(), id))
+	launch := uuid.NewString()
+	a.NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.SessionID = captureNew
+		s.Labels[claudeCutOpLabel] = op.ID
+		s.Labels[childstore.DarajaLaunchLabel] = launch
+		s.Labels["rafiki/executor"] = "pin"
+	}))
+	snap, _ := c.st.Get(id)
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$1,session_id=$2,daemon_id='stale-owner-check' WHERE child_id=$3`, snap.Labels, captureNew, id)
+	a.NoError(err)
+	a.True(errors.Is(c.restoreClaudeCutSession(t.Context(), op, snap, captureOld, cid), errDarajaBindingMismatch))
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id=$1,labels=labels||jsonb_build_object('rafiki/daraja-notice-launch','successor'::text) WHERE child_id=$2`, c.daemonID, id)
+	a.NoError(err)
+	a.True(errors.Is(c.restoreClaudeCutSession(t.Context(), op, snap, captureOld, cid), errDarajaBindingMismatch))
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$1 WHERE child_id=$2`, snap.Labels, id)
+	a.NoError(err)
+	a.NoError(c.restoreClaudeCutSession(t.Context(), op, snap, captureOld, cid))
+	var session string
+	var pending, marked bool
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT c.session_id,k.clear_pending,c.labels ? 'rafiki/compaction-op' FROM conversations.child c JOIN conversations.conversation k ON k.external_ref=c.child_id WHERE c.child_id=$1`, id).Scan(&session, &pending, &marked))
+	a.Eq(captureOld, session)
+	a.False(pending)
+	a.False(marked)
+}
+
+func TestCompactionClaudeDeliveryAssociationLossFailsAndReleases(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	op, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	c.holdCompaction(id, op.ID)
+	run := c.compactRuns[id]
+	run.claude = &claudeCompactionRun{}
+	c.finishOrDeliverClaudeCompaction(t.Context(), op, run)
+	op, err = c.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseFailed, op.Phase)
+	_, held := c.compactionHeld(id)
+	a.False(held)
+}
+
+func TestCompactionClaudeClearDisarmIsExactAndRestoresCapture(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newCaptureCutFixture(t, newCaptureHarness(t), nil, true)
+	c := f.c
+	c.baseCtx = t.Context()
+	a.True(c.bindCaptureReplacement(f.cut, captureNew))
+	a.Eq(http.StatusOK, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureNew)))
+	w, ok := c.captureWitness(f.cut)
+	a.True(ok)
+	a.True(c.finishCaptureCut(f.cut, w))
+	closure, err := c.closeCaptureIntake(t.Context(), f.child, captureNew, time.Second)
+	a.NoError(err)
+	a.NoError(c.captureStore.MarkClearPending(t.Context(), f.child))
+	a.True(c.armCaptureClear(closure))
+	arm := &captureClearArm{cut: closure, uuid: uuid.NewString()}
+	c.clearExpected.Store(f.child, arm)
+	c.abortFencedClearArm(f.child, &captureClearArm{cut: closure}, false)
+	_, stillArmed := c.clearExpected.Load(f.child)
+	a.True(stillArmed)
+	c.disarmFencedClear(f.child, nil)
+	_, stillArmed = c.clearExpected.Load(f.child)
+	a.False(stillArmed)
+	a.Eq(http.StatusOK, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", "continue after no reset", true, captureNew)))
+	a.Eq(http.StatusServiceUnavailable, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", "late old session", true, captureOld)))
+}
+
+func TestCompactionClaudeCaptureStartupRefusesBeforeBootScan(t *testing.T) {
+	a := assert.NewAborting(t)
+	var ready recoveryGate
+	h := captureStartupGate(ready.isDone, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	result := func(path string) int {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, path, nil))
+		return w.Code
+	}
+	a.Eq(http.StatusServiceUnavailable, result("/v1/messages"))
+	a.Eq(http.StatusNoContent, result("/healthz"))
+	ready.markDone()
+	a.Eq(http.StatusNoContent, result("/v1/messages"))
+}
+
+func TestCompactionClaudeRetiringExitTailRunsOnceOnRelease(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	c.holdCompaction(id, op.ID)
+	ch := new(child.Child)
+	c.compactRuns[id].claude = &claudeCompactionRun{retiring: ch}
+	runs := 0
+	a.True(c.deferClaudeCompactionExit(id, ch, func() { runs++ }))
+	a.Eq(0, runs)
+	c.releaseCompaction(id)
+	c.releaseCompaction(id)
+	a.Eq(1, runs)
+}

@@ -361,6 +361,7 @@ type Child struct {
 	metaMu               sync.Mutex
 	workerWindowRevision uint64 // guarded by metaMu
 	meta                 SnifferMetadata
+	claudeInitSession    string // exact stdout init, guarded by metaMu
 	// transitions is the queue of status changes the state machine has made but
 	// nobody has consumed yet, appended under metaMu — the lock that already
 	// guards the SM, so a transition and its record are one atomic step — and
@@ -801,6 +802,14 @@ func (c *Child) Metadata() SnifferMetadata {
 	return c.meta
 }
 
+// ClaudeInitSession is the last session observed on a Claude system/init
+// frame from this instance, even if the callback missed launch activation.
+func (c *Child) ClaudeInitSession() string {
+	c.metaMu.Lock()
+	defer c.metaMu.Unlock()
+	return c.claudeInitSession
+}
+
 // supervise is the goroutine that owns the child's lifecycle. It launches the
 // stdout and stderr reader goroutines, then drives the stdin write loop until
 // the process exits. defer close(c.done) makes Done() observable to callers.
@@ -1094,6 +1103,9 @@ func (c *Child) handleFrame(line []byte) {
 
 	if res.HasMeta {
 		md := res.Meta
+		if md.ClaudeInit {
+			c.claudeInitSession = md.SessionID
+		}
 		if md.SessionID != "" {
 			c.meta.SessionID = md.SessionID
 		}

@@ -436,6 +436,10 @@ func (c *Controller) abortCaptureClear(ctx context.Context, closure *captureCut,
 }
 
 func (c *Controller) rollbackCaptureMarker(ctx context.Context, cut *captureCut, timeout time.Duration, ordinaryClear bool) error {
+	return c.rollbackCaptureMarkerWith(ctx, cut, timeout, ordinaryClear, c.captureStore.ClearPendingForConversation)
+}
+
+func (c *Controller) rollbackCaptureMarkerWith(ctx context.Context, cut *captureCut, timeout time.Duration, ordinaryClear bool, clear func(context.Context, string) error) error {
 	f := &c.captureFlights
 	f.mu.Lock()
 	s := f.flight(cut.child)
@@ -464,7 +468,7 @@ func (c *Controller) rollbackCaptureMarker(ctx context.Context, cut *captureCut,
 			return ctx.Err()
 		}
 	}
-	if err := c.captureStore.ClearPendingForConversation(ctx, s.handover.Conversation); err != nil {
+	if err := clear(ctx, s.handover.Conversation); err != nil {
 		return err
 	}
 	f.mu.Lock()

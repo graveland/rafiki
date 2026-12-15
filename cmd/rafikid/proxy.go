@@ -224,6 +224,22 @@ type faceOptions struct {
 
 	// UsageWrite is shared by HTTP capture and the face's internal LLM client.
 	UsageWrite capture.UsageWriteHook
+
+	// CaptureReady is optional startup admission, installed before serving.
+	CaptureReady func() bool
+}
+
+func captureStartupGate(ready func() bool, next http.Handler) http.Handler {
+	if ready == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/messages" && !ready() {
+			http.Error(w, "capture recovery is not ready", http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // startProxyFace binds the proxy face and serves it.
@@ -430,7 +446,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	mcpFace := newMCPFace(logger, quotaStore, version.String())
 	h.MCPPath, h.MCP = mcpFace.Routes()
 	h.Mount(mux, func(next http.Handler) http.Handler {
-		return tokenAuth.Middleware(traceMiddleware(next))
+		return captureStartupGate(opts.CaptureReady, tokenAuth.Middleware(traceMiddleware(next)))
 	})
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
 

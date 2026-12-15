@@ -120,12 +120,27 @@ func (c *Controller) releaseCompaction(id string) []inbox.Inbound {
 	c.compactMu.Lock()
 	orphans := c.compactOrphans[id]
 	op, held := c.compactHold[id]
+	var teardown func()
+	if run := c.compactRuns[id]; run != nil && run.claude != nil {
+		if _, live := c.cm.Get(id); !live && !run.leaseLost {
+			teardown = run.claude.deferredExit
+		}
+		run.claude.deferredExit = nil
+	}
 	delete(c.compactHold, id)
 	delete(c.compactRuns, id)
 	delete(c.compactOrphans, id)
 	c.compactMu.Unlock()
 	if held {
 		c.cancelTimer("compact:" + op)
+	}
+	if teardown != nil {
+		ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+		owned, err := c.compactionOwned(ctx, id)
+		cancel()
+		if err == nil && owned {
+			teardown()
+		}
 	}
 	if s, ok := c.st.Get(id); ok && held {
 		c.publishCompactionStatus(id, s.Status)

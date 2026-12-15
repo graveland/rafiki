@@ -903,6 +903,10 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// that a second daemon someone must remember to start is how a child ends
 	// up talking to a provider directly. Serving it here means it cannot be
 	// down while the daemon is up.
+	var captureReady func() bool
+	if claudeCompactionAvailable {
+		captureReady = ctrl.recoveryWalk.isDone
+	}
 	face, err := startProxyFace(baseCtx, faceOptions{
 		Pool:         pool,
 		Logger:       slog.Default(),
@@ -913,6 +917,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		Catalog:      catalog,
 		ConvStore:    convs,
 		UsageWrite:   ctrl.usageWriteHook(),
+		CaptureReady: captureReady,
 		RawTrace:     rawTrace,
 		RawTraceAll:  rawTraceAll,
 		Users:        userStore,

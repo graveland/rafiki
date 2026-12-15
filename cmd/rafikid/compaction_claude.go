@@ -26,15 +26,17 @@ const claudeCompactionDrain = 30 * time.Second
 type claudeCompactionRun struct {
 	// Owned by the lifecycle claim; retiring and cancel are also read by
 	// the exit handler and operator Kill, respectively, under compactMu.
-	retiring       *child.Child
-	replacement    *child.Child
-	retiredProven  bool
-	pins           pins.Launch
-	pinsPrepared   bool
-	launchAttempts int
-	cancel         context.CancelFunc
-	cut            *captureCut
-	spec           captureHandoverSpec
+	retiring        *child.Child
+	deferredExit    func() // guarded by compactMu
+	replacement     *child.Child
+	retiredProven   bool
+	retiringBinding claudeLaunchBinding
+	pins            pins.Launch
+	pinsPrepared    bool
+	launchAttempts  int
+	cancel          context.CancelFunc
+	cut             *captureCut
+	spec            captureHandoverSpec
 }
 
 // drainClaudeCompaction installs the capture boundary before any terminal
@@ -85,7 +87,7 @@ func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op
 		return errors.New("compact: capture generation changed during drain")
 	}
 	armed = true
-	run.cut, run.spec = cut, spec
+	run.cut, run.spec, run.retiringBinding = cut, spec, bindingOf(snap)
 	return nil
 }
 
@@ -106,11 +108,21 @@ func (c *Controller) drivingClaudeCompaction(id string, run *compactionRun) bool
 	return c.compactRuns[id] == run && !run.killRequested && !run.leaseLost
 }
 
-func (c *Controller) claudeCompactionExitExempt(id string, ch *child.Child) bool {
+func (c *Controller) deferClaudeCompactionExit(id string, ch *child.Child, teardown func()) bool {
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	run := c.compactRuns[id]
-	return run != nil && run.claude != nil && run.claude.retiring == ch && !run.killRequested && !run.leaseLost
+	if run == nil || run.claude == nil {
+		return false
+	}
+	cr := run.claude
+	if cr.retiring != ch || run.killRequested || run.leaseLost {
+		// A final exit owns its normal tail; don't run the retiring tail as well.
+		cr.deferredExit = nil
+		return false
+	}
+	cr.deferredExit = teardown
+	return true
 }
 
 // prepareOwnedClaudeCut verifies the latest durable launch before touching
@@ -223,6 +235,7 @@ func (c *Controller) driveClaudeCompaction(op compactops.Op, run *compactionRun)
 	defer func() { cancel(); c.compactMu.Lock(); cr.cancel = nil; c.compactMu.Unlock() }()
 	snap, known := c.st.Get(id)
 	if !known {
+		c.failClaudeCompaction(op, run, "Claude child is not tracked")
 		return
 	}
 	ch, _ := c.cm.Get(id)
@@ -232,7 +245,11 @@ func (c *Controller) driveClaudeCompaction(op compactops.Op, run *compactionRun)
 	}
 	if op.Phase != compactops.PhaseDone && op.Phase != compactops.PhaseDelivering {
 		if err := c.prepareOwnedClaudeCut(ctx, snap); err != nil {
-			c.failClaudeCompaction(op, run, "current owned Claude launch cannot be verified")
+			if errors.Is(err, errDarajaBindingMismatch) || !c.now().Before(run.deadline) {
+				c.failClaudeCompaction(op, run, "current owned Claude launch cannot be verified")
+			} else {
+				c.retryCompaction(id, op.ID, run)
+			}
 			return
 		}
 		if !c.claudeExecutorLive(bindingOf(snap).executor) {
@@ -338,15 +355,49 @@ func (c *Controller) abandonClaudeCut(ctx context.Context, op compactops.Op, cr 
 		if ch != nil && ch != cr.replacement {
 			return false
 		}
-		if c.stopClaudeExactClaimed(ctx, snap, ch) != nil {
+		if !cr.retiredProven || c.stopClaudeExactClaimed(ctx, snap, ch) != nil {
 			return false
 		}
-	}
-	if c.rollbackCaptureCut(ctx, cr.cut, 5*time.Second) != nil {
+		if c.rollbackCaptureMarkerWith(ctx, cr.cut, 5*time.Second, false, func(ctx context.Context, cid string) error {
+			return c.restoreClaudeCutSession(ctx, op, snap, cr.cut.retired, cid)
+		}) != nil {
+			return false
+		}
+	} else if bindingOf(snap) != cr.retiringBinding || c.rollbackCaptureCut(ctx, cr.cut, 5*time.Second) != nil {
 		return false
 	}
 	cr.cut = nil
 	return true
+}
+
+// Caller has exact terminal proof for both launches and sealed/drained capture.
+// Session restoration and marker removal share the current child owner/intent
+// lock. Leave committed conversation nodes untouched.
+func (c *Controller) restoreClaudeCutSession(ctx context.Context, op compactops.Op, snap childstore.Snapshot, retired, cid string) error {
+	b := bindingOf(snap)
+	if !server.ValidClaudeCaptureSession(retired) || b.launch == "" {
+		return errDarajaBindingMismatch
+	}
+	n, err := c.pool.Exec(ctx, `WITH restored AS (
+ UPDATE conversations.child SET session_id=$7, labels=labels - 'rafiki/compaction-op' - 'rafiki/compaction-head'
+ WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL AND labels->>'rafiki/executor'=$3
+ AND labels->>'rafiki/daraja-notice-launch'=$4 AND labels->>'rafiki/compaction-op'=$5 AND session_id=$6
+ AND coalesce(owner_user_id::text,'')=$9
+ AND EXISTS (SELECT 1 FROM conversations.conversation WHERE id=$8::uuid AND external_ref=$1)
+ RETURNING child_id
+ ) UPDATE conversations.conversation SET clear_pending=false WHERE id=$8::uuid
+ AND external_ref=(SELECT child_id FROM restored)`, op.ChildID, c.daemonID, b.executor, b.launch, op.ID, snap.SessionID, retired, cid, snap.OwnerUserID)
+	if err != nil {
+		return err
+	}
+	if n.RowsAffected() != 1 {
+		return errDarajaBindingMismatch
+	}
+	return c.st.Update(op.ChildID, func(s *childstore.Session) {
+		s.SessionID = retired
+		delete(s.Labels, claudeCutOpLabel)
+		delete(s.Labels, claudeCutHeadLabel)
+	})
 }
 
 func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopErr error) {
@@ -400,6 +451,11 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 	id, cr := op.ChildID, run.claude
 	snap, ok := c.st.Get(id)
 	if !ok || snap.Labels[claudeCutOpLabel] != op.ID {
+		if op.Phase == compactops.PhaseDone {
+			c.releaseCompaction(id)
+		} else {
+			c.failClaudeCompaction(op, run, "Claude compaction launch association changed")
+		}
 		return
 	}
 	spec := cr.spec
@@ -410,6 +466,16 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			return
 		}
 		spec = captureHandoverSpec{Conversation: cid, PreviousHead: snap.Labels[claudeCutHeadLabel], Text: compactionEnvelope(op, op.Handover)}
+	}
+	// Retry a lost/early adoption even if Claude already emitted its only init.
+	if op.NewSessionID == "" && cr.replacement != nil {
+		launch, _ := cr.replacement.ManagedLaunch()
+		if session := cr.replacement.ClaudeInitSession(); c.adoptClaudeCompactionInit(claudeCutLaunch{op, run}, launch, session) {
+			op.NewSessionID = session
+			if latest, ok := c.st.Get(id); ok {
+				snap = latest
+			}
+		}
 	}
 	witness, found, err := c.readClaudeHandoverWitness(ctx, spec, op.BoundaryNodeID)
 	if err != nil {
@@ -446,9 +512,13 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
-			if c.stopClaudeExactClaimed(ctx, snap, nil) == nil && c.drivingClaudeCompaction(id, run) && ctx.Err() == nil {
+			stopErr := c.stopClaudeExactClaimed(ctx, snap, nil)
+			if stopErr == nil && c.drivingClaudeCompaction(id, run) && ctx.Err() == nil {
 				resumed := context.WithValue(ctx, exactClaudePredecessorKey{}, bindingOf(snap))
-				_, _ = c.resumeClaimed(resumed, id, "", false)
+				_, stopErr = c.resumeClaimed(resumed, id, "", false)
+			}
+			if stopErr != nil && c.drivingClaudeCompaction(id, run) {
+				c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + stopErr.Error()})
 			}
 		}
 		if !c.drivingClaudeCompaction(id, run) {
@@ -461,7 +531,9 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 		c.deliverOrphans(id, orphans)
 		return
 	}
-	if op.Phase == compactops.PhaseDone {
+	if found || op.Phase == compactops.PhaseDone {
+		// A durable request already consumed this hand-over. No second write,
+		// even if the metadata commit is delayed or could not be recovered.
 		c.retryCompaction(id, op.ID, run)
 		return
 	}
@@ -523,26 +595,26 @@ func (c *Controller) managedClaudeCutActive(id string) bool {
 
 // This runs on the replacement's stdout callback, never from a capture
 // report. It cannot take the lifecycle claim while a pipe is being drained.
-func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID, session string) {
+func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID, session string) bool {
 	op, run := launch.op, launch.run
 	if !server.ValidClaudeCaptureSession(session) || launchID == "" {
-		return
+		return false
 	}
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	if c.compactRuns[op.ChildID] != run || run.killRequested || run.leaseLost || run.claude == nil {
-		return
+		return false
 	}
 	rc := run.claude
 	ch, cut := rc.replacement, rc.cut
 
 	current, _ := c.cm.Get(op.ChildID)
 	if ch == nil || current != ch || cut == nil || session == cut.retired {
-		return
+		return false
 	}
 	actual, _ := ch.ManagedLaunch()
 	if actual != launchID {
-		return
+		return false
 	}
 	ctx, cancel := context.WithTimeout(c.baseCtx, 3*time.Second)
 	defer cancel()
@@ -552,15 +624,17 @@ func (c *Controller) adoptClaudeCompactionInit(launch claudeCutLaunch, launchID,
  AND labels->>($3::text)=$4 AND labels->>($5::text)=$6 FOR UPDATE
  ), adopted AS (
  UPDATE conversations.child_compaction SET new_session_id=$7,updated_at=now()
- WHERE child_id=(SELECT child_id FROM current_child) AND id=$6 AND phase='delivering'
+ WHERE child_id=(SELECT child_id FROM current_child) AND id=$6 AND phase IN ('relaunching','delivering')
  AND new_session_id IN ('',$7) RETURNING child_id
  ) UPDATE conversations.child SET session_id=$7 WHERE child_id=(SELECT child_id FROM adopted)`,
 		op.ChildID, c.daemonID, childstore.DarajaLaunchLabel, launchID, claudeCutOpLabel, op.ID, session)
 	if err != nil || tag.RowsAffected() != 1 {
-		return
+		return false
 	}
 	_ = c.st.Update(op.ChildID, func(s *childstore.Session) { s.SessionID = session })
 	if c.bindCaptureReplacement(cut, session) {
 		c.scheduleCompaction(op.ChildID, op.ID, 0)
+		return true
 	}
+	return false
 }

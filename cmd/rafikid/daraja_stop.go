@@ -32,9 +32,11 @@ func bindingOf(snap childstore.Snapshot) claudeLaunchBinding {
 	return claudeLaunchBinding{snap.Labels["rafiki/executor"], snap.Labels[childstore.DarajaLaunchLabel]}
 }
 
+var errDarajaBindingMismatch = errors.New("cannot verify ownership of the durable Claude launch")
+
 func (c *Controller) checkDarajaBinding(ctx context.Context, snap childstore.Snapshot) error {
 	if !c.ownsChildRow(snap) || c.pool == nil {
-		return errors.New("cannot verify ownership of the durable Claude launch")
+		return errDarajaBindingMismatch
 	}
 	b := bindingOf(snap)
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -45,7 +47,10 @@ func (c *Controller) checkDarajaBinding(ctx context.Context, snap childstore.Sna
     AND coalesce(daemon_id,'')=$2 AND coalesce(owner_user_id::text,'')=$3
     AND coalesce(labels->>'rafiki/executor','')=$4
     AND coalesce(labels->>($6::text),'')=$5)`, snap.ChildID, c.daemonID, snap.OwnerUserID, b.executor, b.launch, childstore.DarajaLaunchLabel).Scan(&match)
-	if err != nil || !match {
+	if err == nil && !match {
+		err = errDarajaBindingMismatch
+	}
+	if err != nil {
 		return &connectapi.ControllerError{Code: protocol.ErrNotResumable, Message: "cannot verify current owned Claude launch binding", Err: err}
 	}
 	return ctx.Err()

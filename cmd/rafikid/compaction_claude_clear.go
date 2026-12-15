@@ -16,12 +16,15 @@ import (
 	"go.graveland.dev/rafiki/pkg/slashcmd"
 )
 
+const fencedClearInitTimeout = 30 * time.Second
+
 type captureClearArm struct {
 	mu        sync.Mutex
 	cut       *captureCut
 	runner    *child.Child
 	row, uuid string
 	reset     bool
+	disarming bool
 }
 
 // The inbox lock may be held here. Schedule the close/drain outside it: the
@@ -34,7 +37,7 @@ func (c *Controller) fencedClearBatch(b inbox.Batch) (*captureClearArm, error) {
 		if a, ok := value.(*captureClearArm); ok {
 			a.mu.Lock()
 			defer a.mu.Unlock()
-			if len(b.IDs) == 1 && b.IDs[0] == a.row && a.uuid == "" {
+			if len(b.IDs) == 1 && b.IDs[0] == a.row && a.uuid == "" && !a.disarming {
 				return a, nil
 			}
 			return nil, errInboxDeferred
@@ -105,8 +108,12 @@ func (c *Controller) prepareFencedClear(id, row string) {
 	arm.mu.Lock()
 	written := arm.uuid != ""
 	arm.mu.Unlock()
-	if !written && c.clearExpected.CompareAndDelete(id, arm) {
-		_ = c.abortCaptureClear(ctx, cut, 5*time.Second)
+	if !written {
+		c.abortFencedClearArm(id, arm, false)
+	} else {
+		c.at("capture-clear-timeout:"+id, c.now().Add(fencedClearInitTimeout), func() {
+			c.abortFencedClearArm(id, arm, true)
+		})
 	}
 }
 
@@ -128,7 +135,7 @@ func (c *Controller) noteFencedClaudeClear(id string, gen uint64, md child.Sniff
 	arm.mu.Lock()
 	defer arm.mu.Unlock()
 	v, ok = c.clearExpected.Load(id)
-	if !ok || v != arm || arm.uuid == "" {
+	if !ok || v != arm || arm.uuid == "" || arm.disarming {
 		return true
 	}
 	if md.ClaudeResetUUID == arm.uuid && md.ClaudeResetSession == arm.cut.retired {
@@ -170,19 +177,44 @@ func (c *Controller) noteFencedClaudeClear(id string, gen uint64, md child.Sniff
 	return true
 }
 
-func (c *Controller) disarmFencedClear(id string) {
-	v, ok := c.clearExpected.LoadAndDelete(id)
-	if !ok {
-		return
-	}
-	arm, ok := v.(*captureClearArm)
-	if !ok {
-		return
-	}
-	// Do not race a metadata callback already committing the adopted UUID.
+// A timeout or stale exit may disarm only the exact arm it observed.
+func (c *Controller) abortFencedClearArm(id string, arm *captureClearArm, timedOut bool) {
 	arm.mu.Lock()
-	defer arm.mu.Unlock()
+	v, current := c.clearExpected.Load(id)
+	if !current || v != arm || arm.disarming {
+		arm.mu.Unlock()
+		return
+	}
+	arm.disarming = true
+	arm.mu.Unlock()
+	// No arm or inbox lock may be held while waiting on capture.
 	ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
-	defer cancel()
-	_ = c.abortCaptureClear(ctx, arm.cut, 5*time.Second)
+	err := c.abortCaptureClear(ctx, arm.cut, 5*time.Second)
+	cancel()
+	if err != nil {
+		arm.mu.Lock()
+		arm.disarming = false
+		arm.mu.Unlock()
+		c.at("capture-clear-timeout:"+id, c.now().Add(time.Second), func() { c.abortFencedClearArm(id, arm, timedOut) })
+		return
+	}
+	c.clearExpected.CompareAndDelete(id, arm)
+	if timedOut {
+		c.publishRelaunchWarnings(id, []string{"Claude /clear did not confirm a new session"})
+	}
+	c.at("capture-clear-delivery:"+id, c.now(), func() { c.drainInbox(c.inbox, id); c.kickPeerInbox(id) })
+}
+
+func (c *Controller) disarmFencedClear(id string, runner *child.Child) {
+	v, ok := c.clearExpected.Load(id)
+	if !ok {
+		return
+	}
+	if arm, ok := v.(*captureClearArm); ok {
+		if runner == nil || arm.runner == runner {
+			c.abortFencedClearArm(id, arm, false)
+		}
+	} else if runner == nil {
+		c.clearExpected.CompareAndDelete(id, v)
+	}
 }

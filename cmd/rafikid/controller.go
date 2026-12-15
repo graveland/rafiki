@@ -4544,7 +4544,7 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *child.Child, res protocol.KillResponseData, stopErr error) error {
 	// No capture callback may adopt an armed /clear after the owning launch
 	// stopped. The command is no longer eligible for redelivery.
-	c.disarmFencedClear(childID)
+	c.disarmFencedClear(childID, nil)
 	if _, held := c.compactionHeld(childID); held && claudeCompactionAvailable {
 		c.finishKilledClaudeCut(ctx, childID, stopErr)
 	}
@@ -5554,7 +5554,7 @@ func liveOrRecordedSessionID(ch *child.Child, snap childstore.Snapshot) string {
 // turn), wait for exit, then re-spawn with --resume <session_id> via the
 // kind-aware Resume. The childID and per-child subscribers are preserved.
 func (c *Controller) handleClaudeAbort(childID string) error {
-	c.disarmFencedClear(childID)
+	c.disarmFencedClear(childID, nil)
 	ch, ok := c.cm.Get(childID)
 	if !ok {
 		return &connectapi.ControllerError{Code: protocol.ErrChildNotFound, Message: "child not found: " + childID}
@@ -6420,7 +6420,10 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// while the rest of this runs — and retiring the successor's generation
 	// would silently stop every receipt for the resumed launch.
 	c.claudeDeliveries.endLaunch(childID, ch)
-	if c.claudeCompactionExitExempt(childID, ch) {
+	c.disarmFencedClear(childID, ch)
+	if c.deferClaudeCompactionExit(childID, ch, func() {
+		c.finishChildExit(childID, snap, res, stderr, lastStatus)
+	}) {
 		if b, ok := c.darajaNoticeBindings.Load(childID); ok && b.(darajaNoticeBinding).launch == bindingOf(snap).launch {
 			c.darajaNoticeBindings.CompareAndDelete(childID, b)
 		}
@@ -6432,6 +6435,10 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 		return
 	}
 
+	c.finishChildExit(childID, snap, res, stderr, lastStatus)
+}
+
+func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, res child.ShutdownResult, stderr []byte, lastStatus string) {
 	// Tell the parent its worker is gone. This runs before Forget (which
 	// clears batches aimed AT this child, not at its parent) and before
 	// cm.Remove, which is the observable "teardown complete" signal.
