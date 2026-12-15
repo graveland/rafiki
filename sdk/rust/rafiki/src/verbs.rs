@@ -370,6 +370,18 @@ impl Client {
         self.unary("SetBudget", req).await
     }
 
+    /// Replace a child's executor set, secret set and/or notify policy.
+    /// Operator-only: a child credential is refused. An absent field is
+    /// unchanged; a present-empty `secrets` list means none. At least one
+    /// field must be present, and the write is atomic across the present
+    /// fields.
+    pub async fn set_settings(
+        &self,
+        req: &pb::SetSettingsRequest,
+    ) -> Result<pb::SetSettingsResponse, Error> {
+        self.unary("SetSettings", req).await
+    }
+
     pub async fn list_presets(
         &self,
         req: &pb::ListPresetsRequest,

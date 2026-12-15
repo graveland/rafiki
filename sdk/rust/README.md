@@ -92,7 +92,7 @@ child started without one.
 Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
 idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `get_child`, `list_children`, `kill`, `close`,
-`resume`, `rename`, `set_budget`, `list_presets`, `list_models`,
+`resume`, `rename`, `set_budget`, `set_settings`, `list_presets`, `list_models`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
@@ -314,6 +314,14 @@ left unchanged. `max_cost` 0 is unlimited, `max_children` 0 means the child may
 not spawn, and a negative value of either is refused. Lowering `max_children`
 below the live count kills nothing: the next spawn under it is refused
 `at_capacity`. `ChildSummary.max_children` (31) reports the stored cap.
+
+`set_settings` takes a `SetSettingsRequest` naming the child and any of
+`executors`, `secrets` and `notify`; an omitted field is left unchanged, and a
+present-empty `secrets` list means none. At least one field is required, the
+write is atomic across the present fields, and it needs operator authority (a
+user credential or the local socket; a child credential is refused
+`permission_denied`). The response echoes only the fields carried, holding the
+values now stored.
 
 `get_history` pages backwards: ask with `limit` for the newest N, then again
 with `before` set to the oldest `ts` you hold. A page never splits events that

@@ -645,6 +645,41 @@ class Client:
             warnings.warn(warning, RafikiResumeWarning, stacklevel=2)
         return resp.child_id
 
+    def set_settings(
+        self,
+        child_id: str,
+        *,
+        executors: "list[str] | None" = None,
+        secrets: "list[str] | None" = None,
+        notify: "str | None" = None,
+    ) -> _gen.control_pb.SetSettingsResponse:
+        """Replace a child's executor set, secret set and/or notify policy.
+
+        Operator credential only: a child credential is refused. ``None``
+        leaves a field unchanged. ``executors`` and ``secrets`` are lists:
+        ``secrets=[]`` is a PRESENT EMPTY set meaning none (distinct from
+        ``None``, which leaves the set unchanged). ``notify`` is ``"all"`` or
+        ``"result"``. At least one of the three fields is required and raises
+        ValueError before any request. The write is atomic across the fields
+        given, and the response echoes only those fields, holding the values
+        now stored."""
+        if executors is None and secrets is None and notify is None:
+            raise ValueError("set at least one of executors, secrets, notify")
+        if isinstance(executors, (str, bytes)):
+            # list("greyshift") would silently address one-letter executors.
+            raise TypeError("executors must be a list of strings, not a single string")
+        if isinstance(secrets, (str, bytes)):
+            # list("all") would silently become ["a", "l", "l"].
+            raise TypeError("secrets must be a list of strings, not a single string")
+        req = _gen.control_pb.SetSettingsRequest(child_id=child_id)
+        if executors is not None:
+            req.executors = _gen.control_pb.StringList(items=[str(s) for s in executors])
+        if secrets is not None:
+            req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
+        if notify is not None:
+            req.notify = notify
+        return self._call("SetSettings", req, _gen.control_pb.SetSettingsResponse)
+
     def get(self, child_id: str) -> _gen.control_pb.ChildSummary:
         """One child's summary: status, cost, labels, latest_ordinal, and —
         for a script child that called result() — its stored result JSON.

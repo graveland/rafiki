@@ -52,6 +52,14 @@ following `StreamEvents` can also receive child-scoped `warning` events. A
 memory omission warning means that relaunch withheld a saved, eligible,
 nonempty block, not that the child started without one.
 
+`client.set_settings(child_id, executors=..., secrets=..., notify=...)` is
+operator-credential-only (a child credential is refused). It replaces only the
+fields you pass: `None` leaves a field unchanged, `executors` and `secrets`
+are lists (`secrets=[]` is a present empty set meaning none), and `notify` is
+`"all"` or `"result"`. At least one field is required, or `ValueError` is
+raised before any request. The response echoes only the fields carried,
+holding the values now stored.
+
 Every method maps to one Connect RPC of `rafiki.v1.Control` — see
 `docs/reference/control-protocol.md` for the wire contract each one rides.
 
@@ -68,9 +76,13 @@ quiet = c.spawn("audit this", kind="fundi", skip_derived_index=True)
 # `notify="result"` wakes the spawner only for a recorded result, a question
 # the child asked or revised since its last settle, a turn error, the child's
 # own budget cap, or exit/failure; the default (unset, i.e. "all") wakes it on
-# every settle and heartbeat. Fixed at spawn and not inherited; anything else
-# raises ValueError.
+# every settle and heartbeat. Set at spawn and not inherited; only an
+# operator's set_settings changes it later. Anything else raises ValueError.
 coordinator = c.spawn("run the plan", kind="fundi", notify="result")
+
+# Operator-only child settings: pass only the fields you are changing. None
+# leaves a field unchanged, secrets=[] means none, and at least one is required.
+c.set_settings(child, executors=["greyshift"], secrets=[], notify="result")
 
 # `executors` names the executors the child may address (machine labels or
 # ids), chosen from the spawner's own set; a one-member set needs no `executor`
