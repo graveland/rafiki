@@ -567,3 +567,49 @@ func TestCompactionClaudeManagedRetiringExitOnLaunchRefusal(t *testing.T) {
 	}, f.d.stderr)
 	ck.Eq(int64(1), revokes.Load())
 }
+
+// Hold the conversation's update lock after its first complete request.
+// Reads and the child intent CAS still proceed; the clear-marker UPDATE
+// before Admin.Launch cannot. Crash exactly at that durable boundary.
+func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	f := newManagedCutFixture(t, ctx, up)
+	id := f.spawn("pin stays on the explicit retry")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "old history before intent crash")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	tx, err := f.pool.Begin(ctx)
+	ck.NoError(err)
+	unlock := sync.OnceFunc(func() { _ = tx.Rollback(context.Background()) })
+	defer unlock()
+	var head string
+	ck.NoError(tx.QueryRow(ctx, `SELECT head_id::text FROM conversations.conversation WHERE external_ref=$1 FOR NO KEY UPDATE`, id).Scan(&head))
+	var old string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT labels->>'rafiki/daraja-notice-launch' FROM conversations.child WHERE child_id=$1`, id).Scan(&old))
+	f.compact(first.Pid, "hand-over read after exact intent crash")
+	cutEventually(t, ctx, "operation/head stamped with new unwrapped intent", func() bool {
+		var ready bool
+		return f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.child c JOIN conversations.child_compaction o USING(child_id)
+   WHERE c.child_id=$1 AND o.phase='relaunching' AND c.labels->>'rafiki/compaction-op'=o.id AND c.labels->>'rafiki/compaction-head'=$2
+   AND c.labels->>'rafiki/daraja-launch-intent'='true' AND c.labels->>'rafiki/daraja-notice-launch'<>$3)`, id, head, old).Scan(&ready) == nil && ready
+	}, f.d.stderr)
+	ck.NoError(f.d.proc.Process.Kill())
+	_ = f.d.proc.Wait()
+	unlock()
+	f.d = restartDaemon(t, f.d, f.daemonID)
+	f.client = f.d.control(t)
+	f.awaitPhase(id, "failed")
+	for _, ev := range fakeEvents(t, f.events) {
+		ck.False(ev.Event == "launch" && ev.Pid != first.Pid, "no automatic launch from an UNKNOWN committed intent")
+	}
+	_, err = f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	up.expectRequest(t, 1)
+	ck.StrContains(up.body(1), "hand-over read after exact intent crash")
+	ck.NotStrContains(up.body(1), "old history before intent crash")
+	f.awaitPhase(id, "done")
+}
