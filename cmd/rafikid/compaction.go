@@ -51,11 +51,12 @@ type compactionRun struct {
 	// stamp is immutable (including across Finalize transaction retries).
 	stamp time.Time
 	// installed is written by the runtime's synchronous native boundary event.
-	installed     bool // guarded by compactMu
-	completed     int  // framed compaction_end count, guarded by compactMu
-	killRequested bool // guarded by compactMu; an operator stop beats reattach
-	leaseLost     bool // guarded by compactMu; never reconcile on behalf of the new lease holder
-	dispatched    int  // completed count at the last accepted write, plus one
+	installed     bool   // guarded by compactMu
+	completed     int    // framed compaction_end count, guarded by compactMu
+	killRequested bool   // guarded by compactMu; an operator stop beats reattach
+	leaseLost     bool   // guarded by compactMu; never reconcile on behalf of the new lease holder
+	dispatched    int    // completed count at the last accepted write, plus one
+	handoverRow   string // sole Claude delivery, guarded by compactMu
 }
 
 func (c *Controller) holdCompaction(id, opID string) {
@@ -103,7 +104,12 @@ func (c *Controller) compactionStop(run *compactionRun) (killed, leaseLost bool)
 	return run.killRequested, run.leaseLost
 }
 
-func (c *Controller) compactionExemptRow(childID, rowID string) bool { return false }
+func (c *Controller) compactionExemptRow(childID, rowID string) bool {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	run := c.compactRuns[childID]
+	return rowID != "" && run != nil && run.handoverRow == rowID && !run.killRequested && !run.leaseLost
+}
 
 func (c *Controller) releaseCompaction(id string) []inbox.Inbound {
 	c.compactMu.Lock()

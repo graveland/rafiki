@@ -345,7 +345,12 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		return false, err
 	}
 
-	if _, held := c.compactionHeld(b.ChildID); held && (len(b.IDs) != 1 || !c.compactionExemptRow(b.ChildID, b.IDs[0])) {
+	// The driver writes its own durable row. General queue admission may
+	// neither coalesce it nor replay it after losing the phase hold.
+	if b.Source == claudeHandoverSource {
+		return false, errInboxCompactionHeld
+	}
+	if _, held := c.compactionHeld(b.ChildID); held {
 		return false, errInboxCompactionHeld
 	}
 	snap, ok := c.st.Get(b.ChildID)
