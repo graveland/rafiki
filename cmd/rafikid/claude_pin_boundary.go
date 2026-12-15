@@ -27,10 +27,11 @@ const (
 // The last summary digest survives the slot so replayed history isn't a new
 // compaction. Access and queue insertion serialize with compactHold.
 type claudePinBoundary struct {
-	lastSummary [sha256.Size]byte
-	signal      claudePinSignal
-	started     bool
-	intervening bool
+	lastSummary       [sha256.Size]byte
+	signal            claudePinSignal
+	started           bool
+	intervening       bool
+	sawRequestOrStart bool // launch-wide, not reset between boundaries
 }
 
 func (c *Controller) observeClaudePinStatus(id string, next, prev protocol.Status) {
@@ -44,6 +45,9 @@ func (c *Controller) observeClaudePinStatus(id string, next, prev protocol.Statu
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	state := c.claudePinBoundaries[id]
+	if next == protocol.StatusCompacting {
+		state.sawRequestOrStart = true
+	}
 	if c.compactHold[id] != "" {
 		state.signal, state.started, state.intervening = pinBoundaryNone, false, false
 	} else if next == protocol.StatusCompacting {
@@ -89,6 +93,8 @@ func (c *Controller) CaptureMainRequest(r server.CapturedMainRequest) {
 func (c *Controller) reconcileClaudePinRequest(r server.CapturedMainRequest, version string) {
 	id := r.Session
 	state := c.claudePinBoundaries[id]
+	firstBeforeStart := !state.sawRequestOrStart
+	state.sawRequestOrStart = true
 	newSummary := r.Summary != ([sha256.Size]byte{}) && r.Summary != state.lastSummary
 	if newSummary {
 		state.lastSummary = r.Summary
@@ -100,6 +106,9 @@ func (c *Controller) reconcileClaudePinRequest(r server.CapturedMainRequest, ver
 		state.signal, state.started, state.intervening = pinBoundaryNone, false, false
 	case newSummary && state.signal == pinBoundaryStdoutFirst:
 		state.signal = pinBoundaryPaired
+	case newSummary && firstBeforeStart:
+		// A resumed launch can open with a summary from its history. The
+		// launch already carries the pins; only keep the digest for dedup.
 	case newSummary:
 		child.WarnClaudeFrameShape(id, version, "summary_without_stdout_compaction_end")
 		state.signal, state.intervening = pinBoundaryCaptureFirst, false
@@ -113,7 +122,7 @@ func (c *Controller) reconcileClaudePinRequest(r server.CapturedMainRequest, ver
 	c.saveClaudePinBoundary(id, state)
 }
 
-// Requires compactMu. Avoid retaining entries for children without a boundary.
+// Requires compactMu. Avoid retaining empty entries.
 func (c *Controller) saveClaudePinBoundary(id string, state claudePinBoundary) {
 	if state == (claudePinBoundary{}) {
 		delete(c.claudePinBoundaries, id)

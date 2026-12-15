@@ -93,19 +93,26 @@ func TestClaudePinBoundaryRecordedThroughCapture(t *testing.T) {
 			}
 			// The probe's next request did not declare tools. Keep the exact
 			// opening, not the transcript or the probe's system prompt.
-			request := func() {
+			request := func(text string, tools bool) {
 				r := captureHTTPRequestMessages(t.Context(), id, "", []map[string]any{{
 					"role": "user",
 					"content": []map[string]string{
 						{"type": "text", "text": "<system-reminder>\nTest reminder\n</system-reminder>\n"},
-						{"type": "text", "text": "This session is being continued from a previous conversation. A test summary."},
+						{"type": "text", "text": text},
 					},
-				}}, false)
+				}}, tools)
 				w := httptest.NewRecorder()
 				mux.ServeHTTP(w, r)
 				a.Eq(200, w.Code)
 			}
-			request()
+			const summary = "This session is being continued from a previous conversation. A test summary."
+			if !tc.stdout || tc.captureFirst {
+				// Establish a normal main request before simulating a boundary
+				// whose start has not been observed on stdout yet.
+				request("A normal first prompt.", true)
+				a.Eq(0, countQueuedPinNotices(c, id))
+			}
+			request(summary, false)
 			a.Eq(tc.want, countQueuedPinNotices(c, id))
 			if tc.captureFirst {
 				applyStdout()
@@ -113,7 +120,7 @@ func TestClaudePinBoundaryRecordedThroughCapture(t *testing.T) {
 			if tc.held {
 				c.releaseCompaction(id)
 			}
-			request()
+			request(summary, false)
 			a.Eq(tc.want, countQueuedPinNotices(c, id))
 			if tc.stdout {
 				a.Eq(pinBoundaryPaired, c.claudePinBoundaries[id].signal)
@@ -126,6 +133,86 @@ func TestClaudePinBoundaryRecordedThroughCapture(t *testing.T) {
 }
 
 var pinBoundaryTestVersion atomic.Uint64
+
+func TestClaudePinBoundarySummaryReplayAfterExit(t *testing.T) {
+	var logs bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	c := &Controller{st: childstore.New(), pins: pinsdb.New(nil)}
+	id := "replay"
+	version := fmt.Sprintf("2.1.%d", 80000000+pinBoundaryTestVersion.Add(1))
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle})
+	request := func(summary string) {
+		r := server.CapturedMainRequest{Session: id}
+		if summary != "" {
+			r.Summary = sha256.Sum256([]byte(summary))
+		}
+		c.compactMu.Lock()
+		defer c.compactMu.Unlock()
+		c.reconcileClaudePinRequest(r, version)
+	}
+	const summary = "summary from the prior compaction"
+	a := assert.NewAborting(t)
+	c.observeClaudePinStatus(id, protocol.StatusCompacting, protocol.StatusIdle)
+	c.observeClaudePinStatus(id, protocol.StatusIdle, protocol.StatusCompacting)
+	request(summary)
+	a.Eq(1, countQueuedPinNotices(c, id))
+	request(summary)
+	a.Eq(1, countQueuedPinNotices(c, id))
+
+	// Retire the per-launch slot as finishChildExit does.
+	c.compactMu.Lock()
+	delete(c.claudePinBoundaries, id)
+	c.compactMu.Unlock()
+	request(summary)
+	if got := countQueuedPinNotices(c, id); got != 1 || logs.Len() != 0 {
+		t.Fatalf("replay on a new launch: got %d pin notices, want 1; WARN log (want empty): %s", got, logs.String())
+	}
+	request(summary)
+	a.Eq(1, countQueuedPinNotices(c, id))
+	a.Eq("", logs.String())
+
+	c.observeClaudePinStatus(id, protocol.StatusCompacting, protocol.StatusIdle)
+	request("a different summary on the new launch")
+	a.Eq(2, countQueuedPinNotices(c, id))
+	c.observeClaudePinStatus(id, protocol.StatusIdle, protocol.StatusCompacting)
+	a.Eq(2, countQueuedPinNotices(c, id))
+}
+
+func TestClaudePinBoundaryFirstSummaryAfterStart(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		firstPlain bool
+	}{
+		{"summary_is_first_request", false},
+		{"plain_first_request", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			c := &Controller{st: childstore.New(), pins: pinsdb.New(nil)}
+			const id = "fresh"
+			version := fmt.Sprintf("2.1.%d", 80000000+pinBoundaryTestVersion.Add(1))
+			c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle})
+			request := func(summary [sha256.Size]byte) {
+				c.compactMu.Lock()
+				defer c.compactMu.Unlock()
+				c.reconcileClaudePinRequest(server.CapturedMainRequest{Session: id, Summary: summary}, version)
+			}
+			if tc.firstPlain {
+				request([sha256.Size]byte{})
+			}
+			c.observeClaudePinStatus(id, protocol.StatusCompacting, protocol.StatusIdle)
+			a.Eq(0, countQueuedPinNotices(c, id))
+			summary := sha256.Sum256([]byte("a new compaction summary"))
+			request(summary)
+			a.Eq(1, countQueuedPinNotices(c, id))
+			c.observeClaudePinStatus(id, protocol.StatusIdle, protocol.StatusCompacting)
+			request(summary)
+			a.Eq(1, countQueuedPinNotices(c, id))
+		})
+	}
+}
 
 func TestClaudePinBoundaryStdoutOnlyWarnsOnNextRequest(t *testing.T) {
 	a := assert.NewAborting(t)
