@@ -806,7 +806,8 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	// The executor's startup sweep must verify the surviving exact receipt.
 	// No synthetic result is returned by the overlay and no label is changed.
 	bootFault := filepath.Join(t.TempDir(), "open-fault")
-	f.d = restartDaemon(t, f.d, f.daemonID, "C31_TEST_LAUNCH_BARRIER=", "C31_TEST_OPEN_CHILD="+id, "C31_TEST_OPEN_MARK="+bootFault)
+	bindingFault := filepath.Join(t.TempDir(), "binding-fault")
+	f.d = restartDaemon(t, f.d, f.daemonID, "C31_TEST_LAUNCH_BARRIER=", "C31_TEST_OPEN_CHILD="+id, "C31_TEST_OPEN_MARK="+bootFault, "C31_TEST_BINDING_MARK="+bindingFault)
 	f.client = f.d.control(t)
 	f.startExecutor()
 	fresh := waitFakeEvent(t, f.events, "new launch following the exact recovery stop", func(e fakeEvent) bool {
@@ -825,6 +826,8 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	f.awaitPhase(id, "done")
 	_, err = os.Stat(bootFault)
 	ck.NoError(err, "the affected child's first boot Open must fail")
+	_, err = os.Stat(bindingFault)
+	ck.NoError(err, "the affected child's first verification read must fail")
 	f.awaitIdle(ordinary)
 	f.send(ordinary, "ordinary sibling survives the scoped boot fault")
 	up.expectRequest(t, 2)
