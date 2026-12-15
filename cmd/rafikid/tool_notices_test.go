@@ -83,7 +83,7 @@ func TestToolNoticeResetDuringRendering(t *testing.T) {
 		synctest.Wait()
 		text, finish := source(t.Context(), 2048)
 		if finish == nil || strings.Contains(text, "old-root") || !strings.Contains(text, "new-root") ||
-			strings.Index(text, "pin-one") < 0 || strings.Index(text, "pin-one") >= strings.Index(text, "pin-two") {
+			!strings.Contains(text, "pin-one") || strings.Index(text, "pin-one") >= strings.Index(text, "pin-two") {
 			t.Fatalf("lost or reordered entries: %q", text)
 		}
 		finish(true)
@@ -121,7 +121,7 @@ func TestToolNoticeResetFencesDelivery(t *testing.T) {
 				finish(!delivered) // must not settle a second time
 				text, finish = source(t.Context(), 2048)
 				if finish == nil || strings.Contains(text, "old-root") || strings.Contains(text, "pin-claimed") == delivered ||
-					strings.Index(text, "pin-pending") < 0 || strings.Index(text, "pin-pending") >= strings.Index(text, "new-root") {
+					!strings.Contains(text, "pin-pending") || strings.Index(text, "pin-pending") >= strings.Index(text, "new-root") {
 					t.Fatalf("bad settlement after boundary: %q", text)
 				}
 				finish(true)

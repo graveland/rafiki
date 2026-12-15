@@ -201,7 +201,7 @@ read -r done
 	if delivery == "success" {
 		a.False(strings.Contains(text, "pin-before"), "delivered pin must not replay")
 	} else {
-		a.True(strings.Index(text, "pin-before") >= 0 && strings.Index(text, "pin-before") < strings.Index(text, "pin-after"), "pins out of order: %s", text)
+		a.True(strings.Contains(text, "pin-before") && strings.Index(text, "pin-before") < strings.Index(text, "pin-after"), "pins out of order: %s", text)
 	}
 	if release == "unwired" {
 		return

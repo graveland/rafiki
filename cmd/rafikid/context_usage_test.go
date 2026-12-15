@@ -113,7 +113,7 @@ func TestContextWarningClearDropsQueuedUsage(t *testing.T) {
 	a.True(boundary.Ordinal != nil, "clear boundary must have been appended")
 	text := deliver()
 	a.False(strings.Contains(text, "Your context is"), "stale old-root warning: %s", text)
-	a.True(strings.Index(text, "pin-before") >= 0 && strings.Index(text, "pin-before") < strings.Index(text, "pin-after"), "pins must survive in order: %s", text)
+	a.True(strings.Contains(text, "pin-before") && strings.Index(text, "pin-before") < strings.Index(text, "pin-after"), "pins must survive in order: %s", text)
 	c.publishEvent(id, usageTurn(id, 60))
 	c.publishEvent(id, usageTurn(id, 61))
 	text = deliver()
@@ -230,7 +230,7 @@ func TestClaudeClearResetsContextWarning(t *testing.T) {
 	if strings.Contains(result, "Your context is") {
 		t.Errorf("stale old-root warning reached the next MCP result: %s", result)
 	}
-	a.True(strings.Index(result, "pin-before") >= 0 && strings.Index(result, "pin-before") < strings.Index(result, "pin-after"), "pins must survive in order: %s", result)
+	a.True(strings.Contains(result, "pin-before") && strings.Index(result, "pin-before") < strings.Index(result, "pin-after"), "pins must survive in order: %s", result)
 	sink(usageTurn(id, 60))
 	onMeta(child.SnifferMetadata{SessionID: newID}) // duplicate init must not rearm dedup
 	sink(usageTurn(id, 61))
