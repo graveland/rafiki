@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -15,6 +16,37 @@ ASSETS = Path(__file__).resolve().parent
 ROOT = ASSETS.parents[2]
 PATCH = ASSETS / "claude-compaction.patch"
 TEST = "test/integration/compaction_claude_test.go"
+
+
+def run_tests(args, env):
+    skipped = []
+    passed_fault = 0
+    malformed = False
+    with subprocess.Popen(args, cwd=ROOT, env=env, text=True, stdout=subprocess.PIPE) as proc:
+        for line in proc.stdout:
+            print(line, end="", flush=True)
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                malformed = True
+                continue
+            if not isinstance(event, dict):
+                malformed = True
+                continue
+            name = event.get("Test", "")
+            action = event.get("Action")
+            if name.startswith(("TestCompactionClaudeFault", "TestCompactionClaudeManaged")) and action == "skip":
+                skipped.append(name)
+            if name.startswith("TestCompactionClaudeFault") and action == "pass":
+                passed_fault += 1
+        rc = proc.wait()
+    if rc:
+        return rc
+    if malformed or skipped or not passed_fault:
+        print(f"fault matrix incomplete: {passed_fault} fault passes, skipped={skipped}, malformed output={malformed}",
+              file=sys.stderr)
+        return 1
+    return 0
 
 
 def run():
@@ -55,10 +87,10 @@ def run():
         # TestMain builds the actual daemon and executor via child go commands.
         # The explicit test flag alone does not propagate into those builds.
         env["GOFLAGS"] = " ".join(filter(None, [env.get("GOFLAGS"), flag]))
-        return subprocess.call([
+        return run_tests([
             env.get("GO", "go"), "test", "-race", "-count=1", "-json", "-timeout=20m", flag,
             "./test/integration", "-run", "TestCompactionClaude(Fault|Managed)",
-        ], cwd=ROOT, env=env)
+        ], env)
 
 
 if __name__ == "__main__":
