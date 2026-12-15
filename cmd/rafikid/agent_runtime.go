@@ -322,10 +322,11 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 		if cut, ok := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch); ok {
 			launch = cut.run.claude.pins
 		} else {
-			launch, err = c.preparePinLaunch(ctx, childID, ownerUserID, mcp)
-		}
-		if err != nil {
-			return nil, err
+			var prepareErr error
+			launch, prepareErr = c.preparePinLaunch(ctx, childID, ownerUserID, mcp)
+			if prepareErr != nil {
+				return nil, prepareErr
+			}
 		}
 		setLaunchPinBlocks(&req, launch)
 		commit := before
