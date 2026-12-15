@@ -138,6 +138,9 @@ type Controller struct {
 	// setWriter writes only a child row's executor_set column; see
 	// childstore.ExecutorSetWriter. Nil without a database.
 	setWriter childstore.ExecutorSetWriter
+	// settingsWriter writes only a child row's post-spawn settings columns; see
+	// childstore.SettingsWriter. Nil without a database.
+	settingsWriter childstore.SettingsWriter
 
 	// lineage resolves a child's FULL line for the reads that must cover closed
 	// descendants too — subtree spend (checkBudget, sweepBudgets, SetChildBudget)
@@ -1119,6 +1122,7 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 		childStore := childstoredb.New(pool)
 		c.children = childStore
 		c.setWriter = childStore
+		c.settingsWriter = childStore
 		// The same store also resolves an ancestor's full lineage (closed
 		// descendants included); wire it so subtree spend and child conversation
 		// scope keep covering closed children.

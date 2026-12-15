@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -16,6 +17,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
 )
+
+// settingsPersistTimeout bounds one targeted settings-column write, matching
+// the child-row write timeout.
+const settingsPersistTimeout = 5 * time.Second
 
 // SetChildSettings applies an operator's partial update to childID's executor
 // set, secret set and notify policy. Operator authority only: the Connect
@@ -186,12 +191,21 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.Executors != nil {
 		c.persistExecutorSets([]string{childID})
 	}
-	if change.Secrets != nil || change.Notify != nil {
-		if err := c.writeRecord(childID); err != nil {
-			slog.Error("settings: persist", "childId", childID, "error", err)
-			return protocol.SettingsResult{}, &connectapi.ControllerError{
-				Code:    protocol.ErrInternal,
-				Message: "settings applied but could not be persisted; they will be lost on a daemon restart: " + err.Error(),
+	settings := childstore.SettingsWrite{ClearSelector: change.Executors != nil && snap.ExecutorSelector != ""}
+	if change.Secrets != nil {
+		settings.SecretSet = &ownSecrets
+	}
+	if change.Notify != nil {
+		settings.NotifyPolicy = &storedNotify
+	}
+	var persistErr error
+	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil {
+		if c.settingsWriter != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), settingsPersistTimeout)
+			persistErr = c.settingsWriter.SetChildSettings(ctx, childID, settings)
+			cancel()
+			if persistErr != nil {
+				slog.Error("settings: persist", "childId", childID, "error", persistErr)
 			}
 		}
 	}
@@ -213,6 +227,14 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		}
 	}
 
+	// The in-memory change is live and already announced, so a persist failure
+	// is reported after the notices rather than skipping them.
+	if persistErr != nil {
+		return protocol.SettingsResult{}, &connectapi.ControllerError{
+			Code:    protocol.ErrInternal,
+			Message: "settings applied but could not be persisted; they will be lost on a daemon restart: " + persistErr.Error(),
+		}
+	}
 	var result protocol.SettingsResult
 	if change.Executors != nil {
 		cp := slices.Clone(newExecutors)

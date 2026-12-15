@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -89,9 +90,7 @@ ON CONFLICT (child_id) DO UPDATE SET
     result            = EXCLUDED.result,
     last_turn_error   = EXCLUDED.last_turn_error,
     skip_derived_index = EXCLUDED.skip_derived_index,
-    notify_policy     = EXCLUDED.notify_policy,
     workspace_tools   = EXCLUDED.workspace_tools,
-    secret_set        = EXCLUDED.secret_set,
     closed_at         = NULL,
     updated_at        = now()`
 
@@ -123,9 +122,11 @@ WHERE conversations.child.closed_at IS NULL
 // refuse closed rows and require the same daemon, owner, and launch on conflict.
 // With RefuseIfClosed, a matching tombstone returns childstore.ErrClosed.
 //
-// executor_set is deliberately absent from the conflict update: a fresh row
-// gets it from the INSERT and every later change goes through SetExecutorSet,
-// so a full-row write built from a stale snapshot can never undo a set update.
+// executor_set, secret_set and notify_policy are deliberately absent from the
+// conflict update: a fresh row gets them from the INSERT and every later change
+// goes through their dedicated column writers (SetExecutorSet, SetSecretSet and
+// SetNotifyPolicy, the last two through SetChildSettings), so a full-row write
+// built from a stale snapshot can never undo a settings update.
 //
 // Compaction association keys on an existing row belong to the launch-intent
 // and compaction CAS statements. A same-launch snapshot can predate consume,
@@ -230,6 +231,46 @@ func (s *Store) SetExecutorSet(ctx context.Context, childID string, set []string
 		`UPDATE conversations.child SET executor_set = $2
 		  WHERE child_id = $1 AND closed_at IS NULL`, childID, set); err != nil {
 		return fmt.Errorf("childstoredb: set executor set %s: %w", childID, err)
+	}
+	return nil
+}
+
+// SetSecretSet writes the secret_set column of a live row and nothing else.
+func (s *Store) SetSecretSet(ctx context.Context, childID string, set []string) error {
+	return s.SetChildSettings(ctx, childID, childstore.SettingsWrite{SecretSet: &set})
+}
+
+// SetNotifyPolicy writes the notify_policy column of a live row and nothing
+// else.
+func (s *Store) SetNotifyPolicy(ctx context.Context, childID string, policy string) error {
+	return s.SetChildSettings(ctx, childID, childstore.SettingsWrite{NotifyPolicy: &policy})
+}
+
+// SetChildSettings writes the present settings columns of a live row and
+// nothing else, in one statement so a multi-field edit lands atomically.
+func (s *Store) SetChildSettings(ctx context.Context, childID string, write childstore.SettingsWrite) error {
+	args := []any{childID}
+	var sets []string
+	add := func(column string, value any) {
+		args = append(args, value)
+		sets = append(sets, fmt.Sprintf("%s = $%d", column, len(args)))
+	}
+	if write.ClearSelector {
+		add("executor_selector", "")
+	}
+	if write.SecretSet != nil {
+		add("secret_set", *write.SecretSet)
+	}
+	if write.NotifyPolicy != nil {
+		add("notify_policy", *write.NotifyPolicy)
+	}
+	if len(sets) == 0 {
+		return nil
+	}
+	sql := `UPDATE conversations.child SET ` + strings.Join(sets, ", ") + `
+		  WHERE child_id = $1 AND closed_at IS NULL`
+	if _, err := s.pool.Exec(ctx, sql, args...); err != nil {
+		return fmt.Errorf("childstoredb: set child settings %s: %w", childID, err)
 	}
 	return nil
 }

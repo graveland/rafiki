@@ -211,6 +211,26 @@ type ExecutorSetWriter interface {
 	SetExecutorSet(ctx context.Context, childID string, set []string) error
 }
 
+// SettingsWrite names the post-spawn settings columns one write changes. A nil
+// pointer leaves that column alone; ClearSelector empties executor_selector.
+type SettingsWrite struct {
+	ClearSelector bool
+	SecretSet     *[]string
+	NotifyPolicy  *string
+}
+
+// SettingsWriter updates the operator-editable settings columns of a child row
+// in place. It is its own seam, like ExecutorSetWriter, because a settings
+// write must never be a full-row upsert from a snapshot: such a write can land
+// after a Close or an exit and clear closed_at or overwrite a newer status.
+type SettingsWriter interface {
+	// SetChildSettings writes the present settings columns of childID's row if
+	// the row is not closed, in one statement so a multi-field edit lands
+	// together. A closed or missing row is a no-op, never an error and never a
+	// resurrection.
+	SetChildSettings(ctx context.Context, childID string, write SettingsWrite) error
+}
+
 // WorkspaceProjectWriter records the first project snapshot without updating
 // child status or reopening a closed child.
 type WorkspaceProjectWriter interface {

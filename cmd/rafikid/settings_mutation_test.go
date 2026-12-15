@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -18,6 +19,30 @@ import (
 )
 
 const settingsOtherOwner = "u_settings_other"
+
+// recordingSettingsWriter stands in for the targeted settings-column writer.
+// err, when set, makes every write fail so a test can pin the persist-failure
+// contract.
+type recordingSettingsWriter struct {
+	err    error
+	ids    []string
+	writes []childstore.SettingsWrite
+}
+
+func (w *recordingSettingsWriter) SetChildSettings(_ context.Context, childID string, write childstore.SettingsWrite) error {
+	w.ids = append(w.ids, childID)
+	w.writes = append(w.writes, write)
+	return w.err
+}
+
+func (w *recordingSettingsWriter) calls() int { return len(w.writes) }
+
+func (w *recordingSettingsWriter) last() childstore.SettingsWrite {
+	if len(w.writes) == 0 {
+		return childstore.SettingsWrite{}
+	}
+	return w.writes[len(w.writes)-1]
+}
 
 // settingsStoredLineage answers a lineage read from the live child store,
 // including each row's stored SecretSet, the way the production lineage source
@@ -212,6 +237,8 @@ func TestSetChildSettingsRefusesAnExecutorOutsideTheOwnersRows(t *testing.T) {
 func TestSetChildSettingsExecutorsReplaceAndClearLegacySelector(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newInstallFixture(t)
+	writer := &recordingSettingsWriter{}
+	f.ctrl.settingsWriter = writer
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	seedLegacyChild(t, f, "c_kid", "role=w")
 
@@ -222,6 +249,11 @@ func TestSetChildSettingsExecutorsReplaceAndClearLegacySelector(t *testing.T) {
 	snap := settingsSnapshot(t, f.ctrl, "c_kid")
 	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "a legacy selector child gets an explicit set")
 	ck.Eq("", snap.ExecutorSelector, "the legacy selector must be cleared")
+	ck.Eq(1, writer.calls(), "the cleared selector is persisted through the targeted writer")
+	ck.Eq("c_kid", writer.ids[0], "targeted write child id")
+	ck.True(writer.last().ClearSelector, "the targeted write clears the legacy selector")
+	ck.Nil(writer.last().SecretSet, "an absent secrets field writes no secret column")
+	ck.Nil(writer.last().NotifyPolicy, "an absent notify field writes no notify column")
 }
 
 func TestSetChildSettingsCombinedExecutorEditSendsOneNotice(t *testing.T) {
@@ -482,19 +514,61 @@ func TestSetChildSettingsUnknownChildNotFound(t *testing.T) {
 	ck.Eq("agent c_missing is not registered", ce.Message, "unknown child message")
 }
 
+func TestSetChildSettingsPersistsSecretsAndNotifyThroughTargetedWriter(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", []string{"github"})
+	ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	quiet := protocol.NotifyResult
+	all := []string{"all"}
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &all, Notify: &quiet})
+	ck.Require().NoError(err, "set secrets and notify")
+	ck.Eq(1, writer.calls(), "one combined targeted write for both fields")
+	got := writer.last()
+	ck.Eq("c_kid", writer.ids[0], "targeted write child id")
+	ck.False(got.ClearSelector, "an executor-free edit clears no selector")
+	ck.Require().NotNil(got.SecretSet, "the secrets field is present")
+	ck.EqDeep([]string{"all"}, *got.SecretSet, "secret set written")
+	ck.Require().NotNil(got.NotifyPolicy, "the notify field is present")
+	ck.Eq(protocol.NotifyResult, *got.NotifyPolicy, "notify policy written")
+}
+
 func TestSetChildSettingsPersistFailureIsReported(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := secretTestController(nil)
 	insertSecretChild(c, "c_kid", "", "c_kid", nil)
-	c.children = &failingChildStore{}
+	c.settingsWriter = &recordingSettingsWriter{err: errors.New("child store settings write failed")}
 
 	notify := protocol.NotifyResult
 	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Notify: &notify})
 	ce := settingsControllerError(t, err)
 	ck.Eq(protocol.ErrInternal, ce.Code, "persist failure code")
 	ck.StrContains(ce.Message, "could not be persisted", "persist failure names the loss on restart")
-	ck.StrContains(ce.Message, "child store upsert failed", "persist failure carries the cause")
+	ck.StrContains(ce.Message, "child store settings write failed", "persist failure carries the cause")
 	ck.Eq(protocol.NotifyResult, settingsSnapshot(t, c, "c_kid").NotifyPolicy, "the in-memory setting is applied")
+}
+
+// TestSetChildSettingsPersistFailureStillAnnouncesSecrets pins the notice order:
+// the in-memory change is live, so a live child is told before the RPC reports
+// the persist failure.
+func TestSetChildSettingsPersistFailureStillAnnouncesSecrets(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", []string{"github"})
+	ck.Require().NoError(c.st.Update("c_kid", func(s *childstore.Session) { s.OwnerUserID = "u_settings" }))
+	log := attachSteerLog(c)
+	c.settingsWriter = &recordingSettingsWriter{err: errors.New("child store settings write failed")}
+
+	all := []string{"all"}
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{Secrets: &all})
+	ce := settingsControllerError(t, err)
+	ck.Eq(protocol.ErrInternal, ce.Code, "persist failure code")
+	ck.StrContains(ce.Message, "could not be persisted", "persist failure message")
+	ck.EqDeep([]string{"all"}, settingsSnapshot(t, c, "c_kid").SecretSet, "the in-memory secret set is applied")
+	ck.EqDeep([]string{secretSetChangedNotice(all)}, log.of("c_kid"), "a live child is still told about the live secret change")
 }
 
 func TestSetChildSettingsNoticeNeverCarriesAValue(t *testing.T) {

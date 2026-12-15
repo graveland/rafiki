@@ -81,10 +81,11 @@ func TestSecretSetRoundTripsThroughTheChildRow(t *testing.T) {
 	c.EqDiff([]string{"all", "aws-*"}, childstore.RecordFromSnapshot(snap).SecretSet, "snapshot round trip")
 }
 
-// TestSecretSetUpsertReplacesTheStoredSet pins the conflict branch: a later
-// full-row write carries the set it resolved, so a rewritten row cannot keep a
-// stale one.
-func TestSecretSetUpsertReplacesTheStoredSet(t *testing.T) {
+// TestStaleFullRowUpsertNeverReplacesASecretSet is the stale-snapshot
+// regression: the column is written by the INSERT of a fresh row and by
+// SetSecretSet afterwards, never by the conflict branch of the upsert, so a
+// full-row write built before a settings change cannot undo it.
+func TestStaleFullRowUpsertNeverReplacesASecretSet(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := testPool(t)
 	s := New(pool)
@@ -93,18 +94,75 @@ func TestSecretSetUpsertReplacesTheStoredSet(t *testing.T) {
 	id := secretSetPrefix() + "_rewrite"
 	cleanupSecretSet(t, id)
 
-	c.NoError(s.Upsert(ctx, secretSetRecord(id, "", "", []string{"all"})), "first upsert")
-	c.NoError(s.Upsert(ctx, secretSetRecord(id, "", "", []string{"github"})), "second upsert")
+	stale := secretSetRecord(id, "", "", []string{"all"})
+	c.Require().NoError(s.Upsert(ctx, stale), "fresh row")
+	c.EqDiff([]string{"all"}, findRecord(t, s, id).SecretSet, "the INSERT writes the set")
 
-	recs, err := s.List(ctx)
-	c.Require().NoError(err, "List")
-	for _, r := range recs {
-		if r.ChildID == id {
-			c.EqDiff([]string{"github"}, r.SecretSet, "the later write's set must win")
-			return
-		}
-	}
-	c.Fail("row %s missing from List", id)
+	c.Require().NoError(s.SetSecretSet(ctx, id, []string{"github"}), "dedicated set writer")
+	stale.Status = string(protocol.StatusStreaming)
+	c.Require().NoError(s.Upsert(ctx, stale), "stale full-row write")
+
+	got := findRecord(t, s, id)
+	c.EqDiff([]string{"github"}, got.SecretSet, "the stale snapshot must not undo the set update")
+	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
+}
+
+// TestSetSecretSetWritesOnlyTheSetOfALiveRow pins the targeted write: only
+// secret_set changes and every other column keeps what its writer stored.
+func TestSetSecretSetWritesOnlyTheSetOfALiveRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	id := secretSetPrefix() + "_only"
+	cleanupSecretSet(t, id)
+	rec := secretSetRecord(id, "", "", []string{"all", "aws-*"})
+	rec.Status = string(protocol.StatusExited)
+	rec.NotifyPolicy = protocol.NotifyResult
+	c.Require().NoError(s.Upsert(ctx, rec), "seed row")
+
+	c.Require().NoError(s.SetSecretSet(ctx, id, []string{"aws-*"}), "set")
+	got := findRecord(t, s, id)
+	c.EqDiff([]string{"aws-*"}, got.SecretSet, "set written")
+	c.Eq(string(protocol.StatusExited), got.Status, "status untouched")
+	c.Eq(protocol.NotifyResult, got.NotifyPolicy, "notify policy untouched")
+
+	c.Require().NoError(s.SetSecretSet(ctx, id, []string{}), "empty set")
+	got = findRecord(t, s, id)
+	c.True(got.SecretSet != nil, "an empty clear stays a non-nil empty set")
+	c.Len(got.SecretSet, 0, "the set is cleared")
+
+	c.Require().NoError(s.SetSecretSet(ctx, id, nil), "nil set")
+	c.True(findRecord(t, s, id).SecretSet == nil, "nil stays a legacy NULL")
+}
+
+// TestSetSecretSetNeverReopensAClosedRow is the late-write regression: a set
+// update that lands after Close leaves the child closed, and a missing row is
+// a no-op rather than an error.
+func TestSetSecretSetNeverReopensAClosedRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	id := secretSetPrefix() + "_closed"
+	cleanupSecretSet(t, id)
+	c.Require().NoError(s.Upsert(ctx, secretSetRecord(id, "", "", []string{"all", "aws-*"})), "seed row")
+	c.Require().NoError(s.Delete(ctx, id), "close")
+
+	c.Require().NoError(s.SetSecretSet(ctx, id, []string{"aws-*"}), "late set write")
+
+	var closed bool
+	var set []string
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT closed_at IS NOT NULL, secret_set FROM conversations.child WHERE child_id = $1`, id).
+		Scan(&closed, &set), "read row")
+	c.True(closed, "the row is still closed")
+	c.EqDiff([]string{"all", "aws-*"}, set, "a closed row's set is not rewritten")
+	_, listed := lookup(t, s, id)
+	c.True(!listed, "a closed row must not be listed")
+
+	c.NoError(s.SetSecretSet(ctx, "c_missing_"+id, []string{"all"}), "a missing row is a no-op")
 }
 
 // TestLineageCarriesTheSecretSet pins that the chain a call-time check walks is
