@@ -73,8 +73,11 @@ ON CONFLICT (child_id) DO UPDATE SET
     max_cost          = EXCLUDED.max_cost,
     max_children      = EXCLUDED.max_children,
     config            = EXCLUDED.config,
-    labels            = (EXCLUDED.labels - 'rafiki/daraja-notice-mask' - 'rafiki/compaction-kill-op') ||
-      jsonb_strip_nulls(jsonb_build_object('rafiki/compaction-kill-op', conversations.child.labels->>'rafiki/compaction-kill-op')) || CASE
+    labels            = (EXCLUDED.labels - 'rafiki/daraja-notice-mask' - 'rafiki/compaction-kill-op' - 'rafiki/compaction-op' - 'rafiki/compaction-head') ||
+      jsonb_strip_nulls(jsonb_build_object(
+        'rafiki/compaction-kill-op', conversations.child.labels->>'rafiki/compaction-kill-op',
+        'rafiki/compaction-op', conversations.child.labels->>'rafiki/compaction-op',
+        'rafiki/compaction-head', conversations.child.labels->>'rafiki/compaction-head')) || CASE
       WHEN coalesce(conversations.child.labels->>'rafiki/daraja-notice-launch','') = coalesce(EXCLUDED.labels->>'rafiki/daraja-notice-launch','')
       THEN CASE WHEN EXCLUDED.status='idle' AND NOT (EXCLUDED.labels ? 'rafiki/daraja-notice-launch')
         THEN jsonb_strip_nulls(jsonb_build_object('rafiki/daraja-notice-mask',
@@ -121,6 +124,10 @@ WHERE conversations.child.closed_at IS NULL
 // executor_set is deliberately absent from the conflict update: a fresh row
 // gets it from the INSERT and every later change goes through SetExecutorSet,
 // so a full-row write built from a stale snapshot can never undo a set update.
+//
+// Compaction association keys on an existing row belong to the launch-intent
+// and compaction CAS statements. A same-launch snapshot can predate consume,
+// so preserve the existing association (including its absence) on UPDATE.
 //
 // workspace_project is absent from both INSERT and UPDATE: only
 // SetWorkspaceProject writes the first snapshot, once the row exists.

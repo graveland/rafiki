@@ -229,3 +229,25 @@ func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
 }
 
 func ptrClaudeSession(s string) *string { return &s }
+
+func TestCompactionClaudeConsumedAssociationSurvivesStaleSnapshot(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := seedWitnessedClaudeRecovery(t)
+	c := f.ctrl
+	snap, ok := c.st.Get(id)
+	a.True(ok)
+	stale := childstore.RecordFromSnapshot(snap)
+	stale.DaemonID = c.daemonID
+	a.Eq(op.ID, stale.Labels[claudeCutOpLabel])
+	// Model the status writer captured before consume, but committing last.
+	a.NoError(c.consumeClaudeHandover(t.Context(), op, snap, false))
+	stale.Status = string(protocol.StatusIdle)
+	a.NoError(f.store.Upsert(t.Context(), stale))
+	var associated bool
+	var state, status string
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT c.labels ?| ARRAY['rafiki/compaction-op','rafiki/compaction-head'],i.state,c.status
+		FROM conversations.child c JOIN conversations.agent_inbox i USING (child_id) WHERE c.child_id=$1 AND i.id=$2`, id, op.ID).Scan(&associated, &state, &status))
+	a.False(associated, "a stale same-launch status write must not restore the consumed cut")
+	a.Eq("consumed", state)
+	a.Eq(string(protocol.StatusIdle), status, "ordinary status updates must still commit")
+}
