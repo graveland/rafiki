@@ -224,7 +224,7 @@ on its own. Missing, mismatched, or unavailable evidence is treated as
 `UNKNOWN`; ordinary manual Resume uses a fresh launch ID and does not require
 this proof.
 
-The managed Claude compaction candidate remains disabled. Its recovery uses
+Recovery for Daraja-hosted Claude compaction uses
 one durable hand-over row and at most one stdin attempt per exact replacement
 instance: a transport error is not proof the stdin write was missed. A quiet
 replacement may announce its UUID after stdin; the first request waits a
@@ -3851,8 +3851,7 @@ outside the workspace. `ReadTree` refuses a symlink at the final component.
 `ReadTree` and child bash run as the same executor user; any confinement is
 provided by the executor sandbox, container, or VM. Paths containing an owner
 secret value are refused before any file access. Secret values in the hand-over
-text are refused at admission and checked again before delivery. Claude admission is not enabled
-by the fundi operation.
+text are refused at admission and checked again before delivery.
 
 Admission reserves a durable operation and saves the old head as a lineage tag
 `compact-<operation-id>`. Callers cannot move or untag this anchor, but can
@@ -3885,7 +3884,10 @@ prepared prompt and publish the live `compact` boundary before `compaction_end`.
 The status pair also brackets a failed attempt; it is not a commit receipt. A
 phase conflict rolls back the append and emits neither an error nor a boundary.
 
-Claude agent-written compaction is gated off. In the candidate recovery path,
+A Daraja-hosted Claude child with an established capture session can use
+`compact`. Local Claude processes and native Claude Code Task subagents cannot.
+The daemon drains the old session before requesting exact stop proof, then starts
+a fresh session with the pins and delivers the hand-over first. In recovery,
 `done` records a durable hand-over witness, not the retirement of its inbox row.
 A dropped reserved row is neither an acknowledgement nor stop evidence. The
 associated row survives inbox delivery and retention until reconciliation or

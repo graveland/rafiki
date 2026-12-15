@@ -475,8 +475,17 @@ func TestCompactionClaudeKillSurvivesRestart(t *testing.T) {
 }
 
 func TestCompactionClaudePermanentUnknownFreshResume(t *testing.T) {
+	testCompactionClaudePermanentUnknownFreshResume(t, false)
+}
+
+func TestCompactionClaudePermanentUnknownFreshResumeWithDroppedHandover(t *testing.T) {
+	testCompactionClaudePermanentUnknownFreshResume(t, true)
+}
+
+func testCompactionClaudePermanentUnknownFreshResume(t *testing.T, dropped bool) {
+	t.Helper()
 	if !claudeCompactionAvailable {
-		t.Skip("requires enabled candidate overlay")
+		t.Skip("requires managed Claude compaction")
 	}
 	a := assert.NewAborting(t)
 	f, id, op := seedWitnessedClaudeRecovery(t)
@@ -500,6 +509,11 @@ func TestCompactionClaudePermanentUnknownFreshResume(t *testing.T) {
 	committed, err := c.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)
 	a.Eq(compactops.PhaseDone, committed.Phase)
+	if dropped {
+		count, err := c.inboxStore.Reject(t.Context(), []string{op.ID}, "fixture dropped old witnessed row")
+		a.NoError(err)
+		a.Eq(1, count)
+	}
 	c.sched.Stop()
 
 	boot, clk := restartKillController(t, f)
@@ -603,6 +617,11 @@ while read -r line; do printf '%%s\n' "$line" >> inputs; done
 	after, err := boot.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)
 	a.EqDeep(committed, after, "Resume did not rewrite the witnessed cut")
+	if dropped {
+		state, err := boot.claudeHandoverState(t.Context(), op)
+		a.NoError(err)
+		a.Eq("dropped", state, "the dropped row is not promoted to stop or consumption evidence")
+	}
 	second, _ := restartKillController(t, f)
 	recoverKillChild(t, f, second, id)
 	secondMux, _ := captureMounted(t, second, second.captureStore, nil, nil)

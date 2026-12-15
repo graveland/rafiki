@@ -144,3 +144,12 @@ including a three-second timeout, a Git command emitting more than 64 KiB
 on either stdout or stderr, or gathered project facts exceeding the render
 limits (for example, more than 1,024 remotes). The hook adds only the
 rendered text to the prompt, not Git output or CLI diagnostics.
+
+## Agent-written compaction
+
+A Daraja-hosted Claude child with an established capture session can call
+`compact` with a hand-over. Rafiki drains capture, confirms that the retiring
+launch stopped, and starts a fresh session in the same conversation. The new
+session starts with its pins and the hand-over, without the old prompt cache.
+This is distinct from Claude Code's `/compact` command and is not available to
+local Claude processes or native Claude Code Task subagents.

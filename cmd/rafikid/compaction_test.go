@@ -134,11 +134,7 @@ func TestCompactionAdmissionLifecycleAndBudget(t *testing.T) {
 			t.Fatalf("want %q; got %v", want, err)
 		}
 	}
-	if claudeCompactionAvailable {
-		refuse("requires an owned managed Claude launch")
-	} else {
-		refuse("not available for claude")
-	}
+	refuse("requires an owned managed Claude launch")
 	c.claudeDeliveries.beginAbort(id)
 	refuse("abort is in progress")
 	c.claudeDeliveries.cancelAbort(id)

@@ -18,9 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/server"
 )
 
-// Keep admission and boot recovery off until the managed integration and
-// cancellation/rollback matrix has passed.
-const claudeCompactionAvailable = false
+const claudeCompactionAvailable = true
 
 const claudeCompactionDrain = 30 * time.Second
 const claudeAdoptionAttempt = 3 * time.Second

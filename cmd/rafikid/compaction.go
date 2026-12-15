@@ -268,9 +268,6 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 		return "", false, errors.New("compact: abort is in progress")
 	}
 	if snap.Kind == protocol.KindClaude {
-		if !claudeCompactionAvailable {
-			return "", false, errors.New("compact is not available for claude children yet")
-		}
 		launch, _ := runner.ManagedLaunch()
 		if !c.claudeExecutorRouted() || !c.claudeMCPEnabled(snap.Kind) || c.captureStore == nil || c.inboxStore == nil || !runner.IsManagedClaudeRunner() || launch == "" || launch != bindingOf(snap).launch || !server.ValidClaudeCaptureSession(snap.SessionID) {
 			return "", false, errors.New("compact: requires an owned managed Claude launch with an established capture session")
