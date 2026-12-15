@@ -105,21 +105,12 @@ func enrollNativeExecutorAt(t *testing.T, g *grantDaemon, root, machine string) 
 	tmp := filepath.Join(t.TempDir(), "tmp")
 	c.NoError(os.MkdirAll(tmp, 0o700), "mkdir the executor's TMPDIR")
 
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	cmd := newTestExecutorCommand(tmp, nil,
 		"--connect", g.listenAddr,
 		"--enroll-token", token,
 		"--credential-file", credFile,
 		"--pin-cert", g.fingerprint,
 		"--root", root,
-	)
-	// The executor's own XDG dirs are isolated too, so nothing it resolves
-	// leaks into the developer's machine.
-	cmd.Env = subprocessEnv(
-		"TMPDIR="+tmp,
-		"XDG_CACHE_HOME="+filepath.Join(tmp, "cache"),
-		"XDG_CONFIG_HOME="+filepath.Join(tmp, "config"),
-		"XDG_STATE_HOME="+filepath.Join(tmp, "state"),
-		"XDG_DATA_HOME="+filepath.Join(tmp, "data"),
 	)
 	c.NoError(cmd.Start(), "start native executor")
 	t.Cleanup(func() {

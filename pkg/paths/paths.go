@@ -76,7 +76,13 @@ func ConfigDir() string { return base("XDG_CONFIG_HOME", ".config") }
 // (see SetInstance): the credential, the machine name and the session records
 // all belong to ONE instance, and two instances on one OS user must not share
 // them.
-func DataDir() string { return instanceScoped(base("XDG_DATA_HOME", ".local", "share")) }
+func DataDir() string { return instanceScoped(DefaultDataDirForEnv(os.Getenv)) }
+
+// DefaultDataDirForEnv resolves DataDir for the default instance with the
+// given environment lookup, without changing this process's environment.
+func DefaultDataDirForEnv(getenv func(string) string) string {
+	return baseWithEnv(getenv, "XDG_DATA_HOME", ".local", "share")
+}
 
 // StateDir is state that persists but is not precious: $XDG_STATE_HOME/rafiki,
 // else ~/.local/state/rafiki. Logs live here.

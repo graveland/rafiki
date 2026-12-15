@@ -180,14 +180,12 @@ func TestMemoryBlockDarajaResumeKeepsStoredEmptyArtifact(t *testing.T) {
 	})
 	ck.NoError(err)
 	t.Cleanup(func() { _ = execStore.Delete(context.Background(), executor.ID) })
-	execCmd := exec.Command(cliBinary(), "executor", "serve", "--root", root, "--launch", "claude", "--connect-socket", filepath.Join(first.homeDir, "rafiki", "executor.sock"))
-	execCmd.Env = subprocessEnv(
-		"HOME="+home, "XDG_RUNTIME_DIR="+home, "XDG_STATE_HOME="+home, "XDG_DATA_HOME="+home, "XDG_CONFIG_HOME="+home,
-		"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_CLAUDE_DIR="+events,
-		"FAKE_CLAUDE_TURNS=0", "FAKE_CLAUDE_REJECT_REPLAY=0", "RAFIKI_EXECUTOR_CREDENTIAL="+credential,
-	)
-	// The test must never reach a real model, even if the shell has provider credentials.
-	execCmd.Env = append(execCmd.Env, noRealProviderEnv()...)
+	// Only fixture settings reach the hosted Claude stand-in.
+	fixtureEnv := []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "FAKE_CLAUDE_DIR=" + events,
+		"FAKE_CLAUDE_TURNS=0", "FAKE_CLAUDE_REJECT_REPLAY=0", "RAFIKI_EXECUTOR_CREDENTIAL=" + credential,
+	}
+	execCmd := newTestExecutorCommand(home, fixtureEnv, "--root", root, "--launch", "claude", "--connect-socket", filepath.Join(first.homeDir, "rafiki", "executor.sock"))
 	execLogs := &stderrBuf{}
 	execCmd.Stderr = execLogs
 	ck.NoError(execCmd.Start())

@@ -52,7 +52,7 @@ type sandboxHarness struct {
 	docker         *fakeDocker
 	mountRoot      string
 	relayDir       string
-	launcher       *exec.Cmd
+	launcher       *testExecutorCommand
 	launcherErr    *stderrBuf
 	launcherID     string
 	launcherMarker string
@@ -122,20 +122,13 @@ func (h *sandboxHarness) startLauncher(t *testing.T) {
 	execSock := filepath.Join(h.d.homeDir, "rafiki", "executor.sock")
 	launcherHome := t.TempDir()
 	cred := filepath.Join(t.TempDir(), "cred")
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	cmd := newTestExecutorCommand(launcherHome, nil,
 		"--connect-socket", execSock,
 		"--enroll-token", token,
 		"--credential-file", cred,
 		"--proxy", "docker=unix://"+h.docker.socketPathOnHost(),
 		"--sandbox-mount-root", h.mountRoot,
 		"--relay-dir", h.relayDir,
-	)
-	cmd.Env = subprocessEnv(
-		"HOME="+launcherHome,
-		"XDG_RUNTIME_DIR="+launcherHome,
-		"XDG_STATE_HOME="+launcherHome,
-		"XDG_DATA_HOME="+launcherHome,
-		"XDG_CONFIG_HOME="+launcherHome,
 	)
 	h.launcherErr = &stderrBuf{}
 	cmd.Stderr = h.launcherErr
@@ -659,15 +652,11 @@ func (h *sandboxHarness) enrollOrdinaryExecutor(t *testing.T) string {
 	c.NoError(err, "mint ordinary token")
 	execSock := filepath.Join(h.d.homeDir, "rafiki", "executor.sock")
 	home := t.TempDir()
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	cmd := newTestExecutorCommand(home, nil,
 		"--connect-socket", execSock,
 		"--enroll-token", token,
 		"--credential-file", filepath.Join(t.TempDir(), "cred"),
 		"--root", t.TempDir(),
-	)
-	cmd.Env = subprocessEnv(
-		"HOME="+home, "XDG_RUNTIME_DIR="+home, "XDG_STATE_HOME="+home,
-		"XDG_DATA_HOME="+home, "XDG_CONFIG_HOME="+home,
 	)
 	c.NoError(cmd.Start(), "start ordinary executor")
 	t.Cleanup(func() {

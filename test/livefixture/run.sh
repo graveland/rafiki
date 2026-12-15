@@ -490,7 +490,29 @@ enroll=$("$tmp/bin/rafiki" executor enroll 2>"$tmp/enroll.log") ||
 $(cat "$tmp/enroll.log")"
 enroll=$(printf '%s\n' "$enroll" | tail -n 1)
 [ -n "$enroll" ] || die "rafiki executor enroll printed no token"
-"$tmp/bin/rafiki" executor serve --connect-socket "$executor_sock" \
+# The executor is a separate instance from the daemon, even in this fixture.
+# Only the explicit child environment below can reach it. Canonicalise the
+# scratch prefix (/tmp can itself be a symlink) and reject redirected paths
+# before starting it. All five roots deliberately share one private directory.
+exec_home=$(mktemp -d "$tmp/executor.XXXXXX")
+physical_tmp=$(cd -P -- "$tmp" && pwd -P) || die "cannot resolve fixture scratch"
+physical_home=$(cd -P -- "$exec_home" && pwd -P) || die "cannot resolve executor scratch"
+case "$physical_home/rafiki" in
+	"$physical_tmp"/executor.*/rafiki) ;;
+	*) die "executor data directory is outside fixture scratch" ;;
+esac
+[ ! -e "$physical_home/rafiki" ] && [ ! -L "$physical_home/rafiki" ] ||
+	die "executor data path already exists"
+for f in "$physical_home/unused.env" "$physical_home/unused-overrides.env"; do
+	[ ! -e "$f" ] && [ ! -L "$f" ] || die "unexpected executor environment file"
+done
+env -i PATH="$PATH" HOME="$physical_home" XDG_CONFIG_HOME="$physical_home" \
+	XDG_DATA_HOME="$physical_home" XDG_STATE_HOME="$physical_home" \
+	XDG_RUNTIME_DIR="$physical_home" XDG_CACHE_HOME="$physical_home" TMPDIR="$physical_home" \
+	RAFIKI_EXECUTOR_ENV_FILE="$physical_home/unused.env" \
+	RAFIKI_EXECUTOR_OVERRIDES_FILE="$physical_home/unused-overrides.env" \
+	RAFIKI_EXECUTOR_NAME="$RAFIKI_EXECUTOR_NAME" \
+	"$tmp/bin/rafiki" executor serve --connect-socket "$executor_sock" \
 	--enroll-token "$enroll" --root "$root" >"$tmp/executor.log" 2>&1 &
 executor_pid=$!
 

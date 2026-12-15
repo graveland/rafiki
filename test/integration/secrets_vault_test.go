@@ -375,8 +375,9 @@ func bootVaultHarness(t *testing.T, extraEnv ...string) *vaultHarness {
 // test user, started on the credential it wrote at enrollment.
 type vaultExecutor struct {
 	h      *vaultHarness
-	cmd    *exec.Cmd
+	cmd    *testExecutorCommand
 	root   string
+	home   string
 	cred   string
 	extra  []string
 	marker string
@@ -410,6 +411,7 @@ func (h *vaultHarness) enrollOwnedExecutor(t *testing.T, ownerID string, labels 
 	e := &vaultExecutor{
 		h:      h,
 		root:   t.TempDir(),
+		home:   t.TempDir(),
 		cred:   filepath.Join(t.TempDir(), "executor.cred"),
 		extra:  extra,
 		marker: marker,
@@ -441,7 +443,6 @@ func (h *vaultHarness) enrollOwnedExecutor(t *testing.T, ownerID string, labels 
 // on the first start.
 func (e *vaultExecutor) argv(enrollToken string) []string {
 	args := []string{
-		"executor", "serve",
 		"--connect", e.h.listenAddr,
 		"--credential-file", e.cred,
 		"--pin-cert", e.h.fingerprint,
@@ -456,8 +457,7 @@ func (e *vaultExecutor) argv(enrollToken string) []string {
 func (e *vaultExecutor) start(t *testing.T, enrollToken string) {
 	t.Helper()
 	c := assert.NewAborting(t)
-	e.cmd = exec.Command(cliBinary(), e.argv(enrollToken)...)
-	e.cmd.Env = subprocessEnv()
+	e.cmd = newTestExecutorCommand(e.home, nil, e.argv(enrollToken)...)
 	c.NoError(e.cmd.Start(), "start executor")
 	cmd := e.cmd
 	t.Cleanup(func() {

@@ -253,7 +253,7 @@ func (g *grantDaemon) enrollExecutorExtra(t *testing.T, labels map[string]string
 
 	root := t.TempDir()
 	credFile := filepath.Join(t.TempDir(), "cred")
-	argv := []string{"executor", "serve",
+	argv := []string{
 		"--connect", g.listenAddr,
 		"--enroll-token", token,
 		"--credential-file", credFile,
@@ -261,8 +261,7 @@ func (g *grantDaemon) enrollExecutorExtra(t *testing.T, labels map[string]string
 		"--root", root,
 	}
 	argv = append(argv, extra...)
-	cmd := exec.Command(cliBinary(), argv...)
-	cmd.Env = subprocessEnv()
+	cmd := newTestExecutorCommand(t.TempDir(), nil, argv...)
 	c.NoError(cmd.Start(), "start executor")
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Kill)

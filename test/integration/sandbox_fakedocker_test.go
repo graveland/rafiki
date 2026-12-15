@@ -30,7 +30,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -85,7 +84,7 @@ type fakeContainer struct {
 	name   string
 	body   dockerCreateBody
 	state  string // "created" | "running" | "exited"
-	proc   *exec.Cmd
+	proc   *testExecutorCommand
 	gone   bool // dropped from the fake's view without a DELETE (a lost container)
 	orphan bool // inserted by the test, never created through the daemon
 }
@@ -96,7 +95,7 @@ type fakeDocker struct {
 	socketPath string
 	ln         net.Listener
 	srv        *http.Server
-	homeDir    string // HOME for the launched "container" executor
+	scratchDir string // parent of private per-container executor directories
 
 	mu          sync.Mutex
 	imageExists bool
@@ -120,11 +119,10 @@ func newFakeDocker(t *testing.T) *fakeDocker {
 		t:           t,
 		socketPath:  socketPath,
 		ln:          ln,
-		homeDir:     filepath.Join(dir, "home"),
+		scratchDir:  dir,
 		imageExists: true,
 		containers:  map[string]*fakeContainer{},
 	}
-	_ = os.MkdirAll(fd.homeDir, 0o700)
 	fd.srv = &http.Server{Handler: fd}
 	go func() { _ = fd.srv.Serve(ln) }()
 	t.Cleanup(func() {
@@ -187,7 +185,7 @@ func (d *fakeDocker) hasRemoved(id string) bool {
 func (d *fakeDocker) dropContainer(id string) {
 	d.mu.Lock()
 	c, ok := d.containers[id]
-	var proc *exec.Cmd
+	var proc *testExecutorCommand
 	if ok {
 		c.gone = true
 		proc = c.proc
@@ -218,7 +216,7 @@ func (d *fakeDocker) addOrphan(id, rowID string) {
 
 func (d *fakeDocker) killAll() {
 	d.mu.Lock()
-	procs := make([]*exec.Cmd, 0, len(d.containers))
+	procs := make([]*testExecutorCommand, 0, len(d.containers))
 	for _, c := range d.containers {
 		if c.proc != nil {
 			procs = append(procs, c.proc)
@@ -384,12 +382,16 @@ func (d *fakeDocker) handleStart(id string) error {
 		}
 	}
 
-	cmd := exec.Command(cliBinary(), args...)
-	env := append([]string{}, body.Env...)
-	env = append(env, "PATH="+os.Getenv("PATH"))
-	env = append(env, "HOME="+d.homeDir)
-	cmd.Env = env
-	cmd.Dir = d.homeDir
+	if len(args) < 2 || args[0] != "executor" || args[1] != "serve" {
+		return fmt.Errorf("container %s does not have an executor serve command", id)
+	}
+	// Fake containers share a host filesystem, unlike real Docker containers.
+	// Allocate separate HOME/XDG/workdir for each container, not each engine.
+	dir := filepath.Join(d.scratchDir, id)
+	if err := os.Mkdir(dir, 0o700); err != nil && !os.IsExist(err) {
+		return fmt.Errorf("create container %s scratch: %w", id, err)
+	}
+	cmd := newTestExecutorCommand(dir, body.Env, args[2:]...)
 
 	d.mu.Lock()
 	c.state = "running"
@@ -407,7 +409,7 @@ func (d *fakeDocker) handleStart(id string) error {
 func (d *fakeDocker) stopProcess(id string) {
 	d.mu.Lock()
 	c, ok := d.containers[id]
-	var proc *exec.Cmd
+	var proc *testExecutorCommand
 	if ok {
 		c.state = "exited"
 		proc = c.proc

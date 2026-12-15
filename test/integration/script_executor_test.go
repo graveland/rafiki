@@ -42,7 +42,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -134,7 +133,7 @@ func enrollScriptExecutor(t *testing.T, g *grantDaemon, ownerName, ownerUserID s
 
 	root := t.TempDir()
 	credFile := filepath.Join(t.TempDir(), "cred")
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	cmd := newTestExecutorCommand(cache, nil,
 		"--connect", g.listenAddr,
 		"--enroll-token", token,
 		"--credential-file", credFile,
@@ -145,12 +144,6 @@ func enrollScriptExecutor(t *testing.T, g *grantDaemon, ownerName, ownerUserID s
 	// The executor's own XDG dirs are isolated so the test can watch its
 	// pymodule cache fill — and so nothing this subprocess resolves leaks into
 	// the developer's machine.
-	cmd.Env = subprocessEnv(
-		"XDG_CACHE_HOME="+cache,
-		"XDG_CONFIG_HOME="+filepath.Join(cache, "config"),
-		"XDG_STATE_HOME="+filepath.Join(cache, "state"),
-		"XDG_DATA_HOME="+filepath.Join(cache, "data"),
-	)
 	c.NoError(cmd.Start(), "start script executor")
 	t.Cleanup(func() {
 		_ = cmd.Process.Signal(os.Kill)

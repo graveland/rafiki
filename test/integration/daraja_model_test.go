@@ -7,7 +7,6 @@ import (
 	"errors"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -52,14 +51,12 @@ func TestDarajaModelUnknownAfterRestartThenFreshResume(t *testing.T) {
 	t.Cleanup(func() { _ = execStore.Delete(context.Background(), executor.ID) })
 	execLogs := &stderrBuf{}
 	startExecutor := func(d *daemon) func() {
-		execCmd := exec.Command(cliBinary(), "executor", "serve", "--root", root, "--launch", "claude", "--connect-socket", filepath.Join(d.homeDir, "rafiki", "executor.sock"))
-		execCmd.Env = subprocessEnv(
-			"HOME="+home, "XDG_RUNTIME_DIR="+home, "XDG_STATE_HOME="+home, "XDG_DATA_HOME="+home, "XDG_CONFIG_HOME="+home,
-			"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"), "FAKE_CLAUDE_DIR="+events,
-			"FAKE_CLAUDE_TURNS=0", "FAKE_CLAUDE_REJECT_REPLAY=0", "RAFIKI_EXECUTOR_CREDENTIAL="+credential,
-		)
-		// The test must never reach a real model, even if the shell has provider credentials.
-		execCmd.Env = append(execCmd.Env, noRealProviderEnv()...)
+		// Only fixture settings reach the hosted Claude stand-in.
+		fixtureEnv := []string{
+			"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "FAKE_CLAUDE_DIR=" + events,
+			"FAKE_CLAUDE_TURNS=0", "FAKE_CLAUDE_REJECT_REPLAY=0", "RAFIKI_EXECUTOR_CREDENTIAL=" + credential,
+		}
+		execCmd := newTestExecutorCommand(home, fixtureEnv, "--root", root, "--launch", "claude", "--connect-socket", filepath.Join(d.homeDir, "rafiki", "executor.sock"))
 		execCmd.Stderr = execLogs
 		ck.NoError(execCmd.Start())
 		stop := sync.OnceFunc(func() { _ = execCmd.Process.Kill(); _ = execCmd.Wait() })
@@ -125,7 +122,7 @@ func TestDarajaModelUnknownAfterRestartThenFreshResume(t *testing.T) {
 	ck.Eq(session, argvValue(recovered.Argv, "--resume"))
 	known, oldModel := state()
 	ck.NotEq(old, known)
-	record := (launchevidence.Key{ChildID: id, LaunchID: known}).Path(filepath.Join(home, "rafiki", "claude-launches"))
+	record := (launchevidence.Key{ChildID: id, LaunchID: known}).Path(filepath.Join(home, "data", "rafiki", "claude-launches"))
 	evidence, err := launchevidence.Read(record)
 	ck.NoError(err, "replacement must have recorded its actual process before Kill")
 	ck.Eq(recovered.Pid, evidence.PID)

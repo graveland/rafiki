@@ -251,7 +251,21 @@ func TestExecutorForegroundRefusesInstanceHolder(t *testing.T) {
 	for _, holder := range []string{"service", "detached"} {
 		t.Run(holder, func(t *testing.T) {
 			isolateExecutorDataDir(t)
+			scratch := t.TempDir()
+			for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME"} {
+				t.Setenv(key, scratch)
+			}
+			for _, key := range []string{
+				"RAFIKI_EXECUTOR_PYMODULE_GIT_SYNC", "RAFIKI_EXECUTOR_REPO_SYNC", "RAFIKI_EXECUTOR_PYMODULES_SYNC", "RAFIKI_EXECUTOR_SKILLS_SYNC",
+				"RAFIKI_PROFILE", "RAFIKI_URL", "RAFIKI_ENROLL_TOKEN", "RAFIKI_EXECUTOR_CREDENTIAL",
+				paths.ExecutorEnvFileEnv, paths.ExecutorOverridesFileEnv,
+			} {
+				t.Setenv(key, "")
+			}
 			dir := paths.DataDir()
+			if dir != filepath.Join(scratch, "rafiki") {
+				t.Fatal("foreground lock fixture resolved its data directory outside the expected scratch path")
+			}
 			var lock *os.File
 			if holder == "detached" {
 				inherited, held, err := acquireInstanceLock(dir)

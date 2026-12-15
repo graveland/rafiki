@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -851,21 +850,13 @@ func startLocalExecutorWith(t *testing.T, d *daemon, dsn, root, ownerID string, 
 	execSock := filepath.Join(d.homeDir, "rafiki", "executor.sock")
 	home := t.TempDir()
 	cred := filepath.Join(t.TempDir(), "cred")
-	args := []string{"executor", "serve",
+	args := []string{
 		"--connect-socket", execSock,
 		"--enroll-token", token,
 		"--credential-file", cred,
 		"--root", root,
 	}
-	cmd := exec.Command(cliBinary(), append(args, extraArgs...)...)
-	cmd.Env = subprocessEnv(
-		"HOME="+home,
-		"XDG_RUNTIME_DIR="+home,
-		"XDG_STATE_HOME="+home,
-		"XDG_DATA_HOME="+home,
-		"XDG_CONFIG_HOME="+home,
-	)
-	cmd.Env = append(cmd.Env, extraEnv...)
+	cmd := newTestExecutorCommand(home, extraEnv, append(args, extraArgs...)...)
 	stderr := &stderrBuf{}
 	cmd.Stderr = stderr
 	c.NoError(cmd.Start(), "start local executor")

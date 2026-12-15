@@ -514,19 +514,12 @@ func (g *autoBgDaemon) enrollExecutorUDS(t *testing.T) string {
 	execHome := t.TempDir()
 	credFile := filepath.Join(t.TempDir(), "cred")
 	root := t.TempDir()
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	cmd := newTestExecutorCommand(execHome, nil,
 		"--connect-socket", execSock,
 		"--enroll-token", token,
 		"--credential-file", credFile,
 		"--root", root,
 		"--bash-promote-after", "1s",
-	)
-	cmd.Env = subprocessEnv(
-		"HOME="+execHome,
-		"XDG_RUNTIME_DIR="+execHome,
-		"XDG_STATE_HOME="+execHome,
-		"XDG_DATA_HOME="+execHome,
-		"XDG_CONFIG_HOME="+execHome,
 	)
 	c.NoError(cmd.Start(), "start executor (uds)")
 	t.Cleanup(func() {

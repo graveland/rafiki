@@ -49,6 +49,9 @@ func TestMain(m *testing.M) {
 		log.Fatalf("find module root: %v", err)
 	}
 	repoRoot = root
+	if err := checkTestCLICallSites(filepath.Join(root, "test", "integration")); err != nil {
+		log.Fatal(err)
+	}
 
 	binDir, err := os.MkdirTemp("", "rafiki-build")
 	if err != nil {

@@ -134,21 +134,12 @@ func enrollRepoExecutor(t *testing.T, d *daemon, dsn, ownerLabel string) string 
 	home := t.TempDir()
 	root := t.TempDir()
 	credFile := filepath.Join(t.TempDir(), "cred")
-	cmd := exec.Command(cliBinary(), "executor", "serve",
+	cmd := newTestExecutorCommand(home, nil,
 		"--connect-socket", execSock,
 		"--enroll-token", token,
 		"--credential-file", credFile,
 		"--root", root,
 		"--repo-sync",
-	)
-	cmd.Env = subprocessEnv(
-		"HOME="+home,
-		"TMPDIR="+home,
-		"XDG_RUNTIME_DIR="+home,
-		"XDG_STATE_HOME="+home,
-		"XDG_DATA_HOME="+home,
-		"XDG_CONFIG_HOME="+home,
-		"XDG_CACHE_HOME="+filepath.Join(home, "cache"),
 	)
 	c.NoError(cmd.Start(), "start repo-sync executor")
 	t.Cleanup(func() {

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -85,6 +86,9 @@ func cliCmdIn(t *testing.T, d *daemon, configDir string, args ...string) *exec.C
 
 func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir string, args ...string) *exec.Cmd {
 	t.Helper()
+	if slices.Contains(args, "executor") && slices.Contains(args, "serve") {
+		t.Fatal("executor serve must be started by newTestExecutorCommand")
+	}
 	if configDir == "" {
 		configDir = t.TempDir()
 	}
@@ -149,8 +153,9 @@ func TestCLIContextBoundsInheritedOutput(t *testing.T) {
 	}
 }
 
-// subprocessEnv is the environment for a subprocess a test starts (rafikid,
-// rafiki, or `rafiki executor serve`). It blanks the executor sync variables
+// subprocessEnv is the ambient environment with common fixture overrides.
+// Use newTestExecutorCommand, not this function, for executor subprocesses.
+// It blanks the executor sync variables
 // for the same reason cliCmd blanks the retired client ones: the developer's
 // shell is not hermetic. In particular RAFIKI_EXECUTOR_PYMODULE_GIT_SYNC is a
 // retired spelling that serve now REFUSES at startup, so a subprocess
