@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 
 	"go.graveland.dev/rafiki/internal/launchevidence"
 )
@@ -29,7 +28,7 @@ func (h *Host) admitStartLocked() error {
 	if h.HasLaunchIdentity() && h.opts.LaunchDir != "" {
 		if h.exitCh == nil {
 			h.writeEvidenceLocked(launchevidence.Record{Key: h.opts.LaunchKey})
-		} else if err := h.opts.LaunchKey.Invalidate(h.opts.LaunchDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		} else if err := h.opts.LaunchKey.Invalidate(h.opts.LaunchDir); err != nil {
 			return fmt.Errorf("daraja: cannot invalidate preceding Claude PID record: %w", err)
 		}
 	}

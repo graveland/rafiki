@@ -18,15 +18,16 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/google/uuid"
+	"golang.org/x/sys/unix"
 
 	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
+	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/paths"
-	"golang.org/x/sys/unix"
 )
 
 type evidenceAdminClient struct {
@@ -281,5 +282,89 @@ func TestExecutorForegroundRefusesInstanceHolder(t *testing.T) {
 				t.Fatalf("did not name instance holder: %v", err)
 			}
 		})
+	}
+}
+
+func TestDarajaClosedLifelineRefusesStartAfterInvalidation(t *testing.T) {
+	life, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer life.Close()
+	defer writer.Close()
+	control := &darajaControl{lifeFD: int(life.Fd()), proofFD: -1}
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "claude")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nwhile read -r line; do :; done\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	launches := filepath.Join(dir, "launches")
+	key := launchevidence.Key{ChildID: "c_lifeline", LaunchID: uuid.NewString()}
+	samples := 0
+	h := daraja.NewHost(daraja.HostOptions{
+		Binary: binary, Spec: daraja.ChildSpec{Kind: daraja.KindClaude}, LaunchKey: key, LaunchDir: launches,
+		BeforeStart: func() bool {
+			samples++
+			if samples == 2 {
+				// Model a supervisor dying after invalidation but before Start,
+				// with the watcher not yet scheduled. Only the real poll can bar Start.
+				if r, err := launchevidence.Read(key.Path(launches)); err == nil {
+					t.Errorf("lifeline sampled before old PID was invalidated: %+v", r)
+				}
+				if err := writer.Close(); err != nil {
+					t.Error(err)
+					return false
+				}
+			}
+			return control.canStart()
+		},
+	})
+	defer func() { _, _, _ = h.Shutdown(0) }()
+	if err := h.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := launchevidence.Read(key.Path(launches)); err != nil || r.PID != h.PID() {
+		t.Fatalf("missing original process evidence: %+v %v", r, err)
+	}
+	if _, err := h.Restart(daraja.ChildSpec{}, 0); err == nil || samples != 2 || h.PID() != 0 {
+		t.Fatalf("replacement crossed a closed lifeline: %v, %d samples, PID %d", err, samples, h.PID())
+	}
+	if r, err := launchevidence.Read(key.Path(launches)); err == nil {
+		t.Fatalf("sweep could read process evidence after refused Start: %+v", r)
+	}
+}
+
+func TestExecutorRejectsInheritedLockOnDifferentInode(t *testing.T) {
+	dir := t.TempDir()
+	expected, other := filepath.Join(dir, "executor.lock"), filepath.Join(t.TempDir(), "executor.lock")
+	contents := []byte("untouched\n")
+	for _, path := range []string{expected, other} {
+		if err := os.WriteFile(path, contents, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrong, err := os.OpenFile(other, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wrong.Close()
+	if err := unix.Flock(int(wrong.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	fd, err := unix.Dup(int(wrong.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := ownExecutorInstance(dir, fd)
+	if lock != nil {
+		lock.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "does not name the instance lock") {
+		t.Fatalf("same-named different lock inode was not rejected: %v", err)
+	}
+	for _, path := range []string{expected, other} {
+		if b, err := os.ReadFile(path); err != nil || string(b) != string(contents) {
+			t.Fatalf("refused adoption wrote holder PID to %s: %q %v", path, b, err)
+		}
 	}
 }

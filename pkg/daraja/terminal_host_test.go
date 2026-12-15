@@ -3,18 +3,18 @@
 package daraja
 
 import (
-	"connectrpc.com/connect"
 	"errors"
-	"go.graveland.dev/rafiki/internal/launchevidence"
-	"go.graveland.dev/rafiki/pkg/darajapb"
 	"io"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/darajapb"
 )
 
 func TestHostShutdownIsTerminal(t *testing.T) {

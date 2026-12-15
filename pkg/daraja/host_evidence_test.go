@@ -18,7 +18,7 @@ import (
 )
 
 func TestReplacementInvalidatesBeforeLifeline(t *testing.T) {
-	for _, mode := range []string{"replacement", "sweep-already-deleted", "unsafe-record"} {
+	for _, mode := range []string{"replacement", "sweep-already-deleted", "unsafe-directory"} {
 		t.Run(mode, func(t *testing.T) {
 			dir := filepath.Join(t.TempDir(), "launches")
 			key := launchevidence.Key{ChildID: "c_host", LaunchID: uuid.NewString()}
@@ -49,8 +49,8 @@ func TestReplacementInvalidatesBeforeLifeline(t *testing.T) {
 				if err := os.Remove(p); err != nil {
 					t.Fatal(err)
 				}
-			case "unsafe-record":
-				if err := os.Chmod(p, 0400); err != nil {
+			case "unsafe-directory":
+				if err := os.Chmod(dir, 0755); err != nil {
 					t.Fatal(err)
 				}
 				if _, err := h.Restart(ChildSpec{}, 0); err == nil || samples != 1 || h.exitCh != gen {
@@ -120,5 +120,86 @@ func TestEvidenceInitFrameBounds(t *testing.T) {
 	}
 	if s := o.feed([]byte{'\n'}); s != id {
 		t.Fatalf("complete init lost: %q", s)
+	}
+}
+
+func TestReplacementUnlinksUnwritableRecord(t *testing.T) {
+	for _, mode := range []string{"restart", "crash-respawn", "both-fail"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "launches")
+			key := launchevidence.Key{ChildID: "c_host", LaunchID: uuid.NewString()}
+			path := key.Path(dir)
+			samples := 0
+			h := NewHost(HostOptions{
+				Binary: testChildBinary(t, "read -r line || exit 0\nexit 1"), Spec: ChildSpec{Kind: KindClaude},
+				LaunchKey: key, LaunchDir: dir, RespawnBackoff: time.Millisecond,
+				BeforeStart: func() bool {
+					samples++
+					if samples > 1 {
+						if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+							t.Errorf("previous record not absent before replacement Start: %v", err)
+						}
+					}
+					return true
+				},
+			})
+			t.Cleanup(func() { _, _, _ = h.Shutdown(0) })
+			if err := h.Start(); err != nil {
+				t.Fatal(err)
+			}
+			old, err := launchevidence.Read(path)
+			if err != nil || old.PID != h.PID() {
+				t.Fatalf("missing original PID: %+v %v", old, err)
+			}
+			if mode == "both-fail" {
+				// A directory at the leaf is neither a record nor safe to unlink.
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := h.Restart(ChildSpec{}, 0); err == nil || h.PID() != 0 || samples != 1 {
+					t.Fatalf("replacement admitted with neither safe operation: %v", err)
+				}
+				if fi, err := os.Lstat(path); err != nil || !fi.IsDir() {
+					t.Fatalf("unsafe leaf was changed: %v", err)
+				}
+				if _, err := launchevidence.Read(path); err == nil {
+					t.Fatal("unreadable record certified as process evidence")
+				}
+				return
+			}
+			if err := os.Chmod(path, 0400); err != nil {
+				t.Fatal(err)
+			}
+			var pid int
+			if mode == "restart" {
+				pid, err = h.Restart(ChildSpec{}, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := h.WriteStdin([]byte("crash\n")); err != nil {
+					t.Fatal(err)
+				}
+				deadline := time.After(6 * time.Second)
+				for pid == 0 {
+					select {
+					case ev := <-h.Events():
+						if ev.Restarted != nil {
+							pid = *ev.Restarted
+						}
+					case <-h.Done():
+						t.Fatal("evidence invalidation failure stopped crash-respawn")
+					case <-deadline:
+						t.Fatal("no crash-respawn")
+					}
+				}
+			}
+			if r, err := launchevidence.Read(path); err != nil || r.PID != pid || r.PID == old.PID {
+				t.Fatalf("replacement did not publish its own PID: %+v %v", r, err)
+			}
+		})
 	}
 }

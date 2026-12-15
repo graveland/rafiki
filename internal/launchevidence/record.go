@@ -62,7 +62,7 @@ func PrivateDir(dir string) error {
 // Write atomically publishes a complete snapshot. A crash before publication
 // cannot turn a pending or absent record into positive evidence.
 func (r Record) Write(dir string) error {
-	if !r.Key.Valid() || (r.SessionID != "" && !ValidID(r.SessionID)) {
+	if !r.Valid() || (r.SessionID != "" && !ValidID(r.SessionID)) {
 		return errors.New("invalid launch record")
 	}
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -83,8 +83,8 @@ func (r Record) Write(dir string) error {
 	return os.Rename(f.Name(), r.Path(dir))
 }
 
-func openRecord(path string, flags int) (*os.File, error) {
-	fd, err := unix.Open(path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+func openRecord(dirFD int, path string, flags int) (*os.File, error) {
+	fd, err := unix.Openat(dirFD, path, flags|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -100,27 +100,56 @@ func openRecord(path string, flags int) (*os.File, error) {
 	return f, nil
 }
 
-// Invalidate discards the old identity WITHOUT creating a filename. The
-// single truncate makes future reads UNKNOWN; even if a concurrent sweep
-// unlinks the opened inode, it cannot reappear in the directory. A reader
-// that sampled the old identity first can only be a successor supervisor,
-// whose predecessor's closed lifeline will refuse Start after this step.
+// Invalidate discards the old identity without creating a filename. A
+// truncated or absent record is UNKNOWN. A successor sweep that sampled the
+// previous identity first relies on the predecessor's closed lifeline to bar
+// Start after this step (subject to crash-time descriptor close ordering).
 func (k Key) Invalidate(dir string) error {
-	if err := PrivateDir(dir); err != nil {
-		return err
+	return k.invalidate(dir, (*os.File).Truncate)
+}
+
+func (k Key) invalidate(dir string, truncate func(*os.File, int64) error) error {
+	if !k.Valid() {
+		return errors.New("invalid launch record key")
 	}
-	f, err := openRecord(k.Path(dir), unix.O_WRONLY)
+	// Pin the private directory for both operations. Removal must never
+	// follow a replacement symlink or remove a directory at the record name.
+	dirFD, err := unix.Open(filepath.Clean(dir), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Truncate(0), f.Close())
+	defer unix.Close(dirFD)
+	var st unix.Stat_t
+	if err := unix.Fstat(dirFD, &st); err != nil {
+		return err
+	}
+	if st.Mode&0777 != 0700 {
+		return errors.New("launch record directory is not private")
+	}
+
+	name := k.LaunchID + ".json"
+	f, err := openRecord(dirFD, name, unix.O_WRONLY)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err == nil {
+		err = truncate(f, 0)
+		_ = f.Close()
+		if err == nil {
+			return nil
+		}
+	}
+	if unlinkErr := unix.Unlinkat(dirFD, name, 0); unlinkErr != nil && !errors.Is(unlinkErr, os.ErrNotExist) {
+		return errors.Join(err, &os.PathError{Op: "unlinkat", Path: k.Path(dir), Err: unlinkErr})
+	}
+	return nil
 }
 
 func Read(path string) (Record, error) {
-	f, err := openRecord(path, unix.O_RDONLY)
+	f, err := openRecord(unix.AT_FDCWD, path, unix.O_RDONLY)
 	if err != nil {
 		return Record{}, err
 	}
@@ -130,7 +159,7 @@ func Read(path string) (Record, error) {
 		return Record{}, err
 	}
 	var r Record
-	if len(b) <= maxRecord && json.Unmarshal(b, &r) == nil && r.Key.Valid() &&
+	if len(b) <= maxRecord && json.Unmarshal(b, &r) == nil && r.Valid() &&
 		filepath.Base(path) == r.LaunchID+".json" && r.PID > 1 && r.PID <= 1<<31-1 && r.Start > 0 && ValidID(r.BootID) &&
 		(r.SessionID == "" || ValidID(r.SessionID)) {
 		// Only the writer's unambiguous representation qualifies (e.g. no
