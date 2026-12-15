@@ -24,6 +24,7 @@ func TestCompactionClaudeFaultLateInitFirstStdinLostAdoption(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "one quiet replacement hand-over")
 	files := t.TempDir()
 	adopt, witness := filepath.Join(files, "adopt"), filepath.Join(files, "witness")
 	f := newManagedCutFixture(t, ctx, up, "C313_LATE_ADOPT="+adopt, "C313_WITNESS_BLOCK="+witness)
@@ -90,6 +91,7 @@ func TestCompactionClaudeFaultKillWitnessUnknownThenProof(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "retain this witnessed cut after UNKNOWN")
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
@@ -170,6 +172,7 @@ func TestCompactionClaudeFaultNonAdoptableInitDeadline(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 55*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "init is not adoptable")
 	marker := filepath.Join(t.TempDir(), "nonadoptable")
 	f := newManagedCutFixture(t, ctx, up, "C313_DENY_ADOPTION="+marker)
 	f.stopExecutor()
@@ -186,8 +189,15 @@ func TestCompactionClaudeFaultNonAdoptableInitDeadline(t *testing.T) {
 	var reason string
 	ck.NoError(f.pool.QueryRow(ctx, `SELECT error FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&reason))
 	ck.StrContains(reason, "not durably witnessed")
-	_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
-	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	// Failed is committed before the driver releases its lifecycle claim.
+	cutEventually(t, ctx, "resume after the failed cut releases its claim", func() bool {
+		_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+		if err != nil && strings.Contains(err.Error(), "lifecycle operation already in progress") {
+			return false
+		}
+		ck.NoError(err, "%s", f.d.stderr.tail(6000))
+		return true
+	}, f.d.stderr)
 	f.awaitIdle(id)
 	f.send(id, "hold released")
 	up.expectRequest(t, 1)
@@ -204,6 +214,7 @@ func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 			defer cancel()
 			up := newCaptureUpstream(t)
+			up.compactReply(0, "boot reconciles the durable cut")
 			files := t.TempDir()
 			block := filepath.Join(files, "block")
 			mark := filepath.Join(files, "fault")
@@ -217,6 +228,7 @@ func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 			first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
 			f.send(id, "old context")
 			up.expectRequest(t, 0)
+			f.awaitCapturedPrompt(id, "old context")
 			f.awaitIdle(id)
 			const text = "boot reconciles the durable cut"
 			f.compact(first.Pid, text)
@@ -333,6 +345,7 @@ func TestCompactionClaudeFaultKillAfterConsume(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "complete before Kill takes claim")
 	barrier := filepath.Join(t.TempDir(), "consumed")
 	f := newManagedCutFixture(t, ctx, up, "C314_CONSUMED_KILL="+barrier)
 	id := f.spawn("pins across settled Kill")

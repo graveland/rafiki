@@ -35,6 +35,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -61,10 +62,11 @@ import (
 type captureUpstream struct {
 	srv *httptest.Server
 
-	mu          sync.Mutex
-	bodies      [][]byte
-	gates       map[int]chan struct{}
-	finishGates map[int]chan struct{}
+	mu             sync.Mutex
+	bodies         [][]byte
+	gates          map[int]chan struct{}
+	finishGates    map[int]chan struct{}
+	compactReplies map[int]string
 	// arrived receives the index of each request as it reaches the handler, so
 	// a test waits on the REQUEST, never on a clock.
 	arrived chan int
@@ -74,6 +76,7 @@ func newCaptureUpstream(t *testing.T) *captureUpstream {
 	t.Helper()
 	u := &captureUpstream{
 		gates: map[int]chan struct{}{}, finishGates: map[int]chan struct{}{}, arrived: make(chan int, 16),
+		compactReplies: make(map[int]string),
 	}
 	u.srv = httptest.NewServer(http.HandlerFunc(u.serve))
 	t.Cleanup(u.srv.Close)
@@ -122,6 +125,12 @@ func (u *captureUpstream) expectRequest(t *testing.T, n int) {
 	}
 }
 
+func (u *captureUpstream) compactReply(n int, handover string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.compactReplies[n] = handover
+}
+
 func (u *captureUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/v1/messages" || r.Method != http.MethodPost {
 		http.NotFound(w, r)
@@ -140,7 +149,7 @@ func (u *captureUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	u.mu.Lock()
 	n := len(u.bodies)
 	u.bodies = append(u.bodies, raw)
-	gate, finish := u.gates[n], u.finishGates[n]
+	gate, finish, compact := u.gates[n], u.finishGates[n], u.compactReplies[n]
 	u.mu.Unlock()
 	u.arrived <- n
 	if gate != nil {
@@ -154,12 +163,22 @@ func (u *captureUpstream) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.WriteHeader(http.StatusOK)
 	const blockStop = "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+	block := `{"type":"text","text":""}`
+	delta := `{"type":"text_delta","text":"ok"}`
+	stop := "end_turn"
+	if compact != "" {
+		block = fmt.Sprintf(`{"type":"tool_use","name":"mcp__rafiki__compact","id":"toolu_compact_%d","input":{}}`, n)
+		args, _ := json.Marshal(map[string]string{"handover": compact})
+		delta = fmt.Sprintf(`{"type":"input_json_delta","partial_json":%q}`, args)
+		stop = "tool_use"
+	}
+
 	for _, ev := range []string{
 		`event: message_start` + "\n" + `data: {"type":"message_start","message":{"id":"msg_capture_` + fmt.Sprint(n) + `","type":"message","role":"assistant","model":"claude-haiku-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n",
-		`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n",
-		`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}` + "\n\n",
+		`event: content_block_start` + "\n" + `data: {"type":"content_block_start","index":0,"content_block":` + block + `}` + "\n\n",
+		`event: content_block_delta` + "\n" + `data: {"type":"content_block_delta","index":0,"delta":` + delta + `}` + "\n\n",
 		blockStop,
-		`event: message_delta` + "\n" + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}` + "\n\n",
+		`event: message_delta` + "\n" + `data: {"type":"message_delta","delta":{"stop_reason":"` + stop + `","stop_sequence":null},"usage":{"output_tokens":2}}` + "\n\n",
 		`event: message_stop` + "\n" + `data: {"type":"message_stop"}` + "\n\n",
 	} {
 		_, _ = w.Write([]byte(ev))

@@ -25,7 +25,8 @@ const claudeAdoptionAttempt = 3 * time.Second
 const claudeMetadataWait = 2*claudeAdoptionAttempt + time.Second
 
 type claudeCompactionRun struct {
-	strictCapture bool // explicit fresh Resume: previous session may survive
+	invocation    [32]byte // only populated by a live self-compaction admission
+	strictCapture bool     // explicit fresh Resume: previous session may survive
 
 	// Owned by the lifecycle claim; retiring and cancel are also read by
 	// the exit handler and operator Kill, respectively, under compactMu.
@@ -48,7 +49,7 @@ type claudeCompactionRun struct {
 // stop. A timed-out reservation leaves the generation, conversation and
 // process untouched. The head to cut is the post-drain head, not the tag's
 // admission head: the initiating turn can append after Admit.
-func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op, snap childstore.Snapshot, run *claudeCompactionRun, timeout time.Duration) error {
+func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op, snap childstore.Snapshot, run *claudeCompactionRun, timeout time.Duration, requireInvocation bool) error {
 	if run.cut != nil {
 		return nil
 	}
@@ -77,6 +78,11 @@ func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op
 			c.reopenCaptureIntake(cut)
 		}
 	}()
+	if requireInvocation {
+		if err := c.captureFlights.consumeCompactCall(cut, run.invocation); err != nil {
+			return err
+		}
+	}
 	state, err := c.convs.Open(cid).State(ctx)
 	if err != nil {
 		return err
@@ -207,7 +213,7 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 		}
 		cr.cut, err = c.rotatePendingCaptureCut(ctx, prior, snap.SessionID, cr.spec)
 	} else {
-		err = c.drainClaudeCompaction(ctx, recovered, snap, cr, claudeCompactionDrain)
+		err = c.drainClaudeCompaction(ctx, recovered, snap, cr, claudeCompactionDrain, false)
 	}
 	if err != nil {
 		return err
@@ -311,8 +317,8 @@ func (c *Controller) driveClaudeCompaction(parent context.Context, op compactops
 		op = next
 	}
 	if op.Phase == compactops.PhaseDraining {
-		if err := c.drainClaudeCompaction(ctx, op, snap, cr, claudeCompactionDrain); err != nil {
-			c.failClaudeCompaction(op, run, "Claude capture did not drain; retry compact after requests settle")
+		if err := c.drainClaudeCompaction(ctx, op, snap, cr, claudeCompactionDrain, true); err != nil {
+			c.failClaudePreStop(op, run, err, "Claude capture did not drain; retry compact after requests settle")
 			return
 		}
 		next, err := c.compactions.Advance(ctx, op.ID, c.daemonID, op.Phase, compactops.PhaseRelaunching, compactops.Fields{})
@@ -336,8 +342,8 @@ func (c *Controller) driveClaudeCompaction(parent context.Context, op compactops
 				return
 			}
 		} else {
-			if err := c.drainClaudeCompaction(ctx, op, snap, cr, claudeCompactionDrain); err != nil {
-				c.failClaudeCompaction(op, run, "cannot establish retiring Claude capture cut")
+			if err := c.drainClaudeCompaction(ctx, op, snap, cr, claudeCompactionDrain, true); err != nil {
+				c.failClaudePreStop(op, run, err, "cannot establish retiring Claude capture cut")
 				return
 			}
 			c.compactMu.Lock()
@@ -600,6 +606,7 @@ func (c *Controller) publishClaudeCompactionFailure(op compactops.Op, run *compa
 		_, _ = c.inboxStore.Reject(writeCtx, []string{op.ID}, reason)
 	}
 	c.releaseCompaction(op.ChildID)
+	c.publishCompactInvocationRefusal(op.ChildID, reason)
 }
 
 func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op compactops.Op, run *compactionRun) {

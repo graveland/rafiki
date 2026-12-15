@@ -61,6 +61,7 @@ func (c *Controller) CaptureReported(r server.CaptureReport) {
 		return
 	}
 	defer unlock()
+	c.captureFlights.recordCompactCalls(r)
 	if flight.pendingHandover() && r.ReleaseOnly {
 		return
 	}

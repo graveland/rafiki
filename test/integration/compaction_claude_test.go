@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -183,6 +184,8 @@ func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 	dsn := requireExecutorDB(t)
 	daemonID := nextDaemonID()
 	up := newCaptureUpstream(t)
+	up.compactReply(1, "continue from here")
+	up.compactReply(4, "cancel this drain")
 	firstGate := up.gate(1)
 	secondGate := up.gate(2)
 	thirdGate := up.gate(4)
@@ -369,6 +372,7 @@ func managedUnknownResume(t *testing.T, witnessed, restart bool) {
 	ctx, cancel := context.WithTimeout(t.Context(), 115*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "carry only this hand-over")
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
@@ -516,6 +520,7 @@ func managedUnknownResume(t *testing.T, witnessed, restart bool) {
 }
 
 func (f *managedCutFixture) committedCut(up *captureUpstream) (id string, next fakeEvent) {
+	up.compactReply(0, "handover before clear")
 	f.t.Helper()
 	id = f.spawn("managed cut with real exact stop")
 	first := waitFakeEvent(f.t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
@@ -569,6 +574,7 @@ func TestCompactionClaudeManagedKillAfterAdoptionRestoresRetired(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "must not persist on cancellation")
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
@@ -626,6 +632,7 @@ func managedRetiringExitOnLaunchRefusal(t *testing.T, mode string) {
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "terminates because the intent is refused")
 	var revokes atomic.Int64
 	vaultStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/v1/auth/token/revoke-self" && r.Header.Get("X-Vault-Token") == "fixture-token" {
@@ -744,6 +751,7 @@ func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "hand-over read after exact intent crash")
 	cache := t.TempDir()
 	dir := filepath.Join(cache, "rafiki")
 	ck.NoError(os.MkdirAll(dir, 0700))
@@ -811,6 +819,7 @@ func TestCompactionClaudeManagedAdoptsEarlyInit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "deliver once after adopting early init")
 	f := newManagedCutFixture(t, ctx, up)
 	f.stopExecutor()
 	f.executorEnv = append(f.executorEnv, "FAKE_CLAUDE_EARLY_INIT=1")
@@ -867,6 +876,7 @@ func TestCompactionClaudeFaultKillCrossesLaunch(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "must not reach the model")
 	mark := filepath.Join(t.TempDir(), "launch-reply-held")
 	f := newManagedCutFixture(t, ctx, up, "C31_TEST_LAUNCH_BARRIER="+mark)
 	id := f.spawn("candidate is cancelled before its first call")
@@ -902,6 +912,7 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "handover after lost launch reply")
 	mark := filepath.Join(t.TempDir(), "launch-reply-held")
 	f := newManagedCutFixture(t, ctx, up, "C31_TEST_LAUNCH_BARRIER="+mark)
 	id := f.spawn("same pins across lost launch")
@@ -979,6 +990,7 @@ func TestCompactionClaudeManagedOwnerLostDuringDrain(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "must not be handed over by the old owner")
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
@@ -1021,6 +1033,7 @@ func TestCompactionClaudeManagedKillAfterWitnessKeepsReplacement(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "witness wins over rollback")
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
@@ -1096,6 +1109,7 @@ func TestCompactionClaudeFaultLostAdoptionAckDoesNotBlockSibling(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "hand-over survives lost adoption acknowledgment")
 	mark := filepath.Join(t.TempDir(), "adoption")
 	f := newManagedCutFixture(t, ctx, up, "C31_TEST_ADOPTION="+mark)
 	f.stopExecutor()
@@ -1187,6 +1201,7 @@ func TestCompactionClaudeFaultWitnessedResumeWarnsOnLaunchFailure(t *testing.T) 
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	up := newCaptureUpstream(t)
+	up.compactReply(0, "durably witness before stopping exact replacement")
 	refuse := filepath.Join(t.TempDir(), "refuse-witness-resume")
 	f := newManagedCutFixture(t, ctx, up, "C31_TEST_REFUSE_WITNESS_RESUME="+refuse)
 	id := f.spawn("ordinary Resume pins")
@@ -1216,4 +1231,58 @@ func TestCompactionClaudeFaultWitnessedResumeWarnsOnLaunchFailure(t *testing.T) 
 	}, f.d.stderr)
 	next := waitFakeEvent(t, f.events, "Resume with witnessed UUID", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != replacement.Pid })
 	ck.Eq(witnessed, argvValue(next.Argv, "--resume"))
+}
+
+func TestCompactionClaudeManagedRefusesTaskSubagent(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	const handover = "subagent handover must not replace parent's context"
+	up.compactReply(1, handover)
+	f := newManagedCutFixture(t, ctx, up)
+	id := f.spawn("parent pin")
+	initial := waitFakeEvent(t, f.events, "parent launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "main thread seed")
+	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, "main thread seed")
+	init := waitFakeEvent(t, f.events, "parent init", func(e fakeEvent) bool { return e.Event == "init" })
+	key, err := os.ReadFile(filepath.Join(f.events, fmt.Sprintf("mcp-%d", initial.Pid)))
+	ck.NoError(err)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.d.proxyURL+"/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":64,"stream":true,"system":[{"type":"text","text":"x-anthropic-billing-header: cc_version=2.1.316; cc_is_subagent=true;"}],"messages":[{"role":"user","content":"Task branch"}],"tools":[{"name":"mcp__rafiki__compact","input_schema":{"type":"object"}}]}`))
+	ck.NoError(err)
+	req.Header.Set("Authorization", "Bearer "+string(key))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Rafiki-Session", id)
+	req.Header.Set("X-Claude-Code-Session-Id", init.Text)
+	resp, err := http.DefaultClient.Do(req)
+	ck.NoError(err)
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	ck.NoError(err)
+	ck.Eq(http.StatusOK, resp.StatusCode, "%s", body)
+	ck.StrContains(string(body), "mcp__rafiki__compact")
+	up.expectRequest(t, 1)
+	cutEventually(t, ctx, "Task branch tool response committed", func() bool {
+		var committed bool
+		return f.pool.QueryRow(ctx, `SELECT EXISTS (
+			SELECT 1 FROM conversations.conversation c JOIN conversations.conversation_turn t ON t.conversation_id=c.id
+			JOIN conversations.conversation_message m ON m.conversation_id=c.id AND m.ordinal=t.response_ordinal
+			WHERE starts_with(c.external_ref, $1 || ':') AND t.status='complete' AND t.thread_id IS NOT NULL
+			AND strpos(m.content::text,'mcp__rafiki__compact')>0)`, id).Scan(&committed) == nil && committed
+	}, f.d.stderr)
+	f.compact(initial.Pid, handover)
+	var phase, reason string
+	cutEventually(t, ctx, "compaction reaches a terminal phase", func() bool {
+		return f.pool.QueryRow(ctx, `SELECT phase,coalesce(error,'') FROM conversations.child_compaction WHERE child_id=$1`, id).Scan(&phase, &reason) == nil && (phase == "failed" || phase == "done" || phase == "relaunching")
+	}, f.d.stderr)
+	ck.Eq("failed", phase)
+	ck.Eq("compact acts on the main conversation; a Task subagent cannot call it", reason)
+	ck.NoError(syscall.Kill(initial.Pid, 0), "the exact original runner is still live")
+	for _, event := range fakeEvents(t, f.events) {
+		ck.False(event.Event == "launch" && event.Pid != initial.Pid)
+	}
+	f.send(id, "same session continues after refusal")
+	up.expectRequest(t, 2)
+	f.awaitCapturedPrompt(id, "same session continues after refusal")
 }

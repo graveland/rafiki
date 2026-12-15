@@ -21,6 +21,8 @@ type CaptureReport struct {
 	ThreadID          string // routed thread; "" is the main thread
 	Generation        uint64 // zero when the sink does not reserve
 	ClaudeSession     string
+	CompactCalls      [][32]byte // exact completed Claude compact tool arguments
+	CompactSubagent   bool
 	Attachment        *capture.RequestAttachment
 	WitnessErr        error // attachment read failed; does not invalidate persistence or gate release
 	ConversationID    string
@@ -132,7 +134,7 @@ func (p *MessagesProxy) reportCapture(r *http.Request, cr captureRef, req *anthr
 	}
 	report := CaptureReport{
 		Session: cr.session, ThreadID: cr.threadID, ConversationID: cr.convID, Generation: cr.generation,
-		ClaudeSession: cr.claudeSession, TurnID: cr.turnID, Rows: rows, Err: errText, TurnErr: cr.outcome.turnFailure, ReleaseOnly: releaseOnly,
+		ClaudeSession: cr.claudeSession, CompactCalls: cr.outcome.compactCalls, CompactSubagent: cr.isSubagent || cr.threadID != "", TurnID: cr.turnID, Rows: rows, Err: errText, TurnErr: cr.outcome.turnFailure, ReleaseOnly: releaseOnly,
 	}
 	if errText == "" && report.TurnErr == "" {
 		report.ResponseMessageID = cr.outcome.responseMessageID

@@ -353,7 +353,7 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 	c.startCompactionHold(id, op.ID, runner)
 	if snap.Kind == protocol.KindClaude {
 		c.compactMu.Lock()
-		c.compactRuns[id].claude = &claudeCompactionRun{pins: pinLaunch, pinsPrepared: true}
+		c.compactRuns[id].claude = &claudeCompactionRun{pins: pinLaunch, pinsPrepared: true, invocation: compactops.Invocation(handover, file, memory)}
 		c.compactMu.Unlock()
 	}
 	if err := c.ensureCompactionTag(rctx, op, cid); err != nil {

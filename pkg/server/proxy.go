@@ -25,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
 	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/claudethread"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/errclass"
 	"go.graveland.dev/rafiki/pkg/prefixpart"
@@ -895,8 +896,9 @@ type captureRef struct {
 	on             bool
 	session        string // X-Rafiki-Session the thread was routed on; the family RecordThread scopes its lookup to
 	prevMessageID  string // diagnostics.previous_message_id, parsed once in beginCapture
-	isSubagent     bool   // cc_is_subagent, parsed once in beginCapture (absent billing header means false)
-	hasBilling     bool   // a billing header was present (gates the claude thread debug log)
+	authenticated  bool
+	isSubagent     bool // cc_is_subagent, parsed once in beginCapture (absent billing header means false)
+	hasBilling     bool // a billing header was present (gates the claude thread debug log)
 	billing        claudethread.Billing
 	req            *anthropicreq.Request // the request as sent upstream, decoded ONCE (see beginCapture); nil when capture is off
 	prefixHash     string
@@ -922,6 +924,7 @@ type captureOutcome struct {
 	turnFailure       string
 	responseMessageID string
 	complete          bool
+	compactCalls      [][32]byte
 }
 
 // parseRequest decodes a /v1/messages body ONCE for the whole request. A body
@@ -990,6 +993,7 @@ func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Best-effort capture setup (never blocks the proxy on failure).
 	cr := p.beginCapture(r, req, model, prefixpart.Key, permit)
 	cr.generation, cr.claudeSession, cr.replacement = permit.Generation, in.ClaudeSession, permit.Replacement
+	cr.authenticated = in.Authenticated
 	cr.handover = permit.Handover
 	defer p.reportCapture(r, cr, req)
 	if cr.refused != "" {
@@ -1613,6 +1617,9 @@ func (p *MessagesProxy) streamAndCapture(w http.ResponseWriter, r *http.Request,
 	}
 	cr.outcome.responseMessageID = ownMsg
 	cr.outcome.complete = true
+	if cr.authenticated && cr.generation != 0 && cr.claudeSession != "" && stop == "tool_use" && cr.outcome.turnFailure == "" {
+		cr.outcome.compactCalls = compactInvocations(canonical)
+	}
 }
 
 // failTurn resolves a begun capture turn as errored (best-effort) so a handled
@@ -2355,4 +2362,28 @@ func (p *MessagesProxy) forwardPassthrough(w http.ResponseWriter, r *http.Reques
 		RespBody:    raw,
 		LatencyMS:   int(time.Since(start).Milliseconds()),
 	})
+}
+
+// Parse only the tool-use blocks of the exact committed response, never the
+// overlapping read-back rows used for event projection.
+func compactInvocations(canonical []byte) [][32]byte {
+	var response struct {
+		Content []struct {
+			Type  string          `json:"type"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(canonical, &response) != nil {
+		return nil
+	}
+	var found [][32]byte
+	for _, b := range response.Content {
+		if b.Type == "tool_use" && b.Name == compactops.ClaudeToolName {
+			if invocation, ok := compactops.ParseInvocation(b.Input); ok {
+				found = append(found, invocation)
+			}
+		}
+	}
+	return found
 }

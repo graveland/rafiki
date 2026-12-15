@@ -3885,8 +3885,13 @@ The status pair also brackets a failed attempt; it is not a commit receipt. A
 phase conflict rolls back the append and emits neither an error nor a boundary.
 
 A Daraja-hosted Claude child with an established capture session can use
-`compact`. Local Claude processes and native Claude Code Task subagents cannot.
-The daemon drains the old session before requesting exact stop proof, then starts
+`compact`. Local Claude processes cannot. The acceptance reply queues the
+operation; it does not authorize a stop. After capture drains, the daemon
+requires a unique, unused tool request in the current capture generation and
+session with the same arguments. If that request came from a Task subagent, or
+if there is no unique match, the operation fails asynchronously and the parent
+keeps running. After validating a main-thread request the daemon requests exact
+stop proof, then starts
 a fresh session with the pins and delivers the hand-over first. In recovery,
 `done` records a durable hand-over witness, not the retirement of its inbox row.
 A dropped reserved row is neither an acknowledgement nor stop evidence. The

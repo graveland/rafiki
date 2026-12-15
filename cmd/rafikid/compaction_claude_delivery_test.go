@@ -100,7 +100,7 @@ func TestCompactionClaudeDrainTimeoutKeepsOldConversationUsable(t *testing.T) {
 	defer permit.Done()
 	run := &claudeCompactionRun{}
 	op := compactops.Op{ID: "cop_" + uuid.NewString(), ChildID: childID, HandoverSource: "text", Handover: "handover"}
-	err = c.drainClaudeCompaction(t.Context(), op, snap, run, time.Millisecond)
+	err = c.drainClaudeCompaction(t.Context(), op, snap, run, time.Millisecond, false)
 	ck.True(errors.Is(err, context.DeadlineExceeded))
 	ck.True(run.cut == nil)
 	old, err := c.convs.Open(cid).State(t.Context())
