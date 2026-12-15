@@ -475,6 +475,15 @@ func TestCompactionClaudeKillSurvivesRestart(t *testing.T) {
 }
 
 func TestCompactionClaudePermanentUnknownFreshResumeAfterExpiredUnwitnessedCut(t *testing.T) {
+	testCompactionClaudeFreshResumeAfterExpiredCut(t, false)
+}
+
+func TestCompactionClaudeRecoveryBudgetHaltSuspendsDeliveryWindow(t *testing.T) {
+	testCompactionClaudeFreshResumeAfterExpiredCut(t, true)
+}
+
+func testCompactionClaudeFreshResumeAfterExpiredCut(t *testing.T, halt bool) {
+	t.Helper()
 	a := assert.NewAborting(t)
 	f, id, op := seedCloseRecovery(t)
 	c := f.ctrl
@@ -534,6 +543,14 @@ while read -r line; do printf '%s\n' "$line" > input.tmp && mv input.tmp input; 
 	a.NoError(err)
 	a.Eq(int32(1), admin.launches.Load())
 	a.Eq(int32(0), admin.reaps.Load())
+	if halt {
+		c.breaches.mark(id)
+		clk.Advance(time.Second)
+		a.False(hostedFileExists(filepath.Join(dir, "input")), "a halted child must not receive the hand-over")
+		clk.Advance(compactionWindow + time.Second)
+		c.breaches.clear(id)
+		clk.Advance(5 * time.Second)
+	}
 	clk.Advance(time.Second)
 	after, err := c.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)

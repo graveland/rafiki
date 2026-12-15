@@ -774,7 +774,10 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 		return
 	}
 	if _, halted := c.budgetHalted(id); halted {
-		c.scheduleCompaction(id, op.ID, time.Second)
+		if renewed := c.now().Add(compactionWindow); renewed.After(run.deadline) {
+			run.deadline = renewed
+		}
+		c.scheduleCompaction(id, op.ID, 5*time.Second)
 		return
 	}
 	if !c.now().Before(run.deadline) {

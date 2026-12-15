@@ -3914,7 +3914,8 @@ after exact stop proof for the replacement; it consumes the same row and clears
 the association together. An unconfirmed stop cannot authorize an ordinary
 resume of that session. When an explicit fresh Resume takes over recovery,
 it starts a new hand-over delivery window even if it reuses the unwitnessed
-operation. Background reconciliation does not renew the window.
+operation. Background reconciliation does not renew the window except while
+delivery is paused by a budget halt.
 
 After live `compact` admission, fundi ends the turn but parks already-queued
 input (including steers and slash commands) without acknowledging it. The daemon
