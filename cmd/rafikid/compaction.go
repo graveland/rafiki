@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/child"
@@ -53,12 +54,15 @@ type compactionRun struct {
 	// stamp is immutable (including across Finalize transaction retries).
 	stamp time.Time
 	// installed is written by the runtime's synchronous native boundary event.
-	installed     bool   // guarded by compactMu
-	completed     int    // framed compaction_end count, guarded by compactMu
-	killRequested bool   // guarded by compactMu; an operator stop beats reattach
-	leaseLost     bool   // guarded by compactMu; never reconcile on behalf of the new lease holder
-	dispatched    int    // completed count at the last accepted write, plus one
-	handoverRow   string // sole Claude delivery, guarded by compactMu
+	installed       bool               // guarded by compactMu
+	completed       int                // framed compaction_end count, guarded by compactMu
+	killRequested   bool               // guarded by compactMu; an operator stop beats reattach
+	attemptCancel   context.CancelFunc // guarded by compactMu; cancel the whole recovery driver attempt
+	closeWaiting    bool               // guarded by compactMu; pause Claude recovery while Close takes the claim
+	stopUnconfirmed bool               // guarded by compactMu; an exited Kill could not prove remote stop
+	leaseLost       bool               // guarded by compactMu; never reconcile on behalf of the new lease holder
+	dispatched      int                // completed count at the last accepted write, plus one
+	handoverRow     string             // sole Claude delivery, guarded by compactMu
 }
 
 func (c *Controller) holdCompaction(id, opID string) {
@@ -117,6 +121,11 @@ func (c *Controller) compactionExemptRow(childID, rowID string) bool {
 }
 
 func (c *Controller) releaseCompaction(id string) []inbox.Inbound {
+	return c.retireCompaction(id, false)
+}
+
+// closedByUs is authority from the committed, ownership-fenced Close SQL.
+func (c *Controller) retireCompaction(id string, closedByUs bool) []inbox.Inbound {
 	c.compactMu.Lock()
 	orphans := c.compactOrphans[id]
 	op, held := c.compactHold[id]
@@ -136,7 +145,11 @@ func (c *Controller) releaseCompaction(id string) []inbox.Inbound {
 	}
 	if teardown != nil {
 		snap, _ := c.st.Get(id)
-		c.finishDeferredClaudeExit(id, bindingOf(snap), teardown)
+		if closedByUs {
+			teardown()
+		} else {
+			c.finishDeferredClaudeExit(id, bindingOf(snap), teardown)
+		}
 	}
 	if s, ok := c.st.Get(id); ok && held {
 		c.publishCompactionStatus(id, s.Status)
@@ -406,12 +419,20 @@ func (c *Controller) ensureCompactionTag(ctx context.Context, op compactops.Op, 
 }
 
 func (c *Controller) compactionOwned(ctx context.Context, id string) (bool, error) {
+	owned, closed, err := c.compactionRowState(ctx, id)
+	return owned && !closed, err
+}
+
+func (c *Controller) compactionRowState(ctx context.Context, id string) (owned, closed bool, err error) {
 	if c.pool == nil {
-		return false, errors.New("compact: child ownership unavailable")
+		return false, false, errors.New("compact: child ownership unavailable")
 	}
-	var owned bool
-	err := c.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.child WHERE child_id=$1 AND coalesce(daemon_id,'')=$2 AND closed_at IS NULL)`, id, c.daemonID).Scan(&owned)
-	return owned, err
+	err = c.pool.QueryRow(ctx, `SELECT closed_at IS NOT NULL FROM conversations.child
+ WHERE child_id=$1 AND coalesce(daemon_id,'')=$2`, id, c.daemonID).Scan(&closed)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	return err == nil, closed, err
 }
 
 func (c *Controller) checkCompactionOpen(ctx context.Context, id string, resume bool) error {
@@ -551,23 +572,33 @@ func (c *Controller) scheduleCompaction(id, op string, wait time.Duration) {
 // One scheduler job per op plus the lifecycle claim serialize retry writes,
 // Kill/Close, and replacement of a runner whose commit reply was lost.
 func (c *Controller) driveCompaction(id, opID string) {
-	if current, held := c.compactionHeld(id); !held || current != opID || c.stopping.Load() {
+	if c.stopping.Load() {
 		return
 	}
 	if !c.spawnClaims.tryClaimStopped(id) {
-		c.scheduleCompaction(id, opID, time.Second)
+		if current, held := c.compactionHeld(id); held && current == opID {
+			c.scheduleCompaction(id, opID, time.Second)
+		}
 		return
 	}
 	defer c.spawnClaims.release(id)
-	ctx, cancel := context.WithTimeout(c.baseCtx, 10*time.Second)
+	attemptCtx, stopAttempt := context.WithCancel(c.baseCtx)
+	defer stopAttempt()
+	ctx, cancel := context.WithTimeout(attemptCtx, 10*time.Second)
 	defer cancel()
 	c.compactMu.Lock()
 	run := c.compactRuns[id]
-	current := c.compactHold[id]
-	c.compactMu.Unlock()
-	if run == nil || current != opID {
+	if run == nil || c.compactHold[id] != opID || run.closeWaiting || run.stopUnconfirmed {
+		c.compactMu.Unlock()
 		return
 	}
+	run.attemptCancel = stopAttempt
+	c.compactMu.Unlock()
+	defer func() {
+		c.compactMu.Lock()
+		run.attemptCancel = nil
+		c.compactMu.Unlock()
+	}()
 	c.schedGate.mu.Lock()
 	ready := c.schedGate.open
 	c.schedGate.mu.Unlock()
@@ -576,6 +607,9 @@ func (c *Controller) driveCompaction(id, opID string) {
 		return
 	}
 	op, err := c.compactions.Get(ctx, opID)
+	if attemptCtx.Err() != nil {
+		return
+	}
 	if errors.Is(err, compactops.ErrNotFound) {
 		c.releaseCompaction(id)
 		return
@@ -584,12 +618,21 @@ func (c *Controller) driveCompaction(id, opID string) {
 		c.retryCompaction(id, opID, run)
 		return
 	}
-	owned, err := c.compactionOwned(ctx, id)
+	owned, closed, err := c.compactionRowState(ctx, id)
+	if attemptCtx.Err() != nil {
+		return
+	}
 	if err != nil {
 		c.retryCompaction(id, opID, run)
 		return
 	}
-	if !owned || op.ChildID != id {
+	if owned && closed && claudeCompactionAvailable && op.ChildKind == protocol.KindClaude && op.ChildID == id {
+		// Close may have committed and lost its reply. This is not an
+		// ownership transfer. Leave the hold and deferred tail for Close's
+		// idempotent retry; no further driver attempt is owed.
+		return
+	}
+	if !owned || closed || op.ChildID != id {
 		if claudeCompactionAvailable && op.ChildKind == protocol.KindClaude {
 			// A stale driver has no authority to shut down or finalize an
 			// execution the current owner might have adopted. Locally keep
@@ -639,7 +682,7 @@ func (c *Controller) driveCompaction(id, opID string) {
 		return
 	}
 	if claudeCompactionAvailable && op.ChildKind == protocol.KindClaude {
-		c.driveClaudeCompaction(op, run)
+		c.driveClaudeCompaction(attemptCtx, op, run)
 		return
 	}
 	runner, live := c.cm.Get(id)

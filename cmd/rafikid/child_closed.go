@@ -41,6 +41,63 @@ func (c *Controller) tryClaimClose(childID string) (finalizing, claimed bool) {
 	return false, c.spawnClaims.tryClaimStopped(childID)
 }
 
+// Pause only an exited, owned Claude recovery. No Kill marker: this is a
+// request to unwind an attempt, not to stop a process or reconcile a cut.
+func (c *Controller) pauseClaudeRecoveryForClose(id string) func() {
+	if !claudeCompactionAvailable {
+		return nil
+	}
+	snap, ok := c.st.Get(id)
+	if !ok || snap.Kind != protocol.KindClaude || snap.Status != protocol.StatusExited || !c.ownsChildRow(snap) {
+		return nil
+	}
+	c.compactMu.Lock()
+	run := c.compactRuns[id]
+	if run == nil || run.closeWaiting {
+		c.compactMu.Unlock()
+		return nil
+	}
+	if _, live := c.cm.Get(id); live {
+		c.compactMu.Unlock()
+		return nil
+	}
+	run.closeWaiting = true
+	if run.attemptCancel != nil {
+		run.attemptCancel()
+	}
+	if run.claude != nil && run.claude.cancel != nil {
+		run.claude.cancel()
+	}
+	c.compactMu.Unlock()
+	return func() {
+		c.compactMu.Lock()
+		stillHeld := c.compactRuns[id] == run
+		run.closeWaiting = false
+		op := c.compactHold[id]
+		c.compactMu.Unlock()
+		if stillHeld {
+			c.scheduleCompaction(id, op, 0)
+		}
+	}
+}
+
+func (c *Controller) waitClaimRecoveryClose(id string) (finalizing, claimed bool) {
+	ctx, cancel := context.WithTimeout(c.baseCtx, 75*time.Second)
+	defer cancel()
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if finalizing, claimed = c.tryClaimClose(id); finalizing || claimed {
+			return finalizing, claimed
+		}
+		select {
+		case <-ctx.Done():
+			return false, false
+		case <-tick.C:
+		}
+	}
+}
+
 // checkRelaunchOpen runs under the same claim as Close. A Delete may commit
 // but lose its acknowledgement, leaving an exited snapshot for Close to retry.
 // The durable tombstone must then refuse a replacement before it can launch.
@@ -89,7 +146,9 @@ func (c *Controller) tombstoneChild(childID string) error {
 // callbacks that have yet to enter. Leave capture sealed and the remote launch
 // to the executor's stop/sweep path.
 func (c *Controller) closeClaudeRecovery(id, opID string) error {
-	db, ok := c.children.(*childstoredb.Store)
+	db, ok := c.children.(interface {
+		CloseClaudeRecovery(context.Context, string, string, string) (bool, error)
+	})
 	if !ok {
 		return errors.New("close: Claude compaction recovery store unavailable")
 	}
@@ -99,7 +158,7 @@ func (c *Controller) closeClaudeRecovery(id, opID string) error {
 	if err != nil {
 		return fmt.Errorf("close %s: %w", id, err)
 	}
-	c.releaseCompaction(id)
+	c.retireCompaction(id, true)
 	if unconfirmed {
 		const warning = "remote Claude stop unconfirmed; check the pinned executor"
 		slog.Warn(warning, "childId", id)

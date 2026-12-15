@@ -155,7 +155,7 @@ func TestCompactionClaudeMissingLocalChildFailsAndReleases(t *testing.T) {
 	c := f.ctrl
 	c.holdCompaction(id, op.ID)
 	c.st.Delete(id)
-	c.driveClaudeCompaction(op, c.compactRuns[id])
+	c.driveClaudeCompaction(t.Context(), op, c.compactRuns[id])
 	got, err := c.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)
 	a.Eq(compactops.PhaseFailed, got.Phase)

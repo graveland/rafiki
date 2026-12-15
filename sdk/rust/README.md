@@ -1074,3 +1074,12 @@ Sweeps continue past exited rows with unconfirmed stops and return their IDs
 in `stop_unconfirmed_ids`, separate from the children the sweep stopped.
 This includes exited hosted rows owned by another daemon, whose Hosts are
 not contacted. A wrapper exit alone does not confirm the stop.
+
+
+`Close` finalizes an exited child; it does not stop a live process. For an
+exited managed Claude compaction recovery, Close can succeed without a remote
+stop receipt. The daemon retains the unconfirmed-stop diagnostic; there is no
+new field in the Close response. A caller composing Kill then Close should
+continue only on `child_exited` or `exited_stop_unconfirmed`, not on unrelated
+Kill failures. Do not interpret either Close or the latter error as proof of
+remote stop.

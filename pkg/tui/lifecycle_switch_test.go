@@ -325,3 +325,17 @@ func TestSwitchContinuesWithUnconfirmedExitedSourceWarning(t *testing.T) {
 	c.applySwitched(sw)
 	ck.StrContains(c.notice, "stop unconfirmed: c_src")
 }
+
+func TestSwitchDoesNotCloseOnUnrelatedKillFailure(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestCockpit("c_x")
+	client := newSwitchClient()
+	client.killErr = rpcreason.Attach(connect.NewError(connect.CodeInternal, nil), protocol.ErrInternal)
+	c.client = client
+	_, sw := switchMsg(t, c, spawnParams{
+		kind: protocol.KindFundi, model: "openrouter/z-ai/glm-5.3-flash",
+		switchSource: "c_src", forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
+	})
+	ck.Error(sw.err)
+	ck.EqDeep([]string{"getchild:c_src", "spawn", "kill:c_src"}, client.events)
+}

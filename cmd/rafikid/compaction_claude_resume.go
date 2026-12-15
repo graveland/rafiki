@@ -99,6 +99,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	c.compactMu.Lock()
 	cr.cancel = cancel
+	closeWaiting := run.closeWaiting
 	c.compactMu.Unlock()
 	defer func() { cancel(); c.compactMu.Lock(); cr.cancel = nil; c.compactMu.Unlock() }()
 	failed := true
@@ -107,6 +108,9 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 			c.releaseCompaction(id)
 		}
 	}()
+	if closeWaiting {
+		return true, result, compactBusy()
+	}
 	if c.pins != nil {
 		cr.pins, err = c.preparePinLaunch(ctx, id, op.OwnerUserID, true)
 		if err != nil {

@@ -721,3 +721,10 @@ func TestCloseIntermediateReportsUnconfirmedStopAndCloses(t *testing.T) {
 	ck.Len(f.closes, 1)
 	ck.Eq("stop unconfirmed: "+intermediateID, warning)
 }
+
+func TestCloseIntermediateDoesNotCloseOnUnrelatedKillFailure(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := &fakeControl{killErr: rpcreason.Attach(connect.NewError(connect.CodeInternal, nil), protocol.ErrInternal)}
+	ck.Error(closeIntermediate(t.Context(), f, intermediateID, func(s string) { t.Errorf("unexpected warning: %s", s) }))
+	ck.Empty(f.closes)
+}

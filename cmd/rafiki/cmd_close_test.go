@@ -628,3 +628,37 @@ func TestCloseRecursiveReportsUnconfirmedStopAndContinues(t *testing.T) {
 	ck.EqDeep([]string{"c_1"}, stub.closeCalls)
 	ck.StrContains(stderr(), "c_uncertain: stop unconfirmed")
 }
+
+// Invoked only by the enabled-overlay daemon test, on its private UDS. This
+// runs the normal CLI command without building or starting a daemon binary.
+func TestCloseRecoveryMountedRoutePeer(t *testing.T) {
+	sock, id := os.Getenv("RAFIKI_TEST_CLOSE_SOCKET"), os.Getenv("RAFIKI_TEST_CLOSE_CHILD")
+	if sock == "" && id == "" {
+		t.Skip("guarded peer for the daemon recovery fixture")
+	}
+	a := assert.NewAborting(t)
+	a.True(filepath.IsAbs(sock) && filepath.Base(sock) == "close.sock" && strings.HasPrefix(filepath.Base(filepath.Dir(sock)), "rafiki") && strings.HasPrefix(id, "fk_context_"), "expected the private recovery fixture socket and child")
+	info, err := os.Lstat(sock)
+	a.NoError(err)
+	a.True(info.Mode()&os.ModeSocket != 0)
+	isolateProfiles(t)
+	resetProfileCache()
+	a.NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{"scratch": {Name: "scratch", Socket: sock}}}))
+	a.NoError(profile.SavePointer("scratch"))
+	stderr := captureStderr(t)
+	cmd := newCloseCmd()
+	cmd.SetArgs([]string{id})
+	a.NoError(cmd.ExecuteContext(t.Context()))
+	a.StrContains(stderr(), id+": stop unconfirmed")
+}
+
+func TestCloseKillInternalReasonStillAborts(t *testing.T) {
+	a := assert.NewAborting(t)
+	stub := newReviewHarness(t)
+	stub.childStatus = map[string]string{"c_1": "compacting"}
+	stub.killErr = rpcreason.Attach(connect.NewError(connect.CodeInternal, errors.New("DB unavailable")), protocol.ErrInternal)
+	cmd := newCloseCmd()
+	cmd.SetArgs([]string{"c_1"})
+	a.Error(cmd.Execute())
+	a.Empty(stub.closeCalls)
+}

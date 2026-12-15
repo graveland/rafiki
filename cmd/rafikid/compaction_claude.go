@@ -117,7 +117,7 @@ type claudeCutLaunch struct {
 func (c *Controller) drivingClaudeCompaction(id string, run *compactionRun) bool {
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
-	return c.compactRuns[id] == run && !run.killRequested && !run.leaseLost
+	return c.compactRuns[id] == run && !run.killRequested && !run.leaseLost && !run.closeWaiting
 }
 
 func (c *Controller) deferClaudeCompactionExit(id string, ch *child.Child, teardown func()) bool {
@@ -249,11 +249,11 @@ func (c *Controller) prepareClaudeCutPins(ctx context.Context, op compactops.Op,
 	return nil
 }
 
-func (c *Controller) driveClaudeCompaction(op compactops.Op, run *compactionRun) {
+func (c *Controller) driveClaudeCompaction(parent context.Context, op compactops.Op, run *compactionRun) {
 	id := op.ChildID
-	ctx, cancel := context.WithTimeout(c.baseCtx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 60*time.Second)
 	c.compactMu.Lock()
-	if run.killRequested || run.leaseLost {
+	if run.killRequested || run.leaseLost || run.closeWaiting {
 		c.compactMu.Unlock()
 		cancel()
 		return
