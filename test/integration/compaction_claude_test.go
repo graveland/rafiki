@@ -526,6 +526,7 @@ func (f *managedCutFixture) committedCut(up *captureUpstream) (id string, next f
 	first := waitFakeEvent(f.t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "session before the cut")
 	up.expectRequest(f.t, 0)
+	f.awaitCapturedPrompt(id, "session before the cut")
 	f.awaitIdle(id)
 	f.compact(first.Pid, "handover before clear")
 	next = waitFakeEvent(f.t, f.events, "committed replacement launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
@@ -884,6 +885,7 @@ func TestCompactionClaudeFaultKillCrossesLaunch(t *testing.T) {
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "retiring context")
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, "retiring context")
 	f.awaitIdle(id)
 	f.compact(first.Pid, "must not reach the model")
 	var exact []byte
