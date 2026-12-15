@@ -19,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
 )
 
 func TestCompactionClaudeHandoverDurableWitness(t *testing.T) {
@@ -157,3 +158,66 @@ func TestCompactionClaudeFreshResumeFencesUnprovenSession(t *testing.T) {
 	ck.Eq(http.StatusServiceUnavailable, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureOld)))
 	ck.Eq(http.StatusOK, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, fresh)))
 }
+
+// Build a durable hand-over without handing this controller its capture report:
+// the resumed driver knows only the persisted child association and its turn
+// attachment. A disconnected executor is not stop proof and cannot relaunch.
+func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	producer := newCaptureHarness(t).c
+	c.captureStore = capture.NewCaptureStore(f.pool)
+	c.convs = c.captureStore.ConvStore()
+	c.inboxStore = inboxdb.New(f.pool)
+	producer.captureStore = c.captureStore
+	producer.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Status: protocol.StatusIdle})
+	mux, _ := captureMounted(t, producer, c.captureStore, nil, nil)
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), id, "", "retiring request", true, captureOld)))
+	var cid, head string
+	ck.NoError(f.pool.QueryRow(t.Context(), `SELECT id::text,head_id::text FROM conversations.conversation WHERE external_ref=$1`, id).Scan(&cid, &head))
+	cut, err := producer.closeCaptureIntake(t.Context(), id, captureOld, time.Second)
+	ck.NoError(err)
+	text := compactionEnvelope(op, op.Handover)
+	ck.True(producer.bumpCaptureGeneration(cut, captureHandoverSpec{Conversation: cid, PreviousHead: head, Text: text}))
+	ck.NoError(c.captureStore.MarkClearPending(t.Context(), id))
+	ck.True(producer.bindCaptureReplacement(cut, captureNew))
+	op, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{NewSessionID: ptrClaudeSession(captureNew)})
+	ck.NoError(err)
+	ck.NoError(c.ensureClaudeHandoverRow(t.Context(), op, text))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.agent_inbox WHERE id=$1 AND child_id=$2`, op.ID, id)
+	})
+	ck.Eq(http.StatusOK, captureServe(mux, captureHTTPRequest(t.Context(), id, "", text, true, captureNew)))
+	binding := uuid.NewString()
+	ck.NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.Status = protocol.StatusExited
+		s.SessionID = captureNew
+		s.Labels[claudeCutOpLabel] = op.ID
+		s.Labels[claudeCutHeadLabel] = head
+		s.Labels[childstore.DarajaLaunchLabel] = binding
+		s.Labels["rafiki/executor"] = "unavailable-executor"
+	}))
+	snap, _ := c.st.Get(id)
+	tag, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$1,session_id=$2,status='exited' WHERE child_id=$3 AND daemon_id=$4`, snap.Labels, captureNew, id, c.daemonID)
+	ck.NoError(err)
+	ck.Eq(int64(1), tag.RowsAffected())
+	c.holdCompaction(id, op.ID)
+	run := c.compactRuns[id]
+	run.deadline = c.now().Add(-time.Second)
+	run.claude = &claudeCompactionRun{}
+	c.finishOrDeliverClaudeCompaction(t.Context(), op, run)
+	done, err := c.compactions.Get(t.Context(), op.ID)
+	ck.NoError(err)
+	ck.Eq(compactops.PhaseDone, done.Phase)
+	ck.NotEq("", done.BoundaryNodeID)
+	_, live := c.cm.Get(id)
+	ck.False(live)
+	_, held := c.compactionHeld(id)
+	ck.False(held)
+	var state string
+	ck.NoError(f.pool.QueryRow(t.Context(), `SELECT state FROM conversations.agent_inbox WHERE id=$1`, op.ID).Scan(&state))
+	ck.Eq("consumed", state)
+}
+
+func ptrClaudeSession(s string) *string { return &s }
