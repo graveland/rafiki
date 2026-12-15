@@ -773,3 +773,24 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	ck.StrContains(up.body(1), "handover after lost launch reply")
 	f.awaitPhase(id, "done")
 }
+
+func TestCompactionClaudeFaultLostStopReply(t *testing.T) {
+	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+		t.Skip("requires the exact Shutdown return fault overlay")
+	}
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	mark := filepath.Join(t.TempDir(), "shutdown-reply-dropped")
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_STOP_BARRIER="+mark)
+	id, fresh := f.committedCut(up)
+	proof, err := os.ReadFile(mark)
+	ck.NoError(err, "a real successful Shutdown reply must have been dropped")
+	ck.NotEq("", string(proof))
+	var binding string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT labels->>'rafiki/daraja-notice-launch' FROM conversations.child WHERE child_id=$1`, id).Scan(&binding))
+	ck.NotEq(string(proof), binding)
+	ck.False(slices.Contains(fresh.Argv, "--resume"))
+	ck.StrContains(up.body(1), "handover before clear")
+}
