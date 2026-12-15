@@ -254,7 +254,27 @@ func (c *Controller) rotatePendingCaptureCut(ctx context.Context, previous *capt
 	return cut, nil
 }
 
-// bindCaptureReplacement, but cannot reserve or run capture setup yet.
+// setPendingCaptureHead updates the cut predecessor while the exact cut
+// is still closed and waiting for its new launch. Operator Resume can only
+// read the final predecessor after draining the unconfirmed session.
+func (c *Controller) setPendingCaptureHead(cut *captureCut, head string) bool {
+	if cut == nil || head == "" {
+		return false
+	}
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(cut.child)
+	if s.cut != cut || s.closing != cut || s.metadata == nil || s.count != 0 || s.finished || s.aborting {
+		return false
+	}
+	s.handover.PreviousHead = head
+	f.save(cut.child, s)
+	return true
+}
+
+// bumpCaptureGeneration makes an exact replacement eligible to wait on its
+// authenticated init, without admitting any capture until it is bound.
 func (c *Controller) bumpCaptureGeneration(cut *captureCut, spec captureHandoverSpec) bool {
 	f := &c.captureFlights
 	defer f.live.lock(cut.child)()

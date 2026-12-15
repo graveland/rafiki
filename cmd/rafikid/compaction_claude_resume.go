@@ -70,10 +70,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if err != nil || cid == "" {
 		return true, result, errors.New("cannot locate the Claude compaction conversation")
 	}
-	state, err := c.convs.Open(cid).State(ctx)
-	if err != nil || state.HeadID == "" {
-		return true, result, errors.New("cannot locate the Claude compaction head")
-	}
+
 	text := op.Handover
 	if c.refuseSecretInput(op.OwnerUserID, text) != nil {
 		text = withheldHandover
@@ -82,7 +79,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if err := c.refuseSecretInput(op.OwnerUserID, envelope); err != nil {
 		return true, result, err
 	}
-	cr.spec = captureHandoverSpec{Conversation: cid, PreviousHead: state.HeadID, Text: envelope}
+	cr.spec = captureHandoverSpec{Conversation: cid, Text: envelope}
 	c.captureFlights.mu.Lock()
 	previous := c.captureFlights.flight(id).cut
 	c.captureFlights.mu.Unlock()
@@ -104,6 +101,14 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 		return true, result, err
 	}
 
+	// A request reserved before the cut can move the head even when its
+	// retiring process was already deemed unreachable. Read only after Done.
+	state, err := c.convs.Open(cid).State(ctx)
+	if err != nil || !c.setPendingCaptureHead(cr.cut, state.HeadID) {
+		c.sealPendingCaptureCut(cr.cut)
+		return true, result, errors.New("cannot settle the Claude compaction head")
+	}
+	cr.spec.PreviousHead = state.HeadID
 	if !c.drivingClaudeCompaction(id, run) {
 		return true, result, context.Canceled
 	}
