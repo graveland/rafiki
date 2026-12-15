@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/pflag"
+
 	"go.graveland.dev/rafiki/pkg/paths"
 )
 
@@ -96,10 +98,8 @@ func guardTestExecutor(scratch string, args, env []string) error {
 	if values["RAFIKI_PROFILE"] != "" {
 		return fmt.Errorf("RAFIKI_PROFILE must be empty")
 	}
-	for _, arg := range args {
-		if arg == "--profile" || strings.HasPrefix(arg, "--profile=") || (strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && strings.Contains(arg, "P")) {
-			return fmt.Errorf("profile flags are not supported by the test executor fixture")
-		}
+	if err := guardTestExecutorArgs(args); err != nil {
+		return err
 	}
 	if !filepath.IsAbs(scratch) || filepath.Clean(scratch) != scratch {
 		return fmt.Errorf("executor scratch must be absolute")
@@ -157,10 +157,57 @@ func guardTestExecutor(scratch string, args, env []string) error {
 	return nil
 }
 
-// TestExecutorCommandGuardRejectsUnsafeEnv exercises the actual fixture Start
+// guardTestExecutorArgs parses only the tail after the fixed command words.
+// Mirror the serve registrations in cmd/rafiki/cmd_executor_serve.go and the
+// root persistent flags in cmd/rafiki/main.go. Use pflag itself: a required
+// value can start with '-', a bool doesn't consume the next word, and a
+// shorthand with a value consumes the remainder of its bundle.
+func guardTestExecutorArgs(args []string) error {
+	flags := pflag.NewFlagSet("test executor", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	for _, name := range []string{
+		"connect", "connect-socket", "root", "rtk", "spill-dir", "lsp-config",
+		"enroll-token", "credential-file", "credential", "pin-cert", "server-name",
+		"relay-dir", "relay-foothold-image", "install-id",
+	} {
+		flags.String(name, "", "")
+	}
+	for _, name := range []string{"proxy", "mcp-command", "launch", "sandbox-mount-root"} {
+		flags.StringArray(name, nil, "")
+	}
+	for _, name := range []string{"no-lsp", "skills-sync", "pymodules-sync", "repo-sync", "pymodule-git-sync", "stdio", "ticket-stdin", "detach"} {
+		flags.Bool(name, false, "")
+	}
+	for _, name := range []string{"concurrency", "ticket-fd", "lock-fd"} {
+		flags.Int(name, 0, "")
+	}
+	flags.Int64("job-output-budget-mb", 0, "")
+	flags.Duration("bash-promote-after", 0, "")
+	flags.StringP("output", "o", "", "")
+	flags.StringP("color", "c", "", "")
+	flags.BoolP("json", "j", false, "")
+	flags.BoolP("jsonl", "J", false, "")
+	flags.BoolP("help", "h", false, "") // added by Cobra
+	flags.StringP("profile", "P", "", "")
+
+	if err := flags.Parse(args); err != nil {
+		// Unknown options fail closed: guessing their arity could hide a
+		// real profile switch. Don't echo parse errors containing credentials.
+		return fmt.Errorf("invalid test executor arguments (unknown flag, invalid syntax or invalid value)")
+	}
+	if flags.Changed("profile") {
+		return fmt.Errorf("profile flags are not supported by the test executor fixture")
+	}
+	if flags.NArg() != 0 { // serve uses cobra.NoArgs, including after --.
+		return fmt.Errorf("positional arguments are not supported by the test executor fixture")
+	}
+	return nil
+}
+
+// TestExecutorCommandGuardRejectsUnsafeInputs exercises the actual fixture Start
 // entry point. Even if the guard regresses, an intentionally nonexistent
 // executable makes it impossible for this test to launch anything.
-func TestExecutorCommandGuardRejectsUnsafeEnv(t *testing.T) {
+func TestExecutorCommandGuardRejectsUnsafeInputs(t *testing.T) {
 	t.Parallel()
 	outside := t.TempDir() // stand-in for an operator's HOME; never use the real one
 	type guardCase struct {
@@ -208,10 +255,31 @@ func TestExecutorCommandGuardRejectsUnsafeEnv(t *testing.T) {
 			}
 		}, name + " must point to an absent file"})
 	}
-	for _, args := range [][]string{{"-P", "operator"}, {"--profile", "operator"}, {"--profile=operator"}} {
-		cases = append(cases, guardCase{args[0], func(_ *testing.T, c *testExecutorCommand) {
-			c.unguardedCmd.Args = append(c.unguardedCmd.Args, args...)
-		}, "profile flags are not supported"})
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"short profile", []string{"-P", "operator"}, "profile flags are not supported"},
+		{"attached short profile", []string{"-Poperator"}, "profile flags are not supported"},
+		{"equal short profile", []string{"-P=operator"}, "profile flags are not supported"},
+		{"bundled profile", []string{"-jJPoperator"}, "profile flags are not supported"},
+		{"bundled profile with separate value", []string{"-jP", "operator"}, "profile flags are not supported"},
+		{"long profile", []string{"--profile", "operator"}, "profile flags are not supported"},
+		{"equal long profile", []string{"--profile=operator"}, "profile flags are not supported"},
+		{"empty profile", []string{"--profile="}, "profile flags are not supported"},
+		{"profile after bool", []string{"--repo-sync", "-Poperator"}, "profile flags are not supported"},
+		{"profile after dash-leading value", []string{"--enroll-token", "-abcPsynthetic", "--profile=operator"}, "profile flags are not supported"},
+		{"profile after double dash used as a value", []string{"--root", "--", "-Poperator"}, "profile flags are not supported"},
+		{"unknown long before profile", []string{"--unknown", "--profile=operator"}, "invalid test executor arguments"},
+		{"unknown short in a bundle", []string{"-xPoperator"}, "invalid test executor arguments"},
+		{"missing value", []string{"--enroll-token"}, "invalid test executor arguments"},
+		{"bare boolean value", []string{"--repo-sync", "false"}, "positional arguments are not supported"},
+		{"profile in positional tail", []string{"--", "-Poperator"}, "positional arguments are not supported"},
+	} {
+		cases = append(cases, guardCase{tc.name, func(_ *testing.T, c *testExecutorCommand) {
+			c.unguardedCmd.Args = append(c.unguardedCmd.Args, tc.args...)
+		}, tc.want})
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,6 +291,38 @@ func TestExecutorCommandGuardRejectsUnsafeEnv(t *testing.T) {
 			tc.edit(t, c)
 			if err := c.Start(); err == nil || !strings.HasPrefix(err.Error(), "refusing unsafe test executor") || !strings.Contains(err.Error(), tc.want) || c.Process != nil {
 				t.Fatalf("wanted pre-Start refusal %q, got %v (process %v)", tc.want, err, c.Process)
+			}
+		})
+	}
+}
+
+// These cases call the guard directly, with synthetic argv and no executor.
+func TestExecutorCommandGuardAcceptsServeArgs(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"launcher with dash-leading token", []string{
+			"--connect-socket", "/fixture/executor.sock",
+			"--enroll-token", "-abcPsynthetic",
+			"--credential-file", "/fixture/cred",
+			"--proxy", "docker=unix:///fixture/docker.sock",
+			"--sandbox-mount-root", "/fixture/mount",
+			"--relay-dir", "/fixture/relay",
+		}},
+		{"equal form token", []string{"--enroll-token=-abcPsynthetic"}},
+		{"profile spelling as a required value", []string{"--enroll-token", "-Psynthetic"}},
+		{"double dash as a required value", []string{"--root", "--", "--repo-sync"}},
+		{"attached string shorthand value", []string{"-oPvalue"}},
+		{"explicit bool and bundled bools", []string{"--no-lsp=false", "-jJ"}},
+		{"repeatable and typed flags", []string{"--launch=claude", "--launch", "script", "--concurrency", "2", "--bash-promote-after=1s"}},
+		{"empty positional tail", []string{"--repo-sync", "--"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestExecutorCommand(t.TempDir(), nil, tc.args...)
+			if err := guardTestExecutor(c.scratch, tc.args, c.Env); err != nil {
+				t.Fatalf("wanted safe argv to pass: %v", err)
 			}
 		})
 	}
@@ -240,21 +340,21 @@ func checkTestCLICallSites(dir string) error {
 // testCLIAllowedSites returns a fresh inventory: the scan consumes its counts.
 func testCLIAllowedSites() map[string]int {
 	return map[string]int{
-		"buildinputs_test.go:cliBinary:cliBinary":                                        1, // declaration
-		"buildinputs_test.go:cliBinary:cliPath":                                          1, // tracked build path
-		"integration_test.go::cliPath":                                                   1, // declaration
-		"integration_test.go:TestMain:cliPath":                                           1, // set after build
-		"cli_integration_test.go:cliCmdContextIn:cliBinary":                              1, // runtime rejects executor serve
-		"cli_integration_test.go:cliCmdContextIn:executor serve":                         1, // refusal check
-		"executor_command_test.go:newTestExecutorCommand:executor serve":                 1, // guarded argv
-		"sandbox_fakedocker_test.go:handleStart:executor serve":                          1, // forwards to guarded wrapper
-		"executor_command_test.go:newTestExecutorCommand:cliBinary":                      1, // guarded launch
-		"executor_command_test.go::unguardedCmd":                                         1, // field declaration
-		"executor_command_test.go:newTestExecutorCommand:unguardedCmd":                   1,
-		"executor_command_test.go:Start:unguardedCmd":                                    1,
-		"executor_command_test.go:Wait:unguardedCmd":                                     1,
-		"executor_command_test.go:TestExecutorCommandGuardRejectsUnsafeEnv:unguardedCmd": 3, // inert argv / executable edits
-		"python_sdk_test.go:sdkBinDir:cliBinary":                                         1, // SDK executable symlink
+		"buildinputs_test.go:cliBinary:cliBinary":                                           1, // declaration
+		"buildinputs_test.go:cliBinary:cliPath":                                             1, // tracked build path
+		"integration_test.go::cliPath":                                                      1, // declaration
+		"integration_test.go:TestMain:cliPath":                                              1, // set after build
+		"cli_integration_test.go:cliCmdContextIn:cliBinary":                                 1, // runtime rejects executor serve
+		"cli_integration_test.go:cliCmdContextIn:executor serve":                            1, // refusal check
+		"executor_command_test.go:newTestExecutorCommand:executor serve":                    1, // guarded argv
+		"sandbox_fakedocker_test.go:handleStart:executor serve":                             1, // forwards to guarded wrapper
+		"executor_command_test.go:newTestExecutorCommand:cliBinary":                         1, // guarded launch
+		"executor_command_test.go::unguardedCmd":                                            1, // field declaration
+		"executor_command_test.go:newTestExecutorCommand:unguardedCmd":                      1,
+		"executor_command_test.go:Start:unguardedCmd":                                       1,
+		"executor_command_test.go:Wait:unguardedCmd":                                        1,
+		"executor_command_test.go:TestExecutorCommandGuardRejectsUnsafeInputs:unguardedCmd": 3, // inert argv / executable edits
+		"python_sdk_test.go:sdkBinDir:cliBinary":                                            1, // SDK executable symlink
 	}
 }
 
