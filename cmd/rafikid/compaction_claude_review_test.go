@@ -37,7 +37,7 @@ func TestCompactionClaudeBootOnlyDrivesUnconsumedDone(t *testing.T) {
 	_, drive, seal, err := c.claudeBootDecision(t.Context(), rec, ownedByMe)
 	a.NoError(err)
 	a.True(drive)
-	a.False(seal)
+	a.True(seal)
 	a.NoError(c.inboxStore.MarkConsumed(t.Context(), []string{op.ID}))
 	a.False(c.recoverClaudeCompaction(t.Context(), rec, ownedByMe), "ordinary recovery must rebind the live launch")
 }

@@ -69,6 +69,9 @@ func (c *Controller) commitDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 			}
 			rec.Labels[claudeCutOpLabel] = cut.op.ID
 			rec.Labels[claudeCutHeadLabel] = cut.run.claude.spec.PreviousHead
+			if cut.run.claude.strictCapture {
+				rec.Labels[claudeCutStrictCaptureLabel] = "true"
+			}
 		}
 		rec.Labels[darajaNoticeLaunchLabel] = launch
 		rec.Labels[childstore.DarajaIntentLabel] = "true"

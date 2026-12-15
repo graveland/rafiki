@@ -61,6 +61,15 @@ func (f *captureFlights) save(child string, s captureFlight) {
 func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake) (server.CapturePermit, bool) {
 	f := &c.captureFlights
 	child := in.Session
+	// A completed cut may drop its in-process state during a later
+	// lifecycle transition. The durable exact-capture policy still applies.
+	var strictSession string
+	var strict bool
+	if claudeCompactionAvailable && c.st != nil {
+		if snap, ok := c.st.Get(child); ok && snap.Labels[claudeCutStrictCaptureLabel] == "true" {
+			strict, strictSession = true, snap.SessionID
+		}
+	}
 	// A per-child credential cannot bypass a cut on its own child by omitting
 	// or substituting the routing header. Ordinary capture is unchanged.
 	f.mu.Lock()
@@ -70,6 +79,10 @@ func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake
 		return server.CapturePermit{}, false
 	}
 	s := f.flight(child)
+	if strict && s.cut == nil && (!in.Authenticated || in.ClaudeSession == "" || in.ClaudeSession != strictSession) {
+		f.mu.Unlock()
+		return server.CapturePermit{}, false
+	}
 	if s.closing != nil && (s.metadata == nil || s.aborting) {
 		f.mu.Unlock()
 		return server.CapturePermit{}, false

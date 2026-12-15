@@ -209,7 +209,7 @@ func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
 	c.finishOrDeliverClaudeCompaction(t.Context(), op, run)
 	done, err := c.compactions.Get(t.Context(), op.ID)
 	ck.NoError(err)
-	ck.Eq(compactops.PhaseDone, done.Phase)
+	ck.Eq(compactops.PhaseFailed, done.Phase)
 	ck.NotEq("", done.BoundaryNodeID)
 	_, live := c.cm.Get(id)
 	ck.False(live)
@@ -217,7 +217,7 @@ func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
 	ck.False(held)
 	var state string
 	ck.NoError(f.pool.QueryRow(t.Context(), `SELECT state FROM conversations.agent_inbox WHERE id=$1`, op.ID).Scan(&state))
-	ck.Eq("consumed", state)
+	ck.Eq("dropped", state)
 }
 
 func ptrClaudeSession(s string) *string { return &s }

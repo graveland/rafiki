@@ -251,6 +251,7 @@ type accepted struct {
 func (f *fixture) readLineLoop() {
 	sc := bufio.NewScanner(os.Stdin)
 	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+readFrames:
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
@@ -275,6 +276,17 @@ func (f *fixture) readLineLoop() {
 		text := contentText(in.Message.Content)
 		if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" && strings.TrimSpace(text) == "/clear" {
 			f.drain()
+			// A fixture can withhold the trusted reset/init pair without
+			// changing the actual Claude process or transport being tested.
+			switch os.Getenv("FAKE_CLAUDE_CLEAR_MODE") {
+			case "no-reset", "exit":
+				f.writeEcho(accepted{uuid: in.UUID, text: text, content: in.Message.Content})
+				record(map[string]any{"event": "clear_without_reset"})
+				if os.Getenv("FAKE_CLAUDE_CLEAR_MODE") == "exit" {
+					break readFrames
+				}
+				continue
+			}
 			next, err := fixtureSessionUUID()
 			if err != nil {
 				return

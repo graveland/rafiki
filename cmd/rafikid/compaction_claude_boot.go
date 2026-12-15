@@ -11,6 +11,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
 )
 
 // Ordinary owned children have already been classified by the bulk hold
@@ -30,7 +31,10 @@ func (c *Controller) claudeBootOperation(ctx context.Context, rec childstore.Chi
 	if errors.Is(err, compactops.ErrNotFound) {
 		return op, false, err
 	}
-	return op, err == nil && op.ChildID == rec.ChildID && op.ChildKind == protocol.KindClaude, err
+	if err == nil && (op.ChildID != rec.ChildID || op.ChildKind != protocol.KindClaude) {
+		return op, false, compactops.ErrNotFound
+	}
+	return op, err == nil, err
 }
 
 func (c *Controller) claudeBootDecision(ctx context.Context, rec childstore.ChildRecord, own ownership) (op compactops.Op, drive, seal bool, err error) {
@@ -50,13 +54,13 @@ func (c *Controller) claudeBootDecision(ctx context.Context, rec childstore.Chil
 		}
 		for _, row := range rows {
 			if row.ID == op.ID && row.Source == claudeHandoverSource {
-				return op, true, false, nil
+				return op, true, true, nil
 			}
 		}
 	case compactops.PhaseFailed, compactops.PhaseCancelled:
 		return op, false, rec.Labels[claudeCutOpLabel] == op.ID, nil
 	default:
-		return op, op.Phase.Unfinished(), false, nil
+		return op, op.Phase.Unfinished(), rec.Labels[claudeCutOpLabel] == op.ID, nil
 	}
 	return op, false, false, nil
 }
@@ -98,7 +102,13 @@ func (c *Controller) recoverClaudeCompaction(ctx context.Context, rec childstore
 		seal = true
 	}
 	if !drive && !seal {
-		return false
+		if rec.Labels[claudeCutStrictCaptureLabel] != "true" {
+			return false
+		}
+		if c.restoreClaudeBootCapture(ctx, rec) {
+			return false
+		}
+		seal = true
 	}
 	if seal {
 		c.installClaudeBootFence(rec)
@@ -111,4 +121,43 @@ func (c *Controller) recoverClaudeCompaction(ctx context.Context, rec childstore
 		c.kickCompaction(rec.ChildID)
 	}
 	return true
+}
+
+// Reconstruct the exact admission rule, not an old launch binding. Ordinary
+// Resume reuses this recorded UUID; trusted /clear can replace it as usual.
+func (c *Controller) restoreClaudeBootCapture(ctx context.Context, rec childstore.ChildRecord) bool {
+	if !server.ValidClaudeCaptureSession(rec.SessionID) {
+		return false
+	}
+	read, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cid, err := c.lookupChildConversation(read, childstore.SessionFromRecord(rec).Snapshot())
+	if err != nil || cid == "" {
+		return false
+	}
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(rec.ChildID)
+	if s.count != 0 || ((s.cut != nil || s.closing != nil) && !s.bootSealed()) {
+		return false
+	}
+	f.save(rec.ChildID, captureFlight{generation: s.generation + 1, cut: &captureCut{child: rec.ChildID}, replacement: rec.SessionID, finished: true, handover: captureHandoverSpec{Conversation: cid}})
+	return true
+}
+
+// Only the claimed recovery driver may remove a boot-only seal, after exact
+// proof. A normal armed cut carries its conversation and is never removed here.
+func (c *Controller) unsealClaudeBootFence(id string) {
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(id)
+	if s.bootSealed() && s.count == 0 {
+		f.save(id, captureFlight{generation: s.generation + 1})
+	}
+}
+
+func (s captureFlight) bootSealed() bool {
+	return s.cut != nil && s.closing == s.cut && s.aborting && s.handover.Conversation == ""
 }

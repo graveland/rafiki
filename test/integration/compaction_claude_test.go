@@ -5,21 +5,134 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
+	"go.graveland.dev/rafiki/internal/launchevidence"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 )
+
+type managedCutFixture struct {
+	t                                   *testing.T
+	ctx                                 context.Context
+	daemonID, root, home, events, token string
+	d                                   *daemon
+	client                              rafikiv1connect.ControlClient
+	pool                                *pgxpool.Pool
+	executor                            string
+	executorEnv                         []string
+	stopExecutor                        func()
+}
+
+func newManagedCutFixture(t *testing.T, ctx context.Context, up *captureUpstream, extra ...string) *managedCutFixture {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	dsn := requireExecutorDB(t)
+	id := nextDaemonID()
+	env := append(noRealProviderEnv(), "RAFIKI_EXECUTORS_ENABLED=1", "RAFIKI_CONTROL_LISTEN=", "RAFIKI_PROXY_KINDS=claude", "RAFIKI_PROVIDERS="+writeAnthropicBaseProviders(t, up.srv.URL))
+	d := bootDaemonDB(t, id, append(env, extra...)...)
+	t.Cleanup(func() { d.stopDaemonNoRemove(); _ = os.RemoveAll(d.homeDir) })
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	owner, token := createRecallUser(t, pool, "compaction-"+uniqueSuffix(), false)
+	es := executorsdb.NewPostgresStore(pool)
+	executor, credential, err := es.Create(ctx, executors.NewToken{Labels: map[string]string{"machine": id}, OwnerUserID: owner, WorkspaceMode: "pinned", Isolation: "none"})
+	ck.NoError(err)
+	t.Cleanup(func() { _ = es.Delete(context.Background(), executor.ID) })
+	bin := t.TempDir()
+	ck.NoError(os.Symlink(buildFakeClaude(t), filepath.Join(bin, "claude")))
+	f := &managedCutFixture{t: t, ctx: ctx, daemonID: id, d: d, client: d.control(t), pool: pool, token: token, root: t.TempDir(), home: t.TempDir(), events: t.TempDir(), executor: executor.ID}
+	f.executorEnv = []string{"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"), "FAKE_CLAUDE_DIR=" + f.events, "FAKE_CLAUDE_COMPACTION=1", "FAKE_CLAUDE_TURNS=1", "FAKE_CLAUDE_KEEP_RESUMED_SESSION=1", "FAKE_CLAUDE_REQUEST_MODEL=claude-haiku-4-5", "RAFIKI_EXECUTOR_CREDENTIAL=" + credential}
+	f.startExecutor()
+	return f
+}
+
+func (f *managedCutFixture) startExecutor() {
+	f.t.Helper()
+	ec := newTestExecutorCommand(f.home, f.executorEnv, "--root", f.root, "--launch", "claude", "--connect-socket", filepath.Join(f.d.homeDir, "rafiki", "executor.sock"))
+	logs := &stderrBuf{}
+	ec.Stderr = logs
+	assert.NewAborting(f.t).NoError(ec.Start())
+	f.stopExecutor = sync.OnceFunc(func() { _ = ec.Process.Signal(syscall.SIGTERM); _ = ec.Wait() })
+	f.t.Cleanup(f.stopExecutor)
+	cutEventually(f.t, f.ctx, "executor connected", func() bool {
+		rows, err := f.client.ListExecutors(f.ctx, authorize(f.token, connect.NewRequest(&pb.ListExecutorsRequest{Kind: "claude"})))
+		return err == nil && slices.ContainsFunc(rows.Msg.GetRows(), func(row *pb.ExecutorRow) bool { return row.GetId() == f.executor && row.GetConnected() })
+	}, logs)
+}
+
+func cutEventually(t *testing.T, ctx context.Context, what string, ready func() bool, logs *stderrBuf) {
+	t.Helper()
+	wait, cancel := context.WithTimeout(ctx, 40*time.Second)
+	defer cancel()
+	tick := time.NewTicker(40 * time.Millisecond)
+	defer tick.Stop()
+	for !ready() {
+		select {
+		case <-wait.Done():
+			t.Fatalf("waiting for %s: %s", what, logs.tail(7500))
+		case <-tick.C:
+		}
+	}
+}
+
+func (f *managedCutFixture) spawn(pin string) string {
+	f.t.Helper()
+	out, err := f.client.Spawn(f.ctx, authorize(f.token, connect.NewRequest(&pb.SpawnRequest{Kind: "claude", Cwd: f.root, Model: "anthropic/sonnet-latest", ExecutorSelector: "machine=" + f.daemonID, Pins: []*pb.PinSpec{{Text: pin, Why: "preserve checked instructions"}}})))
+	assert.NewAborting(f.t).NoError(err, "%s", f.d.stderr.tail(4000))
+	id := out.Msg.GetChildId()
+	f.t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	})
+	return id
+}
+
+func (f *managedCutFixture) send(id, text string) {
+	f.t.Helper()
+	_, err := f.client.Send(f.ctx, authorize(f.token, connect.NewRequest(&pb.SendRequest{ChildId: id, Mode: pb.SendMode_SEND_MODE_PROMPT, Blocks: []*pb.ContentBlock{{Block: &pb.ContentBlock_Text{Text: &pb.TextBlock{Text: text}}}}})))
+	assert.NewAborting(f.t).NoError(err)
+}
+
+func (f *managedCutFixture) compact(pid int, text string) {
+	f.t.Helper()
+	key, err := os.ReadFile(filepath.Join(f.events, fmt.Sprintf("mcp-%d", pid)))
+	ck := assert.NewAborting(f.t)
+	ck.NoError(err)
+	ck.StrContains(mcpOK(f.t, mcpConnect(f.t, f.d.proxyURL, string(key)), "compact", map[string]any{"handover": text}), "accepted")
+}
+
+func (f *managedCutFixture) awaitPhase(id, phase string) {
+	f.t.Helper()
+	cutEventually(f.t, f.ctx, "compaction "+phase, func() bool {
+		var got string
+		return f.pool.QueryRow(f.ctx, `SELECT phase FROM conversations.child_compaction WHERE child_id=$1 ORDER BY created_at DESC LIMIT 1`, id).Scan(&got) == nil && got == phase
+	}, f.d.stderr)
+}
+
+func (f *managedCutFixture) awaitIdle(id string) {
+	f.t.Helper()
+	cutEventually(f.t, f.ctx, "idle child", func() bool {
+		row, err := f.client.GetChild(f.ctx, authorize(f.token, connect.NewRequest(&pb.GetChildRequest{ChildId: id})))
+		return err == nil && row.Msg.GetChild().GetStatus() == "idle"
+	}, f.d.stderr)
+}
 
 func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 	ck := assert.NewAborting(t)
@@ -171,4 +284,207 @@ func TestCompactionClaudeManagedFirstHandover(t *testing.T) {
 		ck.False(e.Event == "launch" && e.Pid != oldLaunch.Pid && e.Pid != newLaunch.Pid, "cancelled cut spawned a new process")
 	}
 
+}
+
+// Lose only the exact replacement's stop evidence in isolated executor state.
+// The real driver must surface UNKNOWN and fence the adopted UUID on both
+// boots before an operator starts the fresh replacement.
+func TestCompactionClaudeManagedUnknownResumeAcrossRestart(t *testing.T) {
+	t.Run("before-witness", func(t *testing.T) { managedUnknownResume(t, false) })
+	t.Run("after-witness", func(t *testing.T) { managedUnknownResume(t, true) })
+}
+
+func managedUnknownResume(t *testing.T, witnessed bool) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 115*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	gate := up.gate(1)
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	f := newManagedCutFixture(t, ctx, up)
+	const pin = "pin survives the unknown replacement"
+	id := f.spawn(pin)
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "the original context")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "carry only this hand-over")
+	lost := waitFakeEvent(t, f.events, "cut replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	up.expectRequest(t, 1)
+	var suspect, launch, op string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT o.id,o.new_session_id,c.labels->>'rafiki/daraja-notice-launch' FROM conversations.child_compaction o JOIN conversations.child c USING(child_id) WHERE c.child_id=$1 AND o.phase='delivering'`, id).Scan(&op, &suspect, &launch))
+	ck.NotEq("", suspect)
+	unlock := func() {}
+	if witnessed {
+		// Hold only the op-row CAS, not the conversation append. Crash after
+		// its exact completed request is durable but before the done reply.
+		tx, err := f.pool.Begin(ctx)
+		ck.NoError(err)
+		unlock = sync.OnceFunc(func() { _ = tx.Rollback(context.Background()) })
+		defer unlock()
+		_, err = tx.Exec(ctx, `SELECT id FROM conversations.child_compaction WHERE id=$1 FOR UPDATE`, op)
+		ck.NoError(err)
+		release()
+		cutEventually(t, ctx, "durable witnessed hand-over before done", func() bool {
+			var seen bool
+			return f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.conversation_turn t JOIN conversations.conversation k ON k.id=t.conversation_id WHERE k.external_ref=$1 AND t.status='complete' AND t.request_head_id IN (SELECT m.id FROM conversations.conversation_message m JOIN conversations.conversation_message root ON m.parent_id=root.id WHERE root.conversation_id=k.id AND root.parent_id IS NULL AND root.derived_from_id IS NOT NULL))`, id).Scan(&seen) == nil && seen
+		}, f.d.stderr)
+		f.awaitPhase(id, "delivering")
+	}
+	ck.NoError(f.d.proc.Process.Kill())
+	_ = f.d.proc.Wait()
+	unlock()
+	release()
+	f.stopExecutor()
+	// The scratch state belongs exclusively to this fixture. Removing an exact
+	// receipt does not stop, fake or otherwise modify a runtime process.
+	record := (launchevidence.Key{ChildID: id, LaunchID: launch}).Path(filepath.Join(f.home, "data", "rafiki", "claude-launches"))
+	if err := os.Remove(record); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	f.d = restartDaemon(t, f.d, f.daemonID)
+	f.client = f.d.control(t)
+	f.startExecutor()
+	f.awaitPhase(id, "failed")
+	f.d.stopDaemonNoRemove()
+	f.d = restartDaemon(t, f.d, f.daemonID)
+	f.client = f.d.control(t)
+	f.awaitPhase(id, "failed")
+	fenceProbe := func(key string) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.d.proxyURL+"/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":8,"messages":[{"role":"user","content":"S must not replay"}]}`))
+		ck.NoError(err)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("X-Rafiki-Session", id)
+		req.Header.Set("X-Claude-Code-Session-Id", suspect)
+		resp, err := http.DefaultClient.Do(req)
+		ck.NoError(err)
+		defer resp.Body.Close()
+		ck.Eq(http.StatusServiceUnavailable, resp.StatusCode)
+	}
+	fenceProbe(f.token)
+	cutEventually(t, ctx, "executor reconnected", func() bool {
+		rows, err := f.client.ListExecutors(ctx, authorize(f.token, connect.NewRequest(&pb.ListExecutorsRequest{Kind: "claude"})))
+		return err == nil && slices.ContainsFunc(rows.Msg.GetRows(), func(row *pb.ExecutorRow) bool { return row.GetId() == f.executor && row.GetConnected() })
+	}, f.d.stderr)
+	_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	fresh := waitFakeEvent(t, f.events, "explicit fresh replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != lost.Pid })
+	ck.False(slices.Contains(fresh.Argv, "--resume"))
+	appendix, err := os.ReadFile(argvValue(fresh.Argv, "--append-system-prompt-file"))
+	ck.NoError(err)
+	ck.StrContains(string(appendix), pin)
+	up.expectRequest(t, 2)
+	ck.StrContains(up.body(2), "compaction "+op+" from text")
+	ck.StrContains(up.body(2), "carry only this hand-over")
+	ck.NotStrContains(up.body(2), "the original context")
+	ck.NotStrContains(up.body(2), "S must not replay")
+	f.awaitPhase(id, "done")
+	var adopted string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&adopted))
+	ck.NotEq(suspect, adopted)
+	fenceProbe(f.token)
+	f.d.stopDaemonNoRemove()
+	// A second executor incarnation no longer has memory of the settled
+	// launch. Ordinary done boot must not depend on past compaction proof.
+	f.stopExecutor()
+	f.d = restartDaemon(t, f.d, f.daemonID)
+	f.client = f.d.control(t)
+	f.startExecutor()
+	fenceProbe(f.token)
+	f.awaitIdle(id)
+	f.send(id, "fresh UUID still works after restart")
+	up.expectRequest(t, 3)
+	ck.StrContains(up.body(3), "fresh UUID still works after restart")
+}
+
+func (f *managedCutFixture) committedCut(up *captureUpstream) (id string, next fakeEvent) {
+	f.t.Helper()
+	id = f.spawn("managed cut with real exact stop")
+	first := waitFakeEvent(f.t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "session before the cut")
+	up.expectRequest(f.t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "handover before clear")
+	next = waitFakeEvent(f.t, f.events, "committed replacement launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	up.expectRequest(f.t, 1)
+	f.awaitPhase(id, "done")
+	f.awaitIdle(id)
+	return id, next
+}
+
+func TestCompactionClaudeManagedClearNoReset(t *testing.T) {
+	for _, mode := range []string{"no-reset", "exit"} {
+		t.Run(mode, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+			defer cancel()
+			up := newCaptureUpstream(t)
+			f := newManagedCutFixture(t, ctx, up)
+			f.stopExecutor()
+			f.executorEnv = append(f.executorEnv, "FAKE_CLAUDE_CLEAR_MODE="+mode)
+			f.startExecutor()
+			id, _ := f.committedCut(up)
+			f.send(id, "/clear")
+			waitFakeEvent(t, f.events, "/clear delivered without reset", func(e fakeEvent) bool { return e.Event == "clear_without_reset" })
+			// Observe marker removal instead of inferring a cleanup from process exit.
+			cutEventually(t, ctx, "clear_pending cleared", func() bool {
+				var pending bool
+				return f.pool.QueryRow(ctx, `SELECT clear_pending FROM conversations.conversation WHERE external_ref=$1`, id).Scan(&pending) == nil && !pending
+			}, f.d.stderr)
+			if mode == "exit" {
+				cutEventually(t, ctx, "exited wrapper", func() bool {
+					row, err := f.client.GetChild(ctx, authorize(f.token, connect.NewRequest(&pb.GetChildRequest{ChildId: id})))
+					return err == nil && row.Msg.GetChild().GetStatus() == "exited"
+				}, f.d.stderr)
+				_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+				ck.NoError(err, "%s", f.d.stderr.tail(5000))
+				f.awaitIdle(id)
+			}
+			f.send(id, "delivery works without a reset")
+			up.expectRequest(t, 2)
+			ck.StrContains(up.body(2), "delivery works without a reset")
+		})
+	}
+}
+
+func TestCompactionClaudeManagedKillAfterAdoptionRestoresRetired(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	gate := up.gate(1)
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	f := newManagedCutFixture(t, ctx, up)
+	id := f.spawn("pins on both launches")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "old history")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	var old, adopted string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&old))
+	f.compact(first.Pid, "must not persist on cancellation")
+	replacement := waitFakeEvent(t, f.events, "second launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	up.expectRequest(t, 1)
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&adopted))
+	ck.NotEq(old, adopted)
+	_, err := f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	release()
+	f.awaitPhase(id, "cancelled")
+	var resumed string
+	var pending bool
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT c.session_id,k.clear_pending FROM conversations.child c JOIN conversations.conversation k ON k.external_ref=c.child_id WHERE c.child_id=$1`, id).Scan(&resumed, &pending))
+	ck.Eq(old, resumed)
+	ck.False(pending)
+	_, err = f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	third := waitFakeEvent(t, f.events, "ordinary Resume of retired session", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != replacement.Pid })
+	ck.Eq(old, argvValue(third.Argv, "--resume"))
+	f.awaitIdle(id)
+	f.send(id, "resume original conversation")
+	up.expectRequest(t, 2)
+	ck.NotStrContains(up.body(2), "must not persist")
 }

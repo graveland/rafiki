@@ -48,7 +48,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	c.holdCompaction(id, op.ID)
 	c.compactMu.Lock()
 	run := c.compactRuns[id]
-	cr := &claudeCompactionRun{}
+	cr := &claudeCompactionRun{strictCapture: true}
 	run.claude = cr
 	c.compactMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)

@@ -24,6 +24,8 @@ const claudeCompactionAvailable = false
 const claudeCompactionDrain = 30 * time.Second
 
 type claudeCompactionRun struct {
+	strictCapture bool // explicit fresh Resume: previous session may survive
+
 	// Owned by the lifecycle claim; retiring and cancel are also read by
 	// the exit handler and operator Kill, respectively, under compactMu.
 	retiring        *child.Child
@@ -96,6 +98,11 @@ func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op
 const claudeCutOpLabel = "rafiki/compaction-op"
 const claudeCutHeadLabel = "rafiki/compaction-head"
 
+// A possibly surviving UUID requires exact current-session capture after
+// boot, including after ordinary relaunch. This is a policy bit, not a
+// history of launches or credentials.
+const claudeCutStrictCaptureLabel = "rafiki/compaction-exact-capture"
+
 type claudeCutLaunchKey struct{}
 type claudeCutLaunch struct {
 	op  compactops.Op
@@ -156,7 +163,9 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 		return err
 	}
 	cr := run.claude
-	cr.retiredProven = true // an associated successor was committed only after the original proof
+	// Ordinary cut intents are committed only after the retiring proof. An
+	// explicit fresh recovery is the deliberate exception to that rule.
+	cr.retiredProven = snap.Labels[claudeCutStrictCaptureLabel] != "true"
 	cid, err := c.lookupChildConversation(ctx, snap)
 	if err != nil || cid == "" {
 		return errors.New("cannot resolve the Claude compaction conversation")
@@ -173,8 +182,27 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 	// row still carries the original retired UUID, which also remains fenced.
 	recovered := op
 	recovered.Phase = compactops.PhaseRelaunching
-	if cr.cut != nil {
-		cr.cut, err = c.rotatePendingCaptureCut(ctx, cr.cut, snap.SessionID, cr.spec)
+	prior := cr.cut
+	if prior == nil {
+		// Owned associated boot recovery was sealed before the HTTP face
+		// opened. Reuse its exact handle only after proving the current stop.
+		c.captureFlights.mu.Lock()
+		f := c.captureFlights.flight(op.ChildID)
+		if f.aborting && !f.finished {
+			prior = f.cut
+		}
+		c.captureFlights.mu.Unlock()
+	}
+	if prior != nil {
+		text := op.Handover
+		if c.refuseSecretInput(op.OwnerUserID, text) != nil {
+			text = withheldHandover
+		}
+		cr.spec = captureHandoverSpec{Conversation: cid, PreviousHead: previous, Text: compactionEnvelope(op, text)}
+		if err := c.refuseSecretInput(op.OwnerUserID, cr.spec.Text); err != nil {
+			return err
+		}
+		cr.cut, err = c.rotatePendingCaptureCut(ctx, prior, snap.SessionID, cr.spec)
 	} else {
 		err = c.drainClaudeCompaction(ctx, recovered, snap, cr, claudeCompactionDrain)
 	}
@@ -503,24 +531,52 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			return
 		}
 
-		if err := c.inboxStore.MarkConsumed(ctx, []string{op.ID}); err != nil {
-			c.retryCompaction(id, op.ID, run)
-			return
-		}
+		var resumeErr error
 		if _, live := c.cm.Get(id); !live && op.NewSessionID == snap.SessionID {
 			if !c.claudeExecutorLive(bindingOf(snap).executor) && c.now().Before(run.deadline) {
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
-			stopErr := c.stopClaudeExactClaimed(ctx, snap, nil)
-			if stopErr == nil && c.drivingClaudeCompaction(id, run) && ctx.Err() == nil {
-				resumed := context.WithValue(ctx, exactClaudePredecessorKey{}, bindingOf(snap))
-				_, stopErr = c.resumeClaimed(resumed, id, "", false)
+			if err := c.stopClaudeExactClaimed(ctx, snap, nil); err != nil {
+				if !c.drivingClaudeCompaction(id, run) {
+					return
+				}
+				// The boundary is durable, but an unwrapped S may survive.
+				// Keep the operation attached and the row unconsumed until
+				// failure is durable; boot must not see an ordinary done op.
+				c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
+				c.failClaudeCompaction(op, run, "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume")
+				c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + err.Error()})
+				return
 			}
-			if stopErr != nil && c.drivingClaudeCompaction(id, run) {
-				c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + stopErr.Error()})
+			if !c.drivingClaudeCompaction(id, run) || ctx.Err() != nil {
+				return
 			}
+			if snap.Labels[claudeCutStrictCaptureLabel] == "true" {
+				if !c.restoreClaudeBootCapture(ctx, childstore.RecordFromSnapshot(snap)) {
+					c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
+					c.retryCompaction(id, op.ID, run)
+					return
+				}
+			} else {
+				c.unsealClaudeBootFence(id)
+			}
+			// Consume the witnessed event before the ordinary launch clears
+			// its association, not after a successful launch.
+			if err := c.inboxStore.MarkConsumed(ctx, []string{op.ID}); err != nil {
+				c.retryCompaction(id, op.ID, run)
+				return
+			}
+			resumed := context.WithValue(ctx, exactClaudePredecessorKey{}, bindingOf(snap))
+			_, resumeErr = c.resumeClaimed(resumed, id, "", false)
+		} else if err := c.inboxStore.MarkConsumed(ctx, []string{op.ID}); err != nil {
+			c.retryCompaction(id, op.ID, run)
+			return
 		}
+		if resumeErr != nil && c.drivingClaudeCompaction(id, run) {
+			c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + resumeErr.Error()})
+		}
+
 		if !c.drivingClaudeCompaction(id, run) {
 			return
 		}
