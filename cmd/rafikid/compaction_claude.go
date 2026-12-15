@@ -354,6 +354,10 @@ func (c *Controller) driveClaudeCompaction(op compactops.Op, run *compactionRun)
 				return
 			}
 		}
+		// The only init may already have arrived before the wrapper was
+		// installed. Reconcile in this phase as well as in delivery, even
+		// when the phase commit is itself failing and retried.
+		c.retryClaudeInit(op, run)
 		next, err := c.compactions.Advance(ctx, op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{})
 		if err != nil {
 			c.retryCompaction(id, op.ID, run)
@@ -524,13 +528,10 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 		spec = captureHandoverSpec{Conversation: cid, PreviousHead: snap.Labels[claudeCutHeadLabel], Text: compactionEnvelope(op, op.Handover)}
 	}
 	// Retry a lost/early adoption even if Claude already emitted its only init.
-	if op.NewSessionID == "" && cr.replacement != nil {
-		launch, _ := cr.replacement.ManagedLaunch()
-		if session := cr.replacement.ClaudeInitSession(); c.adoptClaudeCompactionInit(claudeCutLaunch{op, run}, launch, session) {
-			op.NewSessionID = session
-			if latest, ok := c.st.Get(id); ok {
-				snap = latest
-			}
+	if session := c.retryClaudeInit(op, run); session != "" {
+		op.NewSessionID = session
+		if latest, ok := c.st.Get(id); ok {
+			snap = latest
 		}
 	}
 	witness, found, err := c.readClaudeHandoverWitness(ctx, spec, op.BoundaryNodeID)
@@ -661,6 +662,19 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 		run.next = c.now().Add(10 * time.Second)
 	}
 	c.scheduleCompaction(id, op.ID, time.Second)
+}
+
+func (c *Controller) retryClaudeInit(op compactops.Op, run *compactionRun) string {
+	ch := run.claude.replacement
+	if op.NewSessionID != "" || ch == nil {
+		return ""
+	}
+	launch, _ := ch.ManagedLaunch()
+	session := ch.ClaudeInitSession()
+	if c.adoptClaudeCompactionInit(claudeCutLaunch{op, run}, launch, session) {
+		return session
+	}
+	return ""
 }
 
 func (c *Controller) captureWitnessForClaudeRun(run *claudeCompactionRun) (captureHandoverWitness, bool) {

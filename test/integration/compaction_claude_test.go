@@ -613,3 +613,40 @@ func TestCompactionClaudeManagedCrashAfterIntentBeforeLaunch(t *testing.T) {
 	ck.NotStrContains(up.body(1), "old history before intent crash")
 	f.awaitPhase(id, "done")
 }
+
+// Simulate a durable phase advance failure while letting the actual managed
+// stdout init through exactly once (before any first user prompt exists).
+func TestCompactionClaudeManagedAdoptsEarlyInit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 85*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	f := newManagedCutFixture(t, ctx, up)
+	f.stopExecutor()
+	f.executorEnv = append(f.executorEnv, "FAKE_CLAUDE_EARLY_INIT=1")
+	f.startExecutor()
+	id := f.spawn("early init uses normal pins")
+	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "old context")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	constraint := pgx.Identifier{"cut_phase_" + uniqueSuffix()}.Sanitize()
+	_, err := f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.child_compaction ADD CONSTRAINT %s CHECK (child_id <> '%s' OR phase <> 'delivering') NOT VALID`, constraint, id))
+	ck.NoError(err)
+	release := sync.OnceFunc(func() {
+		_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.child_compaction DROP CONSTRAINT "+constraint)
+	})
+	defer release()
+	f.compact(first.Pid, "deliver once after adopting early init")
+	next := waitFakeEvent(t, f.events, "early-init replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	announced := waitFakeEvent(t, f.events, "replacement's only early init", func(e fakeEvent) bool { return e.Event == "init" && e.Pid == next.Pid })
+	cutEventually(t, ctx, "adopt init in relaunching", func() bool {
+		var ready bool
+		return f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.child_compaction o JOIN conversations.child c USING(child_id)
+    WHERE o.child_id=$1 AND o.phase='relaunching' AND o.new_session_id=$2 AND c.session_id=$2)`, id, announced.Text).Scan(&ready) == nil && ready
+	}, f.d.stderr)
+	release()
+	up.expectRequest(t, 1)
+	ck.StrContains(up.body(1), "deliver once after adopting early init")
+	f.awaitPhase(id, "done")
+}

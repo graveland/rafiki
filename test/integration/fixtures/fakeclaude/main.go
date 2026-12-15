@@ -170,6 +170,9 @@ func run() int {
 		f.model = m
 	}
 
+	if os.Getenv("FAKE_CLAUDE_EARLY_INIT") == "1" {
+		f.ensureInit()
+	}
 	f.replayStaleOnResume(hasFlag(argv, "--resume"))
 	f.readLineLoop()
 	<-f.done
@@ -547,7 +550,7 @@ func (f *fixture) ensureInit() {
 		return
 	}
 	if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" {
-		record(map[string]any{"event": "init", "text": f.sessionID})
+		record(map[string]any{"event": "init", "text": f.sessionID, "pid": os.Getpid()})
 	}
 	f.write(map[string]any{
 		"type": "system", "subtype": "init",
