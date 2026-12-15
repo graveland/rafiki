@@ -47,6 +47,7 @@ func compactBusy() error {
 
 type compactionRun struct {
 	// runner, retry counters and deadlines are owned by the lifecycle claim.
+	bootPreStop    *childstore.ChildRecord // set before the boot driver is kicked; guarded by compactMu
 	runner         *child.Child
 	claude         *claudeCompactionRun
 	deadline, next time.Time
@@ -593,7 +594,15 @@ func (c *Controller) driveCompaction(id, opID string) {
 		}
 		return
 	}
-	defer c.spawnClaims.release(id)
+	var bootPreStop bool
+	defer func() {
+		c.spawnClaims.release(id)
+		if bootPreStop {
+			// An executor might have connected while this claim prevented
+			// its connect sweep from taking the newly pended ordinary resume.
+			c.sweepPendingResumes()
+		}
+	}()
 	attemptCtx, stopAttempt := context.WithCancel(c.baseCtx)
 	defer stopAttempt()
 	ctx, cancel := context.WithTimeout(attemptCtx, 10*time.Second)
@@ -604,6 +613,7 @@ func (c *Controller) driveCompaction(id, opID string) {
 		c.compactMu.Unlock()
 		return
 	}
+	bootPreStop = run.bootPreStop != nil
 	run.attemptCancel = stopAttempt
 	c.compactMu.Unlock()
 	defer func() {

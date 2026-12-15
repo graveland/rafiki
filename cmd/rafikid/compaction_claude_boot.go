@@ -131,7 +131,12 @@ func (c *Controller) recoverClaudeCompaction(ctx context.Context, rec childstore
 	sess.Status = protocol.StatusExited
 	c.st.Insert(sess)
 	if drive {
-		c.holdCompaction(rec.ChildID, op.ID)
+		c.compactMu.Lock()
+		c.holdCompactionLocked(rec.ChildID, op.ID)
+		if own == ownedByMe && !seal && (op.Phase == compactops.PhaseAdmitted || op.Phase == compactops.PhaseDraining) {
+			c.compactRuns[rec.ChildID].bootPreStop = &rec
+		}
+		c.compactMu.Unlock()
 		if rec.Labels[childstore.ClaudeKillOpLabel] == op.ID {
 			c.armClaudeKill(rec.ChildID)
 		}

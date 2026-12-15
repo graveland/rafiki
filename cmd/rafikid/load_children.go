@@ -565,6 +565,11 @@ func (c *Controller) recoverOneWithStop(ctx context.Context, rec childstore.Chil
 			return true
 		}
 	}
+	return c.recoverOrdinaryChild(ctx, rec, own, stopped)
+}
+
+// Ownership (including any adoption) is established before choosing this plan.
+func (c *Controller) recoverOrdinaryChild(ctx context.Context, rec childstore.ChildRecord, own ownership, stopped func(childstore.ChildRecord)) bool {
 	plan := recoveryAction(rec)
 	switch plan {
 	case planRebindUnbound:

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
+
 	"go.graveland.dev/rafiki/pkg/compactops"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/server"
@@ -101,6 +103,9 @@ func (c *Controller) cancelClaudePreStop(op compactops.Op, run *compactionRun, r
 	if c.inboxStore != nil {
 		_, _ = c.inboxStore.Reject(ctx, []string{op.ID}, reason)
 	}
+	c.compactMu.Lock()
+	boot := run.bootPreStop
+	c.compactMu.Unlock()
 	orphans := c.releaseCompaction(id)
 	code := "compaction_cancelled"
 	if reason == errCompactTask.Error() || reason == errCompactWitness.Error() {
@@ -109,6 +114,18 @@ func (c *Controller) cancelClaudePreStop(op compactops.Op, run *compactionRun, r
 	c.publishEvent(id, &pb.Event{ChildId: id, Ts: timestamppb.Now(), Payload: &pb.Event_Error{Error: &pb.ErrorEvent{
 		Code: code, Message: reason,
 	}}})
+	if boot != nil && !cr.stopAttempted && cr.retiring == nil && !c.stopping.Load() {
+		// The driver checked durable ownership under this claim. The boot
+		// placeholder is not a stopped launch: apply the ordinary policy to
+		// the original row, not its synthetic Exited snapshot.
+		if boot.Labels[claudeCutStrictCaptureLabel] == "true" {
+			c.restoreClaudeBootCapture(ctx, *boot)
+		}
+		c.recoverOrdinaryChild(ctx, *boot, ownedByMe, func(rec childstore.ChildRecord) {
+			c.markRecoveryStoppedClaimed(rec)
+			c.endNativeChildrenOfFailedResume(id)
+		})
+	}
 	c.drainInbox(c.inbox, id)
 	c.kickPeerInbox(id)
 	c.releaseVolatileSettles(id)
