@@ -103,6 +103,7 @@ func TestCompactionClaudeFaultKillWitnessUnknownThenProof(t *testing.T) {
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "original context")
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, "original context")
 	f.awaitIdle(id)
 	var old string
 	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&old))

@@ -828,6 +828,7 @@ func TestCompactionClaudeManagedAdoptsEarlyInit(t *testing.T) {
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "old context")
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, "old context")
 	f.awaitIdle(id)
 	constraint := pgx.Identifier{"cut_phase_" + uniqueSuffix()}.Sanitize()
 	_, err := f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.child_compaction ADD CONSTRAINT %s CHECK (child_id <> '%s' OR phase <> 'delivering') NOT VALID`, constraint, id))
@@ -1044,6 +1045,7 @@ func TestCompactionClaudeManagedKillAfterWitnessKeepsReplacement(t *testing.T) {
 	first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "original session")
 	up.expectRequest(t, 0)
+	f.awaitCapturedPrompt(id, "original session")
 	f.awaitIdle(id)
 	var old string
 	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&old))

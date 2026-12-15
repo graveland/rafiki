@@ -524,7 +524,7 @@ func TestCompactionResumeOfFailedCancels(t *testing.T) {
 	a.Eq(compactops.PhaseCancelled, got.Phase)
 }
 
-func TestCompactionFailureMovesToFailedAndReleases(t *testing.T) {
+func TestCompactionPreStopFailureCancelsAndReleases(t *testing.T) {
 	a := assert.NewAborting(t)
 	f, id, op := compactionFixture(t)
 	c := f.ctrl
@@ -534,7 +534,7 @@ func TestCompactionFailureMovesToFailedAndReleases(t *testing.T) {
 	c.driveCompaction(id, op.ID)
 	got, err := c.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)
-	a.Eq(compactops.PhaseFailed, got.Phase)
+	a.Eq(compactops.PhaseCancelled, got.Phase)
 	a.NotEq("", got.Error)
 	_, held := c.compactionHeld(id)
 	a.False(held)

@@ -149,7 +149,7 @@ func TestCompactionClaudeDeliveryAssociationLossFailsAndReleases(t *testing.T) {
 	a.False(held)
 }
 
-func TestCompactionClaudeMissingLocalChildFailsAndReleases(t *testing.T) {
+func TestCompactionClaudeMissingLocalChildCancelsAndReleases(t *testing.T) {
 	a := assert.NewAborting(t)
 	f, id, op := compactionFixture(t)
 	c := f.ctrl
@@ -158,7 +158,7 @@ func TestCompactionClaudeMissingLocalChildFailsAndReleases(t *testing.T) {
 	c.driveClaudeCompaction(t.Context(), op, c.compactRuns[id])
 	got, err := c.compactions.Get(t.Context(), op.ID)
 	a.NoError(err)
-	a.Eq(compactops.PhaseFailed, got.Phase)
+	a.Eq(compactops.PhaseCancelled, got.Phase)
 	a.StrContains(got.Error, "not tracked")
 	_, held := c.compactionHeld(id)
 	a.False(held)
