@@ -5,6 +5,7 @@ package integration_test
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -93,9 +94,10 @@ func TestCompactionClaudeFaultKillWitnessUnknownThenProof(t *testing.T) {
 	gate := up.gate(1)
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
-	block := filepath.Join(t.TempDir(), "done")
+	dir := t.TempDir()
+	block, probe := filepath.Join(dir, "done"), filepath.Join(dir, "rollback")
 	ck.NoError(os.WriteFile(block, nil, 0600))
-	f := newManagedCutFixture(t, ctx, up, "C31_TEST_DONE_BLOCK="+block)
+	f := newManagedCutFixture(t, ctx, up, "C31_TEST_DONE_BLOCK="+block, "C314_ROLLBACK_PROBE="+probe)
 	id := f.spawn("pin for delayed exact stop")
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
 	f.send(id, "original context")
@@ -132,6 +134,18 @@ func TestCompactionClaudeFaultKillWitnessUnknownThenProof(t *testing.T) {
 	beforePhase, beforeState := phase, inboxState
 	ck.NotEq("", boundary)
 	f.startExecutor()
+	// Exercise both rollback entries only in the killed driver, after a real
+	// exact stop succeeds. The overlay probes one defensive entry directly and
+	// forces the outer entry's association precondition to fail for one call.
+	waitRecoveryFile(t, f, probe)
+	data, err := os.ReadFile(probe)
+	ck.NoError(err)
+	ck.NoError(read())
+	ck.Eq(replacement, session, "rollback after UNKNOWN must not restore the retired UUID")
+	ck.Eq("pending", inboxState, "rollback guards must not reject the witnessed inbox")
+	ck.StrContains(string(data), "abandoned=false")
+	ck.StrContains(string(data), "cannot reconcile witnessed Claude Kill")
+	ck.NoError(os.WriteFile(probe+".release", nil, 0600))
 	cutEventually(t, ctx, "exact terminal proof settles witnessed inbox", func() bool {
 		return read() == nil && (inboxState == "consumed" || session == old)
 	}, f.d.stderr)
@@ -184,7 +198,7 @@ func TestCompactionClaudeFaultNonAdoptableInitDeadline(t *testing.T) {
 func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 	requireCutFaults(t)
 	for _, tc := range []struct{ phase, fault string }{
-		{"delivering", "scoped-read"}, {"done", "scoped-read"}, {"done", "seed"},
+		{"delivering", "scoped-read"}, {"done", "scoped-read"}, {"done", "seed"}, {"done", "dropped"},
 	} {
 		t.Run(tc.phase+"/"+tc.fault, func(t *testing.T) {
 			ck := assert.NewAborting(t)
@@ -220,7 +234,15 @@ func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 			f.stopExecutor()
 			ck.NoError(os.Remove(block))
 			args := []string{knob + "="}
-			if tc.fault == "seed" {
+			proof := filepath.Join(files, "proved")
+			if tc.fault == "dropped" {
+				// Model an already retired row left by the old delivery path.
+				// Do not change its ID, boundary, launch, or stop evidence.
+				tag, err := f.pool.Exec(ctx, `UPDATE conversations.agent_inbox SET state='dropped',drop_reason='legacy retirement' WHERE id=$1 AND state='pending'`, op)
+				ck.NoError(err)
+				ck.Eq(int64(1), tag.RowsAffected())
+				args = append(args, "C313_SEED_FAIL="+mark, "C314_DONE_PROOF="+proof)
+			} else if tc.fault == "seed" {
 				args = append(args, "C313_SEED_FAIL="+mark)
 			} else if tc.phase == "done" {
 				args = append(args, "C31_TEST_BOOT_GET_OP="+op, "C31_TEST_BOOT_GET_MARK="+mark)
@@ -229,13 +251,19 @@ func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 			}
 			f.d = restartDaemon(t, f.d, f.daemonID, args...)
 			f.client = f.d.control(t)
-			if tc.fault == "seed" {
+			if tc.fault == "seed" || tc.fault == "dropped" {
 				waitRecoveryFile(t, f, mark)
 			} else {
 				waitRecoveryFile(t, f, mark+".2")
 			}
+			if tc.fault == "dropped" {
+				_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+				ck.Error(err)
+				ck.StrContains(err.Error(), "compact", "do not attempt ordinary Resume before proof")
+				assertCutCaptureFenced(t, f, id, adopted)
+			}
 			f.startExecutor()
-			if tc.phase == "done" {
+			if tc.phase == "done" && tc.fault != "dropped" {
 				// An otherwise valid boot observation cannot install a hold after the
 				// row has changed daemon. Change only this fixture's durable owner.
 				_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET daemon_id=$2 WHERE child_id=$1`, id, "foreign-"+f.daemonID)
@@ -252,6 +280,25 @@ func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 				ck.Error(err)
 				ck.StrContains(err.Error(), "compact") // delegated to the claimed driver; no blind generic Resume
 			}
+			if tc.fault == "dropped" {
+				waitRecoveryFile(t, f, proof)
+				var count int
+				var state, label, boundary string
+				ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) OVER (),i.state,c.labels->>'rafiki/compaction-op',o.boundary_node_id
+                  FROM conversations.child c JOIN conversations.child_compaction o USING(child_id)
+                  JOIN conversations.agent_inbox i USING(child_id) WHERE c.child_id=$1 AND i.source='handover'`, id).Scan(&count, &state, &label, &boundary))
+				ck.Eq(1, count)
+				ck.Eq("dropped", state)
+				ck.Eq(op, label)
+				ck.NotEq("", boundary)
+				assertCutCaptureFenced(t, f, id, adopted)
+				for _, e := range fakeEvents(t, f.events) {
+					if e.Event == "launch" {
+						ck.True(e.Pid == first.Pid || e.Pid == replacement.Pid, "no launch before proof reaches the driver")
+					}
+				}
+				ck.NoError(os.WriteFile(proof+".release", nil, 0600))
+			}
 			resumed := waitFakeEvent(t, f.events, "witnessed session recovered after degraded boot", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != replacement.Pid })
 			ck.Eq(adopted, argvValue(resumed.Argv, "--resume"))
 			f.awaitPhase(id, "done")
@@ -264,4 +311,56 @@ func TestCompactionClaudeFaultDegradedBootDrivesWitness(t *testing.T) {
 			ck.StrContains(up.body(2), "operator after boot reconciliation")
 		})
 	}
+}
+
+func assertCutCaptureFenced(t *testing.T, f *managedCutFixture, id, session string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	req, err := http.NewRequestWithContext(f.ctx, http.MethodPost, f.d.proxyURL+"/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","max_tokens":8,"messages":[{"role":"user","content":"unconfirmed candidate must not capture"}]}`))
+	ck.NoError(err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+f.token)
+	req.Header.Set("X-Rafiki-Session", id)
+	req.Header.Set("X-Claude-Code-Session-Id", session)
+	resp, err := http.DefaultClient.Do(req)
+	ck.NoError(err)
+	defer resp.Body.Close()
+	ck.Eq(http.StatusServiceUnavailable, resp.StatusCode)
+}
+
+func TestCompactionClaudeFaultKillAfterConsume(t *testing.T) {
+	requireCutFaults(t)
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	barrier := filepath.Join(t.TempDir(), "consumed")
+	f := newManagedCutFixture(t, ctx, up, "C314_CONSUMED_KILL="+barrier)
+	id := f.spawn("pins across settled Kill")
+	first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "original session")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.compact(first.Pid, "complete before Kill takes claim")
+	replacement := waitFakeEvent(t, f.events, "replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	up.expectRequest(t, 1)
+	waitRecoveryFile(t, f, barrier)
+	var witnessed, state, label, boundary string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT c.session_id,i.state,coalesce(c.labels->>'rafiki/compaction-op',''),o.boundary_node_id
+  FROM conversations.child c JOIN conversations.child_compaction o USING(child_id) JOIN conversations.agent_inbox i ON i.id=o.id WHERE c.child_id=$1 AND o.phase='done'`, id).Scan(&witnessed, &state, &label, &boundary))
+	ck.Eq("consumed", state)
+	ck.Eq("", label)
+	ck.NotEq("", boundary)
+	// The driver holds the claim until Kill sets the real killRequested flag.
+	_, err := f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	ck.NoError(err, "%s", f.d.stderr.tail(6000))
+	row, err := f.client.GetChild(ctx, authorize(f.token, connect.NewRequest(&pb.GetChildRequest{ChildId: id})))
+	ck.NoError(err)
+	ck.Eq("exited", row.Msg.GetChild().GetStatus(), "hold must no longer mask exited as compacting")
+	f.resumeAfterClaim(id)
+	resumed := waitFakeEvent(t, f.events, "ordinary Resume after Kill", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != replacement.Pid })
+	ck.Eq(witnessed, argvValue(resumed.Argv, "--resume"))
+	f.awaitIdle(id)
+	f.send(id, "operator after settled Kill")
+	up.expectRequest(t, 2)
 }

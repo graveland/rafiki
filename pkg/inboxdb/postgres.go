@@ -130,9 +130,15 @@ UPDATE conversations.agent_inbox i
    SET state = 'dropped', drop_reason = $3, updated_at = now()
   FROM ready WHERE i.id = ready.id AND i.state IN ('pending', 'sent')`
 
+// A live Claude cut still owns its reserved row even if an older delivery
+// path dropped it. Keep it until reconciliation clears the association (or
+// the child closes); recovery must settle that same row, not mint another.
 const sweepSQL = `
-DELETE FROM conversations.agent_inbox
- WHERE state IN ('consumed', 'dropped') AND accepted_at < $1`
+DELETE FROM conversations.agent_inbox i
+ WHERE state IN ('consumed', 'dropped') AND accepted_at < $1
+ AND (i.source IS DISTINCT FROM 'handover' OR NOT EXISTS (
+  SELECT 1 FROM conversations.child c WHERE c.child_id=i.child_id AND c.closed_at IS NULL
+  AND c.labels->>'rafiki/compaction-op'=i.id))`
 
 // Store is a PostgreSQL-backed inbox.Store.
 type Store struct {

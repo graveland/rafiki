@@ -29,6 +29,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/tasks"
@@ -101,6 +102,20 @@ func cutEventually(t *testing.T, ctx context.Context, what string, ready func() 
 		case <-tick.C:
 		}
 	}
+}
+
+// The exit status is published before the exit handler releases its claim.
+// Retry only the precise claim conflict, never a refusal from the resume itself.
+func (f *managedCutFixture) resumeAfterClaim(id string) {
+	f.t.Helper()
+	cutEventually(f.t, f.ctx, "Resume after lifecycle claim release", func() bool {
+		_, err := f.client.Resume(f.ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
+		if rpcreason.Reason(err) == protocol.ErrNotResumable && strings.Contains(err.Error(), "lifecycle operation already in progress") {
+			return false
+		}
+		assert.NewAborting(f.t).NoError(err, "%s", f.d.stderr.tail(6000))
+		return true
+	}, f.d.stderr)
 }
 
 func (f *managedCutFixture) spawn(pin string) string {
@@ -522,8 +537,7 @@ func TestCompactionClaudeManagedClearNoReset(t *testing.T) {
 					row, err := f.client.GetChild(ctx, authorize(f.token, connect.NewRequest(&pb.GetChildRequest{ChildId: id})))
 					return err == nil && row.Msg.GetChild().GetStatus() == "exited"
 				}, f.d.stderr)
-				_, err := f.client.Resume(ctx, authorize(f.token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
-				ck.NoError(err, "%s", f.d.stderr.tail(5000))
+				f.resumeAfterClaim(id)
 				f.awaitIdle(id)
 			}
 			f.send(id, "delivery works without a reset")

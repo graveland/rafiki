@@ -52,14 +52,14 @@ func (c *Controller) claudeBootPhase(ctx context.Context, rec childstore.ChildRe
 			break
 		}
 		// A fully settled older cut must not stop a healthy live launch on boot.
-		rows, err := c.inboxStore.Pending(ctx, rec.ChildID)
+		// Absence from Pending is not proof of consumption (sent, dropped or
+		// missing). Missing rows fail closed, not into generic recovery.
+		state, err := c.claudeHandoverState(ctx, op)
 		if err != nil {
 			return op, false, false, err
 		}
-		for _, row := range rows {
-			if row.ID == op.ID && row.Source == claudeHandoverSource {
-				return op, shouldAutoResume(rec), true, nil
-			}
+		if state != "consumed" {
+			return op, shouldAutoResume(rec), true, nil
 		}
 	case compactops.PhaseFailed, compactops.PhaseCancelled:
 		return op, false, rec.Labels[claudeCutOpLabel] == op.ID, nil

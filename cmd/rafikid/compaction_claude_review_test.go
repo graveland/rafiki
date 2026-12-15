@@ -379,3 +379,59 @@ func TestCompactionClaudeCloseRefusesExitedBootPlaceholder(t *testing.T) {
 	c.releaseCompaction(id)
 	a.NoError(c.Close(id))
 }
+
+func TestCompactionClaudeDoneReservedRowSurvivesGenericDelivery(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires the enabled candidate overlay")
+	}
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	c.inboxStore = inboxdb.New(f.pool)
+	op, err := c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	a.NoError(c.ensureClaudeHandoverRow(t.Context(), op, "reserved"))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.agent_inbox WHERE id=$1`, op.ID)
+	})
+	a.NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.SessionID = captureNew
+		s.Labels[claudeCutOpLabel] = op.ID
+		s.Labels[claudeCutHeadLabel] = "fixture-head"
+		s.Labels[childstore.DarajaLaunchLabel] = "fixture-launch"
+		s.Labels["rafiki/executor"] = "fixture-pin"
+	}))
+	snap, _ := c.st.Get(id)
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$1,session_id=$2 WHERE child_id=$3`, snap.Labels, snap.SessionID, id)
+	a.NoError(err)
+	op, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseDone, compactops.Fields{})
+	a.NoError(err)
+	q := inbox.NewQueue(inbox.QueueConfig{Store: c.inboxStore, Deliver: c.deliverInbox})
+	a.True(errors.Is(q.DeliverAll(t.Context(), id), errInboxCompactionHeld), "no in-memory hold; the durable intent must protect the row")
+	state, err := c.claudeHandoverState(t.Context(), op)
+	a.NoError(err)
+	a.Eq("pending", state)
+
+	// Exercise the store half separately: a drop racing the live attempt
+	// must not commit the label removal when consumption refuses the row.
+	n, err := c.inboxStore.Reject(t.Context(), []string{op.ID}, "fixture dropped legacy row")
+	a.NoError(err)
+	a.Eq(1, n)
+	a.True(errors.Is(c.consumeClaudeHandover(t.Context(), op, snap, false), errDarajaBindingMismatch))
+	var label, head string
+	a.NoError(f.pool.QueryRow(t.Context(), `SELECT coalesce(labels->>'rafiki/compaction-op',''),coalesce(labels->>'rafiki/compaction-head','') FROM conversations.child WHERE child_id=$1`, id).Scan(&label, &head))
+	a.Eq(op.ID, label, "failed consume must retain the durable boot fence")
+	a.Eq("fixture-head", head)
+	state, err = c.claudeHandoverState(t.Context(), op)
+	a.NoError(err)
+	a.Eq("dropped", state)
+	// The dormant boot association can outlast the ordinary inbox TTL.
+	// Roll only this fixture's acceptance past the sweep cutoff.
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.agent_inbox SET accepted_at=$2 WHERE id=$1`, op.ID, time.Now().Add(-48*time.Hour))
+	a.NoError(err)
+	_, err = c.inboxStore.Sweep(t.Context(), time.Now().Add(-24*time.Hour))
+	a.NoError(err)
+	state, err = c.claudeHandoverState(t.Context(), op)
+	a.NoError(err)
+	a.Eq("dropped", state)
+}

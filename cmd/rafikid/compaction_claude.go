@@ -487,7 +487,13 @@ func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopE
 		return err
 	}
 	cr := run.claude
-	if snap, ok := c.st.Get(id); ok && snap.Labels[claudeCutOpLabel] == op.ID &&
+	snap, ok := c.st.Get(id)
+	if ok && op.Phase == compactops.PhaseDone && op.BoundaryNodeID != "" && snap.Labels[claudeCutOpLabel] == "" {
+		// Consumption already cleared the association. Kill still owes the
+		// current runner's stop, but there is no cut left to roll back.
+		return nil
+	}
+	if ok && snap.Labels[claudeCutOpLabel] == op.ID &&
 		(op.Phase == compactops.PhaseRelaunching || op.Phase == compactops.PhaseDelivering || op.Phase == compactops.PhaseDone) {
 		if cr != nil && cr.cut != nil {
 			c.sealPendingCaptureCut(cr.cut)
@@ -544,7 +550,7 @@ func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopE
 			} else if snap.Labels[claudeCutStrictCaptureLabel] != "true" || !c.restoreClaudeBootCapture(cleanup, childstore.RecordFromSnapshot(snap)) {
 				c.unsealClaudeBootFence(id)
 			}
-			return c.consumeClaudeHandover(cleanup, op, snap)
+			return c.consumeClaudeHandover(cleanup, op, snap, true)
 		}
 	}
 	if op.BoundaryNodeID != "" {
@@ -640,13 +646,23 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			}
 			op = next
 		}
+		if op.NewSessionID != snap.SessionID {
+			c.retryCompaction(id, op.ID, run)
+			return
+		}
+		state, err := c.claudeHandoverState(ctx, op)
+		if err != nil {
+			c.retryCompaction(id, op.ID, run)
+			return
+		}
 		var resumeErr error
-		if _, live := c.cm.Get(id); !live && op.NewSessionID == snap.SessionID {
+		ch, live := c.cm.Get(id)
+		if !live || state == "dropped" {
 			if !c.claudeExecutorLive(bindingOf(snap).executor) && c.now().Before(run.deadline) {
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
-			if err := c.stopClaudeExactClaimed(ctx, snap, nil); err != nil {
+			if err := c.stopClaudeExactClaimed(ctx, snap, ch); err != nil {
 				if !c.drivingClaudeCompaction(id, run) {
 					return
 				}
@@ -678,7 +694,7 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 			}
 			// Consume the witnessed event before the ordinary launch clears
 			// its association, not after a successful launch.
-			if err := c.consumeClaudeHandover(ctx, op, snap); err != nil {
+			if err := c.consumeClaudeHandover(ctx, op, snap, true); err != nil {
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
@@ -689,7 +705,7 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
-			if err := c.consumeClaudeHandover(ctx, op, snap); err != nil {
+			if err := c.consumeClaudeHandover(ctx, op, snap, false); err != nil {
 				c.retryCompaction(id, op.ID, run)
 				return
 			}
@@ -757,17 +773,30 @@ func (c *Controller) finishOrDeliverClaudeCompaction(ctx context.Context, op com
 	c.scheduleCompaction(id, op.ID, time.Second)
 }
 
-func (c *Controller) consumeClaudeHandover(ctx context.Context, op compactops.Op, snap childstore.Snapshot) error {
+func (c *Controller) claudeHandoverState(ctx context.Context, op compactops.Op) (string, error) {
+	var state string
+	err := c.pool.QueryRow(ctx, `SELECT state FROM conversations.agent_inbox WHERE child_id=$1 AND id=$2 AND source=$3`, op.ChildID, op.ID, claudeHandoverSource).Scan(&state)
+	return state, err
+}
+
+// Only callers with an exact stop may reconcile a previously dropped row.
+// Lock the child first, but clear the labels only if the same statement
+// consumed the exact reserved row. A zero-row update must not unseal boot.
+func (c *Controller) consumeClaudeHandover(ctx context.Context, op compactops.Op, snap childstore.Snapshot, stoppedExactly bool) error {
 	b := bindingOf(snap)
-	tag, err := c.pool.Exec(ctx, `WITH current_child AS (
- UPDATE conversations.child SET labels=labels - 'rafiki/compaction-op' - 'rafiki/compaction-head'
+	tag, err := c.pool.Exec(ctx, `WITH current_child AS MATERIALIZED (
+ SELECT child_id FROM conversations.child
  WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL AND labels->>'rafiki/executor'=$3
  AND labels->>'rafiki/daraja-notice-launch'=$4 AND coalesce(labels->>'rafiki/compaction-op',$5)=$5
- AND session_id=$6 AND coalesce(owner_user_id::text,'')=$7
+ AND session_id=$6 AND coalesce(owner_user_id::text,'')=$7 FOR UPDATE
+ ), consumed AS (
+ UPDATE conversations.agent_inbox SET state='consumed',drop_reason=NULL,updated_at=now()
+ WHERE child_id=(SELECT child_id FROM current_child) AND id=$5 AND source='handover'
+ AND (state IN ('pending','sent','consumed') OR ($8 AND state='dropped'))
  RETURNING child_id
- ) UPDATE conversations.agent_inbox SET state='consumed',updated_at=now()
- WHERE child_id=(SELECT child_id FROM current_child) AND id=$5 AND source='handover' AND state IN ('pending','sent','consumed')`,
-		op.ChildID, c.daemonID, b.executor, b.launch, op.ID, snap.SessionID, snap.OwnerUserID)
+ ) UPDATE conversations.child SET labels=labels - 'rafiki/compaction-op' - 'rafiki/compaction-head'
+ WHERE child_id=(SELECT child_id FROM consumed)`,
+		op.ChildID, c.daemonID, b.executor, b.launch, op.ID, snap.SessionID, snap.OwnerUserID, stoppedExactly)
 	if err != nil {
 		return err
 	}

@@ -3885,6 +3885,15 @@ prepared prompt and publish the live `compact` boundary before `compaction_end`.
 The status pair also brackets a failed attempt; it is not a commit receipt. A
 phase conflict rolls back the append and emits neither an error nor a boundary.
 
+Claude agent-written compaction is gated off. In the candidate recovery path,
+`done` records a durable hand-over witness, not the retirement of its inbox row.
+A dropped reserved row is neither an acknowledgement nor stop evidence. The
+associated row survives inbox delivery and retention until reconciliation or
+closure. Recovery can settle a dropped row and reuse the witnessed session only
+after exact stop proof for the replacement; it consumes the same row and clears
+the association together. An unconfirmed stop cannot authorize an ordinary
+resume of that session.
+
 After live `compact` admission, fundi ends the turn but parks already-queued
 input (including steers and slash commands) without acknowledging it. The daemon
 can dispatch the frame at idle; only a successful local append followed by

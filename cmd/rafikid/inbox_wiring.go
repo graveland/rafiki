@@ -362,11 +362,12 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		// Already inside the queue's child lock. Retire only inactive reserved
 		// rows, with a durable owner/phase check against a concurrent re-drive.
 		tag, err := c.pool.Exec(ctx, `WITH owned AS MATERIALIZED (
- SELECT child_id FROM conversations.child WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL FOR UPDATE
+ SELECT child_id, labels->>'rafiki/compaction-op' AS cut FROM conversations.child
+ WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL FOR UPDATE
  ) UPDATE conversations.agent_inbox i SET state='dropped', drop_reason='inactive compaction hand-over',updated_at=now()
  WHERE i.child_id=(SELECT child_id FROM owned) AND i.id=ANY($3) AND i.source='handover' AND i.state='pending'
  AND NOT EXISTS (SELECT 1 FROM conversations.child_compaction op WHERE op.child_id=i.child_id AND op.id=i.id
- AND op.phase NOT IN ('cancelled','failed','done'))`, b.ChildID, c.daemonID, b.IDs)
+ AND (op.phase NOT IN ('cancelled','failed','done') OR (op.phase='done' AND op.id=(SELECT cut FROM owned))))`, b.ChildID, c.daemonID, b.IDs)
 		if err != nil {
 			return false, err
 		}
