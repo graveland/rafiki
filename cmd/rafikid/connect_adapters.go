@@ -517,20 +517,21 @@ func (l connectLifecycle) Spawn(ctx context.Context, p connectapi.SpawnParams) (
 // connectapi.SpawnParams's doc comment) and stays false, its framed default.
 func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 	return protocol.SpawnRequest{
-		Cwd:              p.Cwd,
-		Name:             p.Name,
-		Model:            p.Model,
-		Kind:             p.Kind,
-		Preset:           p.Preset,
-		Prefill:          p.Prefill,
-		Script:           p.Script,
-		Sandbox:          p.Sandbox,
-		ForkFrom:         p.ForkFrom,
-		FromTag:          p.FromTag,
-		Labels:           p.Labels,
-		ParentChildID:    p.ParentChildID,
-		ExecutorSelector: p.ExecutorSelector,
-		Executors:        p.Executors,
+		Cwd:                p.Cwd,
+		Name:               p.Name,
+		Model:              p.Model,
+		Kind:               p.Kind,
+		Preset:             p.Preset,
+		PresetKindOverride: p.PresetKindOverride,
+		Prefill:            p.Prefill,
+		Script:             p.Script,
+		Sandbox:            p.Sandbox,
+		ForkFrom:           p.ForkFrom,
+		FromTag:            p.FromTag,
+		Labels:             p.Labels,
+		ParentChildID:      p.ParentChildID,
+		ExecutorSelector:   p.ExecutorSelector,
+		Executors:          p.Executors,
 		// TRI-STATE, copied as the pointer: nil is "the wire sent no set, so the
 		// child inherits its spawner's", which Controller.Spawn resolves once at
 		// spawn. Dereferencing it here would collapse that into "none".

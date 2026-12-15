@@ -590,6 +590,18 @@ message SpawnRequest {
   // bounds what a child may hand on.
   StringList secrets = 38;
 
+  // preset_kind_override lets `preset` apply to a spawn of a DIFFERENT kind:
+  // `kind` is then authoritative and the preset's kind is not compared with it,
+  // so a model switch can carry a claude preset onto a fundi fork. Only the
+  // fields the target kind can honour are applied; model, provider and (off a
+  // claude child) workspace_tools are the preset's kind-specific ones and are
+  // skipped. A script preset or a script kind is never overridable. It has no
+  // effect when `kind` is empty or equals the preset's kind, or when `preset`
+  // is empty.
+  // Child-allowed: it applies only a preset the caller could already name, and
+  // widens nothing a spawn of that preset does not.
+  bool preset_kind_override = 39;
+
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
   // spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";

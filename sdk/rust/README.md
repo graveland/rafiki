@@ -161,6 +161,12 @@ spawn (launch argv), an explicit `"rafiki"` is refused for other kinds and
 without an executor pool, and it is set the same way —
 `workspace_tools: "rafiki".into()` on the generated `SpawnRequest`, no wrapper.
 
+`SpawnRequest.preset_kind_override` lets `preset` apply to a spawn of a different
+`kind`: the request's kind wins and the preset contributes only what that kind
+honours (its model, provider and, off a claude child, `workspace_tools` are
+skipped). Set `preset_kind_override: true` on the generated `SpawnRequest`; no
+wrapper is added.
+
 `SpawnRequest.executors` names the executors the child may address (machine
 labels or ids), chosen from the spawner's own set: set it on the generated
 `SpawnRequest` (`executors: vec!["greyshift".into()]`), no wrapper. A one-member

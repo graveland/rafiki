@@ -63,3 +63,18 @@ func TestSpawnWorkspaceToolsForwardedToLifecycle(t *testing.T) {
 		c.Eq(v, f.got.WorkspaceTools, "SpawnParams.WorkspaceTools for %q", v)
 	}
 }
+
+// TestSpawnPresetKindOverrideForwardedAndChildAllowed pins field 39: a child
+// caller may set it (it only applies a preset the caller could already name)
+// and it reaches the lifecycle's SpawnParams.
+func TestSpawnPresetKindOverrideForwardedAndChildAllowed(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &fakeLifecycle{}
+	s := childScopedServer(f)
+
+	_, err := s.Spawn(context.Background(), connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd: "/tmp", Preset: "p", Kind: "fundi", PresetKindOverride: true,
+	}))
+	c.Require().NoError(err, "child Spawn with preset_kind_override refused")
+	c.True(f.got.PresetKindOverride, "SpawnParams.PresetKindOverride: %+v", f.got)
+}

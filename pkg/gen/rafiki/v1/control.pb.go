@@ -2791,6 +2791,17 @@ type SpawnRequest struct {
 	// Child-allowed: the use-time ancestor check, not this classification,
 	// bounds what a child may hand on.
 	Secrets *StringList `protobuf:"bytes,38,opt,name=secrets,proto3" json:"secrets,omitempty"`
+	// preset_kind_override lets `preset` apply to a spawn of a DIFFERENT kind:
+	// `kind` is then authoritative and the preset's kind is not compared with it,
+	// so a model switch can carry a claude preset onto a fundi fork. Only the
+	// fields the target kind can honour are applied; model, provider and (off a
+	// claude child) workspace_tools are the preset's kind-specific ones and are
+	// skipped. A script preset or a script kind is never overridable. It has no
+	// effect when `kind` is empty or equals the preset's kind, or when `preset`
+	// is empty.
+	// Child-allowed: it applies only a preset the caller could already name, and
+	// widens nothing a spawn of that preset does not.
+	PresetKindOverride bool `protobuf:"varint,39,opt,name=preset_kind_override,json=presetKindOverride,proto3" json:"preset_kind_override,omitempty"`
 	// The three budgets are optional because zero and unset differ, in OPPOSITE
 	// directions per field: unset max_depth means 1 and zero means "may not
 	// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -3076,6 +3087,13 @@ func (x *SpawnRequest) GetSecrets() *StringList {
 		return x.Secrets
 	}
 	return nil
+}
+
+func (x *SpawnRequest) GetPresetKindOverride() bool {
+	if x != nil {
+		return x.PresetKindOverride
+	}
+	return false
 }
 
 func (x *SpawnRequest) GetMaxDepth() int32 {
@@ -25399,7 +25417,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\vPrefillRead\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05start\x18\x02 \x01(\x05R\x05start\x12\x10\n" +
-	"\x03end\x18\x03 \x01(\x05R\x03end\"\xd4\r\n" +
+	"\x03end\x18\x03 \x01(\x05R\x03end\"\x86\x0e\n" +
 	"\fSpawnRequest\x12\x10\n" +
 	"\x03cwd\x18\x01 \x01(\tR\x03cwd\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
@@ -25442,7 +25460,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\rhome_executor\x18# \x01(\tR\fhomeExecutor\x12'\n" +
 	"\x0fworkspace_tools\x18$ \x01(\tR\x0eworkspaceTools\x12\x1c\n" +
 	"\texecutors\x18% \x03(\tR\texecutors\x12/\n" +
-	"\asecrets\x18& \x01(\v2\x15.rafiki.v1.StringListR\asecrets\x12 \n" +
+	"\asecrets\x18& \x01(\v2\x15.rafiki.v1.StringListR\asecrets\x120\n" +
+	"\x14preset_kind_override\x18' \x01(\bR\x12presetKindOverride\x12 \n" +
 	"\tmax_depth\x18\b \x01(\x05H\x00R\bmaxDepth\x88\x01\x01\x12\x1e\n" +
 	"\bmax_cost\x18\t \x01(\x01H\x01R\amaxCost\x88\x01\x01\x12&\n" +
 	"\fmax_children\x18\n" +

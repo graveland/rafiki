@@ -44,3 +44,9 @@ def test_spawn_workspace_tools_default_leaves_field_unset():
 def test_spawn_workspace_tools_rejects_unknown_value(bad):
     with pytest.raises(ValueError, match='workspace_tools must be "native" or "rafiki"'):
         _capture(workspace_tools=bad)
+
+def test_spawn_preset_kind_override_maps_to_request():
+    seen = _capture(preset="p", kind="fundi", preset_kind_override=True)
+    assert seen["request"].preset_kind_override is True
+    assert seen["request"].to_dict()["presetKindOverride"] is True
+    assert _capture(preset="p")["request"].preset_kind_override is False

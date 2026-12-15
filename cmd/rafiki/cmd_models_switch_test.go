@@ -47,3 +47,18 @@ func TestHomeExecutorCarriedIntoAModelSwitch(t *testing.T) {
 	c.Eq("", unlabelled.GetHomeExecutor(),
 		"an unlabelled source must leave the home to the daemon")
 }
+
+// A switch always lands on fundi while the source's preset may be of another
+// kind, so the preset rides along with the kind override instead of being
+// dropped or refused as a conflict.
+func TestSwitchSpawnRequestCarriesThePresetWithKindOverride(t *testing.T) {
+	c := assert.NewCollecting(t)
+	labels := map[string]string{"rafiki/preset": "claude:coordinator"}
+
+	req := switchSpawnRequest(&rafikiv1.ChildSummary{Kind: protocol.KindClaude, Labels: labels}, "c_01SRC", "fakeor/mini")
+	c.Eq("claude:coordinator", req.GetPreset(), "the preset is carried")
+	c.True(req.GetPresetKindOverride(), "the override is set so the daemon accepts the kind mismatch")
+
+	none := switchSpawnRequest(&rafikiv1.ChildSummary{Kind: protocol.KindClaude, Labels: map[string]string{}}, "c_01SRC", "fakeor/mini")
+	c.False(none.GetPresetKindOverride(), "no preset, no override")
+}

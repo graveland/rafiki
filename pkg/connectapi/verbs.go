@@ -414,6 +414,9 @@ var childAllowedSpawnFields = map[protoreflect.FieldNumber]bool{
 	// child can narrow what it was given but never widen it, and the sets are
 	// immutable after spawn.
 	38: true,
+	// 39 (preset_kind_override) is child-allowed: it applies only a preset the
+	// caller could already name, and skips the kind-specific fields.
+	39: true,
 }
 
 // firstOperatorOnlySet returns the wire name of the lowest-numbered field req
@@ -568,26 +571,27 @@ func (s *Server) Spawn(
 // pointer-ness on the three budgets.
 func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 	p := SpawnParams{
-		Cwd:              m.GetCwd(),
-		Name:             m.GetName(),
-		Model:            m.GetModel(),
-		Kind:             m.GetKind(),
-		Preset:           m.GetPreset(),
-		Prefill:          prefillFromProto(m.GetPrefill()),
-		Script:           scriptFromProto(m.GetScript()),
-		Sandbox:          sandboxSpecFromProto(m.GetSandbox()),
-		ForkFrom:         forkFromFromProto(m.GetForkFrom()),
-		FromTag:          m.GetFromTag(),
-		ParentChildID:    m.GetParentChildId(),
-		ExecutorSelector: m.GetExecutorSelector(),
-		Executors:        m.GetExecutors(),
-		Secrets:          stringListPtr(m.GetSecrets()),
-		SkipDerivedIndex: m.GetSkipDerivedIndex(),
-		Notify:           m.GetNotify(),
-		ExecutorRef:      m.GetExecutorRef(),
-		HomeExecutor:     m.GetHomeExecutor(),
-		WorkspaceTools:   m.GetWorkspaceTools(),
-		Labels:           m.GetLabels(),
+		Cwd:                m.GetCwd(),
+		Name:               m.GetName(),
+		Model:              m.GetModel(),
+		Kind:               m.GetKind(),
+		Preset:             m.GetPreset(),
+		PresetKindOverride: m.GetPresetKindOverride(),
+		Prefill:            prefillFromProto(m.GetPrefill()),
+		Script:             scriptFromProto(m.GetScript()),
+		Sandbox:            sandboxSpecFromProto(m.GetSandbox()),
+		ForkFrom:           forkFromFromProto(m.GetForkFrom()),
+		FromTag:            m.GetFromTag(),
+		ParentChildID:      m.GetParentChildId(),
+		ExecutorSelector:   m.GetExecutorSelector(),
+		Executors:          m.GetExecutors(),
+		Secrets:            stringListPtr(m.GetSecrets()),
+		SkipDerivedIndex:   m.GetSkipDerivedIndex(),
+		Notify:             m.GetNotify(),
+		ExecutorRef:        m.GetExecutorRef(),
+		HomeExecutor:       m.GetHomeExecutor(),
+		WorkspaceTools:     m.GetWorkspaceTools(),
+		Labels:             m.GetLabels(),
 
 		ConfigDir:          m.GetConfigDir(),
 		AppendSystemPrompt: m.GetAppendSystemPrompt(),

@@ -640,3 +640,51 @@ func TestPresetBindingOwnerAndAttribution(t *testing.T) {
 		t.Fatalf("dbless Put = %v, want the no-database refusal", err)
 	}
 }
+
+// An explicit PresetKindOverride lets a claude preset ride a fundi spawn: the
+// request's kind wins, the fields a fundi child honours come across, and the
+// claude endpoint's model and provider stay behind (the returned record, which
+// feeds routing, loses them too).
+func TestApplyPresetKindOverrideCarriesOnlyWhatTheTargetHonours(t *testing.T) {
+	ck := assert.NewAborting(t)
+	cost := 4.0
+	store := newFakePresetStore("owner-1", presets.Record{
+		ID: 7, Name: "claude:coordinator", Kind: presets.KindClaude,
+		Provider: "anthropic", Model: "claude-sonnet-5-5", Thinking: "high",
+		Labels:             map[string]string{"team": "x"},
+		Tools:              []string{"read"},
+		AppendSystemPrompt: "coordinate",
+		MaxCost:            &cost,
+		WorkspaceTools:     new(string),
+	})
+	c := presetController(store)
+	ctx := context.Background()
+
+	got, rec, err := c.applyPreset(ctx, protocol.SpawnRequest{
+		Preset: "claude:coordinator", Kind: protocol.KindFundi, Model: "openrouter/z-ai/glm-5.3-flash",
+		PresetKindOverride: true,
+	}, "owner-1")
+	ck.Require().NoError(err, "override applyPreset")
+	ck.Eq(protocol.KindFundi, got.Kind, "the request's kind stays authoritative")
+	ck.Eq("openrouter/z-ai/glm-5.3-flash", got.Model, "the request's model")
+	ck.Eq("", got.Provider, "the claude preset's provider is not carried")
+	ck.Eq("coordinate", got.AppendSystemPrompt, "the preset's prompt rides across")
+	ck.Eq("x", got.Labels["team"], "the preset's labels ride across")
+	ck.Require().NotNil(got.MaxCost, "the preset's budget rides across")
+	ck.Eq(4.0, *got.MaxCost, "max cost")
+	ck.Eq("read", got.Tools, "a fundi target honours the tool allowlist")
+	ck.Eq("high", got.Thinking, "a fundi target honours thinking")
+	ck.Eq("", got.WorkspaceTools, "workspace_tools is claude-only")
+	ck.Require().NotNil(rec, "record")
+	ck.Eq("", rec.Model, "the returned record must not feed the claude model into routing")
+	ck.Eq("", rec.Provider, "the returned record must not feed the claude provider into routing")
+	ck.Eq("claude:coordinator", rec.Name, "the record still names the preset for the label")
+
+	// Without the flag the same request is still the typo guard's conflict.
+	_, _, err = c.applyPreset(ctx, protocol.SpawnRequest{Preset: "claude:coordinator", Kind: protocol.KindFundi}, "owner-1")
+	wantInvalidArgs(t, err)
+
+	// A script is never overridable, in either direction.
+	_, _, err = c.applyPreset(ctx, protocol.SpawnRequest{Preset: "claude:coordinator", Kind: protocol.KindScript, PresetKindOverride: true}, "owner-1")
+	wantInvalidArgs(t, err)
+}

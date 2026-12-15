@@ -280,6 +280,12 @@ type SpawnRequest struct {
 	// fields then override or narrow. Empty means no preset.
 	Preset string `json:"preset,omitempty"`
 
+	// PresetKindOverride lets Preset apply to a spawn whose Kind differs from
+	// the preset's: Kind is authoritative and only the fields that kind can
+	// honour are applied (see SpawnRequest.preset_kind_override). It has no
+	// effect when Kind is empty or equal to the preset's.
+	PresetKindOverride bool `json:"presetKindOverride,omitempty"`
+
 	// Prefill lists files the child reads through its own Read tool, on its
 	// own executor, before its first turn; they're recorded as real
 	// tool_use/tool_result history. fundi runs the reads; claude is told to read them (system-prompt appendix). Empty means none.

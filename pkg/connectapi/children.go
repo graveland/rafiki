@@ -118,13 +118,15 @@ func timestampTime(ts *timestamppb.Timestamp) time.Time {
 // nothing; unset children = 4). Flattening any of them to a value silently
 // converts one meaning into the other.
 type SpawnParams struct {
-	Cwd              string
-	Name             string
-	Model            string
-	Kind             string
-	Preset           string
-	ParentChildID    string
-	ExecutorSelector string
+	Cwd    string
+	Name   string
+	Model  string
+	Kind   string
+	Preset string
+	// PresetKindOverride: see SpawnRequest.preset_kind_override; child-allowed.
+	PresetKindOverride bool
+	ParentChildID      string
+	ExecutorSelector   string
 	// Executors: see SpawnRequest.executors; child-allowed.
 	Executors []string
 	// Secrets: see SpawnRequest.secrets; child-allowed. TRI-STATE, carried as a

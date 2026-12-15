@@ -39,6 +39,8 @@ type switchClient struct {
 	// workspaceTools is the mode the fake source reports on GetChild (the mode
 	// the daemon resolved at spawn).
 	workspaceTools string
+	// sourceKind is the kind the fake source reports on GetChild.
+	sourceKind string
 }
 
 func (f *switchClient) record(ev string) {
@@ -52,6 +54,7 @@ func (f *switchClient) GetChild(_ context.Context, req *connect.Request[rafikiv1
 	src := &rafikiv1.ChildSummary{
 		ChildId: req.Msg.GetChildId(),
 		Name:    "scout",
+		Kind:    f.sourceKind,
 		Cwd:     "/work/scout",
 		Labels: map[string]string{
 			"rafiki/parent": "c_coord",
@@ -110,7 +113,30 @@ func (f *switchClient) SetRouting(_ context.Context, req *connect.Request[rafiki
 	return connect.NewResponse(&rafikiv1.SetRoutingResponse{ChildId: req.Msg.GetChildId(), Routing: req.Msg.GetDelta()}), nil
 }
 
-func newSwitchClient() *switchClient { return &switchClient{} }
+func newSwitchClient() *switchClient { return &switchClient{sourceKind: protocol.KindFundi} }
+
+// A claude source's preset is claude-kind, but a switch forks as fundi: the
+// preset still rides along, with the override telling the daemon the fork's
+// kind wins instead of refusing the mismatch.
+func TestSwitchAcrossKindsCarriesThePresetWithKindOverride(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("c_x")
+	client := newSwitchClient()
+	client.sourceKind = protocol.KindClaude
+	c.client = client
+
+	sm, sw := switchMsg(t, c, spawnParams{
+		kind:         protocol.KindFundi,
+		model:        "openrouter/z-ai/glm-5.3-flash",
+		switchSource: "c_src",
+		forkFrom:     &protocol.ForkFrom{ChildID: "c_src"},
+	})
+	ck.Require().NoError(sm.err, "spawn step")
+	ck.Require().NoError(sw.err, "switch finish")
+	ck.Require().Len(client.spawned, 1, "spawns")
+	ck.Eq("review:fixer", client.spawned[0].GetPreset(), "the preset is carried")
+	ck.True(client.spawned[0].GetPresetKindOverride(), "the override is set so the kind mismatch is not refused")
+}
 
 // switchMsg drives the two commands of a switch against the fake client: the
 // spawn step, then the finish step Update dispatches from spawnedMsg, exactly

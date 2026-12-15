@@ -420,8 +420,12 @@ func (c *Cockpit) switchRequest(ctx context.Context, p spawnParams) (*rafikiv1.S
 	}
 	// The source's preset re-resolves: its allowlists and prompt are part
 	// of "the same conversation"; its model loses to the switch's model.
+	// The preset's kind may differ from the fork's (a claude source switched to
+	// a non-Anthropic model forks as fundi), so the override tells the daemon
+	// the fork's kind wins and the preset contributes what that kind honours.
 	if pname := src.GetLabels()["rafiki/preset"]; pname != "" {
 		req.Preset = pname
+		req.PresetKindOverride = true
 	}
 	// A switch continues the same work on the same machine, so the fork keeps
 	// the source's home: cwd and CLAUDE.md only exist there. This is set

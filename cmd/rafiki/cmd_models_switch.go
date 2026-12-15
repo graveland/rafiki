@@ -129,7 +129,9 @@ func completeSwitchArgs(cmd *cobra.Command, args []string, toComplete string) ([
 // The source's preset re-resolves on the switch spawn: its tool, skill and MCP
 // allowlists and its prompt are part of "the same conversation", and the
 // preset's own model is overridden by the switch's explicit model (preset
-// resolves first, explicit fields win). A preset DELETED since the source
+// resolves first, explicit fields win). The preset may be of another kind than
+// the fork (a claude preset onto fundi), which PresetKindOverride permits: the
+// daemon then applies only the fields a fundi child honours. A preset DELETED since the source
 // spawned refuses the switch — a safe failure, both conversations remain. Plain
 // --fork-from does NOT carry the preset: pass -p yourself.
 //
@@ -154,8 +156,12 @@ func switchSpawnRequest(src *rafikiv1.ChildSummary, sourceChildID, model string)
 			ChildId: sourceChildID,
 		},
 	}
+	// A switch always forks as fundi while the source's preset may be claude
+	// kind, so the override tells the daemon the fork's kind wins and the preset
+	// contributes what a fundi child honours.
 	if pname := src.GetLabels()["rafiki/preset"]; pname != "" {
 		req.Preset = pname
+		req.PresetKindOverride = true
 	}
 	labels := map[string]string{}
 	for k, v := range src.GetLabels() {

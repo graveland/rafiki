@@ -447,6 +447,7 @@ class Client:
         prompt: "str | None" = None,
         *,
         preset: "str | None" = None,
+        preset_kind_override: bool = False,
         kind: "str | None" = None,
         name: "str | None" = None,
         model: "str | None" = None,
@@ -474,6 +475,13 @@ class Client:
         children idle until prompted, script children run their module).
         A managed Daraja error reporting an uncertain reservation includes the
         allocated child id and confirms that no launch RPC was sent.
+
+        ``preset_kind_override`` lets ``preset`` apply to a spawn of a
+        different ``kind``: ``kind`` then wins instead of conflicting, and the
+        preset contributes only what that kind can honour (its model, provider
+        and, off a claude child, ``workspace_tools`` are skipped). It has no
+        effect when ``kind`` is empty or equals the preset's, and a script is
+        never overridable.
 
         ``script`` is the ScriptSpec for kind="script": a dict
         ``{"repo": ..., "script": ..., "modules": [...], "args": [...]}`` or
@@ -565,6 +573,7 @@ class Client:
             executors=list(executors or []),
             home_executor=home_executor or "",
             preset=preset or "",
+            preset_kind_override=preset_kind_override,
             max_depth=max_depth,
             max_cost=max_cost,
             max_children=max_children,

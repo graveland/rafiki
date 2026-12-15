@@ -1042,6 +1042,7 @@ class SpawnRequest:
     workspace_tools: str = ""
     executors: list[str] = dataclasses.field(default_factory=list)
     secrets: Optional[StringList] = None
+    preset_kind_override: bool = False
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1118,6 +1119,8 @@ class SpawnRequest:
             out["executors"] = [x for x in self.executors]
         if self.secrets is not None:
             out["secrets"] = self.secrets.to_dict()
+        if self.preset_kind_override != False:
+            out["presetKindOverride"] = self.preset_kind_override
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1233,6 +1236,9 @@ class SpawnRequest:
         _v = _d.get("secrets")
         if _v is not None:
             obj.secrets = StringList.from_dict(_v)
+        _v = _d.get("presetKindOverride")
+        if _v is not None:
+            obj.preset_kind_override = _v
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)

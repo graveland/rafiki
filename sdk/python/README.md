@@ -97,6 +97,8 @@ on_workstation = c.spawn("check the build", kind="fundi", home_executor="greyshi
 # spawn (launch argv); an explicit "rafiki" is refused for other kinds and
 # without an executor pool rather than downgraded.
 remote = c.spawn(preset="impl", kind="claude", workspace_tools="rafiki")
+# `preset_kind_override=True` applies a preset to a spawn of another `kind`
+# (the kind wins; the preset's model/provider are skipped).
 
 # With a user or script credential: "prompt" (queues, the default), "steer",
 # "abort". Returns the inbox row id, or "" when nothing was queued (a

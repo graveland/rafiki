@@ -74,11 +74,30 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 	}
 
 	// Kind: the preset supplies it, the request may confirm it, and it may
-	// not contradict it — later steps branch on the resolved kind.
+	// not contradict it — later steps branch on the resolved kind. The one
+	// exception is an explicit PresetKindOverride, where the request's kind is
+	// authoritative and the preset contributes only what that kind can honour
+	// (a model switch carrying a claude preset onto a fundi fork). A script is
+	// never overridable in either direction: it has no LLM for the preset's
+	// fields to point at, and a script preset's fields mean nothing to an LLM.
+	override := req.PresetKindOverride && req.Kind != "" && req.Kind != rec.Kind
+	if override && (rec.Kind == presets.KindScript || req.Kind == protocol.KindScript) {
+		return req, nil, &connectapi.ControllerError{
+			Code:    protocol.ErrInvalidArgs,
+			Message: fmt.Sprintf("preset_kind_override does not apply to a %s preset or spawn", presets.KindScript),
+		}
+	}
+	// target is the kind the child will be; fundiTarget gates the fields only a
+	// fundi child honours, which an override never pushes onto another kind.
+	target := rec.Kind
+	if override {
+		target = req.Kind
+	}
+	fundiTarget := target == presets.KindFundi
 	switch {
 	case req.Kind == "":
 		req.Kind = rec.Kind
-	case req.Kind != rec.Kind:
+	case req.Kind != rec.Kind && !override:
 		return req, nil, &connectapi.ControllerError{
 			Code: protocol.ErrInvalidArgs,
 			Message: fmt.Sprintf("kind %q conflicts with preset %q (kind %q)",
@@ -90,7 +109,7 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 	// prompts/budgets: every field that only a fundi child can honour is
 	// refused, in this order, so a request that sets several reports the
 	// first.
-	if rec.Kind == presets.KindClaude || rec.Kind == presets.KindScript {
+	if target == presets.KindClaude || target == presets.KindScript {
 		for _, bad := range []struct {
 			field string
 			set   bool
@@ -126,13 +145,18 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 
 	// Model/provider/thinking: the request wins when non-empty, else the
 	// preset's.
-	if req.Provider == "" {
-		req.Provider = rec.Provider
+	// An override skips model and provider: they name this preset kind's
+	// endpoints, which the other kind cannot resolve, and the request supplies
+	// its own.
+	if !override {
+		if req.Provider == "" {
+			req.Provider = rec.Provider
+		}
+		if req.Model == "" {
+			req.Model = rec.Model
+		}
 	}
-	if req.Model == "" {
-		req.Model = rec.Model
-	}
-	if req.Thinking == "" {
+	if req.Thinking == "" && (!override || fundiTarget) {
 		req.Thinking = rec.Thinking
 	}
 
@@ -142,7 +166,7 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 	// absent choice, a preset's pin and the daemon's default are decided. Resolved
 	// once here, like every other preset field: resume rebuilds from the child's
 	// own row and never comes back through this function.
-	if req.WorkspaceTools == "" && rec.WorkspaceTools != nil {
+	if req.WorkspaceTools == "" && rec.WorkspaceTools != nil && (!override || target == presets.KindClaude) {
 		req.WorkspaceTools = *rec.WorkspaceTools
 	}
 
@@ -163,7 +187,9 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 			Message: fmt.Sprintf("system_prompt is fixed by preset %q", req.Preset),
 		}
 	}
-	req.SystemPrompt = rec.SystemPrompt
+	if !override || fundiTarget {
+		req.SystemPrompt = rec.SystemPrompt
+	}
 	req.AppendSystemPrompt = joinNonEmpty(rec.AppendSystemPrompt, req.AppendSystemPrompt)
 
 	// Budgets: a nil request pointer takes a COPY of the preset's — never the
@@ -185,39 +211,43 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 
 	// Allowlists. Each is tri-state on the preset (nil = all, non-nil empty =
 	// none, else exactly those) and may only be NARROWED by the request.
-	toolList, toolOff, err := narrowAllowlist("tools", req.Preset, rec.Tools, splitComma(req.Tools), req.NoBuiltinTools)
-	if err != nil {
-		return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
-	}
-	if rec.Tools == nil && len(toolList) > 0 {
-		// An open preset leaves the kind's full tool surface available; a
-		// request may pick from it, but only by names that exist.
-		known := knownToolNames()
-		for _, name := range toolList {
-			if !known[name] {
-				return req, nil, &connectapi.ControllerError{
-					Code:    protocol.ErrInvalidArgs,
-					Message: fmt.Sprintf("unknown tool %q", name),
+	// An override applies these only to a fundi target: a claude child honours
+	// none of them, and its own spawn refuses them.
+	if !override || fundiTarget {
+		toolList, toolOff, err := narrowAllowlist("tools", req.Preset, rec.Tools, splitComma(req.Tools), req.NoBuiltinTools)
+		if err != nil {
+			return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+		}
+		if rec.Tools == nil && len(toolList) > 0 {
+			// An open preset leaves the kind's full tool surface available; a
+			// request may pick from it, but only by names that exist.
+			known := knownToolNames()
+			for _, name := range toolList {
+				if !known[name] {
+					return req, nil, &connectapi.ControllerError{
+						Code:    protocol.ErrInvalidArgs,
+						Message: fmt.Sprintf("unknown tool %q", name),
+					}
 				}
 			}
 		}
-	}
-	req.Tools = strings.Join(toolList, ",")
-	req.NoBuiltinTools = toolOff
+		req.Tools = strings.Join(toolList, ",")
+		req.NoBuiltinTools = toolOff
 
-	skillList, skillOff, err := narrowAllowlist("skills", req.Preset, rec.Skills, req.Skills, req.NoSkills)
-	if err != nil {
-		return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
-	}
-	req.Skills = skillList
-	req.NoSkills = skillOff
+		skillList, skillOff, err := narrowAllowlist("skills", req.Preset, rec.Skills, req.Skills, req.NoSkills)
+		if err != nil {
+			return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+		}
+		req.Skills = skillList
+		req.NoSkills = skillOff
 
-	mcpList, mcpOff, err := narrowAllowlist("mcp_servers", req.Preset, rec.MCPServers, req.MCPServers, req.NoMCP)
-	if err != nil {
-		return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+		mcpList, mcpOff, err := narrowAllowlist("mcp_servers", req.Preset, rec.MCPServers, req.MCPServers, req.NoMCP)
+		if err != nil {
+			return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+		}
+		req.MCPServers = mcpList
+		req.NoMCP = mcpOff
 	}
-	req.MCPServers = mcpList
-	req.NoMCP = mcpOff
 
 	// Secrets: the preset fills only a request that named nothing, the same
 	// fill-only-when-absent rule the allowlists follow. A nil preset value
@@ -231,9 +261,17 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 
 	// Context files: a preset that disables them cannot be re-enabled by a
 	// request; a request that disabled them stays disabled.
-	req.NoContextFiles = req.NoContextFiles || (rec.ContextFiles != nil && !*rec.ContextFiles)
+	if !override || fundiTarget {
+		req.NoContextFiles = req.NoContextFiles || (rec.ContextFiles != nil && !*rec.ContextFiles)
+	}
 
 	// req.Preset stays set: harmless, nothing downstream reads it.
+	if override {
+		// The returned record feeds routing resolution and the spawn's labels.
+		// Its model and provider belong to the other kind, so they must not
+		// reach routing as a base the request's own model merges over.
+		rec.Model, rec.Provider = "", ""
+	}
 	return req, &rec, nil
 }
 
