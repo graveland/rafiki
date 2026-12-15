@@ -194,12 +194,14 @@ func sdkBinDir(t *testing.T) string {
 	return dir
 }
 
-// sdkDriverEnv builds the environment one driver runs under: the scratch
-// profile dir (XDG_CONFIG_HOME), the sdk bin dir first on PATH, and every
-// ambient rafiki variable blanked — the same isolation cliCmd applies, for a
-// driver that resolves its daemon through the profile like a real user.
+// sdkDriverEnv isolates each driver and its CLI descendants. Only a supplied
+// test profile directory is shared; the fixture CLI remains first on PATH.
 func sdkDriverEnv(t *testing.T, configDir, binDir string) []string {
 	t.Helper()
+	scratch := t.TempDir()
+	if configDir == "" {
+		configDir = filepath.Join(scratch, "config")
+	}
 	path := os.Getenv("PATH")
 	if binDir != "" {
 		path = binDir + string(os.PathListSeparator) + path
@@ -209,11 +211,9 @@ func sdkDriverEnv(t *testing.T, configDir, binDir string) []string {
 		"RAFIKI_DEFAULT_MODEL=", "RAFIKI_DEFAULT_PRESET=", "RAFIKI_DEFAULT_LABELS=",
 		"RAFIKI_PROFILE=",
 		"RAFIKI_CHILD_CONNECT=",
-		"XDG_STATE_HOME="+cliStateDir(),
-		"XDG_CONFIG_HOME="+configDir,
 		"PATH="+path,
 	)
-	return env
+	return append(env, testProcessRoots(scratch, configDir)...)
 }
 
 // runSDKScript writes one driver script and runs it, failing with the

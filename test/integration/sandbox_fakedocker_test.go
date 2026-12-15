@@ -109,7 +109,7 @@ type fakeDocker struct {
 // newFakeDocker starts the fake on a unix socket under a temp dir.
 func newFakeDocker(t *testing.T) *fakeDocker {
 	t.Helper()
-	dir, err := os.MkdirTemp(socketTempBase(), "rafiki-fakedocker-")
+	dir, err := os.MkdirTemp(socketTempBase(), "rfd-")
 	assert.NewAborting(t).NoError(err, "mkdirtemp fake docker")
 	socketPath := filepath.Join(dir, "docker.sock")
 	ln, err := net.Listen("unix", socketPath)

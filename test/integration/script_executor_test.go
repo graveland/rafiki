@@ -43,7 +43,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -123,13 +122,9 @@ func enrollScriptExecutor(t *testing.T, g *grantDaemon, ownerName, ownerUserID s
 	})
 	c.NoError(err, "mint token")
 
-	base := ""
-	if runtime.GOOS == "darwin" {
-		base = "/tmp"
-	}
-	cache, err := os.MkdirTemp(base, "rafiki-excache-")
-	c.NoError(err, "mkdirtemp cache")
-	t.Cleanup(func() { os.RemoveAll(cache) })
+	// Daraja's per-child socket and its TMPDIR fallback both need a short
+	// executor cache/scratch root on Darwin.
+	cache := shortTempDir(t, "rfx-")
 
 	root := t.TempDir()
 	credFile := filepath.Join(t.TempDir(), "cred")

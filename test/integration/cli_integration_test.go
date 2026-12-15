@@ -10,34 +10,16 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/profile"
 
 	"github.com/multigres/testkit/assert"
-)
-
-// cliStateDir is a scratch XDG_STATE_HOME shared by every CLI invocation in
-// this package. One directory rather than one per call: the tests do not
-// assert on its contents, they only need it to not be the real one.
-func cliStateDir() string {
-	cliStateOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "rafiki-cli-state-")
-		if err != nil {
-			panic(err)
-		}
-		cliState = dir
-	})
-	return cliState
-}
-
-var (
-	cliStateOnce sync.Once
-	cliState     string
 )
 
 // writeCliProfile writes a minimal profiles.toml + current-profile pointer
@@ -57,18 +39,8 @@ func writeCliProfile(t *testing.T, configDir, socketPath string) {
 	c.NoError(os.WriteFile(filepath.Join(dir, "current-profile"), []byte("it\n"), 0o600), "write current-profile")
 }
 
-// cliCmd builds a rafiki invocation against d's daemon (nil for a --help-only
-// call that dials nothing), with the ambient RAFIKI_URL/RAFIKI_TOKEN/etc
-// BLANKED — those are retired variables the client now refuses outright (see
-// profile.CheckRetiredEnv) — and XDG_CONFIG_HOME pointed at a fresh scratch
-// directory holding a profile manifest for d's socket.//
-// The config dir is fresh PER CALL (t.TempDir()), not shared across a test's
-// several cliCmd invocations or across tests: every test here calls
-// t.Parallel(), and two daemons sharing one profiles.toml would race each
-// other's writes and occasionally dial the wrong socket.
-//
-// Later entries win for a duplicate exec.Cmd.Env key, so appending after
-// os.Environ() overrides whatever the shell exported.
+// cliCmd builds a rafiki invocation with private per-call state and a
+// scratch profile targeting d's socket (or a private bootstrap profile if nil).
 func cliCmd(t *testing.T, d *daemon, args ...string) *exec.Cmd {
 	t.Helper()
 	return cliCmdIn(t, d, "", args...)
@@ -89,8 +61,9 @@ func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir str
 	if slices.Contains(args, "executor") && slices.Contains(args, "serve") {
 		t.Fatal("executor serve must be started by newTestExecutorCommand")
 	}
+	scratch := t.TempDir()
 	if configDir == "" {
-		configDir = t.TempDir()
+		configDir = filepath.Join(scratch, "config")
 	}
 	if d != nil {
 		writeCliProfile(t, configDir, d.socketPath)
@@ -99,9 +72,8 @@ func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir str
 	// A setup/migrate descendant can retain stdout/stderr after the CLI
 	// exits or is killed. Bound the wait for those pipes to close as well.
 	cmd.WaitDelay = 2 * time.Second
-	// XDG_STATE_HOME too: `rafiki create` records the model it spawned into
-	// the client state file, so an un-isolated run writes a remembered model
-	// into the DEVELOPER's real preferences from a test daemon's fixture.
+	// Even if create loses --no-local-executor, its in-process executor
+	// must not see operator state. Only explicit test profiles are shared.
 	cmd.Env = append(os.Environ(),
 		"RAFIKI_URL=", "RAFIKI_TOKEN=", "RAFIKI_SOCKET=",
 		"RAFIKI_DEFAULT_MODEL=", "RAFIKI_DEFAULT_PRESET=", "RAFIKI_DEFAULT_LABELS=",
@@ -111,10 +83,98 @@ func cliCmdContextIn(ctx context.Context, t *testing.T, d *daemon, configDir str
 		// any RunE path that calls it, os.Exit(2) — killing this whole
 		// subprocess rather than just this one command).
 		"RAFIKI_PROFILE=",
-		"XDG_STATE_HOME="+cliStateDir(),
-		"XDG_CONFIG_HOME="+configDir,
 	)
+	cmd.Env = append(cmd.Env, testProcessRoots(scratch, configDir)...)
+	if err := checkCLIProcessRoots(scratch, configDir, cmd.Environ()); err != nil {
+		t.Fatal(err)
+	}
 	return cmd
+}
+
+// checkCLIProcessRoots checks the effective environment before returning a
+// launchable command. A caller-supplied test profile directory is the only
+// root allowed outside the fresh scratch. Callers that customize Env must
+// preserve this isolation (or supply their own private roots).
+func checkCLIProcessRoots(scratch, configDir string, env []string) error {
+	values := testProcessEnvValues(env)
+	if !filepath.IsAbs(configDir) || filepath.Clean(configDir) != configDir || values["XDG_CONFIG_HOME"] != configDir {
+		return fmt.Errorf("unsafe CLI fixture XDG_CONFIG_HOME: want the absolute test profile directory")
+	}
+	inside := func(path string) bool {
+		rel, err := filepath.Rel(scratch, path)
+		return err == nil && filepath.IsAbs(path) && filepath.Clean(path) == path && filepath.IsLocal(rel)
+	}
+	for _, key := range []string{"HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "TMPDIR"} {
+		if !inside(values[key]) {
+			return fmt.Errorf("unsafe CLI fixture %s: outside per-call scratch", key)
+		}
+	}
+	if !inside(paths.DefaultDataDirForEnv(func(key string) string { return values[key] })) {
+		return fmt.Errorf("unsafe CLI fixture: resolved data directory outside per-call scratch")
+	}
+	return nil
+}
+
+// No command is started, even though the constructed argv deliberately lacks
+// --no-local-executor. Resolve the fixture profiles in-process without dialing.
+func TestCLIAndSDKProcessRootIsolation(t *testing.T) {
+	outside := t.TempDir()
+	for _, key := range []string{"HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "XDG_CACHE_HOME", "TMPDIR"} {
+		t.Setenv(key, outside)
+	}
+	shared := t.TempDir()
+	bin := t.TempDir()
+	wantPATH := os.Getenv("PATH")
+	for _, key := range []string{paths.ExecutorEnvFileEnv, paths.ExecutorOverridesFileEnv} {
+		t.Setenv(key, filepath.Join(outside, "host.env"))
+	}
+	d := &daemon{socketPath: filepath.Join(shared, "test-daemon.sock")}
+	bootstrap := cliCmd(t, nil, "create", "would-start-local-executor")
+	profileCLI := cliCmdIn(t, d, shared, "create", "would-start-local-executor")
+	sdk := &exec.Cmd{Env: sdkDriverEnv(t, shared, bin)}
+	sdkBootstrap := &exec.Cmd{Env: sdkDriverEnv(t, "", "")}
+	seen := make(map[string]bool)
+	for _, tc := range []struct {
+		name   string
+		cmd    *exec.Cmd
+		shared bool
+		path   string
+	}{
+		{"CLI bootstrap", bootstrap, false, wantPATH},
+		{"CLI shared profile", profileCLI, true, wantPATH},
+		{"SDK shared profile", sdk, true, bin + string(os.PathListSeparator) + wantPATH},
+		{"SDK bootstrap", sdkBootstrap, false, wantPATH},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			values := testProcessEnvValues(tc.cmd.Environ())
+			home := values["HOME"]
+			ck.True(filepath.IsAbs(home) && home != outside && !seen[home], "expected unique fixture HOME, got %q", home)
+			seen[home] = true
+			config, socket := filepath.Join(home, "config"), filepath.Join(home, "run", "rafiki", "controller.sock")
+			if tc.shared {
+				config, socket = shared, d.socketPath
+			}
+			for key, want := range map[string]string{
+				"XDG_CONFIG_HOME": config, "XDG_DATA_HOME": filepath.Join(home, "data"),
+				"XDG_STATE_HOME": filepath.Join(home, "state"), "XDG_RUNTIME_DIR": filepath.Join(home, "run"),
+				"XDG_CACHE_HOME": home, "TMPDIR": home, "PATH": tc.path,
+				paths.ExecutorEnvFileEnv:       filepath.Join(home, "unused-executor.env"),
+				paths.ExecutorOverridesFileEnv: filepath.Join(home, "unused-executor-overrides.env"),
+			} {
+				ck.Eq(want, values[key], "%s", key)
+				if key != "PATH" {
+					t.Setenv(key, values[key])
+				}
+			}
+			t.Setenv("HOME", home)
+			dataDir := paths.DefaultDataDirForEnv(func(key string) string { return values[key] })
+			ck.Eq(filepath.Join(home, "data", "rafiki"), dataDir)
+			resolved, err := profile.Resolve(profile.Selection{})
+			ck.NoError(err)
+			ck.Eq(socket, resolved.Socket)
+		})
+	}
 }
 
 func TestCLIContextBoundsInheritedOutput(t *testing.T) {

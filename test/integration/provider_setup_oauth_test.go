@@ -130,7 +130,7 @@ base_url = "http://127.0.0.1:1/v1"
 	// allowlisted environment, not the ordinary CLI fixture inheritance.
 	setup.Env = []string{"PATH=" + bin, "HOME=" + home, "XDG_CONFIG_HOME=" + home,
 		"XDG_DATA_HOME=" + home, "XDG_STATE_HOME=" + home, "XDG_RUNTIME_DIR=" + home,
-		"XDG_CACHE_HOME=" + home, "SHELL=/bin/false", "OTEL_SDK_DISABLED=true"}
+		"XDG_CACHE_HOME=" + home, "TMPDIR=" + home, "SHELL=/bin/false", "OTEL_SDK_DISABLED=true"}
 	setup.Env = append(setup.Env, witnessEnv...)
 	out, err := setup.CombinedOutput()
 	ck.Error(err, "stub must prevent service installation")
