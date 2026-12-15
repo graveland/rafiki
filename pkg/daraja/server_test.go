@@ -91,7 +91,9 @@ func TestServerShutdownEndsTheProcessAndSignalsExit(t *testing.T) {
 // reaches Server.Shutdown instead of failing at dial after an inverted EOF.
 func TestServerShutdownRefusesAfterRelayEnds(t *testing.T) {
 	ck := assert.NewAborting(t)
-	bin := testChildBinary(t, "exit 3")
+	bin := testChildBinary(t, `printf 'ready\n'
+IFS= read -r release && [ "$release" = exit ] || exit 1
+exit 3`)
 	h := NewHost(HostOptions{Binary: bin, Spec: ChildSpec{Kind: KindScript, ExtraArgs: []string{bin}}})
 	ck.NoError(h.Start(), "Start")
 	t.Cleanup(func() { _, _, _ = h.Shutdown(0) })
@@ -102,6 +104,14 @@ func TestServerShutdownRefusesAfterRelayEnds(t *testing.T) {
 	ck.NoError(stream.Send(&darajapb.RelayRequest{}), "open Relay")
 	defer func() { _ = stream.CloseResponse() }()
 	ck.NoError(stream.CloseRequest(), "half-close Relay request stream")
+	// Wait for child output over the real Relay, not just a successful Send:
+	// only then has the handler admitted the stream. Release the script via
+	// its stdin pipe after the request side is closed so exit cannot race it.
+	ready, err := stream.Receive()
+	ck.NoError(err, "receive ready over Relay")
+	ck.Eq("ready\n", string(ready.GetStdout()), "child readiness marker")
+	ck.NoError(h.WriteStdin([]byte("exit\n")), "release child for natural exit")
+
 	resp, err := stream.Receive()
 	ck.NoError(err, "receive natural exit")
 	ck.Eq(int32(3), resp.GetExited().GetExitCode(), "natural exit arrived before EOF")
