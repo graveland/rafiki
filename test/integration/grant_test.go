@@ -23,11 +23,11 @@ import (
 	"time"
 
 	"connectrpc.com/connect"
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/store"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -42,15 +42,13 @@ type grantDaemon struct {
 	listenAddr  string
 }
 
-// requireExecutorDB skips loudly unless the executor store can reach postgres.
+// requireExecutorDB requires an explicit disposable test database. Never fall
+// back to RAFIKI_DB: the fixtures write to and may migrate this database.
 func requireExecutorDB(t *testing.T) string {
 	t.Helper()
 	dsn := os.Getenv("RAFIKI_TEST_DSN")
 	if dsn == "" {
-		dsn = os.Getenv("RAFIKI_DB")
-	}
-	if dsn == "" {
-		t.Skip("RAFIKI_TEST_DSN (or RAFIKI_DB) is not set; executor grant end-to-end requires postgres")
+		t.Skip("RAFIKI_TEST_DSN is not set; executor integration tests require postgres")
 	}
 	return dsn
 }
@@ -112,6 +110,16 @@ func chunk64(b []byte) string {
 // executor listener, and the TLS cert/key.
 func bootGrantDaemon(t *testing.T, dsn string) *grantDaemon {
 	t.Helper()
+
+	// The daemon does not migrate at startup. Apply the schema before it,
+	// the executor store, or row cleanup can touch it. Migrate is idempotent
+	// and serializes concurrent calls with a PostgreSQL advisory lock.
+	pool := openPool(t, dsn)
+	if err := store.Migrate(t.Context(), pool); err != nil {
+		pool.Close()
+		t.Fatalf("migrate grant fixture database: %v", err)
+	}
+	t.Cleanup(pool.Close)
 
 	base := ""
 	if runtime.GOOS == "darwin" {
@@ -198,20 +206,7 @@ func bootGrantDaemon(t *testing.T, dsn string) *grantDaemon {
 	// Connect-plane tests (script children on executors) dial it.
 	d.proxyURL = waitProxyListen(t, stderr)
 
-	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		d.stopDaemon()
-		t.Fatalf("connect pool: %v", err)
-	}
-	t.Cleanup(pool.Close)
-	// The constructor moved to pkg/executorsdb in 0acadf2 so pkg/executors
-	// stays pgx-free; the Store INTERFACE is still in pkg/executors, which is
-	// why grantDaemon.store keeps that type. Keeping the field typed as the
-	// interface is the point of the split, not an accident.
-	store := executorsdb.NewPostgresStore(pool)
-
-	return &grantDaemon{daemon: d, store: store, fingerprint: fp, listenAddr: listenAddr}
+	return &grantDaemon{daemon: d, store: executorsdb.NewPostgresStore(pool), fingerprint: fp, listenAddr: listenAddr}
 }
 
 // enrollExecutor mints a token and launches a native `rafiki executor serve`
@@ -366,6 +361,25 @@ func (g *grantDaemon) grantSpawnResp(t *testing.T, parent, selector, model strin
 		return nil, err
 	}
 	return resp.Msg, nil
+}
+
+// TestGrantFixtureMigratesFreshDatabase uses a database no other test can
+// migrate. Minting a token exercises the original failure without starting an
+// executor or spawning an agent.
+func TestGrantFixtureMigratesFreshDatabase(t *testing.T) {
+	seed := requireExecutorDB(t)
+	admin := openPool(t, seed)
+	t.Cleanup(admin.Close)
+	_, dsn := scratchDatabase(t, admin, seed, "grant_fixture", "template0")
+	t.Setenv("RAFIKI_TEST_DSN", dsn) // dropDaemonRows must target the same database.
+	g := bootGrantDaemon(t, dsn)
+
+	_, err := g.store.MintToken(t.Context(), executors.NewToken{
+		Isolation:     "none",
+		WorkspaceMode: "pinned",
+		ExpiresAt:     time.Now().Add(time.Hour),
+	})
+	assert.NewAborting(t).NoError(err, "mint token on a fresh database")
 }
 
 // TestGrant_NativeNarrowing drives the join over the wire with native
