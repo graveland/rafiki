@@ -19,24 +19,47 @@ import (
 // rebuilt wholesale) and their conversations' extracted_ordinal cleared, so
 // those cursors come back with Tail=nil and extract from scratch.
 func (s *Store) ExtractCursors(ctx context.Context, excluded []string, limit int) ([]recall.ExtractCursor, error) {
-	// Delete every window of a conversation that carries any window with an
-	// older extractor version, and clear what those conversations had read: a
-	// conversation with no windows and a stale extracted_ordinal would look
-	// caught up. Excluded conversations are never touched.
-	if _, err := s.pool.Exec(ctx, `WITH stale AS (
-			DELETE FROM conversations.conversation_window w
-			USING conversations.conversation c
-			WHERE w.conversation_id = c.id
-			  AND c.origin_entrypoint <> ALL($1)
-			  AND EXISTS (SELECT 1 FROM conversations.conversation_window v
-			              WHERE v.conversation_id = w.conversation_id AND v.extractor_version < $2)
-			RETURNING w.conversation_id)
-		UPDATE conversations.conversation SET extracted_ordinal = NULL
-		 WHERE id IN (SELECT conversation_id FROM stale)`,
-		excludedArg(excluded), recall.ExtractorVersion); err != nil {
+	if err := s.dropStaleWindows(ctx, excluded); err != nil {
 		return nil, err
 	}
 	return s.extractCursors(ctx, excluded, nil, limit)
+}
+
+// staleWindowBatch bounds how many conversations one cleanup statement
+// rebuilds, so a large upgrade deletes in many short transactions instead of
+// one that holds every affected conversation row locked until it ends.
+const staleWindowBatch = 200
+
+// dropStaleWindows deletes every window of a conversation that carries any
+// window with an older extractor version, and clears what those conversations
+// had read: a conversation with no windows and a stale extracted_ordinal would
+// look caught up. Excluded conversations are never touched. The stale set is
+// found through conversation_window_extractor_version, so a pass with nothing
+// stale is one index probe, and the loop runs until a batch comes back short.
+func (s *Store) dropStaleWindows(ctx context.Context, excluded []string) error {
+	for {
+		tag, err := s.pool.Exec(ctx, `WITH stale AS (
+				SELECT DISTINCT w.conversation_id
+				  FROM conversations.conversation_window w
+				  JOIN conversations.conversation c ON c.id = w.conversation_id
+				 WHERE w.extractor_version < $2
+				   AND c.origin_entrypoint <> ALL($1)
+				 LIMIT $3),
+			gone AS (
+				DELETE FROM conversations.conversation_window w
+				USING stale s
+				WHERE w.conversation_id = s.conversation_id
+				RETURNING 1)
+			UPDATE conversations.conversation SET extracted_ordinal = NULL
+			 WHERE id IN (SELECT conversation_id FROM stale)`,
+			excludedArg(excluded), recall.ExtractorVersion, staleWindowBatch)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() < staleWindowBatch {
+			return nil
+		}
+	}
 }
 
 // ExtractCursorsFor is ExtractCursors restricted to ids, without the

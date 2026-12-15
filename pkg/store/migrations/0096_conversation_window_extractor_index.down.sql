@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS conversations.conversation_window_extractor_version;

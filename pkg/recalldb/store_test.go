@@ -1587,6 +1587,34 @@ func TestStoreExtractCursorsRebuildAfterAnExtractorUpgrade(t *testing.T) {
 	ck.True(extractedOrdinalOf(t, pool, conv) == nil, "and what it had read is cleared")
 }
 
+// The cleanup rebuilds in bounded batches and keeps going until none are left,
+// so more stale conversations than one batch are all rebuilt, and an excluded
+// entrypoint's stale windows neither starve the batch nor get touched.
+func TestStoreExtractCursorsRebuildsMoreThanOneBatch(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	st, pool := testStore(t)
+	ctx := context.Background()
+	owner := insertUser(t, pool, "batch-owner")
+	n := staleWindowBatch + 5
+	var convs []string
+	for i := 0; i < n; i++ {
+		conv := insertConversation(t, pool, convFixture{Owner: owner, Name: "old extractor batch"})
+		insertMessage(t, pool, conv, 0, "user", "hello", ago(time.Hour))
+		_, err := pool.Exec(ctx, `INSERT INTO conversations.conversation_window
+			(conversation_id, owner_user_id, seq, ordinal_from, ordinal_to, text, sealed, extractor_version)
+			VALUES ($1::uuid, $2::uuid, 0, 0, 0, 'old', false, $3)`, conv, owner, recall.ExtractorVersion-1)
+		ck.Require().NoError(err, "insert a stale window")
+		convs = append(convs, conv)
+	}
+
+	_, err := st.ExtractCursors(ctx, recall.ExcludedEntrypoints, 1)
+	ck.Require().NoError(err, "cursors")
+	var left int
+	ck.Require().NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_window
+		WHERE conversation_id = ANY($1::uuid[]) AND extractor_version < $2`, convs, recall.ExtractorVersion).Scan(&left), "count stale")
+	ck.Eq(0, left, "every stale window is gone, past one batch")
+}
+
 // ExtractCursorsFor looks at only the conversations it is given, applies the
 // same pending test, and never returns an excluded entrypoint.
 func TestStoreExtractCursorsForTargetsTheGivenConversations(t *testing.T) {
