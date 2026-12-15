@@ -54,15 +54,15 @@ type compactionRun struct {
 	// stamp is immutable (including across Finalize transaction retries).
 	stamp time.Time
 	// installed is written by the runtime's synchronous native boundary event.
-	installed       bool               // guarded by compactMu
-	completed       int                // framed compaction_end count, guarded by compactMu
-	killRequested   bool               // guarded by compactMu; an operator stop beats reattach
-	attemptCancel   context.CancelFunc // guarded by compactMu; cancel the whole recovery driver attempt
-	closeWaiting    bool               // guarded by compactMu; pause Claude recovery while Close takes the claim
-	stopUnconfirmed bool               // guarded by compactMu; an exited Kill could not prove remote stop
-	leaseLost       bool               // guarded by compactMu; never reconcile on behalf of the new lease holder
-	dispatched      int                // completed count at the last accepted write, plus one
-	handoverRow     string             // sole Claude delivery, guarded by compactMu
+	installed          bool               // guarded by compactMu
+	completed          int                // framed compaction_end count, guarded by compactMu
+	killRequested      bool               // guarded by compactMu; an operator stop beats reattach
+	attemptCancel      context.CancelFunc // guarded by compactMu; cancel the whole recovery driver attempt
+	closeWaiting       bool               // guarded by compactMu; pause Claude recovery while Close takes the claim
+	killNeedsExactStop bool               // guarded by compactMu; an exited Kill owes exact stop reconciliation
+	leaseLost          bool               // guarded by compactMu; never reconcile on behalf of the new lease holder
+	dispatched         int                // completed count at the last accepted write, plus one
+	handoverRow        string             // sole Claude delivery, guarded by compactMu
 }
 
 func (c *Controller) holdCompaction(id, opID string) {
@@ -111,6 +111,13 @@ func (c *Controller) compactionStop(run *compactionRun) (killed, leaseLost bool)
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
 	return run.killRequested, run.leaseLost
+}
+
+func (c *Controller) claudeKillNeedsExactStop(id string) bool {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	run := c.compactRuns[id]
+	return run != nil && run.killNeedsExactStop
 }
 
 func (c *Controller) compactionExemptRow(childID, rowID string) bool {
@@ -436,6 +443,9 @@ func (c *Controller) compactionRowState(ctx context.Context, id string) (owned, 
 }
 
 func (c *Controller) checkCompactionOpen(ctx context.Context, id string, resume bool) error {
+	if claudeCompactionAvailable && c.claudeKillNeedsExactStop(id) {
+		return compactBusy()
+	}
 	if c.compactions == nil {
 		return nil
 	}
@@ -588,7 +598,7 @@ func (c *Controller) driveCompaction(id, opID string) {
 	defer cancel()
 	c.compactMu.Lock()
 	run := c.compactRuns[id]
-	if run == nil || c.compactHold[id] != opID || run.closeWaiting || run.stopUnconfirmed {
+	if run == nil || c.compactHold[id] != opID || run.closeWaiting {
 		c.compactMu.Unlock()
 		return
 	}
@@ -666,10 +676,16 @@ func (c *Controller) driveCompaction(id, opID string) {
 		}
 		if killed && !lost && claudeCompactionAvailable && op.ChildKind == protocol.KindClaude {
 			var stopErr error
-			if snap, ok := c.st.Get(id); ok && snap.Labels[claudeCutOpLabel] == op.ID {
+			requireProof := c.claudeKillNeedsExactStop(id)
+			if snap, ok := c.st.Get(id); ok && (requireProof || snap.Labels[claudeCutOpLabel] == op.ID) {
 				stopErr = c.stopClaudeExactClaimed(ctx, snap, nil)
+			} else if requireProof {
+				stopErr = errDarajaBindingMismatch
 			}
-			if err := c.finishKilledClaudeCut(ctx, id, stopErr); err != nil {
+			if attemptCtx.Err() != nil {
+				return // Close interrupted the attempt and will take the claim.
+			}
+			if err := c.finishKilledClaudeCut(ctx, id, stopErr, requireProof); err != nil || (requireProof && stopErr != nil) {
 				c.retryCompaction(id, opID, run)
 				return
 			}

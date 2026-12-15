@@ -3891,6 +3891,9 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 		}
 	}
 	defer c.spawnClaims.release(childID)
+	if claudeCompactionAvailable && c.claudeKillNeedsExactStop(childID) {
+		return protocol.SpawnResponseData{}, compactBusy()
+	}
 	if !autoResume {
 		if handled, res, err := c.resumeFailedClaudeCut(ctx, childID, apiKey); handled {
 			return res, err
@@ -3912,6 +3915,9 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 // tombstone that keeps a late resolve from minting a credential for a dead
 // child. See reopenVaultForRelaunch.
 func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey string, autoResume bool) (res protocol.SpawnResponseData, retErr error) {
+	if claudeCompactionAvailable && c.claudeKillNeedsExactStop(childID) {
+		return res, compactBusy()
+	}
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -4505,8 +4511,8 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		// Stop the local runner now, without revoking another goroutine's
 		// claim. A launch already in flight can publish a replacement, which
 		// we check again after acquiring the claim.
-		held := c.markCompactionStop(childID, true)
 		if ch != nil {
+			held := c.markCompactionStop(childID, true)
 			snap, _ := c.st.Get(childID)
 			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
 		}
@@ -4524,7 +4530,7 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		current, _ := c.cm.Get(childID)
 		if (current != nil && current != ch) || ch == nil || stopErr != nil || res.Abandoned {
 			ch = current
-			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
+			res, stopErr = c.stopForClaimedKill(context.WithoutCancel(ctx), childID, ch, shutdownTimeout, killTimeout)
 		} else {
 			// Admission may have installed the hold while we were stopping.
 			c.markCompactionStop(childID, true)
@@ -4537,41 +4543,53 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		c.endVaultAsync(childID)
 	}()
 	if claimed {
-		res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, c.markCompactionStop(childID, true), shutdownTimeout, killTimeout)
+		res, stopErr = c.stopForClaimedKill(context.WithoutCancel(ctx), childID, ch, shutdownTimeout, killTimeout)
 	}
 	return res, c.finishClaimedKill(ctx, childID, ch, res, stopErr)
 }
 
-// Only stopForKill produces this sentinel, under the held lifecycle claim.
-var errClaudeRecoveryClosed = &connectapi.ControllerError{Code: protocol.ErrChildExited, Message: "child has already exited and its close committed"}
+// Only stopForClaimedKill produces these sentinels, under the lifecycle claim.
+var (
+	errClaudeRecoveryClosed = &connectapi.ControllerError{Code: protocol.ErrChildExited, Message: "child has already exited and its close committed"}
+	errClaudeRecoveryReaped = &connectapi.ControllerError{Code: protocol.ErrChildExited, Message: "child has already exited"}
+	errClaudeKillPrecheck   = errors.New("could not admit Claude recovery Kill")
+)
 
 func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *child.Child, res protocol.KillResponseData, stopErr error) error {
-	if stopErr == errClaudeRecoveryClosed || errors.Is(stopErr, errClaudeStopNotAttempted) {
+	if stopErr == errClaudeRecoveryClosed || errors.Is(stopErr, errClaudeKillPrecheck) {
 		return stopErr
 	}
 
 	// No capture callback may adopt an armed /clear after the owning launch
 	// stopped. The command is no longer eligible for redelivery.
 	c.disarmFencedClear(childID, nil)
-	// An unwrapped Exited child with no stop receipt is not a successful
-	// Kill. Keep the recovery hold (and its teardown) for an explicit Close
-	// or Kill retry, rather than letting the driver cancel it as "killed".
+	// Preserve the typed remote answer independently of the database work.
+	// In particular, commit a durable witness now, but keep retrying exact
+	// stop reconciliation before releasing the hold.
 	var stop *connectapi.ControllerError
-	if claudeCompactionAvailable && ch == nil && errors.As(stopErr, &stop) && stop.Code == protocol.ErrExitedStopUnconfirmed {
-		c.compactMu.Lock()
-		run := c.compactRuns[childID]
-		if run != nil {
-			run.stopUnconfirmed = true
-		}
-		c.compactMu.Unlock()
-		if run != nil {
-			return stopErr
-		}
-	}
+	unknown := ch == nil && errors.As(stopErr, &stop) && stop.Code == protocol.ErrExitedStopUnconfirmed
 	if _, held := c.compactionHeld(childID); held && claudeCompactionAvailable {
-		if err := c.finishKilledClaudeCut(ctx, childID, stopErr); err != nil {
+		if unknown {
+			c.compactMu.Lock()
+			c.compactRuns[childID].killNeedsExactStop = true
+			c.compactMu.Unlock()
+		}
+		proofErr := stopErr
+		requireProof := c.claudeKillNeedsExactStop(childID)
+		if requireProof {
+			switch stopErr {
+			case errClaudeRecoveryReaped:
+				proofErr = nil
+			case nil:
+				proofErr = errDarajaBindingMismatch // a generic stop success is not exact proof
+			}
+		}
+		if err := c.finishKilledClaudeCut(ctx, childID, proofErr, requireProof); err != nil || (requireProof && proofErr != nil) {
 			c.kickCompaction(childID)
-			return &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "Claude compaction Kill reconciliation was not confirmed", Err: errors.Join(stopErr, err)}
+			if unknown {
+				return stopErr
+			}
+			return &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "Claude compaction Kill reconciliation was not confirmed", Err: errors.Join(proofErr, err)}
 		}
 	}
 
@@ -4593,9 +4611,9 @@ func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *
 	return stopErr
 }
 
-// Capture ch before stopping it: a held fundi runner can disappear from the
-// manager immediately after lifetime cancellation, and that is a successful stop.
-func (c *Controller) stopForKill(ctx context.Context, childID string, ch *child.Child, force bool, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
+// The exited-recovery precheck must precede Kill intent, including on the
+// contended path: a failed read must not cancel an otherwise untouched run.
+func (c *Controller) stopForClaimedKill(ctx context.Context, childID string, ch *child.Child, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
 	// A composed Close retry may Kill first because a lost commit reply left
 	// the recovery hold visible. Do not probe the executor or let Kill clear
 	// the hold that the retry still needs to finish that committed Close.
@@ -4606,7 +4624,7 @@ func (c *Controller) stopForKill(ctx context.Context, childID string, ch *child.
 				owned, closed, err := c.compactionRowState(lookup, childID)
 				cancel()
 				if err != nil {
-					return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "cannot check Claude recovery child state", Err: errors.Join(errClaudeStopNotAttempted, err)}
+					return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "cannot check Claude recovery child state", Err: errors.Join(errClaudeKillPrecheck, err)}
 				}
 				if owned && closed {
 					return protocol.KillResponseData{}, errClaudeRecoveryClosed
@@ -4614,7 +4632,19 @@ func (c *Controller) stopForKill(ctx context.Context, childID string, ch *child.
 			}
 		}
 	}
+	force := c.markCompactionStop(childID, true)
+	if snap, ok := c.st.Get(childID); claudeCompactionAvailable && ch == nil && ok && snap.Status == protocol.StatusExited && c.claudeKillNeedsExactStop(childID) {
+		if err := c.stopClaudeExactClaimed(ctx, snap, nil); err != nil {
+			return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrExitedStopUnconfirmed, Message: "remote Claude stop was not confirmed; check the pinned executor", Err: err}
+		}
+		return protocol.KillResponseData{}, errClaudeRecoveryReaped
+	}
+	return c.stopForKill(ctx, childID, ch, force, shutdownTimeout, killTimeout)
+}
 
+// Capture ch before stopping it: a held fundi runner can disappear from the
+// manager immediately after lifetime cancellation, and that is a successful stop.
+func (c *Controller) stopForKill(ctx context.Context, childID string, ch *child.Child, force bool, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
 	// Revoke the daraja's reconnect credential so a dead child cannot
 	// re-authenticate on a later port scan or stale-connection replay. The
 	// belt dies with the credential: a killed child is settled by the kill

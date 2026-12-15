@@ -162,7 +162,8 @@ func TestCompactionClaudeFreshResumeFencesUnprovenSession(t *testing.T) {
 // Build a durable hand-over without handing this controller its capture report:
 // the resumed driver knows only the persisted child association and its turn
 // attachment. A disconnected executor is not stop proof and cannot relaunch.
-func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
+func seedWitnessedClaudeRecovery(t *testing.T) (*forkFixture, string, compactops.Op) {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	f, id, op := compactionFixture(t)
 	c := f.ctrl
@@ -203,6 +204,13 @@ func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(int64(1), tag.RowsAffected())
 	c.holdCompaction(id, op.ID)
+	return f, id, op
+}
+
+func TestCompactionClaudeRecoversWitnessBeforeUnknownStop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, id, op := seedWitnessedClaudeRecovery(t)
+	c := f.ctrl
 	run := c.compactRuns[id]
 	run.deadline = c.now().Add(-time.Second)
 	run.claude = &claudeCompactionRun{}

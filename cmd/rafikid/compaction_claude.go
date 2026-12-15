@@ -473,7 +473,7 @@ func (c *Controller) restoreClaudeCutSession(ctx context.Context, op compactops.
 
 // Called after the claimed Kill attempted to stop the exact current launch.
 // A read error is not absence of a witness: leave the hold for reconciliation.
-func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopErr error) error {
+func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopErr error, requireProof bool) error {
 	c.compactMu.Lock()
 	run, opID := c.compactRuns[id], c.compactHold[id]
 	c.compactMu.Unlock()
@@ -526,22 +526,26 @@ func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopE
 					return err
 				}
 			}
-			if err := c.stopClaudeExactClaimed(cleanup, snap, nil); err != nil {
-				// Keep done and the association while retrying this exact
-				// launch. Never send this through generic cancellation.
+			if requireProof && stopErr != nil {
 				c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
-				if !c.now().Before(run.deadline) {
-					// Exhausted proof window: retain the committed boundary and
-					// sealed association for the explicit fresh-Resume path.
-					write, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-					defer stop()
-					reason := "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume"
-					if _, writeErr := c.compactions.Advance(write, op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason}); writeErr != nil {
-						return errors.Join(err, writeErr)
+				return nil // keep the witnessed cut done and retry exact stop
+			}
+			if !requireProof {
+				if err := c.stopClaudeExactClaimed(cleanup, snap, nil); err != nil {
+					c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
+					if !c.now().Before(run.deadline) {
+						// Exhausted proof window: retain the committed boundary and
+						// sealed association for the explicit fresh-Resume path.
+						write, stop := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+						defer stop()
+						reason := "Claude cut witnessed but replacement stop unconfirmed; use fresh Resume"
+						if _, writeErr := c.compactions.Advance(write, op.ID, c.daemonID, op.Phase, compactops.PhaseFailed, compactops.Fields{Error: &reason}); writeErr != nil {
+							return errors.Join(err, writeErr)
+						}
+						c.releaseCompaction(id)
 					}
-					c.releaseCompaction(id)
+					return err
 				}
-				return err
 			}
 			if cr != nil && cr.cut != nil {
 				if !c.finishDurableCaptureCut(cr.cut, w) {
@@ -557,6 +561,9 @@ func (c *Controller) finishKilledClaudeCut(ctx context.Context, id string, stopE
 		// A witnessed cut that could not be verified in the branch above
 		// is not a pre-witness cancellation. Keep its association and fence.
 		return errors.New("cannot reconcile witnessed Claude Kill")
+	}
+	if requireProof && stopErr != nil {
+		return nil // no rollback, inbox rejection or cancellation without proof
 	}
 	if cr != nil && (stopErr != nil || !c.abandonClaudeCut(cleanup, op, cr)) {
 		c.sealPendingCaptureCut(cr.cut)

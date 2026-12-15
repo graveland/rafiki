@@ -1083,3 +1083,9 @@ new field in the Close response. A caller composing Kill then Close should
 continue only on `child_exited` or `exited_stop_unconfirmed`, not on unrelated
 Kill failures. Do not interpret either Close or the latter error as proof of
 remote stop.
+
+A standalone Kill that returns `exited_stop_unconfirmed` does not confirm
+process exit. For a child held by Claude compaction recovery, the daemon keeps
+retrying exact stop reconciliation. If recovery Close already committed but
+local cleanup is pending, Kill returns `child_exited` without contacting the
+executor.
