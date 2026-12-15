@@ -1085,8 +1085,11 @@ Kill failures. Do not interpret either Close or the latter error as proof of
 remote stop.
 
 A standalone Kill that returns `exited_stop_unconfirmed` does not confirm
-process exit. For a child held by managed Claude compaction recovery, Kill
-intent survives daemon restart and never authorizes an automatic successor.
+process exit. If managed Claude compaction recovery still holds the child when
+Kill takes the lifecycle claim, Kill intent survives daemon restart and never
+authorizes an automatic successor. If recovery finishes while Kill waits, Kill
+still checks and stops the current launch. For a tracked recovery runner,
+success requires exact executor reaping and settlement releases the hold.
 Explicit Resume can attempt a fresh session on the pinned executor without
 waiting for remote stop proof; the old session stays fenced and the stored
 hand-over goes first. If recovery Close already committed but local cleanup is

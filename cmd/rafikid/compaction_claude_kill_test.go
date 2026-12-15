@@ -10,12 +10,15 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/adminpb"
@@ -529,4 +532,207 @@ func TestCompactionClaudeCloseRetiresInterruptedExplicitResume(t *testing.T) {
 	a.NoError(err)
 	a.Eq(compactops.PhaseDone, done.Phase)
 	a.Eq(witness.BoundaryNodeID, done.BoundaryNodeID)
+}
+
+// Pause after PostgreSQL consumed the hand-over but before the driver clears
+// its in-memory hold. Cancellation at this point cannot undo the commit.
+type pauseClaudeHandoverCommit struct {
+	committed chan context.Context
+	proceed   chan struct{}
+}
+
+type claudeHandoverCommitKey struct{}
+
+func (p pauseClaudeHandoverCommit) TraceQueryStart(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryStartData) context.Context {
+	if strings.HasPrefix(q.SQL, "WITH current_child AS (") && strings.Contains(q.SQL, "id=$5 AND source='handover'") {
+		return context.WithValue(ctx, claudeHandoverCommitKey{}, true)
+	}
+	return ctx
+}
+
+func (p pauseClaudeHandoverCommit) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, q pgx.TraceQueryEndData) {
+	if ctx.Value(claudeHandoverCommitKey{}) == true && q.Err == nil && q.CommandTag.RowsAffected() == 1 {
+		p.committed <- ctx
+		<-p.proceed
+	}
+}
+
+func TestCompactionClaudeTrackedKill(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires enabled candidate overlay")
+	}
+	for _, contend := range []bool{false, true} {
+		name := "settle-held"
+		if contend {
+			name = "driver-finishes"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := assert.NewAborting(t)
+			f, id, op := seedWitnessedClaudeRecovery(t)
+			c := f.ctrl
+			clk := driveKillRecoveryOnClock(c)
+			t.Cleanup(c.sched.Stop)
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+			defer cancel()
+			pause := pauseClaudeHandoverCommit{make(chan context.Context, 1), make(chan struct{})}
+			if contend {
+				config := f.pool.Config()
+				config.ConnConfig.Tracer = pause
+				pool, err := pgxpool.NewWithConfig(ctx, config)
+				a.NoError(err)
+				t.Cleanup(pool.Close)
+				c.pool = pool
+			}
+			dir, admin := wireHostedModelPeer(t, c, f.owner, fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > argv
+printf '%%s\n' "$$" > pid
+printf '%%s\n' '{"type":"system","subtype":"init","session_id":%q}'
+while read -r line; do :; done
+`, captureNew))
+			// Start the real guarded Host with the witness's session; then bind
+			// its actual launch to the seeded delivering operation.
+			seed, _ := c.st.Get(id)
+			c.releaseCompaction(id)
+			a.NoError(c.st.Update(id, func(s *childstore.Session) {
+				s.Cwd = dir
+				s.ExecutorSet = []string{u1ExecutorID}
+				s.Labels["rafiki/executor"] = u1ExecutorID
+				s.Labels["owner"] = f.owner
+				delete(s.Labels, claudeCutOpLabel)
+				delete(s.Labels, claudeCutHeadLabel)
+			}))
+			snap, _ := c.st.Get(id)
+			_, err := f.pool.Exec(ctx, `UPDATE conversations.child SET cwd=$2, labels=$3, executor_set=$4 WHERE child_id=$1`, id, dir, snap.Labels, snap.ExecutorSet)
+			a.NoError(err)
+			a.True(c.spawnClaims.tryClaim(id))
+			_, err = c.resumeClaimed(ctx, id, "", false)
+			c.spawnClaims.release(id)
+			a.NoError(err)
+			ch, tracked := c.cm.Get(id)
+			a.True(tracked && ch.IsManagedClaudeRunner())
+			waitForVaultLifecycle(t, "managed Claude init", func() bool { return ch.ClaudeInitSession() == captureNew })
+			snap, _ = c.st.Get(id)
+			b := bindingOf(snap)
+			launch, _ := ch.ManagedLaunch()
+			a.NotEq("", launch)
+			a.Eq(launch, b.launch)
+			pidBytes, err := os.ReadFile(filepath.Join(dir, "pid"))
+			a.NoError(err)
+			pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+			a.NoError(err)
+			a.True(pid > 1)
+			a.NoError(syscall.Kill(pid, 0), "guarded Claude process must be live before Kill")
+			labels := copyLabels(snap.Labels)
+			labels[claudeCutOpLabel], labels[claudeCutHeadLabel] = op.ID, seed.Labels[claudeCutHeadLabel]
+			_, err = f.pool.Exec(ctx, `UPDATE conversations.child SET labels=$2 WHERE child_id=$1`, id, labels)
+			a.NoError(err)
+			a.NoError(c.st.Update(id, func(s *childstore.Session) { s.Labels = copyLabels(labels) }))
+			c.holdCompaction(id, op.ID)
+
+			// A Shutdown ACK can arrive before Admin's Wait/proof-pipe read.
+			// Wait inside the observed query for the actual Admin receipt; do
+			// not synthesize REAPED or retag proof from a different generation.
+			var queries, reaped atomic.Int32
+			hook := hostedQueryHook(func(qctx context.Context, req *adminpb.QueryLaunchRequest, msg *adminpb.QueryLaunchResponse) error {
+				if req.GetChildId() != id || req.GetLaunchId() != b.launch {
+					return fmt.Errorf("unexpected stop query: %v", req)
+				}
+				queries.Add(1)
+				tick := time.NewTicker(5 * time.Millisecond)
+				defer tick.Stop()
+				for msg.Outcome != adminpb.LaunchOutcome_LAUNCH_OUTCOME_REAPED {
+					select {
+					case <-qctx.Done():
+						return qctx.Err()
+					case <-tick.C:
+						out, err := admin.AdminServer.QueryLaunch(qctx, connect.NewRequest(req))
+						if err != nil {
+							return err
+						}
+						msg.Outcome = out.Msg.Outcome
+					}
+				}
+				reaped.Add(1)
+				return nil
+			})
+			admin.queryHook.Store(&hook)
+			srv := connectapi.NewServer(nil)
+			srv.SetChildLifecycle(connectLifecycle{c: c})
+			client := mountPathSyncRoute(t, srv)
+			kill := func() error {
+				_, err := client.Kill(ctx, connect.NewRequest(&pb.KillRequest{ChildId: id}))
+				return err
+			}
+			if contend {
+				driverDone := make(chan struct{})
+				go func() { c.driveCompaction(id, op.ID); close(driverDone) }()
+				defer func() {
+					select {
+					case <-pause.proceed:
+					default:
+						close(pause.proceed)
+					}
+					<-driverDone
+				}()
+				var attempt context.Context
+				select {
+				case attempt = <-pause.committed:
+				case <-ctx.Done():
+					t.Fatal("driver never committed the hand-over")
+				}
+				_, held := c.compactionHeld(id)
+				a.True(held)
+				result := make(chan error, 1)
+				go func() { result <- kill() }()
+				select {
+				case <-attempt.Done():
+					a.ErrorIs(attempt.Err(), context.Canceled, "Kill must cancel the paused driver attempt")
+				case err := <-result:
+					t.Fatalf("Kill returned before driver released claim: %v", err)
+				case <-ctx.Done():
+					t.Fatal("Kill did not interrupt the paused driver")
+				}
+				a.NoError(syscall.Kill(pid, 0), "pre-claim Kill must not have stopped the process")
+				close(pause.proceed)
+				<-driverDone
+				a.NoError(<-result)
+			} else {
+				a.NoError(kill())
+			}
+			a.ErrorIs(syscall.Kill(pid, 0), syscall.ESRCH, "Kill reported success with the managed process still live")
+			_, tracked = c.cm.Get(id)
+			a.False(tracked)
+			a.Eq(int32(1), reaped.Load(), "success requires actual exact REAPED")
+			_, held := c.compactionHeld(id)
+			a.False(held, "exact-REAPED Kill must release the recovery hold")
+			clk.Advance(time.Minute)
+			a.Eq(int32(1), queries.Load(), "settled Kill owes no further probe")
+			a.Eq(int32(0), admin.reaps.Load(), "Kill must not generically reap the executor slot")
+			a.Eq(int32(1), admin.launches.Load(), "Kill must not automatically launch a successor")
+			var marker, state string
+			a.NoError(f.pool.QueryRow(ctx, `SELECT coalesce(labels->>'rafiki/compaction-kill-op',''), i.state
+				FROM conversations.child JOIN conversations.agent_inbox i USING(child_id) WHERE child_id=$1 AND i.id=$2`, id, op.ID).Scan(&marker, &state))
+			a.Empty(marker)
+			a.Eq("consumed", state)
+			done, err := c.compactions.Get(ctx, op.ID)
+			a.NoError(err)
+			a.Eq(compactops.PhaseDone, done.Phase)
+			a.NotEq("", done.BoundaryNodeID)
+
+			argv := filepath.Join(dir, "argv")
+			a.NoError(os.Remove(argv))
+			_, err = c.Resume(ctx, id, "")
+			a.NoError(err, "ordinary Resume must not be held by a settled Kill")
+			waitForVaultLifecycle(t, "ordinary Resume argv", func() bool {
+				runner, ok := c.cm.Get(id)
+				return ok && runner != ch && runner.ClaudeInitSession() == captureNew
+			})
+			args, err := os.ReadFile(argv)
+			a.NoError(err)
+			a.StrContains(string(args), "--resume\n"+captureNew+"\n")
+			a.Eq(int32(2), admin.launches.Load())
+			admin.queryHook.Store(nil)
+			a.NoError(kill(), "retire the resumed test Host before tearing down its relay")
+		})
+	}
 }

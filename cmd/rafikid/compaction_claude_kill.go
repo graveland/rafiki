@@ -103,9 +103,19 @@ func (c *Controller) isHeldManagedClaude(id string) bool {
 	return claudeCompactionAvailable && held && ok && snap.Kind == protocol.KindClaude && b.launch != "" && b.executor != ""
 }
 
-func (c *Controller) probeCurrentClaudeKillReaped(ctx context.Context, id string) error {
-	snap, ok := c.st.Get(id)
-	if !ok {
+// Cancel only the in-flight work. The claimed durable precheck must still
+// succeed before Kill becomes an intention the driver can act on.
+func (c *Controller) interruptClaudeKillAttempt(id string) {
+	c.compactMu.Lock()
+	defer c.compactMu.Unlock()
+	if run := c.compactRuns[id]; run != nil && run.attemptCancel != nil {
+		run.attemptCancel()
+	}
+}
+
+func (c *Controller) probeCurrentClaudeKillReaped(ctx context.Context, stopped childstore.Snapshot) error {
+	snap, ok := c.st.Get(stopped.ChildID)
+	if !ok || bindingOf(snap) != bindingOf(stopped) || snap.OwnerUserID != stopped.OwnerUserID {
 		return errDarajaBindingMismatch
 	}
 	return c.probeClaudeKillReaped(ctx, snap)
@@ -120,6 +130,8 @@ func (c *Controller) probeClaudeKillReaped(ctx context.Context, snap childstore.
 	if err := c.checkDarajaBinding(ctx, snap); err != nil {
 		return err
 	}
+	ctx, cancel := context.WithTimeout(ctx, exactStopWindow)
+	defer cancel()
 	reaped, err := c.queryDarajaReaped(ctx, snap.ChildID, bindingOf(snap))
 	if err == nil && !reaped {
 		err = errDarajaBindingMismatch

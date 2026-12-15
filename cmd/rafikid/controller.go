@@ -4503,17 +4503,23 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 	}
 
 	claimed := c.spawnClaims.tryClaimStopped(childID)
-	ch, _ := c.cm.Get(childID)
+	var stopped *child.Child
 	var res protocol.KillResponseData
 	var stopErr error
+	var deferredManagedStop bool
 	if !claimed {
-		// Stop the local runner now, without revoking another goroutine's
-		// claim. A launch already in flight can publish a replacement, which
-		// we check again after acquiring the claim.
-		if ch != nil && !c.isHeldManagedClaude(childID) {
+		// A managed cut must admit Kill under the claim before stopping its
+		// runner. Interrupt the attempt, not the durable operation. It can
+		// still finish work already committed before the cancellation.
+		ch, _ := c.cm.Get(childID)
+		deferredManagedStop = c.isHeldManagedClaude(childID)
+		if deferredManagedStop {
+			c.interruptClaudeKillAttempt(childID)
+		} else if ch != nil {
 			held := c.markCompactionStop(childID, true)
 			snap, _ := c.st.Get(childID)
 			res, stopErr = c.stopForKill(context.WithoutCancel(ctx), childID, ch, held || snap.Kind == protocol.KindFundi, shutdownTimeout, killTimeout)
+			stopped = ch
 		}
 		waitCtx, cancel := context.WithTimeout(c.baseCtx, 75*time.Second)
 		defer cancel()
@@ -4526,14 +4532,6 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 			case <-ticker.C:
 			}
 		}
-		current, _ := c.cm.Get(childID)
-		if (current != nil && current != ch) || ch == nil || stopErr != nil || res.Abandoned || c.isHeldManagedClaude(childID) {
-			ch = current
-			res, stopErr = c.stopForClaimedKill(context.WithoutCancel(ctx), childID, ch, shutdownTimeout, killTimeout)
-		} else {
-			// Admission may have installed the hold while we were stopping.
-			c.markCompactionStop(childID, true)
-		}
 	}
 	defer func() {
 		c.spawnClaims.release(childID)
@@ -4541,8 +4539,17 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 		// the claim. Recheck after releasing it, even if cancellation failed.
 		c.endVaultAsync(childID)
 	}()
-	if claimed {
-		res, stopErr = c.stopForClaimedKill(context.WithoutCancel(ctx), childID, ch, shutdownTimeout, killTimeout)
+	ch, _ := c.cm.Get(childID)
+	if stopped == nil || (ch != nil && ch != stopped) || stopErr != nil || res.Abandoned || c.isHeldManagedClaude(childID) {
+		res, stopErr = c.stopForClaimedKill(context.WithoutCancel(ctx), childID, ch, deferredManagedStop, shutdownTimeout, killTimeout)
+		if deferredManagedStop && errors.Is(stopErr, errClaudeKillPrecheck) {
+			// A refused Kill must not strand the attempt it interrupted.
+			c.kickCompaction(childID)
+		}
+	} else {
+		// Admission may have installed the hold while we were stopping.
+		c.markCompactionStop(childID, true)
+		ch = stopped // preserve the tracked stop result after removal
 	}
 	return res, c.finishClaimedKill(ctx, childID, ch, res, stopErr)
 }
@@ -4603,7 +4610,7 @@ func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *
 			return &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "child stop confirmed; Kill settlement could not be persisted", Err: err}
 		}
 	}
-	if (stopErr == nil && !res.Abandoned) || ch == nil {
+	if stopErr == errClaudeRecoveryReaped || (stopErr == nil && !res.Abandoned) || ch == nil {
 		c.releaseCompaction(childID)
 	} else {
 		c.kickCompaction(childID)
@@ -4616,7 +4623,7 @@ func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *
 
 // The exited-recovery precheck must precede Kill intent, including on the
 // contended path: a failed read must not cancel an otherwise untouched run.
-func (c *Controller) stopForClaimedKill(ctx context.Context, childID string, ch *child.Child, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
+func (c *Controller) stopForClaimedKill(ctx context.Context, childID string, ch *child.Child, deferredManagedStop bool, shutdownTimeout, killTimeout time.Duration) (protocol.KillResponseData, error) {
 	// A composed Close retry may Kill first because a lost commit reply left
 	// the recovery hold visible. Do not probe the executor or let Kill clear
 	// the hold that the retry still needs to finish that committed Close.
@@ -4635,10 +4642,17 @@ func (c *Controller) stopForClaimedKill(ctx context.Context, childID string, ch 
 			}
 		}
 	}
-	if c.isHeldManagedClaude(childID) {
+	heldManaged := c.isHeldManagedClaude(childID)
+	if heldManaged || deferredManagedStop {
 		snap, _ := c.st.Get(childID)
-		opID, _ := c.compactionHeld(childID)
-		if snap.Labels[childstore.ClaudeKillOpLabel] == "" {
+		if ch != nil {
+			launch, _ := ch.ManagedLaunch()
+			if !ch.IsManagedClaudeRunner() || launch == "" || launch != bindingOf(snap).launch {
+				return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "cannot verify current managed Claude runner", Err: errClaudeKillPrecheck}
+			}
+		}
+		if heldManaged && snap.Labels[childstore.ClaudeKillOpLabel] == "" {
+			opID, _ := c.compactionHeld(childID)
 			lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
 			op, err := c.compactions.Get(lookup, opID)
 			cancel()
@@ -4655,11 +4669,11 @@ func (c *Controller) stopForClaimedKill(ctx context.Context, childID string, ch 
 			res, err := c.stopForKill(ctx, childID, ch, true, shutdownTimeout, killTimeout)
 			// Keep the caller's stop result when the tracked generation
 			// was retired; an unwrapped reconciliation has no such result.
-			if c.probeCurrentClaudeKillReaped(ctx, childID) == nil {
+			if c.probeCurrentClaudeKillReaped(ctx, snap) == nil {
 				return res, errClaudeRecoveryReaped
 			}
 			if _, live := c.cm.Get(childID); live || res.Abandoned {
-				return res, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "remote Claude stop unconfirmed; Kill intent was recorded", Err: err}
+				return res, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "remote Claude stop was not confirmed", Err: err}
 			}
 		} else {
 			// Keep ordinary Kill's Shutdown attempt. Its successful response
