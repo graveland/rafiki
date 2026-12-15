@@ -64,10 +64,16 @@ func TestDarajaHostedModelPeer(t *testing.T) {
 	life, proof := os.NewFile(3, "lifeline"), os.NewFile(4, "proof")
 	defer life.Close()
 	defer proof.Close()
+	var appendix string
+	if path := arg("--append-system-prompt-file"); path != "" {
+		b, err := os.ReadFile(path)
+		ck.NoError(err)
+		appendix = string(b)
+	}
 	host := daraja.NewHost(daraja.HostOptions{Binary: arg("--binary"), Cwd: dir,
 		LaunchKey: key, LaunchDir: os.Getenv(launchevidence.DirEnv),
 		Env: []string{"PATH=/usr/bin:/bin", "HOME=" + dir}, EnvOverride: true,
-		Spec: daraja.ChildSpec{Kind: daraja.KindClaude, Model: arg("--model"), ResumeSession: arg("--resume")}})
+		Spec: daraja.ChildSpec{Kind: daraja.KindClaude, Model: arg("--model"), ResumeSession: arg("--resume"), AppendSystemPrompt: appendix}})
 	defer func() { _, _, _ = host.Shutdown(0) }()
 	ck.NoError(host.Start())
 	srv := daraja.NewServer(host)
@@ -189,9 +195,29 @@ func newHostedModelFixture(t *testing.T) *hostedModelFixture {
 	u, _, err := usersdb.NewPostgresStore(f.pool).Create(t.Context(), users.NewUser{Username: uniqueForkName("hosted")})
 	ck.NoError(err)
 	owner := u.ID
+	dir, a := wireHostedModelPeer(t, c, owner, "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"hosted-session\"}'\nwhile read -r line; do :; done\n")
+	srv := connectapi.NewServer(nil)
+	srv.SetChildLifecycle(connectLifecycle{c: c})
+	srv.SetInbox(connectAccepter{c: c})
+	id := "c_hosted_" + uuid.NewString()
+	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Cwd: dir, Model: "claude-opus-4-6", Provider: "anthropic",
+		Status: protocol.StatusExited, SessionID: "hosted-session", OwnerUserID: owner, ExecutorSet: []string{u1ExecutorID},
+		Labels: map[string]string{"rafiki/executor": u1ExecutorID, "rafiki/daemon": c.daemonID, "owner": owner}})
+	ck.NoError(c.writeRecord(id))
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.child WHERE child_id=$1`, id)
+	})
+	_, err = c.Resume(t.Context(), id, "")
+	ck.NoError(err)
+	return &hostedModelFixture{c, f, a, mountPathSyncRoute(t, srv), dir, id}
+}
+
+func wireHostedModelPeer(t *testing.T, c *Controller, owner, script string) (string, *hostedModelAdmin) {
+	t.Helper()
+	ck := assert.NewAborting(t)
 	dir := t.TempDir()
 	stub, self := filepath.Join(dir, "claude"), filepath.Join(dir, "host")
-	ck.NoError(os.WriteFile(stub, []byte("#!/bin/sh\nprintf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"hosted-session\"}'\nwhile read -r line; do :; done\n"), 0700))
+	ck.NoError(os.WriteFile(stub, []byte(script), 0700))
 	ck.NoError(os.WriteFile(self, []byte("#!/bin/sh\nexec "+strconv.Quote(os.Args[0])+` -test.run='^TestDarajaHostedModelPeer$' -- "$@"`+"\n"), 0700))
 	reg := darajapool.NewRegistry()
 	remote := darajapool.New(reg)
@@ -213,20 +239,7 @@ func newHostedModelFixture(t *testing.T) *hostedModelFixture {
 	pool := execpool.New(nil)
 	c.execPool, c.execPoolConn = pool, pool
 	mountExactStopPeer(t, pool, u1ExecutorID, owner, a, ex)
-	srv := connectapi.NewServer(nil)
-	srv.SetChildLifecycle(connectLifecycle{c: c})
-	srv.SetInbox(connectAccepter{c: c})
-	id := "c_hosted_" + uuid.NewString()
-	c.st.Insert(&childstore.Session{ChildID: id, Kind: protocol.KindClaude, Cwd: dir, Model: "claude-opus-4-6", Provider: "anthropic",
-		Status: protocol.StatusExited, SessionID: "hosted-session", OwnerUserID: owner, ExecutorSet: []string{u1ExecutorID},
-		Labels: map[string]string{"rafiki/executor": u1ExecutorID, "rafiki/daemon": c.daemonID, "owner": owner}})
-	ck.NoError(c.writeRecord(id))
-	t.Cleanup(func() {
-		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.child WHERE child_id=$1`, id)
-	})
-	_, err = c.Resume(t.Context(), id, "")
-	ck.NoError(err)
-	return &hostedModelFixture{c, f, a, mountPathSyncRoute(t, srv), dir, id}
+	return dir, a
 }
 
 func (f *hostedModelFixture) model(ctx context.Context) error {

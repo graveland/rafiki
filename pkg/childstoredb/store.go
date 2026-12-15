@@ -73,7 +73,8 @@ ON CONFLICT (child_id) DO UPDATE SET
     max_cost          = EXCLUDED.max_cost,
     max_children      = EXCLUDED.max_children,
     config            = EXCLUDED.config,
-    labels            = EXCLUDED.labels - 'rafiki/daraja-notice-mask' || CASE
+    labels            = (EXCLUDED.labels - 'rafiki/daraja-notice-mask' - 'rafiki/compaction-kill-op') ||
+      jsonb_strip_nulls(jsonb_build_object('rafiki/compaction-kill-op', conversations.child.labels->>'rafiki/compaction-kill-op')) || CASE
       WHEN coalesce(conversations.child.labels->>'rafiki/daraja-notice-launch','') = coalesce(EXCLUDED.labels->>'rafiki/daraja-notice-launch','')
       THEN CASE WHEN EXCLUDED.status='idle' AND NOT (EXCLUDED.labels ? 'rafiki/daraja-notice-launch')
         THEN jsonb_strip_nulls(jsonb_build_object('rafiki/daraja-notice-mask',
@@ -318,6 +319,17 @@ func (s *Store) CloseClaudeRecovery(ctx context.Context, childID, daemonID, opID
 		reason := "closed during Claude compaction recovery"
 		if unconfirmed {
 			reason += "; remote Claude stop unconfirmed; check the pinned executor"
+		}
+		// An explicit fresh Resume can have staged a new hand-over op without
+		// consuming the Kill marker yet. A crash or Close can interrupt it
+		// here. Cancel only that provably associated op, under the same lock.
+		if labels[childstore.ClaudeKillOpLabel] == opID {
+			if _, err := tx.Exec(ctx, `UPDATE conversations.child_compaction
+ SET phase='cancelled',daemon_id=$3,error=$4,updated_at=now()
+ WHERE child_id=$1 AND id=$2||'-resume' AND child_kind='claude' AND phase NOT IN ('done','cancelled')`,
+				childID, opID, daemonID, reason); err != nil {
+				return err
+			}
 		}
 		// Keep a committed boundary and any earlier diagnostic; Close cancels
 		// recovery, not the already committed conversation change.

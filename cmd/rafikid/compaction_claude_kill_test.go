@@ -3,7 +3,14 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,11 +19,18 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/adminpb"
+	"go.graveland.dev/rafiki/pkg/capture"
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/compactops"
+	"go.graveland.dev/rafiki/pkg/compactopsdb"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/inboxdb"
+	"go.graveland.dev/rafiki/pkg/pinsdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
 	"go.graveland.dev/rafiki/pkg/sched"
@@ -75,11 +89,7 @@ func TestCompactionClaudeStandaloneKillReconcilesAfterReconnect(t *testing.T) {
 			assertHeld := func() {
 				_, held := c.compactionHeld(id)
 				a.True(held, "no exact receipt; hold must survive")
-				_, err := c.Resume(t.Context(), id, "")
-				var refusal *connectapi.ControllerError
-				a.True(errors.As(err, &refusal))
-				a.Eq(protocol.ErrInvalidArgs, refusal.Code)
-				a.StrContains(refusal.Message, "compacting")
+				a.True(c.claudeKillNeedsExactStop(id))
 			}
 			clk.Advance(0) // scheduled by Kill; disconnected attempt must back off
 			assertHeld()
@@ -192,4 +202,331 @@ func TestCompactionClaudeKillPrecheckFailureDoesNotRequestStop(t *testing.T) {
 			a.True(held)
 		})
 	}
+}
+
+// Lose the reply only after the real PostgreSQL write commits.
+type killAckLoss struct{ *childstoredb.Store }
+
+func (s killAckLoss) MarkClaudeCompactionKill(ctx context.Context, rec childstore.ChildRecord, id string, phase compactops.Phase) error {
+	if err := s.Store.MarkClaudeCompactionKill(ctx, rec, id, phase); err != nil {
+		return err
+	}
+	return errors.New("simulated lost Kill commit response")
+}
+
+func restartKillController(t *testing.T, f *forkFixture) (*Controller, *clock.FakeClock) {
+	t.Helper()
+	c := newTestController(t)
+	c.daemonID = f.ctrl.daemonID
+	c.pool, c.children = f.pool, f.store
+	c.compactions = compactopsdb.New(f.pool)
+	c.captureStore = capture.NewCaptureStore(f.pool)
+	c.convs = c.captureStore.ConvStore()
+	c.inboxStore = inboxdb.New(f.pool)
+	clk := driveKillRecoveryOnClock(c)
+	t.Cleanup(c.sched.Stop)
+	return c, clk
+}
+
+func recoverKillChild(t *testing.T, f *forkFixture, c *Controller, id string) {
+	t.Helper()
+	a := assert.NewAborting(t)
+	a.NoError(c.seedCompactionHolds(t.Context()))
+	records, err := f.store.List(t.Context())
+	a.NoError(err)
+	for _, rec := range records {
+		if rec.ChildID == id {
+			c.recoverOne(t.Context(), rec, nil)
+			return
+		}
+	}
+	t.Fatal("no durable child to recover")
+}
+
+func TestCompactionClaudeKillSurvivesRestart(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires enabled candidate overlay")
+	}
+	for _, witnessed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("witnessed=%t", witnessed), func(t *testing.T) {
+			a := assert.NewAborting(t)
+			seed := seedCloseRecovery
+			if witnessed {
+				seed = seedWitnessedClaudeRecovery
+			}
+			f, id, op := seed(t)
+			c := f.ctrl
+			driveKillRecoveryOnClock(c)
+			t.Cleanup(c.sched.Stop)
+			snap, _ := c.st.Get(id)
+			b := bindingOf(snap)
+			_, live := c.cm.Get(id)
+			a.False(live)
+			// Simulate a stale snapshot racing a commit that loses its reply.
+			c.children = killAckLoss{f.store}
+			_, err := c.Kill(t.Context(), id, 0, 0)
+			var e *connectapi.ControllerError
+			a.True(errors.As(err, &e))
+			a.Eq(protocol.ErrExitedStopUnconfirmed, e.Code)
+			rec := childstore.RecordFromSnapshot(snap)
+			rec.DaemonID, rec.Status = c.daemonID, string(protocol.StatusIdle)
+			a.NoError(f.store.Upsert(t.Context(), rec))
+			before, err := c.compactions.Get(t.Context(), op.ID)
+			a.NoError(err)
+			c.sched.Stop()
+			boot, clk := restartKillController(t, f)
+			pool := execpool.New(nil)
+			boot.execPool, boot.execPoolConn = pool, pool
+			recoverKillChild(t, f, boot, id)
+			stopped, _ := boot.st.Get(id)
+			a.Eq(op.ID, stopped.Labels[childstore.ClaudeKillOpLabel], "Kill survives stale snapshot and restart")
+			a.True(boot.claudeKillNeedsExactStop(id), "boot must rearm Kill, not normal cut recovery")
+			var queries atomic.Int32
+			peer := &closeRecoveryPeer{exactStopAdmin: exactStopAdmin{query: func(req *adminpb.QueryLaunchRequest) *adminpb.QueryLaunchResponse {
+				queries.Add(1)
+				return &adminpb.QueryLaunchResponse{ChildId: id, LaunchId: b.launch, Outcome: adminpb.LaunchOutcome_LAUNCH_OUTCOME_REAPED}
+			}}}
+			clk.Advance(0) // disconnected at boot too
+			mountExactStopPeer(t, pool, b.executor, f.owner, peer, peer)
+			clk.Advance(time.Second)
+			a.Eq(int32(1), queries.Load())
+			a.Eq(int32(0), peer.launches.Load())
+			a.Eq(int32(0), peer.reaps.Load())
+			_, held := boot.compactionHeld(id)
+			a.False(held)
+			a.NoError(f.pool.QueryRow(t.Context(), `SELECT status,coalesce(labels->>'rafiki/compaction-kill-op','') FROM conversations.child WHERE child_id=$1`, id).Scan(&rec.Status, &rec.SessionID))
+			a.Eq("exited", rec.Status)
+			a.Empty(rec.SessionID)
+			after, err := boot.compactions.Get(t.Context(), op.ID)
+			a.NoError(err)
+			if witnessed {
+				a.EqDeep(before, after)
+			} else {
+				a.Eq(compactops.PhaseCancelled, after.Phase)
+			}
+		})
+	}
+}
+
+func TestCompactionClaudePermanentUnknownFreshResume(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires enabled candidate overlay")
+	}
+	a := assert.NewAborting(t)
+	f, id, op := seedWitnessedClaudeRecovery(t)
+	c := f.ctrl
+	driveKillRecoveryOnClock(c)
+	t.Cleanup(c.sched.Stop)
+	// Use the real hosted test executor with a new volatile launch inventory.
+	// The old generation stays UNKNOWN before and after the new Launch.
+	a.NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.Labels["rafiki/executor"] = u1ExecutorID
+		s.Labels["owner"] = f.owner
+		s.ExecutorSet = []string{u1ExecutorID}
+	}))
+	snap, _ := c.st.Get(id)
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$2,executor_set=$3 WHERE child_id=$1`, id, snap.Labels, snap.ExecutorSet)
+	a.NoError(err)
+	_, err = c.Kill(t.Context(), id, 0, 0)
+	var refusal *connectapi.ControllerError
+	a.True(errors.As(err, &refusal))
+	a.Eq(protocol.ErrExitedStopUnconfirmed, refusal.Code)
+	committed, err := c.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseDone, committed.Phase)
+	c.sched.Stop()
+
+	boot, clk := restartKillController(t, f)
+	const fresh = "33333333-3333-4333-8333-333333333333"
+	dir, admin := wireHostedModelPeer(t, boot, f.owner, fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$@" > argv
+printf '%%s\n' '{"type":"system","subtype":"init","session_id":%q}'
+while read -r line; do printf '%%s\n' "$line" >> inputs; done
+`, fresh))
+	boot.pins = pinsdb.New(f.pool)
+	boot.inbox = boot.newInboxQueue(boot.inboxStore)
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET cwd=$2 WHERE child_id=$1`, id, dir)
+	a.NoError(err)
+	recoverKillChild(t, f, boot, id)
+	bootSnap, _ := boot.st.Get(id)
+	a.Eq(captureNew, bootSnap.SessionID)
+	a.Eq(f.owner, bootSnap.OwnerUserID)
+	a.EqDeep([]string{u1ExecutorID}, bootSnap.ExecutorSet)
+	pin := pinService{boot, id, f.owner, false}
+	_, err = pin.Pin(t.Context(), "fresh resume pin sentinel", "", "test")
+	a.NoError(err)
+	old := bindingOf(bootSnap)
+	var queries atomic.Int32
+	queryStarted, queryCancelled := make(chan struct{}), make(chan struct{})
+	hook := hostedQueryHook(func(ctx context.Context, req *adminpb.QueryLaunchRequest, msg *adminpb.QueryLaunchResponse) error {
+		if req.GetLaunchId() == old.launch {
+			if queries.Add(1) == 2 {
+				close(queryStarted)
+				<-ctx.Done()
+				close(queryCancelled)
+				return ctx.Err()
+			}
+			msg.Outcome = adminpb.LaunchOutcome_LAUNCH_OUTCOME_UNKNOWN
+		}
+		return nil
+	})
+	admin.queryHook.Store(&hook)
+	mux, _ := captureMounted(t, boot, boot.captureStore, nil, nil)
+	probe := func(session, body string) int {
+		return captureServe(mux, captureHTTPRequest(t.Context(), id, "", body, true, session))
+	}
+	a.Eq(http.StatusServiceUnavailable, probe(captureNew, "stale request before Resume"))
+	clk.Advance(0)
+	a.Eq(int32(1), queries.Load())
+	// A consumed historical input is never an automatic bootstrap.
+	replayID, err := boot.inbox.Accept(t.Context(), inbox.Inbound{ChildID: id, Text: "historical operator prompt"})
+	a.NoError(err)
+	a.NoError(boot.inboxStore.MarkConsumed(t.Context(), []string{replayID}))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	driverDone := make(chan struct{})
+	go func() { boot.driveCompaction(id, op.ID); close(driverDone) }()
+	select {
+	case <-queryStarted:
+	case <-ctx.Done():
+		t.Fatal("background reconcile never entered the blocked query")
+	}
+	_, err = boot.Resume(ctx, id, "")
+	a.NoError(err, "explicit Resume cannot wait for exact REAPED")
+	select {
+	case <-queryCancelled:
+	case <-ctx.Done():
+		t.Fatal("Resume did not cancel in-flight reconciliation")
+	}
+	<-driverDone
+	a.Eq(int32(1), admin.launches.Load())
+	a.Eq(int32(0), admin.reaps.Load())
+	a.Eq(int32(2), queries.Load(), "explicit Resume must not probe the suspect generation")
+	argv := filepath.Join(dir, "argv")
+	waitForVaultLifecycle(t, "fresh hosted argv", func() bool { return hostedFileExists(argv) })
+	args, err := os.ReadFile(argv)
+	a.NoError(err)
+	a.NotStrContains(string(args), "--resume")
+	fields := strings.Split(strings.TrimSpace(string(args)), "\n")
+	i := slices.Index(fields, "--append-system-prompt-file")
+	a.True(i >= 0 && i+1 < len(fields), "launch must pass the pin appendix")
+	appendix, err := os.ReadFile(fields[i+1])
+	a.NoError(err)
+	a.StrContains(string(appendix), "fresh resume pin sentinel")
+	waitForVaultLifecycle(t, "fresh hosted init", func() bool { ch, ok := boot.cm.Get(id); return ok && ch.ClaudeInitSession() == fresh })
+	clk.Advance(time.Second)
+	inputs := filepath.Join(dir, "inputs")
+	waitForVaultLifecycle(t, "first hosted stdin", func() bool { return hostedFileExists(inputs) })
+	body, err := os.ReadFile(inputs)
+	a.NoError(err)
+	a.Eq(1, len(strings.Split(strings.TrimSpace(string(body)), "\n")))
+	a.StrContains(string(body), "cop_")
+	a.StrContains(string(body), op.Handover)
+	a.NotStrContains(string(body), "historical operator prompt")
+	a.Eq(http.StatusServiceUnavailable, probe(captureNew, "stale request after Resume"))
+	next, ok := boot.compactionHeld(id)
+	a.True(ok)
+	freshOp, err := boot.compactions.Get(t.Context(), next)
+	a.NoError(err)
+	a.NotEq(op.ID, freshOp.ID)
+	a.Eq(http.StatusOK, probe(fresh, compactionEnvelope(freshOp, freshOp.Handover)))
+	clk.Advance(time.Second)
+	_, held := boot.compactionHeld(id)
+	a.False(held)
+	after, err := boot.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.EqDeep(committed, after, "Resume did not rewrite the witnessed cut")
+	second, _ := restartKillController(t, f)
+	recoverKillChild(t, f, second, id)
+	secondMux, _ := captureMounted(t, second, second.captureStore, nil, nil)
+	a.Eq(http.StatusServiceUnavailable, captureServe(secondMux, captureHTTPRequest(t.Context(), id, "", "stale request across second restart", true, captureNew)))
+}
+
+func TestCompactionClaudeKillIntentStoreFences(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id, op := compactionFixture(t)
+	c := f.ctrl
+	a.NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.Labels["rafiki/executor"] = "pin"
+		s.Labels[childstore.DarajaLaunchLabel] = "prior"
+	}))
+	snap, _ := c.st.Get(id)
+	_, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$2 WHERE child_id=$1`, id, snap.Labels)
+	a.NoError(err)
+	rec := childstore.RecordFromSnapshot(snap)
+	rec.DaemonID = c.daemonID
+	_, err = c.compactions.Advance(t.Context(), op.ID, c.daemonID, op.Phase, compactops.PhaseRelaunching, compactops.Fields{})
+	a.NoError(err)
+	a.Error(f.store.MarkClaudeCompactionKill(t.Context(), rec, op.ID, op.Phase), "stale phase cannot persist Kill")
+	_, err = f.pool.Exec(t.Context(), `UPDATE conversations.child SET daemon_id='new-owner' WHERE child_id=$1`, id)
+	a.NoError(err)
+	a.Error(f.store.MarkClaudeCompactionKill(t.Context(), rec, op.ID, compactops.PhaseRelaunching), "stale owner cannot persist Kill")
+	var marker string
+	read := func() string {
+		a.NoError(f.pool.QueryRow(t.Context(), `SELECT coalesce(labels->>'rafiki/compaction-kill-op','') FROM conversations.child WHERE child_id=$1`, id).Scan(&marker))
+		return marker
+	}
+	a.Empty(read())
+	rec.DaemonID = "new-owner"
+	a.NoError(f.store.MarkClaudeCompactionKill(t.Context(), rec, op.ID, compactops.PhaseRelaunching))
+	a.Eq(op.ID, read())
+	launch := rec
+	launch.Labels = copyLabels(rec.Labels)
+	launch.Labels[childstore.DarajaLaunchLabel] = "successor"
+	launch.Labels[claudeCutOpLabel] = op.ID
+	a.Error(f.store.CommitDarajaIntent(t.Context(), launch, "prior", false), "normal launch cannot displace a Kill")
+	launch.Labels[childstore.ClaudeKillOpLabel] = op.ID
+	a.Error(f.store.CommitDarajaIntent(t.Context(), launch, "prior", false), "explicit attempt still needs the delivering phase")
+	_, err = c.compactions.Advance(t.Context(), op.ID, rec.DaemonID, compactops.PhaseRelaunching, compactops.PhaseDelivering, compactops.Fields{})
+	a.NoError(err)
+	launch.DaemonID = c.daemonID
+	a.Error(f.store.CommitDarajaIntent(t.Context(), launch, "prior", false), "stale owner cannot consume Kill intent")
+	a.Eq(op.ID, read())
+	launch.DaemonID = rec.DaemonID
+	a.NoError(f.store.CommitDarajaIntent(t.Context(), launch, "prior", false))
+	a.Empty(read())
+}
+
+func TestCompactionClaudeCloseRetiresInterruptedExplicitResume(t *testing.T) {
+	if !claudeCompactionAvailable {
+		t.Skip("requires enabled candidate overlay")
+	}
+	a := assert.NewAborting(t)
+	f, id, op := seedWitnessedClaudeRecovery(t)
+	c := f.ctrl
+	driveKillRecoveryOnClock(c)
+	t.Cleanup(c.sched.Stop)
+	_, err := c.Kill(t.Context(), id, 0, 0)
+	var refusal *connectapi.ControllerError
+	a.True(errors.As(err, &refusal))
+	a.Eq(protocol.ErrExitedStopUnconfirmed, refusal.Code)
+	witness, err := c.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseDone, witness.Phase)
+	// Crash after fresh hand-over admission and before the launch CAS.
+	staged := witness
+	staged.ID += "-resume"
+	staged, err = c.compactions.Admit(t.Context(), staged)
+	a.NoError(err)
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.child_compaction WHERE id=$1`, staged.ID)
+	})
+	c.sched.Stop()
+	boot, _ := restartKillController(t, f)
+	recoverKillChild(t, f, boot, id)
+	ids, err := boot.CloseAllExited(0, func(got string) bool { return got == id })
+	a.NoError(err)
+	a.Len(ids, 0)
+	a.NoError(boot.Close(id), "direct Close does not require stop proof or an executor")
+	closed, err := f.store.IsClosed(t.Context(), id)
+	a.NoError(err)
+	a.True(closed)
+	ended, err := boot.compactions.Get(t.Context(), staged.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseCancelled, ended.Phase)
+	done, err := boot.compactions.Get(t.Context(), op.ID)
+	a.NoError(err)
+	a.Eq(compactops.PhaseDone, done.Phase)
+	a.Eq(witness.BoundaryNodeID, done.BoundaryNodeID)
 }

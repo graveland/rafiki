@@ -1085,7 +1085,9 @@ Kill failures. Do not interpret either Close or the latter error as proof of
 remote stop.
 
 A standalone Kill that returns `exited_stop_unconfirmed` does not confirm
-process exit. For a child held by Claude compaction recovery, the daemon keeps
-retrying exact stop reconciliation. If recovery Close already committed but
-local cleanup is pending, Kill returns `child_exited` without contacting the
-executor.
+process exit. For a child held by managed Claude compaction recovery, Kill
+intent survives daemon restart and never authorizes an automatic successor.
+Explicit Resume can attempt a fresh session on the pinned executor without
+waiting for remote stop proof; the old session stays fenced and the stored
+hand-over goes first. If recovery Close already committed but local cleanup is
+pending, Kill returns `child_exited` without contacting the executor.

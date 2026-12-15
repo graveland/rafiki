@@ -17,6 +17,13 @@ import (
 // Ordinary owned children have already been classified by the bulk hold
 // seed. Don't make their recovery depend on a per-child operation read.
 func (c *Controller) claudeBootOperation(ctx context.Context, rec childstore.ChildRecord, own ownership) (compactops.Op, bool, error) {
+	if id := rec.Labels[childstore.ClaudeKillOpLabel]; id != "" {
+		op, err := c.compactions.Get(ctx, id)
+		if err == nil && (op.ChildID != rec.ChildID || op.ChildKind != protocol.KindClaude) {
+			err = compactops.ErrNotFound
+		}
+		return op, err == nil, err
+	}
 	if _, held := c.compactionHeld(rec.ChildID); held || own == foreignLapsed {
 		op, found, err := c.compactions.Open(ctx, rec.ChildID)
 		if err != nil || found {
@@ -46,6 +53,9 @@ func (c *Controller) claudeBootDecision(ctx context.Context, rec childstore.Chil
 }
 
 func (c *Controller) claudeBootPhase(ctx context.Context, rec childstore.ChildRecord, own ownership, op compactops.Op) (compactops.Op, bool, bool, error) {
+	if rec.Labels[childstore.ClaudeKillOpLabel] != "" {
+		return op, true, true, nil
+	}
 	switch op.Phase {
 	case compactops.PhaseDone:
 		if rec.Labels[claudeCutOpLabel] != op.ID || own != ownedByMe {
@@ -122,6 +132,9 @@ func (c *Controller) recoverClaudeCompaction(ctx context.Context, rec childstore
 	c.st.Insert(sess)
 	if drive {
 		c.holdCompaction(rec.ChildID, op.ID)
+		if rec.Labels[childstore.ClaudeKillOpLabel] == op.ID {
+			c.armClaudeKill(rec.ChildID)
+		}
 		c.kickCompaction(rec.ChildID)
 	} else if err != nil && !errors.Is(err, compactops.ErrNotFound) && rec.DaemonID == c.daemonID {
 		// A successfully seeded hold already identifies this child's unfinished
@@ -155,7 +168,7 @@ func (c *Controller) restoreClaudeBootCapture(ctx context.Context, rec childstor
 }
 
 func (c *Controller) sealDegradedClaudeBoot(rec childstore.ChildRecord) {
-	if claudeCompactionAvailable && rec.Kind == protocol.KindClaude && rec.Labels[claudeCutOpLabel] != "" {
+	if claudeCompactionAvailable && rec.Kind == protocol.KindClaude && (rec.Labels[claudeCutOpLabel] != "" || rec.Labels[childstore.ClaudeKillOpLabel] != "") {
 		c.installClaudeBootFence(rec)
 	}
 }

@@ -10,6 +10,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
+// ClaudeKillOpLabel is the operation whose current managed generation an
+// operator killed. It is intent, not evidence of remote death.
+const ClaudeKillOpLabel = "rafiki/compaction-kill-op"
+
 const DarajaLaunchLabel = "rafiki/daraja-notice-launch"
 const DarajaIntentLabel = "rafiki/daraja-launch-intent"
 

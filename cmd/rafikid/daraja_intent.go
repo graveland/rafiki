@@ -63,6 +63,12 @@ func (c *Controller) commitDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		}
 		delete(rec.Labels, claudeCutOpLabel)
 		delete(rec.Labels, claudeCutHeadLabel)
+		// Only an explicit fresh Resume may consume the Kill intent, in
+		// the same CAS that installs its new generation.
+		delete(rec.Labels, childstore.ClaudeKillOpLabel)
+		if kill, ok := ctx.Value(resumeClaudeKillKey{}).(string); ok {
+			rec.Labels[childstore.ClaudeKillOpLabel] = kill
+		}
 		if cut, ok := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch); ok {
 			if ctx.Err() != nil || !c.drivingClaudeCompaction(id, cut.run) {
 				return context.Canceled
@@ -112,6 +118,7 @@ func (c *Controller) commitDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 			// message (store errors can contain connection details).
 			return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: message, Err: err}
 		}
+		delete(rec.Labels, childstore.ClaudeKillOpLabel)
 		c.darajaNoticeBindings.Store(id, darajaNoticeBinding{launch, digest})
 		if snap != nil {
 			snap.Labels = rec.Labels

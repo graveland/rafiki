@@ -58,6 +58,7 @@ type compactionRun struct {
 	completed          int                // framed compaction_end count, guarded by compactMu
 	killRequested      bool               // guarded by compactMu; an operator stop beats reattach
 	attemptCancel      context.CancelFunc // guarded by compactMu; cancel the whole recovery driver attempt
+	killResumeWaiting  bool               // guarded by compactMu; explicit Resume is taking over a Kill reconcile
 	closeWaiting       bool               // guarded by compactMu; pause Claude recovery while Close takes the claim
 	killNeedsExactStop bool               // guarded by compactMu; an exited Kill owes exact stop reconciliation
 	leaseLost          bool               // guarded by compactMu; never reconcile on behalf of the new lease holder
@@ -68,6 +69,10 @@ type compactionRun struct {
 func (c *Controller) holdCompaction(id, opID string) {
 	c.compactMu.Lock()
 	defer c.compactMu.Unlock()
+	c.holdCompactionLocked(id, opID)
+}
+
+func (c *Controller) holdCompactionLocked(id, opID string) {
 	if c.compactHold == nil {
 		c.compactHold = make(map[string]string)
 		c.compactRuns = make(map[string]*compactionRun)
@@ -598,7 +603,7 @@ func (c *Controller) driveCompaction(id, opID string) {
 	defer cancel()
 	c.compactMu.Lock()
 	run := c.compactRuns[id]
-	if run == nil || c.compactHold[id] != opID || run.closeWaiting {
+	if run == nil || c.compactHold[id] != opID || (run.closeWaiting || run.killResumeWaiting) {
 		c.compactMu.Unlock()
 		return
 	}
@@ -678,7 +683,11 @@ func (c *Controller) driveCompaction(id, opID string) {
 			var stopErr error
 			requireProof := c.claudeKillNeedsExactStop(id)
 			if snap, ok := c.st.Get(id); ok && (requireProof || snap.Labels[claudeCutOpLabel] == op.ID) {
-				stopErr = c.stopClaudeExactClaimed(ctx, snap, nil)
+				if requireProof {
+					stopErr = c.probeClaudeKillReaped(ctx, snap)
+				} else {
+					stopErr = c.stopClaudeExactClaimed(ctx, snap, nil)
+				}
 			} else if requireProof {
 				stopErr = errDarajaBindingMismatch
 			}
@@ -691,6 +700,10 @@ func (c *Controller) driveCompaction(id, opID string) {
 			}
 		}
 		if killed && !lost && c.cancelCompaction(ctx, id, "killed") != nil {
+			c.retryCompaction(id, opID, run)
+			return
+		}
+		if killed && !lost && c.claudeKillNeedsExactStop(id) && c.settleClaudeKill(ctx, id) != nil {
 			c.retryCompaction(id, opID, run)
 			return
 		}

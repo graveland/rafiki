@@ -32,7 +32,11 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	// (admitted/draining). Explicit Resume must find that op as well.
 	read, cancelRead := context.WithTimeout(ctx, 5*time.Second)
 	defer cancelRead()
+	kill := snap.Labels[childstore.ClaudeKillOpLabel]
 	label := snap.Labels[claudeCutOpLabel]
+	if kill != "" {
+		label = kill
+	}
 	if label == "" {
 		op, open, err := c.compactions.Open(read, id)
 		if err != nil {
@@ -50,7 +54,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if op.ChildID != id || op.ChildKind != protocol.KindClaude {
 		return true, result, errors.New("cannot verify Claude compaction association")
 	}
-	if op.Phase.Unfinished() {
+	if kill == "" && op.Phase.Unfinished() {
 		return true, result, c.resumeClaudeDriver(read, snap, op)
 	}
 	if op.Phase == compactops.PhaseDone {
@@ -77,7 +81,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 		}
 		return false, result, nil
 	}
-	if op.Phase != compactops.PhaseFailed && op.Phase != compactops.PhaseCancelled {
+	if kill == "" && op.Phase != compactops.PhaseFailed && op.Phase != compactops.PhaseCancelled {
 		return true, result, compactBusy()
 	}
 	cancelRead()
@@ -90,11 +94,46 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	if !server.ValidClaudeCaptureSession(snap.SessionID) {
 		return true, result, errors.New("cannot fence the failed Claude session")
 	}
-	c.holdCompaction(id, op.ID)
+	if _, live := c.cm.Get(id); live {
+		return true, result, compactBusy()
+	}
+	if kill != "" {
+		if err := c.prepareKilledClaudeResume(ctx, snap, op); err != nil {
+			return true, result, err
+		}
+		op, err = c.compactions.Get(ctx, op.ID)
+		if err != nil {
+			return true, result, err
+		}
+		if op.Phase == compactops.PhaseDone {
+			// A witnessed cut stays done. Only explicit Resume creates this
+			// new hand-over operation; it is not a remote launch record.
+			// Deterministic ID permits retry after a lost Admit response.
+			fresh := op
+			fresh.ID += "-resume"
+			fresh.DaemonID = c.daemonID
+			op, err = c.compactions.Admit(ctx, fresh)
+			if err != nil {
+				return true, result, err
+			}
+			if op.Phase != compactops.PhaseAdmitted && op.Phase != compactops.PhaseDelivering &&
+				op.Phase != compactops.PhaseCancelled && op.Phase != compactops.PhaseFailed {
+				return true, result, compactBusy()
+			}
+		}
+	}
 	c.compactMu.Lock()
+	if prior := c.compactRuns[id]; prior != nil && prior.closeWaiting {
+		c.compactMu.Unlock()
+		return true, result, compactBusy()
+	}
+	c.holdCompactionLocked(id, op.ID)
 	run := c.compactRuns[id]
 	cr := &claudeCompactionRun{strictCapture: true}
 	run.claude = cr
+	// The claim now belongs to explicit Resume, not the background driver.
+	// Until the launch intent commits, the durable marker still wins on boot.
+	run.killRequested, run.killNeedsExactStop = false, false
 	c.compactMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	c.compactMu.Lock()
@@ -104,7 +143,14 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 	defer func() { cancel(); c.compactMu.Lock(); cr.cancel = nil; c.compactMu.Unlock() }()
 	failed := true
 	defer func() {
-		if failed && c.drivingClaudeCompaction(id, run) {
+		if !failed {
+			return
+		}
+		if current, ok := c.st.Get(id); kill != "" && ok && current.Labels[childstore.ClaudeKillOpLabel] == kill {
+			c.holdCompaction(id, kill)
+			c.armClaudeKill(id)
+			c.kickCompaction(id)
+		} else if c.drivingClaudeCompaction(id, run) {
 			c.releaseCompaction(id)
 		}
 	}()
@@ -176,10 +222,18 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 		return true, result, err
 	}
 	launch := context.WithValue(ctx, exactClaudePredecessorKey{}, bindingOf(snap))
+	if kill != "" {
+		launch = context.WithValue(launch, resumeClaudeKillKey{}, kill)
+	}
 	launch = context.WithValue(launch, claudeCutLaunchKey{}, claudeCutLaunch{next, run})
 	result, err = c.resumeClaimed(launch, id, apiKey, false)
 	if err != nil {
-		c.failClaudeCompaction(next, run, "explicit fresh Claude recovery launch failed")
+		current, _ := c.st.Get(id)
+		if kill == "" || current.Labels[childstore.ClaudeKillOpLabel] == "" {
+			c.failClaudeCompaction(next, run, "explicit fresh Claude recovery launch failed")
+		} else {
+			c.sealPendingCaptureCut(cr.cut)
+		}
 		return true, result, err
 	}
 	failed = false

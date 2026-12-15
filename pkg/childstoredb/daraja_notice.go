@@ -10,6 +10,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/inbox"
 )
 
@@ -21,15 +22,19 @@ func (s *Store) CommitDarajaIntent(ctx context.Context, rec childstore.ChildReco
 		return s.writeChild(ctx, rec, insert)
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE conversations.child SET
-   labels=(labels - 'rafiki/daraja-notice-mask' - 'rafiki/daraja-exit-confirmed' - 'rafiki/compaction-op' - 'rafiki/compaction-head') ||
+   labels=(labels - 'rafiki/daraja-notice-mask' - 'rafiki/daraja-exit-confirmed' - 'rafiki/compaction-op' - 'rafiki/compaction-head' - 'rafiki/compaction-kill-op') ||
       jsonb_build_object('rafiki/daraja-notice-launch',$5::text,'rafiki/daraja-launch-intent','true','rafiki/executor',$6::text) ||
       jsonb_strip_nulls(jsonb_build_object('rafiki/compaction-op',nullif($7::text,''),
        'rafiki/compaction-head',nullif($8::text,''),'rafiki/compaction-exact-capture',nullif($9::text,''))),
    updated_at=now()
    WHERE child_id=$1 AND closed_at IS NULL AND coalesce(daemon_id,'')=$2
-     AND owner_user_id IS NOT DISTINCT FROM $3 AND coalesce(labels->>'rafiki/daraja-notice-launch','')=$4`,
+     AND owner_user_id IS NOT DISTINCT FROM $3 AND coalesce(labels->>'rafiki/daraja-notice-launch','')=$4
+     AND coalesce(labels->>'rafiki/compaction-kill-op','')=$10
+     AND ($10='' OR (labels->>'rafiki/executor'=$6 AND EXISTS (
+       SELECT 1 FROM conversations.child_compaction o WHERE o.id=$7
+       AND o.child_id=$1 AND o.phase='delivering' AND o.child_kind='claude' FOR SHARE)))`,
 		rec.ChildID, rec.DaemonID, nullString(rec.OwnerUserID), prior, rec.Labels[childstore.DarajaLaunchLabel], rec.Labels["rafiki/executor"],
-		rec.Labels["rafiki/compaction-op"], rec.Labels["rafiki/compaction-head"], rec.Labels["rafiki/compaction-exact-capture"])
+		rec.Labels["rafiki/compaction-op"], rec.Labels["rafiki/compaction-head"], rec.Labels["rafiki/compaction-exact-capture"], rec.Labels[childstore.ClaudeKillOpLabel])
 	if err == nil && tag.RowsAffected() != 1 {
 		return errors.New("daraja launch intent fenced by missing, closed, foreign or newer child row")
 	}
@@ -132,4 +137,20 @@ func (s *Store) QueueWorkerSilence(ctx context.Context, id, daemon, launch, noti
 		return false, err
 	}
 	return queued, nil
+}
+
+// MarkClaudeCompactionKill binds operator intent to the owned child, current
+// managed generation and observed operation phase, before any executor call.
+func (s *Store) MarkClaudeCompactionKill(ctx context.Context, rec childstore.ChildRecord, opID string, phase compactops.Phase) error {
+	var accepted string
+	return s.pool.QueryRow(ctx, `WITH owned AS MATERIALIZED (
+ SELECT child_id FROM conversations.child WHERE child_id=$1 AND coalesce(daemon_id,'')=$2
+ AND closed_at IS NULL AND kind='claude' AND coalesce(owner_user_id::text,'')=$3
+ AND labels->>'rafiki/executor'=$4 AND labels->>'rafiki/daraja-notice-launch'=$5
+ AND coalesce(labels->>'rafiki/compaction-kill-op',$6)=$6 FOR UPDATE
+ ), current_op AS MATERIALIZED (
+ SELECT o.child_id FROM owned JOIN conversations.child_compaction o USING (child_id)
+ WHERE o.id=$6 AND o.phase=$7 AND o.child_kind='claude' AND o.owner_user_id=$3 FOR SHARE OF o
+ ) UPDATE conversations.child SET labels=labels || jsonb_build_object('rafiki/compaction-kill-op',$6::text),updated_at=now()
+ WHERE child_id=(SELECT child_id FROM current_op) RETURNING child_id`, rec.ChildID, rec.DaemonID, rec.OwnerUserID, rec.Labels["rafiki/executor"], rec.Labels[childstore.DarajaLaunchLabel], opID, phase).Scan(&accepted)
 }

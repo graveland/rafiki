@@ -918,7 +918,8 @@ func (c *Controller) tryAdoptClaudeCompactionInit(launch claudeCutLaunch, launch
 	// Lock the child first, in the same order as the phase CAS.
 	tag, err := c.pool.Exec(ctx, `WITH current_child AS MATERIALIZED (
  SELECT child_id FROM conversations.child WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL
- AND labels->>($3::text)=$4 AND labels->>($5::text)=$6 FOR UPDATE
+ AND labels->>($3::text)=$4 AND labels->>($5::text)=$6
+ AND NOT (labels ? 'rafiki/compaction-kill-op') FOR UPDATE
  ), adopted AS (
  UPDATE conversations.child_compaction SET new_session_id=$7,updated_at=now()
  WHERE child_id=(SELECT child_id FROM current_child) AND id=$6 AND phase IN ('relaunching','delivering')
