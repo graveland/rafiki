@@ -1383,6 +1383,10 @@ pub struct KillResponse {
     /// first. Descendants that had already exited are not listed.
     #[prost(string, repeated, tag = "6")]
     pub descendant_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// In a sweep, exited rows whose remote stop could not be confirmed. These
+    /// IDs (possibly including the target) are not successful stops.
+    #[prost(string, repeated, tag = "8")]
+    pub stop_unconfirmed_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// CloseRequest finalizes a conversation: the child leaves the daemon's store
 /// and can never again be resumed, reattached or continued. Conversation

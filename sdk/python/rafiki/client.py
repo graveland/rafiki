@@ -738,7 +738,8 @@ class Client:
         rungs of the kill ladder at the caller's timeouts. Returns the
         KillResponse (exit_code is None for a signalled child). The child's
         own daemon-managed descendants are NOT swept.
-        An unconfirmed remote Claude stop raises an RPC error, not a result.
+        A target-only unconfirmed remote Claude stop raises an RPC error.
+        Sweeps list exited rows with unconfirmed stops in stop_unconfirmed_ids.
 
         ``shutdown_timeout`` and ``kill_timeout`` are each a ``timedelta`` or a
         number of seconds; None (or zero) leaves the daemon's own default —

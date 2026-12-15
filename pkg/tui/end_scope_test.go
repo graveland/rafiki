@@ -21,10 +21,11 @@ import (
 // recordingControl records the scope every Kill and Close arrives with.
 type recordingControl struct {
 	rafikiv1connect.UnimplementedControlHandler
-	mu       sync.Mutex
-	calls    []string
-	scope    map[string]rafikiv1.DescendantScope
-	closeAll []string // ids CloseAllExited reports closed
+	mu           sync.Mutex
+	calls        []string
+	scope        map[string]rafikiv1.DescendantScope
+	stopWarnings []string
+	closeAll     []string // ids CloseAllExited reports closed
 }
 
 func (r *recordingControl) note(verb string, scope rafikiv1.DescendantScope) {
@@ -44,7 +45,7 @@ func (r *recordingControl) CloseAllExited(_ context.Context, _ *connect.Request[
 
 func (r *recordingControl) Kill(_ context.Context, req *connect.Request[rafikiv1.KillRequest]) (*connect.Response[rafikiv1.KillResponse], error) {
 	r.note("kill", req.Msg.GetScope())
-	return connect.NewResponse(&rafikiv1.KillResponse{ChildId: req.Msg.GetChildId()}), nil
+	return connect.NewResponse(&rafikiv1.KillResponse{ChildId: req.Msg.GetChildId(), StopUnconfirmedIds: r.stopWarnings}), nil
 }
 
 func (r *recordingControl) Close(_ context.Context, req *connect.Request[rafikiv1.CloseRequest]) (*connect.Response[rafikiv1.CloseResponse], error) {
@@ -296,4 +297,15 @@ func TestCloseAllExitedSaysWhenThereIsNothingToClose(t *testing.T) {
 	c := newTestCockpit("c_a")
 	c.applyClosedAll(closedAllMsg{})
 	ck.StrContains(c.notice, "no exited agents to close", "notice")
+}
+
+func TestCloseRecursiveKeepsUnconfirmedStopWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, rc := endScopeCockpit(t)
+	rc.stopWarnings = []string{"c_unconfirmed"}
+	msg := c.closeCmd("c_a", "agent", rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS)().(closedMsg)
+	ck.NoError(msg.err)
+	_ = c.applyClosed(msg)
+	ck.EqDeep([]string{"kill", "close"}, rc.calls)
+	ck.StrContains(c.notice, "stop unconfirmed: c_unconfirmed")
 }

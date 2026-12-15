@@ -41,11 +41,16 @@ func (a exactStopAdmin) Describe(context.Context, *connect.Request[executorpb.De
 
 func mountExactStopAdmin(t *testing.T, pool *execpool.Pool, id string, admin exactStopAdmin) {
 	t.Helper()
+	mountExactStopPeer(t, pool, id, "", admin, admin)
+}
+
+func mountExactStopPeer(t *testing.T, pool *execpool.Pool, id, owner string, admin adminpbconnect.AdminServiceHandler, ex executorpbconnect.ExecutorServiceHandler) {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	mux := http.NewServeMux()
 	mux.Handle(adminpbconnect.NewAdminServiceHandler(admin))
-	mux.Handle(executorpbconnect.NewExecutorServiceHandler(admin))
-	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{ExecutorID: id})
+	mux.Handle(executorpbconnect.NewExecutorServiceHandler(ex))
+	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{ExecutorID: id, Owner: owner, OwnerUserID: owner})
 	ck.NoError(err)
 	ready := make(chan struct{}, 1)
 	pool.SetOnConnect(func(string) { ready <- struct{}{} })
@@ -134,4 +139,21 @@ func TestVaultLifecycleDarajaModelUnknownEndsUse(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	ck.True(f.revoked(t, id), "refused model did not end Vault use after releasing its claim")
+}
+
+func TestDarajaKillForeignExitedRemainsTypedWithoutQuery(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pool := execpool.New(nil)
+	var calls atomic.Int32
+	mountExactStopAdmin(t, pool, "pin", exactStopAdmin{query: func(*adminpb.QueryLaunchRequest) *adminpb.QueryLaunchResponse {
+		calls.Add(1)
+		return &adminpb.QueryLaunchResponse{}
+	}})
+	c := newTestController(t)
+	c.execPoolConn, c.daemonID = pool, "ours"
+	c.st.Insert(&childstore.Session{ChildID: "foreign", Kind: protocol.KindClaude,
+		Status: protocol.StatusExited, Labels: map[string]string{"rafiki/daemon": "theirs", "rafiki/executor": "pin", childstore.DarajaLaunchLabel: uuid.NewString()}})
+	_, err := c.Kill(t.Context(), "foreign", 0, 0)
+	ck.Eq(protocol.ErrChildExited, controllerError(t, err).Code)
+	ck.Eq(int32(0), calls.Load())
 }

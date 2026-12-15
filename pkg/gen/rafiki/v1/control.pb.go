@@ -3287,8 +3287,11 @@ type KillResponse struct {
 	// descendant_ids are the descendants include_descendants ended, deepest
 	// first. Descendants that had already exited are not listed.
 	DescendantIds []string `protobuf:"bytes,6,rep,name=descendant_ids,json=descendantIds,proto3" json:"descendant_ids,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// In a sweep, exited rows whose remote stop could not be confirmed. These
+	// IDs (possibly including the target) are not successful stops.
+	StopUnconfirmedIds []string `protobuf:"bytes,8,rep,name=stop_unconfirmed_ids,json=stopUnconfirmedIds,proto3" json:"stop_unconfirmed_ids,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *KillResponse) Reset() {
@@ -3359,6 +3362,13 @@ func (x *KillResponse) GetEscalated() bool {
 func (x *KillResponse) GetDescendantIds() []string {
 	if x != nil {
 		return x.DescendantIds
+	}
+	return nil
+}
+
+func (x *KillResponse) GetStopUnconfirmedIds() []string {
+	if x != nil {
+		return x.StopUnconfirmedIds
 	}
 	return nil
 }
@@ -25575,14 +25585,15 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x10shutdown_timeout\x18\x05 \x01(\v2\x19.google.protobuf.DurationR\x0fshutdownTimeout\x12<\n" +
 	"\fkill_timeout\x18\x06 \x01(\v2\x19.google.protobuf.DurationR\vkillTimeout\x12/\n" +
 	"\x13include_descendants\x18\x04 \x01(\bR\x12includeDescendants\x120\n" +
-	"\x05scope\x18\a \x01(\x0e2\x1a.rafiki.v1.DescendantScopeR\x05scopeJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\x13shutdown_timeout_msR\x0fkill_timeout_ms\"\x80\x02\n" +
+	"\x05scope\x18\a \x01(\x0e2\x1a.rafiki.v1.DescendantScopeR\x05scopeJ\x04\b\x02\x10\x03J\x04\b\x03\x10\x04R\x13shutdown_timeout_msR\x0fkill_timeout_ms\"\xb2\x02\n" +
 	"\fKillResponse\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12 \n" +
 	"\texit_code\x18\x02 \x01(\x05H\x00R\bexitCode\x88\x01\x01\x12\x16\n" +
 	"\x06signal\x18\x03 \x01(\tR\x06signal\x125\n" +
 	"\bduration\x18\a \x01(\v2\x19.google.protobuf.DurationR\bduration\x12\x1c\n" +
 	"\tescalated\x18\x05 \x01(\bR\tescalated\x12%\n" +
-	"\x0edescendant_ids\x18\x06 \x03(\tR\rdescendantIdsB\f\n" +
+	"\x0edescendant_ids\x18\x06 \x03(\tR\rdescendantIds\x120\n" +
+	"\x14stop_unconfirmed_ids\x18\b \x03(\tR\x12stopUnconfirmedIdsB\f\n" +
 	"\n" +
 	"_exit_codeJ\x04\b\x04\x10\x05R\vduration_ms\"\x8c\x01\n" +
 	"\fCloseRequest\x12\x19\n" +

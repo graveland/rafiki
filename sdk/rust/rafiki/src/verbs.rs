@@ -330,7 +330,8 @@ impl Client {
         self.unary("ListChildren", req).await
     }
 
-    /// An unconfirmed remote Claude stop is an RPC error, not a KillResponse.
+    /// A target-only unconfirmed remote Claude stop is an RPC error.
+    /// Sweeps list exited rows with unconfirmed stops in `stop_unconfirmed_ids`.
     pub async fn kill(&self, req: &pb::KillRequest) -> Result<pb::KillResponse, Error> {
         self.unary("Kill", req).await
     }

@@ -131,7 +131,7 @@ func attachAndDecide(cmd *cobra.Command, ep connectEndpoint, childID string, kil
 	// New client: the TUI's connection has already closed when it exited.
 	// "Terminate" is close's semantics under a different name: stop the
 	// child if still running, then finalize it — unconditionally.
-	if err := closeChildConnect(cmdCtx(cmd), ep.control(), childID, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY, 0, 0); err != nil {
+	if err := closeChildConnect(cmdCtx(cmd), ep.control(), childID, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY, 0, 0, false, os.Stderr); err != nil {
 		return fmt.Errorf("close: %w", err)
 	}
 	return nil

@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -86,6 +87,7 @@ type killedMsg struct {
 	name        string
 	forced      bool
 	descendants int
+	unconfirmed []string
 	// keptTarget is set when only the subagents were stopped and childID was
 	// left running.
 	keptTarget bool
@@ -107,6 +109,7 @@ type closedMsg struct {
 	// descendants are the rows a cascading close took with childID, deepest
 	// first.
 	descendants []string
+	unconfirmed []string
 	// keptTarget is set when only subagents were closed and childID stays.
 	keptTarget bool
 	// exitedOnly marks a close that touched only already-exited descendants,
@@ -512,15 +515,18 @@ func (c *Cockpit) compactForkCmd(p spawnParams, sourceModel string, destWindow i
 			}
 			sourceName, sourceRouting = src.GetName(), src.GetRouting()
 		}
+		var warnings []string
 		fork, err := compactfork.Run(ctx, c.client, req, compactfork.Options{
 			SourceModel: sourceModel,
 			DestWindow:  destWindow,
+			Warn:        func(s string) { warnings = append(warnings, s) },
 		})
 		if err != nil {
-			return spawnedMsg{err: err, switchSource: p.switchSource}
+			return spawnedMsg{err: err, switchSource: p.switchSource, warnings: warnings}
 		}
 		return spawnedMsg{
 			childID:       fork,
+			warnings:      warnings,
 			switchSource:  p.tailSource(),
 			sourceName:    sourceName,
 			sourceRouting: sourceRouting,
@@ -551,10 +557,13 @@ func (c *Cockpit) switchFinishCmd(source, newID, name, routing string, warnings 
 		// Close refuses a child that is not exited, so the source is stopped
 		// first; "already exited" is the ordinary case for a switched child
 		// and is tolerated, exactly as the cockpit's own end-agent path does.
-		if _, err := c.client.Kill(ctx, connect.NewRequest(&rafikiv1.KillRequest{
+		_, err := c.client.Kill(ctx, connect.NewRequest(&rafikiv1.KillRequest{
 			ChildId: source,
 			Scope:   rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY,
-		})); err != nil && rpcreason.Reason(err) != protocol.ErrChildExited {
+		}))
+		if rpcreason.Reason(err) == protocol.ErrExitedStopUnconfirmed {
+			warnings = append([]string{stopUnconfirmedWarning([]string{source})}, warnings...)
+		} else if err != nil && rpcreason.Reason(err) != protocol.ErrChildExited {
 			return switchedMsg{source: source, newID: newID, warnings: warnings, err: fmt.Errorf("stop %s: %w", source, err)}
 		}
 		if _, err := c.client.Close(ctx, connect.NewRequest(&rafikiv1.CloseRequest{
@@ -614,6 +623,7 @@ func (c *Cockpit) killCmd(childID, name string, force bool, scope rafikiv1.Desce
 		return killedMsg{
 			childID: childID, name: name, forced: force,
 			descendants: len(resp.Msg.GetDescendantIds()),
+			unconfirmed: resp.Msg.GetStopUnconfirmedIds(),
 			keptTarget:  scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY,
 		}
 	}
@@ -736,13 +746,18 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
+		var unconfirmed []string
 		switch scope {
 		case rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS,
 			rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY:
-			_, err := c.client.Kill(ctx, connect.NewRequest(&rafikiv1.KillRequest{
+			stop, err := c.client.Kill(ctx, connect.NewRequest(&rafikiv1.KillRequest{
 				ChildId: childID, Scope: scope, IncludeDescendants: legacyInclude(scope),
 			}))
-			if err != nil && rpcreason.Reason(err) != protocol.ErrChildExited {
+			if rpcreason.Reason(err) == protocol.ErrExitedStopUnconfirmed {
+				unconfirmed = append(unconfirmed, childID)
+			} else if err == nil {
+				unconfirmed = stop.Msg.GetStopUnconfirmedIds()
+			} else if rpcreason.Reason(err) != protocol.ErrChildExited {
 				return closedMsg{childID: childID, name: name, err: err}
 			}
 		}
@@ -753,7 +768,7 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 			return closedMsg{childID: childID, name: name, err: err}
 		}
 		return closedMsg{
-			childID: childID, name: name, descendants: resp.Msg.GetDescendantIds(),
+			childID: childID, name: name, descendants: resp.Msg.GetDescendantIds(), unconfirmed: unconfirmed,
 			keptTarget: scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY ||
 				scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY,
 			exitedOnly: scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY,
@@ -1166,17 +1181,29 @@ func (c *Cockpit) applyKilled(m killedMsg) {
 	}
 	if m.keptTarget {
 		if m.descendants == 0 {
+			if len(m.unconfirmed) > 0 {
+				c.setNotice(stopUnconfirmedWarning(m.unconfirmed))
+				return
+			}
 			c.setNotice(m.name + " has no live subagents")
 			return
 		}
-		c.setNotice(verb + pluralSubagents(m.descendants) + " of " + m.name)
+		c.setNotice(withStopUnconfirmed(verb+pluralSubagents(m.descendants)+" of "+m.name, m.unconfirmed))
+		return
+	}
+	if slices.Contains(m.unconfirmed, m.childID) {
+		notice := stopUnconfirmedWarning(m.unconfirmed)
+		if m.descendants > 0 {
+			notice = withStopUnconfirmed(verb+pluralSubagents(m.descendants)+" of "+m.name, m.unconfirmed)
+		}
+		c.setNotice(notice)
 		return
 	}
 	if m.descendants > 0 {
-		c.setNotice(verb + m.name + " and " + pluralSubagents(m.descendants))
+		c.setNotice(withStopUnconfirmed(verb+m.name+" and "+pluralSubagents(m.descendants), m.unconfirmed))
 		return
 	}
-	c.setNotice(verb + m.name)
+	c.setNotice(withStopUnconfirmed(verb+m.name, m.unconfirmed))
 }
 
 // applyClosed reports the outcome of a close and drops the row.
@@ -1201,17 +1228,28 @@ func (c *Cockpit) applyClosed(m closedMsg) tea.Cmd {
 				c.setNotice(m.name + " has no subagents to close")
 			}
 		} else {
-			c.setNotice("closed " + pluralSubagents(len(m.descendants)) + " of " + m.name)
+			c.setNotice(withStopUnconfirmed("closed "+pluralSubagents(len(m.descendants))+" of "+m.name, m.unconfirmed))
 		}
 		return tea.Batch(append(cmds, c.refocus())...)
 	}
 	cmds = append(cmds, c.forgetChild(m.childID))
 	if len(m.descendants) > 0 {
-		c.setNotice("closed " + m.name + " and " + pluralSubagents(len(m.descendants)))
+		c.setNotice(withStopUnconfirmed("closed "+m.name+" and "+pluralSubagents(len(m.descendants)), m.unconfirmed))
 	} else {
-		c.setNotice("closed " + m.name)
+		c.setNotice(withStopUnconfirmed("closed "+m.name, m.unconfirmed))
 	}
 	return tea.Batch(append(cmds, c.refocus())...)
+}
+
+func stopUnconfirmedWarning(ids []string) string {
+	return "stop unconfirmed: " + strings.Join(ids, ", ")
+}
+
+func withStopUnconfirmed(notice string, ids []string) string {
+	if len(ids) == 0 {
+		return notice
+	}
+	return notice + "; " + stopUnconfirmedWarning(ids)
 }
 
 // refocus points the focus subscription at the child now being viewed after

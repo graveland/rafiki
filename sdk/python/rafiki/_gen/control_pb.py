@@ -1386,6 +1386,7 @@ class KillResponse:
     duration: Optional[datetime.timedelta] = None
     escalated: bool = False
     descendant_ids: list[str] = dataclasses.field(default_factory=list)
+    stop_unconfirmed_ids: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -1401,6 +1402,8 @@ class KillResponse:
             out["escalated"] = self.escalated
         if self.descendant_ids:
             out["descendantIds"] = [x for x in self.descendant_ids]
+        if self.stop_unconfirmed_ids:
+            out["stopUnconfirmedIds"] = [x for x in self.stop_unconfirmed_ids]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "KillResponse":
@@ -1423,6 +1426,9 @@ class KillResponse:
         _v = _d.get("descendantIds")
         if _v is not None:
             obj.descendant_ids = [x for x in _v]
+        _v = _d.get("stopUnconfirmedIds")
+        if _v is not None:
+            obj.stop_unconfirmed_ids = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

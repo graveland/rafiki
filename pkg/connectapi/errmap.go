@@ -66,6 +66,7 @@ var errCodeTable = map[string]connect.Code{
 	protocol.ErrFailedPrecondition:      connect.CodeFailedPrecondition,
 	protocol.ErrPermissionDenied:        connect.CodePermissionDenied,
 	protocol.ErrSessionFileMissing:      connect.CodeNotFound,
+	protocol.ErrExitedStopUnconfirmed:   connect.CodeInternal,
 	protocol.ErrChildExited:             connect.CodeFailedPrecondition,
 	protocol.ErrChildInGrace:            connect.CodeFailedPrecondition,
 	protocol.ErrChildShuttingDown:       connect.CodeFailedPrecondition,

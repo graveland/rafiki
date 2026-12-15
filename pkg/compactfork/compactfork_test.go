@@ -711,3 +711,12 @@ func TestCompactForkAppliesDestinationPinsOnlyToFinalFork(t *testing.T) {
 	fork.Pins[1] = &rafikiv1.PinSpec{Text: "only fork"}
 	c.True(proto.Equal(want, request), "destination must own its pin slice")
 }
+
+func TestCloseIntermediateReportsUnconfirmedStopAndCloses(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := &fakeControl{killErr: rpcreason.Attach(connect.NewError(connect.CodeInternal, nil), protocol.ErrExitedStopUnconfirmed)}
+	var warning string
+	ck.NoError(closeIntermediate(t.Context(), f, intermediateID, func(s string) { warning = s }))
+	ck.Len(f.closes, 1)
+	ck.Eq("stop unconfirmed: "+intermediateID, warning)
+}

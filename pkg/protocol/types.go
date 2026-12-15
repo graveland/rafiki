@@ -52,6 +52,8 @@ const (
 	ErrChildNotFound = "child_not_found"
 	// ErrChildExited is returned when the child has already exited.
 	ErrChildExited = "child_exited"
+	// ErrExitedStopUnconfirmed is an exited row, not proof of remote death.
+	ErrExitedStopUnconfirmed = "exited_stop_unconfirmed"
 	// ErrChildInGrace is equivalent to ErrChildExited; explicit for clarity.
 	ErrChildInGrace = "child_in_grace"
 	// ErrChildShuttingDown is returned when stdin is closed during graceful shutdown.

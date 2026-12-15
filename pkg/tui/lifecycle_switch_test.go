@@ -309,3 +309,19 @@ func TestSwitchCompositionRefusesASandboxedSource(t *testing.T) {
 	ck.StrContains(sm.err.Error(), "sandbox", "the refusal names the sandbox")
 	ck.EqDiff([]string{"getchild:c_src"}, client.events, "nothing spawns after the refusal")
 }
+
+func TestSwitchContinuesWithUnconfirmedExitedSourceWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestCockpit("c_x")
+	client := newSwitchClient()
+	client.killErr = rpcreason.Attach(connect.NewError(connect.CodeInternal, nil), protocol.ErrExitedStopUnconfirmed)
+	c.client = client
+	_, sw := switchMsg(t, c, spawnParams{
+		kind: protocol.KindFundi, model: "openrouter/z-ai/glm-5.3-flash",
+		switchSource: "c_src", forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
+	})
+	ck.NoError(sw.err)
+	ck.EqDeep([]string{"getchild:c_src", "spawn", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"}, client.events)
+	c.applySwitched(sw)
+	ck.StrContains(c.notice, "stop unconfirmed: c_src")
+}

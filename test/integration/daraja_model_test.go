@@ -19,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/rpcreason"
 )
 
 // Real daemon, executor, Daraja, and OS-owned Claude stand-in. Restarting the
@@ -144,6 +145,7 @@ func TestDarajaModelUnknownAfterRestartThenFreshResume(t *testing.T) {
 	err = kill()
 	ck.Require().True(err != nil, "unwrapped Kill succeeded without a confirmed stop")
 	ck.StrContains(err.Error(), "stop was not confirmed")
+	ck.Eq("exited_stop_unconfirmed", rpcreason.Reason(err))
 	_, err = client.Resume(ctx, authorize(token, connect.NewRequest(&pb.ResumeRequest{ChildId: id})))
 	ck.NoError(err)
 	fresh := waitFakeEvent(t, events, "ordinary resume", func(ev fakeEvent) bool {

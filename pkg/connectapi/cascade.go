@@ -100,14 +100,26 @@ func cascade(ids []string, op func(id string) error) ([]string, error) {
 // the slowest one rather than the sum. Ordering between ids is lost, which is
 // only acceptable because no id's op depends on another's: the parent is still
 // ended after the whole sweep returns.
-func cascadeParallel(ids []string, op func(id string) error) ([]string, error) {
+func cascadeParallel(ids []string, op func(id string) error) (ended, unconfirmed []string, err error) {
 	errs := make([]error, len(ids))
 	var wg sync.WaitGroup
 	for i, id := range ids {
 		wg.Go(func() { errs[i] = op(id) })
 	}
 	wg.Wait()
-	return cascadeAll(ids, errs)
+	for i, e := range errs {
+		if exitedStopUnconfirmed(e) {
+			unconfirmed = append(unconfirmed, ids[i])
+			errs[i] = errSkipped
+		}
+	}
+	ended, err = cascadeAll(ids, errs)
+	return ended, unconfirmed, err
+}
+
+func exitedStopUnconfirmed(err error) bool {
+	var ce *ControllerError
+	return errors.As(err, &ce) && ce.Code == protocol.ErrExitedStopUnconfirmed
 }
 
 // cascadeAll turns per-id results into the sweep's outcome. An id op says is
@@ -156,10 +168,10 @@ func cascadeErr(err error) error {
 
 // cascadeKill ends childID's live descendants concurrently and returns the ids
 // it ended.
-func cascadeKill(ctx context.Context, lc ChildLifecycle, childID string, shutdownTimeout, killTimeout time.Duration) ([]string, error) {
+func cascadeKill(ctx context.Context, lc ChildLifecycle, childID string, shutdownTimeout, killTimeout time.Duration) (ended, unconfirmed []string, err error) {
 	ids, err := descendantsOf(lc, childID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return cascadeParallel(ids, func(id string) error {
 		_, err := lc.Kill(ctx, id, shutdownTimeout, killTimeout)

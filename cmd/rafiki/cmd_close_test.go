@@ -124,6 +124,7 @@ type reviewStubControl struct {
 	// CloseAllExited's answer.
 	childStatus  map[string]string
 	killErr      error
+	stopWarnings []string
 	closeErr     error
 	closeAllIds  []string
 	killCalls    []string
@@ -174,7 +175,7 @@ func (s *reviewStubControl) Kill(
 	}
 	code := int32(0)
 	return connect.NewResponse(&rafikiv1.KillResponse{
-		ChildId: req.Msg.GetChildId(), ExitCode: &code, Duration: durationpb.New(time.Millisecond),
+		ChildId: req.Msg.GetChildId(), ExitCode: &code, Duration: durationpb.New(time.Millisecond), StopUnconfirmedIds: s.stopWarnings,
 	}), nil
 }
 
@@ -614,4 +615,16 @@ func TestCloseLegacyScopesAlsoSendIncludeDescendants(t *testing.T) {
 	c.Require().NoError(cmd.Execute(), "close")
 	c.Eq(rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS, stub.closeReqs[0].GetScope(), "scope")
 	c.True(stub.closeReqs[0].GetIncludeDescendants(), "include_descendants rides along for a daemon that predates scope")
+}
+
+func TestCloseRecursiveReportsUnconfirmedStopAndContinues(t *testing.T) {
+	ck := assert.NewAborting(t)
+	stub := newReviewHarness(t)
+	stub.stopWarnings = []string{"c_uncertain"}
+	stderr := captureStderr(t)
+	cmd := newCloseCmd()
+	cmd.SetArgs([]string{"c_1", "--include-subagents=true"})
+	ck.NoError(cmd.Execute())
+	ck.EqDeep([]string{"c_1"}, stub.closeCalls)
+	ck.StrContains(stderr(), "c_uncertain: stop unconfirmed")
 }

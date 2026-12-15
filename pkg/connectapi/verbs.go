@@ -741,19 +741,23 @@ func (s *Server) Kill(
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("EXITED_DESCENDANTS_ONLY applies to Close, not Kill"))
 	}
-	var descendants []string
+	var descendants, unconfirmed []string
 	if ss.descendants {
-		descendants, err = cascadeKill(ctx, *p, childID,
+		descendants, unconfirmed, err = cascadeKill(ctx, *p, childID,
 			req.Msg.GetShutdownTimeout().AsDuration(), req.Msg.GetKillTimeout().AsDuration())
 		if err != nil {
 			return nil, cascadeErr(err)
 		}
 	}
 	if !ss.target {
-		return connect.NewResponse(&rafikiv1.KillResponse{ChildId: childID, DescendantIds: descendants}), nil
+		return connect.NewResponse(&rafikiv1.KillResponse{ChildId: childID, DescendantIds: descendants, StopUnconfirmedIds: unconfirmed}), nil
 	}
 	out, err := (*p).Kill(ctx, childID,
 		req.Msg.GetShutdownTimeout().AsDuration(), req.Msg.GetKillTimeout().AsDuration())
+	if ss.descendants && exitedStopUnconfirmed(err) {
+		unconfirmed = append(unconfirmed, childID)
+		return connect.NewResponse(&rafikiv1.KillResponse{ChildId: childID, DescendantIds: descendants, StopUnconfirmedIds: unconfirmed}), nil
+	}
 	if err != nil {
 		var ce *ControllerError
 		if !errors.As(err, &ce) {
@@ -767,7 +771,7 @@ func (s *Server) Kill(
 		Signal:    out.Signal,
 		Escalated: out.Escalated,
 
-		DescendantIds: descendants,
+		DescendantIds: descendants, StopUnconfirmedIds: unconfirmed,
 	}
 	if out.Duration != 0 {
 		resp.Duration = durationpb.New(out.Duration)

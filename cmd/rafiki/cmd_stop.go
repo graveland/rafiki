@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -141,12 +142,13 @@ func stopOne(ctx context.Context, cmd *cobra.Command, ctrl rafikiv1connect.Contr
 // These are the fields of the wire KillResponse the CLI renders; the framed
 // plane's abandoned flag has no Connect counterpart and is gone.
 type stopResultJSON struct {
-	ID        string `json:"id"`
-	ExitCode  *int32 `json:"exitCode"`
-	Signal    string `json:"signal,omitempty"`
-	Duration  string `json:"duration,omitempty"`
-	Escalated bool   `json:"escalated"`
-	Error     string `json:"error,omitempty"`
+	ID                 string   `json:"id"`
+	ExitCode           *int32   `json:"exitCode"`
+	Signal             string   `json:"signal,omitempty"`
+	Duration           string   `json:"duration,omitempty"`
+	Escalated          bool     `json:"escalated"`
+	Error              string   `json:"error,omitempty"`
+	StopUnconfirmedIDs []string `json:"stopUnconfirmedIds,omitempty"`
 }
 
 // renderStopResults writes the outcome of a `rafiki stop` run either as JSON
@@ -168,6 +170,7 @@ func renderStopResults(w io.Writer, results []stopTargetResult, mode outputMode,
 				rj.Signal = r.Kill.Signal
 				rj.Duration = r.Kill.GetDuration().AsDuration().String()
 				rj.Escalated = r.Kill.Escalated
+				rj.StopUnconfirmedIDs = r.Kill.GetStopUnconfirmedIds()
 			}
 			if r.Err != nil {
 				rj.Error = r.Err.Error()
@@ -205,6 +208,9 @@ func renderStopResults(w io.Writer, results []stopTargetResult, mode outputMode,
 			if useColor {
 				errCell = red(errCell)
 			}
+		}
+		if ids := r.Kill.GetStopUnconfirmedIds(); len(ids) > 0 {
+			errCell = "stop unconfirmed: " + strings.Join(ids, ", ")
 		}
 		tb.Row(
 			id,

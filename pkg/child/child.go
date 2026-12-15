@@ -1343,13 +1343,13 @@ func (c *Child) Shutdown(shutdownTimeout, killTimeout time.Duration) (ShutdownRe
 		c.mu.Lock()
 		c.exit.ByShutdown = true
 		c.mu.Unlock()
-		if terr := c.runner.Terminate(); terr != nil {
+		if terr := c.ignoreOwnedProcessDone(c.runner.Terminate()); terr != nil {
 			stopErr = errors.Join(stopErr, terr)
 		}
 		select {
 		case <-c.done:
 		case <-time.After(killTimeout):
-			if kerr := c.runner.Kill(); kerr != nil {
+			if kerr := c.ignoreOwnedProcessDone(c.runner.Kill()); kerr != nil {
 				stopErr = errors.Join(stopErr, kerr)
 			}
 			// Kill() is the last thing we can do TO the child; it is not proof
@@ -1464,7 +1464,27 @@ func (c *Child) WaitedForLocalProcess() bool {
 }
 
 // StopRunner immediately cancels a runner that must not drain its input queue.
-func (c *Child) StopRunner() error { return c.runner.Kill() }
+func (c *Child) StopRunner() error { return c.ignoreOwnedProcessDone(c.runner.Kill()) }
+
+// A remote runner may also return ErrProcessDone. Only the local owned
+// reaper's successful OS wait makes this particular signal error benign.
+func (c *Child) ignoreOwnedProcessDone(err error) error {
+	if !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	if c.WaitedForLocalProcess() {
+		return nil
+	}
+	if r, ok := c.runner.(*processRunner); ok && r.owned != nil {
+		r.owned.mu.Lock()
+		reaped := r.owned.terminal && r.owned.err == nil
+		r.owned.mu.Unlock()
+		if reaped {
+			return nil
+		}
+	}
+	return err
+}
 
 // Interrupt sends SIGINT to the child's process group. For a claude child this
 // makes claude flush a "[Request interrupted by user]" frame plus a

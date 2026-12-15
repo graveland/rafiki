@@ -51,7 +51,7 @@ func (c *Controller) checkDarajaBinding(ctx context.Context, snap childstore.Sna
 	return ctx.Err()
 }
 
-const exactStopWindow = 16 * time.Second // Shutdown RPC (10s) plus Host relay tail (5s)
+const exactStopWindow = 16 * time.Second // full reconciliation budget after the stop attempt
 
 func (c *Controller) queryDarajaReaped(ctx context.Context, id string, b claudeLaunchBinding) (bool, error) {
 	if c.execPoolConn == nil || b.executor == "" || b.launch == "" {
@@ -77,6 +77,14 @@ func exactStopUnknown(id string, b claudeLaunchBinding, err error) error {
 		Message: fmt.Sprintf("Claude stop UNKNOWN for %s launch %q on executor %q; no replacement was started. Check the pinned executor and stop any surviving process before ordinary Resume", id, b.launch, b.executor), Err: err}
 }
 
+// Distinguish refusal before any stop/reconciliation from a failed stop.
+var errClaudeStopNotAttempted = errors.New("stop not attempted")
+
+func exactStopRefused(err error) error {
+	return &connectapi.ControllerError{Code: protocol.ErrNotResumable,
+		Message: "cannot verify current Claude launch; nothing was stopped", Err: errors.Join(errClaudeStopNotAttempted, err)}
+}
+
 // stopClaudeExactClaimed is shared with guarded compaction relaunch. The
 // caller holds the lifecycle claim until it either refuses or installs the
 // replacement; it must recheck Vault end-of-use after releasing the claim.
@@ -85,33 +93,31 @@ func exactStopUnknown(id string, b claudeLaunchBinding, err error) error {
 func (c *Controller) stopClaudeExactClaimed(ctx context.Context, snap childstore.Snapshot, ch *child.Child) error {
 	id, b := snap.ChildID, bindingOf(snap)
 	if err := ctx.Err(); err != nil {
-		return err
+		return exactStopRefused(err)
 	}
 	current, exists := c.st.Get(id)
 	runner, _ := c.cm.Get(id)
 	if !exists || current.Kind != protocol.KindClaude || current.Native || !c.ownsChildRow(current) ||
 		bindingOf(current) != b || current.OwnerUserID != snap.OwnerUserID || runner != ch {
-		return exactStopUnknown(id, b, errors.New("current owned Claude child changed"))
+		return exactStopRefused(errors.New("current owned Claude child changed"))
 	}
 	remote := childstore.IsDaraja(snap.Labels) || b.executor != "" || (ch != nil && ch.IsManagedClaudeRunner())
 	if remote {
 		if err := c.checkDarajaBinding(ctx, current); err != nil {
-			return exactStopUnknown(id, b, err)
+			return exactStopRefused(err)
 		}
 		if ch != nil {
 			launch, _ := ch.ManagedLaunch()
 			if !ch.IsManagedClaudeRunner() || (launch != "" && launch != b.launch) {
-				return exactStopUnknown(id, b, errors.New("runner is not the current managed launch"))
+				return exactStopRefused(errors.New("runner is not the current managed launch"))
 			}
 		}
 	} else if ch == nil {
-		return errors.New("cannot verify the previous local Claude process without its owned Wait; use ordinary Resume")
+		return exactStopRefused(errors.New("previous local Claude process has no owned Wait; use ordinary Resume"))
 	}
 
 	var stopErr error
 	var acked bool
-	queryCtx, cancel := context.WithTimeout(ctx, exactStopWindow)
-	defer cancel()
 	if ch != nil {
 		if !remote {
 			// Preserve Claude's interrupt/flush path before the local kill ladder.
@@ -119,7 +125,9 @@ func (c *Controller) stopClaudeExactClaimed(ctx context.Context, snap childstore
 				return fmt.Errorf("interrupt local Claude: %w", err)
 			}
 		}
-		_, stopErr = c.stopForKill(queryCtx, id, ch, false, abortShutdownGrace, abortKillGrace)
+		stopCtx, cancel := context.WithTimeout(ctx, exactStopWindow)
+		_, stopErr = c.stopForKill(stopCtx, id, ch, false, abortShutdownGrace, abortKillGrace)
+		cancel()
 		_, terminal := ch.ManagedLaunch()
 		acked = terminal != "" && terminal == b.launch
 	}
@@ -130,6 +138,8 @@ func (c *Controller) stopClaudeExactClaimed(ctx context.Context, snap childstore
 	} else {
 		// Even an exact Shutdown ACK precedes the Admin slot retirement. Query
 		// is mandatory; also recovers an ACK lost in transit or across daemon boot.
+		queryCtx, cancel := context.WithTimeout(ctx, exactStopWindow)
+		defer cancel()
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 		for {
@@ -185,6 +195,9 @@ func waitForClaimedStop(ctx context.Context, cm *ChildManager, ch *child.Child) 
 // classify an exited child but is never a prerequisite to sending Shutdown.
 func (c *Controller) stopUnwrappedDaraja(ctx context.Context, snap childstore.Snapshot) (protocol.KillResponseData, error) {
 	if !c.ownsChildRow(snap) {
+		if snap.Status == protocol.StatusExited {
+			return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrChildExited, Message: "child has already exited; remote stop was not verified by this daemon"}
+		}
 		return protocol.KillResponseData{}, errors.New("cannot stop a Claude child owned by another daemon")
 	}
 	id := snap.ChildID
@@ -211,5 +224,11 @@ func (c *Controller) stopUnwrappedDaraja(ctx context.Context, snap childstore.Sn
 	if reaped, _ := c.queryDarajaReaped(ctx, id, bindingOf(snap)); reaped {
 		return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrChildExited, Message: "child has already exited"}
 	}
-	return protocol.KillResponseData{}, &connectapi.ControllerError{Code: protocol.ErrInternal, Message: "remote Claude stop was not confirmed; check the pinned executor", Err: stopErr}
+	code := protocol.ErrInternal
+	if snap.Status == protocol.StatusExited {
+		// The row can be closed or skipped in a sweep. This classification
+		// says nothing about whether the remote process has actually stopped.
+		code = protocol.ErrExitedStopUnconfirmed
+	}
+	return protocol.KillResponseData{}, &connectapi.ControllerError{Code: code, Message: "remote Claude stop was not confirmed; check the pinned executor", Err: stopErr}
 }

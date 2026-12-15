@@ -1065,5 +1065,7 @@ writers and renderers before enabling the new behavior; the stopped-writer
 fence is mandatory. Unprobed legacy deletes cannot prove cap enforcement or
 restorability.
 
-An unconfirmed executor-hosted Claude stop returns an RPC error, not a
-successful Kill response. A wrapper exit alone does not confirm the stop.
+A target-only unconfirmed executor-hosted Claude stop returns an RPC error.
+Sweeps continue past exited rows with unconfirmed stops and return their IDs
+in `stop_unconfirmed_ids`, separate from the children the sweep stopped.
+A wrapper exit alone does not confirm the stop.

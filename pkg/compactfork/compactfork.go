@@ -92,6 +92,8 @@ type Options struct {
 	Timeout      time.Duration // default 20m
 	// Progress, when non-nil, is called with a short human line at each step.
 	Progress func(string)
+	// Warn reports an unconfirmed stop separately from close success.
+	Warn func(string)
 }
 
 // Run performs the fork layer and returns the NEW child's id.
@@ -159,7 +161,7 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	// the wait instantly with a stale event.
 	watermark, err := historyWatermark(ctx, c, intermediate)
 	if err != nil {
-		return "", abandon(ctx, c, intermediate, fmt.Errorf("read the history of intermediate %s: %w", intermediate, err))
+		return "", abandon(ctx, c, intermediate, opt.Warn, fmt.Errorf("read the history of intermediate %s: %w", intermediate, err))
 	}
 
 	instructions := opt.Instructions
@@ -174,7 +176,7 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 		}},
 	}))
 	if err != nil {
-		return "", abandon(ctx, c, intermediate, fmt.Errorf("send /compact to intermediate %s: %w", intermediate, err))
+		return "", abandon(ctx, c, intermediate, opt.Warn, fmt.Errorf("send /compact to intermediate %s: %w", intermediate, err))
 	}
 	progress("waiting for the compaction boundary")
 
@@ -191,7 +193,7 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	if opt.DestWindow > 0 {
 		if estimate := postCompactionSize(boundary, events); estimate > int(opt.DestWindow) {
 			sizeErr := fmt.Errorf("compacted history still exceeds %d tokens (estimated %d): pick a larger model", opt.DestWindow, estimate)
-			return "", abandon(ctx, c, intermediate, sizeErr)
+			return "", abandon(ctx, c, intermediate, opt.Warn, sizeErr)
 		}
 	}
 
@@ -209,7 +211,7 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	}
 	progress("forked " + fork + " from the compacted " + intermediate)
 
-	if cerr := closeIntermediate(ctx, c, intermediate); cerr != nil {
+	if cerr := closeIntermediate(ctx, c, intermediate, opt.Warn); cerr != nil {
 		return "", fmt.Errorf("close the intermediate %s (the fork %s exists): %w", intermediate, fork, cerr)
 	}
 	progress("closed " + intermediate)
@@ -281,12 +283,16 @@ func fetchHistory(ctx context.Context, c rafikiv1connect.ControlClient, childID 
 // and fails the whole composition at its last step. This is the same sequence
 // `rafiki close` runs, and an already-exited child is not an error — the point
 // is that it is gone.
-func closeIntermediate(ctx context.Context, c rafikiv1connect.ControlClient, childID string) error {
+func closeIntermediate(ctx context.Context, c rafikiv1connect.ControlClient, childID string, warn func(string)) error {
 	_, err := c.Kill(ctx, connect.NewRequest(&rafikiv1.KillRequest{
 		ChildId: childID,
 		Scope:   rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY,
 	}))
-	if err != nil && rpcreason.Reason(err) != protocol.ErrChildExited {
+	if rpcreason.Reason(err) == protocol.ErrExitedStopUnconfirmed {
+		if warn != nil {
+			warn("stop unconfirmed: " + childID)
+		}
+	} else if err != nil && rpcreason.Reason(err) != protocol.ErrChildExited {
 		return fmt.Errorf("stop: %w", err)
 	}
 	_, err = c.Close(ctx, connect.NewRequest(&rafikiv1.CloseRequest{
@@ -300,8 +306,8 @@ func closeIntermediate(ctx context.Context, c rafikiv1connect.ControlClient, chi
 // close failure into the cause without hiding it (the cause stays reachable
 // through %w). Use it only for failures that leave no work in flight: a
 // compaction still running must not be closed out from under its summary call.
-func abandon(ctx context.Context, c rafikiv1connect.ControlClient, childID string, cause error) error {
-	if cerr := closeIntermediate(ctx, c, childID); cerr != nil {
+func abandon(ctx context.Context, c rafikiv1connect.ControlClient, childID string, warn func(string), cause error) error {
+	if cerr := closeIntermediate(ctx, c, childID, warn); cerr != nil {
 		return fmt.Errorf("%w (and closing the intermediate %s failed: %v)", cause, childID, cerr)
 	}
 	return cause

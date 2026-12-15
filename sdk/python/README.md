@@ -888,5 +888,7 @@ it does not roll back the side effect. Do not retry the write or call the
 receipt method to recover the discarded receipt. Use the full receipt on the
 first call when handling pending review must not depend on warning filters.
 
-An unconfirmed executor-hosted Claude stop returns an RPC error, not a
-successful Kill response. A wrapper exit alone does not confirm the stop.
+A target-only unconfirmed executor-hosted Claude stop returns an RPC error.
+Sweeps continue past exited rows with unconfirmed stops and return their IDs
+in `stop_unconfirmed_ids`, separate from the children the sweep stopped.
+A wrapper exit alone does not confirm the stop.

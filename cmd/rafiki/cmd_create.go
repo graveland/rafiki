@@ -1603,6 +1603,7 @@ func runCreate(cmd *cobra.Command, args []string) error {
 			SourceModel: sourceModel,
 			DestWindow:  forkWindow,
 			Progress:    func(s string) { fmt.Fprintln(os.Stderr, s) },
+			Warn:        func(s string) { fmt.Fprintln(os.Stderr, "warning: "+s) },
 		})
 		if err != nil {
 			return err

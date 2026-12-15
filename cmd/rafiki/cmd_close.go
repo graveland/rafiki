@@ -144,7 +144,7 @@ func runClose(cmd *cobra.Command, args []string) error {
 			failures++
 			continue
 		}
-		if err := closeChildConnect(ctx, ctrl, childID, scope, st, kt); err != nil {
+		if err := closeChildConnect(ctx, ctrl, childID, scope, st, kt, false, os.Stderr); err != nil {
 			fmt.Fprintf(os.Stderr, "error: close %q: %v\n", arg, err)
 			failures++
 			continue
@@ -242,12 +242,13 @@ func renderCloseAllExited(w io.Writer, resp *rafikiv1.CloseAllExitedResponse, mo
 //
 //   - A GetChild pre-check skips the kill entirely for a child the daemon
 //     already reports exited, so the ordinary `close <exited-child>` needs
-//     neither a kill nor a reason. (It also saves a graceful-shutdown wait
+//     neither a kill nor a reason, unless switch explicitly verifies the
+//     remote stop. (It also saves a graceful-shutdown wait
 //     the old flow always paid.)
 //   - The kill error's own ErrChildExited reason covers the race between the
 //     pre-check and the kill. A kill failure carrying no reason is reported
 //     as the failure it is.
-func closeChildConnect(ctx context.Context, ctrl rafikiv1connect.ControlClient, childID string, scope rafikiv1.DescendantScope, st, kt time.Duration) error {
+func closeChildConnect(ctx context.Context, ctrl rafikiv1connect.ControlClient, childID string, scope rafikiv1.DescendantScope, st, kt time.Duration, verifyExited bool, warnings io.Writer) error {
 	get, err := ctrl.GetChild(ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: childID}))
 	if err != nil {
 		return fmt.Errorf("get child: %s", formatConnectErr(err))
@@ -258,7 +259,7 @@ func closeChildConnect(ctx context.Context, ctrl rafikiv1connect.ControlClient, 
 	coversDescendants := scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS ||
 		scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY
 	targetLive := get.Msg.GetChild().GetStatus() != string(protocol.StatusExited)
-	if coversDescendants || (targetLive && scope != rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY) {
+	if coversDescendants || ((targetLive || verifyExited) && scope != rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY) {
 		killScope := scope
 		if scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY {
 			killScope = rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY
@@ -270,12 +271,19 @@ func closeChildConnect(ctx context.Context, ctrl rafikiv1connect.ControlClient, 
 		if kt > 0 {
 			req.KillTimeout = durationpb.New(kt)
 		}
-		_, err := ctrl.Kill(ctx, connect.NewRequest(req))
+		resp, err := ctrl.Kill(ctx, connect.NewRequest(req))
 		if err != nil {
-			if rpcreason.Reason(err) != protocol.ErrChildExited {
+			switch rpcreason.Reason(err) {
+			case protocol.ErrChildExited:
+			case protocol.ErrExitedStopUnconfirmed:
+				fmt.Fprintf(warnings, "warning: %s: stop unconfirmed\n", childID)
+			default:
 				return fmt.Errorf("kill: %s", formatConnectErr(err))
 			}
-			// Already exited — proceed straight to close.
+		} else {
+			for _, id := range resp.Msg.GetStopUnconfirmedIds() {
+				fmt.Fprintf(warnings, "warning: %s: stop unconfirmed\n", id)
+			}
 		}
 	}
 

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -131,6 +132,9 @@ func (c *Controller) switchClaudeModel(ctx context.Context, snap childstore.Snap
 		return fmt.Errorf("/model: original local Claude execution mode is no longer available")
 	}
 	stopErr := c.stopClaudeExactClaimed(ctx, snap, ch)
+	if errors.Is(stopErr, errClaudeStopNotAttempted) {
+		return stopErr
+	}
 	if err := c.finishClaimedKill(ctx, childID, ch, protocol.KillResponseData{}, stopErr); err != nil {
 		return err
 	}

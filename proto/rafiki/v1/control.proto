@@ -663,6 +663,9 @@ message KillResponse {
   // descendant_ids are the descendants include_descendants ended, deepest
   // first. Descendants that had already exited are not listed.
   repeated string descendant_ids = 6;
+  // In a sweep, exited rows whose remote stop could not be confirmed. These
+  // IDs (possibly including the target) are not successful stops.
+  repeated string stop_unconfirmed_ids = 8;
 
   reserved 4;
   reserved "duration_ms";

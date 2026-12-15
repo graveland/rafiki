@@ -1120,7 +1120,10 @@ on stdout; errors go to stderr.
 
 ### Closing Daraja children and recovering held assignments
 
-Closing a Daraja child does not prove its remote execution stopped. Ordinary
+Closing a Daraja child does not prove its remote execution stopped. A direct
+`rafiki stop` fails if the stop is unconfirmed. A cascade, recursive close,
+or model-fork switch can continue past exited rows, but names them as
+`stop unconfirmed` rather than reporting them as stopped. Ordinary
 exit/result settlement reports the observed wrapper outcome. Separately, a
 DB-backed daemon can queue a nonterminal uncertainty notice for the same-owner
 direct parent (including ownerless direct lineage), even with `notify=result`.

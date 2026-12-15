@@ -3789,6 +3789,13 @@ executor, stop any surviving process, then use ordinary `Resume` to establish
 a fresh launch ID if the prior launch cannot be proved dead. Ordinary `Kill`
 still attempts to stop the tracked Host and reports an error if it cannot
 confirm the remote stop; `Resume` does not require a prior proof record.
+For an exited row with an unconfirmed remote stop, target-only `Kill` returns
+`exited_stop_unconfirmed`. A `Kill` sweep continues past such rows and returns
+their IDs in `stop_unconfirmed_ids`, separate from the `descendant_ids` it
+actually stopped. The list can include the target of a target-and-descendants
+sweep. Recursive close and model-fork switch surface these warnings and can
+still close exited rows. The `Close` RPC itself only finalizes rows; it does
+not attempt or confirm a process stop.
 
 A successful `/model` changes the model even when the child was already on
 the requested ID (it still relaunches). Both models must be concrete

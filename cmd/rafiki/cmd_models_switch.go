@@ -258,6 +258,7 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 			SourceModel: src.GetModel(),
 			DestWindow:  window,
 			Progress:    func(s string) { fmt.Fprintln(os.Stderr, s) },
+			Warn:        func(s string) { fmt.Fprintln(os.Stderr, "warning: "+s) },
 		})
 		if err != nil {
 			return err
@@ -282,7 +283,7 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 		scope = rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS
 	}
 	kt, _ := cmd.Flags().GetDuration("kill-timeout")
-	if err := closeChildConnect(ctx, ctrl, childID, scope, 0, kt); err != nil {
+	if err := closeChildConnect(ctx, ctrl, childID, scope, 0, kt, true, os.Stderr); err != nil {
 		return fmt.Errorf("switch incomplete — %s spawned on %s, but closing %s failed: %w (finish with `rafiki close %s` + `rafiki rename %s <name>`)",
 			newID, model, childID, err, childID, newID)
 	}

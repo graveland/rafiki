@@ -19,12 +19,16 @@ func TestRenewThenKillOrdersAndParallelises(t *testing.T) {
 	c := assert.NewCollecting(t)
 	var mu sync.Mutex
 	var order []string
+	entered, release, done := make(chan struct{}, 3), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 
 	lost := func(childID string) {
 		mu.Lock()
 		order = append(order, "kill:"+childID)
 		mu.Unlock()
-		time.Sleep(50 * time.Millisecond)
+		entered <- struct{}{}
+		<-release
 	}
 	renew := func(childID string) (bool, error) {
 		mu.Lock()
@@ -39,9 +43,23 @@ func TestRenewThenKillOrdersAndParallelises(t *testing.T) {
 		"c3": {ConversationID: "v3", Token: "t3"},
 	}
 
-	start := time.Now()
-	renewThenKill(held, renew, lost)
-	elapsed := time.Since(start)
+	go func() {
+		renewThenKill(held, renew, lost)
+		close(done)
+	}()
+	guard := time.NewTimer(3 * time.Second)
+	defer guard.Stop()
+	for range held {
+		select {
+		case <-entered:
+		case <-guard.C:
+			unblock()
+			<-done
+			t.Fatal("not all kill callbacks entered before release (serial kills)")
+		}
+	}
+	unblock()
+	<-done
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -52,5 +70,4 @@ func TestRenewThenKillOrdersAndParallelises(t *testing.T) {
 			t.Errorf("event %d = %q, want a renew — every renewal must precede every kill", i, ev)
 		}
 	}
-	c.LessOrEqual(120*time.Millisecond, elapsed, "took")
 }
