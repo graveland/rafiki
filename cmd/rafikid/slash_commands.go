@@ -56,6 +56,9 @@ func (c *Controller) handleSlashCommand(ctx context.Context, in inbox.Inbound) (
 			// id to adopt and no capture boundary to flag.
 			return false, nil
 		}
+		if _, finished := c.finishedCaptureSession(in.ChildID); finished {
+			return false, nil
+		}
 		// Mark first, arm second: a failed mark must leave nothing armed, or
 		// the next unrelated session id change would be adopted as a clear.
 		if c.clearMarker != nil {

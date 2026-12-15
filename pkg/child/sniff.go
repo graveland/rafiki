@@ -10,7 +10,10 @@ type SnifferMetadata struct {
 	SessionName string
 	Model       string // formatted as "provider/id"
 
-	SlashCommands []string // claude init frame's slash_commands list (names only)
+	ClaudeResetSession string   // old session named by conversation_reset
+	ClaudeResetUUID    string   // correlated user frame for conversation_reset/clear
+	ClaudeInit         bool     // reported by the current stdout system/init frame only
+	SlashCommands      []string // claude init frame's slash_commands list (names only)
 }
 
 // ExtractMetadata inspects a pi-RPC frame and returns metadata fields found in

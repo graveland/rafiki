@@ -1314,7 +1314,7 @@ func (c *Controller) childHooks(childID string) (func(*rafikiv1.Event), func(chi
 		c.publishEvent(childID, ev)
 	}
 	onMeta := func(md child.SnifferMetadata) {
-		if md.SessionID == "" {
+		if md.SessionID == "" || c.managedClaudeCutActive(childID) {
 			return
 		}
 		// The `changed` guard is load-bearing, not an optimisation. This runs on
@@ -1385,6 +1385,12 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 		// before the new process exists, so the callback below and the entries
 		// a delivery registers can only ever agree on one generation.
 		claudeGen = c.claudeDeliveries.beginLaunch(spec.ChildID)
+		original := spec.OnMeta
+		spec.OnMeta = func(md child.SnifferMetadata) {
+			if !c.noteFencedClaudeClear(spec.ChildID, claudeGen, md) {
+				original(md)
+			}
+		}
 		spec.OnUserReplay = c.claudeReplayHook(spec.ChildID, claudeGen)
 		spec.OnAssistantMessage = c.claudeAssistantHook(spec.ChildID, claudeGen)
 	}
@@ -2975,6 +2981,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		Runner:      runner,
 	}
 	claudeGen := c.installChildHooks(&spec, req.Kind)
+
 	if runner != nil {
 		// The agent kind's argv is parsed into RuntimeOptions above, not
 		// executed; leave PiBinary/Argv empty so nothing accidentally execs it.
@@ -3437,7 +3444,7 @@ func (c *Controller) activateLiveChild(
 	// relaunch before the first turn would otherwise have no --resume token and
 	// start a brand-new conversation under the same child.
 	sessionID := meta.SessionID
-	if sessionID == "" {
+	if sessionID == "" || snap.Labels[claudeCutOpLabel] != "" {
 		sessionID = snap.SessionID
 	}
 
@@ -3883,6 +3890,11 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 		}
 	}
 	defer c.spawnClaims.release(childID)
+	if !autoResume {
+		if handled, res, err := c.resumeFailedClaudeCut(ctx, childID, apiKey); handled {
+			return res, err
+		}
+	}
 	if err := c.checkCompactionOpen(ctx, childID, true); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
@@ -3995,6 +4007,11 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		return protocol.SpawnResponseData{}, err
 	}
 	req := resumeRequestFromSnapshot(snap, apiKey)
+	cut, cutLaunch := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch)
+	if cutLaunch {
+		req.ResumeSession, req.ForkSession = "", ""
+		req.NoSession = false
+	}
 	ownerUserID := c.resumeOwnerUserID(ctx, childID, snap)
 
 	var resumeWarnings []string
@@ -4040,6 +4057,16 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// resumeWarnings collects the same NON-FATAL home-resolution diagnostics a
 	// fresh spawn surfaces on SpawnResponseData.Warnings. Return them and
 	// publish them for background recovery and response-less relaunches.
+	var relaunch *vaultRelaunchToken
+	if cutLaunch {
+		// Managed runner construction sends the executor Launch RPC. Reopen
+		// before it, not before child.Spawn wraps the already-live process.
+		relaunch, err = c.reopenVaultForRelaunch(ctx, snap)
+		if err != nil {
+			return res, err
+		}
+	}
+	defer func() { relaunch.rollbackOnFailure(&retErr) }()
 	runner, err := c.agentRunnerFor(ctx, req, childID, autoResume, snap.Labels["owner"], ownerUserID, &snap, snap.ForkFromNodeID, artifact, &resumeWarnings)
 	if err != nil {
 		return protocol.SpawnResponseData{}, agentRunnerError(err)
@@ -4072,6 +4099,22 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		Runner:      runner,
 	}
 	claudeGen := c.installChildHooks(&spec, req.Kind)
+	if cutLaunch {
+		if daraja == nil {
+			return res, errors.New("compact: managed Claude runner required")
+		}
+		launch := daraja.LaunchID()
+		ordinary := spec.OnMeta
+		spec.OnMeta = func(md child.SnifferMetadata) {
+			if _, held := c.compactionHeld(childID); held {
+				if md.ClaudeInit {
+					c.adoptClaudeCompactionInit(cut, launch, md.SessionID)
+				}
+				return
+			}
+			ordinary(md)
+		}
+	}
 	if runner != nil {
 		// The agent kind's argv is parsed into RuntimeOptions above, not
 		// executed; leave PiBinary/Argv empty so nothing accidentally execs it.
@@ -4082,11 +4125,12 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// Every pure validation and refusal has run above this line. Reopen the
 	// revoked token row now, immediately before the launch, and roll it back if
 	// the launch fails before activateLiveChild makes the child live.
-	relaunch, err := c.reopenVaultForRelaunch(ctx, snap)
-	if err != nil {
-		return protocol.SpawnResponseData{}, err
+	if !cutLaunch {
+		relaunch, err = c.reopenVaultForRelaunch(ctx, snap)
+		if err != nil {
+			return res, err
+		}
 	}
-	defer relaunch.rollbackOnFailure(&retErr)
 
 	ch, err := child.Spawn(ctx, spec)
 	if err != nil {
@@ -4152,6 +4196,11 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// would be reported against a running child, so the rollback is disarmed
 	// before anything else can fail.
 	relaunch.commit()
+	if cutLaunch {
+		c.compactMu.Lock()
+		cut.run.claude.replacement = ch
+		c.compactMu.Unlock()
+	}
 	res.Warnings = append(res.Warnings, resumeWarnings...)
 	c.publishRelaunchWarnings(childID, resumeWarnings)
 	return res, nil
@@ -4493,6 +4542,13 @@ func (c *Controller) Kill(ctx context.Context, childID string, shutdownTimeout, 
 }
 
 func (c *Controller) finishClaimedKill(ctx context.Context, childID string, ch *child.Child, res protocol.KillResponseData, stopErr error) error {
+	// No capture callback may adopt an armed /clear after the owning launch
+	// stopped. The command is no longer eligible for redelivery.
+	c.disarmFencedClear(childID)
+	if _, held := c.compactionHeld(childID); held && claudeCompactionAvailable {
+		c.finishKilledClaudeCut(ctx, childID, stopErr)
+	}
+
 	// Use the same bounded storage check even for a disconnected caller: the
 	// process has already been stopped, and cancellation is still owed.
 	if err := c.cancelCompaction(context.WithoutCancel(ctx), childID, "killed"); err != nil {
@@ -5498,6 +5554,7 @@ func liveOrRecordedSessionID(ch *child.Child, snap childstore.Snapshot) string {
 // turn), wait for exit, then re-spawn with --resume <session_id> via the
 // kind-aware Resume. The childID and per-child subscribers are preserved.
 func (c *Controller) handleClaudeAbort(childID string) error {
+	c.disarmFencedClear(childID)
 	ch, ok := c.cm.Get(childID)
 	if !ok {
 		return &connectapi.ControllerError{Code: protocol.ErrChildNotFound, Message: "child not found: " + childID}
@@ -5798,7 +5855,9 @@ func (c *Controller) monitorChild(childID string, ch *child.Child) {
 			// new conversation under this child. That ends the child rather
 			// than overwriting the id, so the row keeps pointing at the
 			// original conversation and a resume goes back to it.
-			if md.SessionID != "" && md.SessionID != lastKnownSessionID && c.refuseClaudeSessionIDChange(childID, lastKnownSessionID, md.SessionID) {
+			if s, held := c.compactionHeld(childID); held && s != "" && c.managedClaudeCutActive(childID) {
+				// A compaction may adopt only through the exact init callback.
+			} else if md.SessionID != "" && md.SessionID != lastKnownSessionID && c.refuseClaudeSessionIDChange(childID, lastKnownSessionID, md.SessionID) {
 				// Neither id nor file is synced from a process being ended.
 			} else if (md.SessionID != "" && md.SessionID != lastKnownSessionID) ||
 				(md.SessionFile != "" && md.SessionFile != lastKnownSessionFile) {
@@ -6052,7 +6111,13 @@ func (c *Controller) refuseClaudeSessionIDChange(childID, held, reported string)
 	}
 	// A /clear was accepted for this child, so the next id it reports is the
 	// intentional one. Adopt it once and persist it.
-	if _, armed := c.clearExpected.LoadAndDelete(childID); armed {
+	if arm, armed := c.clearExpected.Load(childID); armed {
+		if _, fenced := arm.(*captureClearArm); fenced {
+			return true // only the exact stdout callback can adopt
+		}
+		if !c.clearExpected.CompareAndDelete(childID, arm) {
+			return true
+		}
 		c.resetContextNotices(childID)
 		if c.st.Update(childID, func(s *childstore.Session) { s.SessionID = reported }) == nil {
 			c.persistClaudeClear(snap, reported)
@@ -6355,6 +6420,17 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// while the rest of this runs — and retiring the successor's generation
 	// would silently stop every receipt for the resumed launch.
 	c.claudeDeliveries.endLaunch(childID, ch)
+	if c.claudeCompactionExitExempt(childID, ch) {
+		if b, ok := c.darajaNoticeBindings.Load(childID); ok && b.(darajaNoticeBinding).launch == bindingOf(snap).launch {
+			c.darajaNoticeBindings.CompareAndDelete(childID, b)
+		}
+		c.heartbeats.stopWorking(childID)
+		c.cancelTimer(heartbeatKey(childID))
+		c.turnOutcomes.take(childID)
+		c.cm.Remove(childID)
+		c.kickCompaction(childID)
+		return
+	}
 
 	// Tell the parent its worker is gone. This runs before Forget (which
 	// clears batches aimed AT this child, not at its parent) and before

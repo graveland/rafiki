@@ -101,6 +101,11 @@ func (c *Controller) validateSendTarget(childID string) error {
 	if err := validateNativeSend(snap); err != nil {
 		return err
 	}
+	if _, held := c.compactionHeld(childID); held && snap.Kind == protocol.KindClaude {
+		// This is admission to the durable inbox, never delivery to the
+		// retiring process. Every write path checks the same compaction hold.
+		return nil
+	}
 	switch snap.Status {
 	case protocol.StatusShuttingDown:
 		return &connectapi.ControllerError{Code: protocol.ErrChildShuttingDown, Message: "child is shutting down"}
@@ -412,6 +417,10 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		}
 	}
 
+	clear, err := c.fencedClearBatch(b)
+	if err != nil {
+		return false, err
+	}
 	awaitAck := b.Mode != inbox.ModeAbort
 	if !ok || snap.Kind != protocol.KindFundi {
 		awaitAck = false
@@ -487,7 +496,17 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		c.sentMu.Unlock()
 	}
 
+	if clear != nil {
+		clear.mu.Lock()
+		clear.uuid = deliveryUUID
+		clear.mu.Unlock()
+	}
 	if err := c.sendChildFrame(b.ChildID, frame); err != nil {
+		if clear != nil {
+			clear.mu.Lock()
+			clear.uuid = ""
+			clear.mu.Unlock()
+		}
 		if awaitAck {
 			c.sentMu.Lock()
 			delete(c.sentFrames, frameID)

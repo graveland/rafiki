@@ -141,6 +141,16 @@ func run() int {
 		http:      &http.Client{Timeout: 120 * time.Second},
 		done:      make(chan struct{}),
 	}
+	if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" {
+		if session, err := fixtureSessionUUID(); err == nil {
+			f.sessionID = session
+		} else {
+			return 2
+		}
+		if err := os.WriteFile(filepath.Join(os.Getenv("FAKE_CLAUDE_DIR"), fmt.Sprintf("mcp-%d", os.Getpid())), []byte(os.Getenv("RAFIKI_MCP_TOKEN")), 0600); err != nil {
+			return 2
+		}
+	}
 	// A hosted interrupt test needs the same session on each --resume.
 	// Other tests still use a per-process identity to exercise replay fences.
 	if os.Getenv("FAKE_CLAUDE_KEEP_RESUMED_SESSION") == "1" {
@@ -169,6 +179,14 @@ func run() int {
 // replayStaleOnResume emits the previous process's last echoed uuid, which is
 // what a `--resume` replay of an old frame looks like on stdout. The uuid names
 // a message the RETIRED launch minted, so the daemon must drop it.
+func fixtureSessionUUID() (string, error) {
+	var id [16]byte
+	if _, err := rand.Read(id[:]); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x-%x-%x-%x-%x", id[:4], id[4:6], id[6:8], id[8:10], id[10:]), nil
+}
+
 func (f *fixture) replayStaleOnResume(resumed bool) {
 	if !resumed {
 		return
@@ -255,6 +273,24 @@ func (f *fixture) readLineLoop() {
 			continue
 		}
 		text := contentText(in.Message.Content)
+		if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" && strings.TrimSpace(text) == "/clear" {
+			f.drain()
+			next, err := fixtureSessionUUID()
+			if err != nil {
+				return
+			}
+			f.writeEcho(accepted{uuid: in.UUID, text: text, content: in.Message.Content})
+			f.write(map[string]any{"type": "conversation_reset", "trigger": "clear", "user_message_uuid": in.UUID, "session_id": f.sessionID})
+			f.mu.Lock()
+			f.sessionID = next
+			f.history = nil
+			f.carried = 0
+			f.inited = false
+			f.mu.Unlock()
+			f.ensureInit()
+			f.write(map[string]any{"type": "result", "subtype": "success", "session_id": next})
+			continue
+		}
 
 		f.mu.Lock()
 		midTurn := f.inTurn
@@ -279,6 +315,12 @@ func (f *fixture) readLineLoop() {
 
 	if f.turns {
 		f.drain()
+	}
+	if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" {
+		if retired, err := fixtureSessionUUID(); err == nil {
+			f.write(map[string]any{"type": "system", "subtype": "init", "session_id": retired, "model": f.model})
+			record(map[string]any{"event": "retired_init", "text": retired})
+		}
 	}
 	close(f.done)
 }
@@ -420,6 +462,13 @@ func (f *fixture) post(body map[string]any, onBlockStop func(id, text string)) (
 	for k, v := range f.headers {
 		req.Header.Set(k, v)
 	}
+	if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" {
+		f.ensureInit()
+		req.Header.Set("X-Claude-Code-Session-Id", f.sessionID)
+		if req.Header.Get("X-Rafiki-Token") != "" && req.Header.Get("Authorization") == "" {
+			req.Header.Set("Authorization", "Bearer fixture-subscription-credential")
+		}
+	}
 	resp, err := f.http.Do(req)
 	if err != nil {
 		return "transport failed", "", ""
@@ -484,6 +533,9 @@ func (f *fixture) ensureInit() {
 	f.mu.Unlock()
 	if already {
 		return
+	}
+	if os.Getenv("FAKE_CLAUDE_COMPACTION") == "1" {
+		record(map[string]any{"event": "init", "text": f.sessionID})
 	}
 	f.write(map[string]any{
 		"type": "system", "subtype": "init",

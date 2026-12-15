@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
@@ -535,6 +536,28 @@ func (c *Controller) recoverOneWithStop(ctx context.Context, rec childstore.Chil
 	}
 	if own == foreignLapsed && childstore.IsDaraja(rec.Labels) {
 		c.tryDarajaNotice(rec.ChildID, rec.Labels[darajaNoticeLaunchLabel], "its remote launch is unverified after daemon ownership changed", inbox.LifecycleBoot, 2)
+	}
+	if claudeCompactionAvailable && rec.Kind == protocol.KindClaude && c.compactions != nil {
+		op, open, err := c.compactions.Open(ctx, rec.ChildID)
+		// A process may die after the done commit but before retiring the inbox
+		// row. Reconcile this association only while ordinary boot still regards
+		// the launch as live; never revive a row already settled by operator Kill.
+		done := false
+		if err == nil && !open && own == ownedByMe && shouldAutoResume(rec) && rec.Labels[claudeCutOpLabel] != "" {
+			op, err = c.compactions.Get(ctx, rec.Labels[claudeCutOpLabel])
+			done = err == nil && op.Phase == compactops.PhaseDone && op.ChildID == rec.ChildID
+		}
+
+		if err != nil || done || (open && op.ChildKind == protocol.KindClaude) {
+			sess := childstore.SessionFromRecord(rec)
+			sess.Status = protocol.StatusExited
+			c.st.Insert(sess)
+			if err == nil && own == ownedByMe && (done || op.Phase.Unfinished()) {
+				c.holdCompaction(rec.ChildID, op.ID)
+				c.kickCompaction(rec.ChildID)
+			}
+			return done || open && op.Phase.Unfinished()
+		}
 	}
 	plan := recoveryAction(rec)
 	switch plan {

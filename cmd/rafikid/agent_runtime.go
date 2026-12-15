@@ -31,6 +31,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inproc"
 	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/pins"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
@@ -317,7 +318,12 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	}
 	var pinGeneration string
 	if c.pins != nil {
-		launch, err := c.preparePinLaunch(ctx, childID, ownerUserID, mcp)
+		var launch pins.Launch
+		if cut, ok := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch); ok {
+			launch = cut.run.claude.pins
+		} else {
+			launch, err = c.preparePinLaunch(ctx, childID, ownerUserID, mcp)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -378,6 +384,9 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	// durable intent, but must not hold a workspace tool binding.
 	runner := &darajaClaudeRunner{Runner: result.NewRunner(c.darajaPool), mcpConfigured: mcp}
 	bind := func() {
+		if _, cutLaunch := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch); cutLaunch && c.boundExecutorFor(childID) != nil {
+			return
+		}
 		c.bindClaudeWorkspaceTools(req, childID, exec, executorOwner{Name: ownerName, UserID: ownerUserID})
 	}
 	if snap == nil {

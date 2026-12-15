@@ -27,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/pins"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/tags"
@@ -46,6 +47,7 @@ func compactBusy() error {
 type compactionRun struct {
 	// runner, retry counters and deadlines are owned by the lifecycle claim.
 	runner         *child.Child
+	claude         *claudeCompactionRun
 	deadline, next time.Time
 	attempts       int
 	// stamp is immutable (including across Finalize transaction retries).
@@ -94,6 +96,9 @@ func (c *Controller) markCompactionStop(id string, killed bool) bool {
 		run.killRequested = true
 	} else {
 		run.leaseLost = true
+	}
+	if run.claude != nil && run.claude.cancel != nil {
+		run.claude.cancel()
 	}
 	return true
 }
@@ -194,7 +199,20 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 		return "", false, errors.New("compact: abort is in progress")
 	}
 	if snap.Kind == protocol.KindClaude {
-		return "", false, errors.New("compact is not available for claude children yet")
+		if !claudeCompactionAvailable {
+			return "", false, errors.New("compact is not available for claude children yet")
+		}
+		launch, _ := runner.ManagedLaunch()
+		if !c.claudeExecutorRouted() || !c.claudeMCPEnabled(snap.Kind) || c.captureStore == nil || c.inboxStore == nil || !runner.IsManagedClaudeRunner() || launch == "" || launch != bindingOf(snap).launch || !server.ValidClaudeCaptureSession(snap.SessionID) {
+			return "", false, errors.New("compact: requires an owned managed Claude launch with an established capture session")
+		}
+		if err := c.checkDarajaBinding(ctx, snap); err != nil {
+			return "", false, err
+		}
+		owner := executorOwner{Name: snap.Labels["owner"], UserID: snap.OwnerUserID}
+		if _, err := c.darajaLaunchExecutor(resumeRequestFromSnapshot(snap, ""), owner, &snap); err != nil {
+			return "", false, err
+		}
 	}
 	if c.compactions == nil {
 		return "", false, errors.New("compact: operation storage unavailable")
@@ -219,11 +237,13 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 		return "", false, errors.New("compact: no conversation head")
 	}
 	var section string
+	var pinLaunch pins.Launch
 	if c.pins != nil {
-		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, s.memoryRead)
+		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, s.memoryRead || snap.Kind == protocol.KindClaude)
 		if err != nil {
 			return "", false, err
 		}
+		pinLaunch = launch
 		section = launch.Snapshot().Section()
 	}
 	if _, halted := c.budgetHalted(id); halted {
@@ -265,6 +285,11 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 		return "", false, errors.New("compact: admission ownership could not be confirmed")
 	}
 	c.startCompactionHold(id, op.ID, runner)
+	if snap.Kind == protocol.KindClaude {
+		c.compactMu.Lock()
+		c.compactRuns[id].claude = &claudeCompactionRun{pins: pinLaunch, pinsPrepared: true}
+		c.compactMu.Unlock()
+	}
 	if err := c.ensureCompactionTag(rctx, op, cid); err != nil {
 		// The admission is already durable. The frame driver will retry the tag;
 		// a nonterminal tool reply here would let the old turn keep running.
@@ -541,6 +566,10 @@ func (c *Controller) driveCompaction(id, opID string) {
 			return
 		}
 		c.releaseCompaction(id)
+		return
+	}
+	if claudeCompactionAvailable && op.ChildKind == protocol.KindClaude {
+		c.driveClaudeCompaction(op, run)
 		return
 	}
 	runner, live := c.cm.Get(id)

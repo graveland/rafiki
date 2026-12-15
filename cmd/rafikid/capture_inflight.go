@@ -188,6 +188,72 @@ func (c *Controller) reopenCaptureIntake(cut *captureCut) {
 }
 
 // bumpCaptureGeneration keeps intake closed. A candidate can now wait for
+// sealPendingCaptureCut refuses new reservations without asserting that an
+// unconfirmed launch stopped. The operator's distinct-UUID Resume may rotate
+// this sealed cut; ordinary capture may not consume its pending marker.
+func (c *Controller) sealPendingCaptureCut(cut *captureCut) {
+	if cut == nil {
+		return
+	}
+	f := &c.captureFlights
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(cut.child)
+	if s.cut != cut || s.finished {
+		return
+	}
+	s.closing, s.aborting = cut, true
+	if s.metadata != nil {
+		close(s.metadata)
+		s.metadata = nil
+	}
+	f.save(cut.child, s)
+}
+
+// rotatePendingCaptureCut fences a dead or intentionally abandoned exact
+// candidate before a new launch can start. Keep capture closed while any
+// previously permitted reports drain. Only the claimed phase driver may call
+// this (after proving stop, or the explicitly authorized fresh-Resume path).
+func (c *Controller) rotatePendingCaptureCut(ctx context.Context, previous *captureCut, retired string, spec captureHandoverSpec) (*captureCut, error) {
+	if previous == nil || !server.ValidClaudeCaptureSession(retired) {
+		return nil, errors.New("no retiring capture candidate")
+	}
+	f := &c.captureFlights
+	f.mu.Lock()
+	s := f.flight(previous.child)
+	if s.cut != previous || s.finished {
+		f.mu.Unlock()
+		return nil, errors.New("capture candidate changed")
+	}
+	s.closing, s.aborting = previous, true
+	if s.metadata != nil {
+		close(s.metadata)
+		s.metadata = nil
+	}
+	f.save(previous.child, s)
+	f.mu.Unlock()
+	if s.drained != nil {
+		select {
+		case <-s.drained:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	defer f.live.lock(previous.child)()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s = f.flight(previous.child)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if s.cut != previous || s.closing != previous || s.count != 0 {
+		return nil, errors.New("capture did not settle")
+	}
+	cut := &captureCut{child: previous.child, retired: retired}
+	f.save(cut.child, captureFlight{generation: s.generation + 1, closing: cut, cut: cut, handover: spec, metadata: make(chan struct{})})
+	return cut, nil
+}
+
 // bindCaptureReplacement, but cannot reserve or run capture setup yet.
 func (c *Controller) bumpCaptureGeneration(cut *captureCut, spec captureHandoverSpec) bool {
 	f := &c.captureFlights
@@ -241,6 +307,29 @@ func (c *Controller) finishCaptureCut(cut *captureCut, witness captureHandoverWi
 	if s.cut != cut || s.closing != nil || s.witness == nil || *s.witness != witness {
 		return false
 	}
+	s.finished = true
+	s.handover.Text = ""
+	f.save(cut.child, s)
+	return true
+}
+
+// finishDurableCaptureCut supplies the persisted request witness after a
+// lost report. The detached driver runs this only after its phase CAS and
+// membership read. A completed turn can become visible before its report;
+// do not release the cut while any of those report effects are outstanding.
+func (c *Controller) finishDurableCaptureCut(cut *captureCut, w captureHandoverWitness) bool {
+	f := &c.captureFlights
+	defer f.live.lock(cut.child)()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := f.flight(cut.child)
+	if s.cut != cut || s.closing != nil || s.count != 0 || s.replacement == "" || w.Conversation != s.handover.Conversation || w.RequestHead == "" || w.Handover == "" || w.Boundary == "" {
+		return false
+	}
+	if s.witness != nil && !sameClaudeHandoverWitness(*s.witness, w) {
+		return false
+	}
+	s.witness = &w
 	s.finished = true
 	s.handover.Text = ""
 	f.save(cut.child, s)

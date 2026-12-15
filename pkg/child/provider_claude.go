@@ -51,8 +51,10 @@ type claudeFrame struct {
 	SlashCommands []string `json:"slash_commands,omitempty"`
 	// UUID and IsReplay mark the acceptance echo of a user message the daemon
 	// sent (see replayDeliveryUUID). Every other frame carries neither.
-	UUID     string `json:"uuid,omitempty"`
-	IsReplay bool   `json:"isReplay,omitempty"`
+	UUID          string `json:"uuid,omitempty"`
+	IsReplay      bool   `json:"isReplay,omitempty"`
+	ResetTrigger  string `json:"trigger,omitempty"`
+	ResetUserUUID string `json:"user_message_uuid,omitempty"`
 	// ParentToolUseID names the Task tool call that produced a subagent frame.
 	ParentToolUseID string `json:"parent_tool_use_id,omitempty"`
 	// Content is decoded through claudeContent so BOTH wire shapes work: an
@@ -121,12 +123,19 @@ func (ClaudeProvider) Parse(line []byte) ParseResult {
 			res.FirstResponse = true
 			if f.SessionID != "" || f.Model != "" || len(f.SlashCommands) > 0 {
 				res.Meta = SnifferMetadata{
+					ClaudeInit:    true,
 					SessionID:     f.SessionID,
 					Model:         f.Model,
 					SlashCommands: f.SlashCommands,
 				}
 				res.HasMeta = true
 			}
+		}
+
+	case "conversation_reset":
+		if f.ResetTrigger == "clear" && f.ResetUserUUID != "" && f.SessionID != "" {
+			res.Meta = SnifferMetadata{ClaudeResetSession: f.SessionID, ClaudeResetUUID: f.ResetUserUUID}
+			res.HasMeta = true
 		}
 
 	case "assistant":

@@ -61,6 +61,15 @@ func (c *Controller) commitDarajaLaunch(req protocol.SpawnRequest, id, owner, ex
 		if rec.Labels == nil {
 			rec.Labels = make(map[string]string)
 		}
+		delete(rec.Labels, claudeCutOpLabel)
+		delete(rec.Labels, claudeCutHeadLabel)
+		if cut, ok := ctx.Value(claudeCutLaunchKey{}).(claudeCutLaunch); ok {
+			if ctx.Err() != nil || !c.drivingClaudeCompaction(id, cut.run) {
+				return context.Canceled
+			}
+			rec.Labels[claudeCutOpLabel] = cut.op.ID
+			rec.Labels[claudeCutHeadLabel] = cut.run.claude.spec.PreviousHead
+		}
 		rec.Labels[darajaNoticeLaunchLabel] = launch
 		rec.Labels[childstore.DarajaIntentLabel] = "true"
 		rec.Labels["rafiki/executor"] = executor

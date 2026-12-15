@@ -140,3 +140,20 @@ func TestCompactionClaudeHandoverRowIsIdempotentAndPhaseFenced(t *testing.T) {
 	ck.Eq(envelope, body)
 	ck.Eq("pending", state)
 }
+
+func TestCompactionClaudeFreshResumeFencesUnprovenSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newCaptureCutFixture(t, newCaptureHarness(t), nil, true)
+	c := f.c
+	ck.True(c.bindCaptureReplacement(f.cut, captureNew))
+	spec := captureHandoverSpec{Conversation: f.convID, PreviousHead: f.oldHead, Text: f.text}
+	rerun, err := c.rotatePendingCaptureCut(t.Context(), f.cut, captureNew, spec)
+	ck.NoError(err)
+	ck.False(c.bindCaptureReplacement(f.cut, uuid.NewString()), "outdated transition handle must not rebind")
+	ck.False(c.bindCaptureReplacement(rerun, captureNew), "possibly-live session is not the fresh session")
+	fresh := uuid.NewString()
+	ck.True(c.bindCaptureReplacement(rerun, fresh))
+	ck.Eq(http.StatusServiceUnavailable, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureNew)))
+	ck.Eq(http.StatusServiceUnavailable, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, captureOld)))
+	ck.Eq(http.StatusOK, captureServe(f.Handler, captureHTTPRequest(t.Context(), f.child, "", f.text, true, fresh)))
+}
