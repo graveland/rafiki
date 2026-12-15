@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
@@ -235,44 +236,48 @@ func TestScriptOutputCoalescesBySize(t *testing.T) {
 // The time trigger: 250 ms after a stream's first unflushed line, whatever is
 // buffered flushes — driven here on a manual clock, no real sleeping.
 func TestScriptOutputCoalescesByTime(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	ctrl := newScriptOutputTestController()
-	busCh, cancel := ctrl.native.Subscribe("c_1")
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ck := assert.NewCollecting(t)
+		ctrl := newScriptOutputTestController()
+		busCh, cancel := ctrl.native.Subscribe("c_1")
+		defer cancel()
 
-	clock := newFakeScriptClock()
-	co := newTestScriptCoalescer(ctrl, "c_1", clock)
+		clock := newFakeScriptClock()
+		start := clock.Now()
+		co := newTestScriptCoalescer(ctrl, "c_1", clock)
+		defer co.Close()
 
-	co.Add("stdout", "slow-line", true)
+		co.Add("stdout", "slow-line", true)
 
-	// The loop arms exactly one 250 ms timer anchored at the line's arrival.
-	waitUntil(t, "the flush timer", func() bool { return len(clock.pending()) == 1 })
-	pend := clock.pending()
-	ck.Require().Eq(1, len(pend), "expected one outstanding timer")
-	ck.Eq(newFakeScriptClock().now.Add(250*time.Millisecond).UnixNano(), pend[0].deadline.UnixNano(),
-		"timer deadline is not first-line + 250 ms")
-	ck.Eq(0, len(busCh), "published before the deadline")
+		// Wait for the loop to park with no queued wake. Add may have left
+		// a wake that stops the first timer and briefly leaves none armed.
+		// Once parked, the timer stays put until we advance the clock.
+		synctest.Wait()
+		pend := clock.pending()
+		ck.Require().Eq(1, len(pend), "expected one outstanding timer")
+		ck.Eq(start.Add(250*time.Millisecond).UnixNano(), pend[0].deadline.UnixNano(),
+			"timer deadline is not first-line + 250 ms")
+		ck.Eq(0, len(busCh), "published before the deadline")
 
-	clock.advance(250 * time.Millisecond) // fires the deadline timer
-	waitUntil(t, "the timed flush", func() bool { return len(busCh) > 0 })
-	evs := drainScriptBus(busCh)
-	ck.Require().Eq(1, len(evs), "got %d events for the timed flush", len(evs))
-	ck.Eq("stdout", evs[0].stream, "Stream")
-	ck.Eq("slow-line\n", evs[0].text, "timed flush text")
+		clock.advance(250 * time.Millisecond) // fires the deadline timer
+		synctest.Wait()
+		evs := drainScriptBus(busCh)
+		ck.Require().Eq(1, len(evs), "got %d events for the timed flush", len(evs))
+		ck.Eq("stdout", evs[0].stream, "Stream")
+		ck.Eq("slow-line\n", evs[0].text, "timed flush text")
 
-	// A line that arrives later anchors its own deadline.
-	co.Add("stdout", "second", true)
-	waitUntil(t, "the second flush timer", func() bool { return len(clock.pending()) == 1 })
-	clock.advance(249 * time.Millisecond)
-	time.Sleep(10 * time.Millisecond)
-	ck.Eq(0, len(busCh), "flushed before the second line's 250 ms elapsed")
-	clock.advance(1 * time.Millisecond)
-	waitUntil(t, "the second timed flush", func() bool { return len(busCh) > 0 })
-	evs = drainScriptBus(busCh)
-	ck.Require().Eq(1, len(evs), "got %d events for the second timed flush", len(evs))
-	ck.Eq("second\n", evs[0].text, "second flush text")
-
-	co.Close()
+		// A line that arrives later anchors its own deadline.
+		co.Add("stdout", "second", true)
+		synctest.Wait()
+		clock.advance(249 * time.Millisecond)
+		synctest.Wait()
+		ck.Eq(0, len(busCh), "flushed before the second line's 250 ms elapsed")
+		clock.advance(1 * time.Millisecond)
+		synctest.Wait()
+		evs = drainScriptBus(busCh)
+		ck.Require().Eq(1, len(evs), "got %d events for the second timed flush", len(evs))
+		ck.Eq("second\n", evs[0].text, "second flush text")
+	})
 }
 
 // A single line longer than 4 KiB is split at 4 KiB, each piece its own
@@ -634,51 +639,54 @@ func TestScriptOutputFragmentSealsAsItsOwnUnit(t *testing.T) {
 // ~4090-byte line triggers the A5 pre-seal), so the pre-fix code would keep
 // the t=0 anchor and flush at t=250.
 func TestScriptOutputAnchorResetsAfterSeal(t *testing.T) {
-	ck := assert.NewCollecting(t)
-	ctrl := newScriptOutputTestController()
-	busCh, cancel := ctrl.native.Subscribe("c_1")
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ck := assert.NewCollecting(t)
+		ctrl := newScriptOutputTestController()
+		busCh, cancel := ctrl.native.Subscribe("c_1")
+		defer cancel()
 
-	clock := newFakeScriptClock()
-	co := newTestScriptCoalescer(ctrl, "c_1", clock)
+		clock := newFakeScriptClock()
+		start := clock.Now()
+		co := newTestScriptCoalescer(ctrl, "c_1", clock)
+		defer co.Close()
 
-	co.Add("stdout", "small", true)
-	waitUntil(t, "the flush timer", func() bool { return len(clock.pending()) == 1 })
+		co.Add("stdout", "small", true)
+		synctest.Wait()
 
-	// At t=200 the first line is still buffered (250 ms not yet elapsed).
-	clock.advance(200 * time.Millisecond)
-	time.Sleep(10 * time.Millisecond)
-	ck.Eq(0, len(busCh), "flushed before the 250 ms deadline")
+		// At t=200 the first line is still buffered (250 ms not yet elapsed).
+		clock.advance(200 * time.Millisecond)
+		synctest.Wait()
+		ck.Eq(0, len(busCh), "flushed before the 250 ms deadline")
 
-	// This line pushes the open buffer past the trigger: the A5 pre-seal
-	// seals "small" as a unit, and the line itself opens the fresh buffer —
-	// with NO publish in between (the timer has not fired, and the loop only
-	// publishes on wake).
-	co.Add("stdout", strings.Repeat("b", 4090), true)
-	// The pre-seal makes "small" a ready unit, which the wake publishes at
-	// once (units are always ready); the new line anchors a fresh 250 ms
-	// deadline from ITS arrival.
-	waitUntil(t, "the sealed unit flush", func() bool { return len(busCh) >= 1 })
-	evs := drainScriptBus(busCh)
-	ck.Require().Eq(1, len(evs), "got %d events at the seal", len(evs))
-	ck.Eq("small\n", evs[0].text, "the sealed unit")
-	waitUntil(t, "the post-seal timer", func() bool { return len(clock.pending()) == 1 })
-	pend := clock.pending()
-	ck.Require().Eq(1, len(pend), "expected one outstanding timer")
-	ck.Eq(newFakeScriptClock().now.Add(200*time.Millisecond+250*time.Millisecond).UnixNano(),
-		pend[0].deadline.UnixNano(),
-		"the post-seal anchor was not reset to the new line's arrival (t=450 wanted)")
+		// This line pushes the open buffer past the trigger: the A5 pre-seal
+		// seals "small" as a unit, and the line itself opens the fresh buffer —
+		// with NO publish in between (the timer has not fired, and the loop only
+		// publishes on wake).
+		co.Add("stdout", strings.Repeat("b", 4090), true)
+		// The pre-seal makes "small" a ready unit, which the wake publishes at
+		// once (units are always ready); the new line anchors a fresh 250 ms
+		// deadline from ITS arrival. Wait for both the publish and any
+		// wake-driven timer replacement before inspecting the timer.
+		synctest.Wait()
+		evs := drainScriptBus(busCh)
+		ck.Require().Eq(1, len(evs), "got %d events at the seal", len(evs))
+		ck.Eq("small\n", evs[0].text, "the sealed unit")
+		pend := clock.pending()
+		ck.Require().Eq(1, len(pend), "expected one outstanding timer")
+		ck.Eq(start.Add(450*time.Millisecond).UnixNano(),
+			pend[0].deadline.UnixNano(),
+			"the post-seal anchor was not reset to the new line's arrival (t=450 wanted)")
 
-	// Before t=450 nothing flushes; at t=450 it does.
-	clock.advance(249 * time.Millisecond)
-	time.Sleep(20 * time.Millisecond)
-	ck.Eq(0, len(busCh), "flushed before the post-seal line's own 250 ms elapsed")
-	clock.advance(1 * time.Millisecond)
-	waitUntil(t, "the post-seal timed flush", func() bool { return len(busCh) >= 1 })
-	evs = drainScriptBus(busCh)
-	ck.Require().Eq(1, len(evs), "got %d events for the timed flush", len(evs))
-	ck.Eq(strings.Repeat("b", 4090)+"\n", evs[0].text, "the post-seal line")
-	co.Close()
+		// Before t=450 nothing flushes; at t=450 it does.
+		clock.advance(249 * time.Millisecond)
+		synctest.Wait()
+		ck.Eq(0, len(busCh), "flushed before the post-seal line's own 250 ms elapsed")
+		clock.advance(1 * time.Millisecond)
+		synctest.Wait()
+		evs = drainScriptBus(busCh)
+		ck.Require().Eq(1, len(evs), "got %d events for the timed flush", len(evs))
+		ck.Eq(strings.Repeat("b", 4090)+"\n", evs[0].text, "the post-seal line")
+	})
 }
 
 // A5: a size-triggered event stays ≤ 4 KiB + newline — the open buffer seals
