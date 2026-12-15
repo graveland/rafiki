@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
 	"google.golang.org/protobuf/types/known/durationpb"
@@ -188,6 +189,174 @@ type compactAsk struct {
 	switchMode bool
 	// params is exactly what the form would have spawned.
 	params spawnParams
+}
+
+type settingsOpenMsg struct {
+	childID string
+	names   map[string]string
+	err     error
+}
+
+// openSettingsCmd fetches the executor id-to-machine-name map the settings
+// form uses to prefill and complete executor ids. A listing failure still
+// opens the form with raw ids; the handler reports the failure as a notice.
+func (c *Cockpit) openSettingsCmd(childID string) tea.Cmd {
+	kind := ""
+	if node, ok := c.rail.Get(childID); ok {
+		kind = node.Kind
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+		defer cancel()
+		resp, err := c.client.ListExecutors(ctx,
+			connect.NewRequest(&rafikiv1.ListExecutorsRequest{Kind: kind}))
+		if err != nil {
+			return settingsOpenMsg{childID: childID, err: err}
+		}
+		names := make(map[string]string, len(resp.Msg.GetRows()))
+		for _, r := range resp.Msg.GetRows() {
+			name := r.GetMachine()
+			if name == "" {
+				name = r.GetId()
+			}
+			names[r.GetId()] = name
+		}
+		return settingsOpenMsg{childID: childID, names: names}
+	}
+}
+
+// applySettingsOpen builds the settings form from the freshly listed executor
+// names. A native subagent has no settings of its own and only notices.
+func (c *Cockpit) applySettingsOpen(m settingsOpenMsg) tea.Cmd {
+	node, ok := c.rail.Get(m.childID)
+	if !ok {
+		return nil
+	}
+	if node.Native {
+		c.setNotice("settings belong to the parent agent")
+		return nil
+	}
+	if m.err != nil {
+		c.setNotice("could not list executors; showing ids")
+	}
+	name := node.Name
+	if name == "" {
+		name = m.childID
+	}
+	c.settingsForm = newSettingsForm(m.childID, name, node, m.names)
+	return textinput.Blink
+}
+
+type settingsSetMsg struct {
+	origin      *settingsForm
+	childID     string
+	name        string
+	change      settingsChange
+	result      protocol.SettingsResult
+	settingsErr error
+	routingErr  error
+}
+
+// setSettingsCmd sends the changed rows: first SetSettings for executors,
+// secrets and/or notify, then the existing SetRouting for a non-empty routing
+// delta. A failed SetSettings skips routing, and the message says so.
+func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, change settingsChange) tea.Cmd {
+	return func() tea.Msg {
+		msg := settingsSetMsg{origin: origin, childID: childID, name: name, change: change}
+		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
+		defer cancel()
+
+		if change.executors != nil || change.secrets != nil || change.notify != nil {
+			req := &rafikiv1.SetSettingsRequest{ChildId: childID}
+			if change.executors != nil {
+				req.Executors = &rafikiv1.StringList{Items: append([]string{}, (*change.executors)...)}
+			}
+			if change.secrets != nil {
+				req.Secrets = &rafikiv1.StringList{Items: append([]string{}, (*change.secrets)...)}
+			}
+			if change.notify != nil {
+				n := *change.notify
+				req.Notify = &n
+			}
+			resp, err := c.client.SetSettings(ctx, connect.NewRequest(req))
+			if err != nil {
+				msg.settingsErr = err
+			} else {
+				sr := resp.Msg
+				if sr.Executors != nil {
+					items := append([]string{}, sr.Executors.GetItems()...)
+					msg.result.Executors = &items
+				}
+				if sr.Secrets != nil {
+					items := append([]string{}, sr.Secrets.GetItems()...)
+					msg.result.Secrets = &items
+				}
+				if sr.Notify != nil {
+					n := sr.GetNotify()
+					msg.result.Notify = &n
+				}
+			}
+		}
+
+		if change.routing != "" && msg.settingsErr == nil {
+			_, err := c.client.SetRouting(ctx, connect.NewRequest(&rafikiv1.SetRoutingRequest{
+				ChildId: childID,
+				Delta:   change.routing,
+			}))
+			if err != nil {
+				msg.routingErr = err
+			}
+		}
+		return msg
+	}
+}
+
+// applySettingsSet patches the rail from the response's stored values, closes
+// the form on full success, and on either failure keeps the form open with the
+// landed rows adopted so a retry sends only what did not land.
+func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
+	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil
+	routingSent := m.change.routing != ""
+
+	if settingsSent && m.settingsErr == nil {
+		c.rail.SetSettings(m.childID, m.result.Executors, m.result.Secrets, m.result.Notify)
+		if m.origin != nil {
+			m.origin.adoptSettingsResult(m.result)
+		}
+	}
+
+	if m.settingsErr == nil && m.routingErr == nil {
+		if c.settingsForm == m.origin {
+			c.settingsForm = nil
+		}
+		c.setNotice("settings updated for " + m.name)
+		return
+	}
+
+	if m.origin != nil {
+		m.origin.busy = false
+		if m.settingsErr != nil {
+			m.origin.err = trimRPCError(m.settingsErr)
+		} else if m.routingErr != nil {
+			m.origin.err = trimRPCError(m.routingErr)
+		}
+	}
+
+	var parts []string
+	if settingsSent {
+		if m.settingsErr != nil {
+			parts = append(parts, "executors/secrets/notify failed: "+trimRPCError(m.settingsErr))
+			if routingSent {
+				parts = append(parts, "routing skipped")
+			}
+		} else {
+			parts = append(parts, "executors/secrets/notify applied")
+		}
+	}
+	if routingSent && m.settingsErr == nil && m.routingErr != nil {
+		parts = append(parts, "routing failed: "+trimRPCError(m.routingErr))
+	}
+	c.setAlert("settings for " + m.name + ": " + strings.Join(parts, ", "))
 }
 
 type budgetSetMsg struct {

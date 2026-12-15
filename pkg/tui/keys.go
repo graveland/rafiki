@@ -100,9 +100,14 @@ type keyMap struct {
 	CloseAllExited key.Binding
 	Resume         key.Binding
 	EditBudget     key.Binding
-	Rename         key.Binding
-	Fork           key.Binding
-	Tag            key.Binding
+	// EditSettings opens the settings modal for the selected agent. Like
+	// EditBudget it is a bare rail letter: the rail swallows every unmatched
+	// key while it has focus, so this costs the textarea nothing and needs no
+	// textareaKeys collision check.
+	EditSettings key.Binding
+	Rename       key.Binding
+	Fork         key.Binding
+	Tag          key.Binding
 	// SecretsPane opens the secret-definitions pane. A rail-local bare letter
 	// like the other management verbs: a global ctrl chord would be a
 	// character you can no longer type in the prompt.
@@ -289,6 +294,10 @@ func defaultKeyMap() keyMap {
 		// every unmatched key while it has focus, so this costs the textarea
 		// nothing and needs no textareaKeys collision check.
 		EditBudget: key.NewBinding(key.WithKeys("b"), key.WithHelp("b", "budget")),
+		// Bare rail letter, same reason as EditBudget: the rail swallows every
+		// unmatched key while it holds focus, so this costs the textarea
+		// nothing and needs no textareaKeys collision check.
+		EditSettings: key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "settings")),
 
 		// Capital R: lowercase r is Resume.
 		Rename: key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "rename")),

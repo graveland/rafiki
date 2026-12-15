@@ -589,10 +589,11 @@ type Cockpit struct {
 
 	// form is the open create modal, nil when none. A modal owns every key
 	// while it is up, so this is checked before the global bindings.
-	form       *spawnForm
-	budgetForm *budgetForm
-	renameForm *renameForm
-	tagForm    *tagForm
+	form         *spawnForm
+	budgetForm   *budgetForm
+	settingsForm *settingsForm
+	renameForm   *renameForm
+	tagForm      *tagForm
 	// secrets is the open secret-definitions pane, nil when none. It is a
 	// full-screen modal like the memory browser: it owns every key and draws
 	// its own screen, because a definitions list beside a transcript is a list
@@ -1521,6 +1522,13 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		c.applyBudgetSet(msg)
 		return c, nil
 
+	case settingsOpenMsg:
+		return c, c.applySettingsOpen(msg)
+
+	case settingsSetMsg:
+		c.applySettingsSet(msg)
+		return c, nil
+
 	case renamedMsg:
 		c.applyRenamed(msg)
 		return c, nil
@@ -1989,6 +1997,9 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if c.budgetForm != nil {
 		return c.handleBudgetFormKey(msg)
 	}
+	if c.settingsForm != nil {
+		return c.handleSettingsFormKey(msg)
+	}
 	if c.renameForm != nil {
 		return c.handleRenameFormKey(msg)
 	}
@@ -2126,6 +2137,20 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			}
 			c.budgetForm = newBudgetForm(id, name, node.MaxCost, node.MaxChildren, c.currency)
 			return c, textinput.Blink
+		case key.Matches(msg, k.EditSettings):
+			id := c.selected
+			if id == "" {
+				return c, nil
+			}
+			node, ok := c.rail.Get(id)
+			if !ok {
+				return c, nil
+			}
+			if node.Native {
+				c.setNotice("settings belong to the parent agent")
+				return c, nil
+			}
+			return c, c.openSettingsCmd(id)
 		case key.Matches(msg, k.Rename):
 			node, ok := c.rail.Get(c.selected)
 			if !ok {
@@ -3572,6 +3597,8 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return c.form.paste(content, c.models[c.form.kind()], c.modelView), true
 	case c.budgetForm != nil:
 		return c.budgetForm.paste(content), true
+	case c.settingsForm != nil:
+		return c.settingsForm.paste(content), true
 	case c.renameForm != nil:
 		var cmd tea.Cmd
 		c.renameForm.input, cmd = c.renameForm.input.Update(tea.PasteMsg{Content: content})
@@ -4328,7 +4355,7 @@ func (c *Cockpit) transcriptHeight() int {
 // wins over both, and no peek can outlive the last row: a zero-row rail is an
 // empty column costing the transcript width for nothing.
 func (c *Cockpit) railCols() int {
-	if c.tree != nil || c.secrets != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.renameForm != nil ||
+	if c.tree != nil || c.secrets != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
 		c.tagForm != nil {
 		return 0
 	}
@@ -4814,6 +4841,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.MarkRead, "Mark the agent and every subagent under it as read, clearing their badges without opening them."},
 		entry{k.MarkAllRead, "Mark every agent as read."},
 		entry{k.EditBudget, "Set the agent's cost budget and live-agent cap."},
+		entry{k.EditSettings, "Edit the agent's executors, secrets, notify policy and routing."},
 		entry{k.Rename, "Rename the agent."},
 		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running. Works on a search row too, closed or exited agents included."},
 		entry{k.Tag, "Tag the agent's last completed turn, making the point forkable by name."},
@@ -4940,6 +4968,8 @@ func (c *Cockpit) View() tea.View {
 		conv = c.form.view(convWidth, bodyHeight, c.modelView, c.query, c.currency)
 	case c.budgetForm != nil:
 		conv = c.budgetForm.view(convWidth, bodyHeight, c.currency)
+	case c.settingsForm != nil:
+		conv = c.settingsForm.view(convWidth, bodyHeight)
 	case c.renameForm != nil:
 		conv = c.renameForm.view(convWidth)
 	case c.tagForm != nil:
@@ -5003,7 +5033,7 @@ func (c *Cockpit) View() tea.View {
 		conv = styleMeta.Render("loading…")
 	}
 	switch f := c.viewing(); {
-	case c.picker == nil && c.execPicker == nil && c.form == nil && c.budgetForm == nil && c.renameForm == nil && c.tagForm == nil && !c.showHelp && !c.searchOpen && c.sessions[f] != nil:
+	case c.picker == nil && c.execPicker == nil && c.form == nil && c.budgetForm == nil && c.settingsForm == nil && c.renameForm == nil && c.tagForm == nil && !c.showHelp && !c.searchOpen && c.sessions[f] != nil:
 		if n, ok := c.rail.Get(f); ok && rail.Working(n.Status) {
 			conv += "\n" + styleWorking.Render(rail.SpinnerFrame(c.frame)+" "+workingLabel(n.Status))
 		}

@@ -173,6 +173,24 @@ type Node struct {
 	// meaning the child may not spawn at all.
 	MaxChildren int
 
+	// ExecutorSet is the child's stored executor set (ids, or the literal
+	// "all") and ExecutorSetKnown tells an empty set apart from a legacy
+	// selector row whose reach ChildSummary.executor_set does not describe.
+	ExecutorSet      []string
+	ExecutorSetKnown bool
+
+	// SecretSet is the child's stored secret patterns; an empty set is none.
+	SecretSet []string
+
+	// Notify is the child's stored wake policy: "" or "result" ("all" is
+	// normalized to "" by the daemon).
+	Notify string
+
+	// Routing is the child's stored routing spec in canonical form, empty
+	// when none. It is a READ-ONLY hint for the settings modal: SetRouting
+	// merges a delta and does not return the updated rail row.
+	Routing string
+
 	// CtxTokens is the context size implied by the last completed turn --
 	// InputTokens + CacheReadTokens + CacheWriteTokens, the prompt size the
 	// NEXT call will carry, same semantics as the compaction boundary's
@@ -372,6 +390,7 @@ func (r *Rail) seed(summaries []*rafikiv1.ChildSummary, refreshStatus bool) []No
 			existing.MaxCost = s.GetMaxCost()
 			existing.MaxChildren = int(s.GetMaxChildren())
 			existing.ContextWindow = int(s.GetContextWindow())
+			applySummarySettings(existing, s)
 			if refreshStatus {
 				existing.Status = s.GetStatus()
 				existing.Exited = exited
@@ -404,6 +423,7 @@ func (r *Rail) seed(summaries []*rafikiv1.ChildSummary, refreshStatus bool) []No
 			WaitingOn:      s.GetWaitingOn(),
 			DisplayMsg:     s.GetDisplayMsg(),
 		}
+		applySummarySettings(n, s)
 		// Seeding is a CLEAN BOARD: everything that happened before you attached
 		// counts as read. Attaching is not a claim to have read anything; it is
 		// a claim to be watching from now. Seeding at 0 instead opens every
@@ -691,6 +711,46 @@ func (r *Rail) SetCost(childID string, cost float64) {
 	// stream never replays, and those only ever make the number bigger.
 	if cost > n.Cost {
 		n.Cost = cost
+	}
+}
+
+// applySummarySettings copies the operator-set fields ChildSummary carries
+// directly so both the create and the update path of seed read them the same
+// way. ExecutorSetKnown records whether the summary carried executor_set at
+// all: a legacy selector row has none, and an absent set must not be read as
+// the empty set.
+func applySummarySettings(n *Node, s *rafikiv1.ChildSummary) {
+	if set := s.GetExecutorSet(); set != nil {
+		n.ExecutorSetKnown = true
+		n.ExecutorSet = append([]string{}, set.GetItems()...)
+	} else {
+		n.ExecutorSetKnown = false
+		n.ExecutorSet = nil
+	}
+	n.SecretSet = append([]string(nil), s.GetSecretSet()...)
+	n.Notify = s.GetNotify()
+	n.Routing = s.GetRouting()
+}
+
+// SetSettings assigns childID's displayed operator-set fields directly from a
+// SetSettings response. Each nil argument means that field was not part of the
+// write and is left as stored; executors also marks the row's set known.
+func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]string, notify *string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, ok := r.nodes[childID]
+	if !ok {
+		return
+	}
+	if executors != nil {
+		n.ExecutorSet = append([]string{}, (*executors)...)
+		n.ExecutorSetKnown = true
+	}
+	if secrets != nil {
+		n.SecretSet = append([]string(nil), (*secrets)...)
+	}
+	if notify != nil {
+		n.Notify = *notify
 	}
 }
 

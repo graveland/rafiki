@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package tui
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+
+	"charm.land/bubbles/v2/textinput"
+	tea "charm.land/bubbletea/v2"
+
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/routing"
+	"go.graveland.dev/rafiki/pkg/tui/rail"
+)
+
+// settingsForm is the modal shown by `e` on the agents pane: four rows editing
+// one child's executor set, secret set, notify policy and routing delta.
+//
+// Rows 1-3 ride the SetSettings RPC; the routing row rides the existing
+// SetRouting RPC as a delta. The original rows are what params compares
+// against, so a blank or untouched row is never sent.
+
+// settingsChange is a partial settings update: a nil field was not changed and
+// is omitted from the request. routing is a merge delta, empty when untouched.
+type settingsChange struct {
+	executors *[]string
+	secrets   *[]string
+	notify    *string
+	routing   string
+}
+
+const (
+	settingsFieldExecutors = iota
+	settingsFieldSecrets
+	settingsFieldNotify
+	settingsFieldRouting
+	settingsFieldCount
+)
+
+type settingsForm struct {
+	childID   string
+	childName string
+	// executors is a comma list of executor names (or "all"); secrets is a
+	// comma list of secret patterns (or "none"); notify is "all" or "result";
+	// routing is a SetRouting delta.
+	executors textinput.Model
+	secrets   textinput.Model
+	notify    textinput.Model
+	routing   textinput.Model
+	// origExecutors, origExecutorsKnown, origSecrets and origNotify are the
+	// stored values the form opened with, so params sends only what changed.
+	origExecutors      []string
+	origExecutorsKnown bool
+	origSecrets        []string
+	origNotify         string
+	// currentRouting is the stored routing spec shown as the read-only hint
+	// above the routing delta row.
+	currentRouting string
+	// names maps executor ids to machine names and reverse maps those names
+	// back for parsing. Unknown entries pass through verbatim.
+	names   map[string]string
+	reverse map[string]string
+	// focus is the row that receives keys and pastes.
+	focus int
+	err   string
+	busy  bool
+}
+
+// newSettingsForm opens the modal for one child, prefilling each row from the
+// rail node's stored settings. names is the id-to-machine-name map from
+// ListExecutors; a missing or empty name falls back to the id.
+func newSettingsForm(childID, childName string, node rail.Node, names map[string]string) *settingsForm {
+	f := &settingsForm{
+		childID:            childID,
+		childName:          childName,
+		origExecutors:      append([]string(nil), node.ExecutorSet...),
+		origExecutorsKnown: node.ExecutorSetKnown,
+		origSecrets:        append([]string(nil), node.SecretSet...),
+		origNotify:         node.Notify,
+		currentRouting:     node.Routing,
+		names:              names,
+		reverse:            map[string]string{},
+	}
+	ids := make([]string, 0, len(names))
+	for id := range names {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		if name := names[id]; name != "" {
+			f.reverse[name] = id
+		}
+	}
+
+	executors := newSettingsInput()
+	if node.ExecutorSetKnown {
+		executors.SetValue(f.executorDisplay())
+	} else {
+		executors.Placeholder = "(legacy selector set: type a list to replace it)"
+	}
+
+	secrets := newSettingsInput()
+	secrets.SetValue(secretFieldValue(node.SecretSet))
+
+	notify := newSettingsInput()
+	if node.Notify == "" || node.Notify == protocol.NotifyAll {
+		notify.SetValue(protocol.NotifyAll)
+	} else {
+		notify.SetValue(protocol.NotifyResult)
+	}
+
+	routingInput := newSettingsInput()
+	routingInput.Placeholder = "(adds or overrides: e.g. prefer=fireworks)"
+
+	f.executors = executors
+	f.secrets = secrets
+	f.notify = notify
+	f.routing = routingInput
+	f.executors.Focus()
+	return f
+}
+
+// newSettingsInput builds one textinput row with the modal's shared setup. The
+// width is set in view, where the panel's width is known; an unwidthed bubbles
+// textinput renders a ONE-CHARACTER placeholder.
+func newSettingsInput() textinput.Model {
+	in := textinput.New()
+	in.Prompt = ""
+	in.CharLimit = 0
+	return in
+}
+
+// executorDisplay renders the stored executor set as the row's prefilled text:
+// "all" alone, or each id through the id-to-name map, falling back to the id.
+func (f *settingsForm) executorDisplay() string {
+	if len(f.origExecutors) == 1 && f.origExecutors[0] == "all" {
+		return "all"
+	}
+	parts := make([]string, 0, len(f.origExecutors))
+	for _, id := range f.origExecutors {
+		if name, ok := f.names[id]; ok && name != "" {
+			parts = append(parts, name)
+			continue
+		}
+		parts = append(parts, id)
+	}
+	return strings.Join(parts, ", ")
+}
+
+// executorCandidates returns the completion names for the executors row.
+func (f *settingsForm) executorCandidates() []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(f.names))
+	for _, name := range f.names {
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// focused is the row that receives keys and pastes.
+func (f *settingsForm) focused() *textinput.Model {
+	switch f.focus {
+	case settingsFieldSecrets:
+		return &f.secrets
+	case settingsFieldNotify:
+		return &f.notify
+	case settingsFieldRouting:
+		return &f.routing
+	}
+	return &f.executors
+}
+
+// moveFocus steps to the next row, wrapping in both directions.
+func (f *settingsForm) moveFocus(delta int) {
+	f.focused().Blur()
+	f.focus = (f.focus + delta + settingsFieldCount) % settingsFieldCount
+	f.focused().Focus()
+}
+
+// paste delivers a bracketed paste to the focused row. A paste is not a
+// keystroke, so it never reaches handleSettingsFormKey.
+func (f *settingsForm) paste(content string) tea.Cmd {
+	in := f.focused()
+	var cmd tea.Cmd
+	*in, cmd = in.Update(tea.PasteMsg{Content: content})
+	return cmd
+}
+
+// splitSettingList splits a comma-separated row, trimming each entry and
+// dropping blank ones.
+func splitSettingList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// params validates the four rows and returns only the fields the operator
+// changed, or an error message. A blank executors or secrets row is unchanged;
+// secrets "none" is a present empty set; "all" must stand alone for executors.
+func (f *settingsForm) params() (change settingsChange, problem string) {
+	// Executors.
+	if raw := strings.TrimSpace(f.executors.Value()); raw != "" {
+		entries := splitSettingList(raw)
+		if len(entries) > 0 {
+			mapped := make([]string, 0, len(entries))
+			for _, entry := range entries {
+				if entry == "all" {
+					mapped = append(mapped, entry)
+					continue
+				}
+				if id, ok := f.reverse[entry]; ok {
+					mapped = append(mapped, id)
+				} else {
+					mapped = append(mapped, entry)
+				}
+			}
+			for _, entry := range mapped {
+				if entry == "all" && len(mapped) > 1 {
+					return settingsChange{}, `"all" cannot be combined with other names`
+				}
+			}
+			if !(f.origExecutorsKnown && slices.Equal(mapped, f.origExecutors)) {
+				set := append([]string{}, mapped...)
+				change.executors = &set
+			}
+		}
+	}
+
+	// Secrets.
+	if raw := strings.TrimSpace(f.secrets.Value()); raw != "" {
+		entries := splitSettingList(raw)
+		if len(entries) > 0 {
+			if len(entries) == 1 && entries[0] == secretNone {
+				entries = []string{}
+			}
+			if !slices.Equal(entries, f.origSecrets) {
+				set := append([]string{}, entries...)
+				change.secrets = &set
+			}
+		}
+	}
+
+	// Notify.
+	rawNotify := strings.TrimSpace(f.notify.Value())
+	normalized, ok := protocol.NormalizeNotify(rawNotify)
+	if !ok {
+		return settingsChange{}, fmt.Sprintf("notify %q is not one of \"all\", \"result\"", rawNotify)
+	}
+	origNormalized, _ := protocol.NormalizeNotify(f.origNotify)
+	if normalized != origNormalized {
+		notify := normalized
+		change.notify = &notify
+	}
+
+	// Routing.
+	if raw := strings.TrimSpace(f.routing.Value()); raw != "" {
+		if _, err := routing.ParseSpec(raw); err != nil {
+			return settingsChange{}, "routing: " + err.Error()
+		}
+		change.routing = raw
+	}
+	return change, ""
+}
+
+// adoptSettingsResult rewrites the form's ORIGINAL values to the rows the
+// daemon stored, so a retry after a partial failure does not resend them. A
+// nil result field was not part of the write and leaves its original alone.
+func (f *settingsForm) adoptSettingsResult(result protocol.SettingsResult) {
+	if result.Executors != nil {
+		f.origExecutors = append([]string{}, (*result.Executors)...)
+		f.origExecutorsKnown = true
+	}
+	if result.Secrets != nil {
+		f.origSecrets = append([]string{}, (*result.Secrets)...)
+	}
+	if result.Notify != nil {
+		f.origNotify = *result.Notify
+	}
+}
+
+func (f *settingsForm) view(width, height int) string {
+	inputW := max(20, min(width-2, 60))
+	f.executors.SetWidth(inputW)
+	f.secrets.SetWidth(inputW)
+	f.notify.SetWidth(inputW)
+	f.routing.SetWidth(inputW)
+
+	title := "Settings for " + f.childName
+	body := styleMeta.Render("executors") + "\n" + f.executors.View()
+	body += "\n" + styleMeta.Render("secrets") + "\n" + f.secrets.View()
+	body += "\n" + styleMeta.Render("notify") + "\n" + f.notify.View()
+	body += "\n" + styleMeta.Render("routing") + "\n"
+	hint := f.currentRouting
+	if hint == "" {
+		hint = "(none)"
+	}
+	body += styleMeta.Render("current: "+hint) + "\n"
+	body += f.routing.View()
+	if f.err != "" {
+		body += "\n" + styleMeta.Render(f.err)
+	}
+	body += "\n" + styleMeta.Render("↑/↓ field · ⇥ complete · ⏎ save · esc cancel · secrets: blank = unchanged, none = clear")
+	return title + "\n\n" + body
+}
+
+// handleSettingsFormKey routes a keystroke while the settings modal is up.
+func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	f := c.settingsForm
+	switch msg.String() {
+	case "esc", "ctrl+c":
+		c.settingsForm = nil
+		return c, nil
+	case "tab":
+		switch f.focus {
+		case settingsFieldExecutors:
+			f.executors.SetValue(completeSecretList(f.executors.Value(), f.executorCandidates()))
+			f.executors.CursorEnd()
+		case settingsFieldSecrets:
+			f.secrets.SetValue(completeSecretList(f.secrets.Value(), c.secretCandidates()))
+			f.secrets.CursorEnd()
+		}
+		return c, nil
+	case "shift+tab":
+		return c, nil
+	case "up":
+		f.moveFocus(-1)
+		return c, nil
+	case "down":
+		f.moveFocus(+1)
+		return c, nil
+	case "enter":
+		if f.busy {
+			return c, nil
+		}
+		change, problem := f.params()
+		if problem != "" {
+			f.err = problem
+			return c, nil
+		}
+		if change.executors == nil && change.secrets == nil && change.notify == nil && change.routing == "" {
+			c.settingsForm = nil
+			c.setNotice("no settings change for " + f.childName)
+			return c, nil
+		}
+		f.busy = true
+		return c, c.setSettingsCmd(f, f.childID, f.childName, change)
+	}
+	var cmd tea.Cmd
+	in := f.focused()
+	*in, cmd = in.Update(msg)
+	return c, cmd
+}
