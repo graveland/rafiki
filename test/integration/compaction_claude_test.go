@@ -814,3 +814,45 @@ func TestCompactionClaudeFaultLostStopReply(t *testing.T) {
 	ck.False(slices.Contains(fresh.Argv, "--resume"))
 	ck.StrContains(up.body(1), "handover before clear")
 }
+
+func TestCompactionClaudeManagedOwnerLostDuringDrain(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	gate := up.gate(1)
+	release := sync.OnceFunc(func() { close(gate) })
+	defer release()
+	f := newManagedCutFixture(t, ctx, up)
+	id := f.spawn("pins retained on owner change")
+	first := waitFakeEvent(t, f.events, "retiring launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	f.send(id, "initial owned conversation")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	f.send(id, "owned request in progress")
+	up.expectRequest(t, 1)
+	f.compact(first.Pid, "must not be handed over by the old owner")
+	f.awaitPhase(id, "draining")
+	var launch string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT labels->>'rafiki/daraja-notice-launch' FROM conversations.child WHERE child_id=$1`, id).Scan(&launch))
+	foreign := f.daemonID + "-successor"
+	tag, err := f.pool.Exec(ctx, `UPDATE conversations.child SET daemon_id=$2,labels=labels||jsonb_build_object('rafiki/daemon',$2::text) WHERE child_id=$1 AND daemon_id=$3`, id, foreign, f.daemonID)
+	ck.NoError(err)
+	ck.Eq(int64(1), tag.RowsAffected())
+	defer func() {
+		_, _ = f.pool.Exec(context.Background(), `UPDATE conversations.child SET daemon_id=$2,labels=labels||jsonb_build_object('rafiki/daemon',$2::text) WHERE child_id=$1 AND daemon_id=$3`, id, f.daemonID, foreign)
+	}()
+	release()
+	cutEventually(t, ctx, "old driver observes ownership loss", func() bool {
+		return strings.Contains(f.d.stderr.tail(10000), "Claude compaction ownership lost; leaving launch to current owner")
+	}, f.d.stderr)
+	var owner, after, phase string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT c.daemon_id,c.labels->>'rafiki/daraja-notice-launch',o.phase FROM conversations.child c JOIN conversations.child_compaction o USING(child_id) WHERE c.child_id=$1`, id).Scan(&owner, &after, &phase))
+	ck.Eq(foreign, owner)
+	ck.Eq(launch, after)
+	ck.Eq("draining", phase)
+	ck.NoError(syscall.Kill(first.Pid, 0), "stale daemon must not kill the now-foreign exact process")
+	for _, ev := range fakeEvents(t, f.events) {
+		ck.False(ev.Event == "launch" && ev.Pid != first.Pid, "stale owner started a replacement")
+	}
+}

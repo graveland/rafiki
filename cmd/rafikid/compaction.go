@@ -560,6 +560,21 @@ func (c *Controller) driveCompaction(id, opID string) {
 		return
 	}
 	if !owned || op.ChildID != id {
+		if claudeCompactionAvailable && op.ChildKind == protocol.KindClaude {
+			// A stale driver has no authority to shut down or finalize an
+			// execution the current owner might have adopted. Locally keep
+			// the capture fence closed and relinquish the operation.
+			c.markCompactionStop(id, false)
+			if run.claude != nil {
+				c.sealPendingCaptureCut(run.claude.cut)
+			}
+			if snap, ok := c.st.Get(id); ok {
+				c.installClaudeBootFence(childstore.RecordFromSnapshot(snap))
+			}
+			slog.Warn("Claude compaction ownership lost; leaving launch to current owner", "childId", id)
+			c.releaseCompaction(id)
+			return
+		}
 		if runner, live := c.cm.Get(id); live && runner == run.runner {
 			_ = runner.StopRunner()
 		}
