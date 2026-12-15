@@ -6422,7 +6422,7 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	c.claudeDeliveries.endLaunch(childID, ch)
 	c.disarmFencedClear(childID, ch)
 	if c.deferClaudeCompactionExit(childID, ch, func() {
-		c.finishChildExit(childID, snap, res, stderr, lastStatus)
+		c.finishChildExit(childID, snap, res, stderr, lastStatus, true)
 	}) {
 		if b, ok := c.darajaNoticeBindings.Load(childID); ok && b.(darajaNoticeBinding).launch == bindingOf(snap).launch {
 			c.darajaNoticeBindings.CompareAndDelete(childID, b)
@@ -6435,10 +6435,10 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 		return
 	}
 
-	c.finishChildExit(childID, snap, res, stderr, lastStatus)
+	c.finishChildExit(childID, snap, res, stderr, lastStatus, false)
 }
 
-func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, res child.ShutdownResult, stderr []byte, lastStatus string) {
+func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, res child.ShutdownResult, stderr []byte, lastStatus string, claimed bool) {
 	// Tell the parent its worker is gone. This runs before Forget (which
 	// clears batches aimed AT this child, not at its parent) and before
 	// cm.Remove, which is the observable "teardown complete" signal.
@@ -6570,7 +6570,11 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 	// leaves the durable exited row and assignments for reconciliation.
 	if c.tasks != nil && !c.stopping.Load() {
 		sweepCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		if _, err := c.sweepExitedAssignments(sweepCtx, childID); err != nil {
+		sweep := c.sweepExitedAssignments
+		if claimed {
+			sweep = c.sweepExitedAssignmentsClaimed
+		}
+		if _, err := sweep(sweepCtx, childID); err != nil {
 			slog.Warn("exit task sweep deferred to reconciliation", "childId", childID, "error", err)
 		}
 		cancel()

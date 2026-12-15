@@ -386,16 +386,44 @@ func (c *Controller) abandonClaudeCut(ctx context.Context, op compactops.Op, cr 
 		if !cr.retiredProven || c.stopClaudeExactClaimed(ctx, snap, ch) != nil {
 			return false
 		}
+		if err := c.markClaudeCutStop(ctx, snap); err != nil {
+			return false
+		}
 		if c.rollbackCaptureMarkerWith(ctx, cr.cut, 5*time.Second, false, func(ctx context.Context, cid string) error {
 			return c.restoreClaudeCutSession(ctx, op, snap, cr.cut.retired, cid)
 		}) != nil {
 			return false
 		}
-	} else if bindingOf(snap) != cr.retiringBinding || c.rollbackCaptureCut(ctx, cr.cut, 5*time.Second) != nil {
-		return false
+	} else {
+		if bindingOf(snap) != cr.retiringBinding {
+			return false
+		}
+		if cr.retiredProven && c.markClaudeCutStop(ctx, snap) != nil {
+			return false
+		}
+		if c.rollbackCaptureCut(ctx, cr.cut, 5*time.Second) != nil {
+			return false
+		}
 	}
 	cr.cut = nil
 	return true
+}
+
+// The task sweep uses the existing exit-confirmed stamp, not local Exited
+// status. This is only called after the exact current launch is terminal.
+func (c *Controller) markClaudeCutStop(ctx context.Context, snap childstore.Snapshot) error {
+	b := bindingOf(snap)
+	n, err := c.pool.Exec(ctx, `UPDATE conversations.child SET labels=labels||jsonb_build_object($6::text,'true'::text)
+ WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL AND status='exited'
+ AND coalesce(owner_user_id::text,'')=$3 AND labels->>'rafiki/executor'=$4
+ AND labels->>'rafiki/daraja-notice-launch'=$5`, snap.ChildID, c.daemonID, snap.OwnerUserID, b.executor, b.launch, darajaExitConfirmedLabel)
+	if err != nil {
+		return err
+	}
+	if n.RowsAffected() != 1 {
+		return errDarajaBindingMismatch
+	}
+	return c.st.Update(snap.ChildID, func(s *childstore.Session) { s.Labels[darajaExitConfirmedLabel] = "true" })
 }
 
 // Caller has exact terminal proof for both launches and sealed/drained capture.

@@ -21,12 +21,15 @@ func (s *Store) CommitDarajaIntent(ctx context.Context, rec childstore.ChildReco
 		return s.writeChild(ctx, rec, insert)
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE conversations.child SET
-   labels=(labels - 'rafiki/daraja-notice-mask' - 'rafiki/daraja-exit-confirmed') ||
-      jsonb_build_object('rafiki/daraja-notice-launch',$5::text,'rafiki/daraja-launch-intent','true','rafiki/executor',$6::text),
+   labels=(labels - 'rafiki/daraja-notice-mask' - 'rafiki/daraja-exit-confirmed' - 'rafiki/compaction-op' - 'rafiki/compaction-head') ||
+      jsonb_build_object('rafiki/daraja-notice-launch',$5::text,'rafiki/daraja-launch-intent','true','rafiki/executor',$6::text) ||
+      jsonb_strip_nulls(jsonb_build_object('rafiki/compaction-op',nullif($7::text,''),
+       'rafiki/compaction-head',nullif($8::text,''),'rafiki/compaction-exact-capture',nullif($9::text,''))),
    updated_at=now()
    WHERE child_id=$1 AND closed_at IS NULL AND coalesce(daemon_id,'')=$2
      AND owner_user_id IS NOT DISTINCT FROM $3 AND coalesce(labels->>'rafiki/daraja-notice-launch','')=$4`,
-		rec.ChildID, rec.DaemonID, nullString(rec.OwnerUserID), prior, rec.Labels[childstore.DarajaLaunchLabel], rec.Labels["rafiki/executor"])
+		rec.ChildID, rec.DaemonID, nullString(rec.OwnerUserID), prior, rec.Labels[childstore.DarajaLaunchLabel], rec.Labels["rafiki/executor"],
+		rec.Labels["rafiki/compaction-op"], rec.Labels["rafiki/compaction-head"], rec.Labels["rafiki/compaction-exact-capture"])
 	if err == nil && tag.RowsAffected() != 1 {
 		return errors.New("daraja launch intent fenced by missing, closed, foreign or newer child row")
 	}

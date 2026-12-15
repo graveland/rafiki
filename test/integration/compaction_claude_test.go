@@ -5,19 +5,23 @@ package integration_test
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/internal/launchevidence"
@@ -25,6 +29,11 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	pb "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/secretbox"
+	"go.graveland.dev/rafiki/pkg/tasks"
+	"go.graveland.dev/rafiki/pkg/tasksdb"
+	"go.graveland.dev/rafiki/pkg/vault"
+	"go.graveland.dev/rafiki/pkg/vaultdb"
 )
 
 type managedCutFixture struct {
@@ -487,4 +496,74 @@ func TestCompactionClaudeManagedKillAfterAdoptionRestoresRetired(t *testing.T) {
 	f.send(id, "resume original conversation")
 	up.expectRequest(t, 2)
 	ck.NotStrContains(up.body(2), "must not persist")
+}
+
+func TestCompactionClaudeManagedRetiringExitOnLaunchRefusal(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 95*time.Second)
+	defer cancel()
+	up := newCaptureUpstream(t)
+	var revokes atomic.Int64
+	vaultStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/auth/token/revoke-self" && r.Header.Get("X-Vault-Token") == "fixture-token" {
+			revokes.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer vaultStub.Close()
+	seed, err := vault.GenerateSeed()
+	ck.NoError(err)
+	key, err := secretbox.GenerateKey()
+	ck.NoError(err)
+	bytes, err := base64.StdEncoding.DecodeString(key)
+	ck.NoError(err)
+	box, err := secretbox.New(bytes)
+	ck.NoError(err)
+	f := newManagedCutFixture(t, ctx, up, "RAFIKI_VAULT_ADDR="+vaultStub.URL, "RAFIKI_VAULT_JWT_KEY="+seed, "RAFIKI_VAULT_ROLE=fixture", "RAFIKI_SECRETS_KEY="+key)
+	parent := f.spawn("parent observes final settle")
+	parentLaunch := waitFakeEvent(t, f.events, "parent launch", func(e fakeEvent) bool { return e.Event == "launch" })
+	child, err := f.client.Spawn(ctx, authorize(f.token, connect.NewRequest(&pb.SpawnRequest{Kind: "claude", Cwd: f.root, Model: "anthropic/sonnet-latest", ExecutorSelector: "machine=" + f.daemonID, ParentChildId: parent, Notify: "result"})))
+	ck.NoError(err, "%s", f.d.stderr.tail(4000))
+	id := child.Msg.GetChildId()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = f.client.Kill(ctx, authorize(f.token, connect.NewRequest(&pb.KillRequest{ChildId: id})))
+	})
+	var owner string
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT owner_user_id::text FROM conversations.child WHERE child_id=$1`, id).Scan(&owner))
+	ledger := tasks.ChildLedger(owner, parent)
+	ts := tasksdb.NewPostgresStore(f.pool)
+	added, err := ts.Add(ctx, ledger, "", []tasks.NewTask{{Content: "child owns this work", ActiveForm: "running"}})
+	ck.NoError(err)
+	_, err = ts.Claim(ctx, ledger, added[0].Handle, id)
+	ck.NoError(err)
+	vs := vaultdb.New(f.pool, box)
+	ck.NoError(vs.PutToken(ctx, owner, id, "fixture-accessor", "fixture-token", time.Now().Add(time.Hour)))
+	f.send(id, "the child sounds out the original history")
+	up.expectRequest(t, 0)
+	f.awaitIdle(id)
+	launched := waitFakeEvent(t, f.events, "worker launch", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != parentLaunch.Pid })
+	// This row-scoped scratch constraint only refuses the candidate's intent.
+	// The old managed process has to stop and its exact receipt retire first.
+	constraint := pgx.Identifier{"cut_fault_" + uniqueSuffix()}.Sanitize()
+	_, err = f.pool.Exec(ctx, fmt.Sprintf(`ALTER TABLE conversations.child ADD CONSTRAINT %s CHECK (child_id <> '%s' OR NOT (labels ? 'rafiki/compaction-op')) NOT VALID`, constraint, id))
+	ck.NoError(err)
+	t.Cleanup(func() {
+		_, _ = f.pool.Exec(context.Background(), "ALTER TABLE conversations.child DROP CONSTRAINT "+constraint)
+	})
+	f.compact(launched.Pid, "terminates because the intent is refused")
+	f.awaitPhase(id, "failed")
+	cutEventually(t, ctx, "parent received the terminal settlement", func() bool {
+		up.mu.Lock()
+		defer up.mu.Unlock()
+		return slices.ContainsFunc(up.bodies, func(body []byte) bool { return strings.Contains(string(body), "agent "+id) })
+	}, f.d.stderr)
+	cutEventually(t, ctx, "orphaned task and Vault revoke", func() bool {
+		rows, err := ts.List(ctx, tasks.ListFilter{Ledger: &ledger})
+		return err == nil && len(rows) == 1 && rows[0].Status == tasks.StatusOrphaned && revokes.Load() == 1
+	}, f.d.stderr)
+	ck.Eq(int64(1), revokes.Load())
 }

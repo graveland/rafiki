@@ -94,6 +94,10 @@ func (c *Controller) sweepExitedAssignments(ctx context.Context, childID string)
 		return nil, nil
 	}
 	defer c.spawnClaims.release(childID)
+	return c.sweepExitedAssignmentsClaimed(ctx, childID)
+}
+
+func (c *Controller) sweepExitedAssignmentsClaimed(ctx context.Context, childID string) ([]tasks.Task, error) {
 	if snap, ok := c.st.Get(childID); ok && snap.Status != protocol.StatusExited {
 		return nil, nil
 	}
