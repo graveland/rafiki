@@ -1,0 +1,405 @@
+--- a/pkg/darajapool/launch.go
++++ b/pkg/darajapool/launch.go
+@@ -8,6 +8,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
++	"os"
+ 	"sync"
+ 	"time"
+
+@@ -195,6 +196,13 @@
+ 	}
+ 	invoked = true
+ 	launchResp, err := adminCLI.Launch(ctx, connect.NewRequest(launchReq))
++	if mark := os.Getenv("C31_TEST_LAUNCH_BARRIER"); mark != "" && p.RequireTerminalPredecessor && err == nil {
++		if err = os.WriteFile(mark, []byte(p.LaunchID), 0600); err == nil {
++			<-ctx.Done()
++			err = connect.NewError(connect.CodeCanceled, ctx.Err())
++		}
++	}
++
+ 	if connect.CodeOf(err) == connect.CodeAlreadyExists && !p.RequireTerminalPredecessor {
+ 		// The executor still tracks a daraja for this child. If it is
+ 		// connected to us, the child is genuinely running: refuse. Otherwise
+--- a/pkg/darajapool/relay.go
++++ b/pkg/darajapool/relay.go
+@@ -7,6 +7,7 @@
+ 	"crypto/sha256"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"sync"
+ 	"time"
+
+@@ -547,6 +548,14 @@
+ 		return nil, ErrDarajaLost
+ 	}
+ 	resp, err := shutdownHost(ctx, lc.daraja, grace)
++	if mark := os.Getenv("C31_TEST_STOP_BARRIER"); mark != "" && err == nil && resp.GetReaped() {
++		if _, seen := os.Stat(mark); os.IsNotExist(seen) {
++			if writeErr := os.WriteFile(mark, []byte(resp.GetLaunchId()), 0600); writeErr == nil {
++				resp, err = nil, connect.NewError(connect.CodeUnavailable, errors.New("fixture lost exact Shutdown reply"))
++			}
++		}
++	}
++
+ 	// A completed Shutdown must not block a subsequent launch while the
+ 	// old socket is still open. On failure, closing also forces a redial:
+ 	// the retired host receives 401 and stops its local subprocess.
+--- a/pkg/compactopsdb/postgres.go
++++ b/pkg/compactopsdb/postgres.go
+@@ -7,6 +7,7 @@
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"os"
+
+ 	"github.com/google/uuid"
+ 	"github.com/jackc/pgx/v5"
+@@ -87,6 +88,15 @@
+ }
+
+ func (s *Store) Get(ctx context.Context, id string) (compactops.Op, error) {
++	if path := os.Getenv("C31_TEST_BOOT_GET_MARK"); path != "" && os.Getenv("C31_TEST_BOOT_GET_OP") == id {
++		for _, suffix := range []string{".0", ".1", ".2"} {
++			if f, err := os.OpenFile(path+suffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
++				_ = f.Close()
++				return compactops.Op{}, errors.New("fixture boot Get failure")
++			}
++		}
++	}
++
+ 	op, err := scan(s.pool.QueryRow(ctx, selectOp+` WHERE id = $1`, id))
+ 	if errors.Is(err, pgx.ErrNoRows) {
+ 		return compactops.Op{}, compactops.ErrNotFound
+@@ -98,6 +108,22 @@
+ }
+
+ func (s *Store) Open(ctx context.Context, childID string) (compactops.Op, bool, error) {
++	if path := os.Getenv("C313_BOOT_OPEN_MARK"); path != "" && os.Getenv("C313_BOOT_OPEN_ID") == childID {
++		for _, suffix := range []string{".0", ".1", ".2"} {
++			if f, err := os.OpenFile(path+suffix, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
++				_ = f.Close()
++				return compactops.Op{}, false, errors.New("fixture boot Open failure")
++			}
++		}
++	}
++
++	if mark := os.Getenv("C31_TEST_OPEN_MARK"); mark != "" && childID == os.Getenv("C31_TEST_OPEN_CHILD") {
++		if f, err := os.OpenFile(mark, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
++			_ = f.Close()
++			return compactops.Op{}, false, errors.New("fixture scoped first Open fault")
++		}
++	}
++
+ 	return optionalRow(s.pool.QueryRow(ctx, selectOp+` WHERE child_id = $1 AND `+open, childID))
+ }
+
+@@ -141,6 +167,12 @@
+ const phaseCAS = ` WHERE id = $1 AND phase = $2 AND child_id = (SELECT child_id FROM owned_child)`
+
+ func (s *Store) Advance(ctx context.Context, id, daemonID string, from, to compactops.Phase, set compactops.Fields) (compactops.Op, error) {
++	if path := os.Getenv("C31_TEST_DONE_BLOCK"); to == compactops.PhaseDone && path != "" {
++		if _, err := os.Stat(path); err == nil {
++			return compactops.Op{}, errors.New("fixture held done after witness")
++		}
++	}
++
+ 	if set.UpdatedAt != nil {
+ 		return compactops.Op{}, compactops.ErrTimestamp
+ 	}
+@@ -195,6 +227,11 @@
+ }
+
+ func (s *Store) ForDaemon(ctx context.Context, daemonID string) ([]compactops.Op, error) {
++	if path := os.Getenv("C313_SEED_FAIL"); path != "" {
++		_ = os.WriteFile(path, nil, 0600)
++		return nil, errors.New("fixture seed failure")
++	}
++
+ 	rows, err := s.pool.Query(ctx, selectOp+` WHERE child_id IN
+  (SELECT child_id FROM `+child+` WHERE `+owned+`$1) AND `+open+` ORDER BY created_at, id`, daemonID)
+ 	if err != nil {
+--- a/cmd/rafikid/daraja_stop.go
++++ b/cmd/rafikid/daraja_stop.go
+@@ -6,6 +6,7 @@
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"time"
+
+ 	"connectrpc.com/connect"
+@@ -35,6 +36,13 @@
+ var errDarajaBindingMismatch = errors.New("cannot verify ownership of the durable Claude launch")
+
+ func (c *Controller) checkDarajaBinding(ctx context.Context, snap childstore.Snapshot) error {
++	if mark := os.Getenv("C31_TEST_BINDING_MARK"); mark != "" && snap.ChildID == os.Getenv("C31_TEST_OPEN_CHILD") {
++		if f, err := os.OpenFile(mark, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
++			_ = f.Close()
++			return errors.New("fixture scoped transient binding query fault")
++		}
++	}
++
+ 	if !c.ownsChildRow(snap) || c.pool == nil {
+ 		return errDarajaBindingMismatch
+ 	}
+--- a/pkg/darajapool/runner.go
++++ b/pkg/darajapool/runner.go
+@@ -35,7 +35,7 @@
+ // before declaring the child gone. It covers reconnects to the same daemon;
+ // restarting the daemon invalidates the in-memory credential. Without the
+ // bound an unreachable generation could leave the wrapper idle forever.
+-const darajaLostGrace = 2 * time.Minute
++const darajaLostGrace = 2 * time.Second
+
+ // darajaShutdownTimeout bounds Terminate/Kill's own Shutdown RPC call — it
+ // must not hang the caller (e.g. Controller.Kill) indefinitely if the daraja
+--- a/cmd/rafikid/compaction.go
++++ b/cmd/rafikid/compaction.go
+@@ -9,6 +9,7 @@
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
++	"os"
+ 	"strings"
+ 	"time"
+ 	"unicode/utf8"
+@@ -80,7 +81,11 @@
+ 	if c.compactHold[id] != opID {
+ 		c.compactHold[id] = opID
+ 		stamp := time.Now()
+-		c.compactRuns[id] = &compactionRun{stamp: stamp, deadline: c.now().Add(compactionWindow)}
++		window := compactionWindow
++		if os.Getenv("C313_DENY_ADOPTION") != "" {
++			window = 5 * time.Second
++		}
++		c.compactRuns[id] = &compactionRun{stamp: stamp, deadline: c.now().Add(window)}
+ 	}
+ }
+
+@@ -94,6 +99,8 @@
+ // Mark only the existing hold, not the child ID forever: an explicit later
+ // Resume or a new op has its own lifecycle. This is safe without the claim so
+ // a stop can fence a driver currently waiting on the database or reaping.
++type rollbackProbeKey struct{}
++
+ func (c *Controller) markCompactionStop(id string, killed bool) bool {
+ 	c.compactMu.Lock()
+ 	defer c.compactMu.Unlock()
+@@ -178,6 +185,13 @@
+ 	}
+ 	ctx, cancel := context.WithTimeout(c.baseCtx, 5*time.Second)
+ 	owned, err := c.compactionOwned(ctx, id)
++	if path := os.Getenv("C31_TEST_EXIT_OWNER_FAULT"); path != "" {
++		if f, e := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); e == nil {
++			_ = f.Close()
++			owned = false
++			err = errors.New("fixture deferred ownership read failure")
++		}
++	}
+ 	cancel()
+ 	if err == nil {
+ 		if owned {
+@@ -693,6 +707,24 @@
+ 			}
+ 			if attemptCtx.Err() != nil {
+ 				return // Close interrupted the attempt and will take the claim.
++			}
++			if path := os.Getenv("C314_ROLLBACK_PROBE"); path != "" && stopErr == nil && op.Phase == compactops.PhaseDone {
++				if _, seen := os.Stat(path); os.IsNotExist(seen) {
++					abandoned := c.abandonClaudeCut(ctx, op, run.claude)
++					err := c.finishKilledClaudeCut(context.WithValue(ctx, rollbackProbeKey{}, true), id, stopErr, requireProof)
++					if e := os.WriteFile(path+".tmp", []byte(fmt.Sprintf("abandoned=%t err=%v", abandoned, err)), 0600); e != nil {
++						panic(e)
++					}
++					if e := os.Rename(path+".tmp", path); e != nil {
++						panic(e)
++					}
++					for ctx.Err() == nil {
++						if _, e := os.Stat(path + ".release"); e == nil {
++							break
++						}
++						time.Sleep(10 * time.Millisecond)
++					}
++				}
+ 			}
+ 			if err := c.finishKilledClaudeCut(ctx, id, stopErr, requireProof); err != nil || (requireProof && stopErr != nil) {
+ 				c.retryCompaction(id, opID, run)
+--- a/cmd/rafikid/compaction_claude.go
++++ b/cmd/rafikid/compaction_claude.go
+@@ -7,6 +7,7 @@
+ 	"crypto/sha256"
+ 	"errors"
+ 	"fmt"
++	"os"
+ 	"sync"
+ 	"time"
+
+@@ -493,7 +494,7 @@
+ 		// current runner's stop, but there is no cut left to roll back.
+ 		return nil
+ 	}
+-	if ok && snap.Labels[claudeCutOpLabel] == op.ID &&
++	if bypass, _ := ctx.Value(rollbackProbeKey{}).(bool); !bypass && ok && snap.Labels[claudeCutOpLabel] == op.ID &&
+ 		(op.Phase == compactops.PhaseRelaunching || op.Phase == compactops.PhaseDelivering || op.Phase == compactops.PhaseDone) {
+ 		if cr != nil && cr.cut != nil {
+ 			c.sealPendingCaptureCut(cr.cut)
+@@ -521,6 +522,9 @@
+ 				return errors.New("cannot verify the witnessed Claude session")
+ 			}
+ 			if op.Phase != compactops.PhaseDone {
++				if path := os.Getenv("C31_TEST_DONE_BLOCK"); path != "" {
++					_ = os.Remove(path)
++				}
+ 				op, err = c.compactions.Advance(cleanup, op.ID, c.daemonID, op.Phase, compactops.PhaseDone, compactops.Fields{BoundaryNodeID: &w.Boundary})
+ 				if err != nil {
+ 					return err
+@@ -633,6 +637,13 @@
+ 		}
+ 	}
+ 	witness, found, err := c.readClaudeCutWitness(ctx, op, spec)
++	if path := os.Getenv("C313_WITNESS_BLOCK"); found && path != "" {
++		if _, e := os.Stat(path); e == nil {
++			_ = os.WriteFile(path+".seen", nil, 0600)
++			found = false
++		}
++	}
++
+ 	if err != nil {
+ 		c.retryCompaction(id, op.ID, run)
+ 		return
+@@ -661,6 +672,13 @@
+ 		if err != nil {
+ 			c.retryCompaction(id, op.ID, run)
+ 			return
++		}
++		if path := os.Getenv("C31_TEST_REFUSE_WITNESS_RESUME"); path != "" {
++			if ch, _ := c.cm.Get(id); ch != nil {
++				if err := c.stopClaudeExactClaimed(ctx, snap, ch); err != nil {
++					panic(err)
++				}
++			}
+ 		}
+ 		var resumeErr error
+ 		ch, live := c.cm.Get(id)
+@@ -682,6 +700,17 @@
+ 				c.publishRelaunchWarnings(id, []string{"Claude cut committed but relaunch failed; use Resume: " + err.Error()})
+ 				return
+ 			}
++			if path := os.Getenv("C314_DONE_PROOF"); path != "" {
++				if e := os.WriteFile(path, nil, 0600); e != nil {
++					panic(e)
++				}
++				for ctx.Err() == nil {
++					if _, e := os.Stat(path + ".release"); e == nil {
++						break
++					}
++					time.Sleep(10 * time.Millisecond)
++				}
++			}
+ 			if !c.drivingClaudeCompaction(id, run) || ctx.Err() != nil {
+ 				return
+ 			}
+@@ -706,7 +735,12 @@
+ 				return
+ 			}
+ 			resumed := context.WithValue(ctx, exactClaudePredecessorKey{}, bindingOf(snap))
+-			_, resumeErr = c.resumeClaimed(resumed, id, "", false)
++			if path := os.Getenv("C31_TEST_REFUSE_WITNESS_RESUME"); path != "" {
++				_ = os.WriteFile(path, nil, 0600)
++				resumeErr = errors.New("fixture post-witness launch refusal")
++			} else {
++				_, resumeErr = c.resumeClaimed(resumed, id, "", false)
++			}
+ 		} else {
+ 			if cr.cut != nil && !c.finishDurableCaptureCut(cr.cut, witness) {
+ 				c.retryCompaction(id, op.ID, run)
+@@ -715,6 +749,17 @@
+ 			if err := c.consumeClaudeHandover(ctx, op, snap, false); err != nil {
+ 				c.retryCompaction(id, op.ID, run)
+ 				return
++			}
++		}
++		if path := os.Getenv("C314_CONSUMED_KILL"); path != "" {
++			if e := os.WriteFile(path, nil, 0600); e != nil {
++				panic(e)
++			}
++			for ctx.Err() == nil {
++				if killed, _ := c.compactionStop(run); killed {
++					break
++				}
++				time.Sleep(10 * time.Millisecond)
+ 			}
+ 		}
+ 		if resumeErr != nil && c.drivingClaudeCompaction(id, run) {
+@@ -790,6 +835,12 @@
+ // Lock the child first, but clear the labels only if the same statement
+ // consumed the exact reserved row. A zero-row update must not unseal boot.
+ func (c *Controller) consumeClaudeHandover(ctx context.Context, op compactops.Op, snap childstore.Snapshot, stoppedExactly bool) error {
++	if path := os.Getenv("C313_CONSUME_BLOCK"); path != "" {
++		if _, err := os.Stat(path); err == nil {
++			return errors.New("fixture held consumption")
++		}
++	}
++
+ 	b := bindingOf(snap)
+ 	tag, err := c.pool.Exec(ctx, `WITH current_child AS MATERIALIZED (
+  SELECT child_id FROM conversations.child
+@@ -915,6 +966,34 @@
+ 	c.compactMu.Unlock()
+ 	ctx, cancel := context.WithTimeout(c.baseCtx, claudeAdoptionAttempt)
+ 	defer cancel()
++	path := os.Getenv("C31_TEST_ADOPTION")
++	var mask bool
++	if deny := os.Getenv("C313_DENY_ADOPTION"); deny != "" {
++		_ = os.WriteFile(deny, nil, 0600)
++		return false, nil
++	}
++	if path != "" {
++		if f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
++			_ = f.Close()
++			mask = true
++			for ctx.Err() == nil {
++				if _, err := os.Stat(path + ".release"); err == nil {
++					break
++				}
++				time.Sleep(10 * time.Millisecond)
++			}
++		}
++	}
++	if late := os.Getenv("C313_LATE_ADOPT"); late != "" {
++		path = late
++		if f, err := os.OpenFile(late, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600); err == nil {
++			_ = f.Close()
++			mask = true
++			time.Sleep(2600 * time.Millisecond)
++		} else {
++			time.Sleep(2700 * time.Millisecond)
++		}
++	}
+ 	// Lock the child first, in the same order as the phase CAS.
+ 	tag, err := c.pool.Exec(ctx, `WITH current_child AS MATERIALIZED (
+  SELECT child_id FROM conversations.child WHERE child_id=$1 AND daemon_id=$2 AND closed_at IS NULL
+@@ -932,6 +1011,10 @@
+ 	if tag.RowsAffected() != 1 {
+ 		return false, nil
+ 	}
++	if mask {
++		_ = os.WriteFile(path+".lost", nil, 0600)
++		return false, errors.New("fixture masked committed adoption")
++	}
+ 	c.compactMu.Lock()
+ 	defer c.compactMu.Unlock()
+ 	current, _ = c.cm.Get(op.ChildID)
+@@ -940,6 +1023,9 @@
+ 	}
+ 	_ = c.st.Update(op.ChildID, func(s *childstore.Session) { s.SessionID = session })
+ 	if c.bindCaptureReplacement(cut, session) {
++		if path != "" {
++			_ = os.WriteFile(path+".bound", nil, 0600)
++		}
+ 		c.scheduleCompaction(op.ChildID, op.ID, 0)
+ 		return true, nil
+ 	}

@@ -1,0 +1,2 @@
+# A unified diff prefixes context lines with a space, including tab-indented Go.
+claude-compaction.patch whitespace=-space-before-tab

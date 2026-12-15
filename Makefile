@@ -392,6 +392,11 @@ test-sdk-python: ## Run the Python SDK unit gate by itself.
 check-sdk-python-cache: ## Verify the Python SDK gate end to end with a scratch venv cache (needs uv and system Python).
 	GO="$(GO)" bash test/integration/check-python-sdk-venv-cache.sh
 
+.PHONY: test-claude-compaction-faults
+test-claude-compaction-faults: ## Run managed Claude compaction with the fault overlay and private test DSN.
+	@set -a; [ -f .env ] && . ./.env; set +a; \
+	GO="$(GO)" python3 test/integration/faultoverlay/run.py
+
 .PHONY: test-nodb
 test-nodb: ## Run only the DSN-free tests (explicitly skips DB-backed ones).
 	RAFIKI_TEST_DSN= go test -race ./...

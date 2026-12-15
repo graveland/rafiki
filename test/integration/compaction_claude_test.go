@@ -645,7 +645,7 @@ func managedRetiringExitOnLaunchRefusal(t *testing.T, mode string) {
 	box, err := secretbox.New(bytes)
 	ck.NoError(err)
 	ownerFault := ""
-	if mode == "live-token" && os.Getenv("RAFIKI_C31_LAUNCH_TEST") == "1" {
+	if mode == "live-token" && claudeCompactionFaultsEnabled() {
 		ownerFault = filepath.Join(t.TempDir(), "ownership-read")
 	}
 	f := newManagedCutFixture(t, ctx, up, "RAFIKI_VAULT_ADDR="+vaultStub.URL, "RAFIKI_VAULT_JWT_KEY="+seed, "RAFIKI_VAULT_ROLE=fixture", "RAFIKI_SECRETS_KEY="+key, "C31_TEST_EXIT_OWNER_FAULT="+ownerFault)
@@ -841,19 +841,26 @@ func TestCompactionClaudeManagedAdoptsEarlyInit(t *testing.T) {
 	f.awaitPhase(id, "done")
 }
 
+// The test-only overlay flips this marker when its other hunks apply.
+const claudeCompactionFaultOverlay = false
+
+func claudeCompactionFaultsEnabled() bool {
+	return claudeCompactionFaultOverlay && os.Getenv("RAFIKI_C31_LAUNCH_TEST") == "1"
+}
+
 // This optional fault run delays the daemon's return from a successful real
 // managed Launch RPC. The overlay creates the named marker after the executor
 // has accepted the launch and waits for cancellation rather than returning
 // the reply to the phase driver. The ordinary candidate suite uses no hook.
 func requireCutFaults(t *testing.T) {
 	t.Helper()
-	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+	if !claudeCompactionFaultsEnabled() {
 		t.Skip("requires the Claude compaction fault overlay")
 	}
 }
 
 func TestCompactionClaudeFaultKillCrossesLaunch(t *testing.T) {
-	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+	if !claudeCompactionFaultsEnabled() {
 		t.Skip("requires the managed Launch return barrier overlay")
 	}
 	ck := assert.NewAborting(t)
@@ -888,7 +895,7 @@ func TestCompactionClaudeFaultKillCrossesLaunch(t *testing.T) {
 }
 
 func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
-	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+	if !claudeCompactionFaultsEnabled() {
 		t.Skip("requires the managed Launch return barrier overlay")
 	}
 	ck := assert.NewAborting(t)
@@ -947,7 +954,7 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 }
 
 func TestCompactionClaudeFaultLostStopReply(t *testing.T) {
-	if os.Getenv("RAFIKI_C31_LAUNCH_TEST") != "1" {
+	if !claudeCompactionFaultsEnabled() {
 		t.Skip("requires the exact Shutdown return fault overlay")
 	}
 	ck := assert.NewAborting(t)
