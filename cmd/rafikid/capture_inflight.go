@@ -22,7 +22,7 @@ type captureCut struct {
 }
 
 type captureFlight struct {
-	compactCalls    map[compactCallKey]compactCallState
+	compactCalls    map[compactCallKey]bool // value: at least one matching Task request
 	compactOverflow bool
 	generation      uint64
 	count           int

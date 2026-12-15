@@ -13,18 +13,12 @@ import (
 
 var (
 	errCompactTask    = errors.New("compact acts on the main conversation; a Task subagent cannot call it")
-	errCompactWitness = errors.New("compact: cannot establish a unique unused tool request in the current Claude session")
+	errCompactWitness = errors.New("compact: no unused matching tool request in the current Claude session")
 )
 
 type compactCallKey struct {
 	session string
 	args    [32]byte
-}
-
-type compactCallState struct {
-	subagent  bool
-	ambiguous bool
-	used      bool
 }
 
 // Before each permit's Done, retain exact tool requests from the committed
@@ -41,18 +35,17 @@ func (f *captureFlights) recordCompactCalls(r server.CaptureReport) {
 		return
 	}
 	if s.compactCalls == nil {
-		s.compactCalls = make(map[compactCallKey]compactCallState)
+		s.compactCalls = make(map[compactCallKey]bool)
 	}
 	for _, args := range r.CompactCalls {
 		k := compactCallKey{session: r.ClaudeSession, args: args}
-		if call, exists := s.compactCalls[k]; exists {
-			call.ambiguous = true
-			s.compactCalls[k] = call
+		if hasTask, exists := s.compactCalls[k]; exists {
+			s.compactCalls[k] = hasTask || r.CompactSubagent
 		} else if len(s.compactCalls) >= 64 {
 			s.compactOverflow = true
 			break
 		} else {
-			s.compactCalls[k] = compactCallState{subagent: r.CompactSubagent}
+			s.compactCalls[k] = r.CompactSubagent
 		}
 	}
 	f.save(r.Session, s)
@@ -63,15 +56,15 @@ func (f *captureFlights) consumeCompactCall(cut *captureCut, args [32]byte) erro
 	defer f.mu.Unlock()
 	s := f.flight(cut.child)
 	k := compactCallKey{session: cut.retired, args: args}
-	call, ok := s.compactCalls[k]
-	if args == ([32]byte{}) || s.closing != cut || s.count != 0 || s.compactOverflow || !ok || call.used || call.ambiguous {
+	hasTask, ok := s.compactCalls[k]
+	if args == ([32]byte{}) || s.closing != cut || s.count != 0 || s.compactOverflow || !ok {
 		return errCompactWitness
 	}
-	call.used = true
-	s.compactCalls[k] = call
-	if call.subagent {
+	if hasTask {
 		return errCompactTask
 	}
+	// A key represents all pending matching requests, not just the latest.
+	delete(s.compactCalls, k)
 	return nil
 }
 
