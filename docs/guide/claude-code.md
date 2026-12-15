@@ -145,6 +145,14 @@ on either stdout or stderr, or gathered project facts exceeding the render
 limits (for example, more than 1,024 remotes). The hook adds only the
 rendered text to the prompt, not Git output or CLI diagnostics.
 
+## Proxy startup after a restart
+
+The Rafiki proxy returns `503 capture recovery is not ready` to every
+`/v1/messages` caller until the daemon finishes its boot child inventory walk.
+If the inventory read keeps failing, the proxy continues to refuse those
+requests while the daemon retries. Claude Code retries 5xx responses, so a
+normal restart may briefly delay a turn.
+
 ## Agent-written compaction
 
 A Daraja-hosted Claude child with an established capture session can call

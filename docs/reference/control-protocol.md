@@ -5311,6 +5311,11 @@ never meet; the cost is one-directional — a DELETE unbinds the sid
 immediately while the pointer lingers until Wait returns, and a Log to a
 closed session fails at debug and is skipped.
 
+From listener startup, the proxy refuses `/v1/messages` for all callers with
+HTTP `503 capture recovery is not ready` until the boot child inventory walk
+completes. If the inventory read keeps failing, this route stays unavailable
+while the daemon retries it. Claude Code retries 5xx responses.
+
 On the proxy face (the `/v1/messages` capture path, not the MCP surface above),
 a client-driven conversation's `external_ref` is the `X-Rafiki-Session` value,
 optionally suffixed `:<threadID>`. Claude Code runs several conversational
