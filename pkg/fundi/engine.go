@@ -980,7 +980,7 @@ func (e *Engine) runCompact(frame compactFrame) {
 			return
 		}
 	}
-	_, err := e.conv.ClearWithHandover(ctx, frame.Message, func(ctx context.Context, x conv.TxExec, boundaryID string) error {
+	handover, err := e.conv.ClearWithHandover(ctx, frame.Message, func(ctx context.Context, x conv.TxExec, boundaryID string) error {
 		return e.commitCompaction(ctx, x, frame.OperationID, boundaryID)
 	})
 	if errors.Is(err, compactops.ErrPhase) {
@@ -996,6 +996,9 @@ func (e *Engine) runCompact(frame compactFrame) {
 		e.conv.InstallSystemPrompt(prompt)
 	}
 	e.em.CompactBoundary(frame.OperationID, frame.HandoverBytes, frame.HandoverSource)
+	e.em.publishUserRow(handover.ConversationID, handover.Msg.Content, store.Appended{
+		ID: handover.ID, CreatedAt: handover.CreatedAt, Ordinal: handover.Ordinal, Depth: handover.Depth,
+	})
 	if e.baseCtx.Err() == nil {
 		e.compactDeadline = time.Time{}
 	}

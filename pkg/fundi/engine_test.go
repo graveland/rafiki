@@ -17,8 +17,11 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/eventconv"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -1039,7 +1042,7 @@ func TestCompactCommandRunsAheadOfPendingPrompts(t *testing.T) {
 	ctx := context.Background()
 	rec := &systemRecordingSender{inner: scriptedSender(t, sampleEndTurn, sampleEndTurn)}
 	sender := &blockingSender{inner: rec, blockAt: 1, started: make(chan struct{}), release: make(chan struct{})}
-	sink := &recordingSink{}
+	sink := &rowRefSink{}
 	input, envelope := compactCommandInput(t)
 	var finalized string
 	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, sender, func(cfg *EngineConfig) {
@@ -1087,16 +1090,33 @@ func TestCompactCommandRunsAheadOfPendingPrompts(t *testing.T) {
 		slices.DeleteFunc(frameTypes(t, out.String()), func(s string) bool {
 			return s != "agent_start" && s != "agent_end" && s != "compaction_start" && s != "compaction_end"
 		}))
-	c.EqDeep([]string{"compact"}, boundaryTriggers(sink))
-	for _, ev := range sink.events {
+	c.EqDeep([]string{"compact"}, boundaryTriggers(&recordingSink{events: sink.events}))
+	var boundary int
+	var handovers int
+	want := eventconv.EventsFromNodes("", rows)
+	for i, ev := range sink.events {
+		if proto.Equal(ev.GetUserMessage(), want[1].GetUserMessage()) {
+			handovers++
+		}
+
 		c.Nil(ev.GetError())
 		if b := ev.GetCompactionBoundary(); b != nil {
+			boundary = i
 			c.Eq("cop_test", b.OperationId)
 			c.NotNil(b.HandoverBytes)
 			c.Eq(int32(6), b.GetHandoverBytes())
 			c.Eq("text", b.HandoverSource)
 		}
 	}
+	c.Eq(1, handovers, "exactly one live hand-over for the persisted row")
+	c.True(proto.Equal(sink.events[boundary+1].GetUserMessage(), want[1].GetUserMessage()), "hand-over must immediately follow the boundary")
+	c.True(proto.Equal(sink.events[boundary+1].Ts, want[1].Ts), "hand-over must carry the committed timestamp")
+	pending := slices.IndexFunc(sink.events, func(ev *rafikiv1.Event) bool {
+		return proto.Equal(ev.GetUserMessage(), want[2].GetUserMessage())
+	})
+	c.True(pending > boundary+1, "pending input follows the hand-over")
+	c.Eq(eng.conv.ID, sink.refs[1].ConversationID)
+	c.Eq(rows[1].ID, sink.refs[1].NodeID)
 }
 
 func TestCompactCommandCommitFailures(t *testing.T) {
@@ -1142,6 +1162,7 @@ func TestCompactCommandCommitFailures(t *testing.T) {
 			c.Empty(boundaryTriggers(sink))
 			nativeErrors := 0
 			for _, ev := range sink.events {
+				c.Nil(ev.GetUserMessage(), "failed commit must not publish a hand-over")
 				if ev.GetError() != nil {
 					nativeErrors++
 				}
@@ -1501,7 +1522,8 @@ func TestCompactToolExclusiveRuntimeMixedBatchRunsNothing(t *testing.T) {
 	ctx := context.Background()
 	opts := fakeRuntimeOptions(t, t.TempDir())
 	svc, pins := &testCompactService{}, &testPinService{}
-	opts.Compact, opts.Pins = svc, pins
+	sink := &recordingSink{}
+	opts.Compact, opts.Pins, opts.NativeSink = svc, pins, sink
 	opts.FakeTurns = writeFakeTurns(t, compactToolResponse(compactToolBlock, pinToolBlock), sampleEndTurn)
 	out := &syncBuffer{}
 	eng, shutdown, err := BuildRuntime(ctx, NewFrontend(strings.NewReader(""), out, nil), opts)
@@ -1519,6 +1541,19 @@ func TestCompactToolExclusiveRuntimeMixedBatchRunsNothing(t *testing.T) {
 		c.Eq(id, result.ToolUseID)
 		c.True(result.IsError)
 		c.StrContains(result.Content[0].(msg.Text).Text, "compact")
+	}
+	var users []*rafikiv1.Event
+	for _, ev := range sink.events {
+		c.Nil(ev.GetToolExecutionStart())
+		c.Nil(ev.GetToolExecutionEnd())
+		if ev.GetUserMessage() != nil {
+			users = append(users, ev)
+		}
+	}
+	c.Len(users, 3, "live stream needs the prompt and both persisted refusals")
+	for i, row := range []*conv.Node{rows[0], rows[2], rows[3]} {
+		c.True(proto.Equal(eventconv.EventFromNode("", row).GetUserMessage(), users[i].GetUserMessage()), "user event %d differs from history", i)
+		c.True(row.CreatedAt.Equal(users[i].Ts.AsTime()), "user event %d must carry the persisted timestamp", i)
 	}
 	c.NotContains(frameTypes(t, out.String()), "agent_error")
 }

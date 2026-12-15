@@ -267,16 +267,21 @@ func (conv *Conversation) Clear(ctx context.Context) error {
 // ClearWithHandover appends a clear root and its verbatim hand-over in one
 // commit, including when the working set is empty. finalize runs inside the
 // commit, receives the actual boundary ID, and must be safe to replay. The
-// caller's transactional phase CAS is what prevents duplicate delivery.
-func (conv *Conversation) ClearWithHandover(ctx context.Context, handover string, finalize func(context.Context, convpkg.TxExec, string) error) (boundaryNodeID string, err error) {
-	return conv.appendClear(ctx, []convpkg.NewNode{clearUserNode(store.ClearBoundaryText), clearUserNode(handover)}, finalize)
+// caller's transactional phase CAS is what prevents duplicate delivery. The
+// returned node is the committed hand-over, including its identity and timestamp.
+func (conv *Conversation) ClearWithHandover(ctx context.Context, handover string, finalize func(context.Context, convpkg.TxExec, string) error) (*convpkg.Node, error) {
+	res, err := conv.appendClear(ctx, []convpkg.NewNode{clearUserNode(store.ClearBoundaryText), clearUserNode(handover)}, finalize)
+	if err != nil {
+		return nil, err
+	}
+	return res.Nodes[1], nil
 }
 
 func clearUserNode(text string) convpkg.NewNode {
 	return convpkg.NewNode{Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}}, Origin: convpkg.OriginFundi}
 }
 
-func (conv *Conversation) appendClear(ctx context.Context, nodes []convpkg.NewNode, finalize func(context.Context, convpkg.TxExec, string) error) (string, error) {
+func (conv *Conversation) appendClear(ctx context.Context, nodes []convpkg.NewNode, finalize func(context.Context, convpkg.TxExec, string) error) (convpkg.Result, error) {
 	a := convpkg.Append{Root: convtree.RootKindClear, DerivedFromHead: true, Nodes: nodes}
 	if finalize != nil {
 		a.Finalize = func(ctx context.Context, x convpkg.TxExec, res convpkg.Result) error {
@@ -285,9 +290,9 @@ func (conv *Conversation) appendClear(ctx context.Context, nodes []convpkg.NewNo
 	}
 	res, err := conv.handle().Append(ctx, a)
 	if err != nil {
-		return "", fmt.Errorf("llm: clear: %w", err)
+		return convpkg.Result{}, fmt.Errorf("llm: clear: %w", err)
 	}
 	conv.usedTokens = 0
 	conv.compactSuppressBelow = 0
-	return res.Nodes[0].ID, nil
+	return res, nil
 }

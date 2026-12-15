@@ -1322,9 +1322,9 @@ func TestClearWithHandoverIsOneCommit(t *testing.T) {
 		}
 	}
 	conv.usedTokens, conv.compactSuppressBelow = 10, 20
-	id, err := conv.ClearWithHandover(ctx, "not committed", hook(fail))
+	handover, err := conv.ClearWithHandover(ctx, "not committed", hook(fail))
 	ck.ErrorIs(err, fail)
-	ck.Eq("", id)
+	ck.Nil(handover)
 	ck.True(finalized != "")
 	ck.Eq(0, commits)
 	ck.Eq(10, conv.usedTokens)
@@ -1335,7 +1335,7 @@ func TestClearWithHandoverIsOneCommit(t *testing.T) {
 	ck.Eq(0, attempts)
 
 	const text = "\n  hand-over verbatim µ\n"
-	id, err = conv.ClearWithHandover(ctx, text, hook(nil))
+	handover, err = conv.ClearWithHandover(ctx, text, hook(nil))
 	ck.NoError(err)
 	ck.Eq(1, commits)
 	ck.Eq(0, conv.usedTokens)
@@ -1343,9 +1343,9 @@ func TestClearWithHandoverIsOneCommit(t *testing.T) {
 	rows := workingRows(t, conv)
 	ck.Len(rows, 2)
 	ck.True(convpkg.IsClearBoundary(rows[0]))
-	ck.Eq(finalized, id)
-	ck.Eq(id, rows[0].ID)
-	ck.Eq(id, rows[1].ParentID)
+	ck.Eq(finalized, rows[0].ID)
+	ck.Eq(finalized, handover.ParentID)
+	ck.EqDeep(rows[1], handover)
 	ck.Eq(msg.User, rows[1].Msg.Role)
 	ck.Eq(convpkg.OriginFundi, rows[1].Origin)
 	ck.EqDeep([]msg.Block{msg.Text{Text: text}}, rows[1].Msg.Content)
@@ -1360,12 +1360,12 @@ func TestClearWithHandoverOnEmptyWorkingSet(t *testing.T) {
 	conv, err := memClient(t, &scriptedSender{}).Conversation(ctx, NewConversation("", "test"))
 	ck.NoError(err)
 	ck.Len(workingRows(t, conv), 0)
-	id, err := conv.ClearWithHandover(ctx, "handover", nil)
+	handover, err := conv.ClearWithHandover(ctx, "handover", nil)
 	ck.NoError(err)
 	rows := workingRows(t, conv)
 	ck.Len(rows, 2)
 	ck.True(convpkg.IsClearBoundary(rows[0]))
-	ck.Eq(id, rows[0].ID)
+	ck.Eq(rows[0].ID, handover.ParentID)
 }
 
 func TestClearWithHandoverRetryIsIdempotent(t *testing.T) {
@@ -1383,12 +1383,12 @@ func TestClearWithHandoverRetryIsIdempotent(t *testing.T) {
 		}
 		return err
 	}
-	id, err := conv.ClearWithHandover(ctx, "handover", hook)
+	handover, err := conv.ClearWithHandover(ctx, "handover", hook)
 	ck.NoError(err)
 	_, err = conv.ClearWithHandover(ctx, "handover", hook)
 	ck.ErrorIs(err, compactops.ErrPhase)
 	rows := allRows(t, conv)
 	ck.Len(rows, 2)
-	ck.Eq(id, rows[0].ID)
+	ck.Eq(rows[0].ID, handover.ParentID)
 	ck.EqDeep(rows, workingRows(t, conv))
 }

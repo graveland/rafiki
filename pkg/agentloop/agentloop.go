@@ -468,7 +468,7 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 						Content:   []msg.Block{msg.Text{Text: "compact must be the only tool call in its response; nothing in this response was run. Call it again on its own."}},
 						IsError:   true,
 					}
-					if _, err := conv.AppendUser(ctx, []msg.Block{result}); err != nil {
+					if _, err := appendUser(ctx, conv, ev, []msg.Block{result}); err != nil {
 						return &Result{Stats: stats}, fmt.Errorf("agentloop: persist exclusive tool refusal: %w", err)
 					}
 				}
