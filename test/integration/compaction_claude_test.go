@@ -336,6 +336,13 @@ func managedUnknownResume(t *testing.T, witnessed bool) {
 	release := sync.OnceFunc(func() { close(gate) })
 	defer release()
 	f := newManagedCutFixture(t, ctx, up)
+	late := filepath.Join(t.TempDir(), "suspect-pid")
+	if witnessed {
+		f.stopExecutor()
+		f.executorEnv = append(f.executorEnv, "FAKE_CLAUDE_LATER_TURN_PID="+late)
+		f.startExecutor()
+	}
+	freshIndex := 2
 	const pin = "pin survives the unknown replacement"
 	id := f.spawn(pin)
 	first := waitFakeEvent(t, f.events, "first launch", func(e fakeEvent) bool { return e.Event == "launch" })
@@ -358,11 +365,19 @@ func managedUnknownResume(t *testing.T, witnessed bool) {
 		defer unlock()
 		_, err = tx.Exec(ctx, `SELECT id FROM conversations.child_compaction WHERE id=$1 FOR UPDATE`, op)
 		ck.NoError(err)
+		ck.NoError(os.WriteFile(late, fmt.Appendf(nil, "%d", lost.Pid), 0600))
 		release()
 		cutEventually(t, ctx, "durable witnessed hand-over before done", func() bool {
 			var seen bool
 			return f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.conversation_turn t JOIN conversations.conversation k ON k.id=t.conversation_id WHERE k.external_ref=$1 AND t.status='complete' AND t.request_head_id IN (SELECT m.id FROM conversations.conversation_message m JOIN conversations.conversation_message root ON m.parent_id=root.id WHERE root.conversation_id=k.id AND root.parent_id IS NULL AND root.derived_from_id IS NOT NULL))`, id).Scan(&seen) == nil && seen
 		}, f.d.stderr)
+		up.expectRequest(t, 2)
+		ck.StrContains(up.body(2), "independent later turn by suspect S")
+		cutEventually(t, ctx, "later S turn persisted before crash", func() bool {
+			var seen bool
+			return f.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM conversations.conversation_turn t JOIN conversations.conversation_message m ON m.id=t.request_head_id JOIN conversations.conversation k ON t.conversation_id=k.id WHERE k.external_ref=$1 AND t.status='complete' AND m.content::text LIKE '%independent later turn by suspect S%')`, id).Scan(&seen) == nil && seen
+		}, f.d.stderr)
+		freshIndex++
 		f.awaitPhase(id, "delivering")
 	}
 	ck.NoError(f.d.proc.Process.Kill())
@@ -408,11 +423,11 @@ func managedUnknownResume(t *testing.T, witnessed bool) {
 	appendix, err := os.ReadFile(argvValue(fresh.Argv, "--append-system-prompt-file"))
 	ck.NoError(err)
 	ck.StrContains(string(appendix), pin)
-	up.expectRequest(t, 2)
-	ck.StrContains(up.body(2), "compaction "+op+" from text")
-	ck.StrContains(up.body(2), "carry only this hand-over")
-	ck.NotStrContains(up.body(2), "the original context")
-	ck.NotStrContains(up.body(2), "S must not replay")
+	up.expectRequest(t, freshIndex)
+	ck.StrContains(up.body(freshIndex), "compaction "+op+" from text")
+	ck.StrContains(up.body(freshIndex), "carry only this hand-over")
+	ck.NotStrContains(up.body(freshIndex), "the original context")
+	ck.NotStrContains(up.body(freshIndex), "independent later turn by suspect S")
 	f.awaitPhase(id, "done")
 	var adopted string
 	ck.NoError(f.pool.QueryRow(ctx, `SELECT session_id FROM conversations.child WHERE child_id=$1`, id).Scan(&adopted))
@@ -428,8 +443,8 @@ func managedUnknownResume(t *testing.T, witnessed bool) {
 	fenceProbe(f.token)
 	f.awaitIdle(id)
 	f.send(id, "fresh UUID still works after restart")
-	up.expectRequest(t, 3)
-	ck.StrContains(up.body(3), "fresh UUID still works after restart")
+	up.expectRequest(t, freshIndex+1)
+	ck.StrContains(up.body(freshIndex+1), "fresh UUID still works after restart")
 }
 
 func (f *managedCutFixture) committedCut(up *captureUpstream) (id string, next fakeEvent) {

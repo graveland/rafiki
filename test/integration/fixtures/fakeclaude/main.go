@@ -419,6 +419,11 @@ func (f *fixture) runTurn() {
 		})
 	}
 	record(map[string]any{"event": "turn_end", "n": n, "message_id": id, "status": status})
+	if mark := os.Getenv("FAKE_CLAUDE_LATER_TURN_PID"); mark != "" && n == 1 && status == "ok" {
+		if pid, err := os.ReadFile(mark); err == nil && string(pid) == strconv.Itoa(os.Getpid()) {
+			f.history = append(f.history, accepted{text: "independent later turn by suspect S"})
+		}
+	}
 	f.inTurn = false
 	f.mu.Unlock()
 	f.maybeStartTurn()
