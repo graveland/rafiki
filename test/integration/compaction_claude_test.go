@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-//go:build claude_compaction_candidate
 
 package integration_test
 
