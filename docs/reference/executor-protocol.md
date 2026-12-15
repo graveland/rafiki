@@ -266,11 +266,11 @@ GET /executor/connect HTTP/1.1
 Upgrade: rafiki-executor
 Connection: Upgrade
 Authorization: Bearer <credential>
-Rafiki-Protocol: 7
+Rafiki-Protocol: 8
         ↓
 HTTP/1.1 101 Switching Protocols
 Rafiki-Executor-Id: …
-Rafiki-Protocol: 7
+Rafiki-Protocol: 8
         ↓
 HTTP/2, roles inverted
 ```
@@ -330,13 +330,13 @@ side effect of the exchange (a spent token, a rotated credential) has happened
 or needs undoing, and the socket closes after the response.
 
 **The epoch gate runs before `authorize`.** The dialing side sets
-`Rafiki-Protocol: 7` on the Upgrade request (`upgradeconn.Dial` sets it and
+`Rafiki-Protocol: 8` on the Upgrade request (`upgradeconn.Dial` sets it and
 callers cannot override it), and `upgradeconn.Handler` refuses a missing or
 different value with a **plain 400** whose body names both epochs, BEFORE any
 credential is touched. That ordering is what stops a stale peer from spending
 a one-shot `Enroll` token or ticket on an exchange the far side cannot finish;
 the 400 is terminal by the 400/401/403 rule below, so a mismatched executor
-fails at once rather than retrying forever. The 101 carries `Rafiki-Protocol: 7`,
+fails at once rather than retrying forever. The 101 carries `Rafiki-Protocol: 8`,
 and the dialer reports a 101 without it (an old peer) or with another value
 as a 400 `Refused`, terminal the same way. See `control-protocol.md` "The
 protocol epoch" for the full rule.
@@ -410,8 +410,9 @@ it must never be the store's own text for the same DSN reason.
 
 All RPCs documented below belong to the `rafiki.executor.v1.ExecutorService`
 service.
-`rafiki.admin.v1.AdminService` adds four more (`Launch`, `Reap`, `ReapLaunch`, `Status`) on
-the same connection — see [AdminService: Launch, Reap and Status](#adminservice-launch-reap-and-status).
+`rafiki.admin.v1.AdminService` adds five more (`Launch`, `Reap`, `ReapLaunch`,
+`Status`, `QueryLaunch`) on the same connection. See
+[AdminService: Launch, Reap, Status and QueryLaunch](#adminservice-launch-reap-status-and-querylaunch).
 
 ### Describe
 
@@ -1439,13 +1440,13 @@ Every call sweeps regular `*.bundle`/`*.bundle.lock` files and `.verify-*`
 directories older than one hour; other names are left alone, so a caller's own
 bookkeeping survives.
 
-## AdminService: Launch, Reap and Status
+## AdminService: Launch, Reap, Status and QueryLaunch
 
 `rafiki.admin.v1.AdminService` is the machine-admin surface: starting and
-ending daraja hosts. It is deliberately NOT part of `ExecutorService` — the
-executor is a data path for one child's filesystem and shell tools, with its
-own lifecycle hazards, while a daraja outlives both the turn and the
-connection that asked for it. The two services share the executor's process
+ending daraja hosts and checking their status and exact launch proof. It is
+deliberately NOT part of `ExecutorService`. The executor is a data path for
+one child's filesystem and shell tools, with its own lifecycle hazards, while
+a daraja outlives both the turn and the connection that asked for it. The two services share the executor's process
 and its reverse-dialled connection and nothing else: AdminService mounts on
 the SAME mux as ExecutorService, so one connection reaches both. Like the
 capability it serves it is opt-in — an executor started without `--launch`
@@ -1455,7 +1456,7 @@ session-executor surfaces, which host nothing by construction.
 ### Launch
 
 ```
-Launch(childId, cwd, spec: rafiki.daraja.v1.ChildSpec, dialAddr, ticket string)
+Launch(child_id, cwd, spec: rafiki.daraja.v1.ChildSpec, dial_addr, ticket, launch_id)
   → { pid, pgid }
 ```
 
@@ -1464,26 +1465,31 @@ hosting one child. `spec` is typed rather than raw argv because the executor
 and daraja would otherwise each need an argv builder on opposite sides of an
 RPC; both call `pkg/claudeargv` instead.
 
-`dialAddr` is a host:port or Unix socket path that daraja dials back to the
+`dial_addr` is a host:port or Unix socket path that daraja dials back to the
 rafikid that asked for it — the reverse-dial pattern replaces the 1b-i direct
 connect where the caller dialled a socket path returned by the response.
 
-**The executor does NOT simply trust `dialAddr`.** It is the daemon's own
+**The executor does NOT simply trust `dial_addr`.** It is the daemon's own
 guess at an address reachable from the executor's machine, derived from
 whatever the daemon binds its control listener on (`RAFIKI_CONTROL_LISTEN`)
 — a BIND address, not necessarily a reachable one. Behind a reverse proxy, a
 k8s Service, or anywhere the daemon's public address differs from its bind
 spec, that guess is wrong (a daemon bound on bare `:8036` sends `:8036` as
-`dialAddr`, which resolves on the EXECUTOR's own machine, not the daemon's).
+`dial_addr`, which resolves on the EXECUTOR's own machine, not the daemon's).
 The executor is, at the moment it handles a `Launch`, already connected to
 the daemon via its own `--connect`/`--connect-socket` — an address proven
 reachable, needing no new configuration — so it tells the daraja it spawns
 to dial THAT instead (`AdminOptions.ConnectAddr`/`ConnectSocket`), falling
-back to `dialAddr` only for an executor built before this existed.
+back to `dial_addr` only for an executor built before this existed.
 
 `ticket` is a one-shot credential delivered via environment variable
 (`RAFIKI_DARAJA_TICKET`, never argv — `ps` visibility is why). It is replaced
 by a durable credential on first successful connection.
+
+`launch_id` (`string`, field 6) is the UUID the daemon preallocates for a
+managed Claude launch. Together with `child_id` it keys exact stop proof. An
+absent or invalid key does not prevent Launch but cannot yield proof; other
+child kinds do not use this field for evidence.
 
 `ChildSpec.ClaudeParams` also carries Phase 2's passthrough-billing fields —
 `proxy_url`, `proxy_token`, `passthrough_auth`, `auto_compact_window`,
@@ -1577,12 +1583,10 @@ only signals the matching launch, so even a delayed cleanup cannot reap a
 replacement using the same child ID. The daemon revokes only that launch's
 relay authorization and leaves the exited child row and inbox intact.
 If a launch reply was lost, this same conditional request is safe. A missed
-or still-in-flight launch, an older executor without `ReapLaunch`, or a lost
-executor connection may leave termination unconfirmed. The daemon warns and
-never falls back to an unconditional reap as part of cleanup. A later
-explicit retry still uses the existing stale-host recovery path. This is an
-additive executor-admin RPC; ordinary launches and the existing RPCs keep
-their wire contract on both executor versions.
+or still-in-flight launch or a lost executor connection may leave termination
+unconfirmed. The daemon warns and never falls back to an unconditional reap
+as part of cleanup. A later explicit retry still uses the existing stale-host
+recovery path. `ReapLaunch` is cleanup, not proof for `QueryLaunch`.
 
 
 ### Status
@@ -1619,6 +1623,28 @@ purpose: the executor stamps `running=false` only after its stderr relay has
 drained the pipe (bounded — the daraja's claude can inherit the write end and
 hold EOF off), so the first exited answer already carries the daraja's last
 lines.
+
+### QueryLaunch
+
+```
+QueryLaunch(child_id, launch_id) → { child_id, launch_id, outcome: LaunchOutcome }
+```
+
+Private, unary, read-only Admin RPC for one exact managed Claude launch. It
+accepts only the two string IDs and echoes them back. It reads the executor
+supervisor's in-memory evidence; it does not read files, probe or signal
+processes, or change state. The daemon queries the pinned executor and checks
+both echoed IDs.
+
+`LAUNCH_OUTCOME_UNKNOWN` (0) is the default, including for an invalid or
+unrecorded key. `LAUNCH_OUTCOME_REAPED` (1) requires recorded terminal proof
+for that exact key, and is never returned while a Host slot still holds it.
+The supervisor records proof from the exact Host's private proof pipe after
+waiting for the Host, or from startup recovery confirming that the recorded
+direct Claude process is no longer live. `Status`, relay `Exited`,
+`ReapLaunch`, and the presence or absence of a record file are not proof.
+The in-memory answer is lost on supervisor restart; if the record was
+already deleted, a later startup sweep cannot reconstruct it.
 
 ### The `socket` field is retired
 
@@ -2344,4 +2370,6 @@ cancelling Relay before waiting for stream cleanup so even a quiet Relay
 cannot delay socket closure. A naturally finished script instead delivers
 its final Relay events and ends the stream.
 A peer that fails to close the socket cannot hold the host past the 5-second
-tail deadline. A lost response is not proof of shutdown.
+tail deadline. A reaped ACK alone is not enough for a guarded relaunch: it
+precedes Host slot retirement. The daemon requires an exact `QueryLaunch`
+`REAPED` after retirement, whether or not it received the ACK.

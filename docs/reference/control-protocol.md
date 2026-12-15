@@ -209,17 +209,20 @@ the credential, and it reverse-proxies the daemon's whole proxy face.
 ### The protocol epoch
 
 The wire carries a version so a stale peer fails loudly instead of silently
-exchanging incompatible fields. `protocol.Epoch` is **7**, and a peer that
+exchanging incompatible fields. `protocol.Epoch` is **8**, and a peer that
 sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
 bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
 Epoch 8 adds private `AdminService.QueryLaunch(child_id, launch_id)`, the
 launch ID on `AdminService.Launch`, and exact `launch_id`/`reaped` evidence on
 Daraja `Shutdown`. Upgrade the daemon, executors, Daraja and clients/SDKs
 as a matched set. Drain unfinished Claude compactions before downgrading.
-There is no new public Control RPC. A successful ordinary stop does not itself
-authorize a relaunch: only the matching Host's reaped ACK or the executor's
-exact volatile `REAPED` result qualifies. Missing, mismatched, or unavailable
-evidence is `UNKNOWN`; ordinary manual Resume uses a fresh launch ID.
+There is no new public Control RPC. A guarded hosted Claude relaunch requires
+an exact `QueryLaunch` reply of `REAPED` from the pinned executor for the
+current `(child_id, launch_id)`, after that launch's Host slot retires. A
+matching reaped `Shutdown` ACK precedes slot retirement and is not sufficient
+on its own. Missing, mismatched, or unavailable evidence is treated as
+`UNKNOWN`; ordinary manual Resume uses a fresh launch ID and does not require
+this proof.
 
 Epoch 7 removes the separate peer-message RPC and its request and response
 messages, and adds
@@ -231,18 +234,18 @@ the child unlimited) is not on the wire, so a new daemon cannot tell it from
 "leave the cap alone". Refusing a stale peer is the only safe answer, and a
 same-epoch peer always sends its intent.
 
-**Connect (control plane).** Every client request carries `Rafiki-Protocol: 7`:
+**Connect (control plane).** Every client request carries `Rafiki-Protocol: 8`:
 the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
 unconditionally, token or not, and `rafiki-py` sets it in its own transport.
 The daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`,
 applied at the OUTERMOST layer of BOTH mounts (before authentication, so the
 authentication-exempt `Login` service is gated too — the `Login` route carries
 no interceptors but still speaks the current wire). The gate sets
-`Rafiki-Protocol: 7` on the response unconditionally (refusals included, so a
+`Rafiki-Protocol: 8` on the response unconditionally (refusals included, so a
 client can always read the daemon's epoch) and passes a request through only
 when its header is exactly the daemon's epoch. A missing or different value is
 a Connect error: code `failed_precondition` (HTTP 400), `ErrorInfo` reason
-`protocol_mismatch`, message "this daemon speaks rafiki protocol 7; upgrade
+`protocol_mismatch`, message "this daemon speaks rafiki protocol 8; upgrade
 your rafiki client (peer sent none)". A stream is refused with the SAME code,
 message and reason, but in the form the caller's protocol expects: a Connect
 streaming request (`Content-Type: application/connect+`) gets the enveloped
@@ -250,7 +253,7 @@ HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
 `failed_precondition` and the message instead of a bare `internal: HTTP status
 400 Bad Request` (its streaming client ignores the body of a non-200 response);
 a unary request keeps the HTTP-400 JSON form. Every refusal, stream or unary,
-still carries `Rafiki-Protocol: 7`.
+still carries `Rafiki-Protocol: 8`.
 
 **Executor provider relay capability.** `Rafiki-Provider-Relay: 1` is optional
 Connect metadata on the executor’s existing `Describe` response and a marker
@@ -264,7 +267,7 @@ or prompts. Upgrade both ends when using `via_executor` providers. See
 Python SDK both check the response's `Rafiki-Protocol`: a response without it
 (an old daemon) or with another value fails with a **terminal**
 `failed_precondition` (reason `protocol_mismatch`): "daemon speaks rafiki
-protocol N; this client speaks 7, upgrade the daemon". It is never surfaced as
+protocol N; this client speaks 8, upgrade the daemon". It is never surfaced as
 `unavailable`, which would read as "is rafikid running?" and make an
 Unavailable-retrying caller (the cockpit's stream loop included) retry an old
 daemon forever. The daemon's own `protocol_mismatch` refusal is never masked —
@@ -273,7 +276,7 @@ the client surfaces that more specific message as-is.
 **Executor and daraja upgrade links.** The dialing side sets the header on the
 HTTP Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a
 mismatch with a **plain 400** and a body naming both epochs ("rafiki protocol
-mismatch: this side speaks 7, peer sent none"). It runs BEFORE `authorize`:
+mismatch: this side speaks 8, peer sent none"). It runs BEFORE `authorize`:
 pure, no side effects, and a plain status that never hijacks, so a peer never
 spends a one-shot ticket or enroll token on an exchange the far side cannot
 finish. The 400 is terminal for the client (the existing 400/401/403-terminal
@@ -3781,10 +3784,10 @@ reports no `maintenance` status.
 It stops and relaunches under one lifecycle claim. The replacement uses
 `--resume` with the live session ID, else the recorded one; a child with
 neither is refused. Local Claude must be reaped by its owning daemon. Hosted
-Claude must have exact stop proof for the current launch on the pinned
-executor, and the old executor slot must retire before replacement. Wrapper
-exit and a remembered process group are not proof. An `UNKNOWN` stop leaves
-the prior model unchanged and starts no replacement. Inspect the pinned
+Claude requires `QueryLaunch` to return `REAPED` for the current launch on the
+pinned executor after the Host slot retires. A reaped `Shutdown` ACK alone,
+wrapper exit, and a remembered process group are not proof. An `UNKNOWN`
+stop leaves the prior model unchanged and starts no replacement. Inspect the pinned
 executor, stop any surviving process, then use ordinary `Resume` to establish
 a fresh launch ID if the prior launch cannot be proved dead. Ordinary `Kill`
 still attempts to stop the tracked Host and reports an error if it cannot
