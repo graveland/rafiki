@@ -769,10 +769,13 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	f.send(id, "retiring history")
 	up.expectRequest(t, 0)
 	f.awaitIdle(id)
+	ordinary := f.spawn("ordinary child must recover alongside the cut")
+	siblingLaunch := waitFakeEvent(t, f.events, "ordinary managed sibling", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	f.awaitIdle(ordinary)
 	f.compact(first.Pid, "handover after lost launch reply")
 	var exact []byte
 	cutEventually(t, ctx, "successful managed launch reply held", func() bool { var err error; exact, err = os.ReadFile(mark); return err == nil }, f.d.stderr)
-	candidate := waitFakeEvent(t, f.events, "candidate process launched before reply", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
+	candidate := waitFakeEvent(t, f.events, "candidate process launched before reply", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != siblingLaunch.Pid })
 	record := (launchevidence.Key{ChildID: id, LaunchID: string(exact)}).Path(filepath.Join(f.home, "data", "rafiki", "claude-launches"))
 	cutEventually(t, ctx, "exact executor-side launch record", func() bool { e, err := launchevidence.Read(record); return err == nil && e.PID == candidate.Pid }, f.d.stderr)
 	ck.NoError(f.d.proc.Process.Kill())
@@ -781,10 +784,17 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	f.stopExecutor()
 	// The executor's startup sweep must verify the surviving exact receipt.
 	// No synthetic result is returned by the overlay and no label is changed.
-	f.d = restartDaemon(t, f.d, f.daemonID, "C31_TEST_LAUNCH_BARRIER=")
+	bootFault := filepath.Join(t.TempDir(), "open-fault")
+	f.d = restartDaemon(t, f.d, f.daemonID, "C31_TEST_LAUNCH_BARRIER=", "C31_TEST_OPEN_CHILD="+id, "C31_TEST_OPEN_MARK="+bootFault)
 	f.client = f.d.control(t)
 	f.startExecutor()
-	fresh := waitFakeEvent(t, f.events, "new launch following the exact recovery stop", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid && e.Pid != candidate.Pid })
+	fresh := waitFakeEvent(t, f.events, "new launch following the exact recovery stop", func(e fakeEvent) bool {
+		if e.Event != "launch" || e.Pid == first.Pid || e.Pid == candidate.Pid || e.Pid == siblingLaunch.Pid {
+			return false
+		}
+		appendix, err := os.ReadFile(argvValue(e.Argv, "--append-system-prompt-file"))
+		return err == nil && strings.Contains(string(appendix), "same pins across lost launch")
+	})
 	ck.False(slices.Contains(fresh.Argv, "--resume"))
 	appendix, err := os.ReadFile(argvValue(fresh.Argv, "--append-system-prompt-file"))
 	ck.NoError(err)
@@ -792,6 +802,12 @@ func TestCompactionClaudeFaultLostLaunchReply(t *testing.T) {
 	up.expectRequest(t, 1)
 	ck.StrContains(up.body(1), "handover after lost launch reply")
 	f.awaitPhase(id, "done")
+	_, err = os.Stat(bootFault)
+	ck.NoError(err, "the affected child's first boot Open must fail")
+	f.awaitIdle(ordinary)
+	f.send(ordinary, "ordinary sibling survives the scoped boot fault")
+	up.expectRequest(t, 2)
+	ck.StrContains(up.body(2), "ordinary sibling survives the scoped boot fault")
 }
 
 func TestCompactionClaudeFaultLostStopReply(t *testing.T) {
