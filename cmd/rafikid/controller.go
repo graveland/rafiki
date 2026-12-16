@@ -3074,6 +3074,9 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 			initLabels["rafiki/daraja-pgid"] = strconv.Itoa(int(wl.pgid))
 		}
 	}
+	// Read before the map is handed to the store: the session keeps initLabels
+	// itself, and a child's first frames write labels into it concurrently.
+	attemptedRemoteLaunch := initLabels[darajaNoticeLaunchLabel] != ""
 
 	var project *childstore.WorkspaceProjectContext
 	if req.Kind == protocol.KindFundi {
@@ -3179,7 +3182,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		if carryErr != nil && !errors.Is(carryErr, schedules.ErrMoveUncertain) {
 			// An attempted remote launch keeps its inspectable intent, as in
 			// abortSpawn. An ordinary rejected launch must not leave a live row.
-			if initLabels[darajaNoticeLaunchLabel] == "" {
+			if !attemptedRemoteLaunch {
 				if err := c.tombstoneChild(childID); err != nil {
 					carryErr = errors.Join(carryErr, err)
 				}
