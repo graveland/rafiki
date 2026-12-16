@@ -611,6 +611,11 @@ message SpawnRequest {
   // Independent of fork_from; a plain fork leaves schedules with its source.
   string carry_schedules_from = 41;
 
+  // Operator-only. Adopt the named child's non-closed direct children and
+  // update the roots of their open subtrees, independently of fork_from or
+  // carry_schedules_from. The source must have the new child's owner.
+  string adopt_children_from = 42;
+
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
   // spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";

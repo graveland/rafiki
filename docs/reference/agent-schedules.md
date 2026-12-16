@@ -117,7 +117,8 @@ on this daemon (`registerSchedules`, `cmd/rafikid/schedules.go`):
 | child closed | rows tombstoned (`CloseForChild`) | tombstoned |
 
 A fork-based model switch moves open jobs to the continuation before closing
-its source. Closed jobs stay with the source. The continuation re-arms jobs
+its source. When the switch also adopts workers, the schedule and lineage
+moves commit together. Closed jobs stay with the source. The continuation re-arms jobs
 as on a manual resume: overdue recurring occurrences are skipped without
 consuming budget holds, and overdue one-shots still fire once. A plain fork
 or cockpit clone leaves jobs with its source. An in-place Claude model

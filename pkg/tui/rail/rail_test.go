@@ -920,3 +920,22 @@ func TestNamePathFallsBackToTheIDAndTerminatesACycle(t *testing.T) {
 	got := r.NamePath("c_loop_a")
 	c.True(strings.Contains(got, "a") && strings.Contains(got, "b"), "a cycle terminates with both names, got %q", got)
 }
+
+func TestApplySpawnAdoptionRegroupsWorker(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	r.Apply(spawned("source", "", "source", 0))
+	r.Apply(spawned("worker", "source", "worker", 0))
+	r.Apply(spawned("grandchild", "worker", "grandchild", 0))
+	r.Apply(exited("worker", 0, 1))
+	event := spawned("continuation", "", "continuation", 0)
+	event.GetChildSpawned().AdoptedChildIds = []string{"worker"}
+	r.Apply(event)
+	worker, ok := r.Get("worker")
+	ck.True(ok)
+	ck.Eq("continuation", worker.ParentID)
+	ck.True(worker.Exited, "regrouping must not reset the worker's status")
+	grandchild, ok := r.Get("grandchild")
+	ck.True(ok)
+	ck.Eq("worker", grandchild.ParentID)
+}

@@ -128,7 +128,9 @@ type SpawnParams struct {
 	ParentChildID      string
 	// CarrySchedulesFrom: see SpawnRequest.carry_schedules_from; operator-only.
 	CarrySchedulesFrom string
-	ExecutorSelector   string
+	// AdoptChildrenFrom: see SpawnRequest.adopt_children_from; operator-only.
+	AdoptChildrenFrom string
+	ExecutorSelector  string
 	// Executors: see SpawnRequest.executors; child-allowed.
 	Executors []string
 	// Secrets: see SpawnRequest.secrets; child-allowed. TRI-STATE, carried as a

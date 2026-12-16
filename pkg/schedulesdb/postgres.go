@@ -137,6 +137,29 @@ func (s *Store) Move(ctx context.Context, fromChildID, toChildID string) ([]sche
 		return nil, fmt.Errorf("move schedules: begin: %w", err)
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	moved, err := MoveTx(ctx, tx, fromChildID, toChildID)
+	if err != nil || len(moved) == 0 {
+		return moved, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) || pgconn.SafeToRetry(err) {
+			return nil, fmt.Errorf("move schedules: commit: %w", err)
+		}
+		return moved, fmt.Errorf("%w: %w", schedules.ErrMoveUncertain, err)
+	}
+	return moved, nil
+}
+
+// MoveTx moves jobs within the caller's transaction. The caller must roll
+// back on any error and must not publish the rows until its commit succeeds.
+func MoveTx(ctx context.Context, tx pgx.Tx, fromChildID, toChildID string) ([]schedules.Job, error) {
+	if fromChildID == "" || toChildID == "" {
+		return nil, errors.New("schedules: move: child ids must not be empty")
+	}
+	if fromChildID == toChildID {
+		return nil, nil
+	}
 	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(key) FROM
 		(SELECT DISTINCT hashtext('schedule:' || id) AS key
 		 FROM unnest(ARRAY[$1, $2]::text[]) AS id ORDER BY key) AS keys`, fromChildID, toChildID); err != nil {
@@ -166,13 +189,6 @@ func (s *Store) Move(ctx context.Context, fromChildID, toChildID string) ([]sche
 	}
 	if open > schedules.MaxOpenPerChild {
 		return nil, schedules.ErrCapReached
-	}
-	if err := tx.Commit(ctx); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) || pgconn.SafeToRetry(err) {
-			return nil, fmt.Errorf("move schedules: commit: %w", err)
-		}
-		return moved, fmt.Errorf("%w: %w", schedules.ErrMoveUncertain, err)
 	}
 	return moved, nil
 }

@@ -39,6 +39,13 @@ def test_spawn_schedule_source_maps_to_request():
     assert "carrySchedulesFrom" not in _capture()["request"].to_dict()
 
 
+def test_spawn_adoption_source_maps_to_request():
+    request = _capture(adopt_children_from="c_source")["request"].to_dict()
+    assert request["adoptChildrenFrom"] == "c_source"
+    assert "carrySchedulesFrom" not in request
+    assert "adoptChildrenFrom" not in _capture()["request"].to_dict()
+
+
 def test_spawn_home_executor_maps_to_request():
     seen = _capture(home_executor="greyshift")
     assert seen["method"] == "Spawn"

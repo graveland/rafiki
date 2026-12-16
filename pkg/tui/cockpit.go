@@ -1797,6 +1797,9 @@ func (c *Cockpit) applyRailEvent(ev *rafikiv1.Event) {
 		c.reseeding = true
 	}
 
+	if len(ev.GetChildSpawned().GetAdoptedChildIds()) != 0 {
+		c.reseeding = true
+	}
 	c.rail.Apply(ev)
 }
 

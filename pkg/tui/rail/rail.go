@@ -498,6 +498,14 @@ func (r *Rail) Apply(ev *rafikiv1.Event) {
 			// non-empty one is already right, and this can never fight a Seed.
 			n.Kind = cs.GetKind()
 		}
+		if len(cs.GetAdoptedChildIds()) != 0 {
+			for _, id := range cs.GetAdoptedChildIds() {
+				if child := r.nodes[id]; child != nil {
+					child.ParentID = cid
+				}
+			}
+			r.recomputeDepths()
+		}
 	}
 
 	n, ok := r.nodes[cid]

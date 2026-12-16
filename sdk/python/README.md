@@ -922,3 +922,7 @@ If recovery Close already committed but local cleanup is pending, Kill returns
 For operator-driven model switches, `carry_schedules_from` moves open schedules from the
 original child to the new child. It is independent of the history fork; omit
 it for ordinary forks so schedules stay with the source.
+
+Use operator-only `adopt_children_from` to re-parent open workers onto the new
+coordinator in the same spawn. It is independent of schedule carry and history
+forking. `ChildSpawned.adopted_child_ids` signals a changed live hierarchy.

@@ -351,6 +351,9 @@ pub struct ChildSpawned {
     /// fall back to the re-list rather than as an answer.
     #[prost(string, tag = "4")]
     pub kind: ::prost::alloc::string::String,
+    /// Direct children whose parent changed to this newly spawned child.
+    #[prost(string, repeated, tag = "5")]
+    pub adopted_child_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ChildExited {
@@ -1287,6 +1290,11 @@ pub struct SpawnRequest {
     /// Independent of fork_from; a plain fork leaves schedules with its source.
     #[prost(string, tag = "41")]
     pub carry_schedules_from: ::prost::alloc::string::String,
+    /// Operator-only. Adopt the named child's non-closed direct children and
+    /// update the roots of their open subtrees, independently of fork_from or
+    /// carry_schedules_from. The source must have the new child's owner.
+    #[prost(string, tag = "42")]
+    pub adopt_children_from: ::prost::alloc::string::String,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";

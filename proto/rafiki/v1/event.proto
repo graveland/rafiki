@@ -296,6 +296,8 @@ message ChildSpawned {
   // daemon that predates the field, so a reader must treat "" as unknown and
   // fall back to the re-list rather than as an answer.
   string kind = 4;
+  // Direct children whose parent changed to this newly spawned child.
+  repeated string adopted_child_ids = 5;
 }
 
 message ChildExited {

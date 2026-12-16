@@ -679,6 +679,7 @@ class ChildSpawned:
     parent_id: str = ""
     name: str = ""
     kind: str = ""
+    adopted_child_ids: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -690,6 +691,8 @@ class ChildSpawned:
             out["name"] = self.name
         if self.kind != "":
             out["kind"] = self.kind
+        if self.adopted_child_ids:
+            out["adoptedChildIds"] = [x for x in self.adopted_child_ids]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSpawned":
@@ -706,6 +709,9 @@ class ChildSpawned:
         _v = _d.get("kind")
         if _v is not None:
             obj.kind = _v
+        _v = _d.get("adoptedChildIds")
+        if _v is not None:
+            obj.adopted_child_ids = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

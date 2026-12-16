@@ -97,7 +97,7 @@
   child's model resolves once at spawn, changing a conversation's model is a
   fork too: `rafiki models switch <child> <model>` (cockpit `M`) spawns the
   fork on the new model — cross-provider included, claude conversation to an
-  OpenRouter id — moves the source's open schedules to it, then closes the source and renames the fork into its name,
+  OpenRouter id — moves the source's open schedules and adopts its open workers, then closes the source and renames the fork into its name,
   so the rail reads "same conversation, new model" while the old one stays
   queryable one fork edge behind. In the cockpit the switch form opens with
   the source's name filled in (`/model [id]` in the input box opens the same

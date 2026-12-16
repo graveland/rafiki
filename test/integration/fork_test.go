@@ -565,6 +565,10 @@ func TestCLIModelsSwitchForksClosesAndRenames(t *testing.T) {
 		ParentChildId: coord,
 	})
 	c.Require().NoError(err, "spawn the source child under the coordinator")
+	worker, err := forkSpawn(t, client, "", &rafikiv1.SpawnRequest{
+		Cwd: "/tmp", Kind: protocol.KindFundi, Model: "fakeor/mini", ParentChildId: a,
+	})
+	c.Require().NoError(err, "spawn the source's worker")
 
 	aPrompt := "alpha-" + uniqueSuffix()
 	sendPrompt(t, client, a, aPrompt)
@@ -620,6 +624,11 @@ func TestCLIModelsSwitchForksClosesAndRenames(t *testing.T) {
 	c.Require().NoError(err)
 	c.Eq(newID, moved.Job.ChildID, "the original job id followed the CLI switch")
 	c.Nil(moved.Job.ClosedAt, "closing the source did not tombstone the job")
+	adopted, err := client.GetChild(t.Context(), connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: worker}))
+	c.Require().NoError(err)
+	c.Eq(newID, adopted.Msg.GetChild().GetLabels()["rafiki/parent"], "the surviving worker follows the CLI switch")
+	c.Eq(coord, adopted.Msg.GetChild().GetLabels()["rafiki/root"])
+	defer killChildren(t, client, worker)
 
 	// The survivor carries the borrowed history, the new model and the pin.
 	got := userTexts(getHistoryEvents(t, client, newID))

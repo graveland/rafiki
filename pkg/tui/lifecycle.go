@@ -410,6 +410,7 @@ func (c *Cockpit) switchRequest(ctx context.Context, p spawnParams) (*rafikiv1.S
 	// form's name, since the source stays.
 	if !p.keepSource {
 		req.CarrySchedulesFrom = p.switchSource
+		req.AdoptChildrenFrom = p.switchSource
 		req.Name = ""
 	}
 	// A switch is "same conversation, new model": the source's parent wins

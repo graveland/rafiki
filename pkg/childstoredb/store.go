@@ -73,8 +73,10 @@ ON CONFLICT (child_id) DO UPDATE SET
     max_cost          = EXCLUDED.max_cost,
     max_children      = EXCLUDED.max_children,
     config            = EXCLUDED.config,
-    labels            = (EXCLUDED.labels - 'rafiki/daraja-notice-mask' - 'rafiki/compaction-kill-op' - 'rafiki/compaction-op' - 'rafiki/compaction-head') ||
+    labels            = (EXCLUDED.labels - 'rafiki/parent' - 'rafiki/root' - 'rafiki/daraja-notice-mask' - 'rafiki/compaction-kill-op' - 'rafiki/compaction-op' - 'rafiki/compaction-head') ||
       jsonb_strip_nulls(jsonb_build_object(
+        'rafiki/parent', conversations.child.labels->>'rafiki/parent',
+        'rafiki/root', conversations.child.labels->>'rafiki/root',
         'rafiki/compaction-kill-op', conversations.child.labels->>'rafiki/compaction-kill-op',
         'rafiki/compaction-op', conversations.child.labels->>'rafiki/compaction-op',
         'rafiki/compaction-head', conversations.child.labels->>'rafiki/compaction-head')) || CASE

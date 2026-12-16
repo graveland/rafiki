@@ -176,6 +176,8 @@ async function reconcile(): Promise<void> {
     if (!children.has(summary.childId)) {
       insertRow(summary)
       latest.set(summary.childId, summary.latestOrdinal ?? -1)
+    } else {
+      patchRow(summary.childId, { parentId: summary.labels[PARENT_LABEL] || undefined })
     }
   }
   pruneAbsent(reported)
@@ -300,6 +302,7 @@ function applyEvent(event: Event): void {
         })
       }
       void fetchChild(id)
+      if (payload.value.adoptedChildIds.length !== 0) requestReconcile()
       break
     case 'childExited':
       patchRow(id, { status: 'exited' })

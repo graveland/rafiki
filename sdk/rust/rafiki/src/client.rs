@@ -840,6 +840,7 @@ mod tests {
         let client = Client::new("http://127.0.0.1:9", None).unwrap();
         let req = pb::SpawnRequest {
             carry_schedules_from: "c_original".into(),
+            adopt_children_from: "c_coordinator".into(),
             pins: vec![
                 pb::PinSpec {
                     text: "Run the focused tests.".into(),
@@ -860,6 +861,7 @@ mod tests {
         let decoded = pb::SpawnRequest::decode(body).unwrap();
         assert_eq!(decoded.pins, req.pins);
         assert_eq!(decoded.carry_schedules_from, req.carry_schedules_from);
+        assert_eq!(decoded.adopt_children_from, req.adopt_children_from);
     }
 
     fn tcp(endpoint: &str) -> (String, bool) {

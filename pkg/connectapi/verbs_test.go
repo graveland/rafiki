@@ -80,7 +80,7 @@ const (
 
 // Fields outside the original operator-only range are classified explicitly.
 func isOperatorOnlyField(n protoreflect.FieldNumber) bool {
-	return (n >= operatorOnlyFieldMin && n <= operatorOnlyFieldMax) || n == 41 // carry_schedules_from
+	return (n >= operatorOnlyFieldMin && n <= operatorOnlyFieldMax) || n == 41 || n == 42 // carry_schedules_from, adopt_children_from
 }
 
 // childAllowedFieldNumbers mirrors verbs.go's childAllowedSpawnFields (fields
@@ -295,32 +295,44 @@ func TestSpawnForkFromForeignChildIsRefusedLikeUnknown(t *testing.T) {
 	c.Eq("/tmp", f.got.Cwd, "Spawn forking from an owned child never reached the lifecycle")
 }
 
-func TestSpawnScheduleSourceOwnerGuard(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := &fakeLifecycle{}
-	s := connectapi.NewServer(nil)
-	s.SetChildLifecycle(f)
-	owned := map[string]bool{"c_source": true}
-	s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard {
-		return &fakeOwnerGuard{owned: owned}
-	})
-	spawn := func() error {
-		_, err := s.Spawn(t.Context(), connect.NewRequest(&rafikiv1.SpawnRequest{
-			Cwd: "/tmp", CarrySchedulesFrom: "c_source",
-		}))
-		return err
+func TestSpawnContinuitySourcesOwnerGuard(t *testing.T) {
+	for _, field := range []string{"schedules", "adoption"} {
+		t.Run(field, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := &fakeLifecycle{}
+			s := connectapi.NewServer(nil)
+			s.SetChildLifecycle(f)
+			owned := map[string]bool{"c_source": true}
+			s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard {
+				return &fakeOwnerGuard{owned: owned}
+			})
+			spawn := func() error {
+				req := &rafikiv1.SpawnRequest{Cwd: "/tmp"}
+				if field == "schedules" {
+					req.CarrySchedulesFrom = "c_source"
+				} else {
+					req.AdoptChildrenFrom = "c_source"
+				}
+				_, err := s.Spawn(t.Context(), connect.NewRequest(req))
+				return err
+			}
+			c.NoError(spawn())
+			if field == "schedules" {
+				c.Eq("c_source", f.got.CarrySchedulesFrom)
+			} else {
+				c.Eq("c_source", f.got.AdoptChildrenFrom)
+			}
+			f.got = connectapi.SpawnParams{}
+			owned["c_source"] = false
+			foreign := spawn()
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(foreign))
+			delete(owned, "c_source")
+			unknown := spawn()
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(unknown))
+			c.Eq(foreign.Error(), unknown.Error(), "the refusal does not reveal existence")
+			c.Eq("", f.got.Cwd, "neither refusal reaches the lifecycle")
+		})
 	}
-	c.NoError(spawn())
-	c.Eq("c_source", f.got.CarrySchedulesFrom, "operator field reaches the lifecycle without fork_from")
-	f.got = connectapi.SpawnParams{}
-	owned["c_source"] = false // foreign owner
-	foreign := spawn()
-	c.Eq(connect.CodePermissionDenied, connect.CodeOf(foreign))
-	delete(owned, "c_source") // same id, unknown
-	unknown := spawn()
-	c.Eq(connect.CodePermissionDenied, connect.CodeOf(unknown))
-	c.Eq(foreign.Error(), unknown.Error(), "the refusal does not reveal existence")
-	c.Eq("", f.got.Cwd, "neither refusal reaches the lifecycle")
 }
 
 // TestSpawnAdmitsAUserCallerWithEveryOperatorOnlyFieldSet is the positive

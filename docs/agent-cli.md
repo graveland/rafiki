@@ -882,7 +882,10 @@ rafiki models switch <child> <model> [--max-cost N] [--descendants] [--kill-time
    "spend nothing" on the wire, so it is refused), and moving open schedules
    from the original source even with `--compact`; ordinary forks do not move jobs;
 2. stops the source and closes it (`--descendants` also closes its subagents;
-   the default leaves them running);
+   the default adopts non-closed direct subagents onto the continuation,
+   preserving their subtrees and leaving closed rows in history). New reports
+   and results use the new parent; pending messages addressed to the old ID
+   are not forwarded;
 3. renames the new child into the source's name — that order is forced by the
    live-sibling name rule — and replays the source's routing spec
    (`rafiki route set`) so operator pins survive. That spec was written for

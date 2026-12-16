@@ -20,6 +20,8 @@
 //!   the highest ordinal, latest fork-fit witness and latest close event.
 //!   Ephemeral events (`content_block_delta`) cannot be replayed. Drop partial text on
 //!   `Interrupted`; use conversation history if a complete transcript is needed.
+//! - A `ChildSpawned` with `adopted_child_ids` is a live hierarchy change.
+//!   Use `ListChildren` to reconcile current parentage after gaps.
 //! - Any other error is terminal: it is yielded once, then the stream ends. A
 //!   bad token, a protocol mismatch, an unknown child or a refused subject
 //!   cannot be fixed by retrying.

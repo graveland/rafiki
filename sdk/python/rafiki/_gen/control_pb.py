@@ -1045,6 +1045,7 @@ class SpawnRequest:
     preset_kind_override: bool = False
     pins: list[PinSpec] = dataclasses.field(default_factory=list)
     carry_schedules_from: str = ""
+    adopt_children_from: str = ""
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1127,6 +1128,8 @@ class SpawnRequest:
             out["pins"] = [x.to_dict() for x in self.pins]
         if self.carry_schedules_from != "":
             out["carrySchedulesFrom"] = self.carry_schedules_from
+        if self.adopt_children_from != "":
+            out["adoptChildrenFrom"] = self.adopt_children_from
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1251,6 +1254,9 @@ class SpawnRequest:
         _v = _d.get("carrySchedulesFrom")
         if _v is not None:
             obj.carry_schedules_from = _v
+        _v = _d.get("adoptChildrenFrom")
+        if _v is not None:
+            obj.adopt_children_from = _v
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)

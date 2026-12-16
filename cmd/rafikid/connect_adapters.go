@@ -534,6 +534,7 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		Sandbox:            p.Sandbox,
 		ForkFrom:           p.ForkFrom,
 		CarrySchedulesFrom: p.CarrySchedulesFrom,
+		AdoptChildrenFrom:  p.AdoptChildrenFrom,
 		FromTag:            p.FromTag,
 		Labels:             p.Labels,
 		ParentChildID:      p.ParentChildID,

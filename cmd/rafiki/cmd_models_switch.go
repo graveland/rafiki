@@ -151,6 +151,7 @@ func switchSpawnRequest(src *rafikiv1.ChildSummary, sourceChildID, model string)
 		Model:              model,
 		HomeExecutor:       src.GetLabels()["rafiki/home-executor"],
 		CarrySchedulesFrom: sourceChildID,
+		AdoptChildrenFrom:  sourceChildID,
 		ForkFrom: &rafikiv1.SpawnRequest_ForkFrom{
 			// Empty cursor: the source's last completed turn — the newest
 			// point a fork may legally start after.
@@ -253,6 +254,12 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 		req.MaxCost = src.MaxCost
 	}
 
+	// An explicit cascade means the source's descendants stay in its tree
+	// so the close tail can act on them, rather than adopting them away.
+	descendants, _ := cmd.Flags().GetBool("descendants")
+	if descendants {
+		req.AdoptChildrenFrom = ""
+	}
 	var newID string
 	if compacting {
 		newID, err = compactfork.Run(ctx, ctrl, req, compactfork.Options{
@@ -280,7 +287,7 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 	// Everything past here leaves BOTH conversations in place on failure;
 	// each error names the step and the ids to finish by hand.
 	scope := rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY
-	if descendants, _ := cmd.Flags().GetBool("descendants"); descendants {
+	if descendants {
 		scope = rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS
 	}
 	kt, _ := cmd.Flags().GetDuration("kill-timeout")

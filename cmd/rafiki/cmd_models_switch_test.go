@@ -57,6 +57,7 @@ func TestSwitchSpawnRequestCarriesThePresetWithKindOverride(t *testing.T) {
 
 	req := switchSpawnRequest(&rafikiv1.ChildSummary{Kind: protocol.KindClaude, Labels: labels}, "c_01SRC", "fakeor/mini")
 	c.Eq("c_01SRC", req.GetCarrySchedulesFrom(), "the switch moves schedules from the source")
+	c.Eq("c_01SRC", req.GetAdoptChildrenFrom(), "the switch adopts workers from the source")
 	c.Eq("claude:coordinator", req.GetPreset(), "the preset is carried")
 	c.True(req.GetPresetKindOverride(), "the override is set so the daemon accepts the kind mismatch")
 

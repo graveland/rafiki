@@ -549,6 +549,8 @@ type Controller struct {
 	// schedules is the durable schedule table. Nil on a DB-less daemon: the
 	// schedule tools decline and no fire timer is ever armed. See schedules.go.
 	schedules schedules.Store
+	// Serializes adoption against local ordinary and native child births.
+	lineageBirth sync.RWMutex
 
 	watches           memwatch.Store
 	watchQueue        chan recall.Change
@@ -2607,6 +2609,16 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
+	if req.AdoptChildrenFrom != "" {
+		c.lineageBirth.Lock()
+		defer c.lineageBirth.Unlock()
+		if err := c.validateChildAdoption(ctx, req, owner); err != nil {
+			return protocol.SpawnResponseData{}, err
+		}
+	} else if req.ParentChildID != "" {
+		c.lineageBirth.RLock()
+		defer c.lineageBirth.RUnlock()
+	}
 	if err := c.validateScheduleCarry(ctx, req, owner); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
@@ -3160,9 +3172,10 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// Move only after the destination row exists, as the last fallible step
 	// before commitment. A definite refusal goes through abortSpawn below.
 	var moved []schedules.Job
+	var adopted []string
 	var carryErr error
-	if req.CarrySchedulesFrom != "" {
-		moved, carryErr = c.moveSpawnSchedules(ctx, req.CarrySchedulesFrom, childID)
+	if req.AdoptChildrenFrom != "" || req.CarrySchedulesFrom != "" {
+		moved, adopted, carryErr = c.commitSpawnContinuity(ctx, req, childID)
 		if carryErr != nil && !errors.Is(carryErr, schedules.ErrMoveUncertain) {
 			// An attempted remote launch keeps its inspectable intent, as in
 			// abortSpawn. An ordinary rejected launch must not leave a live row.
@@ -3171,9 +3184,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 					carryErr = errors.Join(carryErr, err)
 				}
 			}
-			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
-				Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("spawn %s: could not move schedules: %v", childID, carryErr), Err: carryErr,
-			}
+			return protocol.SpawnResponseData{}, spawnContinuityError(req, childID, carryErr)
 		}
 	}
 
@@ -3227,23 +3238,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		cancel()
 	}
 
-	// Announce the spawn. Published on the SPAWNED child's bus, not the
-	// parent's, so child_id and the delivery bus agree -- a subtree subscriber
-	// sees it because the child is in the subtree, and every subject predicate
-	// stays free of a lifecycle special case.
-	c.publishEvent(childID, &rafikiv1.Event{
-		ChildId: childID,
-		Ts:      timestamppb.Now(),
-		Payload: &rafikiv1.Event_ChildSpawned{ChildSpawned: &rafikiv1.ChildSpawned{
-			ChildId:  childID,
-			ParentId: req.ParentChildID,
-			Name:     req.Name,
-			// The kind is known here and immutable afterwards, so the event that
-			// introduces the row carries it: a client that only learned it from
-			// ListChildren showed a Kind-less row until the next re-list.
-			Kind: req.Kind,
-		}},
-	})
+	c.publishSpawnLineage(childID, req.ParentChildID, req.Name, req.Kind, adopted)
 
 	// Post-Idle: name reconciliation, metadata update, status transition,
 	// monitorChild start. Shared with the Resume/RespawnChild paths via
@@ -3262,7 +3257,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 			c.armSchedule(j)
 		}
 		return res, &connectapi.ControllerError{
-			Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("child %s spawned, but schedule transfer could not be confirmed; inspect both children before retrying", childID), Err: carryErr,
+			Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("child %s spawned, but switch state transfer could not be confirmed; inspect both children before retrying", childID), Err: carryErr,
 		}
 	}
 	if len(moved) != 0 {
@@ -3281,6 +3276,27 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		slog.Warn("spawn warning", "child", childID, "warning", w)
 	}
 	return res, nil
+}
+
+func (c *Controller) publishSpawnLineage(childID, parentID, name, kind string, adopted []string) {
+	// Announce the spawn. Published on the SPAWNED child's bus, not the
+	// parent's, so child_id and the delivery bus agree -- a subtree subscriber
+	// sees it because the child is in the subtree, and every subject predicate
+	// stays free of a lifecycle special case.
+	c.publishEvent(childID, &rafikiv1.Event{
+		ChildId: childID,
+		Ts:      timestamppb.Now(),
+		Payload: &rafikiv1.Event_ChildSpawned{ChildSpawned: &rafikiv1.ChildSpawned{
+			ChildId:  childID,
+			ParentId: parentID,
+			Name:     name,
+			// The kind is known here and immutable afterwards, so the event that
+			// introduces the row carries it: a client that only learned it from
+			// ListChildren showed a Kind-less row until the next re-list.
+			Kind:            kind,
+			AdoptedChildIds: adopted,
+		}},
+	})
 }
 
 // activateLiveChild handles the post-spawn registration sequence. It waits for
@@ -3955,6 +3971,8 @@ func (c *Controller) resumeInternal(ctx context.Context, childID string, apiKey 
 // tombstone that keeps a late resolve from minting a credential for a dead
 // child. See reopenVaultForRelaunch.
 func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey string, autoResume bool) (res protocol.SpawnResponseData, retErr error) {
+	c.lineageBirth.RLock()
+	defer c.lineageBirth.RUnlock()
 	if claudeCompactionAvailable && c.claudeKillNeedsExactStop(childID) {
 		if _, explicit := ctx.Value(resumeClaudeKillKey{}).(string); !explicit {
 			return res, compactBusy()
@@ -4274,6 +4292,8 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 // case of a resume racing an intercepted respawn for the same exited
 // childID. See childClaimSet's doc comment for the full rationale.
 func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath string) (res protocol.SpawnResponseData, retErr error) {
+	c.lineageBirth.RLock()
+	defer c.lineageBirth.RUnlock()
 	if !c.spawnClaims.tryClaim(childID) {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
 			Code:    protocol.ErrNotResumable,

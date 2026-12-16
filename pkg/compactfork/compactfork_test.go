@@ -193,6 +193,7 @@ func TestRunSpawnsCompactsThenForksTheIntermediate(t *testing.T) {
 
 	request := baseRequest()
 	request.CarrySchedulesFrom = sourceID
+	request.AdoptChildrenFrom = sourceID
 	fork, err := Run(context.Background(), f, request, opt)
 	c.NoError(err, "run")
 	c.Eq(forkID, fork, "Run returns the fork's id")
@@ -203,6 +204,7 @@ func TestRunSpawnsCompactsThenForksTheIntermediate(t *testing.T) {
 	c.Len(f.spawns, 2, "one intermediate and one fork")
 	intermediate := f.spawns[0]
 	c.Eq("", intermediate.GetCarrySchedulesFrom(), "the helper must not move jobs")
+	c.Eq("", intermediate.GetAdoptChildrenFrom(), "the helper must not take the workers")
 	c.Eq(sourceModel, intermediate.GetModel(), "the intermediate runs the source's model")
 	c.Eq(defaultIntermediateName, intermediate.GetName(), "the intermediate's default name")
 	c.True(intermediate.GetSkipDerivedIndex(), "the intermediate is not embedded or summarised")
@@ -213,6 +215,7 @@ func TestRunSpawnsCompactsThenForksTheIntermediate(t *testing.T) {
 
 	forked := f.spawns[1]
 	c.Eq(sourceID, forked.GetCarrySchedulesFrom(), "jobs follow the final fork from the original source")
+	c.Eq(sourceID, forked.GetAdoptChildrenFrom(), "workers follow the final fork from the original source")
 	c.Eq(destModel, forked.GetModel(), "the fork keeps the destination model")
 	c.Eq(intermediateID, forked.GetForkFrom().GetChildId(), "the fork's edge names the intermediate")
 	c.Eq("", forked.GetForkFrom().GetCursor(), "an empty cursor is the end of the compacted result")
@@ -623,6 +626,7 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		Sandbox:            &rafikiv1.SandboxSpec{},
 		ForkFrom:           &rafikiv1.SpawnRequest_ForkFrom{ChildId: sourceID, Cursor: "m:1"},
 		CarrySchedulesFrom: sourceID,
+		AdoptChildrenFrom:  sourceID,
 
 		FromTag:     "tag",
 		MaxDepth:    &depth,

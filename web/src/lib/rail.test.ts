@@ -70,6 +70,7 @@ function summary(init: {
   name?: string
   status?: string
   latestOrdinal?: number
+  labels?: Record<string, string>
 }): ChildSummary {
   return create(ChildSummarySchema, {
     childId: init.childId,
@@ -78,6 +79,7 @@ function summary(init: {
     kind: 'fundi',
     model: 'openrouter/x',
     latestOrdinal: init.latestOrdinal,
+    labels: init.labels,
   })
 }
 
@@ -340,4 +342,23 @@ it('a seed retires rows the daemon no longer lists', async () => {
 
   expect(children.has('c_2')).toBe(false)
   expect(children.size).toBe(1)
+})
+
+
+it('adoption re-lists the parent without erasing the worker status', async () => {
+  fake.summaries = [summary({ childId: 'c_old' }), summary({ childId: 'c_worker', labels: { 'rafiki/parent': 'c_old' } })]
+  const event = spawnedEvent('c_new')
+  if (event.payload.case !== 'childSpawned') throw new Error('not a spawn event')
+  event.payload.value.adoptedChildIds = ['c_worker']
+  fake.scripts = [{ events: [] }, { events: [event] }]
+  fake.childById['c_new'] = summary({ childId: 'c_new' })
+  startRail()
+  await flush()
+  expect(children.get('c_worker')?.parentId).toBe('c_old')
+  children.set('c_worker', { ...children.get('c_worker')!, status: 'exited' })
+  fake.summaries = [summary({ childId: 'c_new' }), summary({ childId: 'c_worker', labels: { 'rafiki/parent': 'c_new' } })]
+  await vi.advanceTimersByTimeAsync(250)
+  await flush()
+  expect(children.get('c_worker')?.parentId).toBe('c_new')
+  expect(children.get('c_worker')?.status).toBe('exited')
 })

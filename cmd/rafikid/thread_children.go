@@ -83,6 +83,8 @@ func (c *Controller) EnsureThreadChild(parentChildID, threadID, conversationID s
 	if parentChildID == "" || threadID == "" {
 		return fmt.Errorf("ensure thread child: parent and thread are both required")
 	}
+	c.lineageBirth.RLock()
+	defer c.lineageBirth.RUnlock()
 	id := threadChildID(parentChildID, threadID)
 	if snap, ok := c.st.Get(id); ok {
 		if err := c.reviveThreadChild(snap, conversationID); err != nil {

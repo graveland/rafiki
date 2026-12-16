@@ -545,7 +545,7 @@ func (s *Server) Spawn(
 		// Fork and schedule sources must also belong to the caller.
 		// Foreign and unknown ids get the guard's one
 		// identical refusal, before the spawn is attempted.
-		for _, source := range []string{req.Msg.GetForkFrom().GetChildId(), sp.CarrySchedulesFrom} {
+		for _, source := range []string{req.Msg.GetForkFrom().GetChildId(), sp.CarrySchedulesFrom, sp.AdoptChildrenFrom} {
 			if source == "" {
 				continue
 			}
@@ -592,6 +592,7 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		Sandbox:            sandboxSpecFromProto(m.GetSandbox()),
 		ForkFrom:           forkFromFromProto(m.GetForkFrom()),
 		CarrySchedulesFrom: m.GetCarrySchedulesFrom(),
+		AdoptChildrenFrom:  m.GetAdoptChildrenFrom(),
 		FromTag:            m.GetFromTag(),
 		ParentChildID:      m.GetParentChildId(),
 		ExecutorSelector:   m.GetExecutorSelector(),

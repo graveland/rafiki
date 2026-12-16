@@ -270,6 +270,8 @@ impl Client {
     /// copies its source's pins.
     /// `carry_schedules_from` is operator-only and moves open jobs to this
     /// child, independently of the history fork.
+    /// `adopt_children_from` is also operator-only; it reparents open children
+    /// independently of schedule carry or the history fork.
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await
     }

@@ -140,6 +140,7 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	// pins through its normal fork edge. FromTag is exclusive with ForkFrom.
 	intermediateReq := cloneRequest(req)
 	intermediateReq.CarrySchedulesFrom = ""
+	intermediateReq.AdoptChildrenFrom = ""
 	intermediateReq.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{ChildId: source}
 	intermediateReq.Model = opt.SourceModel
 	intermediateReq.Name = name
@@ -432,6 +433,7 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		Sandbox:            req.Sandbox,
 		ForkFrom:           req.ForkFrom,
 		CarrySchedulesFrom: req.CarrySchedulesFrom,
+		AdoptChildrenFrom:  req.AdoptChildrenFrom,
 		FromTag:            req.FromTag,
 		MaxDepth:           req.MaxDepth,
 		MaxCost:            req.MaxCost,

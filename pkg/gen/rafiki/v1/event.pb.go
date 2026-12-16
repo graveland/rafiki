@@ -1638,9 +1638,11 @@ type ChildSpawned struct {
 	// why it rides the event: no later event can contradict it. Absent from a
 	// daemon that predates the field, so a reader must treat "" as unknown and
 	// fall back to the re-list rather than as an answer.
-	Kind          string `protobuf:"bytes,4,opt,name=kind,proto3" json:"kind,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Kind string `protobuf:"bytes,4,opt,name=kind,proto3" json:"kind,omitempty"`
+	// Direct children whose parent changed to this newly spawned child.
+	AdoptedChildIds []string `protobuf:"bytes,5,rep,name=adopted_child_ids,json=adoptedChildIds,proto3" json:"adopted_child_ids,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *ChildSpawned) Reset() {
@@ -1699,6 +1701,13 @@ func (x *ChildSpawned) GetKind() string {
 		return x.Kind
 	}
 	return ""
+}
+
+func (x *ChildSpawned) GetAdoptedChildIds() []string {
+	if x != nil {
+		return x.AdoptedChildIds
+	}
+	return nil
 }
 
 type ChildExited struct {
@@ -2751,12 +2760,13 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"will_retry\x18\x02 \x01(\bR\twillRetry\x12\x16\n" +
 	"\x06reason\x18\x03 \x01(\tR\x06reason\x127\n" +
 	"\tresume_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\bresumeAt\x12!\n" +
-	"\fmax_attempts\x18\x05 \x01(\x05R\vmaxAttemptsJ\x04\b\x04\x10\x05R\x11resume_at_unix_ms\"n\n" +
+	"\fmax_attempts\x18\x05 \x01(\x05R\vmaxAttemptsJ\x04\b\x04\x10\x05R\x11resume_at_unix_ms\"\x9a\x01\n" +
 	"\fChildSpawned\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x1b\n" +
 	"\tparent_id\x18\x02 \x01(\tR\bparentId\x12\x12\n" +
 	"\x04name\x18\x03 \x01(\tR\x04name\x12\x12\n" +
-	"\x04kind\x18\x04 \x01(\tR\x04kind\"p\n" +
+	"\x04kind\x18\x04 \x01(\tR\x04kind\x12*\n" +
+	"\x11adopted_child_ids\x18\x05 \x03(\tR\x0fadoptedChildIds\"p\n" +
 	"\vChildExited\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12 \n" +
 	"\texit_code\x18\x02 \x01(\x05H\x00R\bexitCode\x88\x01\x01\x12\x16\n" +
