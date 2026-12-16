@@ -19,6 +19,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/internal/executorinstalltest"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
@@ -106,6 +107,18 @@ func (s *fakeInstallStore) ListLiveAll(_ context.Context) ([]executorinstall.Row
 	var out []executorinstall.Row
 	for _, id := range s.order {
 		if r := s.rows[id]; r.RemovedAt == nil {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *fakeInstallStore) ListLiveByLauncher(_ context.Context, launcherID string) ([]executorinstall.Row, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []executorinstall.Row
+	for _, id := range s.order {
+		if r := s.rows[id]; r.RemovedAt == nil && r.LauncherExecutorID == launcherID {
 			out = append(out, r)
 		}
 	}
@@ -265,6 +278,8 @@ type fakeLaunch struct {
 type fakeLauncher struct {
 	mu           sync.Mutex
 	probeResults []*executorpb.RemoteProbeResponse
+	operations   []string
+	onProbe      func()
 	probes       []*executorpb.RemoteProbeRequest
 	pushes       []fakePush
 	serves       []*executorpb.RemoteServeStart
@@ -300,11 +315,15 @@ type fakeLauncher struct {
 }
 
 func (f *fakeLauncher) Probe(
-	_ context.Context, target *executorpb.RemoteTarget, binaryPath string,
+	_ context.Context, target *executorpb.RemoteTarget, binaryPath string, skipReachability bool,
 ) (*executorpb.RemoteProbeResponse, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.probes = append(f.probes, &executorpb.RemoteProbeRequest{Target: target, BinaryPath: binaryPath})
+	f.probes = append(f.probes, &executorpb.RemoteProbeRequest{Target: target, BinaryPath: binaryPath, SkipReachability: skipReachability})
+	f.operations = append(f.operations, "probe")
+	if f.onProbe != nil {
+		f.onProbe()
+	}
 	if f.probeErr != nil {
 		return nil, f.probeErr
 	}
@@ -324,6 +343,7 @@ func (f *fakeLauncher) Push(
 	body, _ := io.ReadAll(src)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.operations = append(f.operations, "push")
 	f.pushes = append(f.pushes, fakePush{target: target, binaryPath: binaryPath, sha256: sha256, body: body})
 	return f.pushErr
 }
@@ -333,6 +353,7 @@ func (f *fakeLauncher) Serve(
 ) (remoteServeStream, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.operations = append(f.operations, "serve")
 	f.serves = append(f.serves, start)
 	if f.serveErr != nil {
 		return nil, f.serveErr
@@ -349,6 +370,7 @@ func (f *fakeLauncher) Launch(
 	ctx context.Context, start *executorpb.RemoteLaunchStart, ticket string,
 ) (*executorpb.RemoteLaunchResponse, error) {
 	f.mu.Lock()
+	f.operations = append(f.operations, "launch")
 	f.launches = append(f.launches, fakeLaunch{start: start, ticket: ticket})
 	f.launchCtxErr = ctx.Err()
 	resp, launchErr, hook := f.launchResp, f.launchErr, f.onLaunch
@@ -2418,4 +2440,155 @@ func TestRelaunchCoalescesDirectLaunches(t *testing.T) {
 		// own would carry an identical-looking error of its own making.
 		c.True(err == leaderErr, "a coalesced caller returns the leader's own outcome, got %v", err)
 	}
+}
+
+func TestRelaunchStagesDaemonBinary(t *testing.T) {
+	for _, mode := range []string{executorinstall.ModeDirect, executorinstall.ModeTunnel} {
+		for _, present := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/present=%t", mode, present), func(t *testing.T) {
+				c := assert.NewAborting(t)
+				f := newInstallFixture(t)
+				f.seedInstalledExecutorMode(mode)
+				// Reach must not change a stored direct recipe, even if an old launcher reports it.
+				f.launcher.probeResults = []*executorpb.RemoteProbeResponse{{BinaryPresent: present, Reach: "no"}}
+				want := []string{"probe"}
+				if !present {
+					want = append(want, "push")
+				}
+				if mode == executorinstall.ModeDirect {
+					f.launcher.onLaunch = func(*executorpb.RemoteLaunchStart) { f.state.notifyConnected("exec-1") }
+					want = append(want, "launch")
+				} else {
+					f.connectAs = "exec-1"
+					want = append(want, "serve")
+				}
+				c.Require().NoError(f.ctrl.launchInstalled(t.Context(), "exec-1"), "relaunch")
+				c.EqDeep(want, f.launcher.operations, "probe and stage before launching")
+				probe := f.launcher.probes[0]
+				path := depotRemotePath(depotBinary{Tag: installTestTag, SHA256: f.binSHA})
+				c.Eq(path, probe.GetBinaryPath(), "probe the exact daemon binary")
+				c.Eq("brent@ublk-s2", probe.GetTarget().GetDestination(), "stored destination")
+				c.Eq("work", probe.GetTarget().GetInstance(), "stored instance")
+				c.True(probe.GetSkipReachability(), "only probe for the binary")
+				if !present {
+					c.Eq(path, f.launcher.pushes[0].binaryPath, "stage the same path")
+					c.Eq(f.binSHA, f.launcher.pushes[0].sha256, "stage the verified build")
+				}
+			})
+		}
+	}
+}
+
+type installTicketSpy struct {
+	*fakePool
+	ticketCalls int
+}
+
+func (p *installTicketSpy) Tickets() *execpool.TicketRegistry {
+	p.ticketCalls++
+	return p.fakePool.Tickets()
+}
+
+func TestRelaunchStagingFailureRecordsOutcomeWithoutTicket(t *testing.T) {
+	for _, op := range []string{"probe", "push"} {
+		t.Run(op, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newInstallFixture(t)
+			f.seedInstalledExecutorMode(executorinstall.ModeDirect)
+			pool := &installTicketSpy{fakePool: f.pool}
+			f.ctrl.execPool = pool
+			want := []string{"probe"}
+			if op == "probe" {
+				f.launcher.probeErr = errors.New("staging refused")
+			} else {
+				f.launcher.pushErr = errors.New("staging refused")
+				want = append(want, "push")
+			}
+			err := f.ctrl.launchInstalled(t.Context(), "exec-1")
+			c.Require().Error(err, "staging must fail launch")
+			c.StrContains(err.Error(), "staging refused", "launcher error")
+			c.StrContains(f.state.outcomeOf("exec-1"), "failed: ", "record the launch failure")
+			c.StrContains(f.state.outcomeOf("exec-1"), "staging refused", "record the launcher error")
+			c.Eq(0, pool.ticketCalls, "must not even ask for the ticket registry")
+			c.EqDeep(want, f.launcher.operations, "stop at the failure")
+		})
+	}
+}
+
+func TestInstalledUpgradeRunsOnLauncherConnect(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	f.seedInstalledExecutorMode(executorinstall.ModeDirect)
+	launched := make(chan []string, 1)
+	f.launcher.onLaunch = func(*executorpb.RemoteLaunchStart) {
+		f.state.notifyConnected("exec-1")
+		launched <- slices.Clone(f.launcher.operations)
+	}
+	f.ctrl.installConnected(installTestLauncher)
+	select {
+	case got := <-launched:
+		c.EqDeep([]string{"probe", "push", "launch"}, got, "connect stages and launches the down executor")
+	case <-time.After(5 * time.Second):
+		t.Fatal("launcher connect did not trigger an installed executor launch")
+	}
+}
+
+func TestInstalledUpgradeSkipsUnneededLaunches(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		operations []string
+	}{
+		{name: "already staged", operations: []string{"probe"}},
+		{name: "already live"},
+		{name: "in flight"},
+		{name: "dev depot refusal"},
+		{name: "comes live during probe", operations: []string{"probe"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := newInstallFixture(t)
+			f.seedInstalledExecutorMode(executorinstall.ModeDirect)
+			f.state.connectTimeout = 25 * time.Millisecond
+			f.state.setOutcome("exec-1", "previous outcome")
+			setLive := func() {
+				f.pool.setLive(append(slices.Clone(f.pool.Live()), execpool.LiveExecutor{Executor: f.execs.execs["exec-1"]}))
+			}
+			switch tc.name {
+			case "already staged":
+				f.launcher.probeResults = []*executorpb.RemoteProbeResponse{{BinaryPresent: true}}
+			case "already live":
+				setLive()
+			case "in flight":
+				flight, leader := f.state.beginLaunch("exec-1")
+				c.True(leader, "reserve a pending launch")
+				defer f.state.finishLaunch("exec-1", flight, nil)
+			case "dev depot refusal":
+				f.state.depot = &executorDepot{tag: "dev", cacheDir: t.TempDir()}
+			case "comes live during probe":
+				f.launcher.onProbe = setLive
+			}
+			logs := captureLogs(t)
+			f.ctrl.upgradeInstalledForLauncher(installTestLauncher)
+			c.EqDeep(tc.operations, f.launcher.operations, "no unnecessary SSH")
+			c.Eq("previous outcome", f.state.outcomeOf("exec-1"), "a skip records no launch outcome")
+			c.NotStrContains(logs.String(), "level=WARN", "a skip is not a launch failure")
+		})
+	}
+}
+
+func TestInstalledUpgradeRecordsProbeFailure(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newInstallFixture(t)
+	f.seedInstalledExecutor()
+	f.launcher.probeErr = errors.New("SSH unavailable")
+	logs := captureLogs(t)
+	f.ctrl.upgradeInstalledForLauncher(installTestLauncher)
+	c.StrContains(f.state.outcomeOf("exec-1"), "SSH unavailable", "record eager probe failure")
+	c.StrContains(logs.String(), "level=WARN", "warn on failures")
+	c.StrContains(logs.String(), "executor=exec-1 target=brent@ublk-s2", "name the failed row")
+}
+
+func TestInstallStoreListLiveByLauncher(t *testing.T) {
+	s := newFakeInstallStore()
+	executorinstalltest.CheckListLiveByLauncher(t, s)
 }

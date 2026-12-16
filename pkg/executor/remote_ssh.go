@@ -471,6 +471,9 @@ func (s *Server) RemoteProbe(
 	}
 
 	addr := s.opts.ConnectAddr
+	if req.Msg.GetSkipReachability() {
+		addr = ""
+	}
 	stdout, stderr, err := s.runSSHScript(ctx, target.GetDestination(),
 		remoteProbeScript(target.GetInstance(), req.Msg.GetBinaryPath(), addr))
 	if err != nil {

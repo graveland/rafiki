@@ -4570,7 +4570,8 @@ message verbatim).
 the recipe stores `direct` or `tunnel` and nothing else. It is resolved once, at
 install, from the request or from the probe's `reach` answer (`reach=yes` is the
 only thing that chooses `direct`), then written to the recipe; a relaunch reads
-the stored mode and never re-probes, while a reinstall resolves it again. An
+the stored mode and probes only for the daemon's binary, while a reinstall
+resolves reachability and mode again. An
 unknown spelling is refused `CodeInvalidArgument` before any ssh round trip, and
 a requested `direct` onto a target that cannot reach the daemon is
 `CodeFailedPrecondition` carrying the probe's own `reach_detail` and naming

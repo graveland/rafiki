@@ -130,6 +130,13 @@ func (s *Store) ListLiveAll(ctx context.Context) ([]executorinstall.Row, error) 
 		 ORDER BY created_at, id`)
 }
 
+// ListLiveByLauncher returns non-tombstoned recipes for one launcher.
+func (s *Store) ListLiveByLauncher(ctx context.Context, launcherExecutorID string) ([]executorinstall.Row, error) {
+	return s.query(ctx, `SELECT `+columns+` FROM conversations.executor_install
+		 WHERE launcher_executor_id=$1 AND removed_at IS NULL
+		 ORDER BY created_at, id`, launcherExecutorID)
+}
+
 func (s *Store) query(ctx context.Context, sql string, args ...any) ([]executorinstall.Row, error) {
 	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {

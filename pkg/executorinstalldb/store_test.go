@@ -21,6 +21,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"go.graveland.dev/rafiki/internal/executorinstalltest"
 	"go.graveland.dev/rafiki/pkg/executorinstall"
 	"go.graveland.dev/rafiki/pkg/executorinstalldb"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -271,4 +272,9 @@ func TestInstallStorePrimaryKeyViolationIsNotErrExists(t *testing.T) {
 	c.Error(err, "a duplicate primary key was accepted")
 	c.NotErrorIs(err, executorinstall.ErrExists,
 		"a primary-key violation was reported as ErrExists: %v", err)
+}
+
+func TestInstallStoreListLiveByLauncher(t *testing.T) {
+	s, _ := testStore(t)
+	executorinstalltest.CheckListLiveByLauncher(t, s)
 }

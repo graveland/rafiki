@@ -273,13 +273,23 @@ target reboot or VM reset does kill it, and the next call that names the
 executor relaunches it lazily with a fresh ticket — which still needs the
 launcher, in both modes, because the launcher is what runs the ssh. A `tunnel`
 executor lives exactly as long as that session, so a sleeping launcher takes it
-with it. Reinstalling re-probes and may pick a different mode; a relaunch never
-re-probes, so a network that changed under you is an operator's reinstall.
+with it. Both modes check for the daemon's current binary on the target and
+stage it before launch if it is missing. A relaunch uses the stored mode without
+testing reachability; reinstall to recheck the route and pick a different mode.
+
+**After `rafiki upgrade`.** When an eligible launcher connects, rafikid checks
+its down installed executors in the background. It attempts to bring one back
+on its own if the target does not already have the new build. If the target
+already has that build, the executor stays down until a call needs it. Live
+executors are never restarted: an executor that stays connected across a
+same-epoch upgrade keeps its old binary until its next relaunch. See **last
+launch** in `rafiki executor list` for the most recent attempt by this daemon,
+including staging or launch failures.
 
 - `--name` is the new executor's machine name (default: the destination's host
   part). `--root` defaults to the target's home directory, `--label k=v` is
   repeatable, and `--admits` takes the usual executor-side selector.
-- The new executor runs **exactly this daemon's version** — the daemon is the
+- The installed or relaunched executor starts with **exactly this daemon's version** — the daemon is the
   epoch authority, so it ships its own binary. Source order: an operator build
   at `$RAFIKI_EXECUTOR_BINARIES/<goos>-<goarch>/rafiki`, else the signed GitHub
   release for the daemon's own tag, verified against the embedded trusted keys

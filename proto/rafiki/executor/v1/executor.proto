@@ -750,6 +750,7 @@ message RemoteTarget {
 message RemoteProbeRequest {
   RemoteTarget target = 1;
   string binary_path = 2; // remote path to test for an executable; may be empty
+  bool skip_reachability = 3; // relaunch uses the stored transport
 }
 message RemoteProbeResponse {
   string uname = 1;            // `uname -sm`, trimmed

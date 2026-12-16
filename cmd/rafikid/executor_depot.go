@@ -87,7 +87,7 @@ func (d *executorDepot) Binary(ctx context.Context, goos, goarch string) (depotB
 	}
 
 	if !release.IsReleaseTag(d.tag) {
-		return depotBinary{}, d.notARelease(goos, goarch)
+		return depotBinary{}, &executorDepotDevRefusal{d.notARelease(goos, goarch)}
 	}
 
 	dir := filepath.Join(d.cacheDir, d.tag, goos+"-"+goarch)
@@ -131,6 +131,8 @@ func (d *executorDepot) fromOverride(goos, goarch string) (depotBinary, bool, er
 	}
 	return depotBinary{Path: p, SHA256: sum, Tag: d.tag}, true, nil
 }
+
+type executorDepotDevRefusal struct{ error }
 
 // notARelease is the dev-build refusal. It names the exact command that would
 // put a binary where Binary looks, because the alternative — fetching the

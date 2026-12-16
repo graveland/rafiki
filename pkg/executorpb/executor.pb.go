@@ -5431,11 +5431,12 @@ func (x *RemoteTarget) GetInstance() string {
 }
 
 type RemoteProbeRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Target        *RemoteTarget          `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
-	BinaryPath    string                 `protobuf:"bytes,2,opt,name=binary_path,json=binaryPath,proto3" json:"binary_path,omitempty"` // remote path to test for an executable; may be empty
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Target           *RemoteTarget          `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	BinaryPath       string                 `protobuf:"bytes,2,opt,name=binary_path,json=binaryPath,proto3" json:"binary_path,omitempty"`                    // remote path to test for an executable; may be empty
+	SkipReachability bool                   `protobuf:"varint,3,opt,name=skip_reachability,json=skipReachability,proto3" json:"skip_reachability,omitempty"` // relaunch uses the stored transport
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *RemoteProbeRequest) Reset() {
@@ -5480,6 +5481,13 @@ func (x *RemoteProbeRequest) GetBinaryPath() string {
 		return x.BinaryPath
 	}
 	return ""
+}
+
+func (x *RemoteProbeRequest) GetSkipReachability() bool {
+	if x != nil {
+		return x.SkipReachability
+	}
+	return false
 }
 
 type RemoteProbeResponse struct {
@@ -6907,11 +6915,12 @@ const file_executor_proto_rawDesc = "" +
 	"\fcreated_repo\x18\x03 \x01(\bR\vcreatedRepo\"L\n" +
 	"\fRemoteTarget\x12 \n" +
 	"\vdestination\x18\x01 \x01(\tR\vdestination\x12\x1a\n" +
-	"\binstance\x18\x02 \x01(\tR\binstance\"o\n" +
+	"\binstance\x18\x02 \x01(\tR\binstance\"\x9c\x01\n" +
 	"\x12RemoteProbeRequest\x128\n" +
 	"\x06target\x18\x01 \x01(\v2 .rafiki.executor.v1.RemoteTargetR\x06target\x12\x1f\n" +
 	"\vbinary_path\x18\x02 \x01(\tR\n" +
-	"binaryPath\"\xd2\x01\n" +
+	"binaryPath\x12+\n" +
+	"\x11skip_reachability\x18\x03 \x01(\bR\x10skipReachability\"\xd2\x01\n" +
 	"\x13RemoteProbeResponse\x12\x14\n" +
 	"\x05uname\x18\x01 \x01(\tR\x05uname\x12%\n" +
 	"\x0ebinary_present\x18\x02 \x01(\bR\rbinaryPresent\x12-\n" +

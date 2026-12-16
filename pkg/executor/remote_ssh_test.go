@@ -598,6 +598,21 @@ func TestRemoteProbeReachUnavailableWithoutConnectAddr(t *testing.T) {
 		"a probe with no address must not ask the target to dial anything")
 }
 
+func TestRemoteProbeSkipsReachabilityForRelaunch(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newRemoteFixture(t)
+	client := newRemoteClient(t, f.serverAt(t, "daemon.example:8035"))
+	path := f.installBinary(t, "rafiki-v9.9.9-0123456789ab", "#!/bin/sh\nexit 0\n")
+	resp, err := client.RemoteProbe(t.Context(), connect.NewRequest(&executorpb.RemoteProbeRequest{
+		Target:     &executorpb.RemoteTarget{Destination: "target", Instance: paths.DefaultInstance},
+		BinaryPath: path, SkipReachability: true,
+	}))
+	c.Require().NoError(err, "probe")
+	c.True(resp.Msg.GetBinaryPresent(), "test the executable even without reachability")
+	argv := f.argv(t)
+	c.NotStrContains(argv[len(argv)-1], "daemon.example", "the target must not dial the daemon")
+}
+
 func TestRemoteProbeReachRejectsAHostileAddress(t *testing.T) {
 	c := assert.NewAborting(t)
 

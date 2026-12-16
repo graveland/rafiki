@@ -84,6 +84,9 @@ type Store interface {
 	// ListLiveAll returns every live row regardless of owner — the
 	// operator/admin surface only, never a caller-bound path. Oldest first.
 	ListLiveAll(ctx context.Context) ([]Row, error)
+	// ListLiveByLauncher returns non-tombstoned recipes for exactly this launcher,
+	// oldest first, regardless of recipe owner. Internal daemon use only.
+	ListLiveByLauncher(ctx context.Context, launcherExecutorID string) ([]Row, error)
 	// SetLauncher records the launcher executor and the remote platform a live
 	// row was installed through.
 	SetLauncher(ctx context.Context, id, launcherExecutorID, platform string) error

@@ -1827,13 +1827,20 @@ Nothing the target reports gates access: the probe chooses a binary and refuses
 a clobber, and decides nothing about who may use the result.
 
 **A relaunch always needs the launcher; the mode decides whether the RUNNING
-executor does.** The relaunch is lazy — no fleet of idle ssh sessions is kept —
-so a down installed executor is still a name a caller may pass, and the first
+executor does.** A down installed executor is still a name a caller may pass, and the first
 call that needs it opens the ssh session, records a one-time note on that call,
 and waits for the connection to ARRIVE (the pool's on-connect hook, never a
 poll). In `tunnel` mode that ssh session IS the executor's lifetime, so a
 launcher that sleeps takes the executor with it; in `direct` mode the ssh has
 ended long before and the detached process keeps dialling the daemon on its own.
+
+Before minting a launch ticket, the daemon checks the exact depot path through
+`RemoteProbe` and stages a missing binary through `RemoteInstall`. The launcher's
+connect hook also checks its down installs in the background and launches only
+when the current depot path is missing. This check shares the per-executor
+launch flight with on-demand callers. A skip leaves the last-launch outcome
+unchanged; a staging or launch error is recorded there. A live connection is
+never restarted to change the binary.
 
 ### Direct or tunnel: the transport is chosen once
 
@@ -1857,8 +1864,8 @@ decision function (`chooseInstallMode`, `cmd/rafikid/executor_install.go`): only
 fall back to `tunnel`; a requested `direct` the target cannot satisfy is refused
 with the probe's own detail, naming `mode=tunnel` as the alternative; a
 requested `tunnel` is always accepted. The choice is written to the recipe, and
-a RELAUNCH reads it rather than re-probing — a changed network is an operator's
-reinstall, and a reinstall does re-probe.
+a RELAUNCH reads it rather than checking reachability — a changed network
+requires a reinstall.
 
 **A launcher built before these RPCs answers `Unimplemented`.** Under `auto` the
 install falls back to the relay and records `tunnel`; under a requested `direct`
@@ -1930,7 +1937,7 @@ syntax error surfaces as a malformed answer rather than as a shell problem.
 ### The six RPCs
 
 ```
-RemoteProbe(RemoteTarget{destination, instance}, binary_path) →
+RemoteProbe(RemoteTarget{destination, instance}, binary_path, skip_reachability) →
     { uname, binary_present, credential_present, marker, reach, reach_detail }
 
 RemoteInstall(stream { header{target, binary_path, sha256} | chunk(bytes) }) → {}
@@ -1951,7 +1958,11 @@ RemoteLogTail(RemoteTarget{destination, instance}, lines) → { tail }
 `RemoteProbe` is ONE ssh whose script prints exactly four lines (`uname=`,
 `binary=`, `cred=`, `marker=`), or those four plus two reach lines; any other
 shape is refused with the raw output rather than half-parsed. `marker` is the
-first line of `<data dir>/installed-executor`, empty when absent.
+first line of `<data dir>/installed-executor`, empty when absent. The launcher
+validates the supplied cache path and checks whether it is executable, not its
+hash; `RemoteInstall` verifies the hash before publishing the file. Relaunch
+sets `skip_reachability` to request only the four-line probe. Older same-epoch
+launchers can ignore this flag and return reachability; relaunch never uses it.
 
 **`reach` is the target's own answer to "can I dial the daemon?"** — `yes`,
 `no`, or `unavailable` — and `reach_detail` is one line: the tool that answered
@@ -2132,7 +2143,7 @@ out of.
 
 ### The binary depot
 
-A remote executor runs exactly the **daemon's** version: the daemon is the epoch
+A remote install or relaunch starts exactly the **daemon's** version: the daemon is the epoch
 authority (`protocol.Epoch`), so a binary built from anything else could fail
 the epoch check on every connection — or pass it while behaving differently.
 The depot therefore never resolves "latest": its tag is this process's own

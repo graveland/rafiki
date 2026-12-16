@@ -57,7 +57,9 @@ const (
 	// connect after its ssh session starts. Long enough for a cold machine to
 	// boot the remote process, short enough that a caller learns a broken
 	// target inside one tool call.
-	installConnectTimeout = 30 * time.Second
+	installConnectTimeout     = 30 * time.Second
+	installUpgradeParallelism = 4
+	installUpgradeTimeout     = 2 * time.Minute
 
 	// installedViaLabel and installedTargetLabel name, for humans and
 	// selectors, the launcher machine and the ssh destination an installed
@@ -102,7 +104,7 @@ type installCaller struct {
 // wide, and a fake of the whole thing would be a wall of stubs that says nothing
 // about what the installer actually asks a launcher to do.
 type installLauncher interface {
-	Probe(ctx context.Context, target *executorpb.RemoteTarget, binaryPath string) (*executorpb.RemoteProbeResponse, error)
+	Probe(ctx context.Context, target *executorpb.RemoteTarget, binaryPath string, skipReachability bool) (*executorpb.RemoteProbeResponse, error)
 	Push(ctx context.Context, target *executorpb.RemoteTarget, binaryPath, sha256 string, src io.Reader) error
 	Serve(ctx context.Context, start *executorpb.RemoteServeStart) (remoteServeStream, error)
 	// Launch starts a detached, self-dialling executor. ticket is a direct
@@ -162,11 +164,12 @@ func bidiSendErr[Req, Res any](stream *connect.BidiStreamForClient[Req, Res], er
 }
 
 func (l launcherRemote) Probe(
-	ctx context.Context, target *executorpb.RemoteTarget, binaryPath string,
+	ctx context.Context, target *executorpb.RemoteTarget, binaryPath string, skipReachability bool,
 ) (*executorpb.RemoteProbeResponse, error) {
 	resp, err := l.cl.RemoteProbe(ctx, connect.NewRequest(&executorpb.RemoteProbeRequest{
-		Target:     target,
-		BinaryPath: binaryPath,
+		Target:           target,
+		BinaryPath:       binaryPath,
+		SkipReachability: skipReachability,
 	}))
 	if err != nil {
 		return nil, err
@@ -286,6 +289,9 @@ type installState struct {
 	// connectTimeout bounds launchInstalled's wait; a test shortens it rather
 	// than sleeping 30s.
 	connectTimeout time.Duration
+	upgradeSlots   chan struct{}
+
+	upgrading sync.Map // launcher ids with a queued or running upgrade check
 
 	mu       sync.Mutex
 	locks    map[string]*installLock       // per (owner, machine)
@@ -300,6 +306,7 @@ func newInstallState(store executorinstall.Store, depot *executorDepot) *install
 		store:          store,
 		depot:          depot,
 		connectTimeout: installConnectTimeout,
+		upgradeSlots:   make(chan struct{}, installUpgradeParallelism),
 		locks:          map[string]*installLock{},
 		flights:        map[string]*launchFlight{},
 		serves:         map[string]context.CancelFunc{},
@@ -321,6 +328,28 @@ type installLock struct {
 // both Create, and the second would lose to the (owner, machine) unique index
 // after an ssh round trip.
 func (s *installState) lockInstall(owner, name string) func() {
+	l, release := s.installLockRef(owner, name)
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		release()
+	}
+}
+
+// tryLockInstall avoids queuing an automatic attempt behind a manual one.
+func (s *installState) tryLockInstall(owner, name string) (func(), bool) {
+	l, release := s.installLockRef(owner, name)
+	if !l.mu.TryLock() {
+		release()
+		return nil, false
+	}
+	return func() {
+		l.mu.Unlock()
+		release()
+	}, true
+}
+
+func (s *installState) installLockRef(owner, name string) (*installLock, func()) {
 	key := owner + "\x00" + name
 	s.mu.Lock()
 	l := s.locks[key]
@@ -331,9 +360,7 @@ func (s *installState) lockInstall(owner, name string) func() {
 	l.refs++
 	s.mu.Unlock()
 
-	l.mu.Lock()
-	return func() {
-		l.mu.Unlock()
+	return l, func() {
 		s.mu.Lock()
 		l.refs--
 		if l.refs == 0 {
@@ -444,6 +471,7 @@ func (s *installState) notifyConnected(executorID string) {
 func (c *Controller) installConnected(executorID string) {
 	if c.install != nil {
 		c.install.notifyConnected(executorID)
+		go c.upgradeInstalledForLauncher(executorID)
 	}
 }
 
@@ -733,7 +761,7 @@ func (c *Controller) InstallExecutor(
 		return nil, cerr
 	}
 	target := &executorpb.RemoteTarget{Destination: dest, Instance: instance}
-	probe, err := launcherClient.Probe(ctx, target, "")
+	probe, err := launcherClient.Probe(ctx, target, "", false)
 	if err != nil {
 		return nil, probeFailure(launcher, requested, dest, err)
 	}
@@ -747,7 +775,7 @@ func (c *Controller) InstallExecutor(
 		return nil, installErr(protocol.ErrFailedPrecondition, "%s", berr.Error())
 	}
 	binaryPath := depotRemotePath(bin)
-	probe, err = launcherClient.Probe(ctx, target, binaryPath)
+	probe, err = launcherClient.Probe(ctx, target, binaryPath, false)
 	if err != nil {
 		return nil, probeFailure(launcher, requested, dest, err)
 	}
@@ -757,7 +785,7 @@ func (c *Controller) InstallExecutor(
 
 	// 5. The mode: the operator's requirement, else what the target proved it
 	//    can do. It is resolved ONCE, here, and stored on the recipe — a
-	//    relaunch reads it and never re-probes, because a changed network is an
+	//    relaunch reads it and never checks reachability, because a changed network is an
 	//    operator's reinstall, not a daemon's inference.
 	mode, why, merr := chooseInstallMode(requested, probe.GetReach(), probe.GetReachDetail())
 	if merr != nil {
@@ -846,7 +874,7 @@ func (c *Controller) InstallExecutor(
 			}
 		}()
 	}
-	if lerr := c.launchInstalled(ctx, executorID); lerr != nil {
+	if lerr := c.launchInstalledWith(ctx, executorID, installedLaunch{alreadyStaged: true}); lerr != nil {
 		// A launcher too old to start a self-dialling executor is not a broken
 		// target: under auto the install falls back to the relay and records the
 		// transport that actually worked, while a REQUIRED direct install names
@@ -870,7 +898,7 @@ func (c *Controller) InstallExecutor(
 		}
 		slog.Info("executor install: mode chosen", "target", dest, "mode", mode,
 			"requested", requested, "why", "launcher is too old to start a self-dialling executor")
-		if lerr = c.launchInstalledMode(ctx, executorID, mode); lerr != nil {
+		if lerr = c.launchInstalledWith(ctx, executorID, installedLaunch{mode: mode, alreadyStaged: true}); lerr != nil {
 			return nil, lerr
 		}
 	}
@@ -1253,34 +1281,92 @@ func (c *Controller) executorRowByMachine(
 // to connect. Coalesced per executor id: eight concurrent callers cost one ssh
 // session and share its outcome.
 func (c *Controller) launchInstalled(ctx context.Context, executorID string) error {
-	return c.launchInstalledMode(ctx, executorID, "")
+	return c.launchInstalledWith(ctx, executorID, installedLaunch{})
 }
 
-// launchInstalledMode is launchInstalled with the transport FORCED: a non-empty
-// mode overrides the recipe for this attempt alone. That is how an install which
-// could not record the relay it fell back to still launches the relay now —
-// reading the recipe again would find the transport that just failed.
-func (c *Controller) launchInstalledMode(ctx context.Context, executorID, mode string) error {
+type installedLaunch struct {
+	mode          string // explicit install's fallback when persisting tunnel failed
+	alreadyStaged bool   // explicit install just probed and staged, before writing its recipe
+	upgradeVia    string // eager only: keep the launcher from the triggering connect
+}
+
+var errInstallUpgradeSkipped = errors.New("executor upgrade skipped")
+
+func (c *Controller) launchInstalledWith(ctx context.Context, executorID string, opts installedLaunch) error {
 	if err := c.requireInstaller(); err != nil {
 		return err
 	}
-	// Already serving: relaunching would kill a working session for nothing.
-	if _, ok := c.liveExecutor(executorID); ok {
-		return nil
-	}
-
-	flight, leader := c.install.beginLaunch(executorID)
-	if !leader {
+	for {
+		if _, ok := c.liveExecutor(executorID); ok {
+			return nil
+		}
+		flight, leader := c.install.beginLaunch(executorID)
+		if leader {
+			err := c.runLaunch(ctx, executorID, opts)
+			c.install.finishLaunch(executorID, flight, err)
+			if errors.Is(err, errInstallUpgradeSkipped) {
+				return nil
+			}
+			return err
+		}
+		if opts.upgradeVia != "" {
+			return nil // never join or duplicate a launch on a connect event
+		}
 		select {
 		case <-flight.done:
-			return flight.err
+			if !errors.Is(flight.err, errInstallUpgradeSkipped) {
+				return flight.err
+			}
+			// The eager check did not launch anything. A caller actually needs
+			// the executor, so take a new flight and launch it even if staged.
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	err := c.runLaunch(ctx, executorID, mode)
-	c.install.finishLaunch(executorID, flight, err)
-	return err
+}
+
+func (c *Controller) upgradeInstalledForLauncher(launcherID string) {
+	if c.requireInstaller() != nil || c.install.depot == nil {
+		return
+	}
+	if _, busy := c.install.upgrading.LoadOrStore(launcherID, struct{}{}); busy {
+		return
+	}
+	defer c.install.upgrading.Delete(launcherID)
+	parent := c.baseCtx
+	if parent == nil {
+		parent = context.Background()
+	}
+	select {
+	case c.install.upgradeSlots <- struct{}{}:
+		defer func() { <-c.install.upgradeSlots }()
+	case <-parent.Done():
+		return
+	}
+	launcher, live := c.liveExecutor(launcherID)
+	if !live || installLauncherGate(launcher) != nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, installRollbackTimeout)
+	rows, err := c.install.store.ListLiveByLauncher(ctx, launcherID)
+	cancel()
+	if err != nil {
+		if parent.Err() == nil {
+			slog.Warn("executor upgrade: list installed executors", "launcher", shortID(launcherID), "error", err)
+		}
+		return
+	}
+	for _, row := range rows {
+		if parent.Err() != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(parent, installUpgradeTimeout)
+		err := c.launchInstalledWith(ctx, row.ExecutorID, installedLaunch{upgradeVia: launcherID})
+		cancel()
+		if err != nil && parent.Err() == nil {
+			slog.Warn("installed executor upgrade failed", "executor", shortID(row.ExecutorID), "target", row.Target, "error", err)
+		}
+	}
 }
 
 // runLaunch is launchInstalled's body, run once per flight.
@@ -1289,24 +1375,53 @@ func (c *Controller) launchInstalledMode(ctx context.Context, executorID, mode s
 // reached the launcher: a listing that showed the previous launch's `ok` after
 // this one failed for want of a connected launcher would be a lie about the last
 // thing the daemon tried.
-func (c *Controller) runLaunch(ctx context.Context, executorID, modeOverride string) (err error) {
+func (c *Controller) runLaunch(ctx context.Context, executorID string, opts installedLaunch) (err error) {
 	row, ok, err := c.install.store.ByExecutor(ctx, executorID)
 	if err != nil {
 		return executorinstallErr(err)
+	}
+	if opts.upgradeVia != "" && (!ok || row.LauncherExecutorID != opts.upgradeVia) {
+		return errInstallUpgradeSkipped
 	}
 	if !ok {
 		return installErr(protocol.ErrFailedPrecondition,
 			"executor %s was not installed over ssh", shortID(executorID))
 	}
 	mode := row.EffectiveMode()
-	if modeOverride != "" {
-		mode = modeOverride
+	if opts.mode != "" {
+		mode = opts.mode
 	}
 	started := time.Now()
 	state := ""
 	defer func() {
-		c.recordLaunchOutcome(executorID, mode, state, time.Since(started), err)
+		if !errors.Is(err, errInstallUpgradeSkipped) {
+			c.recordLaunchOutcome(executorID, mode, state, time.Since(started), err)
+		}
 	}()
+
+	if opts.upgradeVia != "" {
+		ex, getErr := c.execStore.Get(ctx, executorID)
+		if errors.Is(getErr, executors.ErrNotFound) || (getErr == nil && !ex.Enabled) {
+			return errInstallUpgradeSkipped
+		}
+		if getErr != nil {
+			return translateExecutorErr(getErr)
+		}
+		// An explicit install can hold this lock while joining our flight.
+		// Never wait for it. If we do acquire it, reread the recipe under it.
+		release, locked := c.install.tryLockInstall(ex.OwnerUserID, installLockName(ex))
+		if !locked {
+			return errInstallUpgradeSkipped
+		}
+		defer release()
+		fresh, ok, err := c.install.store.ByExecutor(ctx, executorID)
+		if err != nil {
+			return executorinstallErr(err)
+		}
+		if !ok || fresh != row {
+			return errInstallUpgradeSkipped
+		}
+	}
 
 	launcher, live := c.liveExecutor(row.LauncherExecutorID)
 	if !live {
@@ -1325,16 +1440,53 @@ func (c *Controller) runLaunch(ctx context.Context, executorID, modeOverride str
 	}
 	bin, berr := c.install.depot.Binary(ctx, goos, goarch)
 	if berr != nil {
+		var dev *executorDepotDevRefusal
+		if opts.upgradeVia != "" && errors.As(berr, &dev) {
+			slog.Debug("installed executor upgrade skipped", "executor", shortID(executorID), "target", row.Target, "error", berr)
+			return errInstallUpgradeSkipped
+		}
 		return installErr(protocol.ErrFailedPrecondition, "%s", berr.Error())
+	}
+
+	if !opts.alreadyStaged {
+		client, err := c.launcherFor(launcher)
+		if err != nil {
+			return err
+		}
+		target := &executorpb.RemoteTarget{Destination: row.Target, Instance: row.Instance}
+		path := depotRemotePath(bin)
+		probe, err := client.Probe(ctx, target, path, true)
+		if err != nil {
+			return installLauncherFailure("probe", row.Target, err)
+		}
+		if probe.GetBinaryPresent() && opts.upgradeVia != "" {
+			return errInstallUpgradeSkipped
+		}
+		if _, live := c.liveExecutor(executorID); live {
+			return errInstallUpgradeSkipped
+		}
+		if !probe.GetBinaryPresent() {
+			if err := c.pushInstalledBinary(ctx, client, target, path, bin); err != nil {
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// A direct executor can reconnect while DNS, SSH or the upload is in
+		// progress. Do not replace a working connection with a new launch.
+		if _, live := c.liveExecutor(executorID); live {
+			return errInstallUpgradeSkipped
+		}
 	}
 
 	// The transport is the RECIPE's: it was decided once, at install, from the
 	// operator's override or the target's own reachability, and a relaunch reads
-	// it rather than re-probing. A changed network is an operator's reinstall.
+	// it rather than testing reachability. A changed network needs a reinstall.
 	if mode == executorinstall.ModeDirect {
-		state, err = c.runDirectLaunch(ctx, executorID, row, launcher, bin)
+		state, err = c.runDirectLaunch(ctx, executorID, row, launcher, bin, opts.upgradeVia != "")
 	} else {
-		state, err = c.runTunnelLaunch(ctx, executorID, row, launcher, bin)
+		state, err = c.runTunnelLaunch(ctx, executorID, row, launcher, bin, opts.upgradeVia != "")
 	}
 	return err
 }
@@ -1344,7 +1496,7 @@ func (c *Controller) runLaunch(ctx context.Context, executorID, modeOverride str
 // as that session.
 func (c *Controller) runTunnelLaunch(
 	ctx context.Context, executorID string, row executorinstall.Row,
-	launcher execpool.LiveExecutor, bin depotBinary,
+	launcher execpool.LiveExecutor, bin depotBinary, upgrading bool,
 ) (string, error) {
 	started := time.Now()
 	// The ticket is the remote's credential: one shot, bound to the durable row,
@@ -1372,6 +1524,11 @@ func (c *Controller) runTunnelLaunch(
 		parent = context.Background()
 	}
 	serveCtx, cancelServe := context.WithCancel(parent)
+	if upgrading {
+		// Bound relay startup too, but not the lifetime of a connected relay.
+		stopStartupDeadline := context.AfterFunc(ctx, cancelServe)
+		defer stopStartupDeadline()
+	}
 
 	launcherClient, lerr := c.launcherFor(launcher)
 	if lerr != nil {
@@ -1462,10 +1619,10 @@ func (c *Controller) runTunnelLaunch(
 // The ticket it carries mints a credential on redemption, so the process keeps
 // authenticating on its own after this call returns, after the launcher goes to
 // sleep, and after the daemon restarts. Nothing about the launch is retried
-// here: the daemon's lazy relaunch is what brings a dead process back.
+// here: an on-demand relaunch can retry a dead process.
 func (c *Controller) runDirectLaunch(
 	ctx context.Context, executorID string, row executorinstall.Row,
-	launcher execpool.LiveExecutor, bin depotBinary,
+	launcher execpool.LiveExecutor, bin depotBinary, upgrading bool,
 ) (string, error) {
 	// MintCredential is what makes this ticket an ENROLMENT as well as a
 	// one-shot: a detached process has no other way to hold a credential, and
@@ -1490,6 +1647,10 @@ func (c *Controller) runDirectLaunch(
 	parent := c.baseCtx
 	if parent == nil {
 		parent = context.Background()
+	}
+	if upgrading {
+		// The automatic attempt's deadline also bounds the initial SSH RPC.
+		parent = ctx
 	}
 	launchCtx, cancelLaunch := context.WithCancel(parent)
 	defer cancelLaunch()
