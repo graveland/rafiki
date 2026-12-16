@@ -569,8 +569,10 @@ func (f *spawnForm) params(cur *clientstate.Currency) (spawnParams, string) {
 	if f.showsWorkspaceTools() {
 		p.workspaceTools = f.workspaceTools()
 	}
-	if p.switchSource != "" && !p.keepSource && p.model == f.sourceModel {
-		return spawnParams{}, "nothing to change: pick another model, or rename to clone this one"
+	// A switch to the same model on a different kind (claude -> fundi) is a real
+	// change: the kind is what differs.
+	if p.switchSource != "" && !p.keepSource && p.model == f.sourceModel && (f.sourceKind == "" || p.kind == f.sourceKind) {
+		return spawnParams{}, "nothing to change: pick another model or kind, or rename to clone this one"
 	}
 	// A switch exists to CHANGE the model: an empty row would "switch" to the
 	// daemon's default, which is not a decision anyone made. The fork-only

@@ -996,6 +996,12 @@ func TestSpawnFormSwitchPrefillsFromTheSource(t *testing.T) {
 	_, problem := c.form.params(c.currency)
 	ck.StrContains(problem, "nothing to change", "an unchanged switch must be refused")
 
+	// The same model on another kind is a real change (claude -> fundi).
+	c.form.sourceKind = protocol.KindClaude
+	_, problem = c.form.params(c.currency)
+	ck.Eq("", problem, "same model, different kind is not 'nothing to change'")
+	c.form.sourceKind = protocol.KindFundi
+
 	// A blank model row is not "the daemon's default" for a switch.
 	c.form.inputs[fieldModel].SetValue("")
 	_, problem = c.form.params(c.currency)
