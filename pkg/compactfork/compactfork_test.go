@@ -590,6 +590,7 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		Executors:          []string{"pima", "silvershift"},
 		ExecutorRef:        "ref",
 		Preset:             "preset",
+		PresetKindOverride: true,
 		Prefill:            []*rafikiv1.PrefillRead{{Path: "path"}},
 		Script:             &rafikiv1.SpawnRequest_ScriptSpec{},
 		ConfigDir:          "config",

@@ -398,6 +398,7 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		Executors:          req.Executors,
 		ExecutorRef:        req.ExecutorRef,
 		Preset:             req.Preset,
+		PresetKindOverride: req.PresetKindOverride,
 		Prefill:            req.Prefill,
 		Script:             req.Script,
 		ConfigDir:          req.ConfigDir,
