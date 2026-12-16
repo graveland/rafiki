@@ -253,13 +253,13 @@ reason, and `--force` is the acknowledgement.
 ### Upgrading agent context storage
 
 Stop **every daemon sharing the database** before running `rafikid migrate` through
-`0099` and `0100`. `0100` validates the composite foreign key for the active pin
+`0100` and `0101`. `0101` validates the composite foreign key for the active pin
 launch against the existing `conversations.child` rows. The column add takes
 `ACCESS EXCLUSIVE` on that table and the transaction holds it through FK
 validation and commit, blocking even reads. Size the maintenance window on a
 representative restored copy. Do not restart daemons until migration succeeds.
 
-`0099` refuses if a child has multiple open compactions (including `failed`).
+`0100` refuses if a child has multiple open compactions (including `failed`).
 Reconcile those operations explicitly while quiesced, then retry; migration does
 not choose a winner. Do not rewrite already-applied migrations. A snapshot made
 by a development build before versioned launch snapshots is not a verified
