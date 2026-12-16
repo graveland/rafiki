@@ -382,6 +382,48 @@ data: {"type":"message_stop"}
 	c.Eq(`{oops`, string(sraw))
 }
 
+// TestStreamMaxTokensClosesOpenBlocks pins the shape the API sends when
+// max_tokens cuts a response off mid-block: message_delta and message_stop
+// arrive with NO content_block_stop for the open block. A tool call cut off
+// mid-input must still be finalized and repaired, or its truncated fragments
+// reach the response and fail the first encode of the assistant message.
+func TestStreamMaxTokensClosesOpenBlocks(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	resp, dec := streamResponse(t, []byte(`event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"writing"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_1","name":"write","input":{},"caller":{"type":"direct"}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\": \"/tmp/x.sh\", \"content\": \"#!/bin/bash\\n"}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"max_tokens","stop_sequence":null},"usage":{"output_tokens":200}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`))
+	c.Eq(msg.StopMaxTokens, resp.StopReason, "stop reason")
+	c.Eq(2, len(resp.Content), "both blocks survive")
+	use, ok := resp.Content[1].(msg.ToolUse)
+	c.True(ok, "the cut tool call stays typed, got %T", resp.Content[1])
+	c.Eq("{}", string(use.Input), "the truncated input is repaired, not passed through")
+	raw, ok := dec.InvalidInput(1)
+	c.True(ok, "the truncated fragments must be retained")
+	c.Eq(`{"path": "/tmp/x.sh", "content": "#!/bin/bash\n`, string(raw))
+	_, err := anthropic.EncodeContent(msg.Message{Role: msg.Assistant, Content: resp.Content})
+	c.NoError(err, "the assistant message must encode")
+}
+
 // anthropicFixtures are the recorded Anthropic responses, each with a
 // whole-body and a streamed form.
 var anthropicFixtures = []string{

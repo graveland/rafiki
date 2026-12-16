@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -117,6 +118,9 @@ type Decoder struct {
 	blocks  map[int]*blockState
 	invalid map[int]json.RawMessage
 	done    bool
+	// pending holds events synthesized for one wire event that maps to
+	// several: the stops message_stop owes blocks the stream left open.
+	pending []msg.StreamEvent
 }
 
 // NewStreamDecoder wraps r in a decoder. The caller owns r and Close releases
@@ -152,6 +156,11 @@ func (d *Decoder) Close() error { return d.r.Close() }
 // failed response, not a short one.
 func (d *Decoder) Next() (msg.StreamEvent, error) {
 	for {
+		if len(d.pending) > 0 {
+			ev := d.pending[0]
+			d.pending = d.pending[1:]
+			return ev, nil
+		}
 		ev, ok, err := d.next()
 		if err != nil {
 			if errors.Is(err, io.EOF) && !d.done {
@@ -192,7 +201,7 @@ func (d *Decoder) next() (msg.StreamEvent, bool, error) {
 		return d.messageDelta(data)
 	case "message_stop":
 		d.done = true
-		return nil, false, nil
+		return nil, false, d.closeOpenBlocks()
 	case "error":
 		return nil, false, inBandError(data)
 	default:
@@ -408,19 +417,53 @@ func (d *Decoder) contentBlockStop(data []byte) (msg.StreamEvent, bool, error) {
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return nil, false, fmt.Errorf("anthropic: decode content_block_stop: %w", err)
 	}
-	state, ok := d.blocks[wire.Index]
-	if !ok {
-		return msg.BlockStop{Index: wire.Index}, true, nil
-	}
-	delete(d.blocks, wire.Index)
-	block, err := state.finalize()
+	ev, err := d.stopBlock(wire.Index)
 	if err != nil {
 		return nil, false, err
 	}
-	if state.invalidInput != nil {
-		d.invalid[wire.Index] = state.invalidInput
+	return ev, true, nil
+}
+
+// stopBlock finalizes the open block at index and returns its stop.
+func (d *Decoder) stopBlock(index int) (msg.StreamEvent, error) {
+	state, ok := d.blocks[index]
+	if !ok {
+		return msg.BlockStop{Index: index}, nil
 	}
-	return msg.BlockStop{Index: wire.Index, Block: block}, true, nil
+	delete(d.blocks, index)
+	block, err := state.finalize()
+	if err != nil {
+		return nil, err
+	}
+	if state.invalidInput != nil {
+		d.invalid[index] = state.invalidInput
+	}
+	return msg.BlockStop{Index: index, Block: block}, nil
+}
+
+// closeOpenBlocks queues a stop for every block still open at message_stop,
+// in index order. The API sends no content_block_stop for a block cut off by
+// max_tokens, so a tool call truncated mid-input arrives with only its start
+// and deltas; left open, its fragments would reach the response unvalidated
+// and fail the first encode. Stopping it here sends its input through the
+// same finalize and repair a stopped block's gets.
+func (d *Decoder) closeOpenBlocks() error {
+	if len(d.blocks) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(d.blocks))
+	for i := range d.blocks {
+		indices = append(indices, i)
+	}
+	slices.Sort(indices)
+	for _, i := range indices {
+		ev, err := d.stopBlock(i)
+		if err != nil {
+			return err
+		}
+		d.pending = append(d.pending, ev)
+	}
+	return nil
 }
 
 // blockState is one open content block: the block as it started, its own JSON,
