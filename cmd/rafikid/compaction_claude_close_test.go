@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -315,8 +316,19 @@ func TestCompactionClaudeCloseCLIWithDisconnectedExecutor(t *testing.T) {
 	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock)
 	a.NoError(err)
 	t.Cleanup(func() { _ = ln.Close() })
-	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "-v", "../rafiki", "-run", "^TestCloseRecoveryMountedRoutePeer$")
+	//nolint:staticcheck // SA1019: the test runs where it was built and needs that toolchain, not the one on PATH.
+	goBin := filepath.Join(runtime.GOROOT(), "bin", "go")
+	cmd := exec.CommandContext(t.Context(), goBin, "test", "-count=1", "-v", "../rafiki", "-run", "^TestCloseRecoveryMountedRoutePeer$")
 	cmd.Env = []string{"HOME=" + os.Getenv("HOME"), "TMPDIR=/tmp", "PATH=" + os.Getenv("PATH"), "RAFIKI_TEST_CLOSE_SOCKET=" + sock, "RAFIKI_TEST_CLOSE_CHILD=" + id}
+	// Keep the peer isolated while preserving the parent's toolchain and offline build settings.
+	for _, key := range []string{
+		"GOTOOLCHAIN", "GOFLAGS", "GOMODCACHE", "GOCACHE", "GOPROXY", "GOSUMDB", "GOENV", "GOPATH", "GOROOT", "CGO_ENABLED",
+		"XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_CONFIG_DIRS", "XDG_DATA_HOME", "XDG_DATA_DIRS", "XDG_RUNTIME_DIR", "XDG_STATE_HOME",
+	} {
+		if value, ok := os.LookupEnv(key); ok {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
 	out, err := cmd.CombinedOutput()
 	a.NoError(err, string(out))
 	a.StrContains(string(out), "--- PASS: TestCloseRecoveryMountedRoutePeer")
