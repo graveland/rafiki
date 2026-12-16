@@ -1042,7 +1042,7 @@ corresponding `RAFIKI_*` env var default; an explicit flag always wins.
 | `--lsp-config` | `$RAFIKI_LSP_CONFIG` | path to lsp.json (language server config). When absent, scans PATH for well-known LSP servers (gopls, rust-analyzer, …) automatically. |
 | `--no-lsp` | `$RAFIKI_LSP_DISABLE` | disable LSP entirely, including auto-detection |
 | `--spill-dir` | *(derived)* | directory for clipped tool output |
-| `--max-output-tokens` | `0` (default 16384) | per-turn output token cap |
+| `--max-output-tokens` | `0` (the model's maximum completion from the catalog, at most half its context window; 16384 when the catalog does not know the model) | per-turn output token cap; after a response is cut off the agent loop doubles it for the next call, up to that catalog maximum |
 | `--system-prompt` | — | override the base system prompt |
 | `--append-system-prompt` | — | append to the system prompt |
 | `--prefill` | — | JSON list of files/globs the engine reads before turn 1 (`[{"path":…,"start":…,"end":…}]`); normally set from the client's `--prefill-files` list (see "Pre-filled spawns" under `rafiki create`) |

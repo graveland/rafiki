@@ -119,6 +119,7 @@ type convConfig struct {
 	temperature    *float64
 	topK           *int64
 	maxTokens      int64
+	outputCeiling  int64
 	trim           TrimPolicy
 	authorKind     string
 	rateLimit      RateLimitPolicy
@@ -188,6 +189,11 @@ func TopK(k int64) ConvOption { return func(c *convConfig) { c.topK = &k } }
 
 // MaxTokens sets the default output cap (16384 when unset).
 func MaxTokens(n int64) ConvOption { return func(c *convConfig) { c.maxTokens = n } }
+
+// OutputCeiling records the most output tokens the model accepts per call, so
+// a caller raising the cap after a truncated turn never asks for more than the
+// upstream allows. 0 (the default) means unknown.
+func OutputCeiling(n int64) ConvOption { return func(c *convConfig) { c.outputCeiling = n } }
 
 // System sets the system prompt blocks. Prompt-cache breakpoints are
 // applied internally at request assembly per the conversation's CachePolicy —
@@ -625,6 +631,10 @@ func (conv *Conversation) Continue(ctx context.Context, opts ...SendOption) (*ms
 // max_tokens value sent to the upstream API). Callers can use this to
 // auto-bump the cap when a turn is truncated.
 func (conv *Conversation) OutputCap() int64 { return conv.cfg.maxTokens }
+
+// OutputCeiling returns the per-call output limit set by OutputCeiling, or 0
+// when it is unknown.
+func (conv *Conversation) OutputCeiling() int64 { return conv.cfg.outputCeiling }
 
 // History returns the stored WORKING set: the path from the conversation's head
 // to its root — the agent loop's orphan-analysis input.

@@ -66,13 +66,47 @@ func (rc *replayContext) replayer(origin convpkg.Origin) harness.Replayer {
 // It depends only on the node sequence and rc, so replayed history encodes to
 // the same bytes every turn.
 func forRequest(n *convpkg.Node, rc *replayContext) msg.Message {
+	var m msg.Message
 	if n.Origin == convpkg.OriginUnclassified || n.Origin == convpkg.OriginFundi {
-		return stripBorrowedThinking(n, n.Msg, rc)
+		m = n.Msg
+	} else if r := rc.replayer(n.Origin); r != nil {
+		m = r.Replay(n.Msg)
+	} else {
+		m = harness.For(n.Origin).ForeignReplay(n.Msg)
 	}
-	if r := rc.replayer(n.Origin); r != nil {
-		return stripBorrowedThinking(n, r.Replay(n.Msg), rc)
+	return dropTrailingThinking(stripBorrowedThinking(n, m, rc))
+}
+
+// truncatedThinkingPlaceholder stands in for an assistant message that held
+// nothing but thinking.
+const truncatedThinkingPlaceholder = "[response cut off by the output token limit while reasoning; the reasoning was not kept]"
+
+// dropTrailingThinking removes the thinking blocks that end an assistant
+// message. Only a response the output token limit cut off while the model was
+// still reasoning ends that way, and Anthropic refuses any request carrying
+// one ("The final block in an assistant message cannot be `thinking`"), which
+// would wedge the conversation on every later call. A message left empty keeps
+// a placeholder so the turns still alternate. The stored node is untouched.
+func dropTrailingThinking(m msg.Message) msg.Message {
+	if m.Role != msg.Assistant {
+		return m
 	}
-	return stripBorrowedThinking(n, harness.For(n.Origin).ForeignReplay(n.Msg), rc)
+	end := len(m.Content)
+	for end > 0 {
+		if _, ok := m.Content[end-1].(msg.Thinking); !ok {
+			break
+		}
+		end--
+	}
+	if end == len(m.Content) {
+		return m
+	}
+	kept := append([]msg.Block(nil), m.Content[:end]...)
+	if len(kept) == 0 {
+		kept = append(kept, msg.Text{Text: truncatedThinkingPlaceholder})
+	}
+	m.Content = kept
+	return m
 }
 
 // stripBorrowedThinking drops every thinking block from a borrowed assistant

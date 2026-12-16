@@ -395,3 +395,26 @@ func TestOwnThinkingIsNeverStripped(t *testing.T) {
 	c.EqDeep([]msg.Block{thinking, msg.Text{Text: "the answer"}}, msgs[0].Content,
 		"own thinking is kept")
 }
+
+// TestForRequestDropsTrailingThinking pins the shape a response cut off by
+// max_tokens while still reasoning leaves behind: an assistant message ending
+// in thinking, which Anthropic refuses ("The final block in an assistant
+// message cannot be `thinking`") on every later call. Trailing thinking is
+// dropped on the way out, an emptied message keeps a placeholder, thinking
+// that precedes other content is kept, and the stored node is untouched.
+func TestForRequestDropsTrailingThinking(t *testing.T) {
+	c := assert.NewAborting(t)
+	thinking := msg.Thinking{Text: "let me consider", Sig: msg.Signature{Value: "sig"}}
+
+	onlyThinking := originRow(0, convpkg.OriginFundi, msg.Assistant, thinking)
+	got := forRequest(onlyThinking, nil)
+	c.EqDeep([]msg.Block{msg.Text{Text: truncatedThinkingPlaceholder}}, got.Content, "a thinking-only message becomes the placeholder")
+	c.EqDeep([]msg.Block{thinking}, onlyThinking.Msg.Content, "the stored node is untouched")
+
+	trailing := originRow(0, convpkg.OriginFundi, msg.Assistant, thinking, msg.Text{Text: "partial"}, thinking)
+	got = forRequest(trailing, nil)
+	c.EqDeep([]msg.Block{thinking, msg.Text{Text: "partial"}}, got.Content, "only the trailing thinking goes")
+
+	user := originRow(0, convpkg.OriginFundi, msg.User, msg.Text{Text: "hi"})
+	c.EqDeep(user.Msg.Content, forRequest(user, nil).Content, "a user message is unchanged")
+}

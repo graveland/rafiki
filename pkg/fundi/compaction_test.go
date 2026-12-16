@@ -333,3 +333,44 @@ func indexOf(types []string, want string) int {
 	}
 	return -1
 }
+
+// TestOutputCapsFromCatalog pins how a fundi child's max_tokens is chosen when
+// the operator sets none: the model's maximum completion from the catalog,
+// halved when that would take more than half the context window, never below
+// the old 16384 default unless the model's own maximum is lower, and 0 (keep
+// the conversation default) for a model the catalog does not know.
+func TestOutputCapsFromCatalog(t *testing.T) {
+	c := assert.NewCollecting(t)
+	cat := routing.NewModelCatalog(nil, time.Hour, nil)
+	cat.SeedForTest([]routing.CatalogEntry{
+		{ID: "anthropic/claude-opus-5.5", Created: 1, ContextLength: 1000000, MaxCompletionTokens: 128000},
+		{ID: "small/window", Created: 1, ContextLength: 131072, MaxCompletionTokens: 131072},
+		{ID: "tiny/window", Created: 1, ContextLength: 20000, MaxCompletionTokens: 20000},
+		{ID: "short/output", Created: 1, ContextLength: 200000, MaxCompletionTokens: 8192},
+		{ID: "no/max", Created: 1, ContextLength: 200000},
+	})
+	client, err := llm.NewClient(llm.WithProviderSender("anthropic", neverSender{}), llm.WithCatalog(cat), llm.WithDefaultModel("claude-x"))
+	c.Require().NoError(err)
+
+	for _, tc := range []struct {
+		kind            providers.Kind
+		model           string
+		window          int
+		maxTokens, ceil int
+		why             string
+	}{
+		{providers.KindAnthropic, "claude-opus-5-5", 0, 128000, 128000, "the model's own maximum, through the anthropic id mapping"},
+		{providers.KindAnthropicOpenRouter, "small/window", 0, 65536, 65536, "at most half the window"},
+		{providers.KindAnthropicOpenRouter, "tiny/window", 0, 16384, 16384, "never below the old default when the model allows it"},
+		{providers.KindAnthropicOpenRouter, "short/output", 0, 8192, 8192, "never above the model's own maximum"},
+		{providers.KindAnthropicOpenRouter, "small/window", 400000, 131072, 131072, "a provider-reported window outranks the catalog's"},
+		{providers.KindAnthropicOpenRouter, "no/max", 0, 0, 0, "no reported maximum keeps the conversation default"},
+		{providers.KindAnthropicOpenRouter, "not/in-catalog", 0, 0, 0, "an unknown model keeps the conversation default"},
+	} {
+		gotMax, gotCeil := outputCaps(client, tc.kind, tc.model, tc.window)
+		c.Eq(tc.maxTokens, gotMax, "%s: max_tokens (%s)", tc.model, tc.why)
+		c.Eq(tc.ceil, gotCeil, "%s: ceiling (%s)", tc.model, tc.why)
+	}
+	gotMax, _ := outputCaps(nil, providers.KindAnthropic, "claude-opus-5-5", 0)
+	c.Eq(0, gotMax, "nil client")
+}

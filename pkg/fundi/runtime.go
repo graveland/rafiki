@@ -41,7 +41,7 @@ import (
 type RuntimeOptions struct {
 	Model                             string
 	ThinkingBudget                    int64
-	MaxOutputTokens                   int // 0 = default (4096); per-turn output cap sent to upstream
+	MaxOutputTokens                   int // 0 = the catalog maximum for the model (16384 when unknown); per-turn output cap sent to upstream
 	SystemPromptOverride              string
 	AppendSystemPrompt                string
 	MemoryBlock                       string

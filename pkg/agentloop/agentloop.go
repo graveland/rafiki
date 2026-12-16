@@ -19,12 +19,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 
 	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -490,33 +492,24 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 			}
 
 		case msg.StopMaxTokens:
-			// The model hit the output cap. Bump it for the next iteration so the
-			// continuation isn't immediately truncated again.
-			if bumped == 0 {
-				bumped = baseCap * 2
-			} else {
-				bumped *= 2
+			// The model hit the output cap. Raise it for the next iteration so
+			// the continuation isn't immediately truncated again, but never past
+			// the model's own per-call limit: the upstream refuses a max_tokens
+			// above it.
+			bumped = nextOutputCap(baseCap, bumped, conv.OutputCeiling())
+			// Tool calls from a truncated message have incomplete arguments and
+			// do not run. Fail each one, then tell the model what happened in
+			// the same user message, so the history never ends on the cut
+			// assistant message.
+			toolUses := extractToolUses(resp.Content)
+			stats.ToolCalls += len(toolUses)
+			if _, err := appendUser(ctx, conv, ev, truncatedTurnContent(resp.Content, toolUses)); err != nil {
+				return &Result{Stats: stats}, fmt.Errorf("agentloop: persist truncated-response notice: %w", err)
 			}
-			// Tool calls from a truncated message may have incomplete arguments —
-			// fail them all so the model can re-issue them on the next turn.
-			if toolUses := extractToolUses(resp.Content); len(toolUses) > 0 {
-				stats.ToolCalls += len(toolUses)
-				for _, tu := range toolUses {
-					result := msg.ToolResult{
-						ToolUseID: tu.id,
-						Content: []msg.Block{msg.Text{Text: fmt.Sprintf(
-							"Response hit output token limit — tool call %q may have truncated arguments. Re-issue if needed.", tu.name)}},
-						IsError: true,
-					}
-					if _, err := conv.AppendUser(ctx, []msg.Block{result}); err != nil {
-						return &Result{Stats: stats}, fmt.Errorf("agentloop: persist truncated tool result: %w", err)
-					}
-				}
-				if ev != nil && ev.PendingUser != nil {
-					if extra := ev.PendingUser(); len(extra) > 0 {
-						if _, err := appendUser(ctx, conv, ev, extra); err != nil {
-							return &Result{Stats: stats}, fmt.Errorf("agentloop: appending steer content: %w", err)
-						}
+			if ev != nil && ev.PendingUser != nil {
+				if extra := ev.PendingUser(); len(extra) > 0 {
+					if _, err := appendUser(ctx, conv, ev, extra); err != nil {
+						return &Result{Stats: stats}, fmt.Errorf("agentloop: appending steer content: %w", err)
 					}
 				}
 			}
@@ -597,6 +590,53 @@ type toolUse struct {
 	input json.RawMessage
 }
 
+// Notices for a response cut off by the output token limit. They follow Claude
+// Code's recovery wording: the cut tool calls did not run, the model should not
+// produce the same content again, and it should split the work up.
+const (
+	truncatedToolResult = "This tool call was cut off by the output token limit before its arguments were complete, so it did not run."
+	truncatedNotice     = "Your previous response was cut off because it exceeded the output token limit. Any tool call in it that had not finished did not run. Do not produce the same content again in one piece, even reworded: break the remaining work into smaller pieces (for a large file, write a first part and then append the rest in further calls). If you were cut off mid-thought, pick up where you left off."
+	truncatedThinking   = "Your previous response hit the output token limit while you were still reasoning, before it produced any text or tool call, so there is nothing to resume. Continue from the conversation above: reason much more briefly and produce your answer or next tool call well within the output limit."
+)
+
+// truncatedTurnContent is the user message that answers a response cut off by
+// the output token limit: an error result for each tool call it contained,
+// then a notice telling the model what happened. A response that produced no
+// text and no tool call was cut off while thinking, which gets its own notice.
+func truncatedTurnContent(content []msg.Block, toolUses []toolUse) []msg.Block {
+	blocks := make([]msg.Block, 0, len(toolUses)+1)
+	for _, tu := range toolUses {
+		blocks = append(blocks, msg.ToolResult{
+			ToolUseID: tu.id,
+			Content:   []msg.Block{msg.Text{Text: truncatedToolResult}},
+			IsError:   true,
+		})
+	}
+	notice := truncatedNotice
+	if !hasVisibleText(content) && len(toolUses) == 0 {
+		notice = truncatedThinking
+	}
+	text, err := inject.Render(inject.KindContext, notice)
+	if err != nil {
+		text = notice
+	}
+	return append(blocks, msg.Text{Text: text})
+}
+
+// nextOutputCap returns the output cap for the call after a truncated one:
+// double the current cap (the conversation default the first time), clamped
+// to ceiling when ceiling is known.
+func nextOutputCap(base, current, ceiling int64) int64 {
+	next := current * 2
+	if current == 0 {
+		next = base * 2
+	}
+	if ceiling > 0 && next > ceiling {
+		next = ceiling
+	}
+	return next
+}
+
 func extractToolUses(content []msg.Block) []toolUse {
 	var out []toolUse
 	for _, block := range content {
@@ -605,6 +645,16 @@ func extractToolUses(content []msg.Block) []toolUse {
 		}
 	}
 	return out
+}
+
+// hasVisibleText reports whether content carries any non-blank text block.
+func hasVisibleText(content []msg.Block) bool {
+	for _, block := range content {
+		if text, ok := block.(msg.Text); ok && strings.TrimSpace(text.Text) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func firstText(content []msg.Block) (string, bool) {

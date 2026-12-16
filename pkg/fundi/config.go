@@ -73,7 +73,9 @@ type Config struct {
 	ContextWindow int
 
 	// MaxOutputTokens is the per-turn output cap sent as max_tokens to the
-	// upstream API. Zero means use the default (16384). This is NOT a hard
+	// upstream API. Zero means the model's maximum completion from the catalog
+	// (at most half its context window), or 16384 when the catalog does not
+	// know the model. This is NOT a hard
 	// limit the agent enforces — the upstream enforces it — and hitting it
 	// is recoverable: the agent loop fails any truncated tool calls and
 	// continues to give the model another turn budget.
@@ -406,8 +408,19 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 	if c.ForkFromNodeID != "" {
 		convOpts = append(convOpts, llm.ForkFrom(c.ForkFromNodeID))
 	}
-	if c.MaxOutputTokens > 0 {
+	// The output cap: the operator's when set, else the model's own maximum
+	// from the catalog (see outputCaps). The ceiling bounds the raise the agent
+	// loop makes after a response is cut off, so it never asks for more than
+	// the model accepts.
+	catalogCap, ceiling := outputCaps(client, p.Kind, modelID, c.ContextWindow)
+	switch {
+	case c.MaxOutputTokens > 0:
 		convOpts = append(convOpts, llm.MaxTokens(int64(c.MaxOutputTokens)))
+	case catalogCap > 0:
+		convOpts = append(convOpts, llm.MaxTokens(int64(catalogCap)))
+	}
+	if ceiling > 0 {
+		convOpts = append(convOpts, llm.OutputCeiling(int64(max(ceiling, c.MaxOutputTokens))))
 	}
 
 	eng, err := NewEngine(EngineConfig{

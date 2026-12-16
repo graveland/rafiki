@@ -165,7 +165,7 @@ func newConvByRef(t *testing.T, pool *pgxpool.Pool, sender llm.Sender, ref strin
 	return conv
 }
 
-func newConv(t *testing.T, pool *pgxpool.Pool, sender llm.Sender) *llm.Conversation {
+func newConv(t *testing.T, pool *pgxpool.Pool, sender llm.Sender, opts ...llm.ConvOption) *llm.Conversation {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
@@ -176,8 +176,8 @@ func newConv(t *testing.T, pool *pgxpool.Pool, sender llm.Sender) *llm.Conversat
 		llm.WithDefaultModel("claude-test"),
 	)
 	ck.NoError(err)
-	conv, err := c.Conversation(context.Background(), llm.NewConversation("", "loop-test"),
-		llm.Model("claude-test"), llm.SystemText("test system"))
+	conv, err := c.Conversation(context.Background(), append([]llm.ConvOption{llm.NewConversation("", "loop-test"),
+		llm.Model("claude-test"), llm.SystemText("test system")}, opts...)...)
 	ck.NoError(err)
 	return conv
 }
@@ -513,15 +513,21 @@ func TestDriveHandlesMaxTokensTextOnly(t *testing.T) {
 	c.Eq(16384, params[0].MaxTokens, "call 0 MaxTokens")
 	// Second call is the bump: 16384 * 2 = 32768.
 	c.Eq(32768, params[1].MaxTokens, "call 1 MaxTokens")
+	last := params[1].Messages[len(params[1].Messages)-1]
+	c.Eq(msg.User, last.Role, "the continuation ends on the notice, not the cut assistant message")
+	c.Require().Len(last.Content, 1, "just the notice")
+	c.StrContains(last.Content[0].(msg.Text).Text, "cut off because it exceeded the output token limit", "notice")
 }
 
 // When max_tokens truncates a tool_use turn, every tool call must be failed
 // (is_error) — the model had its output cap hit and the arguments may be
-// incomplete, so executing them is unsafe.
+// incomplete, so executing them is unsafe. The failures and the notice telling
+// the model to split the work up travel in ONE user message, so the history
+// never ends on the cut assistant message.
 func TestDriveHandlesMaxTokensWithToolCalls(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := testPool(t)
-	sender := &scriptedSender{scripts: []string{
+	sender := &trackingSender{scripts: []string{
 		`{"id":"msg1","type":"message","role":"assistant","model":"m",
 		  "content":[{"type":"tool_use","id":"toolu_x","name":"alpha","input":{"k":"partial"}},
 		             {"type":"tool_use","id":"toolu_y","name":"beta","input":{"k":"also_partial"}}],
@@ -535,16 +541,65 @@ func TestDriveHandlesMaxTokensWithToolCalls(t *testing.T) {
 	// No tools should have been executed — both were truncated.
 	c.Empty(tools.executedNames(), "executed")
 	c.Eq("final analysis", result.Text, "Text")
-	// The conversation must contain is_error results for both tools.
-	rows := messageRows(t, pool, conv.ID)
-	found := 0
-	for _, row := range rows {
-		if strings.Contains(row, "tool_result") && strings.Contains(row, `"is_error": true`) &&
-			strings.Contains(row, "truncated") {
-			found++
-		}
+	params := sender.allParams()
+	c.Require().Len(params, 2, "calls")
+	last := params[1].Messages[len(params[1].Messages)-1]
+	c.Eq(msg.User, last.Role, "the continuation ends on the notice, not the cut assistant message")
+	c.Require().Len(last.Content, 3, "two tool failures and the notice in one message")
+	for i, id := range []string{"toolu_x", "toolu_y"} {
+		res, ok := last.Content[i].(msg.ToolResult)
+		c.Require().True(ok, "block %d is a tool result, got %T", i, last.Content[i])
+		c.Eq(id, res.ToolUseID, "block %d tool id", i)
+		c.True(res.IsError, "block %d is an error", i)
+		c.StrContains(res.Content[0].(msg.Text).Text, "did not run", "block %d says the call did not run", i)
 	}
-	c.Eq(2, found, "found")
+	notice, ok := last.Content[2].(msg.Text)
+	c.Require().True(ok, "the notice is text, got %T", last.Content[2])
+	c.StrContains(notice.Text, "break the remaining work into smaller pieces", "notice")
+	c.StrContains(notice.Text, `<rafiki-event source="context">`, "the notice is rafiki's envelope")
+}
+
+// A response cut off while still thinking (no text, no tool call) gets its own
+// notice: there is nothing to resume, so the model is told to reason briefly.
+func TestDriveHandlesMaxTokensThinkingOnly(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	sender := &trackingSender{scripts: []string{
+		`{"id":"msg1","type":"message","role":"assistant","model":"m",
+		  "content":[{"type":"thinking","thinking":"let me consider","signature":"sig"}],
+		  "stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":3}}`,
+		respEndTurn,
+	}}
+	conv := newConv(t, pool, sender)
+	_, err := Run(context.Background(), conv, &fakeTools{}, nil, llm.UserText("go"))
+	c.Require().NoError(err, "Run")
+	params := sender.allParams()
+	c.Require().Len(params, 2, "calls")
+	last := params[1].Messages[len(params[1].Messages)-1]
+	c.Eq(msg.User, last.Role, "the continuation ends on the notice")
+	text, ok := last.Content[len(last.Content)-1].(msg.Text)
+	c.Require().True(ok, "notice is text")
+	c.StrContains(text.Text, "while you were still reasoning", "thinking notice")
+}
+
+// The raised cap after a truncated turn never exceeds the model's per-call
+// output limit.
+func TestDriveMaxTokensBumpStopsAtCeiling(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	sender := &trackingSender{scripts: []string{
+		`{"id":"msg1","type":"message","role":"assistant","model":"m",
+		  "content":[{"type":"text","text":"I'll start by "}],
+		  "stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":3}}`,
+		respEndTurn,
+	}}
+	conv := newConv(t, pool, sender, llm.MaxTokens(20000), llm.OutputCeiling(30000))
+	_, err := Run(context.Background(), conv, &fakeTools{}, nil, llm.UserText("go"))
+	c.Require().NoError(err, "Run")
+	params := sender.allParams()
+	c.Require().Len(params, 2, "calls")
+	c.Eq(20000, params[0].MaxTokens, "call 0 MaxTokens")
+	c.Eq(30000, params[1].MaxTokens, "call 1 is clamped to the ceiling, not doubled to 40000")
 }
 
 // A failing tool becomes an is_error result and the loop continues — never a

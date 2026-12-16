@@ -483,6 +483,42 @@ func compactionContextWindow(client *llm.Client, kind providers.Kind, modelID st
 	return 0
 }
 
+// defaultOutputCap is the per-call output cap when neither the operator nor the
+// catalog names one.
+const defaultOutputCap = 16384
+
+// outputCaps returns the per-call output cap (max_tokens) and the ceiling a
+// raised cap may reach after a truncated turn, both from the catalog's maximum
+// completion for the child's model. A model the catalog does not know returns
+// 0, 0: the conversation keeps its own default and a raise is unclamped.
+//
+// The cap is at most half the context window, so a long conversation still
+// leaves room for its prompt on a small-window model; it never drops below
+// defaultOutputCap unless the model's own maximum is lower. window is the
+// serving provider's context window when it reported one (EngineConfig's
+// ContextWindow), else the catalog's.
+func outputCaps(client *llm.Client, kind providers.Kind, modelID string, window int) (maxTokens, ceiling int) {
+	cat := catalogOf(client)
+	if cat == nil {
+		return 0, 0
+	}
+	ctxLen, maxCompletion, ok := cat.ContextWindow(catalogModelID(kind, modelID))
+	if !ok || maxCompletion <= 0 {
+		return 0, 0
+	}
+	if window <= 0 {
+		window = ctxLen
+	}
+	limit := maxCompletion
+	if window > 0 && limit > window/2 {
+		limit = window / 2
+	}
+	if floor := min(defaultOutputCap, maxCompletion); limit < floor {
+		limit = floor
+	}
+	return limit, limit
+}
+
 // pricerFor derives the turn pricer from the client's model catalog, mapping
 // the provider-local model id through catalogModelID first.
 //
