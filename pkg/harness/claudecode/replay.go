@@ -50,6 +50,13 @@ func fundiName(name string) (string, bool) {
 		return mapped, true
 	}
 	if rest, ok := strings.CutPrefix(name, rafikiMCPPrefix); ok && rest != "" {
+		// The MCP face's workspace tools are Claude-shaped (Read, Write, Edit,
+		// Bash: pkg/fundi/tools/claude_shaped.go) and take Claude Code's own
+		// arguments, so they map exactly like the built-ins; every other
+		// rafiki tool is spelled the same on both sides.
+		if mapped, ok := fundiTools[rest]; ok {
+			return mapped, true
+		}
 		return rest, true
 	}
 	return "", false
@@ -104,8 +111,47 @@ func (r *Replayer) Replay(m msg.Message) msg.Message {
 	if len(out) == 0 {
 		return m
 	}
-	m.Content = out
+	m.Content = resultsFirst(out)
 	return m
+}
+
+// resultsFirst moves a message's tool_result blocks to its front, keeping the
+// relative order inside each group. The Anthropic API requires every
+// tool_result of a user message to precede any other block, but a result that
+// became text keeps its position in the message: in a parallel call where one
+// result was rendered as text and a later one stayed a tool_result, the text
+// would otherwise land first and the provider refuses the whole request
+// ("tool_use ids were found without tool_result blocks immediately after").
+func resultsFirst(blocks []msg.Block) []msg.Block {
+	i := 0
+	for i < len(blocks) {
+		if _, ok := blocks[i].(msg.ToolResult); !ok {
+			break
+		}
+		i++
+	}
+	moved := false
+	for _, b := range blocks[i:] {
+		if _, ok := b.(msg.ToolResult); ok {
+			moved = true
+			break
+		}
+	}
+	if !moved {
+		return blocks
+	}
+	out := make([]msg.Block, 0, len(blocks))
+	for _, b := range blocks {
+		if _, ok := b.(msg.ToolResult); ok {
+			out = append(out, b)
+		}
+	}
+	for _, b := range blocks {
+		if _, ok := b.(msg.ToolResult); !ok {
+			out = append(out, b)
+		}
+	}
+	return out
 }
 
 // resultBlocks renders a result whose call became text: the wrapped text

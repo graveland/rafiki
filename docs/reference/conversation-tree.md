@@ -707,12 +707,17 @@ through that harness's `Replayer`, consulted from `forRequest`
 renders that call's result as text too.
 
 - Tool names map `Read→read`, `Edit→edit`, `Write→write`, `Glob→Glob`,
-  `Grep→Grep`, `Bash→bash`, `mcp__rafiki__<x>→<x>`, and only when the child has
-  that tool.
+  `Grep→Grep`, `Bash→bash`, `mcp__rafiki__<x>→<x>` (the MCP face's Claude-shaped
+  `mcp__rafiki__Read|Write|Edit|Bash` take the same lower-case mapping), and only
+  when the child has that tool.
 - Everything else renders as text, call and result both, wrapped in
   self-describing `<borrowed_tool_call tool="…">` /
   `<borrowed_tool_result tool="…">` blocks that stay in their original roles:
-  the call in the assistant message, its result in the user message.
+  the call in the assistant message, its result in the user message. A user
+  message's real `tool_result` blocks are moved ahead of any text, because the
+  Anthropic API refuses a request whose tool_result follows other content; a
+  parallel call with one texted and one kept result would otherwise put the
+  text first (`resultsFirst`, `TestReplayKeepsToolResultsFirstInAParallelMessage`).
 
 The pair travels together because a `tool_result` whose call became text is
 silently dropped by OpenRouter — leaving one behind loses the output with no

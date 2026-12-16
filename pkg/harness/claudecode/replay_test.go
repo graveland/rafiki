@@ -278,3 +278,68 @@ func TestReplayIsByteIdenticalAcrossReplayers(t *testing.T) {
 
 	c.EqDeep(encode(), encode(), "two replays of one history encode identically")
 }
+
+// TestReplayMapsRafikiMCPWorkspaceTools pins that the Claude-shaped workspace
+// tools the MCP face serves (mcp__rafiki__Bash and friends) map to fundi's own
+// lower-case tools instead of the nonexistent "Bash": a coordinator whose
+// history is mostly those calls keeps them as calls.
+func TestReplayMapsRafikiMCPWorkspaceTools(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	for claude, fundi := range map[string]string{"Bash": "bash", "Read": "read", "Write": "write", "Edit": "edit"} {
+		got := NewReplayer(hasTools(fundi)).Replay(message(msg.Assistant,
+			msg.ToolUse{ID: "t1", Name: "mcp__rafiki__" + claude, Input: json.RawMessage(`{}`)}))
+		use, ok := got.Content[0].(msg.ToolUse)
+		c.Require().True(ok, claude+" stays a tool_use")
+		c.Eq(fundi, use.Name, claude)
+	}
+}
+
+// TestReplayKeepsToolResultsFirstInAParallelMessage is the failure a model
+// switch hit: one parallel call is rendered as text (the run lacks its tool)
+// and its sibling stays a call. The text result must not precede the real
+// tool_result, or the provider rejects the request.
+func TestReplayKeepsToolResultsFirstInAParallelMessage(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	r := NewReplayer(hasTools("memory_append"))
+	call := r.Replay(message(msg.Assistant,
+		msg.ToolUse{ID: "a", Name: "mcp__other__thing", Input: json.RawMessage(`{}`)},
+		msg.ToolUse{ID: "b", Name: "mcp__rafiki__memory_append", Input: json.RawMessage(`{}`)}))
+	c.Require().Len(call.Content, 2)
+	_, firstIsText := call.Content[0].(msg.Text)
+	c.True(firstIsText, "the unmapped call is text")
+	_, secondIsUse := call.Content[1].(msg.ToolUse)
+	c.True(secondIsUse, "the mapped call stays a call")
+
+	got := r.Replay(message(msg.User,
+		msg.ToolResult{ToolUseID: "a", Content: []msg.Block{msg.Text{Text: "A"}}},
+		msg.ToolResult{ToolUseID: "b", Content: []msg.Block{msg.Text{Text: "B"}}},
+		msg.Text{Text: "user note"}))
+
+	c.Require().Len(got.Content, 3)
+	res, ok := got.Content[0].(msg.ToolResult)
+	c.Require().True(ok, "the real tool_result leads")
+	c.Eq("b", res.ToolUseID)
+	text1, ok := got.Content[1].(msg.Text)
+	c.Require().True(ok)
+	c.Eq(resultText("mcp__other__thing", "A"), text1.Text, "the texted result follows, in order")
+	text2, ok := got.Content[2].(msg.Text)
+	c.Require().True(ok)
+	c.Eq("user note", text2.Text, "other blocks keep their order after the results")
+}
+
+// TestReplayResultsFirstLeavesOrderedMessagesAlone: a message that already
+// leads with its tool_results is returned as it was.
+func TestReplayResultsFirstLeavesOrderedMessagesAlone(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	in := []msg.Block{
+		msg.ToolResult{ToolUseID: "a"}, msg.ToolResult{ToolUseID: "b"}, msg.Text{Text: "x"},
+	}
+	out := resultsFirst(in)
+	c.Eq(len(in), len(out))
+	for i := range in {
+		c.True(fmt.Sprintf("%T", in[i]) == fmt.Sprintf("%T", out[i]), "block %d keeps its type", i)
+	}
+}
