@@ -97,12 +97,13 @@
   child's model resolves once at spawn, changing a conversation's model is a
   fork too: `rafiki models switch <child> <model>` (cockpit `M`) spawns the
   fork on the new model — cross-provider included, claude conversation to an
-  OpenRouter id — then closes the source and renames the fork into its name,
+  OpenRouter id — moves the source's open schedules to it, then closes the source and renames the fork into its name,
   so the rail reads "same conversation, new model" while the old one stays
   queryable one fork edge behind. In the cockpit the switch form opens with
   the source's name filled in (`/model [id]` in the input box opens the same
   form): leave the name and the fork replaces the source; change or clear it
-  and the fork is a clone under the new name while the source keeps running.
+  and the fork is a clone under the new name while the source keeps running
+  and keeps its schedules.
   A claude child's form opens on kind claude, which restarts it in place on
   another Anthropic model (same child, same session); set the kind to fundi to
   fork it onto any other model instead.

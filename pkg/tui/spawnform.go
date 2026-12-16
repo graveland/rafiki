@@ -1399,7 +1399,7 @@ func (c *Cockpit) switchTailCmd(m spawnedMsg) tea.Cmd {
 // notice that stays on screen, and a warning it overwrote is one nobody read.
 func (c *Cockpit) applySwitched(m switchedMsg) {
 	if m.err != nil {
-		c.setAlert(withWarnings(fmt.Sprintf("switch incomplete: %v — both %s and %s exist", m.err, m.source, m.newID), m.warnings))
+		c.setAlert(withWarnings(fmt.Sprintf("switch incomplete: %v — source %s, continuation %s (open schedules carried to continuation)", m.err, m.source, m.newID), m.warnings))
 		return
 	}
 	if m.name != "" {

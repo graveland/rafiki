@@ -146,10 +146,11 @@ func switchSpawnRequest(src *rafikiv1.ChildSummary, sourceChildID, model string)
 		ParentChildId: parent,
 		// The source's cwd: a switch continues the same work, and Spawn
 		// refuses a cwd its machine cannot see.
-		Cwd:          src.GetCwd(),
-		Kind:         protocol.KindFundi,
-		Model:        model,
-		HomeExecutor: src.GetLabels()["rafiki/home-executor"],
+		Cwd:                src.GetCwd(),
+		Kind:               protocol.KindFundi,
+		Model:              model,
+		HomeExecutor:       src.GetLabels()["rafiki/home-executor"],
+		CarrySchedulesFrom: sourceChildID,
 		ForkFrom: &rafikiv1.SpawnRequest_ForkFrom{
 			// Empty cursor: the source's last completed turn — the newest
 			// point a fork may legally start after.
@@ -284,7 +285,7 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 	}
 	kt, _ := cmd.Flags().GetDuration("kill-timeout")
 	if err := closeChildConnect(ctx, ctrl, childID, scope, 0, kt, true, os.Stderr); err != nil {
-		return fmt.Errorf("switch incomplete — %s spawned on %s, but closing %s failed: %w (finish with `rafiki close %s` + `rafiki rename %s <name>`)",
+		return fmt.Errorf("switch incomplete (open schedules carried to the new child) — %s spawned on %s, but closing %s failed: %w (finish with `rafiki close %s` + `rafiki rename %s <name>`)",
 			newID, model, childID, err, childID, newID)
 	}
 	fmt.Printf("closed %s\n", childID)
@@ -292,14 +293,14 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 	name := src.GetName()
 	if name != "" {
 		if _, err := ctrl.Rename(ctx, connect.NewRequest(&rafikiv1.RenameRequest{ChildId: newID, Name: name})); err != nil {
-			return fmt.Errorf("switch incomplete — %s closed, but renaming %s to %q failed: %w (`rafiki rename %s %s` finishes it)",
+			return fmt.Errorf("switch incomplete (open schedules carried to the new child) — %s closed, but renaming %s to %q failed: %w (`rafiki rename %s %s` finishes it)",
 				childID, newID, name, err, newID, name)
 		}
 		fmt.Printf("renamed %s to %s\n", newID, name)
 	}
 	if routing := src.GetRouting(); routing != "" {
 		if _, err := ctrl.SetRouting(ctx, connect.NewRequest(&rafikiv1.SetRoutingRequest{ChildId: newID, Delta: routing})); err != nil {
-			return fmt.Errorf("switch incomplete — %s is renamed and closed, but replaying routing %q onto %s failed: %w (`rafiki route set %s <spec>` finishes it)",
+			return fmt.Errorf("switch incomplete (open schedules carried to the new child) — %s is renamed and closed, but replaying routing %q onto %s failed: %w (`rafiki route set %s <spec>` finishes it)",
 				childID, routing, newID, err, newID)
 		}
 		fmt.Printf("routing %s replayed onto %s\n", routing, newID)

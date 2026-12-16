@@ -466,6 +466,7 @@ class Client:
         max_depth: "int | None" = None,
         max_children: "int | None" = None,
         skip_derived_index: bool = False,
+        carry_schedules_from: str | None = None,
         fork_from: "dict | _gen.control_pb.SpawnRequest.ForkFrom | None" = None,
         from_tag: "str | None" = None,
         notify: "Literal['all', 'result'] | None" = None,
@@ -497,6 +498,9 @@ class Client:
         ``skip_derived_index``: True means the recall indexer will not embed
         or summarise this child's conversations or its descendants'; keyword
         search still works; inherited by the subtree.
+
+        ``carry_schedules_from`` is operator-only. It moves the source child's
+        open schedules onto this child, independently of ``fork_from``.
 
         ``fork_from`` starts the child from a point in another child's
         history — a dict ``{"child_id": ..., "cursor": ...}`` or a generated
@@ -595,6 +599,8 @@ class Client:
                 p if isinstance(p, _gen.control_pb.PrefillRead) else _gen.control_pb.PrefillRead(**p)
                 for p in prefill
             ]
+        if carry_schedules_from is not None:
+            req.carry_schedules_from = carry_schedules_from
         if fork_from is not None:
             req.fork_from = (
                 fork_from

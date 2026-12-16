@@ -78,6 +78,11 @@ const (
 	operatorOnlyFieldMax protoreflect.FieldNumber = 29
 )
 
+// Fields outside the original operator-only range are classified explicitly.
+func isOperatorOnlyField(n protoreflect.FieldNumber) bool {
+	return (n >= operatorOnlyFieldMin && n <= operatorOnlyFieldMax) || n == 41 // carry_schedules_from
+}
+
 // childAllowedFieldNumbers mirrors verbs.go's childAllowedSpawnFields (fields
 // 1-14, 30-40: cwd through script, the three budget fields,
 // skip_derived_index, sandbox, the two fork fields, notify, home_executor,
@@ -104,9 +109,8 @@ var childAllowedFieldNumbers = map[protoreflect.FieldNumber]bool{
 }
 
 // TestSpawnRefusesEveryOperatorOnlyFieldToAChildCaller walks SpawnRequest's
-// OPERATOR-ONLY range (control.proto fields 15-29: config_dir through
-// passthrough_auth) by descriptor NUMBER rather than a literal field list, so
-// a field added later inside the range is exercised automatically -- the same
+// operator-only classification by descriptor number, so a new classified
+// field is exercised automatically -- the same
 // property the production guard (firstOperatorOnlySet in verbs.go) claims for
 // itself. Each subtest sets exactly ONE field on an otherwise-empty request
 // and drives it through a childScoped Spawn call: the security boundary must
@@ -117,9 +121,9 @@ var childAllowedFieldNumbers = map[protoreflect.FieldNumber]bool{
 func TestSpawnRefusesEveryOperatorOnlyFieldToAChildCaller(t *testing.T) {
 	fields := (&rafikiv1.SpawnRequest{}).ProtoReflect().Descriptor().Fields()
 	exercised := 0
-	for n := operatorOnlyFieldMin; n <= operatorOnlyFieldMax; n++ {
-		fd := fields.ByNumber(n)
-		if fd == nil {
+	for i := 0; i < fields.Len(); i++ {
+		fd := fields.Get(i)
+		if !isOperatorOnlyField(fd.Number()) {
 			continue
 		}
 		exercised++
@@ -143,9 +147,8 @@ func TestSpawnRefusesEveryOperatorOnlyFieldToAChildCaller(t *testing.T) {
 
 // TestSpawnRequestFieldsAreClassified walks every field number SpawnRequest's
 // descriptor actually declares and fails unless each one is classified --
-// either in childAllowedFieldNumbers or in [operatorOnlyFieldMin,
-// operatorOnlyFieldMax]. A field landing outside both (field 30 and up,
-// today) is still refused to a child caller by firstOperatorOnlySet's
+// either in childAllowedFieldNumbers or isOperatorOnlyField. A field
+// landing outside both is still refused to a child caller by firstOperatorOnlySet's
 // fail-closed default, but that's an accident of the guard's design, not a
 // decision anyone made -- this test turns a new field into a build failure
 // until someone puts it in one of the two buckets on purpose, on both sides
@@ -161,11 +164,11 @@ func TestSpawnRequestFieldsAreClassified(t *testing.T) {
 		switch {
 		case childAllowedFieldNumbers[n]:
 			classified++
-		case n >= operatorOnlyFieldMin && n <= operatorOnlyFieldMax:
+		case isOperatorOnlyField(n):
 			classified++
 		default:
 			t.Errorf("SpawnRequest field %d (%s) is not classified as child-allowed or operator-only: "+
-				"add it to childAllowedFieldNumbers or the operator-only range in this file, and to "+
+				"add it to childAllowedFieldNumbers or isOperatorOnlyField in this file, and to "+
 				"childAllowedSpawnFields in verbs.go if it should be child-reachable", n, fd.Name())
 		}
 	}
@@ -290,6 +293,34 @@ func TestSpawnForkFromForeignChildIsRefusedLikeUnknown(t *testing.T) {
 	}))
 	c.NoError(err, "Spawn forking from an owned child")
 	c.Eq("/tmp", f.got.Cwd, "Spawn forking from an owned child never reached the lifecycle")
+}
+
+func TestSpawnScheduleSourceOwnerGuard(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &fakeLifecycle{}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+	owned := map[string]bool{"c_source": true}
+	s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard {
+		return &fakeOwnerGuard{owned: owned}
+	})
+	spawn := func() error {
+		_, err := s.Spawn(t.Context(), connect.NewRequest(&rafikiv1.SpawnRequest{
+			Cwd: "/tmp", CarrySchedulesFrom: "c_source",
+		}))
+		return err
+	}
+	c.NoError(spawn())
+	c.Eq("c_source", f.got.CarrySchedulesFrom, "operator field reaches the lifecycle without fork_from")
+	f.got = connectapi.SpawnParams{}
+	owned["c_source"] = false // foreign owner
+	foreign := spawn()
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(foreign))
+	delete(owned, "c_source") // same id, unknown
+	unknown := spawn()
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(unknown))
+	c.Eq(foreign.Error(), unknown.Error(), "the refusal does not reveal existence")
+	c.Eq("", f.got.Cwd, "neither refusal reaches the lifecycle")
 }
 
 // TestSpawnAdmitsAUserCallerWithEveryOperatorOnlyFieldSet is the positive

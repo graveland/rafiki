@@ -833,12 +833,13 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn spawn_request_body_preserves_pins() {
+    async fn spawn_request_body_preserves_pins_and_schedule_source() {
         use crate::pb;
         use prost::Message as _;
 
         let client = Client::new("http://127.0.0.1:9", None).unwrap();
         let req = pb::SpawnRequest {
+            carry_schedules_from: "c_original".into(),
             pins: vec![
                 pb::PinSpec {
                     text: "Run the focused tests.".into(),
@@ -856,7 +857,9 @@ mod tests {
             .build_request("Spawn", CONTENT_UNARY, Bytes::from(req.encode_to_vec()))
             .unwrap();
         let body = request.into_body().collect().await.unwrap().to_bytes();
-        assert_eq!(pb::SpawnRequest::decode(body).unwrap().pins, req.pins);
+        let decoded = pb::SpawnRequest::decode(body).unwrap();
+        assert_eq!(decoded.pins, req.pins);
+        assert_eq!(decoded.carry_schedules_from, req.carry_schedules_from);
     }
 
     fn tcp(endpoint: &str) -> (String, bool) {

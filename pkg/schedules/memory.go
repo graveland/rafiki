@@ -131,6 +131,52 @@ func (m *Memory) Create(ctx context.Context, j Job) (Job, error) {
 	return copyJob(&stored), nil
 }
 
+// Move reassigns open jobs without replacing any destination jobs.
+func (m *Memory) Move(ctx context.Context, fromChildID, toChildID string) ([]Job, error) {
+	if fromChildID == "" || toChildID == "" {
+		return nil, errors.New("schedules: move: child ids must not be empty")
+	}
+	if fromChildID == toChildID {
+		return nil, nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var source []*Job
+	var sourceWakeup, targetWakeup bool
+	var targetOpen int
+	for _, row := range m.jobs {
+		if row.ClosedAt != nil {
+			continue
+		}
+		switch row.ChildID {
+		case fromChildID:
+			source = append(source, row)
+			sourceWakeup = sourceWakeup || row.Kind == KindWakeup
+		case toChildID:
+			targetOpen++
+			targetWakeup = targetWakeup || row.Kind == KindWakeup
+		}
+	}
+	if len(source) == 0 {
+		return nil, nil
+	}
+	if sourceWakeup && targetWakeup {
+		return nil, ErrWakeupConflict
+	}
+	if targetOpen+len(source) > MaxOpenPerChild {
+		return nil, ErrCapReached
+	}
+	moved := make([]Job, 0, len(source))
+	for _, row := range source {
+		row.ChildID = toChildID
+		moved = append(moved, copyJob(row))
+	}
+	return moved, nil
+}
+
 // Get returns the row (open or closed) with its child's state; ErrNotFound
 // when no row has that id.
 func (m *Memory) Get(ctx context.Context, id string) (FireRow, error) {
@@ -229,8 +275,7 @@ func (m *Memory) CancelWakeup(ctx context.Context, childID string) (bool, error)
 }
 
 // Advance sets NextFireAt = next, sets LastFiredAt = *firedAt when firedAt
-// is non-nil (left unchanged when nil), and clears HeldCount/HeldFirstDue/
-// HeldLastDue. ErrNotFound when id is not an open job.
+// is non-nil and clears held state. Nil preserves fire and held history. ErrNotFound when id is not an open job.
 func (m *Memory) Advance(ctx context.Context, id string, next time.Time, firedAt *time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -242,10 +287,10 @@ func (m *Memory) Advance(ctx context.Context, id string, next time.Time, firedAt
 	if firedAt != nil {
 		t := *firedAt
 		row.LastFiredAt = &t
+		row.HeldCount = 0
+		row.HeldFirstDue = nil
+		row.HeldLastDue = nil
 	}
-	row.HeldCount = 0
-	row.HeldFirstDue = nil
-	row.HeldLastDue = nil
 	return nil
 }
 

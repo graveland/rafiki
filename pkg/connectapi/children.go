@@ -126,6 +126,8 @@ type SpawnParams struct {
 	// PresetKindOverride: see SpawnRequest.preset_kind_override; child-allowed.
 	PresetKindOverride bool
 	ParentChildID      string
+	// CarrySchedulesFrom: see SpawnRequest.carry_schedules_from; operator-only.
+	CarrySchedulesFrom string
 	ExecutorSelector   string
 	// Executors: see SpawnRequest.executors; child-allowed.
 	Executors []string

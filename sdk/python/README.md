@@ -918,3 +918,7 @@ waiting for remote stop proof; the old session stays fenced and the stored
 hand-over goes first. The fresh attempt gets a new hand-over delivery window.
 If recovery Close already committed but local cleanup is pending, Kill returns
 `child_exited` without contacting the executor.
+
+For operator-driven model switches, `carry_schedules_from` moves open schedules from the
+original child to the new child. It is independent of the history fork; omit
+it for ordinary forks so schedules stay with the source.

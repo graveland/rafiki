@@ -139,6 +139,7 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	// to the near-window compaction request. The intermediate inherits source
 	// pins through its normal fork edge. FromTag is exclusive with ForkFrom.
 	intermediateReq := cloneRequest(req)
+	intermediateReq.CarrySchedulesFrom = ""
 	intermediateReq.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{ChildId: source}
 	intermediateReq.Model = opt.SourceModel
 	intermediateReq.Name = name
@@ -212,6 +213,9 @@ func Run(ctx context.Context, c rafikiv1connect.ControlClient, req *rafikiv1.Spa
 	progress("forked " + fork + " from the compacted " + intermediate)
 
 	if cerr := closeIntermediate(ctx, c, intermediate, opt.Warn); cerr != nil {
+		if forkReq.GetCarrySchedulesFrom() != "" {
+			return "", fmt.Errorf("switch incomplete: close the intermediate %s (open schedules carried to %s): %w", intermediate, fork, cerr)
+		}
 		return "", fmt.Errorf("close the intermediate %s (the fork %s exists): %w", intermediate, fork, cerr)
 	}
 	progress("closed " + intermediate)
@@ -423,13 +427,14 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		// The secret set rides both spawns the fork makes: it is the caller's
 		// grant, and a destination preset or budget is no more allowed to lose it
 		// than any other field.
-		Secrets:     req.Secrets,
-		Pins:        pins,
-		Sandbox:     req.Sandbox,
-		ForkFrom:    req.ForkFrom,
-		FromTag:     req.FromTag,
-		MaxDepth:    req.MaxDepth,
-		MaxCost:     req.MaxCost,
-		MaxChildren: req.MaxChildren,
+		Secrets:            req.Secrets,
+		Pins:               pins,
+		Sandbox:            req.Sandbox,
+		ForkFrom:           req.ForkFrom,
+		CarrySchedulesFrom: req.CarrySchedulesFrom,
+		FromTag:            req.FromTag,
+		MaxDepth:           req.MaxDepth,
+		MaxCost:            req.MaxCost,
+		MaxChildren:        req.MaxChildren,
 	}
 }

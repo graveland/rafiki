@@ -23,10 +23,12 @@ import (
 	"sync"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/schedules"
+	"go.graveland.dev/rafiki/pkg/users"
 )
 
 // scheduleEventSource is the event-buffer source a fired schedule rides.
@@ -553,6 +555,12 @@ func (c *Controller) registerSchedules(ctx context.Context, childID string, catc
 		slog.Warn("schedule: list open failed", "childId", childID, "error", err)
 		return
 	}
+	c.armRegisteredSchedules(ctx, jobs, catchUp)
+}
+
+// armRegisteredSchedules is shared by resume and fresh schedule transfer. A
+// transfer has the committed rows already, so it need not list them again.
+func (c *Controller) armRegisteredSchedules(ctx context.Context, jobs []schedules.Job, catchUp bool) {
 	now := c.now()
 	for _, j := range jobs {
 		if !catchUp && j.Recurring && !j.NextFireAt.After(now) {
@@ -572,14 +580,71 @@ func (c *Controller) registerSchedules(ctx context.Context, childID string, catc
 				continue
 			}
 			if err := c.schedules.Advance(ctx, j.ID, next, nil); err != nil {
-				slog.Warn("schedule: resume advance failed", "id", j.ID, "error", err)
+				if !errors.Is(err, schedules.ErrNotFound) {
+					slog.Warn("schedule: registration advance failed; retrying", "id", j.ID, "error", err)
+					c.retryScheduleRegistration(j.ID, j.ChildID)
+				}
 				continue
 			}
 			j.NextFireAt = next
-			j.HeldCount = 0
 		}
 		c.armSchedule(j)
 	}
+}
+
+// retryScheduleRegistration re-reads the row before applying the same
+// skip-overdue policy: another move, close, or exit may have intervened.
+func (c *Controller) retryScheduleRegistration(id, childID string) {
+	c.at(scheduleKey(id), c.now().Add(time.Minute), func() {
+		ctx, cancel := context.WithTimeout(c.controlContext(), 10*time.Second)
+		defer cancel()
+		row, err := c.schedules.Get(ctx, id)
+		if err != nil {
+			if !errors.Is(err, schedules.ErrNotFound) {
+				c.retryScheduleRegistration(id, childID)
+			}
+			return
+		}
+		if row.Job.ChildID != childID || row.Job.ClosedAt != nil || !row.ChildFound || row.ChildClosed ||
+			(c.daemonID != "" && row.ChildDaemonID != c.daemonID) {
+			return
+		}
+		if snap, ok := c.st.Get(childID); ok && snap.Status != protocol.StatusExited {
+			c.armRegisteredSchedules(ctx, []schedules.Job{row.Job}, false)
+		}
+	})
+}
+
+// validateScheduleCarry uses the same durable source read and owner boundary
+// as fork_from, without requiring a conversation or a fork edge.
+func (c *Controller) validateScheduleCarry(ctx context.Context, req protocol.SpawnRequest, owner users.Identity) error {
+	if req.CarrySchedulesFrom == "" {
+		return nil
+	}
+	src, err := c.forkSource(ctx, req.CarrySchedulesFrom)
+	if err != nil {
+		return err
+	}
+	if !c.mayRead(ctx, owner, "", src) {
+		return notVisibleErr(req.CarrySchedulesFrom)
+	}
+	if req.Kind != protocol.KindFundi && req.Kind != protocol.KindClaude {
+		return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "carry_schedules_from requires a fundi or claude destination"}
+	}
+	if c.schedules == nil {
+		return &connectapi.ControllerError{Code: protocol.ErrSpawnFailed, Message: "schedule store unavailable"}
+	}
+	return nil
+}
+
+func (c *Controller) moveSpawnSchedules(ctx context.Context, from, to string) ([]schedules.Job, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Do not abandon a write just because the RPC caller disconnected.
+	moveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	return c.schedules.Move(moveCtx, from, to)
 }
 
 // openScheduleGate seeds the breach set, then runs every queued catch-up

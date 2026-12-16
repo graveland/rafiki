@@ -879,7 +879,8 @@ rafiki models switch <child> <model> [--max-cost N] [--descendants] [--kill-time
    PER CONVERSATION — the new child starts with the source's full cap, the
    source's spend is not deducted; `--max-cost` can raise or lower it but
    cannot REMOVE it, since a blank row carries the source's cap, and 0 means
-   "spend nothing" on the wire, so it is refused);
+   "spend nothing" on the wire, so it is refused), and moving open schedules
+   from the original source even with `--compact`; ordinary forks do not move jobs;
 2. stops the source and closes it (`--descendants` also closes its subagents;
    the default leaves them running);
 3. renames the new child into the source's name — that order is forced by the

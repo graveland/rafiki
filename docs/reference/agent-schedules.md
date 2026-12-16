@@ -116,6 +116,17 @@ on this daemon (`registerSchedules`, `cmd/rafikid/schedules.go`):
 | child killed (status `exited`) | no delivery — Kill cancels no schedule timer, so an armed timer fires, sees the child exited, and returns without re-arming or tombstoning; the next resume re-registers | stays pending |
 | child closed | rows tombstoned (`CloseForChild`) | tombstoned |
 
+A fork-based model switch moves open jobs to the continuation before closing
+its source. Closed jobs stay with the source. The continuation re-arms jobs
+as on a manual resume: overdue recurring occurrences are skipped without
+consuming budget holds, and overdue one-shots still fire once. A plain fork
+or cockpit clone leaves jobs with its source. An in-place Claude model
+switch keeps the same child id and its jobs. Upgrade the daemon and switch
+client together before using schedule carry; an older daemon may ignore the
+new field. If the daemon cannot confirm the database commit, it reports the
+continuation's ID and leaves both children inspectable rather than closing a
+possible owner of the jobs.
+
 Closing a child tombstones its jobs (`Controller.Close` → `CloseForChild`).
 The rationale: a daemon outage is not the user's choice, so it delays the
 schedule; a kill is, so it pauses it until the child is resumed or closed.

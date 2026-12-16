@@ -47,6 +47,9 @@ func RunConformance(t *testing.T, newStore newStoreFunc) {
 	t.Run("CloseForChildClosesOnlyThatChild", func(t *testing.T) { testCloseForChildClosesOnlyThatChild(t, newStore) })
 	t.Run("ListHeldFiltersByChildAndCount", func(t *testing.T) { testListHeldFiltersByChildAndCount(t, newStore) })
 	t.Run("CountOpenGroupsByChild", func(t *testing.T) { testCountOpenGroupsByChild(t, newStore) })
+	t.Run("MoveOpenJobs", func(t *testing.T) { testMoveOpenJobs(t, newStore) })
+	t.Run("MoveCapRefusal", func(t *testing.T) { testMoveRefusal(t, newStore, false) })
+	t.Run("MoveWakeupConflict", func(t *testing.T) { testMoveRefusal(t, newStore, true) })
 	t.Run("GetReturnsClosedRows", func(t *testing.T) { testGetReturnsClosedRows(t, newStore) })
 }
 
@@ -266,11 +269,13 @@ func testAdvanceClearsHeld(t *testing.T, newStore newStoreFunc) {
 	c.True(row.Job.HeldFirstDue == nil, "Advance cleared HeldFirstDue")
 	c.True(row.Job.HeldLastDue == nil, "Advance cleared HeldLastDue")
 
-	// nil firedAt leaves LastFiredAt alone.
+	// Skipping, unlike a delivery, neither stamps a fire nor consumes holds.
+	c.NoError(s.RecordHeld(ctx, id, next, 1, nil))
 	next2 := base.Add(2 * time.Hour)
 	c.NoError(s.Advance(ctx, id, next2, nil), "Advance with nil firedAt")
 	row = mustGet(t, s, id)
 	eqTime(c, next2, row.Job.NextFireAt, "Advance set NextFireAt (nil firedAt)")
+	c.Eq(1, row.Job.HeldCount, "nil firedAt preserves held state")
 	c.True(row.Job.LastFiredAt != nil, "nil firedAt left LastFiredAt set")
 	eqTime(c, fired, *row.Job.LastFiredAt, "nil firedAt left LastFiredAt unchanged")
 
@@ -469,4 +474,84 @@ func testGetReturnsClosedRows(t *testing.T, newStore newStoreFunc) {
 	_, err = s.Get(ctx, prefix+"nope")
 	c.ErrorIs(err, schedules.ErrNotFound, "Get of a missing id")
 	c.True(errors.Is(err, schedules.ErrNotFound), "errors.Is(ErrNotFound)")
+}
+
+func testMoveOpenJobs(t *testing.T, newStore newStoreFunc) {
+	c := assert.NewAborting(t)
+	s, prefix := newStore(t)
+	ctx := t.Context()
+	from, to := prefix+"a", prefix+"b"
+	cron := newCronJob(prefix, from, "cron", base)
+	cron.LastFiredAt = new(base.Add(-time.Hour))
+	cron.HeldCount = 2
+	cron.HeldFirstDue, cron.HeldLastDue = new(base.Add(-2*time.Minute)), new(base.Add(-time.Minute))
+	cron = create(t, s, cron)
+	wakeup := create(t, s, newWakeupJob(prefix, from, "wakeup", base))
+	closed := create(t, s, newCronJob(prefix, from, "closed", base))
+	c.NoError(s.Delete(ctx, from, closed.ID))
+	before := mustGet(t, s, closed.ID).Job
+	moved, err := s.Move(ctx, from, to)
+	c.NoError(err)
+	c.Len(moved, 2, "only open jobs moved")
+	c.NoError(s.CloseForChild(ctx, from))
+	for _, j := range []schedules.Job{cron, wakeup} {
+		j.ChildID = to
+		row := mustGet(t, s, j.ID).Job
+		eqTime(c, j.CreatedAt, row.CreatedAt, "created_at preserved")
+		// pgx can decode timestamps in a different Location without changing the instant.
+		c.Eq(j.ID, row.ID)
+		c.Eq(to, row.ChildID)
+		c.Eq(j.Kind, row.Kind)
+		c.Eq(j.Cron, row.Cron)
+		c.Eq(j.TZ, row.TZ)
+		c.Eq(j.Prompt, row.Prompt)
+		c.Eq(j.Recurring, row.Recurring)
+		c.Eq(j.HeldCount, row.HeldCount)
+		c.Nil(row.ClosedAt, "source close must not tombstone moved jobs")
+		eqTime(c, j.NextFireAt, row.NextFireAt, "due preserved")
+		if j.LastFiredAt != nil {
+			c.NotNil(row.LastFiredAt)
+			c.NotNil(row.HeldFirstDue)
+			c.NotNil(row.HeldLastDue)
+			eqTime(c, *j.LastFiredAt, *row.LastFiredAt, "last fire preserved")
+			eqTime(c, *j.HeldFirstDue, *row.HeldFirstDue, "held first due preserved")
+			eqTime(c, *j.HeldLastDue, *row.HeldLastDue, "held last due preserved")
+		}
+	}
+	c.EqDeep(before, mustGet(t, s, closed.ID).Job, "closed row unchanged")
+	again, err := s.Move(ctx, from, to)
+	c.NoError(err)
+	c.Len(again, 0, "empty move is idempotent")
+}
+
+func testMoveRefusal(t *testing.T, newStore newStoreFunc, wakeupConflict bool) {
+	c := assert.NewAborting(t)
+	s, prefix := newStore(t)
+	ctx := t.Context()
+	from, to := prefix+"a", prefix+"b"
+	cron := create(t, s, newCronJob(prefix, from, "source-cron", base))
+	wantErr := schedules.ErrCapReached
+	if wakeupConflict {
+		wantErr = schedules.ErrWakeupConflict
+		create(t, s, newWakeupJob(prefix, from, "source-wakeup", base))
+		create(t, s, newWakeupJob(prefix, to, "target-wakeup", base))
+	} else {
+		for i := range schedules.MaxOpenPerChild {
+			create(t, s, newCronJob(prefix, to, fmt.Sprintf("target-%d", i), base))
+		}
+	}
+	source, err := s.ListOpen(ctx, from)
+	c.NoError(err)
+	target, err := s.ListOpen(ctx, to)
+	c.NoError(err)
+	moved, err := s.Move(ctx, from, to)
+	c.ErrorIs(err, wantErr)
+	c.Len(moved, 0, "no partial result on refusal")
+	gotSource, err := s.ListOpen(ctx, from)
+	c.NoError(err)
+	c.EqDeep(source, gotSource, "source untouched")
+	gotTarget, err := s.ListOpen(ctx, to)
+	c.NoError(err)
+	c.EqDeep(target, gotTarget, "destination untouched")
+	c.Eq(from, mustGet(t, s, cron.ID).Job.ChildID)
 }

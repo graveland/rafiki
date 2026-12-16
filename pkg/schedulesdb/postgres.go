@@ -16,6 +16,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/schedules"
@@ -120,6 +121,60 @@ func (s *Store) Create(ctx context.Context, j schedules.Job) (schedules.Job, err
 	stored.CreatedAt = createdAt
 	stored.ClosedAt = nil
 	return stored, nil
+}
+
+// Move serializes with Create at both ends. Lock in numeric key order, so
+// overlapping moves use the same order even if two ids hash to the same key.
+func (s *Store) Move(ctx context.Context, fromChildID, toChildID string) ([]schedules.Job, error) {
+	if fromChildID == "" || toChildID == "" {
+		return nil, errors.New("schedules: move: child ids must not be empty")
+	}
+	if fromChildID == toChildID {
+		return nil, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("move schedules: begin: %w", err)
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(key) FROM
+		(SELECT DISTINCT hashtext('schedule:' || id) AS key
+		 FROM unnest(ARRAY[$1, $2]::text[]) AS id ORDER BY key) AS keys`, fromChildID, toChildID); err != nil {
+		return nil, fmt.Errorf("move schedules: lock: %w", err)
+	}
+	rows, err := tx.Query(ctx, `UPDATE conversations.schedule SET child_id = $2
+		WHERE child_id = $1 AND closed_at IS NULL RETURNING `+jobColumns, fromChildID, toChildID)
+	var moved []schedules.Job
+	if err == nil {
+		moved, err = collectJobs(rows)
+		rows.Close()
+	}
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "schedule_one_open_wakeup" {
+			return nil, schedules.ErrWakeupConflict
+		}
+		return nil, fmt.Errorf("move schedules: update: %w", err)
+	}
+	if len(moved) == 0 {
+		return nil, nil
+	}
+	var open int
+	if err := tx.QueryRow(ctx, `SELECT count(*) FROM conversations.schedule
+		WHERE child_id = $1 AND closed_at IS NULL`, toChildID).Scan(&open); err != nil {
+		return nil, fmt.Errorf("move schedules: count open: %w", err)
+	}
+	if open > schedules.MaxOpenPerChild {
+		return nil, schedules.ErrCapReached
+	}
+	if err := tx.Commit(ctx); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.Is(err, pgx.ErrTxCommitRollback) || errors.As(err, &pgErr) || pgconn.SafeToRetry(err) {
+			return nil, fmt.Errorf("move schedules: commit: %w", err)
+		}
+		return moved, fmt.Errorf("%w: %w", schedules.ErrMoveUncertain, err)
+	}
+	return moved, nil
 }
 
 // Get returns the row (open or closed) with its child's state; ErrNotFound
@@ -251,14 +306,16 @@ func (s *Store) CancelWakeup(ctx context.Context, childID string) (bool, error) 
 }
 
 // Advance sets NextFireAt = next, sets LastFiredAt = *firedAt when firedAt is
-// non-nil (left unchanged when nil), and clears the held state. ErrNotFound
+// non-nil and clears the held state. Nil preserves fire and held history. ErrNotFound
 // when id is not an open job.
 func (s *Store) Advance(ctx context.Context, id string, next time.Time, firedAt *time.Time) error {
 	tag, err := s.pool.Exec(ctx,
 		`UPDATE conversations.schedule
 		    SET next_fire_at = $2,
 		        last_fired_at = COALESCE($3, last_fired_at),
-		        held_count = 0, held_first_due = NULL, held_last_due = NULL
+		        held_count = CASE WHEN $3 IS NULL THEN held_count ELSE 0 END,
+		        held_first_due = CASE WHEN $3 IS NULL THEN held_first_due END,
+		        held_last_due = CASE WHEN $3 IS NULL THEN held_last_due END
 		  WHERE id = $1 AND closed_at IS NULL`, id, next, firedAt)
 	if err != nil {
 		return fmt.Errorf("advance schedule %s: %w", id, err)

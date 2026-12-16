@@ -35,6 +35,8 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/schedules"
+	"go.graveland.dev/rafiki/pkg/schedulesdb"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -579,6 +581,21 @@ func TestCLIModelsSwitchForksClosesAndRenames(t *testing.T) {
 		t.Fatalf("set routing on the source: %v", err)
 	}
 
+	// Seed a one-shot through the real store, far enough out that the switch
+	// must move and re-arm it rather than relying on an old timer.
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	jobID, err := schedules.NewID()
+	c.Require().NoError(err)
+	jobs := schedulesdb.New(pool)
+	_, err = jobs.Create(t.Context(), schedules.Job{
+		ID: jobID, ChildID: a, Kind: schedules.KindWakeup, TZ: "UTC",
+		Prompt: "scheduled follow-up", NextFireAt: time.Now().Add(time.Hour),
+	})
+	c.Require().NoError(err)
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), "DELETE FROM conversations.schedule WHERE id = $1", jobID)
+	})
+
 	out, err := cliCmd(t, d, "models", "switch", name, "fakeor/mini").CombinedOutput()
 	c.NoError(err, "models switch failed: %v\noutput: %s", err, out)
 
@@ -599,6 +616,10 @@ func TestCLIModelsSwitchForksClosesAndRenames(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	c.NotEq("", newID, "no child inherited the source's name %q; output: %s", name, out)
+	moved, err := jobs.Get(t.Context(), jobID)
+	c.Require().NoError(err)
+	c.Eq(newID, moved.Job.ChildID, "the original job id followed the CLI switch")
+	c.Nil(moved.Job.ClosedAt, "closing the source did not tombstone the job")
 
 	// The survivor carries the borrowed history, the new model and the pin.
 	got := userTexts(getHistoryEvents(t, client, newID))

@@ -308,6 +308,8 @@ type SpawnRequest struct {
 	// 32): a child may fork only children it could already read. Only kind=fundi
 	// can be forked to. Nil means no fork.
 	ForkFrom *ForkFrom `json:"forkFrom,omitempty"`
+	// CarrySchedulesFrom moves open jobs from this child onto the new child.
+	CarrySchedulesFrom string `json:"carrySchedulesFrom,omitempty"`
 
 	// FromTag forks from the node a tag names, resolved nearest scope first
 	// (lineage, then tree, then owner), once, at spawn. Exclusive with

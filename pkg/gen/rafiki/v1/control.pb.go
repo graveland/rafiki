@@ -2806,6 +2806,9 @@ type SpawnRequest struct {
 	// at every launch. Child-allowed with the same authority as the spawn
 	// prompt. A fork also copies its source's pins.
 	Pins []*PinSpec `protobuf:"bytes,40,rep,name=pins,proto3" json:"pins,omitempty"`
+	// Operator-only. Move the named child's open schedules to the new child.
+	// Independent of fork_from; a plain fork leaves schedules with its source.
+	CarrySchedulesFrom string `protobuf:"bytes,41,opt,name=carry_schedules_from,json=carrySchedulesFrom,proto3" json:"carry_schedules_from,omitempty"`
 	// The three budgets are optional because zero and unset differ, in OPPOSITE
 	// directions per field: unset max_depth means 1 and zero means "may not
 	// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -3105,6 +3108,13 @@ func (x *SpawnRequest) GetPins() []*PinSpec {
 		return x.Pins
 	}
 	return nil
+}
+
+func (x *SpawnRequest) GetCarrySchedulesFrom() string {
+	if x != nil {
+		return x.CarrySchedulesFrom
+	}
+	return ""
 }
 
 func (x *SpawnRequest) GetMaxDepth() int32 {
@@ -25508,7 +25518,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\vPrefillRead\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05start\x18\x02 \x01(\x05R\x05start\x12\x10\n" +
-	"\x03end\x18\x03 \x01(\x05R\x03end\"\xae\x0e\n" +
+	"\x03end\x18\x03 \x01(\x05R\x03end\"\xe0\x0e\n" +
 	"\fSpawnRequest\x12\x10\n" +
 	"\x03cwd\x18\x01 \x01(\tR\x03cwd\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x14\n" +
@@ -25553,7 +25563,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\texecutors\x18% \x03(\tR\texecutors\x12/\n" +
 	"\asecrets\x18& \x01(\v2\x15.rafiki.v1.StringListR\asecrets\x120\n" +
 	"\x14preset_kind_override\x18' \x01(\bR\x12presetKindOverride\x12&\n" +
-	"\x04pins\x18( \x03(\v2\x12.rafiki.v1.PinSpecR\x04pins\x12 \n" +
+	"\x04pins\x18( \x03(\v2\x12.rafiki.v1.PinSpecR\x04pins\x120\n" +
+	"\x14carry_schedules_from\x18) \x01(\tR\x12carrySchedulesFrom\x12 \n" +
 	"\tmax_depth\x18\b \x01(\x05H\x00R\bmaxDepth\x88\x01\x01\x12\x1e\n" +
 	"\bmax_cost\x18\t \x01(\x01H\x01R\amaxCost\x88\x01\x01\x12&\n" +
 	"\fmax_children\x18\n" +

@@ -188,6 +188,11 @@ func TestSwitchCompositionCarriesSourceAndStopsBeforeClose(t *testing.T) {
 	ck.Nil(req.MaxCost, "a blank cap row is unlimited, not the source's cap coming back")
 	ck.Require().NotNil(req.GetForkFrom(), "fork")
 	ck.Eq("c_src", req.GetForkFrom().ChildId, "fork source")
+	ck.Eq("c_src", req.GetCarrySchedulesFrom(), "a replacing switch moves schedules")
+	p.keepSource = true
+	clone, _, err := c.switchRequest(t.Context(), p)
+	ck.Require().NoError(err)
+	ck.Eq("", clone.GetCarrySchedulesFrom(), "a clone leaves schedules with its source")
 	ck.EqDiff(map[string]string{"team": "x"}, req.GetLabels(),
 		"only user labels carry; rafiki/*, fundi/* and the reserved owner label are dropped")
 

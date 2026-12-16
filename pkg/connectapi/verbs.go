@@ -542,11 +542,14 @@ func (s *Server) Spawn(
 				return nil, err
 			}
 		}
-		// The fork source is the other target: a non-admin user may fork only
-		// from a child it owns. Foreign and unknown ids get the guard's one
+		// Fork and schedule sources must also belong to the caller.
+		// Foreign and unknown ids get the guard's one
 		// identical refusal, before the spawn is attempted.
-		if f := req.Msg.GetForkFrom(); f != nil && f.GetChildId() != "" {
-			if err := g.Authorize(f.GetChildId()); err != nil {
+		for _, source := range []string{req.Msg.GetForkFrom().GetChildId(), sp.CarrySchedulesFrom} {
+			if source == "" {
+				continue
+			}
+			if err := g.Authorize(source); err != nil {
 				return nil, err
 			}
 		}
@@ -588,6 +591,7 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		Script:             scriptFromProto(m.GetScript()),
 		Sandbox:            sandboxSpecFromProto(m.GetSandbox()),
 		ForkFrom:           forkFromFromProto(m.GetForkFrom()),
+		CarrySchedulesFrom: m.GetCarrySchedulesFrom(),
 		FromTag:            m.GetFromTag(),
 		ParentChildID:      m.GetParentChildId(),
 		ExecutorSelector:   m.GetExecutorSelector(),

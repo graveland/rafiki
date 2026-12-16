@@ -32,6 +32,13 @@ def _capture(response=None, **kwargs):
     return seen
 
 
+def test_spawn_schedule_source_maps_to_request():
+    request = _capture(carry_schedules_from="c_source")["request"].to_dict()
+    assert request["carrySchedulesFrom"] == "c_source"
+    assert "forkFrom" not in request
+    assert "carrySchedulesFrom" not in _capture()["request"].to_dict()
+
+
 def test_spawn_home_executor_maps_to_request():
     seen = _capture(home_executor="greyshift")
     assert seen["method"] == "Spawn"

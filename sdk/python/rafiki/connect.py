@@ -170,7 +170,8 @@ class ConnectClient:
         """One unary call, retried on Unavailable unless opted out.
 
         ``payload`` is already a wire dict (for example, a generated
-        ``SpawnRequest.to_dict()`` uses ``memoryPath`` in its ``pins`` entries).
+        ``SpawnRequest.to_dict()`` uses ``carrySchedulesFrom`` at the top level
+        and ``memoryPath`` in its ``pins`` entries).
         The transport sends it unchanged, without renaming fields.
 
         ``response_factory`` decodes the response body's dict into the

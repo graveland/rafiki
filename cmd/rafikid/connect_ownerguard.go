@@ -143,10 +143,9 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	// conversation verbs' boundary), with a scope miss reading exactly like an
 	// unknown id.
 	"GetHistory": ownerGuarded,
-	// Spawn is guarded on parent_child_id only: the owner stamp itself comes
-	// from the credential, so a top-level spawn needs no target check, while a
-	// spawn under a foreign parent would put the new child in another user's
-	// tree and break owner inheritance for every cascade below it.
+	// Spawn guards parent_child_id, fork_from.child_id, and carry_schedules_from.
+	// No target check is needed when none are named: the owner stamp comes
+	// from the credential.
 	"Spawn": ownerGuarded,
 
 	// Filtered: the handler narrows its answer to children the caller owns.

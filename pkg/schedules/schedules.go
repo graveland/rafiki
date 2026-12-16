@@ -43,8 +43,11 @@ const (
 var (
 	ErrNotFound   = errors.New("schedules: no such job")
 	ErrCapReached = errors.New("schedules: per-child job cap reached")
-	ErrNeverFires = errors.New("schedules: cron expression never fires")
-	ErrNoTimezone = errors.New("schedules: no timezone could be resolved")
+	// ErrMoveUncertain means COMMIT might have landed; Move returns candidate rows.
+	ErrMoveUncertain  = errors.New("schedules: move commit could not be confirmed")
+	ErrWakeupConflict = errors.New("schedules: destination already has an open wakeup")
+	ErrNeverFires     = errors.New("schedules: cron expression never fires")
+	ErrNoTimezone     = errors.New("schedules: no timezone could be resolved")
 )
 
 // Job is one schedule row. A row is open until ClosedAt is stamped; closed
@@ -101,6 +104,10 @@ type Store interface {
 	// ErrCapReached when MaxOpenPerChild open rows already exist. CreatedAt is
 	// assigned by the store.
 	Create(ctx context.Context, j Job) (Job, error)
+	// Move atomically reassigns open jobs, preserving all other fields.
+	// An empty move or a move to self is a no-op. Cap and wakeup conflicts
+	// refuse the whole move (ErrCapReached or ErrWakeupConflict).
+	Move(ctx context.Context, fromChildID, toChildID string) ([]Job, error)
 	// Get returns the row (open or closed) with its child's state; ErrNotFound
 	// when no row has that id.
 	Get(ctx context.Context, id string) (FireRow, error)
@@ -119,8 +126,8 @@ type Store interface {
 	// CancelWakeup tombstones childID's open wakeup; false when none.
 	CancelWakeup(ctx context.Context, childID string) (bool, error)
 	// Advance sets NextFireAt = next, sets LastFiredAt = *firedAt when firedAt
-	// is non-nil (left unchanged when nil), and clears HeldCount/HeldFirstDue/
-	// HeldLastDue. ErrNotFound when id is not an open job.
+	// is non-nil and clears held state. Nil preserves fire and held history.
+	// ErrNotFound when id is not an open job.
 	Advance(ctx context.Context, id string, next time.Time, firedAt *time.Time) error
 	// RecordHeld adds n to HeldCount, sets HeldFirstDue to due if it was nil,
 	// sets HeldLastDue = due, and sets NextFireAt = *next when next != nil.

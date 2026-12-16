@@ -2607,6 +2607,10 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
+	if err := c.validateScheduleCarry(ctx, req, owner); err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+
 	// A fork resolves ONCE, here: the node the new child's conversation starts
 	// after is settled before anything is minted, named or written, so a
 	// refusal starts no process. The node rides the child's session from this
@@ -3153,6 +3157,26 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		slog.Warn("write state record (spawning)", "childId", childID, "error", err)
 	}
 
+	// Move only after the destination row exists, as the last fallible step
+	// before commitment. A definite refusal goes through abortSpawn below.
+	var moved []schedules.Job
+	var carryErr error
+	if req.CarrySchedulesFrom != "" {
+		moved, carryErr = c.moveSpawnSchedules(ctx, req.CarrySchedulesFrom, childID)
+		if carryErr != nil && !errors.Is(carryErr, schedules.ErrMoveUncertain) {
+			// An attempted remote launch keeps its inspectable intent, as in
+			// abortSpawn. An ordinary rejected launch must not leave a live row.
+			if initLabels[darajaNoticeLaunchLabel] == "" {
+				if err := c.tombstoneChild(childID); err != nil {
+					carryErr = errors.Join(carryErr, err)
+				}
+			}
+			return protocol.SpawnResponseData{}, &connectapi.ControllerError{
+				Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("spawn %s: could not move schedules: %v", childID, carryErr), Err: carryErr,
+			}
+		}
+	}
+
 	if bound := c.boundExecutorFor(childID); bound != nil {
 		bound.enableProjectPublication()
 	}
@@ -3229,6 +3253,24 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	res, err := c.activateLiveChild(childID, ch, bin, req, nil, false, "", "")
 	if err != nil {
 		return res, err
+	}
+	if carryErr != nil {
+		// A lost COMMIT answer may mean the destination already owns the jobs.
+		// Keep it inspectable and arm hints for the candidate rows: fireSchedule
+		// re-reads their actual owner. Don't mutate their due times on a guess.
+		for _, j := range moved {
+			c.armSchedule(j)
+		}
+		return res, &connectapi.ControllerError{
+			Code: protocol.ErrSpawnFailed, Message: fmt.Sprintf("child %s spawned, but schedule transfer could not be confirmed; inspect both children before retrying", childID), Err: carryErr,
+		}
+	}
+	if len(moved) != 0 {
+		regCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		c.armRegisteredSchedules(regCtx, moved, false)
+		cancel()
+		c.refreshDisplayState(req.CarrySchedulesFrom)
+		c.refreshDisplayState(childID)
 	}
 	// The spawn-time warnings, on the response the caller reads and in this
 	// daemon's log. Logged HERE rather than where each is produced so a

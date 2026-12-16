@@ -268,6 +268,8 @@ impl Client {
     /// child must be allowed to read any named memory, and explicit paths
     /// must resolve. Pins render at each launch; a fork also
     /// copies its source's pins.
+    /// `carry_schedules_from` is operator-only and moves open jobs to this
+    /// child, independently of the history fork.
     pub async fn spawn(&self, req: &pb::SpawnRequest) -> Result<pb::SpawnResponse, Error> {
         self.unary("Spawn", req).await
     }

@@ -533,6 +533,7 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		Script:             p.Script,
 		Sandbox:            p.Sandbox,
 		ForkFrom:           p.ForkFrom,
+		CarrySchedulesFrom: p.CarrySchedulesFrom,
 		FromTag:            p.FromTag,
 		Labels:             p.Labels,
 		ParentChildID:      p.ParentChildID,

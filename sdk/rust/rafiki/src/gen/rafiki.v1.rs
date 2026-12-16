@@ -1283,6 +1283,10 @@ pub struct SpawnRequest {
     /// prompt. A fork also copies its source's pins.
     #[prost(message, repeated, tag = "40")]
     pub pins: ::prost::alloc::vec::Vec<PinSpec>,
+    /// Operator-only. Move the named child's open schedules to the new child.
+    /// Independent of fork_from; a plain fork leaves schedules with its source.
+    #[prost(string, tag = "41")]
+    pub carry_schedules_from: ::prost::alloc::string::String,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";

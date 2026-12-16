@@ -607,6 +607,10 @@ message SpawnRequest {
   // prompt. A fork also copies its source's pins.
   repeated PinSpec pins = 40;
 
+  // Operator-only. Move the named child's open schedules to the new child.
+  // Independent of fork_from; a plain fork leaves schedules with its source.
+  string carry_schedules_from = 41;
+
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
   // spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
