@@ -2282,6 +2282,10 @@ func (c *Cockpit) handleGlobalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd, bool
 		if c.questions != nil {
 			return c, c.closeQuestions(), true
 		}
+		if c.questionView.nothingOpen() {
+			c.setNotice("No open questions")
+			return c, nil, true
+		}
 		return c, c.openQuestions(), true
 	case key.Matches(msg, k.SearchToggle):
 		// The rail column's second face. Pressed again (or esc, or ^R) while

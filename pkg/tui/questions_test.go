@@ -166,6 +166,8 @@ func questionsOverlayCockpit(t *testing.T, qs ...*rafikiv1.Question) *Cockpit {
 	for _, q := range qs {
 		c.questionView.apply(&rafikiv1.QuestionChange{Seq: q.GetSeq(), Change: &rafikiv1.QuestionChange_Upsert{Upsert: q}})
 	}
+	// A live feed has delivered its snapshot before an overlay holds anything.
+	c.questionView.synced = true
 	c.openQuestions()
 	t.Cleanup(c.questionView.cancel)
 	return c
@@ -415,7 +417,8 @@ func TestQuestionEnterAnswersWithTheCursorKeyImmediately(t *testing.T) {
 	ck.Eq("b", client.answers[0].GetKey(), "the cursor's option key")
 	ck.Eq("", client.answers[0].GetText(), "no comment was typed")
 	ck.Eq(int64(3), client.answers[0].GetRev(), "at the frozen rev")
-	ck.Eq(questionsIdle, c.questions.step, "answering returns to the question view, not a confirm")
+	// The only question was answered, so the overlay is gone with nothing left.
+	ck.Nil(c.questions, "answering the last question closes the pane")
 }
 
 // A digit answers the list's selected question by number.
@@ -602,8 +605,78 @@ func TestQuestionAnswerAdvancesToTheNextOperatorQuestionThenList(t *testing.T) {
 
 	runQuestionsCmd(c, questionsSpecial(c, tea.KeyEnter))
 	ck.Require().Len(client.answers, 2)
-	ck.Eq(questionsModeList, c.questions.mode, "with none left the overlay returns to the list")
-	ck.Eq("", c.questions.openID)
+	ck.Nil(c.questions, "with none left the overlay closes instead of showing an empty list")
+	ck.StrContains(c.notice, "answered q_02", "the outcome survives the pane")
+	ck.StrContains(c.notice, "no open questions")
+}
+
+// The last question answered from the list view closes the pane too, not only
+// the question view's advance path.
+func TestQuestionsOverlayClosesWhenTheLastQuestionIsAnsweredFromTheList(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1, func(q *rafikiv1.Question) {
+		q.Options = []*rafikiv1.QuestionOption{{Key: "a", Label: "yes"}}
+	}))
+	c.client = &questionsTestClient{}
+	runQuestionsCmd(c, questionsKey(c, '1'))
+	ck.Nil(c.questions, "answering the only question closes the overlay")
+}
+
+// A question answered or withdrawn elsewhere empties the feed under an open
+// overlay: it closes rather than drawing an empty list.
+func TestQuestionsOverlayClosesWhenTheWatchEmptiesIt(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	ck.Require().NotNil(c.questions)
+
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 2, Change: &rafikiv1.QuestionChange_RemovedId{RemovedId: "q_01"}})
+	c.refreshQuestions()
+	ck.Nil(c.questions, "the last open question left the view")
+}
+
+// With one still open the overlay stays, so the operator keeps working.
+func TestQuestionsOverlayStaysOpenWhileAnyQuestionRemains(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t,
+		questionRowFor("q_01", "work", 1, 1),
+		questionRowFor("q_02", "work", 1, 2))
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 3, Change: &rafikiv1.QuestionChange_RemovedId{RemovedId: "q_01"}})
+	c.refreshQuestions()
+	ck.NotNil(c.questions)
+}
+
+// The answered history is a view the operator chose; an empty open set does not
+// take it away, and leaving it then closes the pane.
+func TestQuestionsOverlayKeepsTheHistoryUpAndClosesWhenItIsLeft(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := questionsOverlayCockpit(t, questionRowFor("q_01", "work", 1, 1))
+	c.client = &questionsTestClient{}
+	c.questions.showHistory = true
+	c.questions.historyLoaded = true
+	c.questionView.apply(&rafikiv1.QuestionChange{Seq: 2, Change: &rafikiv1.QuestionChange_RemovedId{RemovedId: "q_01"}})
+	c.refreshQuestions()
+	ck.Require().NotNil(c.questions, "history stays open with nothing open")
+
+	c.toggleQuestionHistory()
+	ck.Nil(c.questions, "back to an empty open list closes it")
+}
+
+// ^Q with nothing open says so and opens nothing; before the first snapshot the
+// view proves nothing, so it still opens.
+func TestCtrlQDoesNotOpenAnEmptyQuestionsPane(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := newTestCockpit("")
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	t.Cleanup(c.questionView.cancel)
+
+	c.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	ck.NotNil(c.questions, "no snapshot yet: an empty view is not evidence")
+	c.closeQuestions()
+
+	c.questionView.synced = true
+	c.Update(tea.KeyPressMsg{Code: 'q', Mod: tea.ModCtrl})
+	ck.Nil(c.questions, "a synced, empty queue opens nothing")
+	ck.StrContains(c.notice, "No open questions")
 }
 
 // D dismisses the open question: WithdrawQuestion at the shown rev, no confirm.
@@ -618,7 +691,8 @@ func TestQuestionDismissSendsWithdrawWithoutConfirm(t *testing.T) {
 	ck.Require().Len(client.withdrawals, 1, "D sends the withdrawal on the first key")
 	ck.Eq("q_01", client.withdrawals[0].GetId())
 	ck.Eq(int64(4), client.withdrawals[0].GetExpectRev(), "at the shown rev")
-	ck.Eq(questionsModeList, c.questions.mode, "the dismissed question leaves the view")
+	ck.Nil(c.questions, "the dismissed question was the last, so the pane closes")
+	ck.StrContains(c.notice, "dismissed q_01")
 }
 
 // A failed withdrawal is reported with the operator's verb, not the RPC's: the
@@ -1019,7 +1093,8 @@ func TestQuestionReplyIsRefusedOnAnAskerClosedQuestion(t *testing.T) {
 	// Dismiss still works: the record keeps the decision.
 	runQuestionsCmd(c, questionsKey(c, 'D'))
 	ck.Require().Len(client.withdrawals, 1, "dismiss stays available")
-	ck.Len(c.questions.view.open, 0, "the question left the open view")
+	ck.Len(c.questionView.open, 0, "the question left the open view")
+	ck.Nil(c.questions, "and with nothing else open the pane closes")
 }
 
 // ── seq ordering and reconnect ───────────────────────────────────────────────

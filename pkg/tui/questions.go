@@ -50,7 +50,11 @@ type questionsView struct {
 	// when the marker arrives. A reconnect therefore replaces what is held
 	// rather than merging into it.
 	snapshotting bool
-	retry        time.Duration
+	// synced says a snapshot has completed at least once, so an empty view
+	// means "nothing is open" rather than "nothing has arrived yet". Only then
+	// may the overlay refuse to open or close itself for being empty.
+	synced bool
+	retry  time.Duration
 	// stopped is the terminal refusal that ended the feed (a bad credential, a
 	// daemon that does not serve the stream). Empty while the feed is live or
 	// retrying: a terminal error is not worth another attempt.
@@ -86,6 +90,7 @@ func (v *questionsView) apply(ch *rafikiv1.QuestionChange) {
 		if v.snapshotting {
 			v.open, v.pending = v.pending, nil
 			v.snapshotting = false
+			v.synced = true
 		}
 		return
 	}
@@ -161,6 +166,10 @@ func (v *questionsView) operatorCount() int {
 }
 
 func (v *questionsView) get(id string) *rafikiv1.Question { return v.open[id] }
+
+// nothingOpen reports that the feed has delivered its snapshot and no question
+// is open. Before the first snapshot an empty view proves nothing.
+func (v *questionsView) nothingOpen() bool { return v.synced && len(v.open) == 0 }
 
 func (v *questionsView) remove(id string) { delete(v.open, id) }
 
@@ -591,7 +600,21 @@ func (c *Cockpit) retryQuestionsWatch(err error) tea.Cmd {
 func (c *Cockpit) refreshQuestions() {
 	if c.questions != nil {
 		c.questions.rebuild()
+		c.closeQuestionsIfEmpty()
 	}
+}
+
+// closeQuestionsIfEmpty drops the overlay once no question is open: an empty
+// list is a dead end the operator would only have to dismiss. The answered
+// history is a deliberate view of its own and stays up. It is the one place the
+// overlay closes itself, called after every change that can empty the view (a
+// watch change, or the operator's own answer, dismissal or round accept).
+func (c *Cockpit) closeQuestionsIfEmpty() {
+	o := c.questions
+	if o == nil || o.showHistory || !o.view.nothingOpen() {
+		return
+	}
+	c.questions = nil
 }
 
 // ── history ──────────────────────────────────────────────────────────────────
@@ -832,6 +855,15 @@ func (c *Cockpit) applyQuestionDone(m questionDoneMsg) tea.Cmd {
 		o.openID = ""
 		o.detailTop = 0
 		o.rebuild()
+	}
+	if o.view.nothingOpen() && !o.showHistory {
+		// Keep the outcome the overlay was about to show: it is the only
+		// confirmation the operator gets once the pane is gone.
+		notice := o.notice
+		c.closeQuestionsIfEmpty()
+		if notice != "" {
+			c.setNotice(notice + " (no open questions)")
+		}
 	}
 	return nil
 }
@@ -1255,6 +1287,8 @@ func (c *Cockpit) toggleQuestionHistory() tea.Cmd {
 		o.openID = ""
 		o.detailTop = 0
 		o.rebuild()
+		// Leaving the history of an emptied queue lands on nothing.
+		c.closeQuestionsIfEmpty()
 		return nil
 	}
 	if o.historyLoaded || o.historyBusy {

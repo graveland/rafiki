@@ -427,7 +427,10 @@ thread. A group whose ledger names a child (`child.<id>`) is headed by that
 agent's place in the tree (`Sentinel/reviewer/worker`), never by the id: an id
 is not something the cockpit can look up. A ledger that is already a name
 (`projects.rafiki`) is shown as it stands. The status line carries a count of
-the questions that are yours to answer, and hides at zero.
+the questions that are yours to answer, and hides at zero. With nothing open,
+`^Q` says so on the status line and opens nothing; the overlay also closes
+itself once the last open question is answered, dismissed or settled elsewhere
+(the answered history, if you opened it, stays up until you leave it).
 
 `⏎` opens the question view: the record full width, with the title, the body
 rendered as markdown, the options numbered in the agent's order with every
