@@ -251,6 +251,18 @@ type compactService struct {
 
 var _ tools.CompactService = compactService{}
 
+// claudeCompactService is the compact tool the MCP face serves a Claude child.
+// A fundi child's flags mirror its tool registry (agent_runtime.go); a Claude
+// child has no such registry, and its capabilities are fixed: it always has the
+// owner's memory tools (when recall is wired) and always reads files, since
+// readCompactionFile serves a Claude workspace itself or through its bound
+// executor. Leaving either flag false made `memory` and `file` unusable for
+// every Claude child. resolve still refuses an ownerless child or a missing
+// memory store.
+func claudeCompactService(c *Controller, childID string) compactService {
+	return compactService{c: c, childID: childID, memoryRead: c.recall != nil, fileRead: true}
+}
+
 func (s compactService) Compact(ctx context.Context, handover, file, memory string) (string, bool, error) {
 	c, id := s.c, s.childID
 	if !c.spawnClaims.tryClaimStopped(id) {

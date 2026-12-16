@@ -25,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/secrets/scrub"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -825,4 +826,34 @@ func TestDisplayStateCompactionBatch(t *testing.T) {
 		}
 	}
 	a.Eq(2, store.calls, "one query per list, including timeout")
+}
+
+func TestClaudeCompactServiceCarriesReadCapabilities(t *testing.T) {
+	a := assert.NewAborting(t)
+	dir := t.TempDir()
+	a.NoError(os.WriteFile(filepath.Join(dir, "handover"), []byte("state\n"), 0o600))
+	snap := childstore.Snapshot{Kind: protocol.KindClaude, Cwd: dir, OwnerUserID: "owner"}
+
+	c := &Controller{recall: &recallRuntime{}}
+	s := claudeCompactService(c, "child")
+	a.Eq("child", s.childID)
+	a.True(s.memoryRead)
+	a.True(s.fileRead)
+	text, source, _, err := s.resolve(t.Context(), snap, "", "handover", "")
+	a.NoError(err)
+	a.Eq("state\n", text)
+	a.Eq("file", source)
+	// The memory arm reads the hand-over as the child's OWNER, through the
+	// recall store, and is not refused for want of the capability.
+	st := &fakeRecallStore{memory: recall.Memory{Path: "projects.x.handover", Body: "from memory\n"}}
+	c.recall = &recallRuntime{st: st}
+	text, source, _, err = s.resolve(t.Context(), snap, "", "", "projects.x.handover")
+	a.NoError(err)
+	a.Eq("from memory\n", text)
+	a.Eq("memory", source)
+	a.Eq("owner", st.getOwner)
+	a.Eq("projects.x.handover", st.getPath)
+
+	// Without recall wired the memory capability is genuinely absent.
+	a.False(claudeCompactService(&Controller{}, "child").memoryRead)
 }

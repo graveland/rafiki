@@ -3854,7 +3854,7 @@ frame (not a slash command or inbox entry):
 
 The fundi `compact` tool must be the only tool call in its response. A live child
 can hand over nonempty UTF-8 text (at most 32 KiB) as `handover`, or resolve it
-with its own memory-read capability via `memory`. With the `read` capability,
+with its own memory-read capability via `memory`. A Claude child (the MCP face's `compact` tool) always holds both arms: `memory` reads the owner's memory through the recall store (refused only for an ownerless child or a daemon without recall), and `file` reads its workspace directly or through its bound executor (`claudeCompactService`, `cmd/rafikid/compaction.go`). For a fundi child, with the `read` capability,
 `file` reads one regular file on the child's bound executor using `ReadTree`;
 relative paths are resolved against the child's workspace on its home executor,
 not a workspace on another executor. The lexical workspace check is a usability

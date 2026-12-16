@@ -506,7 +506,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		if s, ok := ctrl.st.Get(id.ChildID); ok && isPinAgent(s) {
 			opts.Context = contextService{ctrl, id.ChildID}
 			if ctrl.compactions != nil && s.Kind == protocol.KindClaude {
-				opts.Compact = compactService{c: ctrl, childID: id.ChildID}
+				opts.Compact = claudeCompactService(ctrl, id.ChildID)
 			}
 			if ctrl.pins != nil {
 				opts.Pins = pinService{ctrl, id.ChildID, owner.UserID, ctrl.recall != nil && (s.Kind == protocol.KindClaude || ctrl.spawnPinMemoryRead(resumeRequestFromSnapshot(s, ""), id.ChildID))}
