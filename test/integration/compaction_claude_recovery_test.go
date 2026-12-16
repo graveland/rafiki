@@ -33,6 +33,7 @@ func TestCompactionClaudeFaultLateInitFirstStdinLostAdoption(t *testing.T) {
 	f.send(id, "retiring session")
 	up.expectRequest(t, 0)
 	f.awaitIdle(id)
+	f.awaitCapturedPrompt(id, "retiring session")
 	ck.NoError(os.WriteFile(witness, nil, 0600))
 	const text = "one quiet replacement hand-over"
 	f.compact(first.Pid, text)
@@ -184,6 +185,7 @@ func TestCompactionClaudeFaultNonAdoptableInitDeadline(t *testing.T) {
 	f.send(id, "old context")
 	up.expectRequest(t, 0)
 	f.awaitIdle(id)
+	f.awaitCapturedPrompt(id, "old context")
 	f.compact(first.Pid, "init is not adoptable")
 	waitRecoveryFile(t, f, marker)
 	f.awaitPhase(id, "failed")
@@ -354,6 +356,7 @@ func TestCompactionClaudeFaultKillAfterConsume(t *testing.T) {
 	f.send(id, "original session")
 	up.expectRequest(t, 0)
 	f.awaitIdle(id)
+	f.awaitCapturedPrompt(id, "original session")
 	f.compact(first.Pid, "complete before Kill takes claim")
 	replacement := waitFakeEvent(t, f.events, "replacement", func(e fakeEvent) bool { return e.Event == "launch" && e.Pid != first.Pid })
 	up.expectRequest(t, 1)
