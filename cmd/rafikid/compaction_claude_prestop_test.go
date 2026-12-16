@@ -41,8 +41,8 @@ func TestCompactionClaudeRecoveryPreStopUsesOrdinaryPlan(t *testing.T) {
 			c.execPoolConn, c.darajaPool = &execpool.Pool{}, &darajapool.Pool{}
 			parent := uniqueForkName("parent")
 			f.child(t, parent, "", "", f.owner, "")
-			rec := childstore.ChildRecord{ChildID: id, DaemonID: c.daemonID, OwnerUserID: f.owner, Kind: protocol.KindClaude, Status: string(status), SpawnedAt: time.Now(), Labels: map[string]string{"rafiki/daemon": c.daemonID, "rafiki/executor": "disconnected", childstore.DarajaLaunchLabel: captureOld, childstore.LabelParent: parent}}
-			_, err := f.pool.Exec(t.Context(), `UPDATE conversations.child SET labels=$1,status=$2 WHERE child_id=$3`, rec.Labels, rec.Status, id)
+			rec := childstore.ChildRecord{ChildID: id, DaemonID: c.daemonID, OwnerUserID: f.owner, Kind: protocol.KindClaude, Name: uniqueForkName("original"), Status: string(status), SpawnedAt: time.Now(), Labels: map[string]string{"rafiki/daemon": c.daemonID, "rafiki/executor": "disconnected", childstore.DarajaLaunchLabel: captureOld, childstore.LabelParent: parent}}
+			err := f.pool.QueryRow(t.Context(), `UPDATE conversations.child SET labels=$1,status=$2,name=$3 WHERE child_id=$4 RETURNING updated_at`, rec.Labels, rec.Status, rec.Name, id).Scan(&rec.UpdatedAt)
 			a.NoError(err)
 			if status == protocol.StatusExited {
 				// Ordinary boot only notifies about an exited remote child if
@@ -57,6 +57,13 @@ func TestCompactionClaudeRecoveryPreStopUsesOrdinaryPlan(t *testing.T) {
 			c.children = preStopInventory{Store: f.store, rec: rec}
 			c.st.Delete(id)
 			c.loadChildren(t.Context())
+			var newName string
+			if status == protocol.StatusIdle {
+				_, held := c.compactionHeld(id)
+				a.True(held)
+				newName = uniqueForkName("renamed")
+				a.NoError(c.Rename(t.Context(), id, newName))
+			}
 			// The test controller has no scheduler; drive the held op at its pre-stop timeout.
 			run := c.compactRuns[id]
 			a.True(run != nil)
@@ -74,6 +81,20 @@ func TestCompactionClaudeRecoveryPreStopUsesOrdinaryPlan(t *testing.T) {
 			if status == protocol.StatusIdle {
 				a.Eq(1, c.pendingCount(), "ordinary recovery must pend for the pinned executor")
 				a.True(snap.RecoveryPlaceholder)
+				pr, ok := c.pendingResumeFor(id)
+				a.True(ok)
+				check := assert.NewCollecting(t)
+				check.Eq(newName, snap.Name, "snapshot must keep the name set during the hold")
+				matches := c.st.FindByName(newName)
+				check.Len(matches, 1, "new name must resolve after hand-back")
+				if len(matches) == 1 {
+					check.Eq(id, matches[0].ChildID)
+				}
+				check.Len(c.st.FindByName(rec.Name), 0, "old name must not resolve after hand-back")
+				check.Eq(newName, pr.rec.Name, "pending resume must keep the name set during the hold")
+				check.Eq(rec.Status, pr.rec.Status, "pending resume must use the pre-placeholder status")
+				check.Eq(rec.DaemonID, pr.rec.DaemonID)
+				check.True(rec.UpdatedAt.Equal(pr.rec.UpdatedAt), "pending resume must keep the original stopped-row fence")
 			} else {
 				a.Eq(0, c.pendingCount())
 				a.Eq(protocol.StatusExited, snap.Status)

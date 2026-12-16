@@ -3879,7 +3879,10 @@ runner. Close fails closed if it cannot tombstone the child and cancel the open
 operation together. A refusal before any Claude stop is attempted is
 `cancelled`; its reason is recorded and emitted as an Error event, but it
 does not set failed display state or block a new operation, `/clear`,
-`/model`, or ordinary recovery. A `failed` operation is visible as
+`/model`, or ordinary recovery. On daemon restart, this hand-back preserves
+changes made to the child while compaction was held (such as a rename), and
+uses the pre-placeholder status to decide whether to resume. A `failed`
+operation is visible as
 `compaction failed: <error>` and does not hold input.
 Operator Resume cancels a failed operation and reopens the recorded session.
 Recovery dispatches admitted fundi work before replay, without running the old

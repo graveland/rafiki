@@ -136,13 +136,22 @@ func (c *Controller) cancelClaudePreStop(op compactops.Op, run *compactionRun, r
 		Code: code, Message: reason,
 	}}})
 	if boot != nil && !cr.stopAttempted && cr.retiring == nil && !c.stopping.Load() {
-		// The driver checked durable ownership under this claim. The boot
-		// placeholder is not a stopped launch: apply the ordinary policy to
-		// the original row, not its synthetic Exited snapshot.
-		if boot.Labels[claudeCutStrictCaptureLabel] == "true" {
-			c.restoreClaudeBootCapture(ctx, *boot)
+		// The driver checked durable ownership under this claim. Use the
+		// current snapshot, but don't let the synthetic Exited status decide
+		// whether ordinary recovery can resume the old launch.
+		rec := *boot
+		if snap, ok := c.st.Get(id); ok {
+			rec = childstore.RecordFromSnapshot(snap)
+			rec.Status = boot.Status
+			// The snapshot doesn't carry the observed row revision or owner.
+			// Keep that original fence for MarkRecoveryExited; a newer row
+			// write must still invalidate the observation.
+			rec.UpdatedAt, rec.DaemonID = boot.UpdatedAt, boot.DaemonID
 		}
-		c.recoverOrdinaryChild(ctx, *boot, ownedByMe, func(rec childstore.ChildRecord) {
+		if rec.Labels[claudeCutStrictCaptureLabel] == "true" {
+			c.restoreClaudeBootCapture(ctx, rec)
+		}
+		c.recoverOrdinaryChild(ctx, rec, ownedByMe, func(rec childstore.ChildRecord) {
 			c.markRecoveryStoppedClaimed(rec)
 			c.endNativeChildrenOfFailedResume(id)
 		})
