@@ -542,8 +542,8 @@ type Cockpit struct {
 	// searchTyping is search's query-edit mode. While it is set every printable
 	// key extends the query, so a row verb on a plain letter (`f`) could never
 	// be typed; while it is clear those keys are the row verbs and `/` returns
-	// to editing. Opening search starts in editing, so ^S then typing still
-	// searches.
+	// to editing. Opening search starts outside editing, so `f` forks the row
+	// under the cursor straight away and `/` is what starts a query.
 	searchTyping bool
 	// searchConv is the conversation the search cursor rests on and searchSeq
 	// counts its changes: the debounced transcript fetch is armed under a seq
@@ -3190,7 +3190,7 @@ func (c *Cockpit) openSearch() tea.Cmd {
 	c.searchFrom = c.focus
 	c.searchOpen = true
 	c.searchReading = false
-	c.searchTyping = true
+	c.searchTyping = false
 	cmds := []tea.Cmd{c.setFocus(focusRail), c.syncSearchPreview(true)}
 	if req := c.search.resumeTop(); req != nil {
 		cmds = append(cmds, c.searchPageCmd(*req))

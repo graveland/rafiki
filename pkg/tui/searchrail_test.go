@@ -546,6 +546,15 @@ func (f *searchFakeClient) resumeCalls() []*rafikiv1.ResumeRequest {
 // loaded rail.
 func searchCockpit(t *testing.T, client *searchFakeClient) *Cockpit {
 	t.Helper()
+	c := searchCockpitUntyped(t, client)
+	c.Update(searchRune('/')) // search opens outside typing mode
+	assert.NewAborting(t).Require().True(c.searchTyping, "/ starts typing")
+	return c
+}
+
+// searchCockpitUntyped opens search and leaves it exactly as ^S does.
+func searchCockpitUntyped(t *testing.T, client *searchFakeClient) *Cockpit {
+	t.Helper()
 	c := newTestCockpit("")
 	c.client = client
 	c.Update(tea.WindowSizeMsg{Width: 100, Height: 40})
@@ -1425,9 +1434,11 @@ func TestSearchRailForkKeyIsTextOnlyWhileTyping(t *testing.T) {
 	fake := &searchFakeClient{pages: map[string]*rafikiv1.ListConversationsResponse{
 		"|": searchPageResp(closed),
 	}}
-	c := searchCockpit(t, fake)
-	ck.Require().True(c.searchTyping, "search opens taking a query")
+	c := searchCockpitUntyped(t, fake)
+	ck.Require().False(c.searchTyping, "search opens outside typing mode")
 
+	c.Update(searchRune('/'))
+	ck.Require().True(c.searchTyping, "/ starts typing")
 	c.Update(searchRune('f'))
 	ck.Eq("f", c.search.query, "f typed while editing the query")
 	ck.Nil(c.form, "f typed while editing must not open the fork form")

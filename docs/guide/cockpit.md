@@ -213,9 +213,9 @@ agent rail is back exactly as you left it.
 - **Type** to filter by content (a BM25 match over the conversation's text);
   with no query it lists recent conversations. Typing is debounced, so one
   request goes out per pause rather than per keystroke. `backspace` edits.
-  Search opens in typing mode, where every printable key is query text.
-  `esc` stops typing (with nothing typed it leaves search instead), and
-  `/` starts typing again.
+  Search opens outside typing mode, so plain letters are row verbs; `/`
+  starts typing, where every printable key is query text. `esc` stops typing
+  (with nothing typed it leaves search instead).
 - **`f`** (outside typing mode) forks the conversation under the cursor: the
   create form opens with that conversation's agent as the fork source and its
   model prefilled, and search closes, keeping its results for the next `^S`.
