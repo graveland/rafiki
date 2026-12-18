@@ -521,6 +521,29 @@ func TestWorkerSilenceInjectedKindSurvivesHistorySplit(t *testing.T) {
 	ck.Eq("worker silence", inject.Label(inject.KindWorkerSilence))
 }
 
+// A clock line ahead of an envelope is split into its own injected block
+// with the clock kind, and the envelope keeps its own block. Both carry the
+// stored block's index and the stored stamp text is never recomputed.
+func TestClockLineSplitsOutOfTheDisplayedTranscript(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const line = "[now 2026-12-17T21:44:07-06:00]"
+	envelope, err := inject.Render(inject.KindJob, "job 7 exited 0")
+	ck.NoError(err)
+	n := textNode(0, conv.OriginFundi, line+"\n"+envelope)
+	um := eventconv.EventsFromNodes("c_test", []*conv.Node{n})[0].GetUserMessage()
+	ck.Require().NotNil(um)
+	ck.Empty(um.GetContent(), "the clock-stamped frame is not user content")
+	injected := um.GetInjected()
+	ck.Require().Len(injected, 2, "clock block and envelope block")
+	ck.Eq(int32(0), injected[0].GetIndex(), "clock block keeps the stored index")
+	ck.Eq(string(inject.KindClock), injected[0].GetInjectedKind(), "clock kind")
+	ck.Eq(line, injected[0].GetText().GetText(), "the stored clock line, verbatim")
+	ck.Eq(int32(0), injected[1].GetIndex(), "envelope block keeps the stored index")
+	ck.Eq("jobs", injected[1].GetInjectedKind(), "envelope kind")
+	ck.Eq("job 7 exited 0", injected[1].GetText().GetText(), "envelope body")
+	ck.Eq(line+"\n"+envelope, n.Msg.Content[0].(msg.Text).Text, "the stored node is untouched")
+}
+
 // A rafiki message can appear in a Claude reminder appended to a text block
 // or to a tool result. Its attribution survives either relay shape, but the
 // ordinary operator relay is still content.
@@ -623,4 +646,22 @@ func TestEventsFromNodesAnnotatesCompactBoundary(t *testing.T) {
 	c.Eq("clear", eventconv.EventFromNode("child", root).GetCompactionBoundary().GetTrigger())
 	events = eventconv.EventsFromNodes("child", []*conv.Node{root, node(2, msg.User, "ordinary message")})
 	c.Eq("clear", events[0].GetCompactionBoundary().GetTrigger())
+}
+
+// A clock-stamped compaction hand-over still yields its boundary metadata; the
+// stamp sits outside the envelope.
+func TestEventsFromNodesAnnotatesCompactBoundaryWithClockLine(t *testing.T) {
+	c := assert.NewAborting(t)
+	root := node(1, msg.User, slashcmd.ClearBoundaryText)
+	root.Kind = conv.KindClear
+	const handover = "resume from pi"
+	rendered, err := inject.Render(inject.KindHandover, "compaction cop_test from text\n\n"+handover)
+	c.NoError(err)
+	stamped := "[now 2026-12-17T21:44:07-06:00, America/Edmonton]\n" + rendered
+	events := eventconv.EventsFromNodes("child", []*conv.Node{root, node(2, msg.User, stamped)})
+	b := events[0].GetCompactionBoundary()
+	c.Eq("compact", b.GetTrigger())
+	c.Eq("cop_test", b.GetOperationId())
+	c.Eq("text", b.GetHandoverSource())
+	c.Eq(int32(len(handover)), b.GetHandoverBytes())
 }

@@ -839,6 +839,8 @@ func decorationFor(kind string) injectedDecoration {
 		return injectedDecoration{"↳", inject.Label(inject.KindContextUsage), styleWarn}
 	case inject.KindClaudeReminder:
 		return injectedDecoration{"↳", "harness reminder", styleInjectedKind}
+	case inject.KindClock:
+		return injectedDecoration{"⏱", "clock", styleInjectedKind}
 	}
 	// An empty kind is an injected block whose wrapper named none (a claude
 	// <system-reminder> from an older daemon, or a system-role row): no label,

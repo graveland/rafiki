@@ -84,6 +84,7 @@ it('injectedLabel names the kind the same way the TUI does', () => {
   expect(injectedLabel('pins')).toBe('pins')
   expect(injectedLabel('handover')).toBe('hand-over')
   expect(injectedLabel('context-usage')).toBe('context usage')
+  expect(injectedLabel('clock')).toBe('clock')
   // A kind this build does not know keeps its own name rather than vanishing.
   expect(injectedLabel('future-kind')).toBe('future-kind')
 })

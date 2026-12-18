@@ -189,7 +189,27 @@ func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
 	marked := h.Mark(m)
 	var content, injected []*rafikiv1.ContentBlock
 	for _, cb := range BlocksFromMsg(marked) {
-		if t, ok := marked.Content[int(cb.Index)].(msg.Text); ok && t.Injected {
+		t, isText := marked.Content[int(cb.Index)].(msg.Text)
+		if isText && t.Injected {
+			// A clock line sits outside the envelope in the stored text; it
+			// becomes its own injected block with the stored block's index, so
+			// the transcript keeps the stored stamp verbatim without
+			// recomputing it and a client can put the two back in order.
+			if clock, rest, ok := inject.SplitClock(t.Text); ok {
+				if _, _, ok := inject.Classify(rest); ok {
+					injected = append(injected, &rafikiv1.ContentBlock{
+						Index:        cb.Index,
+						InjectedKind: string(inject.KindClock),
+						Block: &rafikiv1.ContentBlock_Text{
+							Text: &rafikiv1.TextBlock{Text: clock},
+						},
+					})
+					cb.GetText().Text = h.Unwrap(msg.Text{Text: rest, Injected: t.Injected, InjectedKind: t.InjectedKind})
+					cb.InjectedKind = t.InjectedKind
+					injected = append(injected, cb)
+					continue
+				}
+			}
 			cb.GetText().Text = h.Unwrap(t)
 			cb.InjectedKind = t.InjectedKind
 			injected = append(injected, cb)

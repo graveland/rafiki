@@ -94,6 +94,8 @@ export function injectedLabel(kind: string): string {
       return 'hand-over'
     case 'context-usage':
       return 'context usage'
+    case 'clock':
+      return 'clock'
     default:
       return kind
   }

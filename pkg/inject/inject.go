@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 )
 
 // Kind names what a message is: the daemon's reason for speaking, not who
@@ -88,6 +89,10 @@ const (
 	// is the harness's words, not the user's, and is long enough that a client
 	// shows it collapsed.
 	KindCompactionSummary Kind = "compaction-summary"
+	// KindClock is the wall-clock line the daemon prepends outside an envelope
+	// on a wake frame or a compaction hand-over. It is a line, not an envelope,
+	// and the split gives it its own injected block.
+	KindClock Kind = "clock"
 
 	// KindMessage is a message one agent sent another with agent_send. The body
 	// names the sender, so the recipient can tell a peer from its operator and
@@ -136,6 +141,70 @@ const (
 // after its prefix, and the colon is allowed for exactly that prefix.
 var kindPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,95}$`)
 
+// timeLayoutOffset is RFC 3339 with a numeric offset even at UTC, where
+// time.RFC3339 would print Z. The clock line and every time rafiki writes
+// into agent-visible text use it so the agent never has to guess a zone.
+const timeLayoutOffset = "2006-01-02T15:04:05-07:00"
+
+// clockZonePattern matches the IANA zone name a compaction hand-over clock
+// line carries after its timestamp.
+const clockZonePattern = `[A-Za-z0-9_+./-]+`
+
+// clockLinePattern matches the one-line clock prefix the daemon writes ahead
+// of an envelope: [now <RFC3339 numeric offset>], optionally followed by a
+// gap note or a zone name. Z is refused because a numeric offset is the whole
+// point of the line.
+var clockLinePattern = regexp.MustCompile(
+	`^\[now ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[+-][0-9]{2}:[0-9]{2})(?:, (?:\+[0-9]+m since last message|` + clockZonePattern + `))?\]$`)
+
+var zonePattern = regexp.MustCompile(`^` + clockZonePattern + `$`)
+
+// FormatTime renders t in loc as RFC 3339 with a numeric offset, never Z.
+func FormatTime(t time.Time, loc *time.Location) string {
+	if loc == nil {
+		loc = time.UTC
+	}
+	return t.In(loc).Format(timeLayoutOffset)
+}
+
+// ClockLine renders the wake-frame clock line: [now <RFC3339 offset>], with
+// ", +Nm since last message" appended only when gapMinutes is positive.
+func ClockLine(when time.Time, loc *time.Location, gapMinutes int) string {
+	line := "[now " + FormatTime(when, loc)
+	if gapMinutes > 0 {
+		line += fmt.Sprintf(", +%dm since last message", gapMinutes)
+	}
+	return line + "]"
+}
+
+// ClockLineZone renders the compaction hand-over clock line: the timestamp
+// plus the zone name the fresh context starts in.
+func ClockLineZone(when time.Time, loc *time.Location, zone string) string {
+	if !zonePattern.MatchString(zone) {
+		zone = "UTC"
+	}
+	return "[now " + FormatTime(when, loc) + ", " + zone + "]"
+}
+
+// SplitClock separates a leading clock line from the text after it. It
+// reports false when s does not start with a well-formed clock line and a
+// newline, so ordinary prose that happens to mention [now ...] is never read
+// as a stamp.
+func SplitClock(s string) (line, rest string, ok bool) {
+	line, rest, hasNewline := strings.Cut(s, "\n")
+	if !hasNewline || rest == "" {
+		return "", "", false
+	}
+	m := clockLinePattern.FindStringSubmatch(line)
+	if m == nil {
+		return "", "", false
+	}
+	if _, err := time.Parse(time.RFC3339, m[1]); err != nil {
+		return "", "", false
+	}
+	return line, rest, true
+}
+
 // Render wraps body in the envelope for kind.
 //
 // body is inserted verbatim: the frame is parsed by its first line and its
@@ -166,6 +235,12 @@ func Classify(s string) (kind Kind, body string, ok bool) {
 	// to prevent. claudecode.body() tolerates the same one, and a CRLF ending
 	// is the same fact on a different platform.
 	s = strings.TrimSuffix(strings.TrimSuffix(s, "\n"), "\r")
+	// A wake frame or compaction hand-over carries a clock line ahead of the
+	// envelope. Classify still answers for the envelope, so every reader that
+	// already classified stored text keeps working on stamped frames.
+	if _, rest, clockOK := SplitClock(s); clockOK {
+		s = rest
+	}
 	if !strings.HasPrefix(s, openPrefix) {
 		return "", "", false
 	}
@@ -288,6 +363,8 @@ func Label(k Kind) string {
 		return "harness reminder"
 	case KindCompactionSummary:
 		return "compaction summary"
+	case KindClock:
+		return "clock"
 	case KindQuestion:
 		return "question"
 	}

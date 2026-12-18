@@ -335,7 +335,15 @@ Origin decides how a stored node is read. `pkg/harness` dispatches by origin
   what lets a client draw one differently from another. `Classify` is anchored
   at both ends, so a body that quotes a closing tag cannot truncate a frame; a
   source outside the charset is folded by `inject.Coerce` rather than refused,
-  because a frame that cannot be rendered cannot be delivered.
+  because a frame that cannot be rendered cannot be delivered. A frame may also
+  carry a leading clock line outside the envelope (`pkg/inject`
+  `ClockLine`/`SplitClock`): `[now <RFC3339 numeric offset>]` for a wake frame,
+  with an optional `, +Nm since last message`, or `[now <RFC3339 offset>,
+  <zone>]` for a compaction hand-over. `Classify` tolerates that prefix so
+  existing readers still get the envelope kind and body; `eventconv.UserMessageFrom`
+  splits it into its own injected block of kind `clock`, keeping the stored
+  block's index, and replay and fork reproduce the stored line byte for byte
+  rather than recomputing it.
 
 A harness with no package of its own (`fundi`, unclassified) recognises the
 envelope and nothing else — it must not be assumed to recognise Claude Code's

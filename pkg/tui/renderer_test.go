@@ -869,6 +869,7 @@ func TestInjectedMessagesAreDecoratedByKind(t *testing.T) {
 		{"budget", "⊘", "budget"},
 		{"notify:github", "✉", "notification"},
 		{"claude-reminder", "↳", "harness reminder"},
+		{"clock", "⏱", "clock"},
 		// An empty kind is an injected block whose wrapper named none: no
 		// glyph and no label, never a dangling separator.
 		{"", "", ""},

@@ -54,6 +54,22 @@ func TestEveryOriginRecognisesRafikisOwnEnvelope(t *testing.T) {
 	}
 }
 
+// A wake frame carries a clock line ahead of the envelope. The block is still
+// rafiki's injected text with the envelope's kind, and Unwrap shows the body
+// without the stamp.
+func TestClockPrefixedEnvelopeIsInjectedWithItsEnvelopeKind(t *testing.T) {
+	c := assert.NewAborting(t)
+	stamped := "[now 2026-12-17T21:44:07-06:00]\n" + rafikiEnvelope
+	for _, origin := range []conv.Origin{conv.OriginUnclassified, conv.OriginFundi, conv.OriginClaudeCode} {
+		h := harness.For(origin)
+		got := h.Mark(msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: stamped}}})
+		t1 := got.Content[0].(msg.Text)
+		c.True(t1.Injected, "%q: the stamped frame is injected", origin)
+		c.Eq("jobs", t1.InjectedKind, "%q: the envelope kind is recorded", origin)
+		c.Eq("job 7 exited 0", h.Unwrap(t1), "%q: Unwrap returns the envelope body", origin)
+	}
+}
+
 func TestClaudeReminderCarriesItsOwnKind(t *testing.T) {
 	c := assert.NewAborting(t)
 	got := harness.For(conv.OriginClaudeCode).Mark(

@@ -142,3 +142,24 @@ func TestEdgeIsReadOnceFromState(t *testing.T) {
 	c.Eq(1, rec.stateReads(bID), "B's edge was read once")
 	c.Eq(2, rec.stateReads(cID), "C's own head is read on every non-owner read")
 }
+
+// A fork borrows the stored bytes, including a wake clock line, and never
+// recomputes the stamp.
+func TestForkReproducesStoredClockLineByteForByte(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	m, src := newConv(t)
+	stamped := "[now 2026-12-17T21:44:07-06:00]\n" +
+		`<rafiki-event source="jobs">` + "\njob 7 exited 0\n</rafiki-event>"
+	s := conv.NewStore(m, conv.Options{})
+	res, err := s.Open(src, conv.AsOwner()).Append(ctx, conv.Append{
+		FromHead: true,
+		Nodes:    []conv.NewNode{{Msg: textMsg(msg.User, stamped)}},
+	})
+	c.NoError(err, "append stamped frame")
+	forkID := forkAt(t, m, src, res.Nodes[0].ID)
+	nodes, err := conv.NewStore(m, conv.Options{}).Transcript(ctx, forkID)
+	c.NoError(err, "fork transcript")
+	c.Require().Len(nodes, 1, "the fork borrows the stamped node")
+	c.Eq(stamped, nodes[0].Msg.Content[0].(msg.Text).Text, "fork reproduces the stored stamp byte for byte")
+}

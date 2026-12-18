@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/multigres/testkit/assert"
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -31,6 +32,7 @@ func TestClassifyRoundTripsEveryKind(t *testing.T) {
 		inject.KindNotification, inject.KindDaemonRestart,
 		inject.KindRateLimit, inject.KindBudget, inject.KindContext,
 		inject.KindPins, inject.KindHandover, inject.KindContextUsage,
+		inject.KindClock,
 	} {
 		frame, err := inject.Render(k, "body of "+string(k))
 		c.NoError(err, "render %s", k)
@@ -117,6 +119,7 @@ func TestLabelNamesEveryKind(t *testing.T) {
 	c.Eq("question", inject.Label(inject.KindQuestion), "question label")
 	c.Eq("pins", inject.Label(inject.KindPins), "pins label")
 	c.Eq("hand-over", inject.Label(inject.KindHandover), "hand-over label")
+	c.Eq("clock", inject.Label(inject.KindClock), "clock label")
 	c.Eq("context usage", inject.Label(inject.KindContextUsage), "context usage label")
 	// A kind this build does not know still renders as something readable.
 	c.Eq("future-thing", inject.Label("future-thing"), "unknown label")
@@ -195,6 +198,82 @@ func TestCoerceCapsALongSource(t *testing.T) {
 	c.True(len(got) <= 96, "Coerce kept %d bytes", len(got))
 	_, err := inject.Render(got, "x")
 	c.NoError(err, "a capped kind is not renderable")
+}
+
+// TestClockLineFormat pins the wake-frame line: RFC 3339 with a numeric
+// offset, never Z, and the gap note only when the daemon supplies one.
+func TestClockLineFormat(t *testing.T) {
+	c := assert.NewAborting(t)
+	loc, err := time.LoadLocation("America/Edmonton")
+	c.NoError(err, "load zone")
+	winter := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	summer := time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC)
+	c.Eq("[now 2026-01-15T05:00:00-07:00]", inject.ClockLine(winter, loc, 0), "winter offset")
+	c.Eq("[now 2026-07-15T06:00:00-06:00]", inject.ClockLine(summer, loc, 0), "summer offset")
+	c.Eq("[now 2026-01-15T05:00:00-07:00, +12m since last message]", inject.ClockLine(winter, loc, 12), "gap suffix")
+	// UTC is still a numeric offset, never the Z spelling.
+	c.Eq("[now 2026-01-15T12:00:00+00:00]", inject.ClockLine(winter, time.UTC, 0), "UTC numeric offset")
+}
+
+// TestClockLineZoneCarriesTheZoneName pins the compaction hand-over line.
+func TestClockLineZoneCarriesTheZoneName(t *testing.T) {
+	c := assert.NewAborting(t)
+	loc, err := time.LoadLocation("America/Edmonton")
+	c.NoError(err, "load zone")
+	when := time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC)
+	c.Eq("[now 2026-01-15T05:00:00-07:00, America/Edmonton]", inject.ClockLineZone(when, loc, "America/Edmonton"), "hand-over line")
+	c.Eq("[now 2026-01-15T05:00:00-07:00, UTC]", inject.ClockLineZone(when, loc, "bad zone]"), "invalid zone falls back")
+}
+
+// TestSplitClockSeparatesTheLine pins recognition: both suffix forms split,
+// and a near miss stays whole.
+func TestSplitClockSeparatesTheLine(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, tc := range []struct {
+		line string
+		rest string
+	}{
+		{"[now 2026-12-17T21:44:07-06:00]", "body"},
+		{"[now 2026-12-17T21:44:07-06:00, +12m since last message]", "body"},
+		{"[now 2026-12-17T21:44:07-06:00, America/Edmonton]", "body"},
+	} {
+		gotLine, gotRest, ok := inject.SplitClock(tc.line + "\n" + tc.rest)
+		c.True(ok, "%q did not split", tc.line)
+		c.Eq(tc.line, gotLine, "line")
+		c.Eq(tc.rest, gotRest, "rest")
+	}
+	for _, s := range []string{
+		"[now 2026-12-17T21:44:07Z]\nbody",
+		"[now 2026-12-17T21:44:07-06:00]",
+		"[now 2026-12-17T21:44:07-06:00]\n",
+		"[now 2026-12-17T21:44:07-06:00] trailing\nbody",
+		" [now 2026-12-17T21:44:07-06:00]\nbody",
+		"[now not-a-time]\nbody",
+	} {
+		_, _, ok := inject.SplitClock(s)
+		c.False(ok, "%q was accepted as a clock prefix", s)
+	}
+}
+
+// TestClassifyToleratesALeadingClockLine pins that a stamped frame still
+// classifies as its envelope kind, with the clock line stripped from the body.
+func TestClassifyToleratesALeadingClockLine(t *testing.T) {
+	c := assert.NewAborting(t)
+	envelope, err := inject.Render(inject.KindJob, "job 1 exited 0")
+	c.NoError(err, "render")
+	for _, line := range []string{
+		"[now 2026-12-17T21:44:07-06:00]",
+		"[now 2026-12-17T21:44:07-06:00, +12m since last message]",
+		"[now 2026-12-17T21:44:07-06:00, America/Edmonton]",
+	} {
+		kind, body, ok := inject.Classify(line + "\n" + envelope)
+		c.True(ok, "%q did not classify", line)
+		c.Eq(inject.KindJob, kind, "kind")
+		c.Eq("job 1 exited 0", body, "body")
+	}
+	// A clock line alone is not an envelope.
+	_, _, ok := inject.Classify("[now 2026-12-17T21:44:07-06:00]\nhello")
+	c.False(ok, "a clock line followed by prose classified as an envelope")
 }
 
 // TestInjectImportsStdlibOnly pins the package's stdlib-only promise, which its
