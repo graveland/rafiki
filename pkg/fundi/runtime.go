@@ -39,11 +39,14 @@ import (
 // working directory is never the child's, and ctx is a parameter because a
 // daemon must not install per-child signal handlers.
 type RuntimeOptions struct {
-	Model                             string
-	ThinkingBudget                    int64
-	MaxOutputTokens                   int // 0 = the catalog maximum for the model (16384 when unknown); per-turn output cap sent to upstream
-	SystemPromptOverride              string
-	AppendSystemPrompt                string
+	Model                string
+	ThinkingBudget       int64
+	MaxOutputTokens      int // 0 = the catalog maximum for the model (16384 when unknown); per-turn output cap sent to upstream
+	SystemPromptOverride string
+	AppendSystemPrompt   string
+	// TimeZone is the owner's IANA zone name, resolved by the daemon through
+	// the same lookup cron uses. Empty omits the system prompt's time zone line.
+	TimeZone                          string
 	MemoryBlock                       string
 	PinsOperatorBlock, PinsAgentBlock string
 	// RenderPins supplies checked live blocks for a fresh root and optionally
@@ -1075,6 +1078,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Outcome:                canReport(registry),
 		Questions:              opts.Questions != nil,
 		Cwd:                    opts.Cwd,
+		TimeZone:               opts.TimeZone,
 		Workspace:              opts.Workspace,
 		Ref:                    opts.Ref,
 		Name:                   opts.Name,

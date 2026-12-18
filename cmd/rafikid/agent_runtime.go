@@ -925,6 +925,12 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// rather than guessing when the id is unknown — no evidence beats false
 	// evidence, same rule ProviderGuard follows.
 	ro.OwnerUserID = ownerUserID
+	// The same owner zone cron resolves, so the system prompt's time zone line
+	// agrees with the zone a schedule is created in. A failed or unset lookup
+	// leaves the line out rather than guessing UTC.
+	zoneCtx, cancelZone := context.WithTimeout(c.controlContext(), 5*time.Second)
+	ro.TimeZone, _ = c.ownerZoneName(zoneCtx, ownerUserID)
+	cancelZone()
 	// Bound to the resolved owner, same reasoning: the reader takes no caller
 	// id in its methods, so the constructor is the binding — see
 	// ro.OwnerUserID above for where the id comes from on each path.

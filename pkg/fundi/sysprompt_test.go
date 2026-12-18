@@ -1,8 +1,10 @@
 package fundi
 
 import (
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -204,4 +206,30 @@ func TestBuildSystemPromptPinsFollowMemoryWithOverride(t *testing.T) {
 	cfg := Config{SystemPromptOverride: "override", AppendSystemPrompt: "append", MemoryBlock: "memory", PinsOperator: "operator", PinsAgent: "agent"}
 	got := BuildSystemPrompt(cfg.systemPromptConfig())
 	c.True(strings.HasPrefix(got, "override\n\nappend\n\nmemory\n\noperator\n\nagent\n\n"), got)
+}
+
+// The owner's zone and its current offset are one static line ahead of the
+// per-turn environment block, so an agent never has to guess which zone its
+// schedules and wake frames are in.
+func TestBuildSystemPromptTimeZoneLine(t *testing.T) {
+	c := assert.NewAborting(t)
+	got := BuildSystemPrompt(SysPromptConfig{Base: "base.", Cwd: "/w", ModelID: "m", TimeZone: "America/Edmonton"})
+	loc, err := time.LoadLocation("America/Edmonton")
+	c.NoError(err, "load zone")
+	_, offset := time.Now().In(loc).Zone()
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	hours, minutes := offset/3600, (offset%3600)/60
+	want := fmt.Sprintf("Time zone: America/Edmonton (UTC%s%d).", sign, hours)
+	if minutes != 0 {
+		want = fmt.Sprintf("Time zone: America/Edmonton (UTC%s%d:%02d).", sign, hours, minutes)
+	}
+	c.StrContains(got, want, "time zone line")
+	c.Less(strings.Index(got, "# Environment"), strings.Index(got, want), "the zone line must precede the per-turn environment block")
+	// An unresolvable or absent zone omits the line rather than guessing UTC.
+	c.NotStrContains(BuildSystemPrompt(SysPromptConfig{Base: "base.", Cwd: "/w", ModelID: "m"}), "Time zone:", "no zone configured")
+	c.NotStrContains(BuildSystemPrompt(SysPromptConfig{Base: "base.", Cwd: "/w", ModelID: "m", TimeZone: "Mars/Olympus"}), "Time zone:", "unknown zone")
 }

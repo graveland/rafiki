@@ -112,6 +112,10 @@ type SysPromptConfig struct {
 	// the question tools, so it can open a record the operator answers.
 	Questions    bool
 	Cwd, ModelID string
+	// TimeZone is the owner's IANA zone name, resolved by the daemon from the
+	// same source cron uses. Empty omits the line (standalone runs with no
+	// resolvable zone).
+	TimeZone string
 	// Workspace, when non-nil and Isolation != "none", appends a per-child
 	// machine block to the environment section. It varies BETWEEN children, so
 	// it belongs at the end — after everything cacheable across children.
@@ -125,7 +129,7 @@ type SysPromptConfig struct {
 // per-turn environment block (which includes today's date) goes last:
 //
 //	base (Override if set, else Base) -> Append -> MemoryBlock or Recall -> PinsOperator -> PinsAgent -> Wait -> Outcome ->
-//	Questions -> ContextFiles -> SkillsInventory -> environment block
+//	Questions -> ContextFiles -> SkillsInventory -> time zone -> environment block
 //
 // Empty optional sections are omitted entirely - no stray blank sections or
 // doubled separators.
@@ -149,7 +153,7 @@ func BuildSystemPrompt(c SysPromptConfig) string {
 	if c.Questions {
 		optional = append(optional, questionsSection)
 	}
-	optional = append(optional, c.ContextFiles, c.SkillsInventory)
+	optional = append(optional, c.ContextFiles, c.SkillsInventory, timeZoneLine(c.TimeZone))
 
 	var sections []string
 	for _, s := range optional {
@@ -163,6 +167,30 @@ func BuildSystemPrompt(c SysPromptConfig) string {
 	}
 
 	return strings.Join(sections, "\n\n")
+}
+
+// timeZoneLine renders the owner's zone and the offset in effect now, as one
+// static line ahead of the per-turn environment block. The offset moves only
+// at a DST transition, so the cached prefix is stable across ordinary turns.
+func timeZoneLine(zone string) string {
+	if zone == "" {
+		return ""
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		return ""
+	}
+	_, offset := time.Now().In(loc).Zone()
+	sign := "+"
+	if offset < 0 {
+		sign = "-"
+		offset = -offset
+	}
+	hours, minutes := offset/3600, (offset%3600)/60
+	if minutes != 0 {
+		return fmt.Sprintf("Time zone: %s (UTC%s%d:%02d).", zone, sign, hours, minutes)
+	}
+	return fmt.Sprintf("Time zone: %s (UTC%s%d).", zone, sign, hours)
 }
 
 // environmentBlock renders the per-turn environment section: cwd, platform

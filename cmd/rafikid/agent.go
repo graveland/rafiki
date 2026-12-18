@@ -21,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
+	"go.graveland.dev/rafiki/pkg/schedules"
 )
 
 // stringSliceFlag implements flag.Value for a repeatable flag (--skills-dir).
@@ -280,12 +281,17 @@ func runAgentRuntime(f agentFlags, prov *providers.Set, cwd string, thinkingBudg
 		return 1
 	}
 
+	timeZone := ""
+	if tz, err := schedules.DaemonZone(); err == nil {
+		timeZone = tz
+	}
 	opts := fundi.RuntimeOptions{
 		Model:                f.model,
 		ThinkingBudget:       thinkingBudget,
 		MaxOutputTokens:      f.maxOutputTokens,
 		SystemPromptOverride: f.systemPrompt,
 		AppendSystemPrompt:   f.appendSystemPrompt,
+		TimeZone:             timeZone,
 		Prefill:              prefillEntries,
 		Cwd:                  cwd,
 		Ref:                  f.ref,
