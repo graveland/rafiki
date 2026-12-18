@@ -16,6 +16,7 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -156,7 +157,10 @@ func testCompactionFundi(t *testing.T, crash, fromFile, denyRead bool) {
 	a.Eq("done", phase)
 	a.Eq(source, gotSource)
 	a.Eq(wantRef, gotRef)
-	a.Eq(handover, gotHandover)
+	stamp, rest, ok := inject.SplitClock(gotHandover)
+	a.True(ok, "handover must start with a well-formed clock line, got %q", gotHandover)
+	a.True(strings.HasSuffix(stamp, "]"), "clock line must close: %q", stamp)
+	a.Eq(handover, rest, "the handover text follows the clock line")
 	var roots, calls int
 	a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_message WHERE conversation_id=$1::uuid AND kind='clear' AND parent_id IS NULL`, cid).Scan(&roots))
 	a.Eq(1, roots)
