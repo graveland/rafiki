@@ -65,7 +65,7 @@ func (c *Controller) drainClaudeCompaction(ctx context.Context, op compactops.Op
 	}
 	text := op.Handover
 	if c.refuseSecretInput(op.OwnerUserID, text) != nil {
-		text = withheldHandover
+		text = withheldHandoverText(op)
 	}
 	envelope := compactionEnvelope(op, text)
 	if err := c.refuseSecretInput(op.OwnerUserID, envelope); err != nil {
@@ -208,7 +208,7 @@ func (c *Controller) recoverStoppedClaudeCandidate(ctx context.Context, op compa
 	if prior != nil {
 		text := op.Handover
 		if c.refuseSecretInput(op.OwnerUserID, text) != nil {
-			text = withheldHandover
+			text = withheldHandoverText(op)
 		}
 		cr.spec = captureHandoverSpec{Conversation: cid, PreviousHead: previous, Text: compactionEnvelope(op, text)}
 		if err := c.refuseSecretInput(op.OwnerUserID, cr.spec.Text); err != nil {
@@ -849,7 +849,7 @@ func (c *Controller) claudeCutWitnessSpec(ctx context.Context, op compactops.Op,
 }
 
 func (c *Controller) readClaudeCutWitness(ctx context.Context, op compactops.Op, spec captureHandoverSpec) (captureHandoverWitness, bool, error) {
-	return c.readClaudeHandoverWitness(ctx, spec, op.BoundaryNodeID, compactionEnvelope(op, withheldHandover), compactionEnvelope(op, op.Handover))
+	return c.readClaudeHandoverWitness(ctx, spec, op.BoundaryNodeID, compactionEnvelope(op, withheldHandoverText(op)), compactionEnvelope(op, op.Handover))
 }
 
 func (c *Controller) retryClaudeInit(op compactops.Op, run *compactionRun) string {

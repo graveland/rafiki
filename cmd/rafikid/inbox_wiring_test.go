@@ -92,7 +92,7 @@ func TestBuildInjectionFrameShapes(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := assert.NewCollecting(t)
-			got, err := buildInjectionFrame(tc.batch, tc.id, tc.deliveryUUID)
+			got, err := buildInjectionFrame(tc.batch, tc.id, tc.deliveryUUID, "")
 			c.Require().NoError(err, "buildInjectionFrame")
 			c.Eq(tc.want, string(got), "frame =\n  %s\nwant\n", got)
 		})
@@ -1186,7 +1186,7 @@ func TestBuildInjectionFrameCoercesAnUnrepresentableSource(t *testing.T) {
 	got, err := buildInjectionFrame(inbox.Batch{
 		ChildID: "c_1", Mode: inbox.ModePrompt,
 		Source: `Bad Source"><x`, Frags: []string{"news"},
-	}, "F1", "")
+	}, "F1", "", "")
 	c.Require().NoError(err, "an unrepresentable source failed the frame")
 
 	var frame struct {
@@ -1213,7 +1213,7 @@ func TestBuildInjectionFrameWrapsAQuestionFrameOnce(t *testing.T) {
 	got, err := buildInjectionFrame(inbox.Batch{
 		ChildID: "c_1", Mode: inbox.ModeSteer,
 		Source: string(inject.KindQuestion), Frags: []string{text},
-	}, "F1", "")
+	}, "F1", "", "")
 	c.Require().NoError(err, "the question frame failed")
 
 	var frame struct {

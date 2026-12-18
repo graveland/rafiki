@@ -53,14 +53,14 @@ func (c *Controller) writeClaudeHandover(ctx context.Context, op compactops.Op, 
 	// The persisted body is already wrapped. Build one raw prompt, with the
 	// same tracked delivery UUID as an ordinary direct Claude prompt.
 	b := inbox.Batch{ChildID: op.ChildID, Mode: inbox.ModePrompt, IDs: []string{op.ID}, Frags: []string{stored}}
-	uuid, gen, err := c.claudeDeliveryFor(b)
+	uuid, gen, err := c.claudeDeliveryFor(b, "")
 	if err != nil {
 		return err
 	}
 	if uuid == "" {
 		return errors.New("compact: no tracked Claude delivery generation")
 	}
-	frame, err := buildInjectionFrame(b, "", uuid)
+	frame, err := buildInjectionFrame(b, "", uuid, "")
 	if err == nil {
 		if ctx.Err() != nil || !c.compactionExemptRow(op.ChildID, op.ID) {
 			err = errInboxCompactionHeld

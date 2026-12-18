@@ -80,6 +80,7 @@ func (s *peerTestStore) PeerRows(ctx context.Context, childID string, ids []stri
 }
 
 type peerFrame struct {
+	Clock       string
 	Message     string
 	Attachments []inbox.Attachment
 }
@@ -116,6 +117,10 @@ func peerFixture(t *testing.T, status protocol.Status) *peerHarness {
 		}
 		var fr peerFrame
 		assert.NewAborting(t).NoError(json.Unmarshal(raw, &fr), "read injection")
+		if clock, rest, ok := inject.SplitClock(fr.Message); ok {
+			fr.Clock = clock
+			fr.Message = rest
+		}
 		if kind, body, ok := inject.Classify(fr.Message); ok && kind == inject.KindMessage {
 			fr.Message = body
 		}
@@ -450,7 +455,11 @@ func TestPeerExactFrameBoundaryCountsTheNewline(t *testing.T) {
 		h.send(t, "A", fits)
 		h.f.Advance(peerQuiet)
 		c.Len(h.raw, 1)
-		c.Eq(protocol.MaxFrameBytes, len(h.raw[0])+1, "frame plus newline")
+		// promptFrameBytes reserves the longest clock line the daemon can
+		// render; the first frame's line is shorter, so the frame lands that
+		// many bytes under the limit while still fitting whole.
+		slack := len(maxWakeClockLine()) - len(inject.ClockLine(time.Unix(1000, 0), time.UTC, 0))
+		c.Eq(protocol.MaxFrameBytes-slack, len(h.raw[0])+1, "frame plus newline")
 		c.Eq(fits, h.frames[0].Message)
 		if kind == protocol.KindClaude {
 			c.Len(frameDeliveryUUID(h.raw[0]), 36, "the claude frame carries its delivery uuid")
@@ -494,7 +503,10 @@ func TestPeerBatchSplitsAtRowBoundaryWithNewline(t *testing.T) {
 		h.send(t, "B", b)
 		h.f.Advance(peerQuiet)
 		c.Len(h.raw, 3)
-		c.Eq(protocol.MaxFrameBytes, len(h.raw[2])+1)
+		// The frame at raw[2] lands within wakeStampMinGap of the first stamped
+		// frame, so it carries no clock line at all: the estimate reserved the
+		// longest clock line and its escaped newline.
+		c.Eq(protocol.MaxFrameBytes-len(maxWakeClockLine())-2, len(h.raw[2])+1)
 		c.Eq(a+"\n"+b, h.frames[2].Message)
 
 		// One byte more and the joined frame would fill the reader's limit
@@ -712,14 +724,14 @@ func TestClaudeDeliveryPeerBatchReceiptsEveryRow(t *testing.T) {
 	ck.EqDiff([]string{r3.ID, r4.ID}, receipts(h.drain()), "the resend receipts every row it replaces")
 	parked := h.pending(t, "c_peer")
 	ck.Len(parked, 1)
-	first, err := renderPeerMessage([]string{r1.Text, r2.Text})
-	ck.NoError(err)
-	second, err := renderPeerMessage([]string{r3.Text, r4.Text})
-	ck.NoError(err)
+	_, _, firstStamped := inject.SplitClock(lost[0].text)
+	ck.True(firstStamped, "the first peer frame carries the wake clock line")
+	_, _, secondStamped := inject.SplitClock(lost[1].text)
+	ck.False(secondStamped, "the second frame within the min gap carries none")
 	_, body, ok := inject.Classify(parked[0].Text)
 	ck.True(ok)
 	ck.Eq("These 2 messages were not confirmed in a request before your previous turn was interrupted. "+
-		"These are separate messages, oldest first.\n\n[message 1 of 2]\n"+first+"\n\n[message 2 of 2]\n"+second+"\n", body)
+		"These are separate messages, oldest first.\n\n[message 1 of 2]\n"+lost[0].text+"\n\n[message 2 of 2]\n"+lost[1].text+"\n", body)
 }
 
 // committedThenErr commits an Accept and then reports the caller's context

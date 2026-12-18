@@ -568,6 +568,11 @@ type Controller struct {
 	// budget seed — see scheduleGate.
 	schedGate scheduleGate
 
+	// wakeClock holds the per-child clock-line state for wake frames.
+	// In-memory: a restart stamps the first wake and claims no gap it did not
+	// observe. See wake_clock.go.
+	wakeClock wakeClockState
+
 	// rateWatch is the claude rate-limit auto-resume watch: per-child 429
 	// marks, reset times and at most one pending resume timer. In-memory on
 	// purpose (a restart loses the pending resume, the same stall there was

@@ -175,7 +175,7 @@ func (c *Controller) resumeFailedClaudeCut(ctx context.Context, id, apiKey strin
 
 	text := op.Handover
 	if c.refuseSecretInput(op.OwnerUserID, text) != nil {
-		text = withheldHandover
+		text = withheldHandoverText(op)
 	}
 	envelope := compactionEnvelope(op, text)
 	if err := c.refuseSecretInput(op.OwnerUserID, envelope); err != nil {

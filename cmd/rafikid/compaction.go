@@ -328,6 +328,10 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 	if _, halted := c.budgetHalted(id); halted {
 		return "", false, errors.New("compact: child is budget-halted")
 	}
+	// The hand-over opens the fresh context with its own clock line, carrying
+	// the zone name as well as the offset. It is stored on the op so verify and
+	// witness checks reproduce the exact delivered bytes.
+	text = c.handoverClockLine(ctx, snap.OwnerUserID, c.now()) + "\n" + text
 	input := compactops.Op{ID: "cop_" + uuid.NewString(), ChildID: id, OwnerUserID: snap.OwnerUserID, DaemonID: c.daemonID, ChildKind: snap.Kind, Handover: text, HandoverSource: source, HandoverRef: ref, PinsDigest: fmt.Sprintf("%x", sha256.Sum256([]byte(section))), HeadNodeID: head}
 	op, err := c.compactions.Admit(ctx, input)
 	if err != nil && !errors.Is(err, compactops.ErrBusy) && !errors.Is(err, compactops.ErrOwnership) && !errors.Is(err, compactops.ErrIDConflict) {
@@ -852,7 +856,7 @@ func (c *Controller) driveCompaction(id, opID string) {
 		if err := c.ensureCompactionTag(ctx, op, cid); err == nil {
 			text := op.Handover
 			if c.refuseSecretInput(op.OwnerUserID, text) != nil {
-				text = withheldHandover
+				text = withheldHandoverText(op)
 			}
 			message := compactionEnvelope(op, text)
 			if c.refuseSecretInput(op.OwnerUserID, message) == nil {
@@ -888,9 +892,29 @@ func (c *Controller) retryCompaction(id, op string, run *compactionRun) {
 	c.scheduleCompaction(id, op, wait)
 }
 
+// compactionEnvelope wraps text in the hand-over envelope. A leading clock
+// line stays OUTSIDE the envelope, as on a wake frame, so the fresh context
+// reads the hand-over as the injected message it is.
 func compactionEnvelope(op compactops.Op, text string) string {
+	clock, body, hasClock := inject.SplitClock(text)
+	if hasClock {
+		text = body
+	}
 	rendered, _ := inject.Render(inject.KindHandover, "compaction "+op.ID+" from "+op.HandoverSource+"\n\n"+text)
+	if hasClock {
+		return clock + "\n" + rendered
+	}
 	return rendered
+}
+
+// withheldHandoverText replaces a secret-bearing hand-over while keeping its
+// clock line, so even a withheld hand-over still starts with the stamp.
+func withheldHandoverText(op compactops.Op) string {
+	clock, _, ok := inject.SplitClock(op.Handover)
+	if ok {
+		return clock + "\n" + withheldHandover
+	}
+	return withheldHandover
 }
 
 func (c *Controller) verifyCompaction(ctx context.Context, op compactops.Op, cid string) bool {
@@ -915,5 +939,5 @@ func (c *Controller) verifyCompaction(ctx context.Context, op compactops.Op, cid
 		return false
 	}
 	text, ok := n.Msg.Content[0].(msg.Text)
-	return ok && (text.Text == compactionEnvelope(op, op.Handover) || text.Text == compactionEnvelope(op, withheldHandover))
+	return ok && (text.Text == compactionEnvelope(op, op.Handover) || text.Text == compactionEnvelope(op, withheldHandoverText(op)))
 }

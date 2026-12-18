@@ -948,3 +948,15 @@ func TestScheduleReleaseTombstoneFailureRetriesWithoutRepushing(t *testing.T) {
 	ck.True(row.Job.ClosedAt != nil, "the retry must tombstone the released one-shot")
 	ck.Len(fragmentsContaining(cap, "were held"), 1, "the retry must not push a second fragment")
 }
+
+// Schedule event text states times as RFC 3339 with a numeric offset in the
+// job's zone, never the Z spelling.
+func TestRenderScheduleFrameUsesNumericOffsetInTheJobsZone(t *testing.T) {
+	ck := assert.NewAborting(t)
+	due := time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC)
+	wake := renderScheduleFrame(schedules.Job{ID: "w1", Kind: schedules.KindWakeup, TZ: "America/Edmonton", Prompt: "go"}, due, 0, time.Time{})
+	ck.StrContains(wake, "due 2026-07-15T12:00:00-06:00]", "wake due in the owner zone")
+	cron := renderScheduleFrame(schedules.Job{ID: "j1", Kind: schedules.KindCron, Cron: "0 12 * * *", TZ: "UTC", Prompt: "go"}, due, 0, time.Time{})
+	ck.StrContains(cron, "due 2026-07-15T18:00:00+00:00]", "UTC renders as a numeric offset")
+	ck.NotStrContains(cron, "Z]", "never the Z spelling")
+}

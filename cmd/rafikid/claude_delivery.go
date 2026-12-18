@@ -616,7 +616,7 @@ func tracksClaudeDelivery(kind string, b inbox.Batch) bool {
 // invented on error — an unmintable uuid fails the delivery, because a frame
 // with a fabricated or empty uuid would be one whose echo can never be matched
 // and whose receipt could name the wrong message.
-func (c *Controller) claudeDeliveryFor(b inbox.Batch) (deliveryUUID string, gen uint64, err error) {
+func (c *Controller) claudeDeliveryFor(b inbox.Batch, clockLine string) (deliveryUUID string, gen uint64, err error) {
 	snap, ok := c.st.Get(b.ChildID)
 	if !ok || !tracksClaudeDelivery(snap.Kind, b) {
 		return "", 0, nil
@@ -630,6 +630,9 @@ func (c *Controller) claudeDeliveryFor(b inbox.Batch) (deliveryUUID string, gen 
 		if text, err = renderPeerMessage(b.Frags); err != nil {
 			return "", 0, err
 		}
+	}
+	if clockLine != "" {
+		text = clockLine + "\n" + text
 	}
 	gen, ok = c.claudeDeliveries.registerBatch(b.ChildID, u.String(), b.IDs, text, b.Attachments)
 	if !ok {

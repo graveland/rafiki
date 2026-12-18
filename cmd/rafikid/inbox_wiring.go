@@ -166,6 +166,11 @@ func inboundFromFrame(childID string, frame json.RawMessage) (inbox.Inbound, boo
 // decorate. A direct message (Source empty) is never wrapped — that text IS the
 // user's own.
 //
+// clockLine, when non-empty, is prepended OUTSIDE the envelope so the child
+// sees the delivery time without it being part of any event's body. The caller
+// decides it (wake_clock.go), because only the controller knows the child's
+// last stamp and last message.
+//
 // deliveryUUID names this message to a harness that acknowledges by echo (a
 // claude child, see claude_delivery.go). It is written only where one echo can
 // name one row, and omitted otherwise — so a frame that carried none is
@@ -178,7 +183,7 @@ func inboundFromFrame(childID string, frame json.RawMessage) (inbox.Inbound, boo
 // every later message to that child. A renamed kind is strictly better than a
 // permanently stalled inbox, and every writer today passes a constant that
 // needs no coercion at all.
-func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawMessage, error) {
+func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID, clockLine string) (json.RawMessage, error) {
 	if b.Mode == inbox.ModeAbort {
 		return json.RawMessage(`{"type":"abort"}`), nil
 	}
@@ -211,6 +216,9 @@ func buildInjectionFrame(b inbox.Batch, frameID, deliveryUUID string) (json.RawM
 		} else {
 			body = wrapped
 		}
+	}
+	if clockLine != "" {
+		body = clockLine + "\n" + body
 	}
 	// Attachments ride the frame beside the text. Omitted when empty so every
 	// existing frame is byte-identical to what it was, which keeps a fundi
@@ -269,14 +277,19 @@ func (c *Controller) acceptFrameLimit(in inbox.Inbound) (limit, newline int) {
 // largest shape.
 func promptFrameBytes(in inbox.Inbound, kind string) (int, error) {
 	id, uuidText := frameHeaderFor(kind)
-	frame, err := buildInjectionFrame(inbox.Batch{
+	batch := inbox.Batch{
 		ChildID:     in.ChildID,
 		Mode:        in.Mode,
 		Source:      in.Source,
 		Peer:        in.Source == inbox.PeerSource,
 		Frags:       []string{in.Text},
 		Attachments: in.Attachments,
-	}, id, uuidText)
+	}
+	clockLine := ""
+	if isDaemonEventFrame(batch) {
+		clockLine = maxWakeClockLine()
+	}
+	frame, err := buildInjectionFrame(batch, id, uuidText, clockLine)
 	if err != nil {
 		return 0, err
 	}
@@ -460,12 +473,13 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 	// be missing exactly the one the echo resolves. The registry is not
 	// sentFrames — a claude row is consumed on the write below, so nothing here
 	// waits for the ack and nothing here touches inbox state.
-	deliveryUUID, deliveryGen, err := c.claudeDeliveryFor(b)
+	clock := c.planWakeClock(ctx, b, c.now())
+	deliveryUUID, deliveryGen, err := c.claudeDeliveryFor(b, clock.line)
 	if err != nil {
 		return false, err
 	}
 
-	frame, err := buildInjectionFrame(b, frameID, deliveryUUID)
+	frame, err := buildInjectionFrame(b, frameID, deliveryUUID, clock.line)
 	if err != nil {
 		if deliveryUUID != "" {
 			c.claudeDeliveries.drop(b.ChildID, deliveryGen, deliveryUUID)
@@ -537,6 +551,7 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 		}
 		return false, err
 	}
+	c.noteWakeFrameDelivered(b, clock)
 	return awaitAck, nil
 }
 
@@ -762,7 +777,10 @@ func (c *Controller) deliverOrphans(childID string, orphans []inbox.Inbound) {
 	for _, b := range inbox.Coalesce(deliver, c.inboxBatch) {
 		// No delivery uuid: an orphan has no row, so an echo could name
 		// nothing. It is delivered and forgotten.
-		frame, err := buildInjectionFrame(b, "", "")
+		clockCtx, cancel := context.WithTimeout(c.controlContext(), 5*time.Second)
+		clock := c.planWakeClock(clockCtx, b, c.now())
+		cancel()
+		frame, err := buildInjectionFrame(b, "", "", clock.line)
 		if err != nil {
 			slog.Warn("eventbuf: marshal orphan frame", "childId", childID, "error", err)
 			continue
@@ -770,7 +788,9 @@ func (c *Controller) deliverOrphans(childID string, orphans []inbox.Inbound) {
 		if err := c.sendChildFrame(b.ChildID, frame); err != nil {
 			slog.Warn("eventbuf: orphan injection failed",
 				"childId", b.ChildID, "source", b.Source, "error", err)
+			continue
 		}
+		c.noteWakeFrameDelivered(b, clock)
 	}
 }
 

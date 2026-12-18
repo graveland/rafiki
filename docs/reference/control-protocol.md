@@ -631,7 +631,7 @@ split out of `content` with the wrapper removed, and each carries
 `injected_kind` (pkg/inject's vocabulary: `jobs`, `daemon-restart`,
 `subagents`, `budget`, `memory`, `message`, `question`, `worker-silence`,
 `claude-reminder`, `compaction-summary`, `pins`, `handover`, `context-usage`,
-`notify:<source>`, ...; `message` is
+`clock`, `notify:<source>`, ...; `message` is
 an agent message, `question` is the operator's reply, answer or withdrawal on
 a question the agent asked, and the legacy `note` kind still appears in stored
 transcripts though nothing writes it), which
@@ -639,6 +639,24 @@ is what lets a client draw a restart differently from a job exit. The split is
 additive — new fields, no protocol epoch bump — so a client that ignores them
 shows the user's own text without the reminders. Every block in both lists keeps
 its `index` in the stored message, so a client can put them back in order.
+
+**The wake clock line.** The daemon prepends one line OUTSIDE any
+`<rafiki-event>` to a frame made entirely of daemon events (job exit, agent
+message, wake, cron, question reply, heartbeat): `[now 2026-12-17T21:44:07-06:00]`,
+RFC 3339 with a numeric offset in the owner's local zone and never `Z`. A
+frame carrying a direct user prompt gets none, one line covers however many
+events it coalesced, and the line is skipped when the previous stamped frame
+for that child was under 2 minutes ago. It gains
+`, +Nm since last message` only when the gap since the previous message to
+that child is 10 minutes or more. The line is rendered once at delivery and
+stored in the node, so replay and fork reproduce the stored bytes rather than
+recomputing them. For display it is split into its own `injected` block with
+kind `clock`, carrying the stored block's `index`; the envelope keeps its own
+kind and index. A compaction hand-over always starts with its own line,
+`[now 2026-12-17T21:44:07-06:00, America/Edmonton]`, which adds the zone name;
+it is stored on the hand-over row and reproduced by verification. Times
+stated inside wake and schedule event text are RFC 3339 with a numeric offset
+in the owner's local zone; no second stamp is written inside the event.
 
 `pins` re-delivers pins after a harness compaction; `handover` carries the
 agent-written hand-over which starts its new context; and `context-usage`

@@ -85,13 +85,12 @@ func newScheduleBinding(c *Controller, childID string) tools.ScheduleManager {
 // no zone of their own means the machine's wall clock, so an unresolvable
 // daemon zone is ErrNoTimezone rather than a silent UTC.
 func (b *scheduleBinding) zone(ctx context.Context) (string, error) {
-	if snap, ok := b.c.st.Get(b.childID); ok && snap.OwnerUserID != "" {
-		if tz, ok, err := b.c.schedules.OwnerTimezone(ctx, snap.OwnerUserID); err == nil && ok {
-			return tz, nil
-		}
+	owner := ""
+	if snap, ok := b.c.st.Get(b.childID); ok {
+		owner = snap.OwnerUserID
 	}
-	if b.c.daemonZone != "" {
-		return b.c.daemonZone, nil
+	if tz, ok := b.c.ownerZoneName(ctx, owner); ok {
+		return tz, nil
 	}
 	return "", fmt.Errorf("%w: run 'rafikid user set-timezone <name> <iana-zone>' for this agent's owner, or set TZ for the daemon", schedules.ErrNoTimezone)
 }
@@ -430,7 +429,8 @@ func (c *Controller) retryClearHeld(id string) {
 // renderScheduleFrame renders the inbox fragment a fire delivers: a header
 // naming the job, the prompt, then optional notes for missed occurrences and
 // held fires. loc falls back to UTC when the stored zone cannot be loaded — a
-// rendering failure must never swallow a fire. Times are RFC3339 in loc.
+// rendering failure must never swallow a fire. Times are RFC3339 with a
+// numeric offset in loc, never the Z spelling.
 func renderScheduleFrame(j schedules.Job, due time.Time, missed int, lastMissed time.Time) string {
 	loc, err := time.LoadLocation(j.TZ)
 	if err != nil {
@@ -438,23 +438,23 @@ func renderScheduleFrame(j schedules.Job, due time.Time, missed int, lastMissed 
 	}
 	var b strings.Builder
 	if j.Kind == schedules.KindWakeup {
-		fmt.Fprintf(&b, "[scheduled wakeup %s, due %s]", j.ID, due.In(loc).Format(time.RFC3339))
+		fmt.Fprintf(&b, "[scheduled wakeup %s, due %s]", j.ID, inject.FormatTime(due, loc))
 	} else {
-		fmt.Fprintf(&b, "[scheduled job %s, cron %q in %s, due %s]", j.ID, j.Cron, j.TZ, due.In(loc).Format(time.RFC3339))
+		fmt.Fprintf(&b, "[scheduled job %s, cron %q in %s, due %s]", j.ID, j.Cron, j.TZ, inject.FormatTime(due, loc))
 	}
 	b.WriteString("\n")
 	b.WriteString(j.Prompt)
 	if missed > 0 {
 		fmt.Fprintf(&b, "\n(%d later occurrence(s) up to %s were missed while the daemon was down; this one delivery covers them)",
-			missed, lastMissed.In(loc).Format(time.RFC3339))
+			missed, inject.FormatTime(lastMissed, loc))
 	}
 	if j.HeldCount > 0 {
 		first, last := "", ""
 		if j.HeldFirstDue != nil {
-			first = j.HeldFirstDue.In(loc).Format(time.RFC3339)
+			first = inject.FormatTime(*j.HeldFirstDue, loc)
 		}
 		if j.HeldLastDue != nil {
-			last = j.HeldLastDue.In(loc).Format(time.RFC3339)
+			last = inject.FormatTime(*j.HeldLastDue, loc)
 		}
 		fmt.Fprintf(&b, "\n(%d fire(s) were held while the agent tree was over budget, first due %s, last due %s)",
 			j.HeldCount, first, last)
