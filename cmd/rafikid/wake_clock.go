@@ -87,11 +87,13 @@ func (c *Controller) planWakeClock(ctx context.Context, b inbox.Batch, now time.
 	lastStamp := c.wakeClock.lastStampAt[b.ChildID]
 	lastMessage := c.wakeClock.lastMessageAt[b.ChildID]
 	c.wakeClock.mu.Unlock()
-	if !lastStamp.IsZero() && now.Sub(lastStamp) < wakeStampMinGap {
+	// A negative gap means the wall clock stepped back; treat it as expired
+	// rather than suppressing stamps until wall time catches up again.
+	if !lastStamp.IsZero() && !now.Before(lastStamp) && now.Sub(lastStamp) < wakeStampMinGap {
 		return p
 	}
 	gapMinutes := 0
-	if !lastMessage.IsZero() && now.Sub(lastMessage) >= wakeGapThreshold {
+	if !lastMessage.IsZero() && !now.Before(lastMessage) && now.Sub(lastMessage) >= wakeGapThreshold {
 		gapMinutes = int(now.Sub(lastMessage) / time.Minute)
 	}
 	_, loc := c.childLocation(ctx, b.ChildID)
@@ -101,6 +103,11 @@ func (c *Controller) planWakeClock(ctx context.Context, b inbox.Batch, now time.
 }
 
 // noteWakeFrameDelivered advances the per-child state for one written frame.
+// State only moves forward: an older plan finishing later cannot regress it.
+// Delivery paths do not hold a lock across plan and send, so concurrent
+// deliveries (for example an orphan beside a durable source frame) may both
+// stamp from the same prior state; duplicate stamps are harmless, and keeping
+// the later timestamp makes that race safe without serializing delivery.
 func (c *Controller) noteWakeFrameDelivered(b inbox.Batch, p wakeClockPlan) {
 	if !p.message {
 		return
@@ -110,13 +117,26 @@ func (c *Controller) noteWakeFrameDelivered(b inbox.Batch, p wakeClockPlan) {
 	if c.wakeClock.lastMessageAt == nil {
 		c.wakeClock.lastMessageAt = make(map[string]time.Time)
 	}
-	c.wakeClock.lastMessageAt[b.ChildID] = p.at
+	if cur := c.wakeClock.lastMessageAt[b.ChildID]; p.at.After(cur) {
+		c.wakeClock.lastMessageAt[b.ChildID] = p.at
+	}
 	if p.stamped {
 		if c.wakeClock.lastStampAt == nil {
 			c.wakeClock.lastStampAt = make(map[string]time.Time)
 		}
-		c.wakeClock.lastStampAt[b.ChildID] = p.at
+		if cur := c.wakeClock.lastStampAt[b.ChildID]; p.at.After(cur) {
+			c.wakeClock.lastStampAt[b.ChildID] = p.at
+		}
 	}
+}
+
+// forgetWakeClock drops childID's per-child state when the child is closed or
+// forgotten. Deleting from a nil map is a no-op, so a fresh controller is safe.
+func (c *Controller) forgetWakeClock(childID string) {
+	c.wakeClock.mu.Lock()
+	defer c.wakeClock.mu.Unlock()
+	delete(c.wakeClock.lastMessageAt, childID)
+	delete(c.wakeClock.lastStampAt, childID)
 }
 
 // maxWakeClockLine is a clock line at least as long as any the daemon can

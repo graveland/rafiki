@@ -957,6 +957,7 @@ func (c *Controller) dropInboxForForgotten(childID, reason string) {
 	c.heldSettleMu.Lock()
 	delete(c.heldSettles, childID)
 	c.heldSettleMu.Unlock()
+	c.forgetWakeClock(childID)
 	if c.inbox == nil {
 		return
 	}

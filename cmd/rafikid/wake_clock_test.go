@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -21,9 +22,10 @@ import (
 )
 
 type wakeClockHarness struct {
-	ctrl   *Controller
-	clk    *clock.FakeClock
-	frames *[]string
+	ctrl     *Controller
+	clk      *clock.FakeClock
+	frames   *[]string
+	failSend bool
 }
 
 // newWakeClockHarness builds a controller with one idle fundi child whose owner
@@ -45,7 +47,12 @@ func newWakeClockHarness(t *testing.T, now time.Time, ownerZone string) *wakeClo
 		ChildID: "c_1", OwnerUserID: "u1", Kind: protocol.KindFundi, Status: protocol.StatusIdle,
 	})
 	frames := &[]string{}
+	f, _ := c.clk.(*clock.FakeClock)
+	h := &wakeClockHarness{ctrl: c, clk: f, frames: frames}
 	c.sendFrameFn = func(_ string, raw json.RawMessage) error {
+		if h.failSend {
+			return errors.New("forced send failure")
+		}
 		var frame struct {
 			Message string `json:"message"`
 		}
@@ -55,8 +62,7 @@ func newWakeClockHarness(t *testing.T, now time.Time, ownerZone string) *wakeClo
 		*frames = append(*frames, frame.Message)
 		return nil
 	}
-	f, _ := c.clk.(*clock.FakeClock)
-	return &wakeClockHarness{ctrl: c, clk: f, frames: frames}
+	return h
 }
 
 func (h *wakeClockHarness) deliver(t *testing.T, batch inbox.Batch) string {
@@ -65,6 +71,14 @@ func (h *wakeClockHarness) deliver(t *testing.T, batch inbox.Batch) string {
 	_, err := h.ctrl.deliverInbox(context.Background(), batch)
 	assert.NewAborting(t).NoError(err, "deliverInbox")
 	return (*h.frames)[len(*h.frames)-1]
+}
+
+func (h *wakeClockHarness) timestamps(childID string) (stamp, message time.Time, hasStamp, hasMessage bool) {
+	h.ctrl.wakeClock.mu.Lock()
+	defer h.ctrl.wakeClock.mu.Unlock()
+	stamp, hasStamp = h.ctrl.wakeClock.lastStampAt[childID]
+	message, hasMessage = h.ctrl.wakeClock.lastMessageAt[childID]
+	return
 }
 
 func TestWakeClockFrameWithCoalescedEventsGetsOneClockLine(t *testing.T) {
@@ -123,6 +137,94 @@ func TestWakeClockGapThresholdAddsMinutesOnlyAtTenMinutes(t *testing.T) {
 	h.clk.Advance(10 * time.Minute)
 	fifth := h.deliver(t, inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"five"}})
 	ck.StrContains(fifth, ", +10m since last message]", "ten-minute gap reaches the threshold")
+}
+
+func TestWakeClockMinGapBoundary(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newWakeClockHarness(t, time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC), "America/Edmonton")
+	h.deliver(t, inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"one"}})
+
+	h.clk.Advance(wakeStampMinGap - time.Nanosecond)
+	under := h.deliver(t, inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"under"}})
+	ck.NotStrContains(under, "[now ", "one nanosecond under wakeStampMinGap is suppressed")
+
+	h.clk.Advance(time.Nanosecond)
+	at := h.deliver(t, inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"exact"}})
+	ck.True(strings.HasPrefix(at, "[now "), "exactly wakeStampMinGap stamps again: %s", at)
+}
+
+func TestWakeClockFailedSendLeavesTimestampsUnchangedAndRetryStamps(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newWakeClockHarness(t, time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC), "America/Edmonton")
+	batch := inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"job"}}
+	h.deliver(t, batch)
+	t0 := h.clk.Now()
+	stamp, message, hasStamp, hasMessage := h.timestamps("c_1")
+	ck.True(hasStamp && hasMessage, "the first delivery recorded both timestamps")
+	ck.Eq(t0, stamp, "lastStampAt")
+	ck.Eq(t0, message, "lastMessageAt")
+
+	h.clk.Advance(5 * time.Minute)
+	h.failSend = true
+	batch.ChildID = "c_1"
+	_, err := h.ctrl.deliverInbox(context.Background(), batch)
+	ck.Error(err, "forced send failure")
+	stamp, message, _, _ = h.timestamps("c_1")
+	ck.Eq(t0, stamp, "a failed send leaves lastStampAt unchanged")
+	ck.Eq(t0, message, "a failed send leaves lastMessageAt unchanged")
+
+	h.failSend = false
+	retry := h.deliver(t, batch)
+	ck.True(strings.HasPrefix(retry, "[now "), "the retry is stamped: %s", retry)
+	stamp, message, _, _ = h.timestamps("c_1")
+	ck.Eq(t0.Add(5*time.Minute), stamp, "the retry records its stamp")
+	ck.Eq(t0.Add(5*time.Minute), message, "the retry records its message")
+}
+
+func TestWakeClockNoteNeverMovesTimestampsBackwards(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newWakeClockHarness(t, time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC), "America/Edmonton")
+	batch := inbox.Batch{ChildID: "c_1", Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"job"}}
+	t0 := h.clk.Now()
+	older := h.ctrl.planWakeClock(context.Background(), batch, t0)
+	newer := h.ctrl.planWakeClock(context.Background(), batch, t0.Add(time.Minute))
+	ck.True(older.stamped && newer.stamped, "both plans stamp from the empty state")
+
+	h.ctrl.noteWakeFrameDelivered(batch, newer)
+	h.ctrl.noteWakeFrameDelivered(batch, older)
+	stamp, message, _, _ := h.timestamps("c_1")
+	ck.Eq(t0.Add(time.Minute), stamp, "an older plan finishing later must not regress lastStampAt")
+	ck.Eq(t0.Add(time.Minute), message, "an older plan finishing later must not regress lastMessageAt")
+}
+
+func TestWakeClockNegativeGapStillStampsWithoutNote(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newWakeClockHarness(t, time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC), "America/Edmonton")
+	batch := inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"one"}}
+	h.deliver(t, batch)
+
+	back := h.clk.Now().Add(-time.Hour)
+	batch.ChildID = "c_1"
+	p := h.ctrl.planWakeClock(context.Background(), batch, back)
+	ck.True(p.stamped, "a backward wall-clock adjustment must not suppress the stamp")
+	ck.Eq("[now 2026-07-15T11:00:00-06:00]", p.line, "negative gap stamps without a gap note")
+}
+
+func TestWakeClockForgetReleasesPerChildState(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := newWakeClockHarness(t, time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC), "America/Edmonton")
+	h.deliver(t, inbox.Batch{Mode: inbox.ModePrompt, Source: string(inject.KindJob), Frags: []string{"job"}})
+	_, _, hasStamp, hasMessage := h.timestamps("c_1")
+	ck.True(hasStamp && hasMessage, "the delivery recorded state")
+
+	h.ctrl.dropInboxForForgotten("c_1", "child forgotten")
+	_, _, hasStamp, hasMessage = h.timestamps("c_1")
+	ck.False(hasStamp, "lastStampAt is released on close/forget")
+	ck.False(hasMessage, "lastMessageAt is released on close/forget")
+
+	// A fresh controller has nil maps; forgetting must stay nil-safe.
+	fresh := newWakeClockHarness(t, time.Date(2026, 7, 15, 18, 0, 0, 0, time.UTC), "America/Edmonton")
+	fresh.ctrl.dropInboxForForgotten("c_1", "child forgotten")
 }
 
 func TestWakeClockUserPromptGetsNoClockLine(t *testing.T) {

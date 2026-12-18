@@ -142,8 +142,9 @@ const (
 var kindPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]{0,95}$`)
 
 // timeLayoutOffset is RFC 3339 with a numeric offset even at UTC, where
-// time.RFC3339 would print Z. The clock line and every time rafiki writes
-// into agent-visible text use it so the agent never has to guess a zone.
+// time.RFC3339 would print Z. Schedule and wakeup event text, the wake clock
+// line and the compaction handover use it; other daemon text may still render
+// UTC.
 const timeLayoutOffset = "2006-01-02T15:04:05-07:00"
 
 // clockZonePattern matches the IANA zone name a compaction hand-over clock
