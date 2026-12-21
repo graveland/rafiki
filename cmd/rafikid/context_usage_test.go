@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -43,6 +44,10 @@ func usageTurn(id string, n int64) *rafikiv1.Event {
 }
 func usageBoundary(id string) *rafikiv1.Event {
 	return &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now(), Payload: &rafikiv1.Event_CompactionBoundary{CompactionBoundary: &rafikiv1.CompactionBoundary{}}}
+}
+
+func usageTokensEvent(id string, n int64) *rafikiv1.Event {
+	return &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now(), Payload: &rafikiv1.Event_TurnEnd{TurnEnd: &rafikiv1.TurnEnd{Usage: &rafikiv1.Usage{InputTokens: &n}}}}
 }
 
 func TestContextUsageLastTurnAndBoundary(t *testing.T) {
@@ -320,6 +325,113 @@ func TestAdaptiveContextWarning(t *testing.T) {
 	c.Eq(166_400.0, contextWarningThreshold(resolveContextWarning(), 256_000, floor))
 	t.Setenv(paths.ContextWarning, "0")
 	c.Eq(0.0, resolveContextWarning())
+}
+
+func TestContextWarningSampleUsesTheChildLevel(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, _ := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.6 })
+	f.ctrl.contextWarning = adaptiveContextWarning
+	n, w := f.ctrl.contextWarningSample(id, usageTokensEvent(id, 599_999))
+	a.Eq(int64(0), n)
+	a.Eq(0, w)
+	n, w = f.ctrl.contextWarningSample(id, usageTokensEvent(id, 600_000))
+	a.Eq(int64(600_000), n)
+	a.Eq(floorTestWindow, w)
+}
+
+func TestContextWarningSampleRaisesPastTheFloor(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, convID := f.addChild(t, nil)
+	f.ctrl.contextWarning = adaptiveContextWarning
+	at := time.Now().Add(-time.Hour)
+	f.insertOp(t, id, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(560_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	n, w := f.ctrl.contextWarningSample(id, usageTokensEvent(id, 700_000))
+	a.Eq(int64(0), n)
+	a.Eq(0, w)
+	n, w = f.ctrl.contextWarningSample(id, usageTokensEvent(id, 710_000))
+	a.Eq(int64(710_000), n)
+	a.Eq(floorTestWindow, w)
+}
+
+func TestContextWarningSampleDaemonSwitchWins(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, _ := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.6 })
+	f.ctrl.contextWarning = 0
+	n, w := f.ctrl.contextWarningSample(id, usageTokensEvent(id, 600_000))
+	a.Eq(int64(0), n)
+	a.Eq(0, w)
+}
+
+func TestContextWarningSampleLookupErrorStillWarns(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, _ := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.6 })
+	f.ctrl.contextWarning = adaptiveContextWarning
+	f.ctrl.pool = closedPool(t)
+	n, w := f.ctrl.contextWarningSample(id, usageTokensEvent(id, 700_000))
+	a.Eq(int64(700_000), n)
+	a.Eq(floorTestWindow, w)
+}
+
+func TestContextWarningSampleOperationWithNoCallsUsesTheBaseLevel(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, _ := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.6 })
+	f.ctrl.contextWarning = adaptiveContextWarning
+	f.insertOp(t, id, "done", "handover", time.Now().Add(-time.Hour))
+	n, w := f.ctrl.contextWarningSample(id, usageTokensEvent(id, 599_999))
+	a.Eq(int64(0), n)
+	a.Eq(0, w)
+	n, w = f.ctrl.contextWarningSample(id, usageTokensEvent(id, 600_000))
+	a.Eq(int64(600_000), n)
+	a.Eq(floorTestWindow, w)
+}
+
+func TestContextWarningAfterAppendUsesTheFloorNotice(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, convID := f.addChild(t, nil)
+	at := time.Now().Add(-time.Hour)
+	f.insertOp(t, id, "done", strings.Repeat("h", 8_000), at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(100_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(110_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
+	f.ctrl.contextWarningAfterAppend(id, &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now()}, 150_000, floorTestWindow, nil)
+	text, finish := f.ctrl.toolNoticesFor(id)(t.Context(), 4096)
+	if finish != nil {
+		finish(true)
+	}
+	a.StrContains(text, "Your context is 15.0% full (150000 of 1000000 tokens). ")
+	a.StrContains(text, "Your last compaction left you at 10% (100000 tokens). After it your prompt grew 50000 tokens over 2 calls; the hand-over was about 2000 tokens. Compacting again frees at most 50000 tokens. Write the next hand-over for the current step only and begin from it without re-reading. Compact again only if it will free meaningful space.")
+	a.False(strings.Contains(text, "Use compact with a handover at the first safe checkpoint"), "standard notice leaked: %s", text)
+}
+
+func TestContextWarningAfterAppendFallsBackToTheStandardNotice(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, _ := f.addChild(t, nil)
+	_, err := f.pool.Exec(t.Context(), `ALTER TABLE conversations.child_compaction RENAME TO child_compaction_lookup_failure`)
+	a.NoError(err)
+	defer func() {
+		_, _ = f.pool.Exec(context.Background(), `ALTER TABLE conversations.child_compaction_lookup_failure RENAME TO child_compaction`)
+	}()
+	f.ctrl.contextWarningAfterAppend(id, &rafikiv1.Event{ChildId: id, Ts: timestamppb.Now()}, 500_000, floorTestWindow, nil)
+	text, finish := f.ctrl.toolNoticesFor(id)(t.Context(), 4096)
+	if finish != nil {
+		finish(true)
+	}
+	a.StrContains(text, "Your context is 50.0% full (500000 of 1000000 tokens). ")
+	a.StrContains(text, "Use compact with a handover at the first safe checkpoint")
+	a.False(strings.Contains(text, "Your last compaction left you at"), "floor notice leaked: %s", text)
+}
+
+// TestContextUsageAfterAppendFallsBackToTheStandardNotice runs the pinned
+// fallback body under the verify pattern, which its own name does not match.
+func TestContextUsageAfterAppendFallsBackToTheStandardNotice(t *testing.T) {
+	t.Run("standard-notice", TestContextWarningAfterAppendFallsBackToTheStandardNotice)
 }
 
 func TestTopLevelAgentLaunch(t *testing.T) {

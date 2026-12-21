@@ -302,6 +302,9 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 	if err := c.checkCompactionOpen(ctx, id, false); err != nil {
 		return "", false, err
 	}
+	if err := c.refuseUselessCompaction(ctx, snap, id); err != nil {
+		return "", false, err
+	}
 	text, source, ref, err := s.resolve(ctx, snap, handover, file, memory)
 	if err != nil {
 		return "", false, err

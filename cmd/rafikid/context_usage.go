@@ -154,7 +154,24 @@ func (c *Controller) contextWarningSample(childID string, ev *rafikiv1.Event) (n
 		return 0, 0
 	}
 	w, _, known := c.childContextWindow(snap)
-	if !known || float64(n) < contextWarningThreshold(c.contextWarning, w, c.contextWarningMinTokens) {
+	if !known {
+		return 0, 0
+	}
+	base := contextWarningThreshold(c.contextWarning, w, c.contextWarningMinTokens)
+	if snap.ContextWarning > 0 {
+		base = snap.ContextWarning * float64(w)
+	}
+	if float64(n) < base {
+		return 0, 0
+	}
+	fctx, cancel := context.WithTimeout(c.controlContext(), time.Second)
+	defer cancel()
+	f, err := c.contextFloorFor(fctx, childID)
+	if err != nil {
+		warnDBFailure("context floor lookup", err, "childId", childID)
+		return n, w
+	}
+	if f.Found && f.Baseline > 0 && float64(n) < raisedWarningThreshold(base, w, f.Baseline) {
 		return 0, 0
 	}
 	return n, w
@@ -190,7 +207,15 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 		return // do not manufacture a new dedup cycle on a failed reset
 	}
 	if !boundary && tag.RowsAffected() == 1 {
-		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). %s", 100*float64(n)/float64(w), n, w, inject.CompactionCheckpoint("compact")))
+		guidance := inject.CompactionCheckpoint("compact")
+		fctx, fcancel := context.WithTimeout(c.controlContext(), time.Second)
+		if f, ferr := c.contextFloorFor(fctx, childID); ferr == nil {
+			if text := floorNotice(n, w, f); text != "" {
+				guidance = text
+			}
+		}
+		fcancel()
+		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). %s", 100*float64(n)/float64(w), n, w, guidance))
 	}
 }
 
