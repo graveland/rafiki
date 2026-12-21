@@ -3938,7 +3938,7 @@ the child already has a pending prompt or steer, which starts that turn itself,
 and a retry after a crash cannot add a second row.
 
 A child's context warning level is its `context_warning` when set, else the
-adaptive default (`min(0.8w, max(0.5w, context_warning_min_tokens))`). After a
+daemon-wide level (`agents.context_warning`, adaptive by default). After a
 compaction the daemon raises the level to
 `max(level, min(baseline + 0.15w, 0.9w))`, where baseline is the prompt size of
 the first complete call after the latest `done` operation, so a floor at or
@@ -3947,10 +3947,13 @@ disables every warning whatever a child's level says. `compact` is refused,
 with the numbers, when no complete call has finished since the latest `done`
 operation (a pending call admits) or when the prompt has grown less than 10% of
 the window above that baseline while it is still below 0.9w; the guard admits
-on a database fault or an unknown window and does not depend on the warning
-switch. When the floor is at least half of the current prompt, the notice names
-the floor and says whether the hand-over or the material read after the
-boundary is the large part; otherwise the notice is unchanged.
+on a database fault, unknown usage or an unknown window and does not depend on
+the warning switch. When the floor is at least half of the current prompt, the
+notice names the floor and picks a variant from the hand-over's share of the
+baseline: when the estimated hand-over tokens are at least half the baseline it
+names the hand-over's size, and otherwise it reports the measured prompt growth
+over the calls since the boundary and the hand-over's size. Otherwise the notice
+is unchanged.
 
 Before downgrading to a daemon without compaction support, wait until
 `SELECT count(*) FROM conversations.child_compaction WHERE phase IN ('admitted','draining','relaunching','delivering')`

@@ -123,10 +123,12 @@ WHERE conversations.child.closed_at IS NULL
 // With RefuseIfClosed, a matching tombstone returns childstore.ErrClosed.
 //
 // executor_set, secret_set, notify_policy and context_warning are deliberately
-// absent from the conflict update: a fresh row gets them from the INSERT and
-// every later change goes through their dedicated column writers (SetExecutorSet,
-// SetSecretSet, SetNotifyPolicy and SetChildSettings's context_warning), so a
-// full-row write built from a stale snapshot can never undo a settings update.
+// absent from the conflict update, so a full-row write built from a stale
+// snapshot can never undo a settings update. A fresh row gets executor_set,
+// secret_set and notify_policy from the INSERT; context_warning starts NULL and
+// is written only by SetChildSettings. Every later change to any of them goes
+// through the dedicated column writers (SetExecutorSet, SetSecretSet,
+// SetNotifyPolicy and SetChildSettings).
 //
 // Compaction association keys on an existing row belong to the launch-intent
 // and compaction CAS statements. A same-launch snapshot can predate consume,

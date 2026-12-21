@@ -391,6 +391,36 @@ func TestContextWarningSampleOperationWithNoCallsUsesTheBaseLevel(t *testing.T) 
 	a.Eq(floorTestWindow, w)
 }
 
+func TestContextWarningSampleLevelBelowTheFloorDoesNotLoop(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, convID := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.3 })
+	f.ctrl.contextWarning = adaptiveContextWarning
+	at := time.Now().Add(-time.Hour)
+	f.insertOp(t, id, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(500_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	n, w := f.ctrl.contextWarningSample(id, usageTokensEvent(id, 550_000))
+	a.Eq(int64(0), n)
+	a.Eq(0, w)
+	n, w = f.ctrl.contextWarningSample(id, usageTokensEvent(id, 650_000))
+	a.Eq(int64(650_000), n)
+	a.Eq(floorTestWindow, w)
+}
+
+func TestContextWarningLevelSurvivesResume(t *testing.T) {
+	a := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	const childID = "c_context_warning_resume"
+	seedExitedFundiChild(t, ctrl, childID, "", nil)
+	a.NoError(ctrl.st.Update(childID, func(s *childstore.Session) { s.ContextWarning = 0.7 }))
+	a.Eq(0.7, mustSnapshot(t, ctrl, childID).ContextWarning, "stored level")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := ctrl.Resume(ctx, childID, "")
+	a.NoError(err, "resume")
+	a.Eq(0.7, mustSnapshot(t, ctrl, childID).ContextWarning, "the resumed live snapshot must keep the stored context warning level")
+}
+
 func TestContextWarningAfterAppendUsesTheFloorNotice(t *testing.T) {
 	a := assert.NewAborting(t)
 	f := newFloorFixture(t)

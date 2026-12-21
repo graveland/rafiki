@@ -77,6 +77,5 @@ func TestCompactionFundiRefusesAnUnproductiveSecondCompaction(t *testing.T) {
 		text.WriteString(block.GetText().GetText())
 	}
 	a.True(result.GetIsError(), "second compact must be refused, got %q", text.String())
-	a.StrContains(text.String(), "compact: ")
-	a.True(strings.Contains(text.String(), "no model call since") || strings.Contains(text.String(), "above the"), "unexpected refusal text: %q", text.String())
+	a.StrContains(text.String(), "compact: your prompt is 4 tokens, only 0 above the 4 it started at after your last compaction")
 }

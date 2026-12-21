@@ -20,9 +20,8 @@ func newSettingsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "settings <id|name>",
 		Short: "Change a child's executor set, secret set, notify policy and context warning level",
-		Long: "Change a child's executor set, secret set, notify policy and context\n" +
-			"warning level with\n" +
-			"OPERATOR authority: unlike the agent-facing tools, this may target\n" +
+		Long: "Change a child's executor set, secret set, notify policy and context warning\n" +
+			"level with OPERATOR authority: unlike the agent-facing tools, this may target\n" +
 			"any child at any depth. Every field you omit is left unchanged;\n" +
 			"the write is atomic across the fields you pass.\n\n" +
 			"--executors is a comma-separated list of machine names or ids, or\n" +

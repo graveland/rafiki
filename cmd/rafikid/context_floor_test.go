@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"os"
 	"regexp"
 	"strings"
@@ -337,4 +338,53 @@ func TestRefuseUselessCompactionDoesNotDependOnTheWarningSwitch(t *testing.T) {
 	f.insertOp(t, id, "done", "handover", time.Now().Add(-time.Hour))
 	err := f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, id), id)
 	a.EqualError(err, "compact: you compacted moments ago and have made no model call since; continue from your hand-over")
+}
+
+func TestRefuseUselessCompactionZeroUsageAdmits(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	at := time.Now().Add(-time.Hour)
+
+	zeroUsage, convID := f.addChild(t, nil)
+	f.insertOp(t, zeroUsage, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(0), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	a.NoError(f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, zeroUsage), zeroUsage), "complete call with input_tokens=0 is unknown usage, not a floor")
+
+	zeroThenReal, convID2 := f.addChild(t, nil)
+	f.insertOp(t, zeroThenReal, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID2, "complete", int64Ptr(0), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	insertFloorTurn(t, f.pool, convID2, "complete", int64Ptr(50_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
+	a.NoError(f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, zeroThenReal), zeroThenReal), "a zero-usage first call leaves an unknown baseline")
+}
+
+func TestRefuseUselessCompactionBelowBaselineClampsDisplay(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, convID := f.addChild(t, nil)
+	at := time.Now().Add(-time.Hour)
+	f.insertOp(t, id, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(600_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(550_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
+	err := f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, id), id)
+	a.EqualError(err, "compact: your prompt is 550000 tokens, only 0 above the 600000 it started at after your last compaction; compacting again frees at most that much. Continue the current step")
+	if err != nil {
+		a.StrContains(err.Error(), "only 0 above")
+		a.False(strings.Contains(err.Error(), "-"), "negative figure in refusal: %s", err.Error())
+	}
+}
+
+func TestContextFloorForHonorsCallerContext(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, _ := f.addChild(t, func(s *childstore.Session) {
+		s.Kind = protocol.KindClaude
+		s.SessionID = "claude-session"
+	})
+	got, err := f.ctrl.contextFloorFor(t.Context(), id)
+	a.NoError(err)
+	a.Eq(contextFloor{}, got)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = f.ctrl.contextFloorFor(ctx, id)
+	a.Error(err, "a cancelled caller context must reach the claude conversation lookup")
 }

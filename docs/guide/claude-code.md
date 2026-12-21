@@ -172,5 +172,8 @@ with its own new captured request.
 Managed Claude children use the same context warning level and post-compaction
 floor hysteresis as fundi children. The `compact` admission guard applies to
 them too: it refuses with the numbers when no complete call has finished since
-the latest `done` operation or the prompt has grown less than 10% of the window
-above the floor, admitting on a database fault or an unknown window.
+the latest `done` operation, or when the prompt has grown less than 10% of the
+window above the floor while it is still below 0.9 of the window. A pending
+post-boundary call admits, low growth is admitted once the prompt is at or
+above 0.9 of the window, and the guard admits on a database fault, unknown
+usage or an unknown window.

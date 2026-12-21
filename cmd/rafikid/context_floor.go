@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 const (
@@ -56,8 +57,21 @@ SELECT op.hb,
   FROM op`
 
 func (c *Controller) contextFloorFor(ctx context.Context, childID string) (contextFloor, error) {
-	convID, ok := c.ConversationID(childID)
+	snap, ok := c.st.Get(childID)
 	if !ok {
+		return contextFloor{}, nil
+	}
+	var convID string
+	if snap.Kind == protocol.KindFundi {
+		convID = snap.SessionID
+	} else {
+		var err error
+		convID, err = c.lookupChildConversation(ctx, snap)
+		if err != nil {
+			return contextFloor{}, err
+		}
+	}
+	if convID == "" {
 		return contextFloor{}, nil
 	}
 	if c.pool == nil {
@@ -110,7 +124,8 @@ func floorNotice(n int64, w int, f contextFloor) string {
 // refuseUselessCompaction fails closed on a compaction that cannot free space and
 // open on any fault, so a database or catalog problem never blocks one. A prompt
 // at or above the warning cap is admitted even when growth since the floor is
-// small, so a floor above the cap cannot lock out an overflowing agent.
+// small, so a floor above the cap cannot lock out an overflowing agent. A zero
+// baseline or current is unknown usage, not a measured floor, and is admitted.
 func (c *Controller) refuseUselessCompaction(ctx context.Context, snap childstore.Snapshot, childID string) error {
 	w, _, known := c.childContextWindow(snap)
 	if !known {
@@ -132,8 +147,12 @@ func (c *Controller) refuseUselessCompaction(ctx context.Context, snap childstor
 	if f.Calls == 0 {
 		return errors.New("compact: you compacted moments ago and have made no model call since; continue from your hand-over")
 	}
+	if f.Baseline <= 0 || f.Current <= 0 {
+		return nil
+	}
 	if f.Current-f.Baseline < int64(compactMinGrowth*float64(w)) && f.Current < int64(contextWarningCap*float64(w)) {
-		return fmt.Errorf("compact: your prompt is %d tokens, only %d above the %d it started at after your last compaction; compacting again frees at most that much. Continue the current step", f.Current, f.Current-f.Baseline, f.Baseline)
+		growth := max(int64(0), f.Current-f.Baseline)
+		return fmt.Errorf("compact: your prompt is %d tokens, only %d above the %d it started at after your last compaction; compacting again frees at most that much. Continue the current step", f.Current, growth, f.Baseline)
 	}
 	return nil
 }
