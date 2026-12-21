@@ -370,11 +370,16 @@ impl Client {
         self.unary("SetBudget", req).await
     }
 
-    /// Replace a child's executor set, secret set and/or notify policy.
+    /// Replace a child's executor set, secret set, notify policy and/or
+    /// context warning level.
     /// Operator-only: a child credential is refused. An absent field is
     /// unchanged; a present-empty `secrets` list means none. At least one
     /// field must be present, and the write is atomic across the present
-    /// fields.
+    /// fields. `context_warning` is `"default"` (clear the setting) or a
+    /// fraction of the model window from 0.3 to 0.9, where the daemon warns
+    /// the child to compact; an empty or zero value is refused. The request
+    /// is forwarded as given, so the daemon validates the value and answers
+    /// `invalid_argument` for a bad one.
     pub async fn set_settings(
         &self,
         req: &pb::SetSettingsRequest,

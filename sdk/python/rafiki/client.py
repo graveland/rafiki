@@ -25,6 +25,7 @@ from __future__ import annotations
 import dataclasses
 import datetime
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -85,6 +86,20 @@ CLOSED_STATE = "closed"
 # client, the CLI, the daemon's grace reaper — publishes no further event, so
 # without it a wait() on that child would block until its timeout.
 SETTLE_EVENT_TYPES = ["agent_status", "child_exited", "child_closed"]
+
+
+def _valid_context_warning(value) -> bool:
+    """True for "default" or a decimal in [0.3, 0.9] (finite, never NaN)."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if text == "default":
+        return True
+    try:
+        level = float(text)
+    except ValueError:
+        return False
+    return math.isfinite(level) and 0.3 <= level <= 0.9
 
 
 def _latest_ordinal(summary) -> int:
@@ -654,19 +669,31 @@ class Client:
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
         notify: "str | None" = None,
+        context_warning: "str | None" = None,
     ) -> _gen.control_pb.SetSettingsResponse:
-        """Replace a child's executor set, secret set and/or notify policy.
+        """Replace a child's executor set, secret set, notify policy and/or
+        context warning level.
 
         Operator credential only: a child credential is refused. ``None``
         leaves a field unchanged. ``executors`` and ``secrets`` are lists:
         ``secrets=[]`` is a PRESENT EMPTY set meaning none (distinct from
         ``None``, which leaves the set unchanged). ``notify`` is ``"all"`` or
-        ``"result"``. At least one of the three fields is required and raises
-        ValueError before any request. The write is atomic across the fields
-        given, and the response echoes only those fields, holding the values
-        now stored."""
-        if executors is None and secrets is None and notify is None:
-            raise ValueError("set at least one of executors, secrets, notify")
+        ``"result"``. ``context_warning`` is ``"default"`` to clear the
+        setting, or a decimal fraction of the model window from 0.3 to 0.9:
+        the level at which the daemon warns the child to compact, and the
+        response echoes ``"default"`` or the stored fraction. At least one of
+        the four fields is required and raises ValueError before any request.
+        The write is atomic across the fields given, and the response echoes
+        only those fields, holding the values now stored."""
+        if (
+            executors is None
+            and secrets is None
+            and notify is None
+            and context_warning is None
+        ):
+            raise ValueError(
+                "set at least one of executors, secrets, notify, context_warning"
+            )
         if isinstance(executors, (str, bytes)):
             # list("greyshift") would silently address one-letter executors.
             raise TypeError("executors must be a list of strings, not a single string")
@@ -680,6 +707,12 @@ class Client:
             req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
         if notify is not None:
             req.notify = notify
+        if context_warning is not None:
+            if not _valid_context_warning(context_warning):
+                raise ValueError(
+                    'context_warning must be "default" or a number from 0.3 to 0.9'
+                )
+            req.context_warning = context_warning
         return self._call("SetSettings", req, _gen.control_pb.SetSettingsResponse)
 
     def get(self, child_id: str) -> _gen.control_pb.ChildSummary:

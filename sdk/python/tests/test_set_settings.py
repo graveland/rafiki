@@ -85,6 +85,51 @@ def test_set_settings_requires_a_field_before_io():
         return response_cls()
 
     client._call = fake_call
-    with pytest.raises(ValueError, match="set at least one of executors, secrets, notify"):
+    with pytest.raises(ValueError, match="set at least one of executors, secrets, notify, context_warning"):
         client.set_settings("c_1")
+    assert calls == []
+
+
+def test_set_settings_context_warning_number_is_sent():
+    client, seen = _client(
+        SetSettings=control_pb.SetSettingsResponse(child_id="c_1", context_warning="0.6")
+    )
+    resp = client.set_settings("c_1", context_warning="0.6")
+    req = seen["request"]
+    assert seen["method"] == "SetSettings"
+    assert req.child_id == "c_1"
+    assert req.context_warning == "0.6"
+    assert req.executors is None
+    assert req.secrets is None
+    assert req.notify is None
+    wire = req.to_dict()
+    assert wire == {"childId": "c_1", "contextWarning": "0.6"}
+    assert resp.context_warning == "0.6"
+
+
+def test_set_settings_context_warning_default_is_sent():
+    client, seen = _client(
+        SetSettings=control_pb.SetSettingsResponse(child_id="c_1", context_warning="default")
+    )
+    resp = client.set_settings("c_1", context_warning="default")
+    req = seen["request"]
+    assert req.context_warning == "default"
+    assert req.to_dict()["contextWarning"] == "default"
+    assert resp.context_warning == "default"
+
+
+@pytest.mark.parametrize("bad", ["", "0", "0.2", "0.95", "abc"])
+def test_set_settings_context_warning_refuses_bad_values_before_io(bad):
+    client = Client("unix:///nonexistent/rafiki.sock")
+    calls = []
+
+    def fake_call(method, request, response_cls, timeout=None):
+        calls.append(method)
+        return response_cls()
+
+    client._call = fake_call
+    with pytest.raises(
+        ValueError, match='context_warning must be "default" or a number from 0.3 to 0.9'
+    ):
+        client.set_settings("c_1", context_warning=bad)
     assert calls == []

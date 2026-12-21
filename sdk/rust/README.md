@@ -316,12 +316,16 @@ below the live count kills nothing: the next spawn under it is refused
 `at_capacity`. `ChildSummary.max_children` (31) reports the stored cap.
 
 `set_settings` takes a `SetSettingsRequest` naming the child and any of
-`executors`, `secrets` and `notify`; an omitted field is left unchanged, and a
-present-empty `secrets` list means none. At least one field is required, the
-write is atomic across the present fields, and it needs operator authority (a
-user credential or the local socket; a child credential is refused
-`permission_denied`). The response echoes only the fields carried, holding the
-values now stored.
+`executors`, `secrets`, `notify` and `context_warning`; an omitted field is
+left unchanged, and a present-empty `secrets` list means none.
+`context_warning` is `"default"` to clear the setting, or a decimal fraction
+of the model window from 0.3 to 0.9, the level at which the daemon warns the
+child to compact; an empty or zero value is refused `invalid_argument`. At
+least one field is required, the write is atomic across the present fields,
+and it needs operator authority (a user credential or the local socket; a
+child credential is refused `permission_denied`). The response echoes only the
+fields carried, holding the values now stored, with `context_warning` echoed
+as `"default"` or the stored fraction.
 
 `get_history` pages backwards: ask with `limit` for the newest N, then again
 with `before` set to the oldest `ts` you hold. A page never splits events that

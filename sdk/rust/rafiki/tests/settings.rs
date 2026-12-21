@@ -49,6 +49,7 @@ async fn set_settings_sends_present_fields_only() {
             }),
             secrets: None,
             notify: Some("result".to_string()),
+            context_warning: None,
         }
         .encode_to_vec()
     });
@@ -62,6 +63,7 @@ async fn set_settings_sends_present_fields_only() {
         }),
         secrets: None,
         notify: Some("result".to_string()),
+        context_warning: None,
     };
     let response = client.set_settings(&request).await.expect("set_settings");
     assert_eq!(response.child_id, "c_1");
@@ -93,6 +95,7 @@ async fn set_settings_present_empty_secrets_is_present() {
             executors: None,
             secrets: Some(pb::StringList { items: vec![] }),
             notify: None,
+            context_warning: None,
         }
         .encode_to_vec()
     });
@@ -104,6 +107,7 @@ async fn set_settings_present_empty_secrets_is_present() {
         executors: None,
         secrets: Some(pb::StringList { items: vec![] }),
         notify: None,
+        context_warning: None,
     };
     let response = client.set_settings(&request).await.expect("set_settings");
     assert_eq!(response.child_id, "c_1");
@@ -127,4 +131,79 @@ async fn set_settings_present_empty_secrets_is_present() {
     );
     assert!(decoded.executors.is_none());
     assert!(decoded.notify.is_none());
+}
+
+#[tokio::test]
+async fn set_settings_context_warning_is_sent_and_echoed() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let stub = recording_stub(seen.clone(), || {
+        pb::SetSettingsResponse {
+            child_id: "c_1".to_string(),
+            executors: None,
+            secrets: None,
+            notify: None,
+            context_warning: Some("0.6".to_string()),
+        }
+        .encode_to_vec()
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+
+    let request = pb::SetSettingsRequest {
+        child_id: "c_1".to_string(),
+        executors: None,
+        secrets: None,
+        notify: None,
+        context_warning: Some("0.6".to_string()),
+    };
+    let response = client.set_settings(&request).await.expect("set_settings");
+    assert_eq!(response.context_warning.as_deref(), Some("0.6"));
+    assert!(response.executors.is_none());
+    assert!(response.secrets.is_none());
+    assert!(response.notify.is_none());
+
+    let seen = seen.lock().expect("lock");
+    assert_eq!(seen.len(), 1);
+    let (path, body) = &seen[0];
+    assert_eq!(path, "/rafiki.v1.Control/SetSettings");
+    let decoded = pb::SetSettingsRequest::decode(body.as_slice()).expect("a SetSettingsRequest");
+    assert_eq!(decoded, request);
+    assert_eq!(decoded.context_warning.as_deref(), Some("0.6"));
+    assert!(decoded.executors.is_none());
+    assert!(decoded.secrets.is_none());
+    assert!(decoded.notify.is_none());
+}
+
+#[tokio::test]
+async fn set_settings_context_warning_default_clears() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let stub = recording_stub(seen.clone(), || {
+        pb::SetSettingsResponse {
+            child_id: "c_1".to_string(),
+            executors: None,
+            secrets: None,
+            notify: None,
+            context_warning: Some("default".to_string()),
+        }
+        .encode_to_vec()
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+
+    let request = pb::SetSettingsRequest {
+        child_id: "c_1".to_string(),
+        executors: None,
+        secrets: None,
+        notify: None,
+        context_warning: Some("default".to_string()),
+    };
+    let response = client.set_settings(&request).await.expect("set_settings");
+    assert_eq!(response.context_warning.as_deref(), Some("default"));
+
+    let seen = seen.lock().expect("lock");
+    assert_eq!(seen.len(), 1);
+    let (path, body) = &seen[0];
+    assert_eq!(path, "/rafiki.v1.Control/SetSettings");
+    let decoded = pb::SetSettingsRequest::decode(body.as_slice()).expect("a SetSettingsRequest");
+    assert_eq!(decoded.context_warning.as_deref(), Some("default"));
 }

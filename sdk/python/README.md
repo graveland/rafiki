@@ -52,13 +52,17 @@ following `StreamEvents` can also receive child-scoped `warning` events. A
 memory omission warning means that relaunch withheld a saved, eligible,
 nonempty block, not that the child started without one.
 
-`client.set_settings(child_id, executors=..., secrets=..., notify=...)` is
-operator-credential-only (a child credential is refused). It replaces only the
-fields you pass: `None` leaves a field unchanged, `executors` and `secrets`
-are lists (`secrets=[]` is a present empty set meaning none), and `notify` is
-`"all"` or `"result"`. At least one field is required, or `ValueError` is
-raised before any request. The response echoes only the fields carried,
-holding the values now stored.
+`client.set_settings(child_id, executors=..., secrets=..., notify=...,
+context_warning=...)` is operator-credential-only (a child credential is
+refused). It replaces only the fields you pass: `None` leaves a field
+unchanged, `executors` and `secrets` are lists (`secrets=[]` is a present
+empty set meaning none), `notify` is `"all"` or `"result"`, and
+`context_warning` is `"default"` to clear the setting, or a decimal fraction
+of the model window from 0.3 to 0.9 (the level at which the daemon warns the
+child to compact). Anything else raises `ValueError` before any request. At
+least one field is required, or `ValueError` is raised before any request.
+The response echoes only the fields carried, holding the values now stored,
+with `context_warning` echoed as `"default"` or the stored fraction.
 
 Every method maps to one Connect RPC of `rafiki.v1.Control` — see
 `docs/reference/control-protocol.md` for the wire contract each one rides.
@@ -82,7 +86,8 @@ coordinator = c.spawn("run the plan", kind="fundi", notify="result")
 
 # Operator-only child settings: pass only the fields you are changing. None
 # leaves a field unchanged, secrets=[] means none, and at least one is required.
-c.set_settings(child, executors=["greyshift"], secrets=[], notify="result")
+c.set_settings(child, executors=["greyshift"], secrets=[], notify="result",
+               context_warning="0.6")
 
 # `executors` names the executors the child may address (machine labels or
 # ids), chosen from the spawner's own set; a one-member set needs no `executor`
