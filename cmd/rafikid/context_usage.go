@@ -208,13 +208,13 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 	}
 	if !boundary && tag.RowsAffected() == 1 {
 		guidance := inject.CompactionCheckpoint("compact")
-		fctx, fcancel := context.WithTimeout(c.controlContext(), time.Second)
-		if f, ferr := c.contextFloorFor(fctx, childID); ferr == nil {
-			if text := floorNotice(n, w, f); text != "" {
-				guidance = text
+		if ctx.Err() == nil {
+			if f, ferr := c.contextFloorFor(ctx, childID); ferr == nil {
+				if text := floorNotice(n, w, f); text != "" {
+					guidance = text
+				}
 			}
 		}
-		fcancel()
 		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). %s", 100*float64(n)/float64(w), n, w, guidance))
 	}
 }

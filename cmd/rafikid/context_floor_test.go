@@ -4,6 +4,7 @@ package main
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -203,6 +204,14 @@ func TestFloorNoticeVariants(t *testing.T) {
 		floorNotice(150_000, 1_000_000, varB), "variant B")
 }
 
+func TestFloorNoticeNegativeGrowthClampsAtZero(t *testing.T) {
+	a := assert.NewAborting(t)
+	got := floorNotice(600_000, 1_000_000, contextFloor{Found: true, Baseline: 950_000, Calls: 1})
+	a.Eq("Your last compaction left you at 95% (950000 tokens). After it your prompt grew 0 tokens over 1 calls; the hand-over was about 0 tokens. Compacting again frees at most 0 tokens. Write the next hand-over for the current step only and begin from it without re-reading. Compact again only if it will free meaningful space.", got)
+	a.StrContains(got, "frees at most 0 tokens")
+	a.False(regexp.MustCompile(`-\d`).MatchString(got), "negative token figure: %s", got)
+}
+
 func TestRefuseUselessCompactionNoCallSince(t *testing.T) {
 	a := assert.NewAborting(t)
 	f := newFloorFixture(t)
@@ -222,6 +231,42 @@ func TestRefuseUselessCompactionGrowthBelowMinimum(t *testing.T) {
 	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(570_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
 	err := f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, id), id)
 	a.EqualError(err, "compact: your prompt is 570000 tokens, only 10000 above the 560000 it started at after your last compaction; compacting again frees at most that much. Continue the current step")
+}
+
+func TestRefuseUselessCompactionSingleCallNoGrowthRefused(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	id, convID := f.addChild(t, nil)
+	at := time.Now().Add(-time.Hour)
+	f.insertOp(t, id, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(560_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	err := f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, id), id)
+	a.EqualError(err, "compact: your prompt is 560000 tokens, only 0 above the 560000 it started at after your last compaction; compacting again frees at most that much. Continue the current step")
+}
+
+func TestRefuseUselessCompactionAboveTheCapAdmits(t *testing.T) {
+	a := assert.NewAborting(t)
+	f := newFloorFixture(t)
+	at := time.Now().Add(-time.Hour)
+
+	aboveCap, convID := f.addChild(t, nil)
+	f.insertOp(t, aboveCap, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(950_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(980_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
+	a.NoError(f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, aboveCap), aboveCap), "Current at or above the cap admits despite small growth")
+
+	atCap, convID2 := f.addChild(t, nil)
+	f.insertOp(t, atCap, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID2, "complete", int64Ptr(870_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	insertFloorTurn(t, f.pool, convID2, "complete", int64Ptr(900_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
+	a.NoError(f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, atCap), atCap), "Current exactly at the cap admits")
+
+	belowCap, convID3 := f.addChild(t, nil)
+	f.insertOp(t, belowCap, "done", "handover", at)
+	insertFloorTurn(t, f.pool, convID3, "complete", int64Ptr(850_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+	insertFloorTurn(t, f.pool, convID3, "complete", int64Ptr(880_000), int64Ptr(0), int64Ptr(0), at.Add(2*time.Minute))
+	err := f.ctrl.refuseUselessCompaction(t.Context(), f.snapshot(t, belowCap), belowCap)
+	a.EqualError(err, "compact: your prompt is 880000 tokens, only 30000 above the 850000 it started at after your last compaction; compacting again frees at most that much. Continue the current step")
 }
 
 func TestRefuseUselessCompactionGrowthAtMinimumIsAdmitted(t *testing.T) {

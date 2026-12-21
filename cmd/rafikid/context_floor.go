@@ -99,7 +99,7 @@ func floorNotice(n int64, w int, f contextFloor) string {
 		return ""
 	}
 	floorPct := 100 * float64(f.Baseline) / float64(w)
-	freed := n - f.Baseline
+	freed := max(int64(0), n-f.Baseline)
 	handoverTokens := int64(f.HandoverBytes / 4)
 	if handoverTokens*2 >= f.Baseline {
 		return fmt.Sprintf("Your last compaction left you at %.0f%% (%d tokens), and the hand-over alone was about %d tokens. Compacting again frees at most %d tokens. Keep only what exists nowhere else; point to the ledgers and documents for the rest. Compact again only if it will free meaningful space.", floorPct, f.Baseline, handoverTokens, freed)
@@ -108,7 +108,9 @@ func floorNotice(n int64, w int, f contextFloor) string {
 }
 
 // refuseUselessCompaction fails closed on a compaction that cannot free space and
-// open on any fault, so a database or catalog problem never blocks one.
+// open on any fault, so a database or catalog problem never blocks one. A prompt
+// at or above the warning cap is admitted even when growth since the floor is
+// small, so a floor above the cap cannot lock out an overflowing agent.
 func (c *Controller) refuseUselessCompaction(ctx context.Context, snap childstore.Snapshot, childID string) error {
 	w, _, known := c.childContextWindow(snap)
 	if !known {
@@ -130,7 +132,7 @@ func (c *Controller) refuseUselessCompaction(ctx context.Context, snap childstor
 	if f.Calls == 0 {
 		return errors.New("compact: you compacted moments ago and have made no model call since; continue from your hand-over")
 	}
-	if f.Current-f.Baseline < int64(compactMinGrowth*float64(w)) {
+	if f.Current-f.Baseline < int64(compactMinGrowth*float64(w)) && f.Current < int64(contextWarningCap*float64(w)) {
 		return fmt.Errorf("compact: your prompt is %d tokens, only %d above the %d it started at after your last compaction; compacting again frees at most that much. Continue the current step", f.Current, f.Current-f.Baseline, f.Baseline)
 	}
 	return nil
