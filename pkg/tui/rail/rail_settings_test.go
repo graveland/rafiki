@@ -172,5 +172,5 @@ func TestRailSetSettingsUpdatesContextWarning(t *testing.T) {
 	reset := "default"
 	r.SetSettings("c_1", nil, nil, nil, &reset)
 	n, _ = r.Get("c_1")
-	ck.Eq("default", n.ContextWarning, "ContextWarning reset to default")
+	ck.Eq("", n.ContextWarning, "echoed default must store as the empty adaptive default")
 }

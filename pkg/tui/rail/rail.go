@@ -15,6 +15,7 @@ import (
 	"sync"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // ParentLabel is the daemon-written label carrying a child's parent id. The
@@ -739,7 +740,9 @@ func applySummarySettings(n *Node, s *rafikiv1.ChildSummary) {
 
 // SetSettings assigns childID's displayed operator-set fields directly from a
 // SetSettings response. Each nil argument means that field was not part of the
-// write and is left as stored; executors also marks the row's set known.
+// write and is left as stored; executors also marks the row's set known. An
+// echoed "default" context warning is stored as "", the same convention the
+// summary path uses for the adaptive default.
 func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]string, notify *string, contextWarning *string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -758,7 +761,11 @@ func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]strin
 		n.Notify = *notify
 	}
 	if contextWarning != nil {
-		n.ContextWarning = *contextWarning
+		if *contextWarning == protocol.ContextWarningDefault {
+			n.ContextWarning = ""
+		} else {
+			n.ContextWarning = *contextWarning
+		}
 	}
 }
 
