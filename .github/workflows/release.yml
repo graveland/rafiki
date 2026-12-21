@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+  # A dry run that builds and archives every target without publishing. It
+  # takes no tag, so it can never create a release or touch the Homebrew tap.
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -17,8 +20,10 @@ concurrency:
 
 jobs:
   release:
-    runs-on: macos-latest
-    environment: release
+    runs-on: ubuntu-24.04
+    # The release environment's secrets and its v* tag deployment rule belong to
+    # real releases only; a dispatched dry run uses neither.
+    environment: ${{ github.event_name == 'push' && 'release' || '' }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,12 +42,12 @@ jobs:
           version: 10
 
       - name: Install protoc
-        run: brew install protobuf
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - uses: goreleaser/goreleaser-action@v7
         with:
           version: '~> v2'
-          args: release --clean
+          args: release --clean ${{ github.event_name == 'workflow_dispatch' && '--snapshot' || '' }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
