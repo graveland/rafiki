@@ -1080,6 +1080,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Wait:                   canWait(registry),
 		Outcome:                canReport(registry),
 		Questions:              opts.Questions != nil,
+		CompactGuidance:        opts.Compact != nil && registry.Retains((tools.CompactBlueprint{}).Name()),
 		Cwd:                    opts.Cwd,
 		TimeZone:               opts.TimeZone,
 		Workspace:              opts.Workspace,

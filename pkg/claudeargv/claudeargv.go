@@ -13,6 +13,8 @@ package claudeargv
 import (
 	"strings"
 
+	"go.graveland.dev/rafiki/pkg/inject"
+
 	"go.graveland.dev/rafiki/pkg/promptfile"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
@@ -431,6 +433,9 @@ func Stage(p Params, dir string) (Params, error) {
 // LaunchAppendix merges the caller text with the daemon's launch-only sections.
 func LaunchAppendix(req protocol.SpawnRequest, mcpAgentControl bool) string {
 	appendix := withCoordinationPrompt(mcpAgentControl, req.WorkspaceTools, req.AppendSystemPrompt, req.SuppressRecallNudge || req.MemoryBlock != "")
+	if mcpAgentControl && req.CompactGuidance {
+		appendix += "\n\n" + inject.CompactionGuidance("mcp__rafiki__compact")
+	}
 	if mcpAgentControl && req.MemoryBlock != "" {
 		appendix += "\n\n" + req.MemoryBlock
 	}

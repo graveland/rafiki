@@ -233,3 +233,12 @@ func TestBuildSystemPromptTimeZoneLine(t *testing.T) {
 	c.NotStrContains(BuildSystemPrompt(SysPromptConfig{Base: "base.", Cwd: "/w", ModelID: "m"}), "Time zone:", "no zone configured")
 	c.NotStrContains(BuildSystemPrompt(SysPromptConfig{Base: "base.", Cwd: "/w", ModelID: "m", TimeZone: "Mars/Olympus"}), "Time zone:", "unknown zone")
 }
+
+func TestSystemPromptCompactionGuidanceRequiresCapability(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		got := BuildSystemPrompt(Config{CompactGuidance: enabled}.systemPromptConfig())
+		if has := strings.Contains(got, "use compact at the next safe checkpoint"); has != enabled {
+			t.Errorf("compact enabled=%t: has guidance=%t", enabled, has)
+		}
+	}
+}

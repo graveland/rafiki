@@ -186,7 +186,9 @@ When `agents.context_warning` is omitted, the warning threshold is
 An explicit fraction (including `0.8`) bypasses the adaptive calculation; `0`
 disables warnings. An unknown window produces no warning. This is advice to
 compact at the next safe checkpoint if substantial work remains; it does not
-initiate compaction.
+initiate compaction. Built-in prompts for fundi and managed Claude agents
+with the `compact` tool explain how to act on the warning without polling
+context usage or relying on an auto-loaded memory.
 
 A recorded context warning is offered on the next successful tool result.
 A context-root change (Fundi `/clear`, Claude `/clear` once the new session ID

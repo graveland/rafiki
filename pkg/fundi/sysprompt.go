@@ -5,6 +5,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"go.graveland.dev/rafiki/pkg/inject"
 )
 
 // defaultBasePrompt is the default base system prompt for fundi's native
@@ -111,6 +113,7 @@ type SysPromptConfig struct {
 	// Questions, when true, emits the asking-the-operator section: the child has
 	// the question tools, so it can open a record the operator answers.
 	Questions    bool
+	Compact      bool
 	Cwd, ModelID string
 	// TimeZone is the owner's IANA zone name, resolved by the daemon from the
 	// same source cron uses. Empty omits the line (standalone runs with no
@@ -129,7 +132,7 @@ type SysPromptConfig struct {
 // per-turn environment block (which includes today's date) goes last:
 //
 //	base (Override if set, else Base) -> Append -> MemoryBlock or Recall -> PinsOperator -> PinsAgent -> Wait -> Outcome ->
-//	Questions -> ContextFiles -> SkillsInventory -> time zone -> environment block
+//	Questions -> Compaction -> ContextFiles -> SkillsInventory -> time zone -> environment block
 //
 // Empty optional sections are omitted entirely - no stray blank sections or
 // doubled separators.
@@ -152,6 +155,9 @@ func BuildSystemPrompt(c SysPromptConfig) string {
 	}
 	if c.Questions {
 		optional = append(optional, questionsSection)
+	}
+	if c.Compact {
+		optional = append(optional, "## Compaction\n\n"+inject.CompactionGuidance("compact"))
 	}
 	optional = append(optional, c.ContextFiles, c.SkillsInventory, timeZoneLine(c.TimeZone))
 

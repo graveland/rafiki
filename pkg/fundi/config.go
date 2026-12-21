@@ -106,7 +106,8 @@ type Config struct {
 	// question tools, so how to ask (and how to fall back when it cannot) is
 	// worth saying. A child without them is told nothing, because naming a
 	// tool it does not have is worse than silence.
-	Questions bool
+	Questions       bool
+	CompactGuidance bool
 	// Cwd is reported in the system prompt's environment block.
 	Cwd string
 	// TimeZone is the owner's IANA zone name, rendered as one static line in
@@ -531,6 +532,7 @@ func (c Config) systemPromptConfig() SysPromptConfig {
 		Wait:            c.Wait,
 		Outcome:         c.Outcome,
 		Questions:       c.Questions,
+		Compact:         c.CompactGuidance,
 		Cwd:             c.Cwd,
 		ModelID:         c.Model,
 		TimeZone:        c.TimeZone,

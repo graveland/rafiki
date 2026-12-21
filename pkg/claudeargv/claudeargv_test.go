@@ -593,3 +593,15 @@ func TestLaunchAppendixPinsEmptyBlocksAddNothing(t *testing.T) {
 	c.Eq("append\n\nagent", LaunchAppendix(protocol.SpawnRequest{AppendSystemPrompt: "append", PinsAgentBlock: "agent"}, false))
 	c.Eq("append\n\noperator", LaunchAppendix(protocol.SpawnRequest{AppendSystemPrompt: "append", PinsOperatorBlock: "operator"}, false))
 }
+
+func TestLaunchAppendixCompactionGuidanceRequiresCapability(t *testing.T) {
+	for _, tc := range []struct{ mcp, capable, want bool }{
+		{false, false, false}, {true, false, false}, {false, true, false}, {true, true, true},
+	} {
+		req := protocol.SpawnRequest{AppendSystemPrompt: "operator appendix", CompactGuidance: tc.capable}
+		got := LaunchAppendix(req, tc.mcp)
+		if n := strings.Count(got, "mcp__rafiki__compact"); (n == 1) != tc.want || n > 1 {
+			t.Errorf("mcp=%t capable=%t: got %d compaction references", tc.mcp, tc.capable, n)
+		}
+	}
+}

@@ -2960,6 +2960,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}()
 	}
 
+	req.CompactGuidance = req.Kind == protocol.KindClaude && c.compactions != nil
 	bin, argv, prov, err := resolveSpawnPlan(req, childID, c.stateDir, vals)
 	if err != nil {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -4118,6 +4119,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		env = append(env, claudeEnv(req.ConfigDir)...)
 	}
 
+	req.CompactGuidance = req.Kind == protocol.KindClaude && c.compactions != nil
 	bin, argv, prov, err := resolveSpawnPlan(req, childID, c.stateDir, vals)
 	if err != nil {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -4414,6 +4416,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		env = append(env, claudeEnv(req.ConfigDir)...)
 	}
 
+	req.CompactGuidance = req.Kind == protocol.KindClaude && c.compactions != nil
 	bin, argv, prov, err := resolveSpawnPlan(req, childID, c.stateDir, vals)
 	if err != nil {
 		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
@@ -5937,6 +5940,7 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 			return spawnPinsError(err)
 		}
 	}
+	req.CompactGuidance = c.compactions != nil && isPinAgent(snap)
 	spec.Claude.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	// No exit teardown runs here (the Child and its launch generation survive
 	// the restart), so the undelivered messages are taken now. A failed restart

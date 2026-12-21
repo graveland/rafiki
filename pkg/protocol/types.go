@@ -414,6 +414,8 @@ type SpawnRequest struct {
 	PinsAgentBlock    string `json:"-"`
 	// SuppressRecallNudge is the daemon-only eligibility decision for Claude coordination text.
 	SuppressRecallNudge bool `json:"-"`
+	// CompactGuidance is daemon launch data for a managed Claude child.
+	CompactGuidance bool `json:"-"`
 
 	// Verbosity.
 	Verbose bool `json:"verbose,omitempty"`

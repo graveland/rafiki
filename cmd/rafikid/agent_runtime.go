@@ -379,6 +379,7 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 			return ctx.Err()
 		}
 	}
+	req.CompactGuidance = c.compactions != nil
 	params.AppendSystemPrompt = claudeargv.LaunchAppendix(req, mcp)
 	spec := &darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: params}
 	result, err := darajapool.Launch(launchCtx, darajapool.LaunchParams{
