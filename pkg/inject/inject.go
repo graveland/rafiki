@@ -78,6 +78,10 @@ const (
 	KindPins Kind = "pins"
 	// KindHandover is the hand-over an agent wrote for itself with compact; it starts its new context.
 	KindHandover Kind = "handover"
+	// KindCompacted wakes a fundi agent after compact: the commit makes no model
+	// call, so without it the new context would sit idle until something else
+	// arrived.
+	KindCompacted Kind = "compacted"
 	// KindContextUsage warns an agent that its context window is nearly full.
 	KindContextUsage Kind = "context-usage"
 	// KindClaudeReminder is Claude Code's own <system-reminder> context. It is
@@ -356,6 +360,8 @@ func Label(k Kind) string {
 		return "pins"
 	case KindHandover:
 		return "hand-over"
+	case KindCompacted:
+		return "compacted"
 	case KindContextUsage:
 		return "context usage"
 	case KindNotification:

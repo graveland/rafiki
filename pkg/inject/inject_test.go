@@ -32,7 +32,7 @@ func TestClassifyRoundTripsEveryKind(t *testing.T) {
 		inject.KindNotification, inject.KindDaemonRestart,
 		inject.KindRateLimit, inject.KindBudget, inject.KindContext,
 		inject.KindPins, inject.KindHandover, inject.KindContextUsage,
-		inject.KindClock,
+		inject.KindClock, inject.KindCompacted,
 	} {
 		frame, err := inject.Render(k, "body of "+string(k))
 		c.NoError(err, "render %s", k)

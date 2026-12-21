@@ -176,6 +176,41 @@ func testCompactionFundi(t *testing.T, crash, fromFile, denyRead bool) {
 	a.Eq(head, tag)
 }
 
+// A compacted fundi child with nothing queued still runs a turn on its new
+// context: the commit makes no model call, so the daemon's wake row is the only
+// thing that starts one.
+func TestCompactionFundiWakesIdleChild(t *testing.T) {
+	a := assert.NewAborting(t)
+	d := bootDaemonDB(t, nextDaemonID(), noRealProviderEnv()...)
+	pool := openPool(t, os.Getenv("RAFIKI_TEST_DSN"))
+	defer pool.Close()
+	ctx := t.Context()
+	const handover = "handover with nothing queued behind it"
+	compact := `{"id":"msg_compact","type":"message","role":"assistant","model":"claude-x","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_compact","name":"compact","input":{"handover":"` + handover + `"}}],"usage":{"input_tokens":4,"output_tokens":2}}`
+	const reply = `{"id":"msg_reply","type":"message","role":"assistant","model":"claude-x","stop_reason":"end_turn","content":[{"type":"text","text":"resumed from handover"}],"usage":{"input_tokens":4,"output_tokens":2}}`
+	path := filepath.Join(t.TempDir(), "fake-turns.ndjson")
+	a.NoError(os.WriteFile(path, []byte(compact+"\n"+reply+"\n"), 0600))
+	ctl := d.control(t)
+	res, err := ctl.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-x", Cwd: t.TempDir(), NoSession: true, ExtraArgs: []string{"--fake-turns", path}}))
+	a.NoError(err, "spawn")
+	id := res.Msg.GetChildId()
+	sendPrompt(t, ctl, id, "old working set")
+	var cid string
+	waitCompaction(t, d, "turn on the compacted context with no follow-up", func() bool {
+		return pool.QueryRow(ctx, `SELECT c.id::text FROM conversations.conversation c WHERE c.external_ref=$1 AND EXISTS (SELECT 1 FROM conversations.conversation_message m WHERE m.conversation_id=c.id AND m.content::text LIKE '%resumed from handover%')`, id).Scan(&cid) == nil
+	})
+	var calls int
+	a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_turn WHERE conversation_id=$1::uuid`, cid).Scan(&calls))
+	a.Eq(2, calls, "the wake adds exactly one call after the compact turn")
+	var prompt string
+	a.NoError(pool.QueryRow(ctx, `SELECT p.content::text FROM conversations.conversation_message h JOIN conversations.conversation_message p ON p.parent_id=h.id WHERE h.conversation_id=$1::uuid AND h.content::text LIKE '%'||$2||'%' AND h.content::text LIKE '%from text%'`, cid, handover).Scan(&prompt))
+	a.StrContains(prompt, "Compaction is complete")
+	a.StrContains(prompt, string(inject.KindCompacted))
+	var rows int
+	a.NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.agent_inbox WHERE child_id=$1 AND source=$2`, id, string(inject.KindCompacted)).Scan(&rows))
+	a.Eq(1, rows, "one wake row per operation")
+}
+
 func waitCompaction(t *testing.T, d *daemon, what string, ready func() bool) {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)

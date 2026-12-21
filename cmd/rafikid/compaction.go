@@ -826,6 +826,13 @@ func (c *Controller) driveCompaction(id, opID string) {
 			c.kickCompaction(id)
 			return
 		}
+		if op.ChildKind == protocol.KindFundi {
+			if err := c.queueCompactionWake(replayCtx, op); err != nil {
+				slog.Warn("compaction wake could not be queued; retrying", "childId", id, "operationId", opID, "error", err)
+				c.retryCompaction(id, opID, run)
+				return
+			}
+		}
 		orphans := c.releaseCompaction(id)
 		c.replayInbox(replayCtx, id)
 		c.releaseVolatileSettles(id)
@@ -890,6 +897,28 @@ func (c *Controller) retryCompaction(id, op string, run *compactionRun) {
 	}
 	run.next = c.now().Add(wait)
 	c.scheduleCompaction(id, op, wait)
+}
+
+const compactionWakeText = "Compaction is complete. Your hand-over above is your starting state; continue from it."
+
+// queueCompactionWake persists the prompt that starts a fundi child's first
+// turn on its new context. The compact commit makes no model call, so the
+// child would otherwise stay idle until some unrelated message arrived. The
+// row id derives from the operation, so a retry after a crash inserts nothing
+// twice, and the insert is skipped when the child already has a pending prompt
+// or steer, which starts that turn by itself. The row stays held with the rest
+// of the inbox until the caller releases the compaction.
+func (c *Controller) queueCompactionWake(ctx context.Context, op compactops.Op) error {
+	_, err := c.pool.Exec(ctx, `INSERT INTO conversations.agent_inbox
+ (id, child_id, mode, source, coalesce_key, body)
+ SELECT $1, c.child_id, 'prompt', $4, $1, $5
+ FROM conversations.child c
+ WHERE c.child_id=$2 AND c.daemon_id=$3 AND c.closed_at IS NULL
+   AND NOT EXISTS (SELECT 1 FROM conversations.agent_inbox i
+    WHERE i.child_id=c.child_id AND i.state='pending' AND i.mode IN ('prompt','steer') AND i.id<>$1)
+ ON CONFLICT (id) DO NOTHING`,
+		"wake_"+op.ID, op.ChildID, c.daemonID, string(inject.KindCompacted), compactionWakeText)
+	return err
 }
 
 // compactionEnvelope wraps text in the hand-over envelope. A leading clock

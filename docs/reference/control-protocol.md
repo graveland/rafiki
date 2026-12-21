@@ -3930,6 +3930,13 @@ Operator Resume cancels a failed operation and reopens the recorded session.
 Recovery dispatches admitted fundi work before replay, without running the old
 context's automatic continuation.
 
+The fundi commit makes no model call, so when a `done` fundi operation is
+reconciled the daemon queues one durable wake prompt (inbox row
+`wake_<operation-id>`, source `compacted`) before releasing the hold, and the
+child's first turn on the new context runs from it. The insert is skipped when
+the child already has a pending prompt or steer, which starts that turn itself,
+and a retry after a crash cannot add a second row.
+
 Before downgrading to a daemon without compaction support, wait until
 `SELECT count(*) FROM conversations.child_compaction WHERE phase IN ('admitted','draining','relaunching','delivering')`
 is zero.
