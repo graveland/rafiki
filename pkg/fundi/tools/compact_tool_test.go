@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/multigres/testkit/assert"
@@ -54,4 +55,11 @@ func TestCompactValidatesAndForwardsEndTurn(t *testing.T) {
 	got, err = r.Execute(ctx, "compact", json.RawMessage(`{"handover":"state"}`))
 	c.Eq(f.err, err)
 	c.False(got.EndTurn)
+}
+
+func TestCompactDescriptionDoesNotAskForAReadingList(t *testing.T) {
+	c := assert.NewAborting(t)
+	d := CompactBlueprint{}.Description()
+	c.False(strings.Contains(d, "which memories, files or cursors to read"), "description must not ask for a reading list")
+	c.True(strings.Contains(d, "read something only when the step needs it"), "description must say to read something only when the step needs it")
 }

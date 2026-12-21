@@ -26,7 +26,7 @@ func (CompactBlueprint) Name() string { return "compact" }
 func (CompactBlueprint) Description() string {
 	return "Replace your working context with a fresh one that starts from your pins and a hand-over you wrote. " +
 		"Everything not in the hand-over or your pins is gone from your context (the old transcript stays searchable with recall). " +
-		"Write the hand-over as state: what is in flight, what each thing waits on, what comes next, and which memories, files or cursors to read. " +
+		"Write the hand-over as state: what is in flight, what each thing waits on, what comes next, and the facts the next step needs. Do not list material to read first; read something only when the step needs it. " +
 		"Call it alone: it ends your turn. Your next turn starts without the old prompt cache. " +
 		"Claude and fundi agents use compact the same way. " +
 		"Within a Claude session, only the main conversation can compact, not a nested Task subagent."

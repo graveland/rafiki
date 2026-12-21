@@ -17,5 +17,9 @@ func CompactionCheckpoint(tool string) string {
 // on a context warning.
 func CompactionGuidance(tool string) string {
 	return "When Rafiki warns that context is getting full: " + CompactionCheckpoint(tool) +
-		" In the handover, preserve key decisions, outstanding work, and the exact next step. Do not poll context usage routinely."
+		" Your hand-over replaces your context, so carry only what exists nowhere else: decisions and their reasons, rejected options, open questions, and the exact next step. " +
+		"Do not copy what a ledger, agent_list, the plan document or git will tell you in one call; name the source and re-sync once when you wake. " +
+		"If you are mid-design, write the decisions into the design document first and point to it. " +
+		"Finished work is a line each, or nothing. Start the new context by acting on the next step, not by re-reading. " +
+		"Do not poll context usage routinely."
 }
