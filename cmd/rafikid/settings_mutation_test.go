@@ -126,6 +126,37 @@ func TestSetChildSettingsAtomicOnInvalidField(t *testing.T) {
 	ck.Empty(log.of("c_kid"), "nothing changed, so no notice may be sent")
 }
 
+// TestSetChildSettingsAtomicOnInvalidContextWarning pins validation ordering:
+// an invalid context_warning refuses the whole change before any valid
+// executor, secret or notify field is applied or persisted.
+func TestSetChildSettingsAtomicOnInvalidContextWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f, log, _ := settingsExecutorFixture(t, []string{"exec-A"})
+	writer := &recordingSettingsWriter{}
+	f.ctrl.settingsWriter = writer
+
+	newExecs := []string{"exec-B"}
+	newSecrets := []string{"all"}
+	notify := protocol.NotifyResult
+	badWarning := "0.95"
+	_, err := f.ctrl.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{
+		Executors:      &newExecs,
+		Secrets:        &newSecrets,
+		Notify:         &notify,
+		ContextWarning: &badWarning,
+	})
+	msg := wantInvalidArgs(t, err)
+	ck.Eq(`context_warning "0.95" is not "default" or a number from 0.3 to 0.9`, msg, "context_warning refusal")
+	ck.Eq(0, writer.calls(), "no settings write happens on refusal")
+
+	snap := settingsSnapshot(t, f.ctrl, "c_kid")
+	ck.EqDeep([]string{"exec-A"}, snap.ExecutorSet, "the valid executor edit must not be stored")
+	ck.True(snap.SecretSet == nil, "the valid secrets edit must not be stored")
+	ck.Eq("", snap.NotifyPolicy, "the valid notify edit must not be stored")
+	ck.Eq(0.0, snap.ContextWarning, "the invalid context_warning must not be stored")
+	ck.Empty(log.of("c_kid"), "nothing changed, so no notice may be sent")
+}
+
 func TestSetChildSettingsRequiresAField(t *testing.T) {
 	c := secretTestController(nil)
 	insertSecretChild(c, "c_kid", "", "c_kid", nil)

@@ -509,7 +509,9 @@ func TestSetContextWarningWritesTheColumn(t *testing.T) {
 	level := 0.6
 	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &level}), "set context warning")
 	got := findRecord(t, s, id)
-	c.InDelta(0.6, got.ContextWarning, 1e-6, "stored context warning")
+	c.Eq(0.6, got.ContextWarning, "stored context warning")
+	c.Eq("0.6", protocol.FormatContextWarning(got.ContextWarning), "the stored level formats as 0.6 after a reload")
+	c.Eq(0.6, childstore.SessionFromRecord(got).Snapshot().ContextWarning, "a reloaded snapshot keeps the exact level")
 }
 
 // TestSetContextWarningZeroWritesNull pins the clear: level 0 is stored as SQL
@@ -566,7 +568,7 @@ func TestSetContextWarningClosedRowIsANoOp(t *testing.T) {
 		`SELECT closed_at IS NOT NULL, context_warning FROM conversations.child WHERE child_id = $1`, id).
 		Scan(&closed, &stored), "read row")
 	c.True(closed, "the row is still closed")
-	c.InDelta(0.6, stored, 1e-6, "a closed row's context warning is not rewritten")
+	c.Eq(0.6, stored, "a closed row's context warning is not rewritten")
 }
 
 // TestStaleFullRowUpsertNeverReplacesAContextWarning is the stale-snapshot
@@ -594,6 +596,6 @@ func TestStaleFullRowUpsertNeverReplacesAContextWarning(t *testing.T) {
 	c.Require().NoError(s.Upsert(ctx, stale), "stale full-row write")
 
 	got := findRecord(t, s, id)
-	c.InDelta(0.6, got.ContextWarning, 1e-6, "the stale snapshot must not undo the context warning update")
+	c.Eq(0.6, got.ContextWarning, "the stale snapshot must not undo the context warning update")
 	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
 }

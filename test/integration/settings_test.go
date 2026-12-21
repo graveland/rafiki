@@ -312,6 +312,17 @@ func TestSetSettingsContextWarningRoundTrip(t *testing.T) {
 	ck.StrContains(err.Error(), `context_warning "0.95" is not "default" or a number from 0.3 to 0.9`,
 		"refusal must name the allowed range, got %q", err.Error())
 	ck.Eq("0.6", stored(), "a refused value must leave the stored level unchanged")
+
+	bad := "0.95"
+	notify := "result"
+	_, err = client.SetSettings(ctx, connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId:        childID,
+		ContextWarning: &bad,
+		Notify:         &notify,
+	}))
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "multi-field invalid context_warning = %v, want InvalidArgument", err)
+	ck.Eq("0.6", stored(), "a refused multi-field edit must leave the stored context warning unchanged")
+	ck.Eq("", getChild(t, client, childID).GetNotify(), "a valid notify field must not be stored when context_warning is invalid")
 }
 
 // bootSettingsDaemon boots a test daemon with the given extra environment and
