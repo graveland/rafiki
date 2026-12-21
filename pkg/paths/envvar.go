@@ -25,8 +25,9 @@ const (
 	// HeartbeatInterval overrides how often a continuously-working child's
 	// parent gets a check-in push. A Go duration string (e.g. "5m"); "0"
 	// disables the feature entirely.
-	HeartbeatInterval = "RAFIKI_HEARTBEAT_INTERVAL"
-	ContextWarning    = "RAFIKI_CONTEXT_WARNING"
+	HeartbeatInterval       = "RAFIKI_HEARTBEAT_INTERVAL"
+	ContextWarning          = "RAFIKI_CONTEXT_WARNING"
+	ContextWarningMinTokens = "RAFIKI_CONTEXT_WARNING_MIN_TOKENS"
 
 	// EventRetention controls the age limit of the durable event catch-up buffer.
 	EventRetention = "RAFIKI_EVENT_RETENTION"

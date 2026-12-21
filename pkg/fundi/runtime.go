@@ -74,6 +74,8 @@ type RuntimeOptions struct {
 	// provider reports it (the owner's ChatGPT /models entry). It outranks
 	// the catalog. 0 = ask the catalog.
 	ContextWindow int
+	// LongPromptCache requests one-hour breakpoints for direct Anthropic conversations.
+	LongPromptCache bool
 	// Prefill is the spawn's pre-fill (see protocol.PrefillRead), run by the
 	// engine at worker start on a fresh conversation. Empty means none.
 	Prefill []protocol.PrefillRead
@@ -1069,6 +1071,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		PinsAgent:              opts.PinsAgentBlock,
 		CommitCompaction:       opts.CommitCompaction,
 		ContextWindow:          opts.ContextWindow,
+		LongPromptCache:        opts.LongPromptCache,
 		Prefill:                opts.Prefill,
 		PrefillTools:           prefillTools,
 		ContextFiles:           contextFiles,

@@ -143,6 +143,16 @@ func (c *Controller) agentRunner(req protocol.SpawnRequest, childID string, auto
 	return c.agentRunnerFor(c.controlContext(), req, childID, autoResume, ownerName, ownerUserID, snap, forkFromNodeID, nil, warnOut...)
 }
 
+// Resume and recovery rebuild the request from the saved child; take lineage
+// from the snapshot, not from fields that need not be replayed in that request.
+func topLevelAgentLaunch(req protocol.SpawnRequest, snap *childstore.Snapshot) bool {
+	if snap != nil {
+		_, parented := childstore.ParentLabel(snap.Labels)
+		return !parented
+	}
+	return req.ParentChildID == ""
+}
+
 // A fresh spawn has no snapshot and supplies its resolved fork node. A
 // relaunch supplies its snapshot and the artifact read before launch; nil
 // artifact on a relaunch means there is no known saved row.
@@ -156,6 +166,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 		if err != nil {
 			return nil, err
 		}
+		ro.LongPromptCache = topLevelAgentLaunch(req, snap)
 		ro.SuppressRecallNudge = c.suppressRecallNudge(ownerUserID)
 		if snap == nil {
 			ro.MemoryBlock, err = c.fundiSpawnMemoryBlock(ctx, req, childID, ownerUserID, ro)

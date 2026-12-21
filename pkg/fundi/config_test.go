@@ -464,3 +464,39 @@ func TestBuildEngineForksFromTheConfiguredNode(t *testing.T) {
 	_, plain := build("")
 	c.True(plain == nil, "a Config with no fork node must create an unforked conversation, got %v", plain)
 }
+
+func TestBuildEnginePromptCachePolicy(t *testing.T) {
+	for _, tt := range []struct {
+		label, provider, model string
+		long                   bool
+		want                   llm.CacheTTL
+	}{
+		{"direct root", "anthropic", "anthropic/claude-x", true, llm.Cache1h},
+		{"direct descendant", "anthropic", "anthropic/claude-x", false, llm.Cache5m},
+		{"other route", "openrouter", "openrouter/anthropic/claude-x", true, llm.Cache5m},
+	} {
+		t.Run(tt.label, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			requests := make(chan *msg.Request, 4)
+			cfg := Config{
+				Model: tt.model, Cwd: t.TempDir(), Name: "cache-policy", LongPromptCache: tt.long,
+				Tools: fakeToolSet{}, Providers: providers.Default(),
+				ProviderSenders: map[string]llm.Sender{tt.provider: compactRecordingSender{inner: scriptedSender(t, sampleEndTurn), requests: requests}},
+			}
+			fe := NewFrontend(strings.NewReader(""), &syncBuffer{}, nil)
+			eng, shutdown, err := cfg.BuildEngine(t.Context(), fe)
+			c.NoError(err)
+			defer shutdown()
+			eng.HandlePrompt("test prompt")
+			eng.Wait()
+			eng.Close()
+			select {
+			case req := <-requests:
+				c.Eq(tt.want, req.Cache.SystemTTL)
+				c.Eq(tt.want, req.Cache.MessagesTTL)
+			default:
+				t.Fatal("no model request captured")
+			}
+		})
+	}
+}

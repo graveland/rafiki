@@ -808,6 +808,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 
 	ctrl := NewController(st, stateDir, logsDir, socketPath, dumper, pool, rawTrace, rawTraceAll, baseCtx, execStore, userStore, skillStore, prov)
 	ctrl.contextWarning = resolveContextWarning()
+	ctrl.contextWarningMinTokens = resolveContextWarningMinTokens()
 	if pool != nil {
 		ctrl.pins = pinsdb.New(pool)
 		ctrl.compactions = compactopsdb.New(pool)

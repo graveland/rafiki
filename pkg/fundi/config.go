@@ -70,7 +70,8 @@ type Config struct {
 	// ContextWindow, when > 0, is the model's context window as the serving
 	// provider reports it (the owner's ChatGPT /models entry). It outranks
 	// the catalog. 0 = ask the catalog.
-	ContextWindow int
+	ContextWindow   int
+	LongPromptCache bool
 
 	// MaxOutputTokens is the per-turn output cap sent as max_tokens to the
 	// upstream API. Zero means the model's maximum completion from the catalog
@@ -404,6 +405,12 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 		llm.WithCompaction(llm.CompactionPolicy{
 			ContextWindowFn: func() int { return compactionContextWindow(client, p.Kind, modelID, c.ContextWindow) },
 		}),
+	}
+	if c.LongPromptCache && p.Kind == providers.KindAnthropic {
+		policy := llm.DefaultCachePolicy()
+		// Anthropic requires longer-lived breakpoints to precede shorter-lived ones.
+		policy.SystemTTL, policy.MessagesTTL = llm.Cache1h, llm.Cache1h
+		convOpts = append(convOpts, llm.WithCache(policy))
 	}
 	if c.Ref != "" {
 		convOpts = append(convOpts, llm.ByExternalRef(c.Ref))

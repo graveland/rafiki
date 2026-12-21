@@ -111,11 +111,31 @@ func (s contextService) Usage(ctx context.Context) (string, error) {
 	return fmt.Sprintf("prompt: %s\nwindow: %s\nused: %s", prompt, window, used), nil
 }
 
+const (
+	adaptiveContextWarning         = -1
+	defaultContextWarningMinTokens = 400_000
+)
+
 func resolveContextWarning() float64 {
 	if v, err := strconv.ParseFloat(os.Getenv(paths.ContextWarning), 64); err == nil && v >= 0 && v <= 1 {
 		return v
 	}
-	return 0.8
+	return adaptiveContextWarning
+}
+
+func resolveContextWarningMinTokens() int {
+	if n, err := strconv.Atoi(os.Getenv(paths.ContextWarningMinTokens)); err == nil && n >= 0 {
+		return n
+	}
+	return defaultContextWarningMinTokens
+}
+
+func contextWarningThreshold(setting float64, window, minTokens int) float64 {
+	if setting == adaptiveContextWarning {
+		w := float64(window)
+		return min(0.8*w, max(0.5*w, float64(minTokens)))
+	}
+	return setting * float64(window)
 }
 
 // Resolve the runtime window before entering publishLocks: owner model
@@ -134,7 +154,7 @@ func (c *Controller) contextWarningSample(childID string, ev *rafikiv1.Event) (n
 		return 0, 0
 	}
 	w, _, known := c.childContextWindow(snap)
-	if !known || float64(n) < c.contextWarning*float64(w) {
+	if !known || float64(n) < contextWarningThreshold(c.contextWarning, w, c.contextWarningMinTokens) {
 		return 0, 0
 	}
 	return n, w
@@ -170,7 +190,7 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 		return // do not manufacture a new dedup cycle on a failed reset
 	}
 	if !boundary && tag.RowsAffected() == 1 {
-		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). Consider compact with a hand-over before the harness compacts on its own.", 100*float64(n)/float64(w), n, w))
+		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). If substantial work remains, use compact with a handover at the next safe checkpoint; if you are about to finish, finish instead.", 100*float64(n)/float64(w), n, w))
 	}
 }
 

@@ -88,20 +88,21 @@ import (
 // Controller wires together the store, child lifecycle and persistence behind
 // the Connect control plane. It is safe for concurrent use.
 type Controller struct {
-	pins           pins.Store
-	pinWitnesses   sync.Map // child -> exact installed generation in this daemon
-	pinRunners     sync.Map // child -> in-process pin runner token
-	pinStopped     sync.Map // child -> witnessed local generation that has stopped
-	toolNotices    toolNoticeQueues
-	contextWarning float64
-	st             *childstore.Store
-	cm             *ChildManager
-	dumper         *persist.LogDumper
-	startedAt      time.Time
-	socketPath     string
-	logsDir        string
-	stateDir       string
-	sweeperWg      sync.WaitGroup
+	pins                    pins.Store
+	pinWitnesses            sync.Map // child -> exact installed generation in this daemon
+	pinRunners              sync.Map // child -> in-process pin runner token
+	pinStopped              sync.Map // child -> witnessed local generation that has stopped
+	toolNotices             toolNoticeQueues
+	contextWarning          float64
+	contextWarningMinTokens int
+	st                      *childstore.Store
+	cm                      *ChildManager
+	dumper                  *persist.LogDumper
+	startedAt               time.Time
+	socketPath              string
+	logsDir                 string
+	stateDir                string
+	sweeperWg               sync.WaitGroup
 
 	disableMemoryAutoload bool // startup-only: governs fresh rendering, not saved artifacts
 

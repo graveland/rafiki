@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/inboxdb"
 	"go.graveland.dev/rafiki/pkg/inject"
 
+	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -289,4 +290,38 @@ func TestClaudeClearPreservesDurableFence(t *testing.T) {
 			a.Eq("", text, "discard old local text without synthesizing a new durable dedup cycle")
 		})
 	}
+}
+
+func TestAdaptiveContextWarning(t *testing.T) {
+	c := assert.NewCollecting(t)
+	t.Setenv(paths.ContextWarning, "")
+	t.Setenv(paths.ContextWarningMinTokens, "")
+	warning, floor := resolveContextWarning(), resolveContextWarningMinTokens()
+	c.Eq(400_000, floor)
+	for _, tt := range []struct {
+		window int
+		want   float64
+	}{
+		{128_000, 102_400}, {256_000, 204_800}, {512_000, 400_000}, {768_000, 400_000}, {1_000_000, 500_000},
+	} {
+		c.Eq(tt.want, contextWarningThreshold(warning, tt.window, floor), "window %d", tt.window)
+	}
+	t.Setenv(paths.ContextWarningMinTokens, "300000")
+	c.Eq(300_000.0, contextWarningThreshold(warning, 512_000, resolveContextWarningMinTokens()))
+	t.Setenv(paths.ContextWarningMinTokens, "-10")
+	c.Eq(400_000, resolveContextWarningMinTokens())
+	t.Setenv(paths.ContextWarning, "0.65")
+	c.Eq(166_400.0, contextWarningThreshold(resolveContextWarning(), 256_000, floor))
+	t.Setenv(paths.ContextWarning, "0")
+	c.Eq(0.0, resolveContextWarning())
+}
+
+func TestTopLevelAgentLaunch(t *testing.T) {
+	c := assert.NewCollecting(t)
+	root := protocol.SpawnRequest{}
+	nested := protocol.SpawnRequest{ParentChildID: "c_parent"}
+	c.True(topLevelAgentLaunch(root, nil), "new root")
+	c.False(topLevelAgentLaunch(nested, nil), "new descendant")
+	c.True(topLevelAgentLaunch(root, &childstore.Snapshot{}), "resumed root")
+	c.False(topLevelAgentLaunch(root, &childstore.Snapshot{Labels: map[string]string{childstore.LabelParent: "c_parent"}}), "resumed descendant must not be promoted when the rebuilt request lacks the parent")
 }

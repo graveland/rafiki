@@ -178,12 +178,26 @@ size when the RAM probe fails.
 | `agents.heartbeat_interval` | `RAFIKI_HEARTBEAT_INTERVAL` | 4m (0 disables) | Time before an agent heartbeat; zero disables it. |
 | `agents.max_depth` | `RAFIKI_MAX_DEPTH` | 3 | Absolute spawn depth ceiling. |
 | `agents.disable_memory_autoload` | `RAFIKI_DISABLE_MEMORY_AUTOLOAD` | off | Disable memory autoload for agent sessions. |
-| `agents.context_warning` | `RAFIKI_CONTEXT_WARNING` | 0.8 (0 disables) | Fraction of a child's context window at which it is warned once to compact. |
+| `agents.context_warning` | `RAFIKI_CONTEXT_WARNING` | adaptive (0 disables) | Override the adaptive context warning with a fixed fraction of the model window. |
+| `agents.context_warning_min_tokens` | `RAFIKI_CONTEXT_WARNING_MIN_TOKENS` | 400000 | Minimum prompt tokens for the adaptive warning, subject to the 80% backstop. |
+
+When `agents.context_warning` is omitted, the warning threshold is
+`min(0.8 × window, max(0.5 × window, context_warning_min_tokens))`.
+An explicit fraction (including `0.8`) bypasses the adaptive calculation; `0`
+disables warnings. An unknown window produces no warning. This is advice to
+compact at the next safe checkpoint if substantial work remains; it does not
+initiate compaction.
 
 A recorded context warning is offered on the next successful tool result.
 A context-root change (Fundi `/clear`, Claude `/clear` once the new session ID
 is adopted, or a successful compaction) discards warnings still pending for the
 previous root without discarding pin notices.
+
+Daemon-managed top-level fundi agents configured with a direct Anthropic model
+request one-hour cache breakpoints for the system prompt and message history.
+Parented fundi agents keep the five-minute policy. The daemon does not change
+Claude Code's caching. Rafiki's spend estimates and budget checks currently
+price cache writes at the five-minute rate and can undercount one-hour writes.
 
 ## `[tools]`
 
