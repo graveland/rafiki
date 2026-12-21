@@ -28,8 +28,8 @@ func (CompactBlueprint) Description() string {
 		"Everything not in the hand-over or your pins is gone from your context (the old transcript stays searchable with recall). " +
 		"Write the hand-over as state: what is in flight, what each thing waits on, what comes next, and which memories, files or cursors to read. " +
 		"Call it alone: it ends your turn. Your next turn starts without the old prompt cache. " +
-		"For Claude, compact requires a Daraja-hosted child with an established capture session. " +
-		"A Task subagent call may initially be accepted but is refused after capture drains; only the main conversation can compact."
+		"Claude and fundi agents use compact the same way. " +
+		"Within a Claude session, only the main conversation can compact, not a nested Task subagent."
 }
 func (CompactBlueprint) InputSchema() Schema {
 	return Schema{Type: "object", Properties: []SchemaProperty{

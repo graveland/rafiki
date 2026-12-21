@@ -184,11 +184,16 @@ size when the RAM probe fails.
 When `agents.context_warning` is omitted, the warning threshold is
 `min(0.8 × window, max(0.5 × window, context_warning_min_tokens))`.
 An explicit fraction (including `0.8`) bypasses the adaptive calculation; `0`
-disables warnings. An unknown window produces no warning. This is advice to
-compact at the next safe checkpoint if substantial work remains; it does not
-initiate compaction. Built-in prompts for fundi and managed Claude agents
-with the `compact` tool explain how to act on the warning without polling
-context usage or relying on an auto-loaded memory.
+disables warnings. An unknown window produces no warning. The notice tells
+agents to compact at the first safe checkpoint: finish any step already in
+progress, then compact before starting another step. Don't wait for a higher
+threshold or for pending workers, jobs, or questions; record them in the
+handover. Agents about to finish the assignment can finish instead. Long-lived
+coordinators assume work remains.
+
+The warning does not initiate compaction. Built-in prompts for fundi and
+managed Claude agents with the `compact` tool give the same guidance without
+requiring context usage polling or an auto-loaded memory.
 
 A recorded context warning is offered on the next successful tool result.
 A context-root change (Fundi `/clear`, Claude `/clear` once the new session ID

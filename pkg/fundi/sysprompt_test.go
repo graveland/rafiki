@@ -237,7 +237,7 @@ func TestBuildSystemPromptTimeZoneLine(t *testing.T) {
 func TestSystemPromptCompactionGuidanceRequiresCapability(t *testing.T) {
 	for _, enabled := range []bool{false, true} {
 		got := BuildSystemPrompt(Config{CompactGuidance: enabled}.systemPromptConfig())
-		if has := strings.Contains(got, "use compact at the next safe checkpoint"); has != enabled {
+		if has := strings.Contains(got, "Use compact with a handover at the first safe checkpoint"); has != enabled {
 			t.Errorf("compact enabled=%t: has guidance=%t", enabled, has)
 		}
 	}

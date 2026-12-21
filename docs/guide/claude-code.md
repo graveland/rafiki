@@ -155,8 +155,10 @@ normal restart may briefly delay a turn.
 
 ## Agent-written compaction
 
-A Daraja-hosted Claude child with an established capture session can call
-`compact` with a hand-over. Rafiki drains capture, confirms that the retiring
+Claude and fundi agents use the `compact` tool the same way. In Claude Code,
+only the main conversation can compact, not a nested Task subagent. Rafiki
+serves this tool to managed Claude children; successful admission requires an
+established capture session. Rafiki drains capture, confirms that the retiring
 launch stopped, and starts a fresh session in the same conversation. The new
 session starts with its pins and the hand-over, without the old prompt cache.
 This is distinct from Claude Code's `/compact` command and is not available to

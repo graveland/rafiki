@@ -190,7 +190,7 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 		return // do not manufacture a new dedup cycle on a failed reset
 	}
 	if !boundary && tag.RowsAffected() == 1 {
-		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). If substantial work remains, use compact with a handover at the next safe checkpoint; if you are about to finish, finish instead.", 100*float64(n)/float64(w), n, w))
+		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). %s", 100*float64(n)/float64(w), n, w, inject.CompactionCheckpoint("compact")))
 	}
 }
 

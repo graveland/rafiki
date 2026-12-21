@@ -67,6 +67,12 @@ func TestContextWarningThresholdResetAndDisabled(t *testing.T) {
 	deliver := func(warn bool) {
 		text, finish := source(t.Context(), 2048)
 		a.Eq(warn, strings.Contains(text, "Your context is 80.0% full"))
+		if warn {
+			a.StrContains(text, "Use compact with a handover at the first safe checkpoint")
+			a.StrContains(text, "do not start another step or wait for a higher threshold")
+			a.StrContains(text, "Record pending workers, jobs, and questions in the handover instead of waiting for them")
+			a.StrContains(text, "Long-lived coordinators should assume work remains")
+		}
 		if finish != nil {
 			finish(true)
 		}
