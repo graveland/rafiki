@@ -123,6 +123,8 @@ func paneScreen(c *Cockpit) string {
 	return ansi.Strip(c.View().Content)
 }
 
+func ctrlKey(r rune) tea.KeyPressMsg { return tea.KeyPressMsg{Code: r, Mod: tea.ModCtrl} }
+
 func typeText(c *Cockpit, text string) {
 	for _, r := range text {
 		c.Update(tea.KeyPressMsg{Code: r, Text: string(r)})
@@ -279,7 +281,7 @@ func TestSecretsPaneAddsADefinition(t *testing.T) {
 	form.inputs[secretFieldPath].SetValue("database/creds/staging-readonly")
 	form.inputs[secretFieldFields].SetValue("username=PGUSER!, password=PGPASSWORD")
 
-	_, cmd := c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	_, cmd := c.Update(ctrlKey('s'))
 	delivered(t, c, cmd)
 
 	ck.Require().Len(f.puts, 1, "one definition write")
@@ -309,14 +311,14 @@ func TestSecretsPaneRefusesAnInvalidDefinitionLocally(t *testing.T) {
 	form.inputs[secretFieldName].SetValue("Not A Name")
 	form.inputs[secretFieldFields].SetValue("token=GH_TOKEN")
 
-	delivered(t, c, c.handleSecretFormKey(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	delivered(t, c, c.handleSecretFormKey(ctrlKey('s')))
 	ck.Require().NotNil(c.secrets.form, "an invalid form must stay open")
 	ck.StrContains(form.err, "invalid secret name", "the refusal names the rule")
 	ck.Len(f.puts, 0, "an invalid definition never reached the daemon")
 
 	form.inputs[secretFieldName].SetValue("github")
 	form.inputs[secretFieldFields].SetValue("token=PATH")
-	delivered(t, c, c.handleSecretFormKey(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	delivered(t, c, c.handleSecretFormKey(ctrlKey('s')))
 	ck.StrContains(form.err, "reserved", "a reserved env name is refused")
 	ck.Len(f.puts, 0, "still nothing sent")
 }
@@ -343,7 +345,7 @@ func TestSecretsPaneEditsWithoutRenaming(t *testing.T) {
 	ck.StrContains(paneScreen(c), "the name is fixed", "the form says the name cannot change")
 
 	form.inputs[secretFieldDescription].SetValue("new")
-	_, cmd := c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	_, cmd := c.Update(ctrlKey('s'))
 	delivered(t, c, cmd)
 
 	ck.Require().Len(f.puts, 1, "one save")
@@ -366,7 +368,7 @@ func TestSecretsPaneVaultAllFieldsWhenNothingIsListed(t *testing.T) {
 	form.sourceIx = 1
 	form.inputs[secretFieldPath].SetValue("database/creds/readonly")
 
-	_, cmd := c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	_, cmd := c.Update(ctrlKey('s'))
 	delivered(t, c, cmd)
 
 	ck.Require().Len(f.puts, 1, "one definition write")
@@ -407,3 +409,97 @@ func TestSecretsPaneShowsAListingFailure(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+// Enter on the form walks to the next row and only the last row saves, so a
+// stray Enter on the name row cannot submit a form the operator just opened.
+func TestSecretsPaneFormEnterAdvancesAndSavesOnTheLastRow(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeSecrets{}
+	c := secretsCockpit(t, f)
+	openSecrets(t, c)
+
+	c.handleSecretsKey(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	form := c.secrets.form
+	form.inputs[secretFieldName].SetValue("github")
+	form.inputs[secretFieldFields].SetValue("token=GH_TOKEN")
+
+	delivered(t, c, c.handleSecretFormKey(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	ck.Len(f.puts, 0, "enter on the first row must not save")
+	ck.Eq(secretFieldDescription, form.focus, "enter moves to the next row")
+
+	form.focus = secretFieldFields
+	form.syncFocus()
+	delivered(t, c, c.handleSecretFormKey(tea.KeyPressMsg{Code: tea.KeyEnter}))
+	ck.Len(f.puts, 1, "enter on the last row saves")
+}
+
+// The fields row shows each pair's scrub state in words, live.
+func TestSecretsPaneFormShowsScrubStatePerField(t *testing.T) {
+	c := secretsCockpit(t, &fakeSecrets{})
+	openSecrets(t, c)
+	c.handleSecretsKey(tea.KeyPressMsg{Code: 'a', Text: "a"})
+	c.secrets.form.inputs[secretFieldFields].SetValue("username=PGUSER!, password=PGPASSWORD")
+
+	out := paneScreen(c)
+	ck := assert.NewCollecting(t)
+	ck.StrContains(out, "username → PGUSER: NOT scrubbed", "the ! pair")
+	ck.StrContains(out, "password → PGPASSWORD: scrubbed", "the plain pair")
+}
+
+// ctrl+t in the value prompt flips the selected field's scrub flag through a
+// definition write and leaves the prompt open; the value input sits on the
+// selected field's row.
+func TestSecretsPaneValuePromptTogglesScrubInline(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeSecrets{rows: []*rafikiv1.SecretDefinition{{
+		Name: "db", Source: "rafiki",
+		Fields: []*rafikiv1.SecretField{
+			{Key: "username", Env: "PGUSER"},
+			{Key: "password", Env: "PGPASSWORD"},
+		},
+	}}}
+	c := secretsCockpit(t, f)
+	openSecrets(t, c)
+	c.handleSecretsKey(tea.KeyPressMsg{Code: 'v', Text: "v"})
+	ck.StrContains(paneScreen(c), "scrubbed", "the state is named")
+
+	typeText(c, "x")
+	_, cmd := c.Update(ctrlKey('t'))
+	delivered(t, c, cmd)
+
+	ck.Require().Len(f.puts, 1, "one definition write")
+	ck.True(f.puts[0].GetFields()[0].GetNoScrub(), "the selected field flipped to not scrubbed")
+	ck.False(f.puts[0].GetFields()[1].GetNoScrub(), "the other field is untouched")
+	ck.NotNil(c.secrets.value, "the prompt stays open after a toggle")
+	ck.Eq("", c.secrets.value.input.Value(), "a half-typed value does not survive a toggle")
+
+	for _, line := range strings.Split(paneScreen(c), "\n") {
+		if strings.Contains(line, "username") && strings.Contains(line, "▌") {
+			return
+		}
+	}
+	ck.Fail("the selected field's row carries the focus marker")
+}
+
+// A field declared not scrubbed is a username: the typed text is visible. A
+// scrubbed field stays masked, and flipping the flag changes which.
+func TestSecretsPaneValueIsVisibleOnlyWhenNotScrubbed(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeSecrets{rows: []*rafikiv1.SecretDefinition{{
+		Name: "db", Source: "rafiki",
+		Fields: []*rafikiv1.SecretField{
+			{Key: "username", Env: "PGUSER", NoScrub: true},
+			{Key: "password", Env: "PGPASSWORD"},
+		},
+	}}}
+	c := secretsCockpit(t, f)
+	openSecrets(t, c)
+	c.handleSecretsKey(tea.KeyPressMsg{Code: 'v', Text: "v"})
+
+	typeText(c, "readonly")
+	ck.StrContains(paneScreen(c), "readonly", "a not-scrubbed value is shown while typed")
+
+	c.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	ck.StrContains(paneScreen(c), "********", "a scrubbed field is masked")
+	ck.NotStrContains(paneScreen(c), "readonly", "moving to a scrubbed field hides the text")
+}

@@ -38,7 +38,11 @@ fields:
 - **fields** maps the source's key to the environment variable the value is
   exposed as. A field can be marked as not secret (a trailing `!` in the TUI,
   `--no-scrub` on the CLI): it is then left out of the scrub set and exempt from
-  the minimum-length rule, which is what a username or a host name needs.
+  the minimum-length rule, which is what a username or a host name needs. In the
+  TUI's value prompt (`v`) each field shows `scrubbed`/`not scrubbed` and
+  `ctrl+t` flips the selected field; in the add/edit form Enter moves to the next
+  row (saving on the last) and `ctrl+s` saves from any row. Flipping a field to
+  scrubbed is refused while its stored value is under 8 bytes.
 
 A definition whose source is `vault` resolves from HashiCorp Vault instead of
 from Postgres; see [Vault](#vault) below. A daemon with no Vault configuration

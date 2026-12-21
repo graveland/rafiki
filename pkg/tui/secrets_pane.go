@@ -13,6 +13,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
+	"google.golang.org/protobuf/proto"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -96,6 +97,15 @@ func (p *secretsPane) applyRows(rows []*rafikiv1.SecretDefinition) {
 		if r.GetName() == name {
 			p.cur = i
 			break
+		}
+	}
+	// An open value prompt shows the listed state (has_value, scrub flags), so it
+	// follows the fresh row.
+	if p.value != nil {
+		for _, r := range p.rows {
+			if r.GetName() == p.value.def.GetName() {
+				p.value.def = r
+			}
 		}
 	}
 }
@@ -280,6 +290,16 @@ func (f *secretForm) skipped(row int) bool {
 	return (row == secretFieldPath || row == secretFieldKV) && !f.isVault()
 }
 
+// onLastRow reports whether no visible row follows the focused one.
+func (f *secretForm) onLastRow() bool {
+	for i := f.focus + 1; i < secretFormFieldCount; i++ {
+		if !f.skipped(i) {
+			return false
+		}
+	}
+	return true
+}
+
 // syncFocus puts the textinput focus and the ring on the same row.
 func (f *secretForm) syncFocus() {
 	for i := range f.inputs {
@@ -414,8 +434,20 @@ func (f *secretForm) view(width, _ int) string {
 			b.WriteString("\n")
 		case secretFieldFields:
 			row(i, "fields", f.inputs[i].View())
-			b.WriteString(dim("                key=ENV pairs, comma separated; a trailing ! is not scrubbed"))
+			b.WriteString(dim("                key=ENV pairs, comma separated. Append ! to a pair to NOT scrub it"))
 			b.WriteString("\n")
+			b.WriteString(dim("                (token=GH_TOKEN scrubbed; username=PGUSER! not scrubbed)"))
+			b.WriteString("\n")
+			if parsed, problem := parseSecretFields(f.inputs[i].Value()); problem == "" {
+				for _, fld := range parsed {
+					state := "scrubbed (8+ bytes)"
+					if !fld.Scrub {
+						state = "NOT scrubbed"
+					}
+					b.WriteString(dim("                  " + fld.Key + " → " + fld.Env + ": " + state))
+					b.WriteString("\n")
+				}
+			}
 		case secretFieldName:
 			row(i, "name", f.inputs[i].View())
 			b.WriteString(dim("                [a-z0-9][a-z0-9._-]{0,63}"))
@@ -434,9 +466,9 @@ func (f *secretForm) view(width, _ int) string {
 		b.WriteString(stylePending.Render("⏳ saving…"))
 		b.WriteString("\n")
 	}
-	hint := "⏎ save · ⇥ next field · ←/→ source · esc cancel"
+	hint := "⏎ next field (saves on the last) · ctrl+s save now · ⇥ next field · ←/→ source · esc cancel"
 	if f.editing != "" {
-		hint = "⏎ save · ⇥ next field · esc cancel · the name is fixed"
+		hint = "⏎ next field (saves on the last) · ctrl+s save now · ⇥ next field · esc cancel · the name is fixed"
 	}
 	b.WriteString("\n")
 	b.WriteString(styleMeta.Render(hint))
@@ -514,8 +546,42 @@ func (v *secretValuePrompt) submit() (field string, value []byte, problem string
 	return f.GetKey(), []byte(raw), ""
 }
 
+// scrubLabel names a field's scrub state in words: the bare ! marker in the
+// list column is terse, but the prompt is where the operator decides it.
+func scrubLabel(f *rafikiv1.SecretField) string {
+	if f.GetNoScrub() {
+		return "not scrubbed"
+	}
+	return "scrubbed"
+}
+
+// toggledScrub is the definition with the selected field's scrub flag flipped.
+// The input is wiped: a half-typed value was meant for the old setting.
+func (v *secretValuePrompt) toggledScrub() (*rafikiv1.SecretDefinition, string) {
+	f := v.selectedField()
+	if f == nil {
+		return nil, "this definition lists no fields"
+	}
+	v.input.SetValue("")
+	def := proto.Clone(v.def).(*rafikiv1.SecretDefinition)
+	def.Fields[v.field].NoScrub = !f.GetNoScrub()
+	return def, ""
+}
+
+// syncEcho shows the typed text for a field declared not secret (a username)
+// and masks it for every other: the operator is checking a spelling, not
+// hiding a credential.
+func (v *secretValuePrompt) syncEcho() {
+	if f := v.selectedField(); f != nil && f.GetNoScrub() {
+		v.input.EchoMode = textinput.EchoNormal
+		return
+	}
+	v.input.EchoMode = textinput.EchoPassword
+}
+
 func (v *secretValuePrompt) view(width, _ int) string {
-	v.input.SetWidth(max(20, width-2))
+	v.syncEcho()
+	v.input.SetWidth(max(12, width-62))
 	var b strings.Builder
 	b.WriteString(styleFocusBadge.Render(clip("Set value for "+v.def.GetName(), width)))
 	b.WriteString("\n\n")
@@ -532,15 +598,17 @@ func (v *secretValuePrompt) view(width, _ int) string {
 		if slices.Contains(v.def.GetHasValue(), f.GetKey()) {
 			state = "set"
 		}
-		b.WriteString(clip(sanitizeControlChars(marker+padTo(key, 40)+dim(state)), width))
+		line := marker + padTo(key, 30) + padTo(dim(state), 9) + padTo(dim(scrubLabel(f)), 14)
+		if i == v.field {
+			line += v.input.View()
+		}
+		b.WriteString(clip(sanitizeControlChars(line), width))
 		b.WriteString("\n")
 	}
 	if len(v.def.GetFields()) == 0 {
 		b.WriteString(dim("  this definition lists no fields"))
 		b.WriteString("\n")
 	}
-	b.WriteString("\n")
-	b.WriteString("  " + v.input.View())
 	b.WriteString("\n")
 	if v.err != "" {
 		b.WriteString(styleError.Render("✗ " + v.err))
@@ -550,7 +618,9 @@ func (v *secretValuePrompt) view(width, _ int) string {
 		b.WriteString(stylePending.Render("⏳ saving…"))
 		b.WriteString("\n")
 	}
-	b.WriteString(styleMeta.Render("↑/↓ field · ⏎ write · esc cancel"))
+	b.WriteString(styleMeta.Render("↑/↓ field · ⏎ write this field · ctrl+t toggle scrub · esc cancel"))
+	b.WriteString("\n")
+	b.WriteString(dim("scrubbed values are redacted from output and need 8+ bytes; turn it off for usernames and other non-secrets"))
 	return clipBody(width, b.String())
 }
 
@@ -640,8 +710,15 @@ func (c *Cockpit) handleSecretFormKey(msg tea.KeyPressMsg) tea.Cmd {
 			f.syncFocus()
 			return nil
 		}
-	case "enter":
+	case "enter", "ctrl+s":
 		if f.busy {
+			return nil
+		}
+		// Enter walks the rows and saves on the last one; ctrl+s saves from
+		// any row. A save on the first Enter would submit a form the operator
+		// has barely started.
+		if msg.String() == "enter" && !f.onLastRow() {
+			f.moveFocus(+1)
 			return nil
 		}
 		def, problem := f.params()
@@ -678,6 +755,18 @@ func (c *Cockpit) handleSecretValueKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "down", "tab":
 		v.moveField(+1)
 		return nil
+	case "ctrl+t":
+		if v.busy {
+			return nil
+		}
+		def, problem := v.toggledScrub()
+		if problem != "" {
+			v.err = problem
+			return nil
+		}
+		v.busy, v.err = true, ""
+		c.secrets.busy = true
+		return c.putSecretDefinitionKeepingPromptCmd(v, def)
 	case "enter":
 		if v.busy {
 			return nil
@@ -746,8 +835,10 @@ type secretDefsMsg struct {
 type secretMutationMsg struct {
 	origin *secretForm
 	value  *secretValuePrompt
-	notice string
-	err    error
+	// keepPrompt leaves the value prompt open on success (a scrub toggle).
+	keepPrompt bool
+	notice     string
+	err        error
 }
 
 func (c *Cockpit) fetchSecretDefsCmd() tea.Cmd {
@@ -770,6 +861,18 @@ func (c *Cockpit) putSecretDefinitionCmd(origin *secretForm, def *rafikiv1.Secre
 		_, err := c.client.PutSecretDefinition(ctx,
 			connect.NewRequest(&rafikiv1.PutSecretDefinitionRequest{Definition: def}))
 		return secretMutationMsg{origin: origin, notice: "saved " + def.GetName(), err: err}
+	}
+}
+
+// putSecretDefinitionKeepingPromptCmd saves a definition from the value prompt
+// (a scrub toggle) without closing the prompt, so the next field can be set.
+func (c *Cockpit) putSecretDefinitionKeepingPromptCmd(origin *secretValuePrompt, def *rafikiv1.SecretDefinition) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), secretDefTimeout)
+		defer cancel()
+		_, err := c.client.PutSecretDefinition(ctx,
+			connect.NewRequest(&rafikiv1.PutSecretDefinitionRequest{Definition: def}))
+		return secretMutationMsg{value: origin, keepPrompt: true, notice: "saved " + def.GetName(), err: err}
 	}
 }
 
@@ -844,7 +947,11 @@ func (c *Cockpit) applySecretMutation(m secretMutationMsg) tea.Cmd {
 	case m.origin != nil && p.form == m.origin:
 		p.form = nil
 	case m.value != nil && p.value == m.value:
-		p.value = nil
+		if m.keepPrompt {
+			m.value.busy = false
+		} else {
+			p.value = nil
+		}
 	}
 	p.notice = m.notice
 	p.busy = true
