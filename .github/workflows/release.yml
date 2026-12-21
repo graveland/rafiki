@@ -42,7 +42,13 @@ jobs:
           version: 10
 
       - name: Install protoc
-        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+        # apt-get update exits non-zero when any one source fails, and the
+        # runner image's extra sources (Microsoft's) can answer 403. The Ubuntu
+        # lists protobuf-compiler comes from are still refreshed, and the
+        # install below fails loudly if they were not.
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y protobuf-compiler
 
       - uses: goreleaser/goreleaser-action@v7
         with:
