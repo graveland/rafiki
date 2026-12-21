@@ -119,7 +119,10 @@ func TestConversationCostUnchangedForAnthropic(t *testing.T) {
 
 	sender := &scriptedSender{scripts: []func(*msg.Request) (*msg.Response, error){
 		func(*msg.Request) (*msg.Response, error) {
-			return cannedMessage(usageJSON("claude-sonnet-5")), nil
+			r := cannedMessage(usageJSON("claude-sonnet-5"))
+			r.Usage.CacheWrite = msg.Ptr(int64(500))
+			r.Usage.CacheWrite1h = msg.Ptr(int64(300))
+			return r, nil
 		},
 	}}
 	c, err := NewClient(
@@ -137,7 +140,7 @@ func TestConversationCostUnchangedForAnthropic(t *testing.T) {
 	}
 
 	got := c.ConversationCost(ctx, conv.ID)
-	want := 100*0.001 + 50*0.002 // anthropic/claude-sonnet-5, NOT openai/claude-sonnet-5 (2.0)
+	want := 100*0.001 + 50*0.002 + 300*(2*0.001) // fixture leaves the 5m rate unset
 	ck.LessOrEqual(1e-9, math.Abs(got-want), "ConversationCost = %v, want %v (the raw id's own price)", got, want)
 }
 

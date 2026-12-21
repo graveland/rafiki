@@ -148,8 +148,13 @@ func TestCompleteCapturedTurnWritesTheWholeCallInOneTransaction(t *testing.T) {
 	turnID, createdAt := insertCompletionTurn(t, s, convID, "m", prefix)
 
 	tr.reset()
-	c.NoError(s.CompleteCapturedTurn(ctx, completion(t, turnID, createdAt, convID, session, "",
-		"msg_reply", req, prefix, canonicalReply("msg_reply", "ok"))), "CompleteCapturedTurn")
+	call := completion(t, turnID, createdAt, convID, session, "", "msg_reply", req, prefix, canonicalReply("msg_reply", "ok"))
+	call.CacheCreation1hTokens = 1
+	c.NoError(s.CompleteCapturedTurn(ctx, call), "CompleteCapturedTurn")
+	usage, err := s.ConversationTokens(ctx, convID)
+	c.NoError(err)
+	c.Len(usage, 1)
+	c.Eq(int64(1), usage[0].CacheCreation1hTokens)
 	c.Eq(1, tr.countOf("commit"), "the whole call commits exactly once")
 
 	row := readCompletedTurn(t, ctx, pool, turnID)

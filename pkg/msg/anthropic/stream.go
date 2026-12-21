@@ -66,11 +66,14 @@ func DecodeResponse(body []byte) (*msg.Response, error) {
 
 // decodeUsage reads the token counts a body reports, keyed by presence.
 func decodeUsage(raw map[string]json.RawMessage) msg.Usage {
+	var creation map[string]json.RawMessage
+	_ = json.Unmarshal(raw["cache_creation"], &creation)
 	return msg.Usage{
-		Input:      countOf(raw, "input_tokens"),
-		Output:     countOf(raw, "output_tokens"),
-		CacheRead:  countOf(raw, "cache_read_input_tokens"),
-		CacheWrite: countOf(raw, "cache_creation_input_tokens"),
+		CacheWrite1h: countOf(creation, "ephemeral_1h_input_tokens"),
+		Input:        countOf(raw, "input_tokens"),
+		Output:       countOf(raw, "output_tokens"),
+		CacheRead:    countOf(raw, "cache_read_input_tokens"),
+		CacheWrite:   countOf(raw, "cache_creation_input_tokens"),
 	}
 }
 

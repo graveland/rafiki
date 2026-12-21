@@ -56,10 +56,10 @@ const refMatch = `(c.id = ANY($1::uuid[])
 // tokens up before any price is applied. Tokens are the durable fact; dollars
 // are a derived view of them (PriceUsage).
 type ConversationUsage struct {
-	ConversationID                 string
-	ExternalRef                    string
-	Model                          string
-	In, Out, CacheRead, CacheWrite int64
+	ConversationID                               string
+	ExternalRef                                  string
+	Model                                        string
+	In, Out, CacheRead, CacheWrite, CacheWrite1h int64
 }
 
 // UsageByConversation returns the selected conversations' token sums per
@@ -107,7 +107,7 @@ func (i *Insights) UsageByConversation(ctx context.Context, sel SubtreeSelector)
 	for rows.Next() {
 		var r ConversationUsage
 		if err := rows.Scan(&r.ConversationID, &r.ExternalRef, &r.Model,
-			&r.In, &r.Out, &r.CacheRead, &r.CacheWrite); err != nil {
+			&r.In, &r.Out, &r.CacheRead, &r.CacheWrite, &r.CacheWrite1h); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("usage by conversation: scan: %w", err)
 		}
@@ -139,7 +139,7 @@ func PriceUsage(rows []ConversationUsage, price Pricer) (total float64, unpriced
 	for _, r := range rows {
 		if price != nil {
 			if p, ok := price(r.Model); ok {
-				total += p.CostOf(r.In, r.Out, r.CacheRead, r.CacheWrite).Total
+				total += p.CostOfCacheTTL(r.In, r.Out, r.CacheRead, r.CacheWrite, r.CacheWrite1h).Total
 				continue
 			}
 		}
@@ -192,12 +192,13 @@ func (i *Insights) SubtreeCostDetailed(ctx context.Context, sel SubtreeSelector)
 			perModel[n].Out += u.Out
 			perModel[n].CacheRead += u.CacheRead
 			perModel[n].CacheWrite += u.CacheWrite
+			perModel[n].CacheWrite1h += u.CacheWrite1h
 			continue
 		}
 		index[u.Model] = len(perModel)
 		perModel = append(perModel, ConversationUsage{
 			Model: u.Model, In: u.In, Out: u.Out,
-			CacheRead: u.CacheRead, CacheWrite: u.CacheWrite,
+			CacheRead: u.CacheRead, CacheWrite: u.CacheWrite, CacheWrite1h: u.CacheWrite1h,
 		})
 	}
 

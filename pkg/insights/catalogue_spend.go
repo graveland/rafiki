@@ -57,7 +57,7 @@ SELECT to_char(date_trunc('day', t.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD')
        coalesce(t.served_provider, '') AS provider,
        count(*) AS turns,
        coalesce(sum(t.input_tokens),0), coalesce(sum(t.output_tokens),0),
-       coalesce(sum(t.cache_read_tokens),0), coalesce(sum(t.cache_creation_tokens),0)
+       coalesce(sum(t.cache_read_tokens),0), coalesce(sum(t.cache_creation_tokens),0), coalesce(sum(t.cache_creation_1h_tokens),0)
 FROM conversations.conversation_turn t
 JOIN conversations.conversation c ON c.id = t.conversation_id
 WHERE ` + strings.Join(conds, " AND ") + `
@@ -70,14 +70,14 @@ ORDER BY 1, 2, 3`
 	}
 
 	type spendRow struct {
-		day, model, provider               string
-		turns, in, out, cacheRead, cacheCr int64
+		day, model, provider                          string
+		turns, in, out, cacheRead, cacheCr, cacheCr1h int64
 	}
 	var scanned []spendRow
 	for rows.Next() {
 		var r spendRow
 		if err := rows.Scan(&r.day, &r.model, &r.provider, &r.turns,
-			&r.in, &r.out, &r.cacheRead, &r.cacheCr); err != nil {
+			&r.in, &r.out, &r.cacheRead, &r.cacheCr, &r.cacheCr1h); err != nil {
 			rows.Close()
 			return QueryResult{}, fmt.Errorf("query spend: scan: %w", err)
 		}
@@ -99,6 +99,7 @@ ORDER BY 1, 2, 3`
 		{Name: "cache_creation_tokens", Kind: ColInt},
 		{Name: "cost_usd", Kind: ColFloat, Format: "usd"},
 		{Name: "priced", Kind: ColInt},
+		{Name: "cache_creation_1h_tokens", Kind: ColInt},
 	}}
 	// Price only after the DB cursor is released, so a pricer that consults the
 	// model catalog can't contend with an open rows cursor on the pool.
@@ -107,7 +108,7 @@ ORDER BY 1, 2, 3`
 		var priced int64
 		if pricer != nil {
 			if p, ok := pricer(r.model); ok {
-				cost = p.CostOf(r.in, r.out, r.cacheRead, r.cacheCr).Total
+				cost = p.CostOfCacheTTL(r.in, r.out, r.cacheRead, r.cacheCr, r.cacheCr1h).Total
 				priced = 1
 			}
 		}
@@ -115,7 +116,7 @@ ORDER BY 1, 2, 3`
 			StringEntry(r.day), StringEntry(r.model), StringEntry(r.provider),
 			IntEntry(r.turns), IntEntry(r.in), IntEntry(r.out),
 			IntEntry(r.cacheRead), IntEntry(r.cacheCr),
-			FloatEntry(cost), IntEntry(priced),
+			FloatEntry(cost), IntEntry(priced), IntEntry(r.cacheCr1h),
 		})
 	}
 	return result, nil

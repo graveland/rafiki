@@ -500,17 +500,24 @@ type TurnResult struct {
 	CreatedAt time.Time
 	// ConversationID scopes the write and its cache invalidation. Empty
 	// keys the write by turn alone and invalidates all cached usage.
-	ConversationID      string
-	Model               string // served model from the response; empty keeps the intent model
-	Response            []byte
-	StopReason          string
-	Upstream            string
-	ServedProvider      string // OpenRouter provider that served the response; empty = not reported (stored NULL)
-	InputTokens         int64
-	OutputTokens        int64
-	CacheReadTokens     int64
-	CacheCreationTokens int64
-	LatencyMS           int
+	ConversationID        string
+	Model                 string // served model from the response; empty keeps the intent model
+	Response              []byte
+	StopReason            string
+	Upstream              string
+	ServedProvider        string // OpenRouter provider that served the response; empty = not reported (stored NULL)
+	InputTokens           int64
+	OutputTokens          int64
+	CacheReadTokens       int64
+	CacheCreationTokens   int64
+	CacheCreation1hTokens int64
+	LatencyMS             int
+}
+
+// Cap the provider-reported subset per turn, before it reaches any rollup.
+// Otherwise an invalid count could reclassify another turn's writes.
+func (r TurnResult) oneHourCacheWrites() int64 {
+	return min(max(0, r.CacheCreation1hTokens), max(0, r.CacheCreationTokens))
 }
 
 func (s *CaptureStore) CompleteTurn(ctx context.Context, r TurnResult) error {
@@ -522,12 +529,12 @@ func (s *CaptureStore) CompleteTurn(ctx context.Context, r TurnResult) error {
 			`UPDATE conversations.conversation_turn
 			    SET status='complete', response=$3, stop_reason=$4, upstream=$5,
 			        input_tokens=$6, output_tokens=$7, cache_read_tokens=$8, cache_creation_tokens=$9, latency_ms=$10,
-			        model=COALESCE(NULLIF($11,''), model), served_provider=$12
+			        model=COALESCE(NULLIF($11,''), model), served_provider=$12, cache_creation_1h_tokens=$14
 			  WHERE id=$1::uuid AND created_at=$2
 			    AND ($13::uuid IS NULL OR conversation_id=$13::uuid)`,
 			r.TurnID, r.CreatedAt, nullifyBytes(conv.StorableJSON(r.Response)), nullify(r.StopReason), nullify(r.Upstream),
 			r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreationTokens, r.LatencyMS, r.Model,
-			nullify(r.ServedProvider), nullUUID(r.ConversationID))
+			nullify(r.ServedProvider), nullUUID(r.ConversationID), r.oneHourCacheWrites())
 		if err != nil {
 			return err
 		}
@@ -1521,11 +1528,12 @@ func isPgTransient(err error) bool {
 
 // ModelTokens is one model's token totals within a conversation.
 type ModelTokens struct {
-	Model               string
-	InputTokens         int64
-	OutputTokens        int64
-	CacheReadTokens     int64
-	CacheCreationTokens int64
+	Model                 string
+	InputTokens           int64
+	OutputTokens          int64
+	CacheReadTokens       int64
+	CacheCreationTokens   int64
+	CacheCreation1hTokens int64
 }
 
 // ConversationTokens returns per-model token totals across a conversation's
@@ -1543,7 +1551,7 @@ func (s *CaptureStore) ConversationTokens(ctx context.Context, convID string) ([
 	rows, err := s.pool.Query(ctx,
 		`SELECT COALESCE(model,''),
 		        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
-		        COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0)
+		        COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cache_creation_tokens),0), COALESCE(SUM(cache_creation_1h_tokens),0)
 		   FROM conversations.conversation_turn
 		  WHERE conversation_id = $1::uuid AND status = 'complete'
 		  GROUP BY model`, convID)
@@ -1554,7 +1562,7 @@ func (s *CaptureStore) ConversationTokens(ctx context.Context, convID string) ([
 	var out []ModelTokens
 	for rows.Next() {
 		var m ModelTokens
-		if err := rows.Scan(&m.Model, &m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheCreationTokens); err != nil {
+		if err := rows.Scan(&m.Model, &m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheCreationTokens, &m.CacheCreation1hTokens); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

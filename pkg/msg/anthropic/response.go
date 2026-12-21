@@ -29,7 +29,7 @@ func ResponseJSON(r *msg.Response) ([]byte, error) {
 		"id":          r.ID,
 		"model":       r.Model,
 		"stop_reason": r.StopReasonWire(),
-		"usage":       usageBody(r.Usage),
+		"usage":       UsageBody(r.Usage),
 		"content":     json.RawMessage(content),
 	}
 	if r.Provider != "" {
@@ -42,12 +42,12 @@ func ResponseJSON(r *msg.Response) ([]byte, error) {
 	return out, nil
 }
 
-// usageBody renders the counts a native usage reports. A count the provider did
+// UsageBody renders the counts a native usage reports. A count the provider did
 // not report is omitted: an absent count and a reported zero are different
 // facts, and only the provider knows which it sent. Reasoning is the endpoint's
 // own reasoning-token count, reported by the Responses dialect; it is stored
 // under the same presence rule as the cache counts.
-func usageBody(u msg.Usage) map[string]any {
+func UsageBody(u msg.Usage) map[string]any {
 	body := map[string]any{}
 	if u.Input != nil {
 		body["input_tokens"] = *u.Input
@@ -60,6 +60,9 @@ func usageBody(u msg.Usage) map[string]any {
 	}
 	if u.CacheWrite != nil {
 		body["cache_creation_input_tokens"] = *u.CacheWrite
+	}
+	if u.CacheWrite1h != nil {
+		body["cache_creation"] = map[string]int64{"ephemeral_1h_input_tokens": *u.CacheWrite1h, "ephemeral_5m_input_tokens": max(0, msg.Val(u.CacheWrite)-*u.CacheWrite1h)}
 	}
 	if u.Reasoning != nil {
 		body["reasoning_tokens"] = *u.Reasoning

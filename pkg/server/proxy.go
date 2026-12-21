@@ -258,7 +258,7 @@ func (p *MessagesProxy) costFields(r *http.Request, convID, model string, usage 
 	if !ok {
 		return nil
 	}
-	turn := price.CostOf(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheCreationTokens).Total
+	turn := price.CostOfCacheTTL(usage.InputTokens, usage.OutputTokens, usage.CacheReadTokens, usage.CacheCreationTokens, usage.CacheCreation1hTokens).Total
 	fields := []any{"cost_turn", fmt.Sprintf("%.6f", turn)}
 	if p.store == nil || convID == "" {
 		return fields
@@ -281,7 +281,7 @@ func (p *MessagesProxy) costFields(r *http.Request, convID, model string, usage 
 		if !ok {
 			continue
 		}
-		total += mp.CostOf(m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheCreationTokens).Total
+		total += mp.CostOfCacheTTL(m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheCreationTokens, m.CacheCreation1hTokens).Total
 	}
 	return append(fields, "cost_total", fmt.Sprintf("%.2f", total))
 }
@@ -1598,7 +1598,7 @@ func (p *MessagesProxy) streamAndCapture(w http.ResponseWriter, r *http.Request,
 		TurnID: cr.turnID, CreatedAt: cr.createdAt, ConversationID: cr.convID, Model: usage.Model,
 		Response: nil, StopReason: stop, Upstream: upstream,
 		InputTokens: usage.InputTokens, OutputTokens: usage.OutputTokens,
-		CacheReadTokens: usage.CacheReadTokens, CacheCreationTokens: usage.CacheCreationTokens,
+		CacheReadTokens: usage.CacheReadTokens, CacheCreationTokens: usage.CacheCreationTokens, CacheCreation1hTokens: usage.CacheCreation1hTokens,
 		LatencyMS: int(elapsed.Milliseconds()),
 	}
 	if cr.replacement && cr.threadID == "" {

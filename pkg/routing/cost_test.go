@@ -114,3 +114,13 @@ func TestCostNilIsZero(t *testing.T) {
 	})
 	c.Eq(fromCounts, fromUsage, "CostOf and Cost disagree for the same counts")
 }
+
+func TestCacheWriteTTLPrice(t *testing.T) {
+	c := assert.NewCollecting(t)
+	p := ModelPricing{PromptUSD: 4, CacheWriteUSD: 5, CacheWrite1hUSD: 8}
+	c.Eq(21.0, p.Cost(msg.Usage{CacheWrite: msg.Ptr(int64(3)), CacheWrite1h: msg.Ptr(int64(2))}).Total)
+	c.Eq(15.0, p.CostOf(0, 0, 0, 3).Total, "legacy writes retain the old rate")
+	c.Eq(24.0, p.CostOfCacheTTL(0, 0, 0, 3, 99).Total, "1h is bounded by total")
+	p.CacheWrite1hUSD = 0
+	c.Eq(21.0, p.CostOfCacheTTL(0, 0, 0, 3, 2).Total, "fallback 1h rate")
+}

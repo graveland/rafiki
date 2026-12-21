@@ -691,10 +691,11 @@ func priceFromEntry(m orModel) (pricing.ModelPrice, bool) {
 		return pricing.ModelPrice{}, false
 	}
 	return pricing.ModelPrice{
-		PromptUSD:     prompt,
-		CompletionUSD: completion,
-		CacheReadUSD:  optionalPrice(m.Pricing.InputCacheRead),
-		CacheWriteUSD: optionalPrice(m.Pricing.InputCacheWrite),
+		PromptUSD:       prompt,
+		CompletionUSD:   completion,
+		CacheReadUSD:    optionalPrice(m.Pricing.InputCacheRead),
+		CacheWriteUSD:   optionalPrice(m.Pricing.InputCacheWrite),
+		CacheWrite1hUSD: optionalPrice(m.Pricing.InputCacheWrite1h),
 	}, true
 }
 

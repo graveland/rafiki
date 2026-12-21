@@ -261,3 +261,33 @@ func TestQuerySpendNullModelIsARow(t *testing.T) {
 	c.Eq("", spendCellString(t, got.Rows[0][1]), "model")
 	c.Eq(int64(40), spendCellInt(t, got.Rows[0][4]), "input")
 }
+
+func TestCacheWriteTTLSpendAndSubtree(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := t.Context()
+	pool := newTestPool(t)
+	convID := insertConversation(t, pool, "client", "ttl-spend")
+	otherID := insertConversation(t, pool, "client", "ttl-spend")
+	for _, id := range []string{convID, otherID} {
+		insertTurn(t, pool, id, seedTurn{model: "ttl-m", cacheCreate: 300})
+	}
+	_, err := pool.Exec(ctx, `UPDATE conversations.conversation_turn SET cache_creation_1h_tokens=200 WHERE conversation_id=$1`, convID)
+	c.Require().NoError(err)
+	src := New(pool).WithPricer(func(string) (routing.ModelPricing, bool) {
+		return routing.ModelPricing{PromptUSD: 4, CacheWriteUSD: 5, CacheWrite1hUSD: 8}, true
+	})
+	got, err := src.Query(ctx, ScopeAll(), "spend", StatsFilter{})
+	c.Require().NoError(err)
+	c.Require().Len(got.Rows, 1)
+	c.Eq(int64(600), spendCellInt(t, got.Rows[0][7]))
+	c.Eq(int64(200), spendCellInt(t, got.Rows[0][10]))
+	c.Eq(3600.0, spendCellFloat(t, got.Rows[0][8]))
+	total, _, err := src.SubtreeCostDetailed(ctx, SubtreeSelector{ConversationIDs: []string{convID, otherID}})
+	c.Require().NoError(err)
+	c.Eq(3600.0, total)
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.model_pricing(model_id,prompt_usd,completion_usd,cache_write_usd,cache_write_1h_usd,fetched_at) VALUES ('ttl-m',4,0,5,8,now())`)
+	c.Require().NoError(err)
+	var sqlCost float64
+	c.Require().NoError(pool.QueryRow(ctx, `SELECT sum(cache_write_usd) FROM conversations.v_turn WHERE model='ttl-m'`).Scan(&sqlCost))
+	c.Eq(3600.0, sqlCost)
+}

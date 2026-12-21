@@ -70,28 +70,29 @@ func SyncModelPricing(ctx context.Context, pool *pgxpool.Pool, src PriceSource) 
 		// Every price is a pointer so an unresolved or unpriced model writes
 		// NULL rather than a zero that would read as free.
 		var orID *string
-		var prompt, completion, cacheRead, cacheWrite *float64
+		var prompt, completion, cacheRead, cacheWrite, cacheWrite1h *float64
 		if info, ok := src.Lookup(key); ok {
 			orID = &info.ORID
 			if info.Priced {
 				prompt, completion = &info.Price.PromptUSD, &info.Price.CompletionUSD
-				cacheRead, cacheWrite = info.Price.CacheReadUSD, info.Price.CacheWriteUSD
+				cacheRead, cacheWrite, cacheWrite1h = info.Price.CacheReadUSD, info.Price.CacheWriteUSD, info.Price.CacheWrite1hUSD
 			}
 		}
 
 		batch.Queue(`
 			INSERT INTO conversations.model_pricing
 				(model_id, or_id, prompt_usd, completion_usd, cache_read_usd,
-				 cache_write_usd, fetched_at)
-			VALUES ($1, $2, $3, $4, $5, $6, now())
+				 cache_write_usd, cache_write_1h_usd, fetched_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, now())
 			ON CONFLICT (model_id) DO UPDATE SET
 				or_id           = EXCLUDED.or_id,
 				prompt_usd      = EXCLUDED.prompt_usd,
 				completion_usd  = EXCLUDED.completion_usd,
 				cache_read_usd  = EXCLUDED.cache_read_usd,
 				cache_write_usd = EXCLUDED.cache_write_usd,
+ cache_write_1h_usd = EXCLUDED.cache_write_1h_usd,
 				fetched_at      = now()`,
-			key, orID, prompt, completion, cacheRead, cacheWrite)
+			key, orID, prompt, completion, cacheRead, cacheWrite, cacheWrite1h)
 	}
 
 	if batch.Len() == 0 {

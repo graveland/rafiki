@@ -15,10 +15,11 @@ package pricing
 // There is deliberately no 1h cache-write price: conversation_turn records no
 // cache TTL, so nothing downstream can tell a 1h write from a 5m one.
 type ModelPrice struct {
-	PromptUSD     float64
-	CompletionUSD float64
-	CacheReadUSD  *float64 // nil = the source does not price cache reads
-	CacheWriteUSD *float64 // nil = the source does not price cache writes
+	PromptUSD       float64
+	CompletionUSD   float64
+	CacheReadUSD    *float64 // nil = the source does not price cache reads
+	CacheWrite1hUSD *float64 // nil = use the Anthropic input multiplier for known 1h writes
+	CacheWriteUSD   *float64 // nil = the source does not price cache writes
 }
 
 // ModelInfo is everything price syncing needs about one model, resolved in a

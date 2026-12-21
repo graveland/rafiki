@@ -375,7 +375,7 @@ func (c *Client) ConversationCost(ctx context.Context, convID string) float64 {
 		if !ok {
 			continue
 		}
-		total += mp.CostOf(m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheCreationTokens).Total
+		total += mp.CostOfCacheTTL(m.InputTokens, m.OutputTokens, m.CacheReadTokens, m.CacheCreationTokens, m.CacheCreation1hTokens).Total
 	}
 	return total
 }
@@ -1665,12 +1665,13 @@ func (c *Client) completeTurn(ctx context.Context, ref turnRef, resp *msg.Respon
 		// OpenRouter's non-standard top-level "provider" field names the actual
 		// backend that served the turn ("Together", "Parasail", …); "" for a
 		// native Anthropic response, which has no such field.
-		ServedProvider:      resp.Provider,
-		InputTokens:         msg.Val(resp.Usage.Input),
-		OutputTokens:        msg.Val(resp.Usage.Output),
-		CacheReadTokens:     msg.Val(resp.Usage.CacheRead),
-		CacheCreationTokens: msg.Val(resp.Usage.CacheWrite),
-		LatencyMS:           latencyMS,
+		ServedProvider:        resp.Provider,
+		InputTokens:           msg.Val(resp.Usage.Input),
+		OutputTokens:          msg.Val(resp.Usage.Output),
+		CacheReadTokens:       msg.Val(resp.Usage.CacheRead),
+		CacheCreationTokens:   msg.Val(resp.Usage.CacheWrite),
+		CacheCreation1hTokens: msg.Val(resp.Usage.CacheWrite1h),
+		LatencyMS:             latencyMS,
 	}); cErr != nil {
 		c.logger.Warn("capture: complete-turn write failed", "error", cErr)
 	}

@@ -175,7 +175,8 @@ LEFT JOIN LATERAL (
     SELECT coalesce(sum(
         coalesce(tt.input_tokens, 0)  * coalesce(p.prompt_usd, 0) +
         coalesce(tt.output_tokens, 0) * coalesce(p.completion_usd, 0) +
-        coalesce(tt.cache_read_tokens, 0) * coalesce(p.cache_read_usd, 0)
+        coalesce(tt.cache_read_tokens, 0) * coalesce(p.cache_read_usd, 0) +
+        conversations.cache_write_cost(tt.cache_creation_tokens, tt.cache_creation_1h_tokens, p.cache_write_usd, p.cache_write_1h_usd, p.prompt_usd)
     ), 0) AS cost_usd
     FROM conversations.conversation_turn tt
     LEFT JOIN conversations.model_pricing p ON p.model_id = tt.model

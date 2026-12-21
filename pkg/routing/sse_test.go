@@ -19,7 +19,7 @@ func TestParseCapturedResponseSSE(t *testing.T) {
 	// Minimal Anthropic SSE: message_start carries input/cache usage; message_delta
 	// carries stop_reason + cumulative output_tokens; message_stop ends it.
 	sse := "event: message_start\n" +
-		`data: {"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":1}}}` + "\n\n" +
+		`data: {"type":"message_start","message":{"type":"message","role":"assistant","content":[],"model":"claude-sonnet-5","usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":6},"output_tokens":1}}}` + "\n\n" +
 		"event: content_block_start\n" +
 		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n\n" +
 		"event: content_block_delta\n" +
@@ -35,6 +35,11 @@ func TestParseCapturedResponseSSE(t *testing.T) {
 	c.Eq("end_turn", stop, "stop_reason")
 	c.False(u.InputTokens != 100 || u.OutputTokens != 25 || u.CacheReadTokens != 40 || u.CacheCreationTokens != 10, "usage = %+v", u)
 	c.Eq("claude-sonnet-5", u.Model, "served model")
+	c.Eq(int64(6), u.CacheCreation1hTokens)
+	_, roundTrip, _, _, err := ParseCapturedResponse("application/json", canonical)
+	c.Require().NoError(err)
+	c.Eq(int64(6), roundTrip.CacheCreation1hTokens)
+	c.Eq(int64(10), roundTrip.CacheCreationTokens)
 	// The stream is reassembled into a canonical JSON Message (never raw SSE), so
 	// it stores cleanly into the JSONB response column.
 	c.True(json.Valid(canonical), "canonical response is not valid JSON: %s", canonical)

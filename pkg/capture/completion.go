@@ -184,7 +184,7 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 			n, err := x.Exec(ctx, `UPDATE conversations.conversation_turn SET
         status='complete', error=NULL, response=$3, stop_reason=$4, upstream=$5,
         input_tokens=$6, output_tokens=$7, cache_read_tokens=$8, cache_creation_tokens=$9, latency_ms=$10,
-        model=COALESCE(NULLIF($11,''), model), served_provider=$12,
+        model=COALESCE(NULLIF($11,''), model), served_provider=$12, cache_creation_1h_tokens=$22,
         response_message_id=NULLIF($13,''), thread_id=$14::uuid,
         request_head_id=$15::uuid, response_ordinal=$16,
         prefix_content=CASE WHEN $17 THEN $18::jsonb ELSE prefix_content END, cache_breakpoints=$19
@@ -193,7 +193,7 @@ func (s *CaptureStore) CompleteCapturedTurn(ctx context.Context, c TurnCompletio
 				c.TurnID, c.CreatedAt, nullifyBytes(conv.StorableJSON(c.Response)), nullify(c.StopReason), nullify(c.Upstream),
 				c.InputTokens, c.OutputTokens, c.CacheReadTokens, c.CacheCreationTokens, c.LatencyMS, c.Model,
 				nullify(c.ServedProvider), chainKey, nullUUID(threadID), head, respOrd, storePrefix,
-				stored, bps, c.ConversationID, nullify(c.PrefixKey))
+				stored, bps, c.ConversationID, nullify(c.PrefixKey), c.oneHourCacheWrites())
 			if err != nil {
 				return err
 			}
@@ -307,12 +307,12 @@ func (s *CaptureStore) FailCompletedTurn(ctx context.Context, r TurnResult, errM
 		tag, err := s.pool.Exec(ctx, `UPDATE conversations.conversation_turn SET
         status='error', error=$3, stop_reason=$4, upstream=$5,
         input_tokens=$6, output_tokens=$7, cache_read_tokens=$8, cache_creation_tokens=$9, latency_ms=$10,
-        model=COALESCE(NULLIF($11,''), model), served_provider=$12
+        model=COALESCE(NULLIF($11,''), model), served_provider=$12, cache_creation_1h_tokens=$14
     WHERE id=$1::uuid AND created_at=$2 AND status <> 'complete'
       AND ($13::uuid IS NULL OR conversation_id=$13::uuid)`,
 			r.TurnID, r.CreatedAt, errMsg, nullify(r.StopReason), nullify(r.Upstream),
 			r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreationTokens, r.LatencyMS, r.Model,
-			nullify(r.ServedProvider), nullUUID(r.ConversationID))
+			nullify(r.ServedProvider), nullUUID(r.ConversationID), r.oneHourCacheWrites())
 		if err != nil {
 			return err
 		}

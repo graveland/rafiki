@@ -112,11 +112,12 @@ func ParseStopReason(s string) StopReason {
 // Input is the UNCACHED input tokens. CacheRead and CacheWrite are the cached
 // portions reported alongside it, not part of it.
 type Usage struct {
-	Input      *int64 // UNCACHED input tokens
-	Output     *int64
-	CacheRead  *int64
-	CacheWrite *int64
-	Reasoning  *int64
+	Input        *int64 // UNCACHED input tokens
+	Output       *int64
+	CacheRead    *int64
+	CacheWrite   *int64
+	CacheWrite1h *int64 // subset of CacheWrite, nil when unreported
+	Reasoning    *int64
 }
 
 // Val returns the count p points at, or 0 when it is nil.

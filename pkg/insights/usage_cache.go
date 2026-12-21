@@ -209,7 +209,7 @@ func (i *Insights) cachedUsage(ctx context.Context, sel SubtreeSelector) (_ []Co
 		}
 		for rows.Next() {
 			var v ConversationUsage
-			if err := rows.Scan(&v.ConversationID, &v.Model, &v.In, &v.Out, &v.CacheRead, &v.CacheWrite); err != nil {
+			if err := rows.Scan(&v.ConversationID, &v.Model, &v.In, &v.Out, &v.CacheRead, &v.CacheWrite, &v.CacheWrite1h); err != nil {
 				rows.Close()
 				return nil, err
 			}

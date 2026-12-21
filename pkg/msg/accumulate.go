@@ -302,11 +302,12 @@ func cloneBytes(b []byte) []byte {
 
 func cloneUsage(u Usage) Usage {
 	return Usage{
-		Input:      cloneCount(u.Input),
-		Output:     cloneCount(u.Output),
-		CacheRead:  cloneCount(u.CacheRead),
-		CacheWrite: cloneCount(u.CacheWrite),
-		Reasoning:  cloneCount(u.Reasoning),
+		Input:        cloneCount(u.Input),
+		Output:       cloneCount(u.Output),
+		CacheRead:    cloneCount(u.CacheRead),
+		CacheWrite:   cloneCount(u.CacheWrite),
+		CacheWrite1h: cloneCount(u.CacheWrite1h),
+		Reasoning:    cloneCount(u.Reasoning),
 	}
 }
 
@@ -327,6 +328,7 @@ func mergeUsage(cur, d Usage) Usage {
 	cur.Output = mergeReported(cur.Output, d.Output)
 	cur.CacheRead = mergeCounted(cur.CacheRead, d.CacheRead)
 	cur.CacheWrite = mergeCounted(cur.CacheWrite, d.CacheWrite)
+	cur.CacheWrite1h = mergeCounted(cur.CacheWrite1h, d.CacheWrite1h)
 	cur.Reasoning = mergeReported(cur.Reasoning, d.Reasoning)
 	return cur
 }

@@ -196,8 +196,9 @@ previous root without discarding pin notices.
 Daemon-managed top-level fundi agents configured with a direct Anthropic model
 request one-hour cache breakpoints for the system prompt and message history.
 Parented fundi agents keep the five-minute policy. The daemon does not change
-Claude Code's caching. Rafiki's spend estimates and budget checks currently
-price cache writes at the five-minute rate and can undercount one-hour writes.
+Claude Code's caching. Rafiki's spend estimates and budget checks price provider-reported one-hour
+writes separately. Older records without the breakdown keep their original
+five-minute estimate.
 
 ## `[tools]`
 

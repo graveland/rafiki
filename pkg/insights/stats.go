@@ -59,11 +59,12 @@ type OwnerCount struct {
 }
 
 type TokenStats struct {
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CacheHitRatio       float64 `json:"cache_hit_ratio"` // cache_read / (input + cache_read)
+	InputTokens           int64   `json:"input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
+	CacheCreation1hTokens int64   `json:"cache_creation_1h_tokens"`
+	CacheHitRatio         float64 `json:"cache_hit_ratio"` // cache_read / (input + cache_read)
 }
 
 // CostRow is a per-model token rollup. CostUSD is best-effort, from OpenRouter
@@ -72,13 +73,14 @@ type TokenStats struct {
 // undercounted ~2x because a stored turn doesn't record the TTL). 0 means
 // unpriced (no Pricer, or the model has no resolvable price).
 type CostRow struct {
-	Model               string  `json:"model"`
-	Turns               int64   `json:"turns"`
-	InputTokens         int64   `json:"input_tokens"`
-	OutputTokens        int64   `json:"output_tokens"`
-	CacheReadTokens     int64   `json:"cache_read_tokens"`
-	CacheCreationTokens int64   `json:"cache_creation_tokens"`
-	CostUSD             float64 `json:"cost_usd"`
+	Model                 string  `json:"model"`
+	Turns                 int64   `json:"turns"`
+	InputTokens           int64   `json:"input_tokens"`
+	OutputTokens          int64   `json:"output_tokens"`
+	CacheReadTokens       int64   `json:"cache_read_tokens"`
+	CacheCreationTokens   int64   `json:"cache_creation_tokens"`
+	CacheCreation1hTokens int64   `json:"cache_creation_1h_tokens"`
+	CostUSD               float64 `json:"cost_usd"`
 }
 
 type FailureStats struct {
@@ -297,7 +299,7 @@ func (i *Insights) perOwner(ctx context.Context, sc statsScope, s *Stats) error 
 }
 
 func scanTokens(dst *TokenStats) []any {
-	return []any{&dst.InputTokens, &dst.OutputTokens, &dst.CacheReadTokens, &dst.CacheCreationTokens}
+	return []any{&dst.InputTokens, &dst.OutputTokens, &dst.CacheReadTokens, &dst.CacheCreationTokens, &dst.CacheCreation1hTokens}
 }
 
 func (t *TokenStats) finalize() {
@@ -307,7 +309,7 @@ func (t *TokenStats) finalize() {
 }
 
 const tokenSums = `coalesce(sum(input_tokens),0), coalesce(sum(output_tokens),0),
-	coalesce(sum(cache_read_tokens),0), coalesce(sum(cache_creation_tokens),0)`
+	coalesce(sum(cache_read_tokens),0), coalesce(sum(cache_creation_tokens),0), coalesce(sum(cache_creation_1h_tokens),0)`
 
 func (i *Insights) tokensByPath(ctx context.Context, sc statsScope, s *Stats) error {
 	rows, err := i.pool.Query(ctx,
@@ -343,7 +345,7 @@ func (i *Insights) cost(ctx context.Context, sc statsScope, s *Stats) error {
 	for rows.Next() {
 		var r CostRow
 		if err := rows.Scan(&r.Model, &r.Turns,
-			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheCreationTokens); err != nil {
+			&r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheCreationTokens, &r.CacheCreation1hTokens); err != nil {
 			rows.Close()
 			return fmt.Errorf("stats: scan cost: %w", err)
 		}
@@ -361,7 +363,7 @@ func (i *Insights) cost(ctx context.Context, sc statsScope, s *Stats) error {
 	for idx := range s.Cost {
 		r := &s.Cost[idx]
 		if p, ok := i.pricer(r.Model); ok {
-			r.CostUSD = p.CostOf(r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreationTokens).Total
+			r.CostUSD = p.CostOfCacheTTL(r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheCreationTokens, r.CacheCreation1hTokens).Total
 		}
 	}
 	return nil

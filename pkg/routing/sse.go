@@ -15,10 +15,11 @@ import (
 )
 
 type CapturedUsage struct {
-	InputTokens         int64
-	OutputTokens        int64
-	CacheReadTokens     int64
-	CacheCreationTokens int64
+	InputTokens           int64
+	OutputTokens          int64
+	CacheReadTokens       int64
+	CacheCreationTokens   int64
+	CacheCreation1hTokens int64
 
 	// Model is the served model reported by the response (message.model), the
 	// ground truth when the request carried an alias (~vendor/x-latest). Empty
@@ -34,6 +35,9 @@ type CapturedUsage struct {
 }
 
 type wireUsage struct {
+	CacheCreation struct {
+		OneHour int64 `json:"ephemeral_1h_input_tokens"`
+	} `json:"cache_creation"`
 	InputTokens              int64 `json:"input_tokens"`
 	OutputTokens             int64 `json:"output_tokens"`
 	CacheReadInputTokens     int64 `json:"cache_read_input_tokens"`
@@ -216,12 +220,13 @@ func parseSSE(body []byte) (string, CapturedUsage, []byte, CaptureDiagnostics, e
 		return "", CapturedUsage{}, nil, diag, err
 	}
 	u := CapturedUsage{
-		InputTokens:         msg.Val(resp.Usage.Input),
-		OutputTokens:        msg.Val(resp.Usage.Output),
-		CacheReadTokens:     msg.Val(resp.Usage.CacheRead),
-		CacheCreationTokens: msg.Val(resp.Usage.CacheWrite),
-		Model:               resp.Model,
-		Provider:            resp.Provider,
+		InputTokens:           msg.Val(resp.Usage.Input),
+		OutputTokens:          msg.Val(resp.Usage.Output),
+		CacheReadTokens:       msg.Val(resp.Usage.CacheRead),
+		CacheCreationTokens:   msg.Val(resp.Usage.CacheWrite),
+		CacheCreation1hTokens: msg.Val(resp.Usage.CacheWrite1h),
+		Model:                 resp.Model,
+		Provider:              resp.Provider,
 	}
 	return resp.StopReasonWire(), u, canonical, diag, nil
 }
@@ -244,7 +249,7 @@ func capturedResponse(r *msg.Response) ([]byte, error) {
 		"model":       r.Model,
 		"content":     json.RawMessage(content),
 		"stop_reason": r.StopReasonWire(),
-		"usage":       capturedUsageBody(r.Usage),
+		"usage":       msganthropic.UsageBody(r.Usage),
 	}
 	if r.Provider != "" {
 		body["provider"] = r.Provider
@@ -254,24 +259,6 @@ func capturedResponse(r *msg.Response) ([]byte, error) {
 		return nil, fmt.Errorf("marshal reassembled message: %w", err)
 	}
 	return out, nil
-}
-
-// capturedUsageBody renders the counts the provider actually reported.
-func capturedUsageBody(u msg.Usage) map[string]int64 {
-	body := map[string]int64{}
-	if u.Input != nil {
-		body["input_tokens"] = *u.Input
-	}
-	if u.Output != nil {
-		body["output_tokens"] = *u.Output
-	}
-	if u.CacheRead != nil {
-		body["cache_read_input_tokens"] = *u.CacheRead
-	}
-	if u.CacheWrite != nil {
-		body["cache_creation_input_tokens"] = *u.CacheWrite
-	}
-	return body
 }
 
 // repairToolInput repairs any block whose reassembled input is not valid JSON,
@@ -349,9 +336,10 @@ func malformedInput(raw json.RawMessage) json.RawMessage {
 
 func toCapturedUsage(w wireUsage) CapturedUsage {
 	return CapturedUsage{
-		InputTokens:         w.InputTokens,
-		OutputTokens:        w.OutputTokens,
-		CacheReadTokens:     w.CacheReadInputTokens,
-		CacheCreationTokens: w.CacheCreationInputTokens,
+		InputTokens:           w.InputTokens,
+		OutputTokens:          w.OutputTokens,
+		CacheReadTokens:       w.CacheReadInputTokens,
+		CacheCreationTokens:   w.CacheCreationInputTokens,
+		CacheCreation1hTokens: w.CacheCreation.OneHour,
 	}
 }
