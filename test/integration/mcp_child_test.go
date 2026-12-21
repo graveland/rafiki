@@ -59,6 +59,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/claudeargv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/paths"
 
 	"github.com/multigres/testkit/assert"
@@ -623,11 +624,11 @@ func TestMCPChildArgvFlagsSurviveDaraja(t *testing.T) {
 			c.Require().True(found, "missing opening boundary of the recall nudge")
 			_, after, found := strings.Cut(rest, schedulerStart)
 			c.Require().True(found, "missing closing boundary of the recall nudge")
-			wantBase := before + schedulerStart + after + "\n\n" + wantPrompt
+			wantBase := before + schedulerStart + after + "\n\n" + wantPrompt + "\n\n" + inject.CompactionGuidance("mcp__rafiki__compact")
 			if tc.token != "" {
 				const memoryHeading = "\n\n# Memory\n"
 				memory, ok := strings.CutPrefix(prompt, wantBase+memoryHeading)
-				c.Require().True(ok, "eligible launch must carry coordination without the recall nudge, then caller appendix, then memory")
+				c.Require().True(ok, "eligible launch must carry coordination without the recall nudge, then caller appendix and compaction guidance, then memory")
 				c.Eq(1, strings.Count(prompt, memoryHeading), "memory block count")
 				c.NotStrContains(prompt, recallStart, "the rendered memory block replaces the legacy recall nudge")
 				c.StrContains(memory, "Save durable facts with memory_put")
