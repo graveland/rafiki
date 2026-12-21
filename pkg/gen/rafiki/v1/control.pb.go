@@ -2137,9 +2137,11 @@ type ChildSummary struct {
 	// secret_set is the child's stored secret patterns.
 	SecretSet []string `protobuf:"bytes,33,rep,name=secret_set,json=secretSet,proto3" json:"secret_set,omitempty"`
 	// notify is the child's stored notify policy: "" or "result".
-	Notify        string `protobuf:"bytes,34,opt,name=notify,proto3" json:"notify,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Notify string `protobuf:"bytes,34,opt,name=notify,proto3" json:"notify,omitempty"`
+	// context_warning is the child's stored warning level: "" (the adaptive default) or a fraction of the window such as "0.6".
+	ContextWarning string `protobuf:"bytes,35,opt,name=context_warning,json=contextWarning,proto3" json:"context_warning,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *ChildSummary) Reset() {
@@ -2392,6 +2394,13 @@ func (x *ChildSummary) GetSecretSet() []string {
 func (x *ChildSummary) GetNotify() string {
 	if x != nil {
 		return x.Notify
+	}
+	return ""
+}
+
+func (x *ChildSummary) GetContextWarning() string {
+	if x != nil {
+		return x.ContextWarning
 	}
 	return ""
 }
@@ -3681,22 +3690,25 @@ func (x *SetBudgetResponse) GetMaxChildren() int32 {
 	return 0
 }
 
-// SetSettingsRequest replaces a child's executor set, secret set and/or
-// notify policy with OPERATOR authority only (a child credential is
-// refused: a child must never widen or rewrite another agent's sets).
-// Every field is optional: absent means unchanged. executors names
+// SetSettingsRequest replaces a child's executor set, secret set, notify
+// policy and/or context warning level with OPERATOR authority only (a child
+// credential is refused: a child must never widen or rewrite another agent's
+// sets). Every field is optional: absent means unchanged. executors names
 // machine labels or ids, or the single entry "all"; present-empty is not
 // allowed for executors. secrets are patterns; present-empty means none.
-// notify is "" or "all" (the default) or "result". At least one field must
-// be present. The write is atomic across the present fields.
+// notify is "" or "all" (the default) or "result". context_warning is
+// "default" (clear the setting) or a fraction of the window from 0.3 to 0.9;
+// an empty or zero value is refused, never read as a reset. At least one
+// field must be present. The write is atomic across the present fields.
 type SetSettingsRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ChildId       string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
-	Executors     *StringList            `protobuf:"bytes,2,opt,name=executors,proto3,oneof" json:"executors,omitempty"`
-	Secrets       *StringList            `protobuf:"bytes,3,opt,name=secrets,proto3,oneof" json:"secrets,omitempty"`
-	Notify        *string                `protobuf:"bytes,4,opt,name=notify,proto3,oneof" json:"notify,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ChildId        string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
+	Executors      *StringList            `protobuf:"bytes,2,opt,name=executors,proto3,oneof" json:"executors,omitempty"`
+	Secrets        *StringList            `protobuf:"bytes,3,opt,name=secrets,proto3,oneof" json:"secrets,omitempty"`
+	Notify         *string                `protobuf:"bytes,4,opt,name=notify,proto3,oneof" json:"notify,omitempty"`
+	ContextWarning *string                `protobuf:"bytes,5,opt,name=context_warning,json=contextWarning,proto3,oneof" json:"context_warning,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetSettingsRequest) Reset() {
@@ -3757,17 +3769,26 @@ func (x *SetSettingsRequest) GetNotify() string {
 	return ""
 }
 
+func (x *SetSettingsRequest) GetContextWarning() string {
+	if x != nil && x.ContextWarning != nil {
+		return *x.ContextWarning
+	}
+	return ""
+}
+
 // SetSettingsResponse echoes only the fields the request carried, holding
 // the value now stored: executors as ids (or ["all"]), secrets as
-// patterns, notify as "all" or "result".
+// patterns, notify as "all" or "result", context_warning as "default" or
+// the stored fraction.
 type SetSettingsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ChildId       string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
-	Executors     *StringList            `protobuf:"bytes,2,opt,name=executors,proto3,oneof" json:"executors,omitempty"`
-	Secrets       *StringList            `protobuf:"bytes,3,opt,name=secrets,proto3,oneof" json:"secrets,omitempty"`
-	Notify        *string                `protobuf:"bytes,4,opt,name=notify,proto3,oneof" json:"notify,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	ChildId        string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
+	Executors      *StringList            `protobuf:"bytes,2,opt,name=executors,proto3,oneof" json:"executors,omitempty"`
+	Secrets        *StringList            `protobuf:"bytes,3,opt,name=secrets,proto3,oneof" json:"secrets,omitempty"`
+	Notify         *string                `protobuf:"bytes,4,opt,name=notify,proto3,oneof" json:"notify,omitempty"`
+	ContextWarning *string                `protobuf:"bytes,5,opt,name=context_warning,json=contextWarning,proto3,oneof" json:"context_warning,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *SetSettingsResponse) Reset() {
@@ -3824,6 +3845,13 @@ func (x *SetSettingsResponse) GetSecrets() *StringList {
 func (x *SetSettingsResponse) GetNotify() string {
 	if x != nil && x.Notify != nil {
 		return *x.Notify
+	}
+	return ""
+}
+
+func (x *SetSettingsResponse) GetContextWarning() string {
+	if x != nil && x.ContextWarning != nil {
+		return *x.ContextWarning
 	}
 	return ""
 }
@@ -25633,7 +25661,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x10SetResultRequest\x12\x1f\n" +
 	"\vresult_json\x18\x01 \x01(\tR\n" +
 	"resultJson\"\x13\n" +
-	"\x11SetResultResponse\"\xb9\n" +
+	"\x11SetResultResponse\"\xe2\n" +
 	"\n" +
 	"\fChildSummary\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x12\n" +
@@ -25675,7 +25703,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\fexecutor_set\x18  \x01(\v2\x15.rafiki.v1.StringListH\aR\vexecutorSet\x88\x01\x01\x12\x1d\n" +
 	"\n" +
 	"secret_set\x18! \x03(\tR\tsecretSet\x12\x16\n" +
-	"\x06notify\x18\" \x01(\tR\x06notify\x1a9\n" +
+	"\x06notify\x18\" \x01(\tR\x06notify\x12'\n" +
+	"\x0fcontext_warning\x18# \x01(\tR\x0econtextWarning\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B\x06\n" +
@@ -25818,27 +25847,31 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\bmax_cost\x18\x02 \x01(\x01H\x00R\amaxCost\x88\x01\x01\x12&\n" +
 	"\fmax_children\x18\x03 \x01(\x05H\x01R\vmaxChildren\x88\x01\x01B\v\n" +
 	"\t_max_costB\x0f\n" +
-	"\r_max_children\"\xe1\x01\n" +
+	"\r_max_children\"\xa3\x02\n" +
 	"\x12SetSettingsRequest\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x128\n" +
 	"\texecutors\x18\x02 \x01(\v2\x15.rafiki.v1.StringListH\x00R\texecutors\x88\x01\x01\x124\n" +
 	"\asecrets\x18\x03 \x01(\v2\x15.rafiki.v1.StringListH\x01R\asecrets\x88\x01\x01\x12\x1b\n" +
-	"\x06notify\x18\x04 \x01(\tH\x02R\x06notify\x88\x01\x01B\f\n" +
+	"\x06notify\x18\x04 \x01(\tH\x02R\x06notify\x88\x01\x01\x12,\n" +
+	"\x0fcontext_warning\x18\x05 \x01(\tH\x03R\x0econtextWarning\x88\x01\x01B\f\n" +
 	"\n" +
 	"_executorsB\n" +
 	"\n" +
 	"\b_secretsB\t\n" +
-	"\a_notify\"\xe2\x01\n" +
+	"\a_notifyB\x12\n" +
+	"\x10_context_warning\"\xa4\x02\n" +
 	"\x13SetSettingsResponse\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x128\n" +
 	"\texecutors\x18\x02 \x01(\v2\x15.rafiki.v1.StringListH\x00R\texecutors\x88\x01\x01\x124\n" +
 	"\asecrets\x18\x03 \x01(\v2\x15.rafiki.v1.StringListH\x01R\asecrets\x88\x01\x01\x12\x1b\n" +
-	"\x06notify\x18\x04 \x01(\tH\x02R\x06notify\x88\x01\x01B\f\n" +
+	"\x06notify\x18\x04 \x01(\tH\x02R\x06notify\x88\x01\x01\x12,\n" +
+	"\x0fcontext_warning\x18\x05 \x01(\tH\x03R\x0econtextWarning\x88\x01\x01B\f\n" +
 	"\n" +
 	"_executorsB\n" +
 	"\n" +
 	"\b_secretsB\t\n" +
-	"\a_notify\">\n" +
+	"\a_notifyB\x12\n" +
+	"\x10_context_warning\">\n" +
 	"\rRenameRequest\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\"?\n" +

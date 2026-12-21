@@ -1060,6 +1060,9 @@ pub struct ChildSummary {
     /// notify is the child's stored notify policy: "" or "result".
     #[prost(string, tag = "34")]
     pub notify: ::prost::alloc::string::String,
+    /// context_warning is the child's stored warning level: "" (the adaptive default) or a fraction of the window such as "0.6".
+    #[prost(string, tag = "35")]
+    pub context_warning: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1471,14 +1474,16 @@ pub struct SetBudgetResponse {
     #[prost(int32, optional, tag = "3")]
     pub max_children: ::core::option::Option<i32>,
 }
-/// SetSettingsRequest replaces a child's executor set, secret set and/or
-/// notify policy with OPERATOR authority only (a child credential is
-/// refused: a child must never widen or rewrite another agent's sets).
-/// Every field is optional: absent means unchanged. executors names
+/// SetSettingsRequest replaces a child's executor set, secret set, notify
+/// policy and/or context warning level with OPERATOR authority only (a child
+/// credential is refused: a child must never widen or rewrite another agent's
+/// sets). Every field is optional: absent means unchanged. executors names
 /// machine labels or ids, or the single entry "all"; present-empty is not
 /// allowed for executors. secrets are patterns; present-empty means none.
-/// notify is "" or "all" (the default) or "result". At least one field must
-/// be present. The write is atomic across the present fields.
+/// notify is "" or "all" (the default) or "result". context_warning is
+/// "default" (clear the setting) or a fraction of the window from 0.3 to 0.9;
+/// an empty or zero value is refused, never read as a reset. At least one
+/// field must be present. The write is atomic across the present fields.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsRequest {
     #[prost(string, tag = "1")]
@@ -1489,10 +1494,13 @@ pub struct SetSettingsRequest {
     pub secrets: ::core::option::Option<StringList>,
     #[prost(string, optional, tag = "4")]
     pub notify: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    pub context_warning: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// SetSettingsResponse echoes only the fields the request carried, holding
 /// the value now stored: executors as ids (or \["all"\]), secrets as
-/// patterns, notify as "all" or "result".
+/// patterns, notify as "all" or "result", context_warning as "default" or
+/// the stored fraction.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsResponse {
     #[prost(string, tag = "1")]
@@ -1503,6 +1511,8 @@ pub struct SetSettingsResponse {
     pub secrets: ::core::option::Option<StringList>,
     #[prost(string, optional, tag = "4")]
     pub notify: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, optional, tag = "5")]
+    pub context_warning: ::core::option::Option<::prost::alloc::string::String>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).

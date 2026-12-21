@@ -84,6 +84,8 @@ type ChildRecord struct {
 
 	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is set at spawn and changed afterwards only by the operator's SetSettings.
 	NotifyPolicy string
+	// ContextWarning is the operator-set warning level as a fraction of the window; 0 is the adaptive default. It changes only through the operator's SetSettings.
+	ContextWarning float64
 
 	// WorkspaceTools is protocol.WorkspaceToolsRafiki for a claude child using
 	// rafiki's executor-routed tools, and empty for Claude Code's own built-ins;
@@ -214,9 +216,10 @@ type ExecutorSetWriter interface {
 // SettingsWrite names the post-spawn settings columns one write changes. A nil
 // pointer leaves that column alone; ClearSelector empties executor_selector.
 type SettingsWrite struct {
-	ClearSelector bool
-	SecretSet     *[]string
-	NotifyPolicy  *string
+	ClearSelector  bool
+	SecretSet      *[]string
+	NotifyPolicy   *string
+	ContextWarning *float64
 }
 
 // SettingsWriter updates the operator-editable settings columns of a child row
@@ -273,6 +276,7 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 		SecretSet:        copySet(snap.SecretSet),
 		SkipDerivedIndex: snap.SkipDerivedIndex,
 		NotifyPolicy:     snap.NotifyPolicy,
+		ContextWarning:   snap.ContextWarning,
 		WorkspaceTools:   snap.WorkspaceTools,
 		WorkspaceMode:    snap.WorkspaceMode,
 
@@ -353,6 +357,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		SecretSet:        copySet(rec.SecretSet),
 		SkipDerivedIndex: rec.SkipDerivedIndex,
 		NotifyPolicy:     rec.NotifyPolicy,
+		ContextWarning:   rec.ContextWarning,
 		WorkspaceTools:   rec.WorkspaceTools,
 		WorkspaceMode:    rec.WorkspaceMode,
 

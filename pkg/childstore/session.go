@@ -165,6 +165,8 @@ type Session struct {
 
 	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is set at spawn and changed afterwards only by the operator's SetSettings.
 	NotifyPolicy string
+	// ContextWarning is the operator-set warning level as a fraction of the window; 0 is the adaptive default. It changes only through the operator's SetSettings.
+	ContextWarning float64
 
 	// WorkspaceTools is protocol.WorkspaceToolsRafiki for a claude child using
 	// rafiki's executor-routed tools, and empty for Claude Code's own built-ins.
@@ -309,6 +311,8 @@ type Snapshot struct {
 
 	// NotifyPolicy is protocol.NotifyResult for a quiet child and empty for the default (all); it is set at spawn and changed afterwards only by the operator's SetSettings.
 	NotifyPolicy string
+	// ContextWarning is the operator-set warning level as a fraction of the window; 0 is the adaptive default. It changes only through the operator's SetSettings.
+	ContextWarning float64
 
 	// WorkspaceTools mirrors Session.WorkspaceTools — see its doc comment.
 	WorkspaceTools string
@@ -411,6 +415,7 @@ func (s *Session) Snapshot() Snapshot {
 		SecretSet:        copySet(s.SecretSet),
 		SkipDerivedIndex: s.SkipDerivedIndex,
 		NotifyPolicy:     s.NotifyPolicy,
+		ContextWarning:   s.ContextWarning,
 		WorkspaceTools:   s.WorkspaceTools,
 		WorkspaceMode:    s.WorkspaceMode,
 

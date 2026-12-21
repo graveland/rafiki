@@ -715,6 +715,7 @@ class ChildSummary:
     executor_set: Optional[StringList] = None
     secret_set: list[str] = dataclasses.field(default_factory=list)
     notify: str = ""
+    context_warning: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -782,6 +783,8 @@ class ChildSummary:
             out["secretSet"] = [x for x in self.secret_set]
         if self.notify != "":
             out["notify"] = self.notify
+        if self.context_warning != "":
+            out["contextWarning"] = self.context_warning
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -882,6 +885,9 @@ class ChildSummary:
         _v = _d.get("notify")
         if _v is not None:
             obj.notify = _v
+        _v = _d.get("contextWarning")
+        if _v is not None:
+            obj.context_warning = _v
         return obj
 
 @dataclasses.dataclass
@@ -1577,6 +1583,7 @@ class SetSettingsRequest:
     executors: Optional[StringList] = None
     secrets: Optional[StringList] = None
     notify: Optional[str] = None
+    context_warning: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1588,6 +1595,8 @@ class SetSettingsRequest:
             out["secrets"] = self.secrets.to_dict()
         if self.notify is not None:
             out["notify"] = self.notify
+        if self.context_warning is not None:
+            out["contextWarning"] = self.context_warning
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsRequest":
@@ -1604,6 +1613,9 @@ class SetSettingsRequest:
         _v = _d.get("notify")
         if _v is not None:
             obj.notify = _v
+        _v = _d.get("contextWarning")
+        if _v is not None:
+            obj.context_warning = _v
         return obj
 
 @dataclasses.dataclass
@@ -1612,6 +1624,7 @@ class SetSettingsResponse:
     executors: Optional[StringList] = None
     secrets: Optional[StringList] = None
     notify: Optional[str] = None
+    context_warning: Optional[str] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1623,6 +1636,8 @@ class SetSettingsResponse:
             out["secrets"] = self.secrets.to_dict()
         if self.notify is not None:
             out["notify"] = self.notify
+        if self.context_warning is not None:
+            out["contextWarning"] = self.context_warning
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsResponse":
@@ -1639,6 +1654,9 @@ class SetSettingsResponse:
         _v = _d.get("notify")
         if _v is not None:
             obj.notify = _v
+        _v = _d.get("contextWarning")
+        if _v is not None:
+            obj.context_warning = _v
         return obj
 
 @dataclasses.dataclass

@@ -388,6 +388,8 @@ message ChildSummary {
   repeated string secret_set = 33;
   // notify is the child's stored notify policy: "" or "result".
   string notify = 34;
+  // context_warning is the child's stored warning level: "" (the adaptive default) or a fraction of the window such as "0.6".
+  string context_warning = 35;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -737,28 +739,33 @@ message SetBudgetResponse {
   optional int32 max_children = 3;
 }
 
-// SetSettingsRequest replaces a child's executor set, secret set and/or
-// notify policy with OPERATOR authority only (a child credential is
-// refused: a child must never widen or rewrite another agent's sets).
-// Every field is optional: absent means unchanged. executors names
+// SetSettingsRequest replaces a child's executor set, secret set, notify
+// policy and/or context warning level with OPERATOR authority only (a child
+// credential is refused: a child must never widen or rewrite another agent's
+// sets). Every field is optional: absent means unchanged. executors names
 // machine labels or ids, or the single entry "all"; present-empty is not
 // allowed for executors. secrets are patterns; present-empty means none.
-// notify is "" or "all" (the default) or "result". At least one field must
-// be present. The write is atomic across the present fields.
+// notify is "" or "all" (the default) or "result". context_warning is
+// "default" (clear the setting) or a fraction of the window from 0.3 to 0.9;
+// an empty or zero value is refused, never read as a reset. At least one
+// field must be present. The write is atomic across the present fields.
 message SetSettingsRequest {
   string child_id = 1;
   optional StringList executors = 2;
   optional StringList secrets = 3;
   optional string notify = 4;
+  optional string context_warning = 5;
 }
 // SetSettingsResponse echoes only the fields the request carried, holding
 // the value now stored: executors as ids (or ["all"]), secrets as
-// patterns, notify as "all" or "result".
+// patterns, notify as "all" or "result", context_warning as "default" or
+// the stored fraction.
 message SetSettingsResponse {
   string child_id = 1;
   optional StringList executors = 2;
   optional StringList secrets = 3;
   optional string notify = 4;
+  optional string context_warning = 5;
 }
 
 // RenameRequest renames a live child and every conversation linked to it
