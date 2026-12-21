@@ -184,7 +184,10 @@ size when the RAM probe fails.
 When `agents.context_warning` is omitted, the warning threshold is
 `min(0.8 × window, max(0.5 × window, context_warning_min_tokens))`.
 An explicit fraction (including `0.8`) bypasses the adaptive calculation; `0`
-disables warnings. An unknown window produces no warning. The notice tells
+disables warnings. `agents.context_warning` is the daemon-wide level: a child's
+own level (`rafiki settings --context-warning`) overrides it for that child,
+and `0` disables warnings for every child. An unknown window produces no
+warning. The notice tells
 agents to compact at the first safe checkpoint: finish any step already in
 progress, then compact before starting another step. Don't wait for a higher
 threshold or for pending workers, jobs, or questions; record them in the

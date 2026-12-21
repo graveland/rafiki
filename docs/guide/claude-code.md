@@ -168,3 +168,9 @@ unused main-thread tool request must match the arguments, and there must be
 no matching Task subagent request. All matches are consumed together, even
 on refusal, so a later main-thread call with the same arguments can proceed
 with its own new captured request.
+
+Managed Claude children use the same context warning level and post-compaction
+floor hysteresis as fundi children. The `compact` admission guard applies to
+them too: it refuses with the numbers when no complete call has finished since
+the latest `done` operation or the prompt has grown less than 10% of the window
+above the floor, admitting on a database fault or an unknown window.

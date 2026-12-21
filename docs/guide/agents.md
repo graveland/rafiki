@@ -306,6 +306,12 @@ notifications go to the agents they concern whatever the policy, and the
 displayed state is unchanged: a launcher of a quiet child still shows
 `waiting` on `children`.
 
+`rafiki settings --context-warning` sets a child's own context warning level:
+`default` restores the adaptive default, or a fraction of the model window from
+0.3 to 0.9 warns the child at that fill level. Like the other operator edits,
+an omitted flag leaves the level unchanged, a change sends no notice, and it
+takes effect on resume for an exited child.
+
 ### Claude Code's own subagents
 
 A `--kind claude` agent still has its native `Task` tool available, and

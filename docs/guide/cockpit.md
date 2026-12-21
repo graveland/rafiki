@@ -153,7 +153,7 @@ unaffected — it still stops the turn.
 | `X` | Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept |
 | `r` | Resume an exited agent (a live one is left alone) |
 | `b` | Set the agent's cost budget and live-agent cap |
-| `e` | Edit the agent's executor set, secret set, notify policy and routing delta |
+| `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta |
 | `R` | Rename the agent |
 | `f` | Fork the agent into a new conversation that borrows its history |
 | `t` | Tag the agent's last completed turn, making that point forkable by name |
