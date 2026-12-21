@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -130,7 +131,7 @@ func TestSetChildSettingsRequiresAField(t *testing.T) {
 	insertSecretChild(c, "c_kid", "", "c_kid", nil)
 	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{})
 	msg := wantInvalidArgs(t, err)
-	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify", msg, "empty change refusal")
+	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning", msg, "empty change refusal")
 }
 
 func TestSetChildSettingsRefusesDroppingHomeExecutor(t *testing.T) {
@@ -602,4 +603,80 @@ func TestSetChildSettingsNoticeNeverCarriesAValue(t *testing.T) {
 		ck.StrContains(got[0], "github", "the notice names the pattern")
 		ck.False(strings.Contains(got[0], "ghp_secret_value"), "the notice must not carry a secret value")
 	})
+}
+
+func TestSettingsMutationContextWarningStoresAndEchoes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", nil)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	value := "0.6"
+	res, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{ContextWarning: &value})
+	ck.Require().NoError(err, "set context warning")
+	ck.Require().NotNil(res.ContextWarning, "result echoes context_warning")
+	ck.Eq("0.6", *res.ContextWarning, "result context_warning")
+	ck.Eq(0.6, settingsSnapshot(t, c, "c_kid").ContextWarning, "stored context warning")
+	ck.Eq(1, writer.calls(), "one targeted write")
+	got := writer.last()
+	ck.Require().NotNil(got.ContextWarning, "the context_warning field is present")
+	ck.Eq(0.6, *got.ContextWarning, "context warning written")
+}
+
+func TestSettingsMutationContextWarningDefaultClears(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", nil)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	value := "0.6"
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{ContextWarning: &value})
+	ck.Require().NoError(err, "set context warning")
+
+	def := protocol.ContextWarningDefault
+	res, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{ContextWarning: &def})
+	ck.Require().NoError(err, "clear context warning")
+	ck.Require().NotNil(res.ContextWarning, "result echoes context_warning")
+	ck.Eq("default", *res.ContextWarning, "result context_warning")
+	ck.Eq(0.0, settingsSnapshot(t, c, "c_kid").ContextWarning, "stored context warning is the adaptive default")
+	got := writer.last()
+	ck.Require().NotNil(got.ContextWarning, "the context_warning field is present")
+	ck.Eq(0.0, *got.ContextWarning, "zero is written to clear the column")
+}
+
+func TestSettingsMutationContextWarningRefusals(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_kid", "", "c_kid", nil)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	value := "0.6"
+	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{ContextWarning: &value})
+	ck.Require().NoError(err, "seed context warning")
+
+	for _, bad := range []string{"", "0", "0.2", "0.95", "abc"} {
+		t.Run(fmt.Sprintf("%q", bad), func(t *testing.T) {
+			sub := assert.NewAborting(t)
+			_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{ContextWarning: &bad})
+			msg := wantInvalidArgs(t, err)
+			sub.Eq(fmt.Sprintf("context_warning %q is not %q or a number from %g to %g", bad, protocol.ContextWarningDefault, protocol.ContextWarningMin, protocol.ContextWarningMax),
+				msg, "invalid context_warning refusal")
+			sub.Eq(0.6, settingsSnapshot(t, c, "c_kid").ContextWarning, "the stored level is unchanged")
+			sub.Eq(1, writer.calls(), "a refusal writes nothing")
+		})
+	}
+}
+
+func TestSettingsMutationContextWarningSummaryShowsIt(t *testing.T) {
+	ck := assert.NewAborting(t)
+	snap := childstore.Snapshot{ChildID: "c_1", Status: protocol.StatusIdle, ContextWarning: 0.6}
+	cs := snapshotToSummary(snap, nil, nil)
+	ck.Eq("0.6", cs.ContextWarning, "summary context warning")
+
+	snap.ContextWarning = 0
+	cs = snapshotToSummary(snap, nil, nil)
+	ck.Eq("", cs.ContextWarning, "the adaptive default is empty on the summary")
 }

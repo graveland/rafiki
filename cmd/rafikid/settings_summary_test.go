@@ -27,8 +27,10 @@ func TestSnapshotToSummaryCarriesSettingsFields(t *testing.T) {
 	snap.ExecutorSet = nil
 	snap.SecretSet = []string{"all", "db_*"}
 	snap.NotifyPolicy = "result"
+	snap.ContextWarning = 0.6
 	cs = snapshotToSummary(snap, nil, nil)
 	c.Nil(cs.ExecutorSet, "ExecutorSet must stay nil")
 	c.EqDeep([]string{"all", "db_*"}, cs.SecretSet, "SecretSet")
 	c.Eq("result", cs.Notify, "Notify")
+	c.Eq("0.6", cs.ContextWarning, "ContextWarning")
 }

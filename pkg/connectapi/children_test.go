@@ -531,7 +531,7 @@ func TestToProtoChildCarriesSettingsFields(t *testing.T) {
 	empty := []string{}
 	s := connectapi.NewServer(nil)
 	s.SetChildLister(&fakeLister{all: []protocol.ChildSummary{
-		{ChildID: "c_legacy", SecretSet: []string{"all"}, Notify: "result"},
+		{ChildID: "c_legacy", SecretSet: []string{"all"}, Notify: "result", ContextWarning: "0.6"},
 		{ChildID: "c_empty", ExecutorSet: &empty},
 	}})
 
@@ -549,9 +549,11 @@ func TestToProtoChildCarriesSettingsFields(t *testing.T) {
 	c.Nil(legacy.ExecutorSet, "a nil ExecutorSet must leave the proto field absent")
 	c.EqDeep([]string{"all"}, legacy.GetSecretSet(), "SecretSet")
 	c.Eq("result", legacy.GetNotify(), "Notify")
+	c.Eq("0.6", legacy.GetContextWarning(), "ContextWarning")
 
 	emptyRow := byID["c_empty"]
 	c.Require().NotNil(emptyRow, "c_empty row")
 	c.Require().NotNil(emptyRow.ExecutorSet, "an empty non-nil ExecutorSet must be a present message")
 	c.Len(emptyRow.GetExecutorSet().GetItems(), 0, "ExecutorSet items")
+	c.Eq("", emptyRow.GetContextWarning(), "ContextWarning defaults to the empty string")
 }

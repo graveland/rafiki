@@ -307,6 +307,9 @@ func snapshotToSummary(snap childstore.Snapshot, contextWindow func(model string
 		cs.SecretSet = append([]string{}, snap.SecretSet...)
 	}
 	cs.Notify = snap.NotifyPolicy
+	if snap.ContextWarning != 0 {
+		cs.ContextWarning = protocol.FormatContextWarning(snap.ContextWarning)
+	}
 	// MaxChildren is always set: 0 is a real cap meaning the child may not
 	// spawn, so an unset field would be indistinguishable from it.
 	maxChildren := snap.MaxChildren

@@ -122,11 +122,11 @@ WHERE conversations.child.closed_at IS NULL
 // refuse closed rows and require the same daemon, owner, and launch on conflict.
 // With RefuseIfClosed, a matching tombstone returns childstore.ErrClosed.
 //
-// executor_set, secret_set and notify_policy are deliberately absent from the
-// conflict update: a fresh row gets them from the INSERT and every later change
-// goes through their dedicated column writers (SetExecutorSet, SetSecretSet and
-// SetNotifyPolicy, the last two through SetChildSettings), so a full-row write
-// built from a stale snapshot can never undo a settings update.
+// executor_set, secret_set, notify_policy and context_warning are deliberately
+// absent from the conflict update: a fresh row gets them from the INSERT and
+// every later change goes through their dedicated column writers (SetExecutorSet,
+// SetSecretSet, SetNotifyPolicy and SetChildSettings's context_warning), so a
+// full-row write built from a stale snapshot can never undo a settings update.
 //
 // Compaction association keys on an existing row belong to the launch-intent
 // and compaction CAS statements. A same-launch snapshot can predate consume,
@@ -263,6 +263,13 @@ func (s *Store) SetChildSettings(ctx context.Context, childID string, write chil
 	}
 	if write.NotifyPolicy != nil {
 		add("notify_policy", *write.NotifyPolicy)
+	}
+	if write.ContextWarning != nil {
+		var level any = *write.ContextWarning
+		if *write.ContextWarning == 0 {
+			level = nil
+		}
+		add("context_warning", level)
 	}
 	if len(sets) == 0 {
 		return nil
@@ -575,7 +582,7 @@ SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::te
        spawned_at, last_activity, exited_at, exit_code, COALESCE(exit_signal,''),
        COALESCE(executor_selector,''), COALESCE(workspace_mode,''), executor_set, skip_derived_index,
        max_depth, max_cost, max_children, config, labels, COALESCE(result, ''),
-       COALESCE(last_turn_error, ''), notify_policy, workspace_tools, updated_at,
+       COALESCE(last_turn_error, ''), notify_policy, coalesce(context_warning, 0), workspace_tools, updated_at,
        workspace_project, secret_set
   FROM conversations.child
  WHERE closed_at IS NULL`
@@ -617,7 +624,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			&rec.ExecutorSelector, &rec.WorkspaceMode, &rec.ExecutorSet, &rec.SkipDerivedIndex,
 			&rec.MaxDepth, &rec.MaxCost, &rec.MaxChildren,
 			&configJSON, &labelsJSON, &rec.Result,
-			&rec.LastTurnError, &rec.NotifyPolicy, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet,
+			&rec.LastTurnError, &rec.NotifyPolicy, &rec.ContextWarning, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet,
 		); err != nil {
 			return nil, fmt.Errorf("childstoredb: scan: %w", err)
 		}

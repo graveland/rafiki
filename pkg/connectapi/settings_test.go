@@ -71,6 +71,9 @@ func TestSetSettingsSecretsPresentEmptyIsNotAbsent(t *testing.T) {
 	if f.settingsChange.Notify != nil {
 		t.Fatalf("absent notify must stay nil, got %q", *f.settingsChange.Notify)
 	}
+	if f.settingsChange.ContextWarning != nil {
+		t.Fatalf("absent context_warning must stay nil, got %q", *f.settingsChange.ContextWarning)
+	}
 }
 
 func TestSetSettingsAbsentFieldsStayNil(t *testing.T) {
@@ -90,6 +93,9 @@ func TestSetSettingsAbsentFieldsStayNil(t *testing.T) {
 	}
 	if f.settingsChange.Notify == nil || *f.settingsChange.Notify != "result" {
 		t.Fatalf("notify = %v, want result", f.settingsChange.Notify)
+	}
+	if f.settingsChange.ContextWarning != nil {
+		t.Fatalf("absent context_warning must stay nil, got %q", *f.settingsChange.ContextWarning)
 	}
 }
 
@@ -116,6 +122,26 @@ func TestSetSettingsResponseEchoesOnlyCarriedFields(t *testing.T) {
 	c.Nil(resp.Msg.Secrets, "secrets was not carried, so it must not be echoed")
 	c.NotNil(resp.Msg.Notify, "notify echo")
 	c.Eq("result", resp.Msg.GetNotify(), "notify echo must hold the stored value")
+	c.Nil(resp.Msg.ContextWarning, "context_warning was not carried, so it must not be echoed")
+}
+
+func TestSetSettingsContextWarningPassesThrough(t *testing.T) {
+	warning := "0.6"
+	echoed := "0.6"
+	f := &fakeLifecycle{settingsResult: protocol.SettingsResult{ContextWarning: &echoed}}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	resp, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId:        "c_target",
+		ContextWarning: &warning,
+	}))
+	c := assert.NewAborting(t)
+	c.NoError(err, "SetSettings")
+	c.Require().NotNil(f.settingsChange.ContextWarning, "context_warning must reach the lifecycle")
+	c.Eq("0.6", *f.settingsChange.ContextWarning, "context_warning passed to the lifecycle")
+	c.NotNil(resp.Msg.ContextWarning, "context_warning echo")
+	c.Eq("0.6", resp.Msg.GetContextWarning(), "context_warning echo must hold the stored value")
 }
 
 func TestSetSettingsOwnerGuardRefusesBeforeTheLifecycle(t *testing.T) {

@@ -23,9 +23,10 @@ import (
 const settingsPersistTimeout = 5 * time.Second
 
 // SetChildSettings applies an operator's partial update to childID's executor
-// set, secret set and notify policy. Operator authority only: the Connect
-// handler's policy row is the gate; this method trusts its caller. Every field
-// is validated before anything is written, so an invalid field stores nothing.
+// set, secret set, notify policy and context warning level. Operator authority
+// only: the Connect handler's policy row is the gate; this method trusts its
+// caller. Every field is validated before anything is written, so an invalid
+// field stores nothing.
 //
 // Scope is the one child; descendants are untouched. The secret chain still
 // narrows them at use time, while an executor set does not propagate. Removing
@@ -42,16 +43,17 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			Message: "native subagents have no settings of their own; change their parent",
 		}
 	}
-	if change.Executors == nil && change.Secrets == nil && change.Notify == nil {
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil {
 		return protocol.SettingsResult{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
-			Message: "set at least one of executors, secrets, notify",
+			Message: "set at least one of executors, secrets, notify, context_warning",
 		}
 	}
 
 	var (
 		normNotify   string
 		storedNotify string
+		warningLevel float64
 	)
 	if change.Notify != nil {
 		norm, ok := protocol.NormalizeNotify(*change.Notify)
@@ -65,6 +67,16 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		if norm == protocol.NotifyResult {
 			storedNotify = protocol.NotifyResult
 		}
+	}
+	if change.ContextWarning != nil {
+		level, ok := protocol.NormalizeContextWarning(*change.ContextWarning)
+		if !ok {
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrInvalidArgs,
+				Message: fmt.Sprintf("context_warning %q is not %q or a number from %g to %g", *change.ContextWarning, protocol.ContextWarningDefault, protocol.ContextWarningMin, protocol.ContextWarningMax),
+			}
+		}
+		warningLevel = level
 	}
 
 	var ownSecrets []string
@@ -180,6 +192,9 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		if change.Notify != nil {
 			s.NotifyPolicy = storedNotify
 		}
+		if change.ContextWarning != nil {
+			s.ContextWarning = warningLevel
+		}
 	})
 	if errors.Is(err, childstore.ErrNotFound) {
 		return protocol.SettingsResult{}, notRegisteredErr(childID)
@@ -198,8 +213,11 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.Notify != nil {
 		settings.NotifyPolicy = &storedNotify
 	}
+	if change.ContextWarning != nil {
+		settings.ContextWarning = &warningLevel
+	}
 	var persistErr error
-	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil {
+	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil {
 		if c.settingsWriter != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), settingsPersistTimeout)
 			persistErr = c.settingsWriter.SetChildSettings(ctx, childID, settings)
@@ -247,6 +265,10 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.Notify != nil {
 		n := normNotify
 		result.Notify = &n
+	}
+	if change.ContextWarning != nil {
+		w := protocol.FormatContextWarning(warningLevel)
+		result.ContextWarning = &w
 	}
 	return result, nil
 }

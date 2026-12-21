@@ -580,23 +580,28 @@ type BudgetChange struct {
 	MaxChildren *int
 }
 
-// SettingsChange is a partial update to a child's executor set, secret set
-// and notify policy. A nil field is left as stored. Executors holds
-// machine labels or ids, or the single entry "all". A non-nil empty Secrets
-// is the empty set (none). Notify is "", "all" or "result".
+// SettingsChange is a partial update to a child's executor set, secret set,
+// notify policy and context warning level. A nil field is left as stored.
+// Executors holds machine labels or ids, or the single entry "all". A non-nil
+// empty Secrets is the empty set (none). Notify is "", "all" or "result".
+// ContextWarning is "default" to clear, or a number from 0.3 to 0.9 as a
+// fraction of the model window.
 type SettingsChange struct {
-	Executors *[]string
-	Secrets   *[]string
-	Notify    *string
+	Executors      *[]string
+	Secrets        *[]string
+	Notify         *string
+	ContextWarning *string
 }
 
 // SettingsResult echoes what SettingsChange stored, field for field: a nil
 // field was not part of the change. Executors holds ids or "all"; Notify is
-// the normalized "all" or "result".
+// the normalized "all" or "result"; ContextWarning is "default" or the
+// stored fraction.
 type SettingsResult struct {
-	Executors *[]string
-	Secrets   *[]string
-	Notify    *string
+	Executors      *[]string
+	Secrets        *[]string
+	Notify         *string
+	ContextWarning *string
 }
 
 // NormalizeNotify resolves a spawn's notify value: "" and "all" are NotifyAll,
@@ -739,6 +744,9 @@ type ChildSummary struct {
 	SecretSet []string `json:"secretSet,omitempty"`
 	// Notify is the child's stored notify policy: "" or "result".
 	Notify string `json:"notify,omitempty"`
+	// ContextWarning is the child's stored warning level: "" for the adaptive
+	// default, or a fraction of the window such as "0.6".
+	ContextWarning string `json:"contextWarning,omitempty"`
 }
 
 // SpawnResponseData is the data payload of a Spawn/Resume answer (§6.3).

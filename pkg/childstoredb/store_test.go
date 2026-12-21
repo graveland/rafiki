@@ -491,3 +491,109 @@ func TestDeletePrunesEventLogRows(t *testing.T) {
 		ck.EqDeep(want, got)
 	}
 }
+
+// TestSetContextWarningWritesTheColumn pins the targeted writer: the level is
+// stored on a live row and the record read selects it back.
+func TestSetContextWarningWritesTheColumn(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	id := "c_ctxwarn_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+	}), "seed row")
+
+	level := 0.6
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &level}), "set context warning")
+	got := findRecord(t, s, id)
+	c.InDelta(0.6, got.ContextWarning, 1e-6, "stored context warning")
+}
+
+// TestSetContextWarningZeroWritesNull pins the clear: level 0 is stored as SQL
+// NULL, the adaptive default.
+func TestSetContextWarningZeroWritesNull(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	id := "c_ctxwarn_null_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+	}), "seed row")
+
+	level := 0.6
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &level}), "set context warning")
+	zero := 0.0
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &zero}), "clear context warning")
+
+	var isNull bool
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT context_warning IS NULL FROM conversations.child WHERE child_id = $1`, id).Scan(&isNull), "read column")
+	c.True(isNull, "a zero level must be stored as SQL NULL")
+	c.Eq(0.0, findRecord(t, s, id).ContextWarning, "the record reads zero")
+}
+
+// TestSetContextWarningClosedRowIsANoOp pins the late-write guard: a context
+// warning write that lands after Close is a no-op.
+func TestSetContextWarningClosedRowIsANoOp(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	id := "c_ctxwarn_closed_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+	}), "seed row")
+	level := 0.6
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &level}), "set context warning")
+	c.Require().NoError(s.Delete(ctx, id), "close")
+
+	late := 0.3
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &late}), "late context warning write")
+
+	var closed bool
+	var stored float64
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT closed_at IS NOT NULL, context_warning FROM conversations.child WHERE child_id = $1`, id).
+		Scan(&closed, &stored), "read row")
+	c.True(closed, "the row is still closed")
+	c.InDelta(0.6, stored, 1e-6, "a closed row's context warning is not rewritten")
+}
+
+// TestStaleFullRowUpsertNeverReplacesAContextWarning is the stale-snapshot
+// regression: context_warning is never written by the full-row upsert, so a
+// stale snapshot cannot undo the operator's settings update.
+func TestStaleFullRowUpsertNeverReplacesAContextWarning(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	id := "c_ctxwarn_stale_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	stale := childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status:         string(protocol.StatusIdle),
+		SpawnedAt:      time.Now(),
+		ContextWarning: 0.9,
+	}
+	c.Require().NoError(s.Upsert(ctx, stale), "fresh row")
+	c.Eq(0.0, findRecord(t, s, id).ContextWarning, "the INSERT must not write context_warning")
+	level := 0.6
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ContextWarning: &level}), "operator update")
+
+	stale.Status = string(protocol.StatusStreaming)
+	c.Require().NoError(s.Upsert(ctx, stale), "stale full-row write")
+
+	got := findRecord(t, s, id)
+	c.InDelta(0.6, got.ContextWarning, 1e-6, "the stale snapshot must not undo the context warning update")
+	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
+}

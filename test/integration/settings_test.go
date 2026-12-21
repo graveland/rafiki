@@ -255,6 +255,65 @@ func TestSetSettingsInvalidFieldStoresNothing(t *testing.T) {
 	ck.EqDeep(oldSecrets, sum.GetSecretSet(), "the secret set must stay at its old value")
 }
 
+// TestSetSettingsContextWarningRoundTrip drives the real daemon through the
+// unix-socket control client: the level is stored, echoed, read back from
+// ListChildren, cleared by "default", and an out-of-range value is refused
+// with the stored level unchanged.
+func TestSetSettingsContextWarningRoundTrip(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	d := bootSettingsDaemon(t)
+	client := d.control(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	childID := d.spawnChild(t)
+	t.Cleanup(func() {
+		kctx, kcancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer kcancel()
+		_, _ = client.Kill(kctx, connect.NewRequest(&rafikiv1.KillRequest{ChildId: childID}))
+	})
+
+	stored := func() string {
+		for _, c := range listChildren(t, client) {
+			if c.GetChildId() == childID {
+				return c.GetContextWarning()
+			}
+		}
+		t.Fatalf("child %s missing from ListChildren", childID)
+		return ""
+	}
+	set := func(value string) (*rafikiv1.SetSettingsResponse, error) {
+		resp, err := client.SetSettings(ctx, connect.NewRequest(&rafikiv1.SetSettingsRequest{
+			ChildId:        childID,
+			ContextWarning: &value,
+		}))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg, nil
+	}
+
+	resp, err := set("0.6")
+	ck.NoError(err, "set context_warning 0.6")
+	ck.Require().NotNil(resp.ContextWarning, "response echoes context_warning")
+	ck.Eq("0.6", resp.GetContextWarning(), "response context_warning")
+	ck.Eq("0.6", stored(), "ListChildren context_warning")
+
+	resp, err = set("default")
+	ck.NoError(err, "set context_warning default")
+	ck.Require().NotNil(resp.ContextWarning, "response echoes context_warning")
+	ck.Eq("default", resp.GetContextWarning(), "response context_warning")
+	ck.Eq("", stored(), "default clears the summary value")
+
+	_, err = set("0.6")
+	ck.NoError(err, "seed context_warning for the refusal")
+	_, err = set("0.95")
+	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "out-of-range context_warning = %v, want InvalidArgument", err)
+	ck.StrContains(err.Error(), `context_warning "0.95" is not "default" or a number from 0.3 to 0.9`,
+		"refusal must name the allowed range, got %q", err.Error())
+	ck.Eq("0.6", stored(), "a refused value must leave the stored level unchanged")
+}
+
 // bootSettingsDaemon boots a test daemon with the given extra environment and
 // removes its home directory on cleanup after stopping it.
 func bootSettingsDaemon(t *testing.T, extraEnv ...string) *daemon {

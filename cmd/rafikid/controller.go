@@ -3574,6 +3574,7 @@ func (c *Controller) activateLiveChild(
 		SecretSet:        snap.SecretSet,
 		SkipDerivedIndex: snap.SkipDerivedIndex,
 		NotifyPolicy:     snap.NotifyPolicy,
+		ContextWarning:   snap.ContextWarning,
 		WorkspaceMode:    snap.WorkspaceMode,
 		// Read back, never re-resolved: dropping it here persists native mode, and
 		// the MCP face then stops serving the replacements for built-ins the

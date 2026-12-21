@@ -14,10 +14,10 @@ import (
 )
 
 // SetSettings applies an operator's partial update to a child's executor set,
-// secret set and/or notify policy. It is operator authority only: the policy
-// gate admits only a user credential or the socket's nil identity, so a child
-// credential never reaches this handler. See SetSettingsRequest's comment in
-// control.proto.
+// secret set, notify policy and/or context warning level. It is operator
+// authority only: the policy gate admits only a user credential or the
+// socket's nil identity, so a child credential never reaches this handler. See
+// SetSettingsRequest's comment in control.proto.
 //
 // Errors go through ConnectErr: the code the daemon attached at the source IS
 // the classification. An error that is NOT a ControllerError is infrastructure
@@ -45,9 +45,13 @@ func (s *Server) SetSettings(
 		notify := *req.Msg.Notify
 		change.Notify = &notify
 	}
-	if change.Executors == nil && change.Secrets == nil && change.Notify == nil {
+	if req.Msg.ContextWarning != nil {
+		warning := *req.Msg.ContextWarning
+		change.ContextWarning = &warning
+	}
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("set at least one of executors, secrets, notify"))
+			errors.New("set at least one of executors, secrets, notify, context_warning"))
 	}
 	// ownerGuard: a non-admin user credential acts only on children it owns;
 	// foreign, unknown and unowned ids refuse identically, before any side
@@ -83,6 +87,10 @@ func (s *Server) SetSettings(
 	if result.Notify != nil {
 		notify := *result.Notify
 		resp.Notify = &notify
+	}
+	if result.ContextWarning != nil {
+		warning := *result.ContextWarning
+		resp.ContextWarning = &warning
 	}
 	return connect.NewResponse(resp), nil
 }
