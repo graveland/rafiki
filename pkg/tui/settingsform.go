@@ -15,26 +15,29 @@ import (
 	"go.graveland.dev/rafiki/pkg/tui/rail"
 )
 
-// settingsForm is the modal shown by `e` on the agents pane: four rows editing
-// one child's executor set, secret set, notify policy and routing delta.
+// settingsForm is the modal shown by `e` on the agents pane: five rows editing
+// one child's executor set, secret set, notify policy, context warning level
+// and routing delta.
 //
-// Rows 1-3 ride the SetSettings RPC; the routing row rides the existing
+// Rows 1-4 ride the SetSettings RPC; the routing row rides the existing
 // SetRouting RPC as a delta. The original rows are what params compares
 // against, so a blank or untouched row is never sent.
 
 // settingsChange is a partial settings update: a nil field was not changed and
 // is omitted from the request. routing is a merge delta, empty when untouched.
 type settingsChange struct {
-	executors *[]string
-	secrets   *[]string
-	notify    *string
-	routing   string
+	executors      *[]string
+	secrets        *[]string
+	notify         *string
+	contextWarning *string
+	routing        string
 }
 
 const (
 	settingsFieldExecutors = iota
 	settingsFieldSecrets
 	settingsFieldNotify
+	settingsFieldContextWarning
 	settingsFieldRouting
 	settingsFieldCount
 )
@@ -44,17 +47,21 @@ type settingsForm struct {
 	childName string
 	// executors is a comma list of executor names (or "all"); secrets is a
 	// comma list of secret patterns (or "none"); notify is "all" or "result";
-	// routing is a SetRouting delta.
-	executors textinput.Model
-	secrets   textinput.Model
-	notify    textinput.Model
-	routing   textinput.Model
-	// origExecutors, origExecutorsKnown, origSecrets and origNotify are the
-	// stored values the form opened with, so params sends only what changed.
+	// contextWarning is "default" or a fraction of the window from 0.3 to
+	// 0.9; routing is a SetRouting delta.
+	executors      textinput.Model
+	secrets        textinput.Model
+	notify         textinput.Model
+	contextWarning textinput.Model
+	routing        textinput.Model
+	// origExecutors, origExecutorsKnown, origSecrets, origNotify and
+	// origContextWarning are the stored values the form opened with, so params
+	// sends only what changed.
 	origExecutors      []string
 	origExecutorsKnown bool
 	origSecrets        []string
 	origNotify         string
+	origContextWarning string
 	// currentRouting is the stored routing spec shown as the read-only hint
 	// above the routing delta row.
 	currentRouting string
@@ -72,6 +79,10 @@ type settingsForm struct {
 // rail node's stored settings. names is the id-to-machine-name map from
 // ListExecutors; a missing or empty name falls back to the id.
 func newSettingsForm(childID, childName string, node rail.Node, names map[string]string) *settingsForm {
+	initialContextWarning := node.ContextWarning
+	if initialContextWarning == "" {
+		initialContextWarning = protocol.ContextWarningDefault
+	}
 	f := &settingsForm{
 		childID:            childID,
 		childName:          childName,
@@ -79,6 +90,7 @@ func newSettingsForm(childID, childName string, node rail.Node, names map[string
 		origExecutorsKnown: node.ExecutorSetKnown,
 		origSecrets:        append([]string(nil), node.SecretSet...),
 		origNotify:         node.Notify,
+		origContextWarning: initialContextWarning,
 		currentRouting:     node.Routing,
 		names:              names,
 		reverse:            map[string]string{},
@@ -111,12 +123,16 @@ func newSettingsForm(childID, childName string, node rail.Node, names map[string
 		notify.SetValue(protocol.NotifyResult)
 	}
 
+	contextWarning := newSettingsInput()
+	contextWarning.SetValue(initialContextWarning)
+
 	routingInput := newSettingsInput()
 	routingInput.Placeholder = "(adds or overrides: e.g. prefer=fireworks)"
 
 	f.executors = executors
 	f.secrets = secrets
 	f.notify = notify
+	f.contextWarning = contextWarning
 	f.routing = routingInput
 	f.executors.Focus()
 	return f
@@ -171,6 +187,8 @@ func (f *settingsForm) focused() *textinput.Model {
 		return &f.secrets
 	case settingsFieldNotify:
 		return &f.notify
+	case settingsFieldContextWarning:
+		return &f.contextWarning
 	case settingsFieldRouting:
 		return &f.routing
 	}
@@ -205,7 +223,7 @@ func splitSettingList(raw string) []string {
 	return out
 }
 
-// params validates the four rows and returns only the fields the operator
+// params validates the five rows and returns only the fields the operator
 // changed, or an error message. A blank executors or secrets row is unchanged;
 // secrets "none" is a present empty set; "all" must stand alone for executors.
 func (f *settingsForm) params() (change settingsChange, problem string) {
@@ -263,6 +281,18 @@ func (f *settingsForm) params() (change settingsChange, problem string) {
 		change.notify = &notify
 	}
 
+	// Context warning.
+	rawContextWarning := strings.TrimSpace(f.contextWarning.Value())
+	level, ok := protocol.NormalizeContextWarning(rawContextWarning)
+	if !ok {
+		return settingsChange{}, `context warning must be "default" or a number from 0.3 to 0.9`
+	}
+	origLevel, _ := protocol.NormalizeContextWarning(f.origContextWarning)
+	if level != origLevel {
+		contextWarning := protocol.FormatContextWarning(level)
+		change.contextWarning = &contextWarning
+	}
+
 	// Routing.
 	if raw := strings.TrimSpace(f.routing.Value()); raw != "" {
 		if _, err := routing.ParseSpec(raw); err != nil {
@@ -287,6 +317,9 @@ func (f *settingsForm) adoptSettingsResult(result protocol.SettingsResult) {
 	if result.Notify != nil {
 		f.origNotify = *result.Notify
 	}
+	if result.ContextWarning != nil {
+		f.origContextWarning = *result.ContextWarning
+	}
 }
 
 func (f *settingsForm) view(width, height int) string {
@@ -294,12 +327,14 @@ func (f *settingsForm) view(width, height int) string {
 	f.executors.SetWidth(inputW)
 	f.secrets.SetWidth(inputW)
 	f.notify.SetWidth(inputW)
+	f.contextWarning.SetWidth(inputW)
 	f.routing.SetWidth(inputW)
 
 	title := "Settings for " + f.childName
 	body := styleMeta.Render("executors") + "\n" + f.executors.View()
 	body += "\n" + styleMeta.Render("secrets") + "\n" + f.secrets.View()
 	body += "\n" + styleMeta.Render("notify") + "\n" + f.notify.View()
+	body += "\n" + styleMeta.Render("context warning") + "\n" + f.contextWarning.View()
 	body += "\n" + styleMeta.Render("routing") + "\n"
 	hint := f.currentRouting
 	if hint == "" {
@@ -310,7 +345,7 @@ func (f *settingsForm) view(width, height int) string {
 	if f.err != "" {
 		body += "\n" + styleMeta.Render(f.err)
 	}
-	body += "\n" + styleMeta.Render("↑/↓ field · ⇥ complete · ⏎ save · esc cancel · secrets: blank = unchanged, none = clear")
+	body += "\n" + styleMeta.Render("↑/↓ field · ⇥ complete · ⏎ save · esc cancel · secrets: blank = unchanged, none = clear · context warning: default = adaptive")
 	return title + "\n\n" + body
 }
 
@@ -348,7 +383,7 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			f.err = problem
 			return c, nil
 		}
-		if change.executors == nil && change.secrets == nil && change.notify == nil && change.routing == "" {
+		if change.executors == nil && change.secrets == nil && change.notify == nil && change.contextWarning == nil && change.routing == "" {
 			c.settingsForm = nil
 			c.setNotice("no settings change for " + f.childName)
 			return c, nil

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,10 +54,11 @@ func (s *settingsStubControl) SetSettings(
 	defer s.mu.Unlock()
 	s.requests = append(s.requests, req.Msg)
 	return connect.NewResponse(&rafikiv1.SetSettingsResponse{
-		ChildId:   req.Msg.GetChildId(),
-		Executors: req.Msg.Executors,
-		Secrets:   req.Msg.Secrets,
-		Notify:    req.Msg.Notify,
+		ChildId:        req.Msg.GetChildId(),
+		Executors:      req.Msg.Executors,
+		Secrets:        req.Msg.Secrets,
+		Notify:         req.Msg.Notify,
+		ContextWarning: req.Msg.ContextWarning,
 	}), nil
 }
 
@@ -169,8 +171,34 @@ func TestSettingsRequiresAFlag(t *testing.T) {
 
 	err := runSettingsCmd(t, "c_kid")
 	c.Error(err, "settings with no flags")
-	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --notify", "error")
+	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --notify, --context-warning", "error")
 	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
+}
+
+// The context-warning flag sends the normalized level and "default" for the
+// adaptive default; every invalid value is refused before any request.
+func TestSettingsContextWarningFlag(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--context-warning", " 0.6 "), "settings --context-warning 0.6")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--context-warning", "default"), "settings --context-warning default")
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 2, "SetSettings requests")
+	c.Require().NotNil(reqs[0].ContextWarning, "context_warning for 0.6")
+	c.Eq("0.6", reqs[0].GetContextWarning(), "0.6 normalized")
+	c.Nil(reqs[0].Notify, "notify must stay unset when only context-warning is passed")
+	c.Require().NotNil(reqs[1].ContextWarning, "context_warning for default")
+	c.Eq("default", reqs[1].GetContextWarning(), "default")
+
+	for _, raw := range []string{"0", "0.2", "0.95", "abc", ""} {
+		err := runSettingsCmd(t, "c_kid", "--context-warning", raw)
+		c.Error(err, "settings --context-warning %q", raw)
+		if err != nil {
+			c.StrContains(err.Error(), fmt.Sprintf("context-warning %q is not \"default\" or a number from 0.3 to 0.9", raw), "error for %q", raw)
+		}
+	}
+	c.Len(stub.setSettingsRequests(), 2, "refused values must not reach the daemon")
 }
 
 // An unknown notify value is refused locally, before any network call.
@@ -229,11 +257,12 @@ func TestSettingsPlainOutputLines(t *testing.T) {
 	c := assert.NewAborting(t)
 	newSettingsHarness(t)
 
-	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--executors", "all", "--secrets", "none", "--notify", "result")
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--executors", "all", "--secrets", "none", "--notify", "result", "--context-warning", "0.6")
 	c.NoError(root.Execute(), "settings failed: %v\n%s", out.String())
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
-	c.Require().Len(lines, 3, "output lines: %q", out.String())
+	c.Require().Len(lines, 4, "output lines: %q", out.String())
 	c.Eq("c_kid: executors set to all", lines[0], "executors line")
 	c.Eq("c_kid: secrets set to none", lines[1], "secrets line")
 	c.Eq("c_kid: notify set to result", lines[2], "notify line")
+	c.Eq("c_kid: context warning set to 0.6", lines[3], "context warning line")
 }

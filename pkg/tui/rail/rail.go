@@ -186,6 +186,10 @@ type Node struct {
 	// normalized to "" by the daemon).
 	Notify string
 
+	// ContextWarning is the child's stored warning level: "" is the adaptive
+	// default, otherwise a fraction of the window.
+	ContextWarning string
+
 	// Routing is the child's stored routing spec in canonical form, empty
 	// when none. It is a READ-ONLY hint for the settings modal: SetRouting
 	// merges a delta and does not return the updated rail row.
@@ -729,13 +733,14 @@ func applySummarySettings(n *Node, s *rafikiv1.ChildSummary) {
 	}
 	n.SecretSet = append([]string(nil), s.GetSecretSet()...)
 	n.Notify = s.GetNotify()
+	n.ContextWarning = s.GetContextWarning()
 	n.Routing = s.GetRouting()
 }
 
 // SetSettings assigns childID's displayed operator-set fields directly from a
 // SetSettings response. Each nil argument means that field was not part of the
 // write and is left as stored; executors also marks the row's set known.
-func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]string, notify *string) {
+func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]string, notify *string, contextWarning *string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	n, ok := r.nodes[childID]
@@ -751,6 +756,9 @@ func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]strin
 	}
 	if notify != nil {
 		n.Notify = *notify
+	}
+	if contextWarning != nil {
+		n.ContextWarning = *contextWarning
 	}
 }
 

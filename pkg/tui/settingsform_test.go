@@ -80,6 +80,10 @@ func (f *settingsClient) SetSettings(_ context.Context, req *connect.Request[raf
 		n := req.Msg.GetNotify()
 		out.Notify = &n
 	}
+	if req.Msg.ContextWarning != nil {
+		cw := req.Msg.GetContextWarning()
+		out.ContextWarning = &cw
+	}
 	return connect.NewResponse(out), nil
 }
 
@@ -198,17 +202,20 @@ func TestSettingsFormOpensPrefilled(t *testing.T) {
 	ck.Eq("box-a, box-b", f.executors.Value(), "executors prefill")
 	ck.Eq("github, aws-*", f.secrets.Value(), "secrets prefill")
 	ck.Eq("result", f.notify.Value(), "notify prefill")
+	ck.Eq("default", f.contextWarning.Value(), "context warning prefill")
 	ck.Eq("", f.routing.Value(), "routing prefill")
 	ck.Eq("sort=price", f.currentRouting, "current routing hint")
 	view := ansi.Strip(f.view(80, 24))
 	ck.StrContains(view, "Settings for alpha", "title")
 	ck.StrContains(view, "sort=price", "routing hint")
 	ck.StrContains(view, "blank = unchanged, none = clear", "secrets hint")
+	ck.StrContains(view, "context warning: default = adaptive", "context warning hint")
 
 	empty := rail.Node{ExecutorSetKnown: true}
 	f2 := settingsFormFor(empty, nil)
 	ck.Eq("none", f2.secrets.Value(), "empty secret set renders none")
 	ck.Eq("all", f2.notify.Value(), "empty notify renders all")
+	ck.Eq("default", f2.contextWarning.Value(), "empty context warning renders default")
 	ck.StrContains(ansi.Strip(f2.view(80, 24)), "(none)", "empty routing hint")
 }
 
@@ -301,6 +308,63 @@ func TestSettingsFormSendsOnlyChangedRows(t *testing.T) {
 	ck.Nil(change.secrets, "secrets must be omitted")
 	ck.Require().NotNil(change.notify, "notify change is nil")
 	ck.Eq("result", *change.notify, "notify")
+}
+
+// An unchanged context warning row sends nothing, whether the child opened on
+// the adaptive default or on a stored fraction.
+func TestSettingsFormContextWarningUnchangedCarriesNothing(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	adaptive := settingsFormFor(rail.Node{ExecutorSetKnown: true, Notify: "all"}, nil)
+	ck.Eq("default", adaptive.contextWarning.Value(), "empty stored level opens as default")
+	change, problem := adaptive.params()
+	ck.Eq("", problem, "problem")
+	ck.Nil(change.contextWarning, "unchanged default must be omitted")
+
+	stored := settingsFormFor(rail.Node{ExecutorSetKnown: true, Notify: "all", ContextWarning: "0.6"}, nil)
+	ck.Eq("0.6", stored.contextWarning.Value(), "stored fraction prefills the row")
+	change, problem = stored.params()
+	ck.Eq("", problem, "problem")
+	ck.Nil(change.contextWarning, "unchanged fraction must be omitted")
+}
+
+// A changed context warning row is normalized and carried; "default" clears
+// a stored fraction.
+func TestSettingsFormContextWarningChangeIsCarried(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := settingsFormFor(rail.Node{ExecutorSetKnown: true, Notify: "all"}, nil)
+	f.contextWarning.SetValue("0.6")
+	change, problem := f.params()
+	ck.Eq("", problem, "problem")
+	ck.Require().NotNil(change.contextWarning, "context warning change is nil")
+	ck.Eq("0.6", *change.contextWarning, "context warning")
+	ck.Nil(change.executors, "executors must be omitted")
+	ck.Nil(change.notify, "notify must be omitted")
+
+	clearing := settingsFormFor(rail.Node{ExecutorSetKnown: true, Notify: "all", ContextWarning: "0.6"}, nil)
+	clearing.contextWarning.SetValue("default")
+	change, problem = clearing.params()
+	ck.Eq("", problem, "problem")
+	ck.Require().NotNil(change.contextWarning, "clearing context warning is nil")
+	ck.Eq("default", *change.contextWarning, "clearing sends default")
+}
+
+// An invalid context warning is refused locally, with no RPC and the form kept
+// open with the error.
+func TestSettingsFormContextWarningInvalidIsRefused(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &settingsClient{}
+	c := settingsCockpit(t, client, settingsSummary([]string{"ex_1"}, true, nil, "all", ""))
+	f := settingsFormFor(rail.Node{ExecutorSet: []string{"ex_1"}, ExecutorSetKnown: true, Notify: "all"}, nil)
+	c.settingsForm = f
+	for _, raw := range []string{"0", "0.2", "0.95", "abc", ""} {
+		f.err = ""
+		f.contextWarning.SetValue(raw)
+		_, cmd := c.handleKey(keyMsg("enter"))
+		ck.Nil(cmd, "enter on invalid context warning %q issued an RPC", raw)
+		ck.Require().NotNil(c.settingsForm, "form closed on invalid %q", raw)
+		ck.Eq(`context warning must be "default" or a number from 0.3 to 0.9`, f.err, "form error for %q", raw)
+	}
+	ck.Len(client.callList(), 0, "no RPC must be called")
 }
 
 // A blank secrets row is unchanged even when the child has stored patterns.
@@ -463,7 +527,7 @@ func TestSettingsPartialFailureKeepsFormAndReportsBoth(t *testing.T) {
 	ck.EqDeep([]string{"ex_2"}, node.ExecutorSet, "rail must take the response's stored executors")
 	ck.True(c.noticeAlert, "a partial failure is an alert")
 	ck.StrContains(c.notice, "settings for alpha", "alert names the agent")
-	ck.StrContains(c.notice, "executors/secrets/notify applied", "alert names what landed")
+	ck.StrContains(c.notice, "executors/secrets/notify/context warning applied", "alert names what landed")
 	ck.StrContains(c.notice, "routing failed", "alert names what failed")
 	ck.StrContains(c.notice, "bad routing", "alert carries the failure text")
 	ck.EqDeep([]string{"settings", "routing"}, client.callList(), "first submit calls")
@@ -504,7 +568,7 @@ func TestSettingsFailureSkipsRouting(t *testing.T) {
 	ck.Eq(f, c.settingsForm, "form must stay open")
 	ck.False(f.busy, "busy must clear")
 	ck.StrContains(f.err, "bad executors", "form error")
-	ck.StrContains(c.notice, "executors/secrets/notify failed", "alert names the failing RPC")
+	ck.StrContains(c.notice, "executors/secrets/notify/context warning failed", "alert names the failing RPC")
 	ck.StrContains(c.notice, "routing skipped", "alert says routing was skipped")
 	node, _ := c.rail.Get("c_1")
 	ck.EqDeep([]string{"ex_1"}, node.ExecutorSet, "rail must not be patched after a failed write")
@@ -515,16 +579,18 @@ func TestSettingsFailureSkipsRouting(t *testing.T) {
 func TestSettingsFullSuccessClosesFormAndPatchesRail(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	notify := "result"
+	contextWarning := "0.7"
 	client := &settingsClient{
 		listRows: []*rafikiv1.ExecutorRow{
 			{Id: "ex_1", Machine: "box-a"},
 			{Id: "ex_2", Machine: "box-b"},
 		},
 		settingsRes: &rafikiv1.SetSettingsResponse{
-			ChildId:   "c_1",
-			Executors: &rafikiv1.StringList{Items: []string{"ex_landed"}},
-			Secrets:   &rafikiv1.StringList{Items: []string{"aws-*"}},
-			Notify:    &notify,
+			ChildId:        "c_1",
+			Executors:      &rafikiv1.StringList{Items: []string{"ex_landed"}},
+			Secrets:        &rafikiv1.StringList{Items: []string{"aws-*"}},
+			Notify:         &notify,
+			ContextWarning: &contextWarning,
 		},
 	}
 	c := settingsCockpit(t, client, settingsSummary([]string{"ex_1"}, true, []string{"github"}, "all", "sort=price"))
@@ -537,6 +603,7 @@ func TestSettingsFullSuccessClosesFormAndPatchesRail(t *testing.T) {
 	f.executors.SetValue("box-b")
 	f.secrets.SetValue("none")
 	f.notify.SetValue("result")
+	f.contextWarning.SetValue("0.6")
 	f.routing.SetValue("prefer=fireworks")
 
 	_, cmd = c.handleKey(keyMsg("enter"))
@@ -549,6 +616,8 @@ func TestSettingsFullSuccessClosesFormAndPatchesRail(t *testing.T) {
 	ck.EqDeep([]string{"ex_2"}, req.GetExecutors().GetItems(), "request executors are ids")
 	ck.Len(req.GetSecrets().GetItems(), 0, "request secrets is the present empty set")
 	ck.Eq("result", req.GetNotify(), "request notify")
+	ck.Require().NotNil(req.ContextWarning, "request context_warning")
+	ck.Eq("0.6", req.GetContextWarning(), "request context_warning")
 	ck.EqDeep([]string{"prefer=fireworks"}, client.routingDeltas(), "routing deltas")
 
 	node, ok := c.rail.Get("c_1")
@@ -557,6 +626,7 @@ func TestSettingsFullSuccessClosesFormAndPatchesRail(t *testing.T) {
 	ck.EqDeep([]string{"ex_landed"}, node.ExecutorSet, "rail must take the response's stored executors, not the request's")
 	ck.EqDeep([]string{"aws-*"}, node.SecretSet, "rail must take the response's stored secrets")
 	ck.Eq("result", node.Notify, "rail must take the response's stored notify")
+	ck.Eq("0.7", node.ContextWarning, "rail must take the response's stored context warning, not the request's")
 	ck.Nil(c.settingsForm, "form must close on full success")
 	ck.StrContains(c.notice, "settings updated for alpha", "notice")
 }

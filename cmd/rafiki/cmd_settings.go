@@ -19,21 +19,26 @@ const settingsExecutorSetAll = "all"
 func newSettingsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "settings <id|name>",
-		Short: "Change a child's executor set, secret set and notify policy",
-		Long: "Change a child's executor set, secret set and/or notify policy with\n" +
+		Short: "Change a child's executor set, secret set, notify policy and context warning level",
+		Long: "Change a child's executor set, secret set, notify policy and context\n" +
+			"warning level with\n" +
 			"OPERATOR authority: unlike the agent-facing tools, this may target\n" +
 			"any child at any depth. Every field you omit is left unchanged;\n" +
 			"the write is atomic across the fields you pass.\n\n" +
 			"--executors is a comma-separated list of machine names or ids, or\n" +
 			"the single entry \"all\". --secrets is a comma-separated list of\n" +
 			"secret patterns, or the literal \"none\" for the empty set.\n" +
-			"--notify is \"all\" or \"result\".",
+			"--notify is \"all\" or \"result\". --context-warning is \"default\"\n" +
+			"for the adaptive default, or a fraction of the model window from\n" +
+			"0.3 to 0.9 at which the agent is warned that its context is\n" +
+			"nearly full.",
 		Args: cobra.ExactArgs(1),
 		RunE: runSettings,
 	}
 	cmd.Flags().String("executors", "", "executors this child may address: machine names, ids, or \"all\" (comma-separated)")
 	cmd.Flags().String("secrets", "", "secret patterns this child may use (comma-separated), or \"none\" for none")
 	cmd.Flags().String("notify", "", "when this child's progress wakes its spawner: all or result")
+	cmd.Flags().String("context-warning", "", "warning level for the context-full notice: \"default\", or a fraction of the window from 0.3 to 0.9")
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -43,6 +48,8 @@ func newSettingsCmd() *cobra.Command {
 	}
 	_ = cmd.RegisterFlagCompletionFunc("notify", cobra.FixedCompletions(
 		[]string{protocol.NotifyAll, protocol.NotifyResult}, cobra.ShellCompDirectiveNoFileComp))
+	_ = cmd.RegisterFlagCompletionFunc("context-warning", cobra.FixedCompletions(
+		[]string{protocol.ContextWarningDefault, "0.5", "0.6", "0.7", "0.8"}, cobra.ShellCompDirectiveNoFileComp))
 	_ = cmd.RegisterFlagCompletionFunc("executors", func(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		head, last := completionCommaHead(toComplete)
 		cands := append(completeExecutor(cmd, "", last), settingsExecutorSetAll)
@@ -98,9 +105,10 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	executorsChanged := cmd.Flags().Changed("executors")
 	secretsChanged := cmd.Flags().Changed("secrets")
 	notifyChanged := cmd.Flags().Changed("notify")
+	contextWarningChanged := cmd.Flags().Changed("context-warning")
 
-	if !executorsChanged && !secretsChanged && !notifyChanged {
-		return fmt.Errorf("pass at least one of --executors, --secrets, --notify")
+	if !executorsChanged && !secretsChanged && !notifyChanged && !contextWarningChanged {
+		return fmt.Errorf("pass at least one of --executors, --secrets, --notify, --context-warning")
 	}
 
 	req := &rafikiv1.SetSettingsRequest{}
@@ -127,6 +135,15 @@ func runSettings(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("notify %q is not one of \"all\", \"result\"", raw)
 		}
 		req.Notify = &normalized
+	}
+	if contextWarningChanged {
+		raw, _ := cmd.Flags().GetString("context-warning")
+		level, ok := protocol.NormalizeContextWarning(raw)
+		if !ok {
+			return fmt.Errorf("context-warning %q is not \"default\" or a number from 0.3 to 0.9", raw)
+		}
+		formatted := protocol.FormatContextWarning(level)
+		req.ContextWarning = &formatted
 	}
 
 	ep, err := newConnectEndpoint(cmd)
@@ -169,6 +186,9 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	}
 	if resp.Msg.Notify != nil {
 		fmt.Fprintf(w, "%s: notify set to %s\n", childID, resp.Msg.GetNotify())
+	}
+	if resp.Msg.ContextWarning != nil {
+		fmt.Fprintf(w, "%s: context warning set to %s\n", childID, resp.Msg.GetContextWarning())
 	}
 	return nil
 }

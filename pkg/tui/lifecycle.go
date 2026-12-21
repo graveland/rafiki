@@ -258,15 +258,16 @@ type settingsSetMsg struct {
 }
 
 // setSettingsCmd sends the changed rows: first SetSettings for executors,
-// secrets and/or notify, then the existing SetRouting for a non-empty routing
-// delta. A failed SetSettings skips routing, and the message says so.
+// secrets, notify and/or context warning, then the existing SetRouting for a
+// non-empty routing delta. A failed SetSettings skips routing, and the message
+// says so.
 func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, change settingsChange) tea.Cmd {
 	return func() tea.Msg {
 		msg := settingsSetMsg{origin: origin, childID: childID, name: name, change: change}
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
-		if change.executors != nil || change.secrets != nil || change.notify != nil {
+		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil {
 			req := &rafikiv1.SetSettingsRequest{ChildId: childID}
 			if change.executors != nil {
 				req.Executors = &rafikiv1.StringList{Items: append([]string{}, (*change.executors)...)}
@@ -277,6 +278,10 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 			if change.notify != nil {
 				n := *change.notify
 				req.Notify = &n
+			}
+			if change.contextWarning != nil {
+				cw := *change.contextWarning
+				req.ContextWarning = &cw
 			}
 			resp, err := c.client.SetSettings(ctx, connect.NewRequest(req))
 			if err != nil {
@@ -294,6 +299,10 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 				if sr.Notify != nil {
 					n := sr.GetNotify()
 					msg.result.Notify = &n
+				}
+				if sr.ContextWarning != nil {
+					cw := sr.GetContextWarning()
+					msg.result.ContextWarning = &cw
 				}
 			}
 		}
@@ -315,11 +324,11 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 // the form on full success, and on either failure keeps the form open with the
 // landed rows adopted so a retry sends only what did not land.
 func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
-	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil
+	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil
 	routingSent := m.change.routing != ""
 
 	if settingsSent && m.settingsErr == nil {
-		c.rail.SetSettings(m.childID, m.result.Executors, m.result.Secrets, m.result.Notify)
+		c.rail.SetSettings(m.childID, m.result.Executors, m.result.Secrets, m.result.Notify, m.result.ContextWarning)
 		if m.origin != nil {
 			m.origin.adoptSettingsResult(m.result)
 		}
@@ -345,12 +354,12 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 	var parts []string
 	if settingsSent {
 		if m.settingsErr != nil {
-			parts = append(parts, "executors/secrets/notify failed: "+trimRPCError(m.settingsErr))
+			parts = append(parts, "executors/secrets/notify/context warning failed: "+trimRPCError(m.settingsErr))
 			if routingSent {
 				parts = append(parts, "routing skipped")
 			}
 		} else {
-			parts = append(parts, "executors/secrets/notify applied")
+			parts = append(parts, "executors/secrets/notify/context warning applied")
 		}
 	}
 	if routingSent && m.settingsErr == nil && m.routingErr != nil {
