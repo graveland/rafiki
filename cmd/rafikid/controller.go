@@ -366,6 +366,11 @@ type Controller struct {
 	// lister answers conversation listing and visibility reads. Nil without a pool.
 	lister convlist.Lister
 
+	// conversationKeyStamps remembers, per child id, the provider_keys JSON
+	// value stampConversationKeys last wrote to the child's conversations. A
+	// child's entry is dropped when it closes; a zero value is ready to use.
+	conversationKeyStamps sync.Map
+
 	// stampedParents holds the children whose conversation parent link this
 	// daemon has settled, so writeRecordLastStatus's stamp costs no lookups on
 	// later row writes: either the conversation carries a parent (stamped here

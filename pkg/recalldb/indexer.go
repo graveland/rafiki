@@ -3,11 +3,14 @@ package recalldb
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/recall"
 )
@@ -254,27 +257,66 @@ func (s *Store) WriteWindows(ctx context.Context, conversationID string, ws []re
 	return tx.Commit(ctx)
 }
 
+// conversationChildJoinSQL finds the authoritative child row for a
+// conversation c: its own conversation_id first, then external_ref equal to
+// the child id, then a thread child_id:<thread>. Closed rows are included; the
+// thread arm skips a conversation that is another child's own so a native Task
+// subagent branch is never attributed to its parent.
+const conversationChildJoinSQL = `
+LEFT JOIN LATERAL (
+    SELECT ch.provider_keys
+      FROM conversations.child ch
+     WHERE ch.conversation_id = c.id
+        OR c.external_ref = ch.child_id
+        OR (c.external_ref LIKE replace(replace(ch.child_id,'_','\_'),'%','\%') || ':%' ESCAPE '\'
+            AND NOT EXISTS (SELECT 1 FROM conversations.child own
+                             WHERE own.conversation_id = c.id AND own.child_id <> ch.child_id))
+     ORDER BY CASE WHEN ch.conversation_id = c.id THEN 0
+                   WHEN c.external_ref = ch.child_id THEN 1
+                   ELSE 2 END,
+              ch.closed_at NULLS FIRST, ch.spawned_at DESC
+     LIMIT 1
+) ch ON TRUE`
+
+// conversationKeyNameSQL returns a non-null SQL expression for the key a
+// conversation resolves for providerArg, assuming the conversation alias c and
+// conversationChildJoinSQL's ch. It yields a stored key name, "central" for a
+// central-only row (ownerless, a legacy NULL conversation with no linked child,
+// or a linked child whose map is NULL), or "" meaning the owner's default:
+// NULL with a linked child uses that child's map; {} or a map without the
+// provider uses the owner's default, then central.
+func conversationKeyNameSQL(providerArg string) string {
+	return `CASE
+        WHEN c.owner_user_id IS NULL THEN 'central'
+        WHEN c.provider_keys IS NOT NULL THEN coalesce(nullif(c.provider_keys->>` + providerArg + `, ''), '')
+        WHEN ch.provider_keys IS NOT NULL THEN coalesce(nullif(ch.provider_keys->>` + providerArg + `, ''), '')
+        ELSE 'central'
+      END`
+}
+
 // backgroundOwnerFilterSQL returns the pending-work predicates for rows whose
-// owner column is ownerCol: exclude rows whose owner turned background work
-// off, and rows whose (owner, provider, effective key name) has a live
-// provider_key_block. keyExpr is the conversation's provider_keys JSONB
-// expression, or "" for memories (which have no conversation, so their
-// effective name is the owner's default, else central). An empty provider
-// returns "" so the query keeps its old shape when no provider is involved.
-func backgroundOwnerFilterSQL(b *sqlb, provider, ownerCol, keyExpr string) string {
+// owner column is ownerCol: background work off always excludes the owner, and
+// with a provider the query also excludes rows whose (owner, provider,
+// effective name) has a live provider_key_block. keyNameExpr is the
+// conversation key-name expression (conversationKeyNameSQL), or "" for
+// memories (no conversation; effective name is the owner's default, then
+// central). With no provider the block filter is skipped and the query keeps
+// its old shape apart from the background-off filter.
+func backgroundOwnerFilterSQL(b *sqlb, provider, ownerCol, keyNameExpr string) string {
+	filter := " AND (" + ownerCol + " IS NULL OR EXISTS (SELECT 1 FROM conversations.users u WHERE u.id = " + ownerCol +
+		" AND u.background_llm))"
 	if provider == "" {
-		return ""
+		return filter
 	}
 	p := b.arg(provider)
 	named := "NULL::text"
-	if keyExpr != "" {
-		named = "nullif(" + keyExpr + "->>" + p + ", '')"
+	if keyNameExpr != "" {
+		named = "nullif(" + keyNameExpr + ", '')"
 	}
 	defaultName := "(SELECT pk.name FROM conversations.provider_key pk WHERE pk.owner_user_id = " + ownerCol +
 		" AND pk.provider = " + p + " AND pk.is_default)"
 	effective := "CASE WHEN " + ownerCol + " IS NULL THEN 'central' ELSE coalesce(" + named + ", " + defaultName + ", 'central') END"
-	return " AND (" + ownerCol + " IS NULL OR EXISTS (SELECT 1 FROM conversations.users u WHERE u.id = " + ownerCol + " AND u.background_llm))" +
-		" AND NOT EXISTS (SELECT 1 FROM conversations.provider_key_block b WHERE b.owner_user_id = " + ownerCol +
+	return filter + " AND NOT EXISTS (SELECT 1 FROM conversations.provider_key_block b WHERE b.owner_user_id = " + ownerCol +
 		" AND b.provider = " + p + " AND b.name = " + effective + " AND b.blocked_until > now())"
 }
 
@@ -282,29 +324,38 @@ func backgroundOwnerFilterSQL(b *sqlb, provider, ownerCol, keyExpr string) strin
 // summaries, and windows that are sealed or whose conversation is stopped.
 // Conversation-derived rows exclude the daemon's own machine conversations.
 // provider is the provider whose user keys apply ("" when the embedding
-// endpoint uses only its own key); when set, rows of owners who turned
-// background work off and rows using a currently blocked key are excluded.
-// Each source gets an even share of limit, so one table cannot starve the
-// others; sources order their rows oldest first.
+// endpoint uses only its own key); when set, rows using a currently blocked
+// key are excluded. Rows of owners who turned background work off are always
+// excluded. Each source gets an even share of limit, so one table cannot
+// starve the others; sources order their rows oldest first.
 func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int, providers ...string) ([]recall.EmbedItem, error) {
-	if limit <= 0 {
-		return nil, nil
-	}
 	provider := ""
 	if len(providers) > 0 {
 		provider = providers[0]
 	}
-	per := (limit + 2) / 3
+	return s.PendingEmbedsUntil(ctx, model, limit, provider, time.Time{})
+}
 
-	memories, err := s.pendingMemoryEmbeds(ctx, model, provider, per)
+// PendingEmbedsUntil is PendingEmbeds with an ownerless-work exclusion
+// deadline: while ownerlessUnusableUntil is in the future and a provider is
+// configured, ownerless rows are left out so a dead central key cannot fill
+// every batch's LIMIT. The rows are never dropped or marked done.
+func (s *Store) PendingEmbedsUntil(ctx context.Context, model string, limit int, provider string, ownerlessUnusableUntil time.Time) ([]recall.EmbedItem, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	per := (limit + 2) / 3
+	excludeOwnerless := provider != "" && ownerlessUnusableUntil.After(time.Now())
+
+	memories, err := s.pendingMemoryEmbeds(ctx, model, provider, excludeOwnerless, per)
 	if err != nil {
 		return nil, err
 	}
-	summaries, err := s.pendingSummaryEmbeds(ctx, model, provider, per)
+	summaries, err := s.pendingSummaryEmbeds(ctx, model, provider, excludeOwnerless, per)
 	if err != nil {
 		return nil, err
 	}
-	windows, err := s.pendingWindowEmbeds(ctx, model, provider, per)
+	windows, err := s.pendingWindowEmbeds(ctx, model, provider, excludeOwnerless, per)
 	if err != nil {
 		return nil, err
 	}
@@ -315,13 +366,16 @@ func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int, prov
 	return out, nil
 }
 
-func (s *Store) pendingMemoryEmbeds(ctx context.Context, model, provider string, per int) ([]recall.EmbedItem, error) {
+func (s *Store) pendingMemoryEmbeds(ctx context.Context, model, provider string, excludeOwnerless bool, per int) ([]recall.EmbedItem, error) {
 	var b sqlb
 	modelArg := b.arg(model)
 	b.WriteString(`SELECT m.id::text, m.path::text, m.body, coalesce(m.owner_user_id::text, '')
 		FROM conversations.memory m
 		WHERE (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM ` + modelArg + `) AND m.deleted_at IS NULL AND m.published`)
 	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "m.owner_user_id", ""))
+	if excludeOwnerless {
+		b.WriteString(" AND m.owner_user_id IS NOT NULL")
+	}
 	b.WriteString(` ORDER BY m.updated_at LIMIT ` + strconv.Itoa(per))
 	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
@@ -342,20 +396,32 @@ func (s *Store) pendingMemoryEmbeds(ctx context.Context, model, provider string,
 	return out, rows.Err()
 }
 
-func (s *Store) pendingSummaryEmbeds(ctx context.Context, model, provider string, per int) ([]recall.EmbedItem, error) {
+func (s *Store) pendingSummaryEmbeds(ctx context.Context, model, provider string, excludeOwnerless bool, per int) ([]recall.EmbedItem, error) {
 	var b sqlb
 	modelArg := b.arg(model)
 	excludedSQL := b.arg(excludedArg(recall.ExcludedEntrypoints))
-	providerArg := b.arg(provider)
-	keyNameExpr := "coalesce(c.provider_keys->>" + providerArg + ", '')"
+	keyNameExpr := "''::text"
+	filterExpr := ""
+	if provider != "" {
+		providerArg := b.arg(provider)
+		keyNameExpr = conversationKeyNameSQL(providerArg)
+		filterExpr = keyNameExpr
+	}
 	b.WriteString(`SELECT s.id::text, s.title, s.summary, coalesce(c.name, ''), ` + repoBaseSQL + `, c.origin_entrypoint, c.created_at,
 			coalesce(c.owner_user_id::text, ''), ` + keyNameExpr + `
 		FROM conversations.conversation_summary s
-		JOIN conversations.conversation c ON c.id = s.conversation_id
+		JOIN conversations.conversation c ON c.id = s.conversation_id`)
+	if provider != "" {
+		b.WriteString(conversationChildJoinSQL)
+	}
+	b.WriteString(`
 		WHERE (s.embedding IS NULL OR s.embedding_model IS DISTINCT FROM ` + modelArg + `)
 		  AND c.origin_entrypoint <> ALL(` + excludedSQL + `)
 		  AND NOT c.derived_skip`)
-	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "c.owner_user_id", "c.provider_keys"))
+	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "c.owner_user_id", filterExpr))
+	if excludeOwnerless {
+		b.WriteString(" AND c.owner_user_id IS NOT NULL")
+	}
 	b.WriteString(` ORDER BY s.created_at LIMIT ` + strconv.Itoa(per))
 	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
@@ -381,21 +447,33 @@ func (s *Store) pendingSummaryEmbeds(ctx context.Context, model, provider string
 	return out, rows.Err()
 }
 
-func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string, per int) ([]recall.EmbedItem, error) {
+func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string, excludeOwnerless bool, per int) ([]recall.EmbedItem, error) {
 	var b sqlb
 	modelArg := b.arg(model)
 	excludedSQL := b.arg(excludedArg(recall.ExcludedEntrypoints))
-	providerArg := b.arg(provider)
-	keyNameExpr := "coalesce(c.provider_keys->>" + providerArg + ", '')"
+	keyNameExpr := "''::text"
+	filterExpr := ""
+	if provider != "" {
+		providerArg := b.arg(provider)
+		keyNameExpr = conversationKeyNameSQL(providerArg)
+		filterExpr = keyNameExpr
+	}
 	b.WriteString(`SELECT w.id::text, w.text, coalesce(c.name, ''), ` + repoBaseSQL + `, c.origin_entrypoint, c.created_at,
 			coalesce(c.owner_user_id::text, ''), ` + keyNameExpr + `
 		FROM conversations.conversation_window w
-		JOIN conversations.conversation c ON c.id = w.conversation_id
+		JOIN conversations.conversation c ON c.id = w.conversation_id`)
+	if provider != "" {
+		b.WriteString(conversationChildJoinSQL)
+	}
+	b.WriteString(`
 		WHERE (w.embedding IS NULL OR w.embedding_model IS DISTINCT FROM ` + modelArg + `)
 		  AND c.origin_entrypoint <> ALL(` + excludedSQL + `)
 		  AND (w.sealed OR coalesce(` + stoppedSQL + `, false))
 		  AND NOT c.derived_skip`)
-	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "c.owner_user_id", "c.provider_keys"))
+	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "c.owner_user_id", filterExpr))
+	if excludeOwnerless {
+		b.WriteString(" AND c.owner_user_id IS NOT NULL")
+	}
 	b.WriteString(` ORDER BY w.created_at LIMIT ` + strconv.Itoa(per))
 	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
@@ -419,6 +497,34 @@ func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string,
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// ConversationKeySelection reads a conversation's owner and authoritative
+// provider-key map for background work: the conversation's own provider_keys
+// when present, else its linked child row's (closed rows included). centralOnly
+// is true when the row must resolve to central for every provider: a SQL-NULL
+// conversation with no linked child, or a linked child whose map is NULL.
+func ConversationKeySelection(ctx context.Context, pool *pgxpool.Pool, conversationID string) (owner string, keys map[string]string, centralOnly bool, err error) {
+	var convRaw, childRaw []byte
+	err = pool.QueryRow(ctx, `SELECT coalesce(c.owner_user_id::text, ''), c.provider_keys, ch.provider_keys
+		FROM conversations.conversation c`+conversationChildJoinSQL+`
+		WHERE c.id = $1::uuid`, conversationID).Scan(&owner, &convRaw, &childRaw)
+	if err != nil {
+		return "", nil, false, err
+	}
+	if convRaw != nil {
+		if err := json.Unmarshal(convRaw, &keys); err != nil {
+			return "", nil, false, err
+		}
+		return owner, keys, false, nil
+	}
+	if childRaw == nil {
+		return owner, nil, true, nil
+	}
+	if err := json.Unmarshal(childRaw, &keys); err != nil {
+		return "", nil, false, err
+	}
+	return owner, keys, false, nil
 }
 
 // BlockProviderKey marks owner's key unusable for background work until until.

@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"sync"
 )
 
 // stampConversationKeysSQL copies a child row's provider-key selection onto the
@@ -36,21 +35,8 @@ UPDATE conversations.conversation c
         OR (c.external_ref LIKE replace(replace($1,'_','\_'),'%','\%') || ':%' ESCAPE '\'
             AND NOT EXISTS (SELECT 1 FROM conversations.child own
                              WHERE own.conversation_id = c.id
-                               AND own.child_id <> $1)))`
-
-// conversationKeyStampKey identifies one child's last stamped selection on a
-// Controller. Keyed by the Controller pointer so two controllers in one process
-// (tests) never share a memo.
-type conversationKeyStampKey struct {
-	c     *Controller
-	child string
-}
-
-// conversationKeyStamps remembers the provider_keys value last stamped for a
-// child. Unlike the parent memo, this records the VALUE rather than "done":
-// the selection is allowed to change later, and a change must be stamped
-// again.
-var conversationKeyStamps sync.Map
+                               AND own.child_id <> $1)))
+   RETURNING c.provider_keys::text`
 
 // conversationKeysMemoValue renders a child's selection for comparison. NULL
 // (nil) and an explicit empty map are distinct and must stay distinct.
@@ -67,12 +53,26 @@ func conversationKeysMemoValue(keys map[string]string) string {
 	return string(b)
 }
 
+// conversationKeysMemoJSON canonicalizes the provider_keys JSON the stamp
+// returned from the database, so a failed settings persist cannot memoize a
+// value the DB does not hold: the memo records what the UPDATE actually wrote.
+func conversationKeysMemoJSON(raw *string) string {
+	if raw == nil {
+		return "null"
+	}
+	var keys map[string]string
+	if err := json.Unmarshal([]byte(*raw), &keys); err != nil {
+		return "?"
+	}
+	return conversationKeysMemoValue(keys)
+}
+
 // stampConversationKeys copies the child's current provider-key selection onto
-// its conversations. It follows later changes: it remembers the last value
-// stamped per child, so an unchanged selection costs no query at all and a
-// changed one stamps again. A zero-row stamp (no linked conversation exists
-// yet) is not memoized, so the next row write retries. The stamp never touches
-// updated_at.
+// its conversations. It follows later changes: it remembers on the Controller
+// the last value the database stamped per child, so an unchanged selection
+// costs no query and a changed one stamps again. A zero-row stamp (no linked
+// conversation exists yet) is not memoized, so the next row write retries. The
+// memo is dropped when the child closes. The stamp never touches updated_at.
 func (c *Controller) stampConversationKeys(ctx context.Context, childID string) error {
 	if c.pool == nil || c.st == nil {
 		return nil
@@ -81,17 +81,37 @@ func (c *Controller) stampConversationKeys(ctx context.Context, childID string) 
 	if !ok {
 		return nil
 	}
-	value := conversationKeysMemoValue(snap.ProviderKeys)
-	key := conversationKeyStampKey{c: c, child: childID}
-	if last, ok := conversationKeyStamps.Load(key); ok && last.(string) == value {
+	want := conversationKeysMemoValue(snap.ProviderKeys)
+	if last, ok := c.conversationKeyStamps.Load(childID); ok && last.(string) == want {
 		return nil
 	}
-	tag, err := c.pool.Exec(ctx, stampConversationKeysSQL, childID)
+	rows, err := c.pool.Query(ctx, stampConversationKeysSQL, childID)
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() > 0 {
-		conversationKeyStamps.Store(key, value)
+	defer rows.Close()
+	stamped := ""
+	updated := false
+	for rows.Next() {
+		var raw *string
+		if err := rows.Scan(&raw); err != nil {
+			return err
+		}
+		if !updated {
+			stamped = conversationKeysMemoJSON(raw)
+			updated = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if updated {
+		c.conversationKeyStamps.Store(childID, stamped)
 	}
 	return nil
+}
+
+// forgetConversationKeyStamp drops a closed child's memo entry.
+func (c *Controller) forgetConversationKeyStamp(childID string) {
+	c.conversationKeyStamps.Delete(childID)
 }

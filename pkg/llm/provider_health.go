@@ -81,10 +81,24 @@ func failureObservation(ref turnRef, d providerDecision, err error) routing.Obse
 // classifier (errors.As for *msg.APIError, FailoverWorthy, the retry rules)
 // still sees the real error; it exists so the no-eligible resend can tell a
 // refusal of the pinned request from a refusal of a fallback nobody pinned.
-type fallbackError struct{ err error }
+type fallbackError struct {
+	provider string
+	err      error
+}
 
 func (e fallbackError) Error() string { return e.err.Error() }
 func (e fallbackError) Unwrap() error { return e.err }
+
+// FallbackProvider returns the provider name a fallback-chain error came
+// from, or "" when err was not produced by the fallback chain. It lets a
+// caller attribute a refusal to the provider that actually answered it.
+func FallbackProvider(err error) string {
+	var fb fallbackError
+	if errors.As(err, &fb) {
+		return fb.provider
+	}
+	return ""
+}
 
 // clipFailureDetail is the first failureDetailBytes of err's message, or "" for
 // a nil error.

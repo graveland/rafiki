@@ -23,6 +23,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
+	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
@@ -143,7 +144,7 @@ func (c *llmCompleter) ContextWindow() (int, bool) {
 func (c *llmCompleter) Complete(ctx context.Context, ownerUserID, system, user string, maxTokens int) (recall.Completion, error) {
 	// ownerUserID is a conversations.users id; "" is the analyze path's
 	// unattributed shape for the daemon's own LLM jobs.
-	sendCtx, effective, err := c.backgroundContext(ctx)
+	sendCtx, effective, fallbacks, _, err := c.backgroundContext(ctx)
 	if err != nil {
 		return recall.Completion{}, err
 	}
@@ -158,13 +159,20 @@ func (c *llmCompleter) Complete(ctx context.Context, ownerUserID, system, user s
 			return recall.Completion{}, err
 		}
 		if skip {
-			return recall.Completion{}, recall.ErrSummarySkipped
+			return recall.Completion{}, &recall.KeyUnavailableError{
+				Provider: c.providerName, Name: effective, Err: recall.ErrSummarySkipped,
+			}
 		}
 		client = chatClient
 	}
+	fallbackChain := fallbacks
+	if fallbackChain == nil {
+		fallbackChain = emptyBackgroundFallback
+	}
 	conv, err := client.Conversation(sendCtx,
 		llm.NewConversation(ownerUserID, recall.SummaryEntrypoint),
-		llm.Model(c.model), llm.SystemText(system))
+		llm.Model(c.model), llm.SystemText(system),
+		llm.Fallback(fallbackChain...))
 	if err != nil {
 		return recall.Completion{}, c.summaryError(sendCtx, err, effective)
 	}
@@ -189,71 +197,181 @@ func (c *llmCompleter) Complete(ctx context.Context, ownerUserID, system, user s
 	}, nil
 }
 
-// backgroundContext attaches the background selection for the summary model's
-// provider (and its configured fallbacks) to ctx. A context without a
-// selection resolves to central only and is left as it is. An empty named key
-// means the owner's default key, then central.
-func (c *llmCompleter) backgroundContext(ctx context.Context) (context.Context, string, error) {
+// emptyBackgroundFallback is a non-nil empty fallback chain: llm.Fallback
+// treats nil as "use the provider's configured chain" and an empty non-nil
+// slice as "no failover".
+var emptyBackgroundFallback = []string{}
+
+// backgroundContext attaches the background selection the summary model's
+// provider uses. Background failover runs only from a central key to a central
+// key: if the primary resolves to a named key there is no failover at all, and
+// a fallback stays in the chain only when its own key for this conversation is
+// central too. A context with no selection resolves to central only.
+func (c *llmCompleter) backgroundContext(ctx context.Context) (context.Context, string, []string, bool, error) {
 	owner, sel, ok := providerkeys.SelectionFrom(ctx)
-	if !ok || sel == nil {
-		return ctx, providerkeys.Central, nil
-	}
 	primary := c.providerName
-	names := make([]string, 0, 1+len(c.providerFallback))
-	if primary != "" {
-		names = append(names, primary)
+	if primary == "" {
+		return ctx, providerkeys.Central, nil, false, nil
 	}
-	names = append(names, c.providerFallback...)
-	if len(names) == 0 {
-		return ctx, providerkeys.Central, nil
+	if !ok || sel == nil {
+		// No selection context means central only for every provider.
+		return ctx, providerkeys.Central, c.providerFallback, false, nil
 	}
-	out := providerkeys.Selection{}
-	effective := providerkeys.Central
-	for _, provider := range names {
-		raw := ""
-		if provider == primary && sel != nil {
-			raw = sel[primary]
-		}
-		name, err := c.keys.backgroundKeyName(ctx, owner, provider, raw)
-		if err != nil {
-			return ctx, backgroundKeyFallbackName(raw), &recall.KeyUnavailableError{
-				Provider: provider, Name: backgroundKeyFallbackName(raw), Err: err,
+	metaKeys, centralOnly, metaOK := recall.ConversationKeysFrom(ctx)
+	primaryName, err := backgroundEffectiveName(ctx, c.keys, owner, primary, metaKeys, metaOK, centralOnly, sel, primary)
+	if err != nil {
+		return ctx, backgroundKeyFallbackName(sel[primary]), nil, false, err
+	}
+	named := primaryName != providerkeys.Central
+	var allowed []string
+	out := providerkeys.Selection{primary: primaryName}
+	if !named {
+		for _, fb := range c.providerFallback {
+			fbName, err := backgroundEffectiveName(ctx, c.keys, owner, fb, metaKeys, metaOK, centralOnly, sel, fb)
+			if err != nil {
+				return ctx, primaryName, nil, false, err
+			}
+			if fbName == providerkeys.Central {
+				allowed = append(allowed, fb)
+				out[fb] = providerkeys.Central
 			}
 		}
-		out[provider] = name
-		if provider == primary {
-			effective = name
+	}
+	if named && c.client != nil && c.client.Breakers() != nil {
+		if b := c.client.Breakers().For(primary, backgroundKeyID(owner, primary, primaryName)); b != nil && b.Open() {
+			return ctx, primaryName, nil, true, &recall.KeyUnavailableError{
+				Provider: primary, Name: primaryName, BlockFor: 5 * time.Minute,
+				Err: errors.New("provider breaker is open"),
+			}
 		}
 	}
-	return providerkeys.WithSelection(ctx, owner, out), effective, nil
+	return providerkeys.WithSelection(ctx, owner, out), primaryName, allowed, named, nil
 }
 
-// summaryError translates a completion failure: a key failure becomes a
-// *recall.KeyUnavailableError naming the key, never a summary failure.
+// backgroundEffectiveName resolves the effective key name for provider from a
+// conversation's authoritative map and central-only marker, then the selection
+// map, then the owner's default, then central.
+func backgroundEffectiveName(ctx context.Context, keys *providerKeys, owner, provider string, named map[string]string, metaOK, centralOnly bool, sel providerkeys.Selection, providerKey string) (string, error) {
+	if owner == "" || centralOnly {
+		return providerkeys.Central, nil
+	}
+	name := ""
+	if sel != nil {
+		name = sel[providerKey]
+	}
+	if name == "" && metaOK {
+		name = named[provider]
+	}
+	if name == "" && sel != nil {
+		name = sel[providerKey]
+	}
+	return keys.backgroundKeyName(ctx, owner, provider, name)
+}
+
+// backgroundKeyID matches the llm credential ID providerKeys.credential builds.
+func backgroundKeyID(owner, provider, name string) string {
+	if owner == "" || name == "" || name == providerkeys.Central {
+		return "central"
+	}
+	return owner + "/" + provider + "/" + name
+}
+
+// summaryError translates a completion failure. Only a definitive key failure
+// (missing or undecryptable key) or an upstream 401/402/403 becomes a
+// *recall.KeyUnavailableError, which records a block; a transient error stays
+// an ordinary error and counts as a summary failure. A refusal from a fallback
+// provider is attributed to that provider and its key.
 func (c *llmCompleter) summaryError(ctx context.Context, err error, effective string) error {
 	if err == nil {
 		return nil
 	}
+	if !isKeyBlockFailure(err) {
+		return fmt.Errorf("recall summaries: %w", err)
+	}
+	provider := c.providerName
+	if fb := llm.FallbackProvider(err); fb != "" {
+		provider = fb
+	}
 	var keyErr *llm.KeyUnavailableError
-	if errors.As(err, &keyErr) {
-		name := ""
-		if keyErr.Provider == c.providerName {
-			name = effective
-		} else if _, sel, ok := providerkeys.SelectionFrom(ctx); ok && sel != nil {
-			name = sel[keyErr.Provider]
+	if errors.As(err, &keyErr) && keyErr.Provider != "" {
+		provider = keyErr.Provider
+	}
+	name := effective
+	if provider != c.providerName {
+		name = ""
+		if _, sel, ok := providerkeys.SelectionFrom(ctx); ok && sel != nil {
+			name = sel[provider]
 		}
 		if name == "" {
-			var missing *providerkeys.MissingError
-			if errors.As(err, &missing) && missing.Name != "" {
-				name = missing.Name
-			}
+			name = providerkeys.Central
 		}
-		return &recall.KeyUnavailableError{Provider: keyErr.Provider, Name: name, Err: err}
 	}
-	if recall.IsKeyFailure(err) {
-		return &recall.KeyUnavailableError{Provider: c.providerName, Name: effective, Err: err}
+	if name == "" {
+		var missing *providerkeys.MissingError
+		if errors.As(err, &missing) && missing.Name != "" {
+			name = missing.Name
+		}
 	}
-	return fmt.Errorf("recall summaries: %w", err)
+	if name == "" {
+		name = providerkeys.Central
+	}
+	return &recall.KeyUnavailableError{Provider: provider, Name: name, Err: err}
+}
+
+// statusCoder is implemented by an upstream refusal carrying its HTTP status.
+type statusCoder interface {
+	HTTPStatus() (int, []byte)
+}
+
+// isDefinitiveKeyFailure reports that the key itself is unusable: it is
+// missing, or sealed under another secrets key. A transient store, context or
+// database error is not definitive and must never create a block.
+func isDefinitiveKeyFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var missing *providerkeys.MissingError
+	if errors.As(err, &missing) {
+		return true
+	}
+	return errors.Is(err, providerkeysdb.ErrUndecryptable)
+}
+
+// isKeyBlockFailure reports whether err is a key failure that blocks its key:
+// MissingError/undecryptable or an upstream 401, 402 or 403.
+func isKeyBlockFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	if isDefinitiveKeyFailure(err) {
+		return true
+	}
+	var sc statusCoder
+	if errors.As(err, &sc) {
+		status, _ := sc.HTTPStatus()
+		switch status {
+		case 401, 402, 403:
+			return true
+		}
+	}
+	return false
+}
+
+// keyRefusalReason renders a value-free block reason: the HTTP status when the
+// failure is an upstream refusal, otherwise "key unavailable". No upstream
+// body or arbitrary error text is ever stored.
+func keyRefusalReason(err error) string {
+	if err == nil {
+		return "key unavailable"
+	}
+	var sc statusCoder
+	if errors.As(err, &sc) {
+		status, _ := sc.HTTPStatus()
+		if status != 0 {
+			return fmt.Sprintf("upstream refused with HTTP %d", status)
+		}
+	}
+	return "key unavailable"
 }
 
 // ownerCredentialChecker reports whether an owner has a usable stored login
@@ -277,10 +395,10 @@ func (c *llmCompleter) chatGPTClient(ctx context.Context, owner string) (*llm.Cl
 		has, err := checker.HasCredential(ctx, owner, p.Name)
 		if err != nil {
 			if c.logger != nil {
-				c.logger.Warn("recall summaries: could not check the owner's ChatGPT login; skipping",
+				c.logger.Warn("recall summaries: could not check the owner's ChatGPT login",
 					"provider", p.Name, "error", err)
 			}
-			return nil, true, nil
+			return nil, false, fmt.Errorf("recall summaries: check ChatGPT login: %w", err)
 		}
 		if !has {
 			return nil, true, nil
@@ -789,22 +907,24 @@ func (k *providerKeys) backgroundKeyName(ctx context.Context, owner, provider, n
 }
 
 // backgroundEmbedKey resolves the embeddings credential for one group from the
-// selection stored on ctx. A failure is a *recall.KeyUnavailableError naming
-// the effective key so the indexer can block it.
+// selection stored on ctx. Only a definitive key failure (missing or
+// undecryptable) becomes a *recall.KeyUnavailableError naming the effective
+// key; a transient store or context error is returned as-is so it stops the
+// pass without blocking the key.
 func (k *providerKeys) backgroundEmbedKey(ctx context.Context, provider, owner, name string) (embed.ResolvedKey, error) {
 	effective, err := k.backgroundKeyName(ctx, owner, provider, name)
 	if err != nil {
-		return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: provider, Name: backgroundKeyFallbackName(name), Err: err}
+		return embed.ResolvedKey{}, err
 	}
 	if k == nil {
-		return embed.ResolvedKey{}, &recall.KeyUnavailableError{
-			Provider: provider, Name: effective,
-			Err: errors.New("provider keys are not configured"),
-		}
+		return embed.ResolvedKey{}, errors.New("provider keys are not configured")
 	}
 	value, err := k.Value(ctx, providerkeys.Ref{Owner: owner, Provider: provider, Name: effective})
 	if err != nil {
-		return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: provider, Name: effective, Err: err}
+		if isDefinitiveKeyFailure(err) {
+			return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: provider, Name: effective, Err: err}
+		}
+		return embed.ResolvedKey{}, err
 	}
 	return embed.ResolvedKey{Value: value, Name: effective}, nil
 }
@@ -830,13 +950,17 @@ func (k *providerKeys) blockBackgroundKey(ctx context.Context, owner, provider, 
 
 // backgroundSelectionFor resolves the selection background work on a
 // conversation uses: every provider that takes a key gets the conversation's
-// named key for it, else the owner's default, else central.
-func backgroundSelectionFor(ctx context.Context, keys *providerKeys, prov *providers.Set, owner string, named map[string]string) (providerkeys.Selection, error) {
+// effective named key for it (its map, central-only rule, owner's default,
+// then central).
+func backgroundSelectionFor(ctx context.Context, keys *providerKeys, prov *providers.Set, owner string, named map[string]string, centralOnly bool) (providerkeys.Selection, error) {
 	if prov == nil && keys != nil {
 		prov = keys.providerSet()
 	}
 	out := providerkeys.Selection{}
 	if prov == nil {
+		if centralOnly {
+			return out, nil
+		}
 		for provider, name := range named {
 			if name != "" {
 				out[provider] = name
@@ -849,11 +973,7 @@ func backgroundSelectionFor(ctx context.Context, keys *providerKeys, prov *provi
 		if !ok || !providerTakesKey(p) {
 			continue
 		}
-		raw := ""
-		if named != nil {
-			raw = named[provider]
-		}
-		name, err := keys.backgroundKeyName(ctx, owner, provider, raw)
+		name, err := backgroundEffectiveName(ctx, keys, owner, provider, named, true, centralOnly, nil, provider)
 		if err != nil {
 			return nil, err
 		}

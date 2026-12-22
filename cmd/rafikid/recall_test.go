@@ -9,6 +9,7 @@ package main
 // and skips without RAFIKI_TEST_DSN, like every other DB-gated test here.
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -21,6 +22,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"go.graveland.dev/rafiki/pkg/embed"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
@@ -28,9 +31,12 @@ import (
 	"go.graveland.dev/rafiki/pkg/llm/llmtest"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
+	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/recalldb"
 	"go.graveland.dev/rafiki/pkg/routing"
+	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -771,6 +777,10 @@ func TestSummaryCompleterSkipsWithoutAChatGPTLogin(t *testing.T) {
 	comp := newSummaryCompleter(client, set, "chatgpt/gpt-summary")
 	_, err = comp.Complete(context.Background(), "owner-1", "system", "user", 512)
 	c.True(errors.Is(err, recall.ErrSummarySkipped), "a ChatGPT summary provider with no owner login skips, got %v", err)
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "the skip is a key-unavailable block so the pending row stops taking a LIMIT slot")
+	c.Eq("chatgpt", keyErr.Provider, "provider")
+	c.Eq("central", keyErr.Name, "effective key name")
 }
 
 func TestSummaryCompleterNoSelectionResolvesCentralOnly(t *testing.T) {
@@ -933,9 +943,10 @@ func TestSummaryCompleterChatGPTCredentialCheckErrorSkips(t *testing.T) {
 	creds := &fakeSummaryCreds{hasErr: errors.New("credential store down")}
 	comp := newSummaryCompleter(client, set, "chatgpt/gpt-summary", recallDeps{creds: creds, logger: discardLogger()})
 	got, skip, err := comp.chatGPTClient(context.Background(), "owner-1")
-	c.Require().NoError(err, "a credential-check error skips rather than failing the pass")
-	c.True(skip, "skip")
+	c.Require().Error(err, "a credential-store error is transient, not a quiet skip")
+	c.False(skip, "not skipped")
 	c.True(got == nil, "no client")
+	c.False(isKeyBlockFailure(err), "a transient credential-check error must not block the key")
 	c.Eq(0, creds.tokenCalls, "no sender is built")
 }
 
@@ -1011,4 +1022,549 @@ func TestRecallEmbeddingsProviderWiresUserKeys(t *testing.T) {
 	c.Require().NoError(err, "embed without provider")
 	c.Require().Len(auths, 2, "second request")
 	c.Eq("Bearer sk-central-123456", auths[1], "only api_key_env is used when provider is unset")
+}
+
+// backgroundAnthropicServer answers one Anthropic-shaped summary call with the
+// chosen status and records the Authorization header and hit count.
+func backgroundAnthropicServer(t *testing.T, status int, auths *[]string, hits *int) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*hits++
+		*auths = append(*auths, r.Header.Get("X-Api-Key"))
+		w.Header().Set("Content-Type", "application/json")
+		if status != http.StatusOK {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(`{"type":"error","error":{"type":"authentication_error","message":"refused"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"the summary"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func summaryFallbackProvider(aURL, bURL string) *providers.Set {
+	return &providers.Set{
+		DefaultProvider: "a",
+		Providers: map[string]providers.Provider{
+			"a": {Name: "a", Kind: providers.KindAnthropic, BaseURL: aURL, APIKeyEnv: "PK_A_CENTRAL", Fallback: []string{"b"}},
+			"b": {Name: "b", Kind: providers.KindAnthropic, BaseURL: bURL, APIKeyEnv: "PK_B_CENTRAL"},
+		},
+	}
+}
+
+func summaryBackgroundContext(owner, primaryKey string, convMap map[string]string) context.Context {
+	ctx := providerkeys.WithSelection(context.Background(), owner,
+		providerkeys.Selection{"a": primaryKey})
+	return recall.WithConversationKeys(ctx, convMap, false)
+}
+
+func TestSummariesFailOverOnlyCentralToCentral(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		convMap    map[string]string
+		primaryKey string
+	}{
+		{"both named", map[string]string{"a": "acme", "b": "acme"}, "acme"},
+		{"named primary, central fallback", map[string]string{"a": "acme", "b": "central"}, "acme"},
+		{"named primary only", map[string]string{"a": "acme"}, "acme"},
+	} {
+		for _, failure := range []string{"402", "500", "open-breaker"} {
+			t.Run(tc.name+"/"+failure, func(t *testing.T) {
+				ck := assert.NewAborting(t)
+				aStatus := http.StatusOK
+				switch failure {
+				case "402":
+					aStatus = http.StatusPaymentRequired
+				case "500":
+					aStatus = http.StatusInternalServerError
+				}
+				var aAuths, bAuths []string
+				aHits, bHits := 0, 0
+				srvA := backgroundAnthropicServer(t, aStatus, &aAuths, &aHits)
+				srvB := backgroundAnthropicServer(t, http.StatusOK, &bAuths, &bHits)
+				set := summaryFallbackProvider(srvA.URL, srvB.URL)
+				store := newFakeProviderKeyStore()
+				store.add("owner-1", "a", "acme", "sk-a-acme", true)
+				store.add("owner-1", "a", "personal", "sk-a-personal", false)
+				store.add("owner-1", "b", "acme", "sk-b-acme", true)
+				store.add("owner-1", "b", "personal", "sk-b-personal", false)
+				keys := newProviderKeys(store, func() *providers.Set { return set })
+				t.Setenv("PK_A_CENTRAL", "sk-a-central")
+				t.Setenv("PK_B_CENTRAL", "sk-b-central")
+				client, err := llm.NewClient(
+					llm.WithProviders(set),
+					llm.WithKeySource(keys.SourceFromContext()),
+					llm.WithBreaker(15*time.Minute),
+					llm.WithLogger(discardLogger()),
+				)
+				ck.Require().NoError(err, "llm.NewClient")
+				comp := newSummaryCompleter(client, set, "a/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+				if failure == "open-breaker" {
+					client.Breakers().For("a", backgroundKeyID("owner-1", "a", "acme")).RecordResult(time.Now(), true)
+				}
+				_, err = comp.Complete(summaryBackgroundContext("owner-1", tc.primaryKey, tc.convMap), "owner-1", "system", "user", 512)
+				ck.Require().Error(err, "the named primary must fail")
+				var keyErr *recall.KeyUnavailableError
+				switch failure {
+				case "402":
+					ck.True(errors.As(err, &keyErr), "402 is a key failure, got %v", err)
+					ck.Eq("a", keyErr.Provider, "provider")
+					ck.Eq("acme", keyErr.Name, "named key")
+					ck.Eq(1, aHits, "primary contacted once")
+				case "500":
+					ck.False(errors.As(err, &keyErr), "a 500 counts as a summary failure, not a key failure")
+					ck.Eq(1, aHits, "primary contacted once")
+				case "open-breaker":
+					ck.True(errors.As(err, &keyErr), "an open breaker blocks, got %v", err)
+					ck.Eq("a", keyErr.Provider, "provider")
+					ck.Eq("acme", keyErr.Name, "named key")
+					ck.Eq(5*time.Minute, keyErr.BlockFor, "five-minute block")
+					ck.Eq(0, aHits, "an open breaker sends nothing to the primary")
+				}
+				ck.Eq(0, bHits, "a named primary must never fail over, so B gets zero requests")
+			})
+		}
+	}
+
+	t.Run("all central fails over", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		var aAuths, bAuths []string
+		aHits, bHits := 0, 0
+		srvA := backgroundAnthropicServer(t, http.StatusInternalServerError, &aAuths, &aHits)
+		srvB := backgroundAnthropicServer(t, http.StatusOK, &bAuths, &bHits)
+		set := summaryFallbackProvider(srvA.URL, srvB.URL)
+		store := newFakeProviderKeyStore()
+		keys := newProviderKeys(store, func() *providers.Set { return set })
+		t.Setenv("PK_A_CENTRAL", "sk-a-central")
+		t.Setenv("PK_B_CENTRAL", "sk-b-central")
+		client, err := llm.NewClient(
+			llm.WithProviders(set),
+			llm.WithKeySource(keys.SourceFromContext()),
+			llm.WithBreaker(15*time.Minute),
+			llm.WithLogger(discardLogger()),
+		)
+		ck.Require().NoError(err, "llm.NewClient")
+		comp := newSummaryCompleter(client, set, "a/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+		got, err := comp.Complete(summaryBackgroundContext("owner-1", "central", map[string]string{"a": "central", "b": "central"}), "owner-1", "system", "user", 512)
+		ck.Require().NoError(err, "central to central failover succeeds")
+		ck.Eq("the summary", got.Text, "summary text")
+		ck.Eq(1, bHits, "fallback B contacted")
+		ck.Eq("sk-b-central", bAuths[0], "fallback B spent its central key")
+	})
+
+	t.Run("fallback refusal blocks the fallback provider", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		var aAuths, bAuths []string
+		aHits, bHits := 0, 0
+		srvA := backgroundAnthropicServer(t, http.StatusInternalServerError, &aAuths, &aHits)
+		srvB := backgroundAnthropicServer(t, http.StatusUnauthorized, &bAuths, &bHits)
+		set := summaryFallbackProvider(srvA.URL, srvB.URL)
+		store := newFakeProviderKeyStore()
+		keys := newProviderKeys(store, func() *providers.Set { return set })
+		t.Setenv("PK_A_CENTRAL", "sk-a-central")
+		t.Setenv("PK_B_CENTRAL", "sk-b-central")
+		client, err := llm.NewClient(
+			llm.WithProviders(set),
+			llm.WithKeySource(keys.SourceFromContext()),
+			llm.WithBreaker(15*time.Minute),
+			llm.WithLogger(discardLogger()),
+		)
+		ck.Require().NoError(err, "llm.NewClient")
+		comp := newSummaryCompleter(client, set, "a/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+		_, err = comp.Complete(summaryBackgroundContext("owner-1", "central", map[string]string{"a": "central", "b": "central"}), "owner-1", "system", "user", 512)
+		ck.Require().Error(err, "fallback 401 fails")
+		var keyErr *recall.KeyUnavailableError
+		ck.True(errors.As(err, &keyErr), "key failure, got %v", err)
+		ck.Eq("b", keyErr.Provider, "the fallback provider that refused")
+		ck.Eq("central", keyErr.Name, "its effective key")
+		ck.Eq(1, bHits, "B contacted")
+	})
+
+	t.Run("fallback missing central key counts a failure", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		var aAuths, bAuths []string
+		aHits, bHits := 0, 0
+		srvA := backgroundAnthropicServer(t, http.StatusInternalServerError, &aAuths, &aHits)
+		srvB := backgroundAnthropicServer(t, http.StatusOK, &bAuths, &bHits)
+		set := summaryFallbackProvider(srvA.URL, srvB.URL)
+		store := newFakeProviderKeyStore()
+		keys := newProviderKeys(store, func() *providers.Set { return set })
+		t.Setenv("PK_A_CENTRAL", "sk-a-central")
+		t.Setenv("PK_B_CENTRAL", "")
+		client, err := llm.NewClient(
+			llm.WithProviders(set),
+			llm.WithKeySource(keys.SourceFromContext()),
+			llm.WithBreaker(15*time.Minute),
+			llm.WithLogger(discardLogger()),
+		)
+		ck.Require().NoError(err, "llm.NewClient")
+		comp := newSummaryCompleter(client, set, "a/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+		_, err = comp.Complete(summaryBackgroundContext("owner-1", "central", map[string]string{"a": "central", "b": "central"}), "owner-1", "system", "user", 512)
+		ck.Require().Error(err, "primary failure returned")
+		var keyErr *recall.KeyUnavailableError
+		ck.False(errors.As(err, &keyErr), "a skipped fallback leaves the primary's ordinary error, not a key block")
+		ck.Eq(0, bHits, "no request to B without its central key")
+		ck.Eq(1, aHits, "A contacted")
+	})
+}
+
+func insertRecallUser(t *testing.T, dsnPool *pgxpool.Pool, username string) string {
+	t.Helper()
+	var id string
+	assert.NewAborting(t).NoError(dsnPool.QueryRow(context.Background(),
+		`INSERT INTO conversations.users (username, token_sha256) VALUES ($1, $2) RETURNING id::text`,
+		username, "tok-"+username).Scan(&id), "insert user")
+	return id
+}
+
+func optionalUUID(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func insertRecallConversation(t *testing.T, pool *pgxpool.Pool, owner, externalRef, keysJSON string, closed bool) string {
+	t.Helper()
+	var id string
+	var err error
+	if keysJSON == "" {
+		err = pool.QueryRow(context.Background(), `INSERT INTO conversations.conversation
+			(owner_user_id, origin_entrypoint, driven_by, external_ref, closed_at)
+			VALUES ($1::uuid, 'claude', 'client', $2, CASE WHEN $3 THEN now() ELSE NULL END)
+			RETURNING id::text`, owner, optionalUUID(externalRef), closed).Scan(&id)
+	} else {
+		err = pool.QueryRow(context.Background(), `INSERT INTO conversations.conversation
+			(owner_user_id, origin_entrypoint, driven_by, external_ref, provider_keys, closed_at)
+			VALUES ($1::uuid, 'claude', 'client', $2, $3::jsonb, CASE WHEN $4 THEN now() ELSE NULL END)
+			RETURNING id::text`, owner, optionalUUID(externalRef), keysJSON, closed).Scan(&id)
+	}
+	assert.NewAborting(t).NoError(err, "insert conversation")
+	return id
+}
+
+func insertRecallWindow(t *testing.T, pool *pgxpool.Pool, convID, owner, text string) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `INSERT INTO conversations.conversation_window
+		(conversation_id, owner_user_id, seq, ordinal_from, ordinal_to, text, sealed, extractor_version)
+		VALUES ($1::uuid, $2::uuid, 0, 0, 0, $3, true, $4)`,
+		convID, optionalUUID(owner), text, recall.ExtractorVersion)
+	assert.NewAborting(t).NoError(err, "insert window")
+}
+
+func insertRecallMessage(t *testing.T, pool *pgxpool.Pool, convID, text string) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `INSERT INTO conversations.conversation_message
+		(conversation_id, ordinal, role, content) VALUES ($1::uuid, 0, 'user', $2::jsonb)`,
+		convID, fmt.Sprintf(`[{"type":"text","text":%q}]`, text))
+	assert.NewAborting(t).NoError(err, "insert message")
+}
+
+func insertRecallChild(t *testing.T, pool *pgxpool.Pool, childID, keysJSON string, closed bool) {
+	t.Helper()
+	_, err := pool.Exec(context.Background(), `INSERT INTO conversations.child
+		(child_id, kind, status, spawned_at, provider_keys, closed_at)
+		VALUES ($1, 'claude', 'exited', now(), $2::jsonb, CASE WHEN $3 THEN now() ELSE NULL END)`,
+		childID, keysJSON, closed)
+	assert.NewAborting(t).NoError(err, "insert child")
+}
+
+// TestRecallBackgroundRequestsUseChildKeyForNewThreadAfterStamp pins stamp
+// reach: a child on acme, owner default personal, an earlier stamped
+// conversation, then a new thread created with no child change; both its
+// embedding and summary requests carry acme, never personal or central.
+func TestRecallBackgroundRequestsUseChildKeyForNewThreadAfterStamp(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "recall-reach-owner")
+	box, err := secretbox.New(bytes.Repeat([]byte{4}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	_, err = keyStore.Put(ctx, owner, "anthropic", "personal", "sk-personal-123456", true)
+	c.Require().NoError(err, "Put personal default")
+	_, err = keyStore.Put(ctx, owner, "anthropic", "acme", "sk-acme-123456", false)
+	c.Require().NoError(err, "Put acme")
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+
+	var summaryAuths []string
+	summaryHits := 0
+	summarySrv := backgroundAnthropicServer(t, http.StatusOK, &summaryAuths, &summaryHits)
+	set := providerKeyTestSet(summarySrv.URL)
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+
+	childID := "c_recall_reach_child"
+	insertRecallChild(t, pool, childID, `{"anthropic":"acme"}`, true)
+	first := insertRecallConversation(t, pool, owner, childID, `{"anthropic":"acme"}`, true)
+	thread := insertRecallConversation(t, pool, owner, childID+":t-new", "", true)
+	insertRecallWindow(t, pool, first, owner, "first text")
+	insertRecallWindow(t, pool, thread, owner, "thread text")
+	insertRecallMessage(t, pool, first, "first")
+	insertRecallMessage(t, pool, thread, "thread")
+	st := recalldb.New(pool)
+	c.Require().NoError(st.SetState(ctx, "summaries_enabled_at", time.Now().UTC().Add(-2*time.Hour).Format(time.RFC3339)), "enabled at")
+
+	items, err := st.PendingEmbeds(ctx, "m-embed", 50, "anthropic")
+	c.Require().NoError(err, "PendingEmbeds")
+	byID := itemsByIDForTest(items)
+	c.Require().NotEmpty(byID, "pending items")
+	for id, it := range byID {
+		c.Eq("acme", it.KeyName, "embedding item %s resolves acme, never personal", id)
+	}
+
+	var embedAuths []string
+	embedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embedAuths = append(embedAuths, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	}))
+	t.Cleanup(embedSrv.Close)
+	emb := embed.New(providers.EmbeddingsConfig{
+		URL: embedSrv.URL, Model: "m-embed", Dimensions: 1, Provider: "anthropic",
+	}, nil, keys.backgroundEmbedKey)
+	for _, it := range items {
+		ictx := providerkeys.WithSelection(ctx, it.OwnerUserID, providerkeys.Selection{"anthropic": it.KeyName})
+		_, err := emb.Embed(ictx, []string{it.Text})
+		c.Require().NoError(err, "embed item")
+	}
+	c.Require().Len(embedAuths, len(items), "one embedding request per pending item")
+	for _, auth := range embedAuths {
+		c.Eq("Bearer sk-acme-123456", auth, "every embedding request carries acme, never personal or central")
+	}
+
+	metas, err := st.EligibleForSummary(ctx, recall.ExcludedEntrypoints, recall.EligibleOpts{
+		PromptVersion: recall.SummaryPromptVersion, Model: "m-summary", Provider: "anthropic", Limit: 50,
+	})
+	c.Require().NoError(err, "EligibleForSummary")
+	metaByID := map[string]recall.ConversationMeta{}
+	for _, m := range metas {
+		metaByID[m.ID] = m
+	}
+	threadMeta, ok := metaByID[thread]
+	c.Require().True(ok, "new thread eligible")
+	c.Eq("acme", threadMeta.KeyName, "new thread summary key is acme")
+	c.Eq("acme", threadMeta.ProviderKeys["anthropic"], "new thread map carried")
+
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	sctx := providerkeys.WithSelection(ctx, threadMeta.OwnerUserID, providerkeys.Selection{"anthropic": threadMeta.KeyName})
+	sctx = recall.WithConversationKeys(sctx, threadMeta.ProviderKeys, threadMeta.CentralOnly)
+	_, err = comp.Complete(sctx, threadMeta.OwnerUserID, "system", "user", 512)
+	c.Require().NoError(err, "summary complete")
+	c.Require().Len(summaryAuths, 1, "one summary request")
+	c.Eq("sk-acme-123456", summaryAuths[0], "the summary request carries acme, never personal or central")
+}
+
+func itemsByIDForTest(items []recall.EmbedItem) map[string]recall.EmbedItem {
+	out := make(map[string]recall.EmbedItem, len(items))
+	for _, it := range items {
+		out[it.ID] = it
+	}
+	return out
+}
+
+// TestSummaryEmptyConversationMapUsesOwnerDefault pins the task 3.1
+// passthrough claude marker: a user-token session writes {} on a NULL
+// conversation row, and its summary uses the owner's default key (then
+// central), while a legacy SQL NULL conversation with no child stays central.
+func TestSummaryEmptyConversationMapUsesOwnerDefault(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "recall-empty-map-owner")
+	box, err := secretbox.New(bytes.Repeat([]byte{5}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	_, err = keyStore.Put(ctx, owner, "anthropic", "personal", "sk-personal-123456", true)
+	c.Require().NoError(err, "Put personal default")
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+
+	var auths []string
+	hits := 0
+	srv := backgroundAnthropicServer(t, http.StatusOK, &auths, &hits)
+	set := providerKeyTestSet(srv.URL)
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+
+	empty := insertRecallConversation(t, pool, owner, "", `{}`, true)
+	legacy := insertRecallConversation(t, pool, owner, "", "", true)
+	insertRecallMessage(t, pool, empty, "empty map message")
+	insertRecallMessage(t, pool, legacy, "legacy message")
+	st := recalldb.New(pool)
+	c.Require().NoError(st.SetState(ctx, "summaries_enabled_at", time.Now().UTC().Add(-2*time.Hour).Format(time.RFC3339)), "enabled at")
+
+	metas, err := st.EligibleForSummary(ctx, recall.ExcludedEntrypoints, recall.EligibleOpts{
+		PromptVersion: recall.SummaryPromptVersion, Model: "m-summary", Provider: "anthropic", Limit: 50,
+	})
+	c.Require().NoError(err, "EligibleForSummary")
+	metaByID := map[string]recall.ConversationMeta{}
+	for _, m := range metas {
+		metaByID[m.ID] = m
+	}
+	emptyMeta, ok := metaByID[empty]
+	c.Require().True(ok, "empty map conversation eligible")
+	c.Eq("", emptyMeta.KeyName, "empty map names no key: owner default")
+	c.False(emptyMeta.CentralOnly, "empty map is not central only")
+	legacyMeta, ok := metaByID[legacy]
+	c.Require().True(ok, "legacy conversation eligible")
+	c.Eq("central", legacyMeta.KeyName, "legacy NULL with no child is central only")
+
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	for _, meta := range []recall.ConversationMeta{emptyMeta, legacyMeta} {
+		sctx := providerkeys.WithSelection(ctx, meta.OwnerUserID, providerkeys.Selection{"anthropic": meta.KeyName})
+		sctx = recall.WithConversationKeys(sctx, meta.ProviderKeys, meta.CentralOnly)
+		_, err := comp.Complete(sctx, meta.OwnerUserID, "system", "user", 512)
+		c.Require().NoError(err, "summary complete")
+	}
+	c.Require().Len(auths, 2, "two summary requests")
+	c.Eq("sk-personal-123456", auths[0], "the {} passthrough conversation summarises through the owner's default, not central")
+	c.Eq("sk-central-123456", auths[1], "the legacy NULL conversation uses central only")
+}
+
+// TestBackgroundEmbedAndSummaryTransientErrorsAreNotKeyBlocks pins that a transient store
+// or context error never becomes a one-hour key block: it stays an ordinary
+// error (a summary failure, or a pass-stopping embed error).
+func TestBackgroundEmbedAndSummaryTransientErrorsAreNotKeyBlocks(t *testing.T) {
+	ctx := context.Background()
+	set := providerKeyTestSet("http://127.0.0.1:0")
+
+	t.Run("embed key list failure", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		store.listErr = errors.New("database blip")
+		keys := newProviderKeys(store, func() *providers.Set { return set })
+		_, err := keys.backgroundEmbedKey(ctx, "anthropic", "owner-1", "")
+		ck.Require().Error(err, "list error surfaces")
+		var keyErr *recall.KeyUnavailableError
+		ck.False(errors.As(err, &keyErr), "a list blip is not a key-unavailable block")
+		ck.StrContains(err.Error(), "database blip", "original error visible")
+	})
+
+	t.Run("embed key open failure", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		store.add("owner-1", "anthropic", "acme", "sk-acme-123456", true)
+		store.openErr = errors.New("database blip")
+		keys := newProviderKeys(store, func() *providers.Set { return set })
+		_, err := keys.backgroundEmbedKey(ctx, "anthropic", "owner-1", "acme")
+		ck.Require().Error(err, "open error surfaces")
+		var keyErr *recall.KeyUnavailableError
+		ck.False(errors.As(err, &keyErr), "an open blip is not a key-unavailable block")
+	})
+
+	t.Run("embed undecryptable key blocks", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		store.add("owner-1", "anthropic", "acme", "sk-acme-123456", true)
+		store.openErr = providerkeysdb.ErrUndecryptable
+		keys := newProviderKeys(store, func() *providers.Set { return set })
+		_, err := keys.backgroundEmbedKey(ctx, "anthropic", "owner-1", "acme")
+		ck.Require().Error(err, "undecryptable key surfaces")
+		var keyErr *recall.KeyUnavailableError
+		ck.True(errors.As(err, &keyErr), "an undecryptable key is a definitive key failure")
+		ck.Eq("acme", keyErr.Name, "effective key name")
+	})
+
+	t.Run("summary default lookup failure", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		var header string
+		hits := 0
+		srv := summaryTestServer(t, &header, &hits, 0, "")
+		pset := providerKeyTestSet(srv.URL)
+		store := newFakeProviderKeyStore()
+		store.listErr = errors.New("database blip")
+		keys := newProviderKeys(store, func() *providers.Set { return pset })
+		client, err := llm.NewClient(
+			llm.WithProviders(pset),
+			llm.WithKeySource(keys.SourceFromContext()),
+			llm.WithLogger(discardLogger()),
+		)
+		ck.Require().NoError(err, "llm.NewClient")
+		comp := newSummaryCompleter(client, pset, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+		sctx := providerkeys.WithSelection(ctx, "owner-1", providerkeys.Selection{"anthropic": ""})
+		sctx = recall.WithConversationKeys(sctx, map[string]string{}, false)
+		_, err = comp.Complete(sctx, "owner-1", "system", "user", 512)
+		ck.Require().Error(err, "list error surfaces")
+		var keyErr *recall.KeyUnavailableError
+		ck.False(errors.As(err, &keyErr), "a list blip must not be a key-unavailable block")
+		ck.Eq(0, hits, "no request sent")
+	})
+
+	t.Run("summary key open failure", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		var header string
+		hits := 0
+		srv := summaryTestServer(t, &header, &hits, 0, "")
+		pset := providerKeyTestSet(srv.URL)
+		store := newFakeProviderKeyStore()
+		store.add("owner-1", "anthropic", "acme", "sk-acme-123456", true)
+		store.openErr = errors.New("database blip")
+		keys := newProviderKeys(store, func() *providers.Set { return pset })
+		client, err := llm.NewClient(
+			llm.WithProviders(pset),
+			llm.WithKeySource(keys.SourceFromContext()),
+			llm.WithLogger(discardLogger()),
+		)
+		ck.Require().NoError(err, "llm.NewClient")
+		comp := newSummaryCompleter(client, pset, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+		sctx := providerkeys.WithSelection(ctx, "owner-1", providerkeys.Selection{"anthropic": "acme"})
+		sctx = recall.WithConversationKeys(sctx, map[string]string{"anthropic": "acme"}, false)
+		_, err = comp.Complete(sctx, "owner-1", "system", "user", 512)
+		ck.Require().Error(err, "open blip surfaces")
+		var keyErr *recall.KeyUnavailableError
+		ck.False(errors.As(err, &keyErr), "a store blip must not be a key-unavailable block")
+		ck.Eq(0, hits, "no request sent")
+	})
+}
+
+func TestSummariesOwnerDefaultNamedPrimaryNeverFailsOver(t *testing.T) {
+	for _, failure := range []string{"402", "500"} {
+		t.Run(failure, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			status := http.StatusPaymentRequired
+			if failure == "500" {
+				status = http.StatusInternalServerError
+			}
+			var aAuths, bAuths []string
+			aHits, bHits := 0, 0
+			srvA := backgroundAnthropicServer(t, status, &aAuths, &aHits)
+			srvB := backgroundAnthropicServer(t, http.StatusOK, &bAuths, &bHits)
+			set := summaryFallbackProvider(srvA.URL, srvB.URL)
+			store := newFakeProviderKeyStore()
+			store.add("owner-1", "a", "personal", "sk-a-personal", true)
+			store.add("owner-1", "b", "bpersonal", "sk-b-personal", true)
+			keys := newProviderKeys(store, func() *providers.Set { return set })
+			t.Setenv("PK_A_CENTRAL", "sk-a-central")
+			t.Setenv("PK_B_CENTRAL", "sk-b-central")
+			client, err := llm.NewClient(
+				llm.WithProviders(set),
+				llm.WithKeySource(keys.SourceFromContext()),
+				llm.WithBreaker(15*time.Minute),
+				llm.WithLogger(discardLogger()),
+			)
+			c.Require().NoError(err, "llm.NewClient")
+			comp := newSummaryCompleter(client, set, "a/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+			_, err = comp.Complete(summaryBackgroundContext("owner-1", "", map[string]string{}), "owner-1", "system", "user", 512)
+			c.Require().Error(err, "the default-named primary fails")
+			var keyErr *recall.KeyUnavailableError
+			if failure == "402" {
+				c.True(errors.As(err, &keyErr), "402 is a key failure")
+				c.Eq("personal", keyErr.Name, "the default key is named")
+			} else {
+				c.False(errors.As(err, &keyErr), "500 counts a failure")
+			}
+			c.Eq(1, aHits, "primary contacted")
+			c.Eq(0, bHits, "the owner's default makes the primary named, so there is no failover")
+		})
+	}
 }

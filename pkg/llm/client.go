@@ -77,6 +77,9 @@ type Client struct {
 	// errObserver, when non-nil, is told about every failed upstream call. See
 	// WithErrorObserver.
 	errObserver ErrorObserver
+	// rawErrObserver, when non-nil, is told the raw error of every failed
+	// sender call (including key-unavailable ones). See WithRawErrorObserver.
+	rawErrObserver RawErrorObserver
 }
 
 // rawTraceRecorder is the one method Client needs from *rawtrace.RawTraceStore,
@@ -1398,7 +1401,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 		// fallback's failure: this request was never pinned, so its refusal is
 		// not evidence about the pin and must not trigger the no-eligible
 		// resend (see resendAfterNoEligible).
-		lastErr = fallbackError{err: c.noEligibleError(spec, fbReq.Model, err)}
+		lastErr = fallbackError{provider: fb, err: c.noEligibleError(spec, fbReq.Model, err)}
 	}
 	if !usePrimary && !fallbackContacted {
 		// The breaker was open and no fallback was actually contacted: missing

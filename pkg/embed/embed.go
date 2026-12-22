@@ -99,11 +99,7 @@ func (c *Client) credential(ctx context.Context) (ResolvedKey, error) {
 		name = sel[c.cfg.Provider]
 	}
 	if c.source == nil {
-		return ResolvedKey{}, &recall.KeyUnavailableError{
-			Provider: c.cfg.Provider,
-			Name:     fallbackKeyName(name),
-			Err:      fmt.Errorf("embeddings provider %q has no key source configured", c.cfg.Provider),
-		}
+		return ResolvedKey{}, fmt.Errorf("embeddings provider %q has no key source configured", c.cfg.Provider)
 	}
 	resolved, err := c.source(ctx, c.cfg.Provider, owner, name)
 	if err != nil {
@@ -116,7 +112,10 @@ func (c *Client) credential(ctx context.Context) (ResolvedKey, error) {
 			copied.Name = fallbackKeyName(name)
 			return ResolvedKey{}, &copied
 		}
-		return ResolvedKey{}, &recall.KeyUnavailableError{Provider: c.cfg.Provider, Name: fallbackKeyName(name), Err: err}
+		// A resolver error the daemon did not classify as a definitive key
+		// failure is a transient error: return it as-is so background work
+		// stops or counts a failure instead of blocking the key for an hour.
+		return ResolvedKey{}, fmt.Errorf("embed: key for provider %q: %w", c.cfg.Provider, err)
 	}
 	if resolved.Name == "" {
 		resolved.Name = fallbackKeyName(name)

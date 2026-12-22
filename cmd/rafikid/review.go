@@ -4,9 +4,7 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -20,10 +18,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/agentcli/local"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/llm"
-	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
+	"go.graveland.dev/rafiki/pkg/recalldb"
 	"go.graveland.dev/rafiki/pkg/routing"
 )
 
@@ -168,6 +166,46 @@ func (q *reviewQueue) tryAccept(job reviewJob) string {
 // resolution, the analyze run, and the single-flight cleanup that must
 // happen on every path out. Tests call it directly (no worker started) to
 // drive a job to completion deterministically.
+// reviewJobRecorder collects the raw error and provider of failed sender calls
+// for one review job, carried on its request context.
+type reviewJobRecorder struct {
+	mu       sync.Mutex
+	provider string
+	err      error
+}
+
+func (r *reviewJobRecorder) record(provider string, err error) {
+	if r == nil || err == nil {
+		return
+	}
+	r.mu.Lock()
+	r.err = err
+	if provider != "" {
+		r.provider = provider
+	}
+	r.mu.Unlock()
+}
+
+func (r *reviewJobRecorder) last() (provider string, err error) {
+	if r == nil {
+		return "", nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.provider, r.err
+}
+
+type reviewRecorderKey struct{}
+
+func withReviewRecorder(ctx context.Context, r *reviewJobRecorder) context.Context {
+	return context.WithValue(ctx, reviewRecorderKey{}, r)
+}
+
+func reviewRecorderFrom(ctx context.Context) *reviewJobRecorder {
+	r, _ := ctx.Value(reviewRecorderKey{}).(*reviewJobRecorder)
+	return r
+}
+
 func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 	// Step 6 first in source order only — defers run last, which is the
 	// point: the id leaves the single-flight set when the job COMPLETES
@@ -229,12 +267,20 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 	if stage != "rank" {
 		stage = "detect"
 	}
-	runCtx, owner, sel, err := q.backgroundAnalyzeContext(ctx, job.conversationID)
+	modelProvider := q.modelProvider(profile.DetectorModel)
+	runCtx, owner, sel, skip, err := q.backgroundAnalyzeContext(ctx, job.conversationID, modelProvider)
 	if err != nil {
 		slog.Warn("conversation review: background selection failed; skipping job",
 			"conversation", job.conversationID, "error", err)
 		return
 	}
+	if skip {
+		slog.Info("conversation review: background work off or key blocked; skipping",
+			"conversation", job.conversationID)
+		return
+	}
+	rec := &reviewJobRecorder{}
+	runCtx = withReviewRecorder(runCtx, rec)
 	backend := local.New(q.localOptions(client))
 	events, err := backend.Analyze(runCtx, agentcli.AnalyzeRequest{
 		ConversationIDs: []string{job.conversationID},
@@ -252,55 +298,120 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 	// Step 5: drain to completion. An EventError is logged, never propagated:
 	// the analysis row backing it is already marked status='failed' by
 	// Backend.Analyze's own write path, and a review job can never fail the
-	// close that asked for it (design §4).
-	modelProvider := ""
-	if q.prov != nil && profile.DetectorModel != "" {
-		if p, _, serr := q.prov.Split(profile.DetectorModel); serr == nil {
-			modelProvider = p.Name
+	// close that asked for it (design §4). A detect failure inside
+	// analyzeOne arrives as a failed progress event; the raw sender error is
+	// captured on the job's recorder so its key can still be blocked.
+	failed := false
+	for ev := range events {
+		switch ev.Kind {
+		case agentcli.EventError:
+			if ev.Err != nil {
+				failed = true
+				hint := modelProvider
+				if p, _ := rec.last(); p != "" {
+					hint = p
+				}
+				q.blockKeyFailure(runCtx, owner, sel, ev.Err, hint)
+				slog.Warn("conversation review: analyze run failed (analysis row marked failed)",
+					"conversation", job.conversationID, "error", ev.Err)
+			}
+		case agentcli.EventProgress:
+			if ev.Progress != nil && ev.Progress.State == agentcli.StateFailed {
+				failed = true
+			}
 		}
 	}
-	for ev := range events {
-		if ev.Kind == agentcli.EventError && ev.Err != nil {
-			q.blockKeyFailure(runCtx, owner, sel, ev.Err, modelProvider)
-			slog.Warn("conversation review: analyze run failed (analysis row marked failed)",
-				"conversation", job.conversationID, "error", ev.Err)
+	if failed {
+		if p, rerr := rec.last(); rerr != nil {
+			hint := modelProvider
+			if p != "" {
+				hint = p
+			}
+			q.blockKeyFailure(runCtx, owner, sel, rerr, hint)
 		}
 	}
 }
 
-// backgroundAnalyzeContext reads the conversation's owner and provider-key
-// selection and attaches the resolved background selection to ctx: every
-// provider that takes a key gets the conversation's named key for it, else the
-// owner's default, else central. A nil pool (no database to read) leaves ctx
-// unchanged.
-func (q *reviewQueue) backgroundAnalyzeContext(ctx context.Context, conversationID string) (context.Context, string, providerkeys.Selection, error) {
-	if q.pool == nil {
-		return ctx, "", nil, nil
+// modelProvider returns the configured provider name for a model.
+func (q *reviewQueue) modelProvider(model string) string {
+	if q.prov == nil || model == "" {
+		return ""
 	}
-	var (
-		owner string
-		raw   []byte
-	)
-	err := q.pool.QueryRow(ctx,
-		`SELECT coalesce(owner_user_id::text, ''), provider_keys
-		   FROM conversations.conversation WHERE id = $1::uuid`, conversationID).Scan(&owner, &raw)
+	if p, _, err := q.prov.Split(model); err == nil {
+		return p.Name
+	}
+	return ""
+}
+
+// backgroundAnalyzeContext reads the conversation's owner and effective
+// provider-key selection, attaches it to ctx, and reports whether the job must
+// be skipped: the owner turned background work off, or the model provider's
+// effective key is blocked. A nil pool (no database to read) leaves ctx
+// unchanged.
+func (q *reviewQueue) backgroundAnalyzeContext(ctx context.Context, conversationID, primaryProvider string) (context.Context, string, providerkeys.Selection, bool, error) {
+	if q.pool == nil {
+		return ctx, "", nil, false, nil
+	}
+	owner, named, centralOnly, err := recalldb.ConversationKeySelection(ctx, q.pool, conversationID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ctx, "", nil, nil
+		return ctx, "", nil, false, nil
 	}
 	if err != nil {
-		return ctx, "", nil, err
+		return ctx, "", nil, false, err
 	}
-	var named map[string]string
-	if raw != nil {
-		if err := json.Unmarshal(raw, &named); err != nil {
-			return ctx, "", nil, err
+	if owner != "" {
+		var on bool
+		err := q.pool.QueryRow(ctx, `SELECT background_llm FROM conversations.users WHERE id = $1::uuid`, owner).Scan(&on)
+		if err == nil && !on {
+			return ctx, owner, nil, true, nil
+		}
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return ctx, "", nil, false, err
 		}
 	}
-	sel, err := backgroundSelectionFor(ctx, q.currentKeys(), q.prov, owner, named)
+	sel, err := backgroundSelectionFor(ctx, q.currentKeys(), q.prov, owner, named, centralOnly)
 	if err != nil {
-		return ctx, "", nil, err
+		return ctx, "", nil, false, err
 	}
-	return providerkeys.WithSelection(ctx, owner, sel), owner, sel, nil
+	if primaryProvider != "" {
+		effective, err := backgroundEffectiveName(ctx, q.currentKeys(), owner, primaryProvider, named, true, centralOnly, nil, primaryProvider)
+		if err != nil {
+			return ctx, "", nil, false, err
+		}
+		sel = restrictBackgroundSelection(sel, primaryProvider, effective)
+		if owner != "" {
+			var blocked bool
+			if err := q.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.provider_key_block
+				WHERE owner_user_id = $1::uuid AND provider = $2 AND name = $3 AND blocked_until > now())`,
+				owner, primaryProvider, effective).Scan(&blocked); err != nil {
+				return ctx, "", nil, false, err
+			}
+			if blocked {
+				return ctx, owner, sel, true, nil
+			}
+		}
+	}
+	sctx := providerkeys.WithSelection(ctx, owner, sel)
+	sctx = recall.WithConversationKeys(sctx, named, centralOnly)
+	return sctx, owner, sel, false, nil
+}
+
+// restrictBackgroundSelection enforces the background failover rule: failover
+// runs only from a central key to a central key. A named primary leaves only
+// its own provider selected; a central primary leaves only providers whose
+// effective key is central.
+func restrictBackgroundSelection(sel providerkeys.Selection, primaryProvider, primaryName string) providerkeys.Selection {
+	out := providerkeys.Selection{}
+	if primaryName != providerkeys.Central {
+		out[primaryProvider] = primaryName
+		return out
+	}
+	for provider, name := range sel {
+		if name == providerkeys.Central {
+			out[provider] = name
+		}
+	}
+	return out
 }
 
 // blockKeyFailure records a blocked key when a review call failed because its
@@ -320,47 +431,28 @@ func (q *reviewQueue) blockKeyFailure(ctx context.Context, owner string, sel pro
 	if name == "" {
 		name = providerkeys.Central
 	}
-	if err := keys.blockBackgroundKey(ctx, owner, provider, name, reviewKeyFailureReason(cause), time.Now().Add(time.Hour)); err != nil {
+	if err := keys.blockBackgroundKey(ctx, owner, provider, name, keyRefusalReason(cause), time.Now().Add(time.Hour)); err != nil {
 		slog.Warn("conversation review: recording key block failed",
 			"provider", provider, "key", name, "error", err)
 	}
 }
 
-// reviewKeyFailureReason renders a value-free reason for a review key block.
-func reviewKeyFailureReason(err error) string {
-	if err == nil {
-		return "key unavailable"
-	}
-	var keyErr *llm.KeyUnavailableError
-	if errors.As(err, &keyErr) {
-		return keyErr.Error()
-	}
-	var apiErr *msg.APIError
-	if errors.As(err, &apiErr) {
-		return fmt.Sprintf("upstream refused with HTTP %d", apiErr.Status)
-	}
-	return "key unavailable"
-}
+// reviewIsKeyFailure reports a key failure that should block: a definitive key
+// failure (missing or undecryptable) or an upstream 401, 402 or 403. A
+// transient store or context error is not one.
+func reviewIsKeyFailure(err error) bool { return isKeyBlockFailure(err) }
 
-// reviewIsKeyFailure reports a key failure as the review worker sees it: the
-// llm client's *llm.KeyUnavailableError or the shared recall classification
-// (upstream 401, 402, 403).
-func reviewIsKeyFailure(err error) bool {
-	if recall.IsKeyFailure(err) {
-		return true
-	}
-	var keyErr *llm.KeyUnavailableError
-	return errors.As(err, &keyErr)
-}
-
-// reviewKeyRef names the provider and key a review key failure points at,
-// using the resolved selection when the error itself does not name the key.
+// reviewKeyRef names the provider and key a review key failure points at:
+// the fallback provider that actually refused when the error carries one, then
+// the error's own provider, then the provider recorded for the job, then the
+// resolved selection.
 func reviewKeyRef(err error, sel providerkeys.Selection, hintProvider string) (provider, name string, ok bool) {
 	if !reviewIsKeyFailure(err) {
 		return "", "", false
 	}
+	provider = llm.FallbackProvider(err)
 	var keyErr *llm.KeyUnavailableError
-	if errors.As(err, &keyErr) {
+	if errors.As(err, &keyErr) && provider == "" {
 		provider = keyErr.Provider
 	}
 	var missing *providerkeys.MissingError
@@ -372,13 +464,13 @@ func reviewKeyRef(err error, sel providerkeys.Selection, hintProvider string) (p
 			name = missing.Name
 		}
 	}
+	if provider == "" && hintProvider != "" {
+		provider = hintProvider
+	}
 	if provider == "" && len(sel) == 1 {
 		for p, n := range sel {
 			provider, name = p, n
 		}
-	}
-	if provider == "" && hintProvider != "" {
-		provider = hintProvider
 	}
 	if name == "" && provider != "" {
 		name = sel[provider]
@@ -407,7 +499,7 @@ func (q *reviewQueue) turnCount(ctx context.Context, conversationID string) (int
 // where each provider's credentials come from).
 func (q *reviewQueue) client() (*llm.Client, error) {
 	q.llmOnce.Do(func() {
-		opts := []llm.ClientOption{llm.WithProviders(q.prov)}
+		opts := []llm.ClientOption{llm.WithProviders(q.prov), llm.WithBreaker(15 * time.Minute)}
 		if q.catalog != nil {
 			opts = append(opts, llm.WithCatalog(q.catalog))
 		}
@@ -432,7 +524,14 @@ func (q *reviewQueue) client() (*llm.Client, error) {
 				}
 				return llm.Credential{ID: "central"}, nil
 			}
-			return keys.SourceFromContext()(ctx, provider)
+			cred, err := keys.SourceFromContext()(ctx, provider)
+			if err != nil {
+				reviewRecorderFrom(ctx).record(provider, err)
+			}
+			return cred, err
+		}))
+		opts = append(opts, llm.WithRawErrorObserver(func(ctx context.Context, provider string, err error) {
+			reviewRecorderFrom(ctx).record(provider, err)
 		}))
 		q.llmClient, q.llmErr = llm.NewClient(opts...)
 	})

@@ -49,7 +49,29 @@ type Indexer struct {
 	dirty         map[string]struct{}
 	dirtyOverflow bool
 
+	// ownerlessUntil, guarded by ownerlessMu, is when the in-memory
+	// central-key-unusable window for ownerless embeddings expires. Ownerless
+	// rows cannot have block rows, so the pending query excludes them until
+	// then instead of letting them fill the LIMIT forever.
+	ownerlessMu    sync.Mutex
+	ownerlessUntil time.Time
+
 	stats indexerCounters
+}
+
+// ownerlessUnusableUntil returns the current ownerless exclusion deadline.
+func (ix *Indexer) ownerlessUnusableUntil() time.Time {
+	ix.ownerlessMu.Lock()
+	defer ix.ownerlessMu.Unlock()
+	return ix.ownerlessUntil
+}
+
+// markOwnerlessUnusable records that ownerless embedding work cannot use its
+// central key until t.
+func (ix *Indexer) markOwnerlessUnusable(t time.Time) {
+	ix.ownerlessMu.Lock()
+	ix.ownerlessUntil = t
+	ix.ownerlessMu.Unlock()
 }
 
 // IndexerOptions configures an Indexer.
@@ -405,7 +427,13 @@ func (ix *Indexer) embedPass(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		items, err := ix.store.PendingEmbeds(ctx, model, EmbedBatchSize, provider)
+		var items []EmbedItem
+		var err error
+		if st, ok := ix.store.(OwnerlessUnusableUntilStore); ok {
+			items, err = st.PendingEmbedsUntil(ctx, model, EmbedBatchSize, provider, ix.ownerlessUnusableUntil())
+		} else {
+			items, err = ix.store.PendingEmbeds(ctx, model, EmbedBatchSize, provider)
+		}
 		if err != nil {
 			return err
 		}
@@ -421,6 +449,15 @@ func (ix *Indexer) embedPass(ctx context.Context) error {
 			if err != nil {
 				ix.stats.countEmbedError(err)
 				if provider != "" && IsKeyFailure(err) {
+					if g.owner == "" {
+						// Ownerless rows use central and cannot have a block row.
+						// Keep a one-hour in-memory deadline so the pending query
+						// stops returning them and other users' rows are served.
+						ix.markOwnerlessUnusable(time.Now().Add(time.Hour))
+						ix.logger.Debug("recall embeddings: ownerless central key unavailable; skipping ownerless work",
+							"provider", provider, "key", keyFailureName(err, g.keyName))
+						continue
+					}
 					if berr := ix.blockEmbedKey(ctx, provider, g, err); berr != nil {
 						ix.logger.Warn("recall embeddings: recording key block failed", "provider", provider, "error", berr)
 					}
@@ -470,14 +507,12 @@ func keyFailureReason(err error) string {
 	if err == nil {
 		return "key unavailable"
 	}
-	var keyErr *KeyUnavailableError
-	if errors.As(err, &keyErr) {
-		return keyErr.Error()
-	}
 	var statusErr httpStatusError
 	if errors.As(err, &statusErr) {
 		status, _ := statusErr.HTTPStatus()
-		return fmt.Sprintf("upstream refused with HTTP %d", status)
+		if status != 0 {
+			return fmt.Sprintf("upstream refused with HTTP %d", status)
+		}
 	}
 	return "key unavailable"
 }

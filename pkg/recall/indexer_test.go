@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
 
 	"github.com/multigres/testkit/assert"
@@ -53,6 +54,7 @@ type indexerFakeStore struct {
 	pendingModels    []string
 	pendingProviders []string
 	pendingLimits    []int
+	pendingUntils    []time.Time
 	blocked          []indexerBlockCall
 
 	setEmbedCalls  int
@@ -130,6 +132,15 @@ func (f *indexerFakeStore) PendingEmbeds(ctx context.Context, model string, limi
 	if len(providers) > 0 {
 		provider = providers[0]
 	}
+	return f.pendingEmbeds(ctx, model, limit, provider, time.Time{})
+}
+
+func (f *indexerFakeStore) PendingEmbedsUntil(ctx context.Context, model string, limit int, provider string, ownerlessUnusableUntil time.Time) ([]EmbedItem, error) {
+	f.pendingUntils = append(f.pendingUntils, ownerlessUnusableUntil)
+	return f.pendingEmbeds(ctx, model, limit, provider, ownerlessUnusableUntil)
+}
+
+func (f *indexerFakeStore) pendingEmbeds(ctx context.Context, model string, limit int, provider string, ownerlessUnusableUntil time.Time) ([]EmbedItem, error) {
 	f.pendingCalls++
 	f.pendingModels = append(f.pendingModels, model)
 	f.pendingProviders = append(f.pendingProviders, provider)
@@ -137,8 +148,12 @@ func (f *indexerFakeStore) PendingEmbeds(ctx context.Context, model string, limi
 	if f.pendingErr != nil {
 		return nil, f.pendingErr
 	}
+	excludeOwnerless := provider != "" && ownerlessUnusableUntil.After(time.Now())
 	visible := make([]EmbedItem, 0, len(f.pending))
 	for _, it := range f.pending {
+		if excludeOwnerless && it.OwnerUserID == "" {
+			continue
+		}
 		blocked := false
 		if provider != "" {
 			for _, b := range f.blocked {
@@ -785,4 +800,68 @@ func TestIndexerEmbedUpstream401BlocksTheGroupKey(t *testing.T) {
 	c.Eq("openrouter", b.provider, "blocked provider")
 	c.Eq("acme", b.name, "the group's key name is blocked")
 	c.Eq("upstream refused with HTTP 402", b.reason, "value-free reason")
+}
+
+func TestIndexerOwnerlessKeyFailureExcludesOwnerlessAndServesOtherUsers(t *testing.T) {
+	c := assert.NewAborting(t)
+	items := make([]EmbedItem, 0, EmbedBatchSize+2)
+	for i := 0; i < EmbedBatchSize+1; i++ {
+		items = append(items, EmbedItem{
+			Source: SourceWindow, ID: fmt.Sprintf("ownerless-%d", i), Text: "ownerless",
+			OwnerUserID: "", KeyName: "central",
+		})
+	}
+	items = append(items, EmbedItem{Source: SourceWindow, ID: "user-row", Text: "user", OwnerUserID: "ownerB", KeyName: ""})
+	store := &indexerFakeStore{pending: items}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"": &KeyUnavailableError{Provider: "openrouter", Name: "central", Err: errors.New("no central key")},
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "ownerless key failure must not fail the pass")
+	c.Require().NotEmpty(store.pendingUntils, "PendingEmbedsUntil called")
+	sawFuture := false
+	for _, u := range store.pendingUntils {
+		if u.After(time.Now()) {
+			sawFuture = true
+		}
+	}
+	c.True(sawFuture, "a one-hour ownerless exclusion deadline was passed to the pending query")
+	c.Require().Eq(1, store.setEmbedCalls, "the other user's row was embedded in the same pass")
+	c.Require().Len(store.setEmbedItems[0], 1, "one embedded item")
+	c.Eq("user-row", store.setEmbedItems[0][0].ID, "the other user's row")
+	c.Len(store.pending, EmbedBatchSize+1, "ownerless rows were never dropped or marked done")
+	c.Empty(store.blocked, "ownerless key failure writes no block row")
+}
+
+func TestIndexerEmbedNonKeyErrorStopsPassWithoutBlocking(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": errors.New("database blip"),
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	err := ix.Tick(context.Background())
+	c.Require().Error(err, "a non-key error stops the pass")
+	c.StrContains(err.Error(), "database blip", "the error surfaces")
+	c.Empty(store.blocked, "a non-key error records no key block")
+	c.Eq(0, store.setEmbedCalls, "nothing was stored")
+}
+
+func TestIndexerKeyFailureReasonNeverStoresAnUpstreamBody(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secretFragment = "sk-secret-fragment-1234"
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+	}}
+	body := []byte(`{"error":{"message":"invalid key ` + secretFragment + `"}}`)
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": &KeyUnavailableError{Provider: "openrouter", Name: "acme", Err: &msg.APIError{Status: 401, Body: body, Message: "invalid key " + secretFragment}},
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "Tick")
+	c.Require().Len(store.blocked, 1, "one block")
+	c.Eq("upstream refused with HTTP 401", store.blocked[0].reason, "reason carries only the status")
+	c.NotStrContains(store.blocked[0].reason, secretFragment, "the upstream body must not reach provider_key_block.reason")
 }

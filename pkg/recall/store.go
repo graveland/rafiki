@@ -46,12 +46,19 @@ type ConversationMeta struct {
 	Repo        string // basename(repo_root), "" if none
 	Kind        string // driven_by-derived label: "fundi" when origin_entrypoint="agent", "claude" otherwise
 	// KeyName is the conversation's named provider key for the provider the
-	// caller asked about. "" means the owner's default key, then central.
-	KeyName    string
-	CreatedAt  time.Time
-	LastAt     time.Time
-	MaxOrdinal int
-	Stopped    bool
+	// caller asked about: a stored name, "central" for a central-only row, or
+	// "" meaning the owner's default key, then central.
+	KeyName string
+	// ProviderKeys is the conversation's authoritative provider-key map (its
+	// own, else its linked child row's). CentralOnly records that the row
+	// resolves to central for every provider regardless of the owner's
+	// defaults.
+	ProviderKeys map[string]string
+	CentralOnly  bool
+	CreatedAt    time.Time
+	LastAt       time.Time
+	MaxOrdinal   int
+	Stopped      bool
 }
 
 // Window is one indexed slice of a conversation: at most WindowTargetChars of
@@ -350,14 +357,24 @@ type Completer interface {
 	Complete(ctx context.Context, ownerUserID, system, user string, maxTokens int) (Completion, error)
 }
 
+// OwnerlessUnusableUntilStore is the optional capability a Store implements
+// to exclude ownerless rows from pending embedding work until a time. The
+// indexer keeps the central-key-unusable deadline in memory and passes it
+// here; a Store without it is queried through PendingEmbeds.
+type OwnerlessUnusableUntilStore interface {
+	PendingEmbedsUntil(ctx context.Context, model string, limit int, provider string, ownerlessUnusableUntil time.Time) ([]EmbedItem, error)
+}
+
 // KeyUnavailableError reports that background work could not use the provider
 // key it needed, so nothing was sent. Provider and Name name the key (Name is
 // the effective key name, a stored name or "central"); no error carries a key
-// value.
+// value. BlockFor is how long background work should skip the key; zero means
+// the default one hour.
 type KeyUnavailableError struct {
 	Provider string
 	Name     string
 	Err      error
+	BlockFor time.Duration
 }
 
 func (e *KeyUnavailableError) Error() string {
@@ -409,3 +426,35 @@ var (
 	ErrInvalidPath  = errors.New("recall: invalid memory path")
 	ErrReservedPath = errors.New("recall: the shared prefix is reserved")
 )
+
+// conversationKeyCtx carries a conversation's full provider-key map and the
+// central-only flag on a background work context, alongside the providerkeys
+// selection the completer reads.
+type conversationKeyCtxKey struct{}
+
+type conversationKeyCtx struct {
+	keys        map[string]string
+	centralOnly bool
+}
+
+// WithConversationKeys attaches a conversation's authoritative provider-key map
+// and central-only marker to ctx for background completers.
+func WithConversationKeys(ctx context.Context, keys map[string]string, centralOnly bool) context.Context {
+	copied := make(map[string]string, len(keys))
+	for k, v := range keys {
+		if v != "" {
+			copied[k] = v
+		}
+	}
+	return context.WithValue(ctx, conversationKeyCtxKey{}, conversationKeyCtx{keys: copied, centralOnly: centralOnly})
+}
+
+// ConversationKeysFrom reads the conversation-key map attached by
+// WithConversationKeys. ok is false when the context carries none.
+func ConversationKeysFrom(ctx context.Context) (keys map[string]string, centralOnly, ok bool) {
+	v, ok := ctx.Value(conversationKeyCtxKey{}).(conversationKeyCtx)
+	if !ok {
+		return nil, false, false
+	}
+	return v.keys, v.centralOnly, true
+}

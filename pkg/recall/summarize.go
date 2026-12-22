@@ -131,12 +131,15 @@ func (s *Summarizer) Pass(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if errors.Is(err, ErrSummarySkipped) {
-				s.logger.Debug("recall summaries: skipped the conversation", "conversation", conv.ID)
-				continue
-			}
 			if IsKeyFailure(err) {
-				s.blockKey(ctx, conv, err)
+				if s.blockKey(ctx, conv, err) {
+					continue
+				}
+				// No block row is possible (ownerless or no provider): count
+				// the failure through the existing counter so the row ages out
+				// and stops taking a pending slot.
+			} else if errors.Is(err, ErrSummarySkipped) {
+				s.logger.Debug("recall summaries: skipped the conversation", "conversation", conv.ID)
 				continue
 			}
 			s.recordFailure(ctx, conv.ID, err)
@@ -345,16 +348,19 @@ func (s *Summarizer) selectionContext(ctx context.Context, c ConversationMeta) c
 	if s.provider != "" {
 		sel[s.provider] = c.KeyName
 	}
-	return providerkeys.WithSelection(ctx, c.OwnerUserID, sel)
+	ctx = providerkeys.WithSelection(ctx, c.OwnerUserID, sel)
+	return WithConversationKeys(ctx, c.ProviderKeys, c.CentralOnly)
 }
 
-// blockKey records a failed key for one hour instead of counting a summary
-// failure, so the conversation is left out of pending work until the block
-// expires or the owner's keys change.
-func (s *Summarizer) blockKey(ctx context.Context, conv ConversationMeta, cause error) {
+// blockKey records a failed key instead of counting a summary failure, so the
+// conversation is left out of pending work until the block expires or the
+// owner's keys change. It reports whether a block row was written; an ownerless
+// conversation or a provider-less model cannot be blocked and returns false so
+// the caller can count the failure and let the row age out.
+func (s *Summarizer) blockKey(ctx context.Context, conv ConversationMeta, cause error) bool {
 	provider, name, ok := summaryKeyRef(cause, s.provider)
 	if !ok || conv.OwnerUserID == "" || provider == "" {
-		return
+		return false
 	}
 	if name == "" {
 		name = conv.KeyName
@@ -362,13 +368,19 @@ func (s *Summarizer) blockKey(ctx context.Context, conv ConversationMeta, cause 
 	if name == "" {
 		name = providerkeys.Central
 	}
-	if err := s.store.BlockProviderKey(ctx, conv.OwnerUserID, provider, name, keyFailureReason(cause), keyBlockUntil(s.now())); err != nil {
+	until := keyBlockUntil(s.now())
+	var keyErr *KeyUnavailableError
+	if errors.As(cause, &keyErr) && keyErr.BlockFor > 0 {
+		until = s.now().Add(keyErr.BlockFor)
+	}
+	if err := s.store.BlockProviderKey(ctx, conv.OwnerUserID, provider, name, keyFailureReason(cause), until); err != nil {
 		s.logger.Warn("recall summaries: recording key block failed",
 			"conversation", conv.ID, "provider", provider, "key", name, "err", err)
-		return
+		return false
 	}
 	s.logger.Debug("recall summaries: provider key unavailable; skipped the conversation",
 		"conversation", conv.ID, "provider", provider, "key", name)
+	return true
 }
 
 // recordFailure notes one conversation's failure on the summary-failure

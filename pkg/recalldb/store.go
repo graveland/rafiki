@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -459,7 +460,9 @@ func (s *Store) Conversation(ctx context.Context, scope recall.Scope, conversati
 			c.created_at, c.updated_at,
 			(SELECT max(m.ordinal) FROM conversations.conversation_message m WHERE m.conversation_id = c.id),
 			` + lastActivitySQL + `,
-			coalesce(` + stoppedSQL + `, false), ''::text
+			coalesce(` + stoppedSQL + `, false), ''::text,
+			coalesce(c.provider_keys, '{}'::jsonb),
+			(c.provider_keys IS NULL)
 		FROM conversations.conversation c
 		WHERE c.id = ` + b.arg(uid) + `::uuid AND ` + scopeFilter(&b, scope, "c", "owner_user_id"))
 	c, err := scanConversationMeta(s.pool.QueryRow(ctx, b.String(), b.args...))
@@ -574,9 +577,15 @@ func scanConversationMeta(row pgxRow) (recall.ConversationMeta, error) {
 	var maxOrdinal sql.NullInt64
 	var lastAt sql.NullTime
 	var updatedAt time.Time // selected for ordering, not part of the meta
+	var keysRaw []byte
 	if err := row.Scan(&c.ID, &c.OwnerUserID, &c.Name, &repo, &entrypoint, &c.CreatedAt, &updatedAt,
-		&maxOrdinal, &lastAt, &c.Stopped, &c.KeyName); err != nil {
+		&maxOrdinal, &lastAt, &c.Stopped, &c.KeyName, &keysRaw, &c.CentralOnly); err != nil {
 		return recall.ConversationMeta{}, err
+	}
+	if len(keysRaw) > 0 {
+		if err := json.Unmarshal(keysRaw, &c.ProviderKeys); err != nil {
+			return recall.ConversationMeta{}, err
+		}
 	}
 	c.Repo = repo
 	c.Kind = kindOf(entrypoint)

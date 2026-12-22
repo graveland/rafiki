@@ -280,15 +280,17 @@ func TestEmbedKeySourceFailureIsKeyUnavailable(t *testing.T) {
 	c.Eq("acme", keyErr.Name, "key name")
 	c.Eq(0, hits, "no request may be sent without a key")
 
-	// An untyped source error is wrapped with the requested key name.
+	// An untyped source error is a transient error, not a key-unavailable
+	// block: it keeps the plain failure and sends nothing.
 	src2 := embed.KeySource(func(context.Context, string, string, string) (embed.ResolvedKey, error) {
 		return embed.ResolvedKey{}, errors.New("plain failure")
 	})
 	cl2 := embed.New(providers.EmbeddingsConfig{URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter"}, nil, src2)
 	_, err = cl2.Embed(ctx, []string{"x"})
 	var keyErr2 *recall.KeyUnavailableError
-	c.True(errors.As(err, &keyErr2), "wrapped error")
-	c.Eq("acme", keyErr2.Name, "requested key name names the failure")
+	c.False(errors.As(err, &keyErr2), "an untyped source error must not become a key-unavailable block")
+	c.StrContains(err.Error(), "plain failure", "the original error stays visible")
+	c.Eq(0, hits, "no request may be sent without a key")
 }
 
 func TestEmbedProviderKeyNameMayBeEmptyForDefault(t *testing.T) {

@@ -3,19 +3,27 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
+	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
+	"go.graveland.dev/rafiki/pkg/secretbox"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -563,6 +571,11 @@ func TestReviewBlockKeyFailureRecordsTheEffectiveKey(t *testing.T) {
 	// A non-key failure records nothing.
 	q.blockKeyFailure(context.Background(), "owner-1", sel, errors.New("transport down"), "")
 	c.Len(store.blocks, 2, "a non-key failure records no block")
+
+	// A transient store error wrapped in KeyUnavailableError is not definitive.
+	q.blockKeyFailure(context.Background(), "owner-1", sel,
+		&llm.KeyUnavailableError{Provider: "openrouter", Err: errors.New("database blip")}, "")
+	c.Len(store.blocks, 2, "a transient KeyUnavailableError records no block")
 }
 
 func TestReviewBackgroundAnalyzeContextResolvesSelection(t *testing.T) {
@@ -590,33 +603,203 @@ func TestReviewBackgroundAnalyzeContextResolvesSelection(t *testing.T) {
 	}
 
 	store := newFakeProviderKeyStore()
-	store.add(owner, "openrouter", "acme", "sk-or-v1-1234567890", true)
-	store.add(owner, "openrouter", "personal", "sk-or-v1-0987654321", false)
-	keys := newProviderKeys(store, func() *providers.Set { return providers.Default() })
-	q := newReviewQueue(pool, providers.Default(), nil, nil)
+	store.add(owner, "anthropic", "acme", "sk-or-v1-1234567890", true)
+	store.add(owner, "anthropic", "personal", "sk-or-v1-0987654321", false)
+	keys := newProviderKeys(store, func() *providers.Set { return providerKeyTestSet("http://127.0.0.1:0") })
+	q := newReviewQueue(pool, providerKeyTestSet("http://127.0.0.1:0"), nil, nil)
 	q.keys = keys
 
-	named := insertConv(`{"openrouter":"personal"}`)
-	runCtx, gotOwner, sel, err := q.backgroundAnalyzeContext(ctx, named)
+	named := insertConv(`{"anthropic":"personal"}`)
+	runCtx, gotOwner, sel, skip, err := q.backgroundAnalyzeContext(ctx, named, "anthropic")
 	c.Require().NoError(err, "backgroundAnalyzeContext")
+	c.False(skip, "named conversation runs")
 	c.Eq(owner, gotOwner, "owner")
-	c.Eq("personal", sel["openrouter"], "named key resolved")
+	c.Eq("personal", sel["anthropic"], "named key resolved")
 	ctxOwner, ctxSel, ok := providerkeys.SelectionFrom(runCtx)
 	c.True(ok, "context carries a selection")
 	c.Eq(owner, ctxOwner, "context owner")
-	c.Eq("personal", ctxSel["openrouter"], "context key name")
+	c.Eq("personal", ctxSel["anthropic"], "context key name")
 
-	unnamed := insertConv("")
-	_, _, sel, err = q.backgroundAnalyzeContext(ctx, unnamed)
-	c.Require().NoError(err, "backgroundAnalyzeContext default")
-	c.Eq("acme", sel["openrouter"], "owner's default key when the conversation names none")
+	empty := insertConv(`{}`)
+	_, _, sel, skip, err = q.backgroundAnalyzeContext(ctx, empty, "anthropic")
+	c.Require().NoError(err, "backgroundAnalyzeContext empty map")
+	c.False(skip, "empty map runs")
+	c.Eq("acme", sel["anthropic"], "an empty map resolves the owner's default key")
+
+	legacy := insertConv("")
+	_, _, sel, skip, err = q.backgroundAnalyzeContext(ctx, legacy, "anthropic")
+	c.Require().NoError(err, "backgroundAnalyzeContext legacy NULL")
+	c.False(skip, "legacy null runs")
+	c.Eq("central", sel["anthropic"], "a legacy SQL NULL conversation with no child is central only")
 
 	ownerless := insertConv("")
 	if _, err := pool.Exec(ctx, `UPDATE conversations.conversation SET owner_user_id = NULL WHERE id = $1::uuid`, ownerless); err != nil {
 		t.Fatalf("clear owner: %v", err)
 	}
-	_, gotOwner, sel, err = q.backgroundAnalyzeContext(ctx, ownerless)
+	_, gotOwner, sel, skip, err = q.backgroundAnalyzeContext(ctx, ownerless, "anthropic")
 	c.Require().NoError(err, "backgroundAnalyzeContext ownerless")
+	c.False(skip, "ownerless runs")
 	c.Eq("", gotOwner, "ownerless")
-	c.Eq("central", sel["openrouter"], "ownerless work uses central")
+	c.Eq("central", sel["anthropic"], "ownerless work uses central")
+}
+
+func writeReviewAnalyzerDir(t *testing.T, model string) {
+	t.Helper()
+	dir := t.TempDir()
+	content := "default:\n  detector_model: " + model + "\n"
+	assert.NewAborting(t).NoError(os.WriteFile(filepath.Join(dir, "profiles.yaml"), []byte(content), 0o644), "write profiles.yaml")
+	t.Setenv("RAFIKI_ANALYZER_DIR", dir)
+}
+
+func reviewBlockRowCount(t *testing.T, pool *pgxpool.Pool, owner, provider, name string) int {
+	t.Helper()
+	var n int
+	assert.NewAborting(t).NoError(pool.QueryRow(context.Background(),
+		`SELECT count(*) FROM conversations.provider_key_block
+		  WHERE owner_user_id = $1::uuid AND provider = $2 AND name = $3 AND blocked_until > now()`,
+		owner, provider, name).Scan(&n), "read block row")
+	return n
+}
+
+// TestReviewJobUsesConversationKeyAndBlocksOnRefusal is the review key-wiring
+// test: a review job against a fake upstream must carry the conversation's key
+// and record a block row when the upstream refuses it. It also wires q.keys
+// through startRecall so dropping that wiring fails the test.
+func TestReviewJobUsesConversationKeyAndBlocksOnRefusal(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "review-wiring-owner")
+	box, err := secretbox.New(bytes.Repeat([]byte{6}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	_, err = keyStore.Put(ctx, owner, "anthropic", "acme", "sk-user-acme-123456", true)
+	c.Require().NoError(err, "Put acme")
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+
+	conv := insertRecallConversation(t, pool, owner, "", `{"anthropic":"acme"}`, false)
+	insertRecallMessage(t, pool, conv, "hello there")
+	var auths []string
+	hits := 0
+	srv := backgroundAnthropicServer(t, http.StatusUnauthorized, &auths, &hits)
+	set := providerKeyTestSet(srv.URL)
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+	writeReviewAnalyzerDir(t, "anthropic/m-test")
+	q := newReviewQueue(pool, set, nil, nil)
+	ctrl := &Controller{keys: keys, reviewQ: q}
+	startCtx, cancel := context.WithCancel(ctx)
+	startRecall(startCtx, ctrl, pool, set, nil, discardLogger())
+	c.True(q.currentKeys() == keys, "startRecall wires the provider-key resolver into the review queue")
+	cancel()
+	ctrl.recallWg.Wait()
+
+	q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+	c.Require().True(hits > 0, "the analyze run contacted the fake upstream")
+	c.Require().NotEmpty(auths, "the upstream saw a credential")
+	c.Eq("sk-user-acme-123456", auths[0], "the review request carries the conversation's key")
+	c.Eq(1, reviewBlockRowCount(t, pool, owner, "anthropic", "acme"), "a refusal records the block row")
+	var reason string
+	c.Require().NoError(pool.QueryRow(ctx, `SELECT reason FROM conversations.provider_key_block
+		WHERE owner_user_id = $1::uuid AND provider = 'anthropic' AND name = 'acme'`, owner).Scan(&reason), "read reason")
+	c.Eq("upstream refused with HTTP 401", reason, "the block reason carries only the status, never the upstream body")
+}
+
+func TestReviewSkipsBackgroundOffAndBlockedKey(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		off   bool
+		keys  string
+		block bool
+	}{
+		{"background off", true, `{"anthropic":"acme"}`, false},
+		{"blocked named key", false, `{"anthropic":"acme"}`, true},
+		{"blocked owner default", false, `{}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			pool := scratchPool(t)
+			ctx := context.Background()
+			owner := insertRecallUser(t, pool, "review-skip-owner-"+strings.ReplaceAll(tc.name, " ", "-"))
+			if tc.off {
+				_, err := pool.Exec(ctx, `UPDATE conversations.users SET background_llm = false WHERE id = $1::uuid`, owner)
+				c.NoError(err, "background off")
+			}
+			box, err := secretbox.New(bytes.Repeat([]byte{7}, 32))
+			c.NoError(err, "secretbox.New")
+			keyStore := providerkeysdb.New(pool, box)
+			_, err = keyStore.Put(ctx, owner, "anthropic", "acme", "sk-user-acme-123456", true)
+			c.Require().NoError(err, "Put acme")
+			_, err = keyStore.Put(ctx, owner, "anthropic", "personal", "sk-user-personal-123456", true)
+			c.Require().NoError(err, "Put personal default")
+			blockName := "acme"
+			if tc.keys == `{}` {
+				blockName = "personal"
+			}
+			if tc.block {
+				if _, err := pool.Exec(ctx, `INSERT INTO conversations.provider_key_block
+					(owner_user_id, provider, name, reason, blocked_until)
+					VALUES ($1::uuid, 'anthropic', $2, 'test', now() + interval '1 hour')`, owner, blockName); err != nil {
+					t.Fatalf("insert block: %v", err)
+				}
+			}
+			conv := insertRecallConversation(t, pool, owner, "", tc.keys, false)
+			insertRecallMessage(t, pool, conv, "hello")
+			var auths []string
+			hits := 0
+			srv := backgroundAnthropicServer(t, http.StatusOK, &auths, &hits)
+			set := providerKeyTestSet(srv.URL)
+			keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+			writeReviewAnalyzerDir(t, "anthropic/m-test")
+			q := newReviewQueue(pool, set, nil, nil)
+			q.keys = keys
+			q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+			c.Eq(0, hits, "a skipped job sends no request")
+			var analyses int
+			c.Require().NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.conversation_analysis
+				WHERE conversation_id = $1::uuid`, conv).Scan(&analyses), "count analyses")
+			c.Eq(0, analyses, "a skipped job writes no analysis row")
+		})
+	}
+}
+
+func TestReviewBlocksFallbackProviderThatRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "review-fallback-owner")
+	var aAuths, bAuths []string
+	aHits, bHits := 0, 0
+	srvA := backgroundAnthropicServer(t, http.StatusInternalServerError, &aAuths, &aHits)
+	srvB := backgroundAnthropicServer(t, http.StatusUnauthorized, &bAuths, &bHits)
+	set := summaryFallbackProvider(srvA.URL, srvB.URL)
+	t.Setenv("PK_A_CENTRAL", "sk-a-central")
+	t.Setenv("PK_B_CENTRAL", "sk-b-central")
+	box, err := secretbox.New(bytes.Repeat([]byte{8}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+	conv := insertRecallConversation(t, pool, owner, "", `{"a":"central","b":"central"}`, false)
+	insertRecallMessage(t, pool, conv, "hello")
+	writeReviewAnalyzerDir(t, "a/m-test")
+	q := newReviewQueue(pool, set, nil, nil)
+	q.keys = keys
+	q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+	c.Require().True(aHits > 0, "primary contacted")
+	c.Require().True(bHits > 0, "central-to-central failover contacted the fallback")
+	c.Eq(1, reviewBlockRowCount(t, pool, owner, "b", "central"), "the fallback provider's central key is blocked, not the primary's")
+	c.Eq(0, reviewBlockRowCount(t, pool, owner, "a", "central"), "the healthy primary is not blocked")
+}
+
+func TestReviewKeyRefUsesRecordedProviderNotDetector(t *testing.T) {
+	c := assert.NewAborting(t)
+	base := newFakeProviderKeyStore()
+	store := &blockingKeyStore{fakeProviderKeyStore: base}
+	keys := newProviderKeys(store, func() *providers.Set { return providers.Default() })
+	q := newReviewQueue(nil, providers.Default(), nil, nil)
+	q.keys = keys
+	sel := providerkeys.Selection{"detector": "central", "rank": "central"}
+	q.blockKeyFailure(context.Background(), "owner-1", sel, &msg.APIError{Status: 401}, "rank")
+	c.Require().Len(store.blocks, 1, "one block")
+	c.Eq("rank", store.blocks[0].Provider, "the provider that actually refused")
+	c.Eq("central", store.blocks[0].Name, "its effective key")
 }

@@ -875,3 +875,36 @@ func TestSummarizerUpstream401BlocksTheConversationKey(t *testing.T) {
 	c.Eq("acme", store.blocks[0].name, "the conversation's key is blocked")
 	c.Eq(now.Add(time.Hour).UTC(), store.blocks[0].until.UTC(), "blocked for one hour")
 }
+
+func TestSummarizerOpenBreakerBlocksForKeyDuration(t *testing.T) {
+	c := assert.NewAborting(t)
+	now := utcDate(2026, 3, 4)
+	store := summarizerStore()
+	conv := summarizerConv("c1")
+	conv.OwnerUserID = "owner-1"
+	conv.KeyName = "acme"
+	store.eligible = []ConversationMeta{conv}
+	store.msgs = map[string][]Message{"c1": {summarizerMsg("c1", 0, "user", "hello")}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	comp.failErr = &KeyUnavailableError{Provider: "openrouter", Name: "acme", BlockFor: 5 * time.Minute, Err: errors.New("breaker open")}
+	s := summarizerWith(SummarizerOptions{Store: store, Completer: comp, Now: func() time.Time { return now }})
+	c.Require().NoError(s.Pass(context.Background()), "Pass")
+	c.Empty(store.failures, "an open breaker counts no summary failure")
+	c.Require().Len(store.blocks, 1, "one block")
+	c.Eq(now.Add(5*time.Minute).UTC(), store.blocks[0].until.UTC(), "blocked for the error's five-minute duration")
+}
+
+func TestSummarizerOwnerlessKeyFailureRecordsAFailure(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := summarizerStore()
+	conv := summarizerConv("c1")
+	conv.OwnerUserID = ""
+	conv.KeyName = "central"
+	store.eligible = []ConversationMeta{conv}
+	store.msgs = map[string][]Message{"c1": {summarizerMsg("c1", 0, "user", "hello")}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	comp.failErr = &KeyUnavailableError{Provider: "openrouter", Name: "central", Err: errors.New("no central")}
+	c.Require().NoError(summarizerWith(SummarizerOptions{Store: store, Completer: comp}).Pass(context.Background()), "Pass")
+	c.Empty(store.blocks, "no block row is possible for an ownerless conversation")
+	c.Require().Len(store.failures, 1, "the failure is counted so the row ages out")
+}

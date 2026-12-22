@@ -28,12 +28,19 @@ func (s *Store) EligibleForSummary(ctx context.Context, excluded []string, o rec
 	enabledAt := `(SELECT nullif(value, '')::timestamptz FROM conversations.recall_state WHERE key = 'summaries_enabled_at')`
 	backfillSince := `(SELECT nullif(value, '')::timestamptz FROM conversations.recall_state WHERE key = 'backfill_since')`
 	maxOrdinal := `(SELECT max(m.ordinal) FROM conversations.conversation_message m WHERE m.conversation_id = c.id)`
-	providerArg := b.arg(o.Provider)
-	keyNameExpr := `coalesce(c.provider_keys->>` + providerArg + `, '')`
+	keyNameExpr := "''::text"
+	filterExpr := ""
+	if o.Provider != "" {
+		providerArg := b.arg(o.Provider)
+		keyNameExpr = conversationKeyNameSQL(providerArg)
+		filterExpr = keyNameExpr
+	}
 	b.WriteString(`SELECT c.id::text, coalesce(c.owner_user_id::text, ''), coalesce(c.name, ''), ` + repoBaseSQL + `, c.origin_entrypoint,
 			c.created_at, c.updated_at, ` + maxOrdinal + `, ` + lastActivitySQL + `,
-			coalesce(` + stoppedSQL + `, false), ` + keyNameExpr + `
-		FROM conversations.conversation c
+			coalesce(` + stoppedSQL + `, false), ` + keyNameExpr + `,
+			coalesce(c.provider_keys, ch.provider_keys, '{}'::jsonb),
+			(c.provider_keys IS NULL AND ch.provider_keys IS NULL)
+		FROM conversations.conversation c` + conversationChildJoinSQL + `
 		WHERE c.origin_entrypoint <> ALL(` + b.arg(excludedArg(excluded)) + `)
 		  AND NOT c.derived_skip
 		  AND (c.closed_at IS NOT NULL
@@ -51,7 +58,7 @@ func (s *Store) EligibleForSummary(ctx context.Context, excluded []string, o rec
 		                    AND f.prompt_version = ` + b.arg(o.PromptVersion) + `
 		                    AND f.model = ` + b.arg(o.Model) + `
 		                    AND f.attempts >= ` + b.arg(recall.SummaryMaxFailures) + `)`)
-	b.WriteString(backgroundOwnerFilterSQL(&b, o.Provider, "c.owner_user_id", "c.provider_keys"))
+	b.WriteString(backgroundOwnerFilterSQL(&b, o.Provider, "c.owner_user_id", filterExpr))
 	b.WriteString(`
 		ORDER BY ` + lastActivitySQL + ` DESC
 		LIMIT ` + strconv.Itoa(limit))

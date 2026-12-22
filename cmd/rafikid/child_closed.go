@@ -190,6 +190,7 @@ const maxClosedAncestors = 64
 // for explicit replay. The preceding prune retains the former head so this
 // append continues the ordinal sequence without reusing a cursor.
 func (c *Controller) publishChildClosed(childID string) {
+	c.forgetConversationKeyStamp(childID)
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return

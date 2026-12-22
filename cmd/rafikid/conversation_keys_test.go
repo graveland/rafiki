@@ -230,3 +230,59 @@ func TestConversationKeysNativeChildWithNullSelectionIsNotOverwritten(t *testing
 	got, _ = readConversationKeys(t, pool, branchConv)
 	c.Eq("", got, "the native branch conversation keeps its own (NULL) selection after the parent changes")
 }
+
+// TestConversationKeysMemoTracksTheDatabaseValue pins that the memo lives on
+// the Controller, follows only the value the database actually holds (a failed
+// settings persist cannot memoize a value the DB lacks), and is dropped by the
+// close path's forget call.
+func TestConversationKeysMemoTracksTheDatabaseValue(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := openTestPool(t)
+	uniq := fmt.Sprintf("%d", time.Now().UnixNano())
+	childID := "c_" + uniq + "_memo_child"
+
+	conv := insertStampConversation(t, pool, childID)
+	cleanupStampRows(t, pool, []string{childID}, []string{conv})
+	insertStampChild(t, pool, childID, "", nil)
+	setChildProviderKeys(t, pool, childID, `{"openrouter":"acme"}`)
+
+	ctrl := &Controller{pool: pool, st: childstore.New()}
+	insertKeysSession(t, ctrl, childID, map[string]string{"openrouter": "acme"})
+	c.Require().NoError(ctrl.stampConversationKeys(context.Background(), childID), "first stamp")
+	_, ok := ctrl.conversationKeyStamps.Load(childID)
+	c.True(ok, "the memo lives on the Controller")
+
+	// The in-memory snapshot changes but the row write failed: the stamp copies
+	// the DB's old value and must memoize that, not the snapshot's new value.
+	c.Require().NoError(ctrl.st.Update(childID, func(s *childstore.Session) {
+		s.ProviderKeys = map[string]string{"openrouter": "new"}
+	}), "update snapshot only")
+	c.Require().NoError(ctrl.stampConversationKeys(context.Background(), childID), "stamp after failed persist")
+	got, _ := readConversationKeys(t, pool, conv)
+	c.Eq("acme", parseKeyFromJSON(t, got)["openrouter"], "the DB still holds the old selection")
+
+	// Once the row really carries the new value, the next stamp must apply it
+	// even though the snapshot did not change again.
+	setChildProviderKeys(t, pool, childID, `{"openrouter":"new"}`)
+	c.Require().NoError(ctrl.stampConversationKeys(context.Background(), childID), "stamp after persist succeeds")
+	got, _ = readConversationKeys(t, pool, conv)
+	c.Eq("new", parseKeyFromJSON(t, got)["openrouter"], "the new DB value reaches the conversation")
+
+	ctrl.forgetConversationKeyStamp(childID)
+	_, ok = ctrl.conversationKeyStamps.Load(childID)
+	c.False(ok, "the close path's forget drops the child's memo entry")
+}
+
+// TestConversationKeysClosingAChildDropsItsMemo pins the close-path cleanup:
+// publishChildClosed forgets the child's stamp memo so the map never grows
+// without bound across closed children.
+func TestConversationKeysClosingAChildDropsItsMemo(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctrl := &Controller{st: childstore.New()}
+	childID := "c_close_memo_child"
+	ctrl.st.Insert(&childstore.Session{ChildID: childID, Status: protocol.StatusExited, Kind: protocol.KindClaude})
+	ctrl.conversationKeyStamps.Store(childID, `{"openrouter":"acme"}`)
+	ctrl.publishChildClosed(childID)
+	_, ok := ctrl.conversationKeyStamps.Load(childID)
+	c.False(ok, "closing a child drops its conversation-key stamp memo")
+}
