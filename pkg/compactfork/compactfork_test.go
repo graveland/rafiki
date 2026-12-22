@@ -644,12 +644,9 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	}
 
 	clone := cloneRequest(req)
-	want := proto.CloneOf(req)
-	// A compaction fork never carries the source's provider keys as explicit
-	// keys: the daemon's source rule chooses them from the fork edge.
-	want.ProviderKeys = nil
-	c.True(proto.Equal(want, clone), "cloneRequest must copy every field except provider_keys")
-	c.Nil(clone.GetProviderKeys(), "cloneRequest must clear provider_keys")
+	c.True(proto.Equal(req, clone), "cloneRequest must copy every field")
+	c.Require().NotNil(clone.GetProviderKeys(), "cloneRequest must keep provider_keys")
+	c.EqDeep(req.GetProviderKeys().GetKeys(), clone.GetProviderKeys().GetKeys(), "cloneRequest provider_keys")
 	clone.Name = "changed"
 	c.Eq("name", req.GetName(), "the clone is not the caller's message")
 
@@ -659,32 +656,47 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c.Eq("Use the private test database", req.Pins[0].GetText(), "the clone must own its pin messages")
 }
 
-// TestCompactForkClearsProviderKeys pins that neither spawn a compaction fork
-// makes carries the caller's provider keys as explicit keys: the daemon picks
-// them from the fork edge, so the source's selection travels that way and not
-// through an explicit map.
-func TestCompactForkClearsProviderKeys(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := &fakeControl{
-		spawnIDs: []string{intermediateID, forkID},
-		history: func(call int) []*rafikiv1.Event {
-			events := []*rafikiv1.Event{userTextEvent(0, "the prompt"), assistantTextEvent(1, "the reply")}
-			if call > 1 {
-				events = append(events, boundaryEvent(2))
+// TestCompactForkForwardsExplicitProviderKeys pins that an explicit
+// provider_keys selection on a compaction fork request survives both spawns
+// the fork makes, and that an absent selection stays absent on both.
+func TestCompactForkForwardsExplicitProviderKeys(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keys *rafikiv1.ProviderKeys
+	}{
+		{"explicit keys", &rafikiv1.ProviderKeys{Keys: map[string]string{"openrouter": "personal"}}},
+		{"no keys", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			f := &fakeControl{
+				spawnIDs: []string{intermediateID, forkID},
+				history: func(call int) []*rafikiv1.Event {
+					events := []*rafikiv1.Event{userTextEvent(0, "the prompt"), assistantTextEvent(1, "the reply")}
+					if call > 1 {
+						events = append(events, boundaryEvent(2))
+					}
+					return events
+				},
 			}
-			return events
-		},
-	}
-	opt := fastOptions()
-	opt.DestWindow = 200_000
+			opt := fastOptions()
+			opt.DestWindow = 200_000
 
-	request := baseRequest()
-	request.ProviderKeys = &rafikiv1.ProviderKeys{Keys: map[string]string{"openrouter": "acme"}}
-	_, err := Run(context.Background(), f, request, opt)
-	c.Require().NoError(err, "run")
-	c.Require().Len(f.spawns, 2, "one intermediate and one fork")
-	c.Nil(f.spawns[0].GetProviderKeys(), "intermediate provider_keys")
-	c.Nil(f.spawns[1].GetProviderKeys(), "fork provider_keys")
+			request := baseRequest()
+			request.ProviderKeys = tc.keys
+			_, err := Run(context.Background(), f, request, opt)
+			ck.Require().NoError(err, "run")
+			ck.Require().Len(f.spawns, 2, "one intermediate and one fork")
+			for i, spawn := range f.spawns {
+				if tc.keys == nil {
+					ck.Nil(spawn.GetProviderKeys(), "spawn %d provider_keys must stay absent", i)
+					continue
+				}
+				ck.Require().NotNil(spawn.GetProviderKeys(), "spawn %d provider_keys", i)
+				ck.EqDeep(tc.keys.GetKeys(), spawn.GetProviderKeys().GetKeys(), "spawn %d provider_keys", i)
+			}
+		})
+	}
 }
 
 // TestCompactForkKeepsNotify pins that the notify policy rides every spawn the

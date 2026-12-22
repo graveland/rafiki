@@ -129,6 +129,7 @@ func TestBuildProtocolSpawnRequestCarriesFieldsThrough(t *testing.T) {
 		HomeExecutor:   "blueshift",
 		WorkspaceTools: "rafiki",
 		Labels:         map[string]string{"team": "a"},
+		ProviderKeys:   map[string]string{"openrouter": "acme"},
 		MaxDepth:       &depth,
 		MaxCost:        &cost,
 		MaxChildren:    &children,
@@ -139,7 +140,26 @@ func TestBuildProtocolSpawnRequestCarriesFieldsThrough(t *testing.T) {
 	c.Eq("blueshift", got.HomeExecutor, "home_executor did not reach the framed request: %+v", got)
 	c.Eq("rafiki", got.WorkspaceTools, "workspace_tools did not reach the framed request: %+v", got)
 	c.Eq("a", got.Labels["team"], "labels wrong: %+v", got.Labels)
+	c.EqDeep(map[string]string{"openrouter": "acme"}, got.ProviderKeys, "provider_keys did not reach the framed request: %+v", got.ProviderKeys)
 	c.False(got.MaxDepth == nil || *got.MaxDepth != 2 || got.MaxCost == nil || *got.MaxCost != 1.5 || got.MaxChildren == nil || *got.MaxChildren != 3, "budgets wrong: %+v", got)
+
+	for _, tc := range []struct {
+		name   string
+		keys   map[string]string
+		setKey bool
+	}{
+		{"absent provider_keys", nil, false},
+		{"present empty provider_keys", map[string]string{}, true},
+		{"present provider_keys", map[string]string{"anthropic": "work"}, true},
+	} {
+		got := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/work", ProviderKeys: tc.keys})
+		if !tc.setKey {
+			c.Nil(got.ProviderKeys, "%s must stay nil", tc.name)
+			continue
+		}
+		c.Require().NotNil(got.ProviderKeys, "%s must stay non-nil", tc.name)
+		c.EqDeep(tc.keys, got.ProviderKeys, "%s", tc.name)
+	}
 }
 
 // TestConnectLifecycleForwardsDescendantIDs runs the seam above at runtime:

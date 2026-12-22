@@ -29,9 +29,11 @@ import (
 )
 
 var (
-	// ErrNoSecretsKey says the daemon holds no RAFIKI_SECRETS_KEY, so no key
-	// can be sealed or opened. Listing still works.
-	ErrNoSecretsKey = errors.New("provider keys need RAFIKI_SECRETS_KEY on the daemon")
+	// ErrNoSecretsKey is providerkeys.ErrProviderKeyNoKey under the store's
+	// historical name: the daemon holds no RAFIKI_SECRETS_KEY, so no key can be
+	// sealed or opened. Listing still works. The error IS the domain sentinel,
+	// so an adapter maps it without a second translation.
+	ErrNoSecretsKey = providerkeys.ErrProviderKeyNoKey
 	// ErrUndecryptable says a stored key was sealed under another
 	// RAFIKI_SECRETS_KEY. It must be added again; nothing can recover it.
 	ErrUndecryptable = errors.New("stored provider key cannot be opened with the current RAFIKI_SECRETS_KEY; add it again")
@@ -83,11 +85,11 @@ func cleanValue(value string) (string, error) {
 		value = value[:len(value)-1]
 	}
 	if len(value) < 8 {
-		return "", errors.New("provider key value must be at least 8 bytes")
+		return "", fmt.Errorf("%w: provider key value must be at least 8 bytes", providerkeys.ErrProviderKeyInvalid)
 	}
 	for _, r := range value {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
-			return "", errors.New("provider key value must not contain whitespace or control characters")
+			return "", fmt.Errorf("%w: provider key value must not contain whitespace or control characters", providerkeys.ErrProviderKeyInvalid)
 		}
 	}
 	return value, nil
@@ -143,7 +145,7 @@ func (s *Store) Put(ctx context.Context, owner, provider, name, value string, ma
 		return providerkeys.Row{}, err
 	}
 	if provider == "" {
-		return providerkeys.Row{}, errors.New("providerkeysdb: provider is required")
+		return providerkeys.Row{}, fmt.Errorf("%w: provider is required", providerkeys.ErrProviderKeyInvalid)
 	}
 	if err := providerkeys.ValidName(name); err != nil {
 		return providerkeys.Row{}, err
@@ -262,7 +264,7 @@ func (s *Store) SetDefault(ctx context.Context, owner, provider, name string) er
 		return err
 	}
 	if provider == "" || name == "" {
-		return errors.New("providerkeysdb: SetDefault needs a provider and a name")
+		return fmt.Errorf("%w: SetDefault needs a provider and a name", providerkeys.ErrProviderKeyInvalid)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -316,7 +318,7 @@ func (s *Store) Delete(ctx context.Context, owner, provider, name string) error 
 		return err
 	}
 	if provider == "" || name == "" {
-		return errors.New("providerkeysdb: Delete needs a provider and a name")
+		return fmt.Errorf("%w: Delete needs a provider and a name", providerkeys.ErrProviderKeyInvalid)
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -377,7 +379,7 @@ func (s *Store) DeleteOwner(ctx context.Context, owner string) error {
 // ErrUndecryptable. The central key is not stored here.
 func (s *Store) Open(ctx context.Context, ref providerkeys.Ref) (value string, version int64, err error) {
 	if ref.Provider == "" || ref.Name == "" {
-		return "", 0, errors.New("providerkeysdb: a key reference needs a provider and a name")
+		return "", 0, fmt.Errorf("%w: a key reference needs a provider and a name", providerkeys.ErrProviderKeyInvalid)
 	}
 	if ref.Name == providerkeys.Central {
 		return "", 0, fmt.Errorf("providerkeysdb: %q is the daemon's own key and is not stored here", providerkeys.Central)

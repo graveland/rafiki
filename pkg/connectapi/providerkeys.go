@@ -18,7 +18,9 @@ import (
 // The provider-key verbs are WRITE-ONLY: a key can be stored, listed, made
 // default, deleted, and background spending turned on or off, but no handler
 // on this plane ever returns a value. A row carries only Hint, its last four
-// characters. Values leave the daemon only toward an executor at exec time.
+// characters. A selected key is attached by the daemon to upstream provider
+// requests, or sent over a via_executor relay as a request header; it is never
+// reachable the way an exec-time secret environment is.
 //
 // The owner is never a request field. Every handler takes the caller's own
 // durable user id from the connection identity, so an admin gets no
@@ -27,11 +29,17 @@ import (
 // which refuses the unix socket's local trust and every child credential;
 // providerKeyOwner below repeats the identity requirement as defence in depth.
 
-// ErrProviderKeyInvalid marks a ProviderKeyManager failure that is the
-// caller's fault: an invalid name or provider, a value too short or containing
+// ErrProviderKeyInvalid aliases providerkeys.ErrProviderKeyInvalid so a manager
+// returning the domain sentinel needs no translation. It marks the caller's
+// fault: an invalid name or provider, a value too short or containing
 // whitespace. providerKeyError maps it to CodeInvalidArgument. The error must
 // name at most the key's provider and name, never the value.
-var ErrProviderKeyInvalid = errors.New("invalid provider key")
+var ErrProviderKeyInvalid = providerkeys.ErrProviderKeyInvalid
+
+// ErrProviderKeyNoKey aliases providerkeys.ErrProviderKeyNoKey: the daemon
+// holds no RAFIKI_SECRETS_KEY, so no key can be sealed or opened.
+// providerKeyError maps it to CodeUnavailable.
+var ErrProviderKeyNoKey = providerkeys.ErrProviderKeyNoKey
 
 // ProviderKeyRow is one stored key's metadata. It never carries the value:
 // Hint is the last four characters, and only for a value long enough to make
@@ -56,8 +64,9 @@ type ProviderKeyRow struct {
 // the daemon holds its own central key for. SetDefault and Delete answer
 // *providerkeys.MissingError for a key the caller does not have. Delete without
 // force refuses a key a live agent is using and reports those agents in
-// inUseBy. A manager may wrap ErrProviderKeyInvalid for caller input; anything
-// else is reported as internal, with the text redacted.
+// inUseBy. A manager returns ErrProviderKeyInvalid for caller input and
+// ErrProviderKeyNoKey when the daemon has no RAFIKI_SECRETS_KEY; anything else
+// is reported as internal, with the text redacted.
 type ProviderKeyManager interface {
 	Put(ctx context.Context, owner, provider, name, value string, makeDefault bool) (ProviderKeyRow, error)
 	List(ctx context.Context, owner string) (rows []ProviderKeyRow, background bool, central []string, err error)
@@ -114,6 +123,9 @@ func providerKeyError(err error) error {
 	var missing *providerkeys.MissingError
 	if errors.As(err, &missing) {
 		return connect.NewError(connect.CodeNotFound, err)
+	}
+	if errors.Is(err, ErrProviderKeyNoKey) {
+		return connect.NewError(connect.CodeUnavailable, err)
 	}
 	if errors.Is(err, ErrProviderKeyInvalid) {
 		return connect.NewError(connect.CodeInvalidArgument, err)

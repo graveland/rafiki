@@ -8,11 +8,23 @@ package providerkeys
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/secrets"
+)
+
+var (
+	// ErrProviderKeyInvalid marks a caller-fault error: an invalid key name or
+	// reference, or a value the store refuses (too short, whitespace, control
+	// characters). The store and the daemon's provider-key adapter return it
+	// wrapped; connectapi maps it to InvalidArgument without matching text.
+	ErrProviderKeyInvalid = errors.New("invalid provider key")
+	// ErrProviderKeyNoKey says the daemon holds no RAFIKI_SECRETS_KEY, so no
+	// key can be sealed or opened. connectapi maps it to Unavailable.
+	ErrProviderKeyNoKey = errors.New("provider keys need RAFIKI_SECRETS_KEY on the daemon")
 )
 
 // Central is the reserved name of the daemon's own key for a provider.
@@ -60,10 +72,10 @@ func (e *MissingError) Error() string {
 // name rule, and never "central", which names the daemon's own key.
 func ValidName(name string) error {
 	if name == Central {
-		return fmt.Errorf("invalid provider key name %q: it is reserved for the daemon's own key", name)
+		return fmt.Errorf("%w: name %q is reserved for the daemon's own key", ErrProviderKeyInvalid, name)
 	}
 	if err := secrets.ValidName(name); err != nil {
-		return fmt.Errorf("invalid provider key name %q: %w", name, err)
+		return fmt.Errorf("%w: name %q: %w", ErrProviderKeyInvalid, name, err)
 	}
 	return nil
 }
@@ -73,7 +85,7 @@ func ValidName(name string) error {
 func ParseRef(s string) (provider, name string, err error) {
 	provider, name, ok := strings.Cut(s, "/")
 	if !ok || provider == "" || name == "" {
-		return "", "", fmt.Errorf("invalid provider key reference %q: expected <provider>/<name>", s)
+		return "", "", fmt.Errorf("%w: reference %q: expected <provider>/<name>", ErrProviderKeyInvalid, s)
 	}
 	if name != Central {
 		if err := ValidName(name); err != nil {

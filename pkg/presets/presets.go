@@ -56,9 +56,8 @@ type Record struct {
 	// non-empty = those patterns. Resolved once at spawn, never on resume.
 	Secrets []string // TRI-STATE, same rule
 	// ProviderKeys is the preset's selection of user provider keys: provider
-	// name to key name. nil means the preset does not choose keys; an empty
-	// map is treated exactly like nil (the preset does not say, so resolution
-	// falls through to the default).
+	// name to key name. nil means the preset does not choose keys; a non-nil
+	// empty map is an explicit empty selection, distinct from nil.
 	ProviderKeys       map[string]string
 	ContextFiles       *bool  // nil = default (on)
 	SystemPrompt       string // "" = unset (NULL)
@@ -94,7 +93,7 @@ type Spec struct {
 	MCPServers         *[]string          `json:"mcp_servers,omitempty"`
 	Pins               []protocol.PinSpec `json:"pins,omitempty"`
 	Secrets            *[]string          `json:"secrets,omitempty"`
-	ProviderKeys       map[string]string  `json:"provider_keys,omitempty"`
+	ProviderKeys       map[string]string  `json:"provider_keys,omitzero"`
 	ContextFiles       *bool              `json:"context_files,omitempty"`
 	SystemPrompt       string             `json:"system_prompt,omitempty"`
 	AppendSystemPrompt string             `json:"append_system_prompt,omitempty"`

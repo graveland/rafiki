@@ -231,7 +231,7 @@ func TestProviderKeyPutCarriesOwnerAndNeverEchoesValue(t *testing.T) {
 
 func TestProviderKeyPutInvalidValueErrorNeverContainsValue(t *testing.T) {
 	c := assert.NewCollecting(t)
-	m := &fakeProviderKeys{putErr: fmt.Errorf("%w: provider key value must not contain whitespace or control characters", connectapi.ErrProviderKeyInvalid)}
+	m := &fakeProviderKeys{putErr: fmt.Errorf("%w: provider key value must not contain whitespace or control characters", providerkeys.ErrProviderKeyInvalid)}
 	s := newProviderKeyServer(m)
 
 	_, err := s.PutProviderKey(providerKeyUserCtx(), connect.NewRequest(&rafikiv1.PutProviderKeyRequest{
@@ -251,6 +251,22 @@ func TestProviderKeyPutInvalidValueErrorNeverContainsValue(t *testing.T) {
 	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
 	c.False(strings.Contains(err.Error(), leakProviderKey), "the name refusal must not contain the value: %q", err.Error())
 	c.Eq(before, m.calls, "an invalid name must not reach the manager")
+}
+
+func TestProviderKeyNoSecretsKeyIsUnavailable(t *testing.T) {
+	c := assert.NewAborting(t)
+	m := &fakeProviderKeys{putErr: providerkeys.ErrProviderKeyNoKey}
+	s := newProviderKeyServer(m)
+
+	_, err := s.PutProviderKey(providerKeyUserCtx(), connect.NewRequest(&rafikiv1.PutProviderKeyRequest{
+		Provider: "openrouter", Name: "acme", Value: leakProviderKey,
+	}))
+	c.Require().Error(err, "a daemon with no secrets key must refuse a write")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
+	c.StrContains(err.Error(), "RAFIKI_SECRETS_KEY", "the refusal names the missing variable")
+	c.False(strings.Contains(err.Error(), leakProviderKey), "the refusal must not contain the submitted value")
+	c.True(errors.Is(connectapi.ErrProviderKeyNoKey, providerkeys.ErrProviderKeyNoKey), "the connectapi sentinel is the domain sentinel")
+	c.True(errors.Is(connectapi.ErrProviderKeyInvalid, providerkeys.ErrProviderKeyInvalid), "the connectapi invalid sentinel is the domain sentinel")
 }
 
 func TestProviderKeyListMapsRowsAndOwner(t *testing.T) {
@@ -403,7 +419,8 @@ func TestProviderKeySpawnParamsTriState(t *testing.T) {
 // fakeProviderKeysPresets is a connectapi.PresetManager whose rows carry a
 // provider key selection, so a test can see whether the handler strips it.
 type fakeProviderKeysPresets struct {
-	rows []presets.Record
+	rows    []presets.Record
+	putKeys map[string]string
 }
 
 func (f *fakeProviderKeysPresets) ListPresets(context.Context, string) ([]presets.Record, error) {
@@ -415,7 +432,14 @@ func (f *fakeProviderKeysPresets) GetPreset(context.Context, string, bool) ([]pr
 }
 
 func (f *fakeProviderKeysPresets) PutPreset(_ context.Context, spec presets.Spec) (presets.Record, error) {
-	return spec.Record(), nil
+	rec := spec.Record()
+	// The daemon's carry-forward path returns the stored selection even when
+	// the request omitted provider_keys, which is what a child credential must
+	// not learn from the write echo.
+	if f.putKeys != nil {
+		rec.ProviderKeys = f.putKeys
+	}
+	return rec, nil
 }
 
 func (f *fakeProviderKeysPresets) DeletePreset(context.Context, string) error { return nil }
@@ -426,7 +450,7 @@ func TestProviderKeyNamesHiddenFromChildCredential(t *testing.T) {
 
 	presetMgr := &fakeProviderKeysPresets{rows: []presets.Record{{
 		ID: 1, Name: "seat", Kind: presets.KindFundi, ProviderKeys: keys,
-	}}}
+	}}, putKeys: keys}
 	lister := &fakeLister{all: []protocol.ChildSummary{{
 		ChildID: "c_1", Name: "scout", ProviderKeys: keys,
 	}}}
@@ -469,7 +493,11 @@ func TestProviderKeyNamesHiddenFromChildCredential(t *testing.T) {
 			Preset: &rafikiv1.PresetRow{Name: "seat", Kind: "fundi"},
 		}))
 		c.Require().NoError(err, "%s PutPreset", tc.name)
-		c.Nil(put.Msg.GetPreset().GetProviderKeys(), "%s PutPreset echo must not carry provider key names", tc.name)
+		if tc.see {
+			c.EqDeep(keys, put.Msg.GetPreset().GetProviderKeys().GetKeys(), "%s PutPreset echo provider_keys", tc.name)
+		} else {
+			c.Nil(put.Msg.GetPreset().GetProviderKeys(), "%s PutPreset echo must not carry provider key names", tc.name)
+		}
 
 		one, err := s.GetChild(tc.ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: "c_1"}))
 		c.Require().NoError(err, "%s GetChild", tc.name)

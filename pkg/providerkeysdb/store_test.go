@@ -195,6 +195,7 @@ func TestPutRefusesABadValueWithoutQuotingIt(t *testing.T) {
 		name := "bad" + string(rune('a'+i))
 		_, err := st.Put(ctx, owner, testProvider, name, value, false)
 		c.Error(err, "value %d must be refused", i)
+		c.ErrorIs(err, providerkeys.ErrProviderKeyInvalid, "value %d must be a typed invalid-value error", i)
 		if err != nil && value != "" {
 			c.NotStrContains(err.Error(), value, "the error must not quote the value")
 		}
@@ -214,6 +215,7 @@ func TestPutAndOpenWithoutABox(t *testing.T) {
 
 	_, err := New(pool, nil).Put(ctx, owner, testProvider, "acme", testValue, false)
 	c.ErrorIs(err, ErrNoSecretsKey, "Put without RAFIKI_SECRETS_KEY")
+	c.ErrorIs(err, providerkeys.ErrProviderKeyNoKey, "Put returns the domain no-key sentinel")
 
 	putKey(t, New(pool, newBox(t, 0x14)), owner, testProvider, "acme", testValue, false)
 
@@ -224,9 +226,11 @@ func TestPutAndOpenWithoutABox(t *testing.T) {
 
 	_, _, err = boxless.Open(ctx, providerkeys.Ref{Owner: owner, Provider: testProvider, Name: "acme"})
 	c.ErrorIs(err, ErrNoSecretsKey, "Open without RAFIKI_SECRETS_KEY")
+	c.ErrorIs(err, providerkeys.ErrProviderKeyNoKey, "Open returns the domain no-key sentinel")
 
 	_, err = boxless.OpenAll(ctx, owner)
 	c.ErrorIs(err, ErrNoSecretsKey, "OpenAll without RAFIKI_SECRETS_KEY")
+	c.ErrorIs(err, providerkeys.ErrProviderKeyNoKey, "OpenAll returns the domain no-key sentinel")
 }
 
 func TestPutRefusesInvalidInput(t *testing.T) {
@@ -241,12 +245,15 @@ func TestPutRefusesInvalidInput(t *testing.T) {
 
 	_, err = st.Put(ctx, owner, "", "acme", testValue, false)
 	c.Error(err, "empty provider")
+	c.ErrorIs(err, providerkeys.ErrProviderKeyInvalid, "empty provider is a typed invalid input error")
 
 	_, err = st.Put(ctx, owner, testProvider, providerkeys.Central, testValue, false)
 	c.Error(err, "central is not a storable key name")
+	c.ErrorIs(err, providerkeys.ErrProviderKeyInvalid, "a reserved name is a typed invalid input error")
 
 	_, err = st.Put(ctx, owner, testProvider, "ACME", testValue, false)
 	c.Error(err, "an invalid name is refused")
+	c.ErrorIs(err, providerkeys.ErrProviderKeyInvalid, "an invalid name is a typed invalid input error")
 
 	c.Len(rowsByName(t, st, owner), 0, "nothing was stored")
 }

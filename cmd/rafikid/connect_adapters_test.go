@@ -505,6 +505,25 @@ func TestChildSummaryCarriesMaxChildren(t *testing.T) {
 	ck.Eq(3, *cs.MaxChildren, "MaxChildren")
 }
 
+// TestChildSummaryCarriesProviderKeys pins that snapshotToSummary copies the
+// child's provider key selection, keeping nil absent and an empty non-nil map
+// present.
+func TestChildSummaryCarriesProviderKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	snap := childstore.Snapshot{ChildID: "c_1", Status: protocol.StatusIdle}
+	cs := snapshotToSummary(snap, nil, nil)
+	ck.Nil(cs.ProviderKeys, "a nil stored selection stays absent")
+
+	snap.ProviderKeys = map[string]string{}
+	cs = snapshotToSummary(snap, nil, nil)
+	ck.Require().NotNil(cs.ProviderKeys, "a present empty selection stays present")
+	ck.Len(cs.ProviderKeys, 0, "ProviderKeys")
+
+	snap.ProviderKeys = map[string]string{"openrouter": "acme"}
+	cs = snapshotToSummary(snap, nil, nil)
+	ck.EqDeep(map[string]string{"openrouter": "acme"}, cs.ProviderKeys, "ProviderKeys")
+}
+
 // connectLifecycle routes by provenance: a per-child credential goes through
 // SetChildBudget (direct child only, bounded by the caller's grant) with the
 // whole change intact, and nil identity goes through the operator path, which

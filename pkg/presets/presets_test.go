@@ -311,3 +311,21 @@ func TestPresetSpecParsesProviderKeys(t *testing.T) {
 	c.EqDeep(map[string]string{"openrouter": "acme", "anthropic": "work"}, spec.ProviderKeys, "provider_keys")
 	c.EqDeep(map[string]string{"openrouter": "acme", "anthropic": "work"}, spec.Record().ProviderKeys, "Record")
 }
+
+// TestPresetSpecProviderKeysJSONKeepsEmpty pins the tri-state through JSON:
+// an explicit empty selection marshals as provider_keys: {} and survives a
+// round trip through ParseSpec, while nil omits the field.
+func TestPresetSpecProviderKeysJSONKeepsEmpty(t *testing.T) {
+	c := assert.NewAborting(t)
+	data, err := json.Marshal(Spec{Name: "seat", ProviderKeys: map[string]string{}})
+	c.NoError(err, "Marshal")
+	c.StrContains(string(data), `"provider_keys":{}`, "an explicit empty selection must marshal")
+	spec, err := ParseSpec(data)
+	c.NoError(err, "ParseSpec")
+	c.Require().NotNil(spec.ProviderKeys, "an explicit empty selection must survive the round trip")
+	c.Len(spec.ProviderKeys, 0, "ProviderKeys")
+
+	data, err = json.Marshal(Spec{Name: "seat"})
+	c.NoError(err, "Marshal nil")
+	c.NotStrContains(string(data), "provider_keys", "a nil selection must be omitted")
+}

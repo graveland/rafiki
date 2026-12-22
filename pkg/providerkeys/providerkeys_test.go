@@ -4,6 +4,7 @@ package providerkeys_test
 
 import (
 	"context"
+	"errors"
 	"os/exec"
 	"strings"
 	"testing"
@@ -32,7 +33,9 @@ func TestValidName(t *testing.T) {
 		c.NoError(providerkeys.ValidName(name), "valid name %q", name)
 	}
 	for _, name := range []string{"", "central", "ACME", "all", "none", "-acme", "acme key", strings.Repeat("a", 65)} {
-		c.Error(providerkeys.ValidName(name), "invalid name %q", name)
+		err := providerkeys.ValidName(name)
+		c.Error(err, "invalid name %q", name)
+		c.True(errors.Is(err, providerkeys.ErrProviderKeyInvalid), "invalid name %q must wrap ErrProviderKeyInvalid", name)
 	}
 	c.StrContains(providerkeys.ValidName("central").Error(), "reserved", "central is refused as reserved")
 }
@@ -53,6 +56,7 @@ func TestParseRef(t *testing.T) {
 	for _, ref := range []string{"", "openrouter", "/acme", "openrouter/", "openrouter/ACME", "openrouter/a/b"} {
 		_, _, err := providerkeys.ParseRef(ref)
 		c.Error(err, "invalid reference %q", ref)
+		c.True(errors.Is(err, providerkeys.ErrProviderKeyInvalid), "invalid reference %q must wrap ErrProviderKeyInvalid", ref)
 	}
 }
 

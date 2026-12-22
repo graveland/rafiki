@@ -3285,7 +3285,10 @@ this plane**: no RPC returns a value, and `ProviderKeyRow` carries only the
 description (`hint`, the last four characters, empty for values shorter than 16
 characters), the default flag and a version. Errors name at most the provider
 and key name, never a value; key names may appear in errors and logs, never in
-metric labels.
+metric labels. The store reports caller input failures as
+`providerkeys.ErrProviderKeyInvalid` (mapped to `CodeInvalidArgument`) and a
+daemon with no `RAFIKI_SECRETS_KEY` as `providerkeys.ErrProviderKeyNoKey`
+(mapped to `CodeUnavailable`), so an adapter needs no error-text matching.
 
 The **owner is never a request field**: it is the caller's own durable user id
 from the connection identity, so an admin gets no cross-owner read or write.

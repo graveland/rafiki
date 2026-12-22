@@ -429,10 +429,11 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		// grant, and a destination preset or budget is no more allowed to lose it
 		// than any other field.
 		Secrets: req.Secrets,
-		// ProviderKeys is deliberately cleared: a compaction fork does not
-		// forward a caller's key selection as explicit keys. The fork's provider
-		// keys follow from the fork edge, resolved by the daemon.
-		ProviderKeys:       nil,
+		// ProviderKeys rides both spawns as the caller sent it. A compaction fork
+		// request carries only explicit --key entries, never the source child's or
+		// the profile's keys; an absent map stays absent, and the daemon's source
+		// rule resolves the fork's selection from the fork edge.
+		ProviderKeys:       req.ProviderKeys,
 		Pins:               pins,
 		Sandbox:            req.Sandbox,
 		ForkFrom:           req.ForkFrom,

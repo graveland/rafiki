@@ -205,7 +205,9 @@ name (or `"central"` for the daemon's own key). TRI-STATE: `None` leaves the
 field absent so the parent, source, preset, default and central keys still
 apply; a present message with an empty map is an explicit empty selection. The
 field is operator-only, so a child credential may not set it; the child's own
-selection is inherited from its parent and never listed in its summary.
+selection is inherited from its parent. `provider_keys` is omitted from
+summaries read with a child credential; user credentials and the unix socket
+see it.
 
 Set `SpawnRequest.pins` to supply pinned instructions rendered into the
 child's system prompt at each launch. Each `pb::PinSpec` sets exactly one of
