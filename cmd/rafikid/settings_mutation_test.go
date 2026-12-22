@@ -13,8 +13,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -718,7 +720,7 @@ func TestSettingsMutationContextWarningSummaryShowsIt(t *testing.T) {
 // rows, while other descendants stay unchanged.
 func TestSetChildSettingsProviderKeysUpdatesNativeChildren(t *testing.T) {
 	ck := assert.NewAborting(t)
-	ctx := context.Background()
+	ctx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
 	store := newFakeProviderKeyStore()
 	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
 	store.add("owner-a", "anthropic", "personal", "sk-personal-123456", false)
@@ -759,4 +761,95 @@ func TestSetChildSettingsProviderKeysUpdatesNativeChildren(t *testing.T) {
 		}
 	}
 	ck.True(wroteNative, "the native child's provider_keys column was persisted")
+}
+
+// TestSetChildSettingsProviderKeysOwnership pins the F5 rule: on an owned
+// child only that child's owner may change provider_keys, including to
+// central, and a refusal leaves every other setting in the request unapplied.
+func TestSetChildSettingsProviderKeysOwnership(t *testing.T) {
+	setup := func(t *testing.T) (*Controller, *fakeProviderKeyStore) {
+		t.Helper()
+		store := newFakeProviderKeyStore()
+		store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+		store.add("owner-a", "anthropic", "personal", "sk-personal-123456", false)
+		ctrl, _ := newProviderKeyFixture(t, store)
+		ctrl.st.Insert(&childstore.Session{
+			ChildID: "c_kid", Kind: protocol.KindClaude, Status: protocol.StatusIdle, OwnerUserID: "owner-a",
+			ProviderKeys: map[string]string{"anthropic": "acme"}, Labels: map[string]string{},
+		})
+		return ctrl, store
+	}
+	ownerCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
+	otherCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-b", Username: "owner-b", Via: server.ProvenanceUser})
+	adminCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "admin-x", Username: "admin-x", IsAdmin: true, Via: server.ProvenanceUser})
+
+	const exact = "provider keys can only be changed by this agent's owner"
+
+	t.Run("owner allowed", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl, _ := setup(t)
+		change := map[string]string{"anthropic": "personal"}
+		_, err := ctrl.SetChildSettings(ownerCtx, "c_kid", protocol.SettingsChange{ProviderKeys: &change})
+		ck.Require().NoError(err, "owner change")
+		ck.Eq("personal", providerKeysOf(t, ctrl, "c_kid")["anthropic"], "owner's change applied")
+	})
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"other user refused", otherCtx},
+		{"admin refused", adminCtx},
+		{"local socket nil identity refused", context.Background()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl, _ := setup(t)
+			change := map[string]string{"anthropic": "personal"}
+			_, err := ctrl.SetChildSettings(tc.ctx, "c_kid", protocol.SettingsChange{ProviderKeys: &change})
+			ck.Eq(protocol.ErrPermissionDenied, controllerErrorCode(t, err), "error code (%v)", err)
+			ck.Eq(exact, err.Error(), "exact refusal text")
+			ck.Eq("acme", providerKeysOf(t, ctrl, "c_kid")["anthropic"], "refused change applied")
+		})
+	}
+
+	t.Run("central change refused", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl, _ := setup(t)
+		change := map[string]string{"anthropic": providerkeys.Central}
+		_, err := ctrl.SetChildSettings(otherCtx, "c_kid", protocol.SettingsChange{ProviderKeys: &change})
+		ck.Eq(protocol.ErrPermissionDenied, controllerErrorCode(t, err), "error code (%v)", err)
+		ck.Eq(exact, err.Error(), "exact refusal text")
+		ck.Eq("acme", providerKeysOf(t, ctrl, "c_kid")["anthropic"], "refused central change applied")
+	})
+
+	t.Run("mixed admin request changes nothing", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl, _ := setup(t)
+		keys := map[string]string{"anthropic": "personal"}
+		notify := protocol.NotifyResult
+		_, err := ctrl.SetChildSettings(adminCtx, "c_kid", protocol.SettingsChange{
+			ProviderKeys: &keys,
+			Notify:       &notify,
+		})
+		ck.Eq(protocol.ErrPermissionDenied, controllerErrorCode(t, err), "error code (%v)", err)
+		ck.Eq(exact, err.Error(), "exact refusal text")
+		snap, ok := ctrl.st.Get("c_kid")
+		ck.Require().True(ok, "child still present")
+		ck.Eq("", snap.NotifyPolicy, "notify setting was not applied")
+		ck.Eq("acme", snap.ProviderKeys["anthropic"], "provider keys were not applied")
+	})
+
+	t.Run("ownerless child keeps existing callers", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		ctrl, _ := newProviderKeyFixture(t, store)
+		ctrl.st.Insert(&childstore.Session{
+			ChildID: "c_unowned", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+			OwnerUserID: "", ProviderKeys: nil, Labels: map[string]string{},
+		})
+		central := map[string]string{"anthropic": providerkeys.Central}
+		_, err := ctrl.SetChildSettings(context.Background(), "c_unowned", protocol.SettingsChange{ProviderKeys: &central})
+		ck.Require().NoError(err, "ownerless central change by the local socket")
+	})
 }

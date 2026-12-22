@@ -240,17 +240,29 @@ func (k *providerKeys) validateSelectionShape(sel map[string]string) error {
 
 // readableKeys reads owner's stored key metadata once, returning each
 // provider's default name and every stored name. A nil store leaves both nil.
+const ownerlessKeyStoreProbe = "00000000-0000-0000-0000-000000000000"
+
 func (k *providerKeys) readableKeys(ctx context.Context, owner string) (defaults map[string]string, available map[string]map[string]bool, err error) {
-	if owner == "" || k.store == nil {
+	if k.store == nil {
 		return nil, nil, nil
 	}
-	rows, err := k.store.List(ctx, owner)
+	listOwner := owner
+	if listOwner == "" {
+		// An ownerless spawn has no user keys, but a store outage must still
+		// surface as Unavailable for every spawn. Probe with the nil UUID: it is
+		// a valid owner id with no rows and reads no values.
+		listOwner = ownerlessKeyStoreProbe
+	}
+	rows, err := k.store.List(ctx, listOwner)
 	if err != nil {
 		return nil, nil, &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: fmt.Sprintf("cannot list provider keys: %v", err),
+			Message: fmt.Sprintf("provider keys are unavailable after a temporary store failure: %v", err),
 			Err:     err,
 		}
+	}
+	if owner == "" {
+		return nil, nil, nil
 	}
 	defaults = make(map[string]string)
 	available = make(map[string]map[string]bool)
@@ -389,7 +401,7 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 			if err != nil {
 				return nil, &connectapi.ControllerError{
 					Code:    protocol.ErrUnavailable,
-					Message: fmt.Sprintf("cannot read the source agent's provider keys: %v", err),
+					Message: fmt.Sprintf("provider keys are unavailable after a temporary store failure: cannot read the source agent's provider keys: %v", err),
 					Err:     err,
 				}
 			}

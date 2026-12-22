@@ -52,6 +52,19 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			Message: "set at least one of executors, secrets, notify, context_warning, provider_keys",
 		}
 	}
+	// An owned child's provider keys may be changed only by that child's own
+	// owner. Another user, an admin acting outside that owner, and a local
+	// socket caller with no identity are refused before any field applies. An
+	// ownerless child can only hold central and keeps its existing callers.
+	if change.ProviderKeys != nil && snap.OwnerUserID != "" {
+		id := server.IdentityFromContext(ctx)
+		if id == nil || !id.IsUserCredential() || id.UserID != snap.OwnerUserID {
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrPermissionDenied,
+				Message: "provider keys can only be changed by this agent's owner",
+			}
+		}
+	}
 
 	var (
 		normNotify   string
@@ -116,12 +129,6 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	var newExecutors []string
 	var newProviderKeys map[string]string
 	if change.ProviderKeys != nil {
-		if id := server.IdentityFromContext(ctx); id != nil && !id.IsUserCredential() {
-			return protocol.SettingsResult{}, &connectapi.ControllerError{
-				Code:    protocol.ErrPermissionDenied,
-				Message: "provider keys can only be changed by the owning user",
-			}
-		}
 		if err := c.keys.validateSettings(ctx, snap, *change.ProviderKeys); err != nil {
 			return protocol.SettingsResult{}, err
 		}

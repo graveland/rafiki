@@ -25,6 +25,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
+	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/server"
@@ -786,7 +787,7 @@ func TestProviderKeysMethodsAndSettings(t *testing.T) {
 	ck := assert.NewAborting(t)
 	store := newFakeProviderKeyStore()
 	ctrl, _ := newProviderKeyFixture(t, store)
-	ctx := context.Background()
+	ctx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
 
 	_, err := ctrl.keys.Put(ctx, "owner-a", "local", "acme", "sk-local-123456", false)
 	ck.Eq(protocol.ErrInvalidArgs, controllerErrorCode(t, err), "Put on a keyless provider")
@@ -1051,12 +1052,13 @@ func TestProviderKeyLegacyNullSettingsKeepCentral(t *testing.T) {
 	store := newFakeProviderKeyStore()
 	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
 	ctrl, _ := newProviderKeyFixture(t, store)
+	ownerCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
 	ctrl.st.Insert(&childstore.Session{
 		ChildID: "c_null", Kind: protocol.KindClaude, Status: protocol.StatusIdle, OwnerUserID: "owner-a",
 		ProviderKeys: nil, Labels: map[string]string{},
 	})
 	change := map[string]string{"anthropic": "acme"}
-	res, err := ctrl.SetChildSettings(context.Background(), "c_null", protocol.SettingsChange{ProviderKeys: &change})
+	res, err := ctrl.SetChildSettings(ownerCtx, "c_null", protocol.SettingsChange{ProviderKeys: &change})
 	ck.Require().NoError(err, "SetChildSettings")
 	ck.EqDeep(map[string]string{"anthropic": "acme", "openrouter": providerkeys.Central}, *res.ProviderKeys, "seeded central for unlisted providers")
 	ck.EqDeep(map[string]string{"anthropic": "acme", "openrouter": providerkeys.Central}, providerKeysOf(t, ctrl, "c_null"), "stored selection")
@@ -1185,13 +1187,14 @@ func TestProviderKeySettingsConcurrentPartialMerges(t *testing.T) {
 	store.listRelease = make(chan struct{})
 	changeA := map[string]string{"anthropic": "personal"}
 	changeB := map[string]string{"openrouter": "other"}
+	ownerCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
 	errs := make(chan error, 2)
 	go func() {
-		_, err := ctrl.SetChildSettings(context.Background(), "c_conc", protocol.SettingsChange{ProviderKeys: &changeA})
+		_, err := ctrl.SetChildSettings(ownerCtx, "c_conc", protocol.SettingsChange{ProviderKeys: &changeA})
 		errs <- err
 	}()
 	go func() {
-		_, err := ctrl.SetChildSettings(context.Background(), "c_conc", protocol.SettingsChange{ProviderKeys: &changeB})
+		_, err := ctrl.SetChildSettings(ownerCtx, "c_conc", protocol.SettingsChange{ProviderKeys: &changeB})
 		errs <- err
 	}()
 	<-store.listEntered
@@ -1257,4 +1260,76 @@ func TestProviderKeyClosedSourceRowInherited(t *testing.T) {
 	sel, err := ctrl.selectProviderKeys(ctx, f.owner, req, nil)
 	ck.Require().NoError(err, "selection from a closed source")
 	ck.Eq("acme", sel["anthropic"], "closed source selection inherited through the durable row")
+}
+
+// TestProviderKeySpawnCasesAroundTheStore pins the four F9 cases: an empty
+// store succeeds for a spawn needing no key, no key store means central only,
+// a store without RAFIKI_SECRETS_KEY can still list and spawn, and a store
+// error refuses every spawn as a temporary Unavailable.
+func TestProviderKeySpawnCasesAroundTheStore(t *testing.T) {
+	t.Run("empty store spawns a child needing no key", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		ctrl, _ := newProviderKeyFixture(t, store)
+		id := spawnProviderKeyClaude(t, ctrl, protocol.SpawnRequest{Model: "local/model"}, users.Identity{UserID: "owner-a"})
+		ck.NotEq("", id, "spawn needing no key succeeded")
+	})
+
+	t.Run("no key store means central only", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		t.Setenv("PK_TEST_ANTHROPIC", "sk-ant-central-123456")
+		t.Setenv("PK_TEST_OPENROUTER", "sk-or-central-123456")
+		ctrl := newTestController(t)
+		ctrl.providers = providerKeyTestSet("http://127.0.0.1:1")
+		ctrl.SetProviderKeys(newProviderKeys(nil, func() *providers.Set { return ctrl.providers }))
+		sel, err := ctrl.selectProviderKeys(context.Background(), "owner-a", protocol.SpawnRequest{
+			Kind: protocol.KindFundi, Model: "anthropic/claude-sonnet-4-5",
+		}, nil)
+		ck.Require().NoError(err, "selection with no key store")
+		ck.Eq(providerkeys.Central, sel["anthropic"], "anthropic uses central")
+		ck.Eq(providerkeys.Central, sel["openrouter"], "openrouter uses central")
+		id := spawnProviderKeyClaude(t, ctrl, protocol.SpawnRequest{Model: "local/model"}, users.Identity{UserID: "owner-a"})
+		ck.NotEq("", id, "spawn needing no key succeeded with no store")
+	})
+
+	t.Run("no secrets key still lists and spawns", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		f := newForkFixture(t)
+		t.Setenv("PK_TEST_ANTHROPIC", "sk-ant-central-123456")
+		t.Setenv("PK_TEST_OPENROUTER", "sk-or-central-123456")
+		ctrl := f.ctrl
+		ctrl.providers = providerKeyTestSet("http://127.0.0.1:1")
+		pkStore := providerkeysdb.New(f.pool, nil)
+		ctrl.SetProviderKeys(newProviderKeys(pkStore, func() *providers.Set { return ctrl.providers }))
+		rows, _, _, err := ctrl.keys.List(context.Background(), f.owner)
+		ck.Require().NoError(err, "List without RAFIKI_SECRETS_KEY")
+		ck.Empty(rows, "no stored keys for this owner")
+		id := spawnProviderKeyClaude(t, ctrl, protocol.SpawnRequest{Model: "local/model"}, users.Identity{UserID: f.owner})
+		ck.NotEq("", id, "spawn needing no key succeeded without RAFIKI_SECRETS_KEY")
+	})
+
+	t.Run("store error is temporary Unavailable for every spawn", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			model string
+			owner users.Identity
+		}{
+			{"owned keyless child", "local/model", users.Identity{UserID: "owner-a"}},
+			{"owned keyed child", "openrouter/some/model", users.Identity{UserID: "owner-a"}},
+			{"ownerless keyless child", "local/model", users.Identity{}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				ck := assert.NewAborting(t)
+				store := newFakeProviderKeyStore()
+				store.listErr = errors.New("database is down")
+				ctrl, _ := newProviderKeyFixture(t, store)
+				_, err := ctrl.Spawn(context.Background(), protocol.SpawnRequest{
+					Kind: protocol.KindFundi, Model: tc.model, Cwd: t.TempDir(),
+				}, tc.owner)
+				ck.Eq(protocol.ErrUnavailable, controllerErrorCode(t, err), "error code (%v)", err)
+				ck.StrContains(err.Error(), "temporary", "error is worded as a temporary failure")
+				ck.NotStrContains(err.Error(), "no API key", "error is never worded as no API key")
+			})
+		}
+	})
 }
