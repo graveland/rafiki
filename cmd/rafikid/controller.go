@@ -6986,11 +6986,11 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 	if _, err := c.upsertChildSnapshot(childID, lastStatus); err != nil {
 		return fmt.Errorf("write child row %s: %w", childID, err)
 	}
-	// stampConversationParent bookkeeps the conversation link and, in the tree
-	// that carries it, the provider-key selection. Both are best-effort and
-	// outside the snapshot write lock. A later row write retries if the parent
-	// conversation is not ready yet; stampConversationParent no-ops and
-	// memoizes a parentless child itself.
+	// stampConversationParent runs for every child to bookkeep the conversation's
+	// parent link and enrich its parent. It is best-effort and outside the
+	// snapshot write lock. A later row write retries if the parent conversation
+	// is not ready yet; stampConversationParent no-ops and memoizes a parentless
+	// child itself.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.stampConversationParent(ctx, childID); err != nil {
