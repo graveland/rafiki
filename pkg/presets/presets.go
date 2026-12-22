@@ -54,10 +54,14 @@ type Record struct {
 	// TRI-STATE, same rule as the allowlists: nil = the preset does not set
 	// it, so a spawn inherits its spawner's set; non-nil empty = none;
 	// non-empty = those patterns. Resolved once at spawn, never on resume.
-	Secrets            []string // TRI-STATE, same rule
-	ContextFiles       *bool    // nil = default (on)
-	SystemPrompt       string   // "" = unset (NULL)
-	AppendSystemPrompt string   // "" = unset (NULL)
+	Secrets []string // TRI-STATE, same rule
+	// ProviderKeys is the preset's selection of user provider keys: provider
+	// name to key name. nil means the preset does not choose keys; a non-nil
+	// map, even empty, is the preset's selection.
+	ProviderKeys       map[string]string
+	ContextFiles       *bool  // nil = default (on)
+	SystemPrompt       string // "" = unset (NULL)
+	AppendSystemPrompt string // "" = unset (NULL)
 	MaxCost            *float64
 	MaxDepth           *int
 	MaxChildren        *int
@@ -89,6 +93,7 @@ type Spec struct {
 	MCPServers         *[]string          `json:"mcp_servers,omitempty"`
 	Pins               []protocol.PinSpec `json:"pins,omitempty"`
 	Secrets            *[]string          `json:"secrets,omitempty"`
+	ProviderKeys       map[string]string  `json:"provider_keys,omitempty"`
 	ContextFiles       *bool              `json:"context_files,omitempty"`
 	SystemPrompt       string             `json:"system_prompt,omitempty"`
 	AppendSystemPrompt string             `json:"append_system_prompt,omitempty"`
@@ -144,6 +149,7 @@ func (s Spec) Record() Record {
 		MCPServers:         specSlice(s.MCPServers),
 		Pins:               slices.Clone(s.Pins),
 		Secrets:            specSlice(s.Secrets),
+		ProviderKeys:       copyProviderKeys(s.ProviderKeys),
 	}
 	if r.Kind == "" {
 		r.Kind = KindFundi
@@ -195,6 +201,7 @@ func SpecOf(r Record) Spec {
 		MCPServers:         recordSlice(r.MCPServers),
 		Pins:               slices.Clone(r.Pins),
 		Secrets:            recordSlice(r.Secrets),
+		ProviderKeys:       copyProviderKeys(r.ProviderKeys),
 	}
 	if len(r.Labels) > 0 {
 		s.Labels = r.Labels
@@ -212,6 +219,20 @@ func recordSlice(xs []string) *[]string {
 	out := make([]string, len(xs))
 	copy(out, xs)
 	return &out
+}
+
+// copyProviderKeys returns a defensive copy of a provider key selection and
+// keeps nil and empty distinct: nil means the preset does not choose keys,
+// an empty map is a preset that chooses none for every provider.
+func copyProviderKeys(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 // validNameRe accepts 1-64 characters of the preset name grammar: a bare

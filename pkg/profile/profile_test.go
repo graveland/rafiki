@@ -87,6 +87,26 @@ func TestParseRejectsBadProfiles(t *testing.T) {
 			toml: "[profile.x]\nsocket = \"/a\"\nsecrets = \"a**b\"\n",
 			want: "secrets",
 		},
+		{
+			name: "empty provider in keys",
+			toml: "[profile.x]\nsocket = \"/a\"\n[profile.x.keys]\n\"\" = \"acme\"\n",
+			want: "keys",
+		},
+		{
+			name: "empty name in keys",
+			toml: "[profile.x]\nsocket = \"/a\"\n[profile.x.keys]\nopenrouter = \"\"\n",
+			want: "keys",
+		},
+		{
+			name: "slash in key provider",
+			toml: "[profile.x]\nsocket = \"/a\"\n[profile.x.keys]\n\"open/router\" = \"acme\"\n",
+			want: "keys",
+		},
+		{
+			name: "slash in key name",
+			toml: "[profile.x]\nsocket = \"/a\"\n[profile.x.keys]\nopenrouter = \"ac/me\"\n",
+			want: "keys",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -194,4 +214,27 @@ func TestSecretSetParsing(t *testing.T) {
 		_, err := ParseSecretSet(bad)
 		c.Error(err, "ParseSecretSet(%q) = nil error", bad)
 	}
+}
+
+// TestProfileKeysTable pins the `keys` profile table: [profile.<name>.keys]
+// maps a provider to the key name a spawn should select, and a malformed entry
+// fails at load time rather than at spawn.
+func TestProfileKeysTable(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s, err := Parse([]byte(`
+[profile.acme]
+socket = "/tmp/ctl.sock"
+
+[profile.acme.keys]
+openrouter = "acme"
+anthropic  = "work"
+
+[profile.bare]
+socket = "/tmp/bare.sock"
+`))
+	c.Require().NoError(err, "Parse")
+	acme, _ := s.Get("acme")
+	c.EqDeep(map[string]string{"openrouter": "acme", "anthropic": "work"}, acme.Keys, "Keys")
+	bare, _ := s.Get("bare")
+	c.Nil(bare.Keys, "a profile with no keys table must leave Keys nil")
 }

@@ -361,6 +361,10 @@ type SpawnRequest struct {
 	Model    string `json:"model,omitempty"`
 	Thinking string `json:"thinking,omitempty"` // off|low|medium|high|xhigh
 	APIKey   string `json:"apiKey,omitempty"`
+	// ProviderKeys selects which stored key each provider uses: provider name
+	// to key name. nil leaves the daemon's key in place for every provider;
+	// an empty map says no key was available. Operator-only on the wire.
+	ProviderKeys map[string]string `json:"providerKeys,omitempty"`
 
 	// Routing is the resolved canonical routing spec (routing.Spec.String(),
 	// e.g. "sort=price,nodata") this spawn runs under: spawn spec merged over
@@ -581,16 +585,19 @@ type BudgetChange struct {
 }
 
 // SettingsChange is a partial update to a child's executor set, secret set,
-// notify policy and context warning level. A nil field is left as stored.
-// Executors holds machine labels or ids, or the single entry "all". A non-nil
-// empty Secrets is the empty set (none). Notify is "", "all" or "result".
-// ContextWarning is "default" to clear, or a number from 0.3 to 0.9 as a
-// fraction of the model window.
+// notify policy, context warning level and provider key selection. A nil
+// field is left as stored. Executors holds machine labels or ids, or the
+// single entry "all". A non-nil empty Secrets is the empty set (none). Notify
+// is "", "all" or "result". ContextWarning is "default" to clear, or a number
+// from 0.3 to 0.9 as a fraction of the model window. ProviderKeys is a pointer
+// to a map so a nil map selection (SQL NULL, central for every provider) is
+// distinct from an empty map (no key available).
 type SettingsChange struct {
 	Executors      *[]string
 	Secrets        *[]string
 	Notify         *string
 	ContextWarning *string
+	ProviderKeys   *map[string]string
 }
 
 // SettingsResult echoes what SettingsChange stored, field for field: a nil
@@ -602,6 +609,7 @@ type SettingsResult struct {
 	Secrets        *[]string
 	Notify         *string
 	ContextWarning *string
+	ProviderKeys   *map[string]string
 }
 
 // NormalizeNotify resolves a spawn's notify value: "" and "all" are NotifyAll,
@@ -747,6 +755,10 @@ type ChildSummary struct {
 	// ContextWarning is the child's stored warning level: "" for the adaptive
 	// default, or a fraction of the window such as "0.6".
 	ContextWarning string `json:"contextWarning,omitempty"`
+	// ProviderKeys is the child's provider key selection: provider name to
+	// key name. Omitted when nil (a row from before user keys), present and
+	// empty when no key was available.
+	ProviderKeys map[string]string `json:"providerKeys,omitempty"`
 }
 
 // SpawnResponseData is the data payload of a Spawn/Resume answer (§6.3).

@@ -260,3 +260,54 @@ func TestPresetJSONPinsRoundTripAndValidation(t *testing.T) {
 	_, err = ParseSpec([]byte(`{"pins":[{"memory_path":"user.rules","why":"reason","origin":"preset"}]}`))
 	c.Error(err, "origin is not part of the preset document")
 }
+
+// TestPresetProviderKeysRoundTripKeepsNilAndEmptyDistinct pins the preset's
+// provider key selection through Spec <-> Record and its defensive copies:
+// nil (the preset does not choose keys), {} and a populated map stay distinct.
+func TestPresetProviderKeysRoundTripKeepsNilAndEmptyDistinct(t *testing.T) {
+	c := assert.NewAborting(t)
+	cases := []struct {
+		name string
+		keys map[string]string
+	}{
+		{"nil", nil},
+		{"empty", map[string]string{}},
+		{"populated", map[string]string{"openrouter": "acme"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			spec := Spec{Name: "seat", ProviderKeys: tc.keys}
+			row := spec.Record()
+			if tc.keys == nil {
+				ck.Nil(row.ProviderKeys, "Spec.Record must keep nil nil")
+				ck.Nil(SpecOf(row).ProviderKeys, "SpecOf must keep nil nil")
+				return
+			}
+			ck.Require().NotNil(row.ProviderKeys, "Spec.Record must keep a non-nil map")
+			ck.EqDeep(tc.keys, row.ProviderKeys, "Spec.Record")
+			got := SpecOf(row)
+			ck.Require().NotNil(got.ProviderKeys, "SpecOf must keep a non-nil map")
+			ck.EqDeep(tc.keys, got.ProviderKeys, "SpecOf")
+		})
+	}
+
+	spec := Spec{Name: "seat", ProviderKeys: map[string]string{"openrouter": "acme"}}
+	row := spec.Record()
+	spec.ProviderKeys["openrouter"] = "mutated"
+	c.Eq("acme", row.ProviderKeys["openrouter"], "Spec.Record must copy the map")
+
+	specOf := SpecOf(row)
+	row.ProviderKeys["openrouter"] = "mutated"
+	c.Eq("acme", specOf.ProviderKeys["openrouter"], "SpecOf must copy the map")
+}
+
+// TestPresetSpecParsesProviderKeys pins the `provider_keys` JSON field of the
+// preset write shape.
+func TestPresetSpecParsesProviderKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	spec, err := ParseSpec([]byte(`{"name":"seat","provider_keys":{"openrouter":"acme","anthropic":"work"}}`))
+	c.NoError(err, "ParseSpec")
+	c.EqDeep(map[string]string{"openrouter": "acme", "anthropic": "work"}, spec.ProviderKeys, "provider_keys")
+	c.EqDeep(map[string]string{"openrouter": "acme", "anthropic": "work"}, spec.Record().ProviderKeys, "Record")
+}

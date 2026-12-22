@@ -87,6 +87,11 @@ type ChildRecord struct {
 	// ContextWarning is the operator-set warning level as a fraction of the window; 0 is the adaptive default. It changes only through the operator's SetSettings.
 	ContextWarning float64
 
+	// ProviderKeys is the child's selection of user provider keys: provider
+	// name to key name. NULL in the column is a nil map (a row from before
+	// user keys, central for every provider); {} is a non-nil empty map.
+	ProviderKeys map[string]string
+
 	// WorkspaceTools is protocol.WorkspaceToolsRafiki for a claude child using
 	// rafiki's executor-routed tools, and empty for Claude Code's own built-ins;
 	// it is resolved once at spawn and never changes. Empty records the RESOLVED
@@ -220,6 +225,10 @@ type SettingsWrite struct {
 	SecretSet      *[]string
 	NotifyPolicy   *string
 	ContextWarning *float64
+	// ProviderKeys is a pointer so absent (nil) leaves the column alone while
+	// a pointer to a nil map writes SQL NULL and a pointer to an empty map
+	// writes {}.
+	ProviderKeys *map[string]string
 }
 
 // SettingsWriter updates the operator-editable settings columns of a child row
@@ -277,6 +286,7 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 		SkipDerivedIndex: snap.SkipDerivedIndex,
 		NotifyPolicy:     snap.NotifyPolicy,
 		ContextWarning:   snap.ContextWarning,
+		ProviderKeys:     copyProviderKeys(snap.ProviderKeys),
 		WorkspaceTools:   snap.WorkspaceTools,
 		WorkspaceMode:    snap.WorkspaceMode,
 
@@ -358,6 +368,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		SkipDerivedIndex: rec.SkipDerivedIndex,
 		NotifyPolicy:     rec.NotifyPolicy,
 		ContextWarning:   rec.ContextWarning,
+		ProviderKeys:     copyProviderKeys(rec.ProviderKeys),
 		WorkspaceTools:   rec.WorkspaceTools,
 		WorkspaceMode:    rec.WorkspaceMode,
 

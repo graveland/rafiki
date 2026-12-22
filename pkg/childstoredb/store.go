@@ -39,13 +39,13 @@ INSERT INTO conversations.child
      session_id, no_session, status, last_status, spawned_at, last_activity,
      exited_at, exit_code, exit_signal, executor_selector, workspace_mode, executor_set,
      max_depth, max_cost, max_children, config, labels, result, skip_derived_index,
-     last_turn_error, notify_policy, workspace_tools, secret_set)
+     last_turn_error, notify_policy, workspace_tools, secret_set, provider_keys)
 VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7,
         $8, $9, $10, $11, $12, $13, $14, $15,
         $16, $17, $18, $19, $20, $21,
         $22, $23, $24, $25, $26, $27,
         $28, $29, $30, $31, $32, $33, $34,
-        $35, $36, $37, $38)
+        $35, $36, $37, $38, $39)
 ON CONFLICT (child_id) DO UPDATE SET
     status            = EXCLUDED.status,
     last_status       = COALESCE(EXCLUDED.last_status, conversations.child.last_status),
@@ -122,13 +122,14 @@ WHERE conversations.child.closed_at IS NULL
 // refuse closed rows and require the same daemon, owner, and launch on conflict.
 // With RefuseIfClosed, a matching tombstone returns childstore.ErrClosed.
 //
-// executor_set, secret_set, notify_policy and context_warning are deliberately
-// absent from the conflict update, so a full-row write built from a stale
-// snapshot can never undo a settings update. A fresh row gets executor_set,
-// secret_set and notify_policy from the INSERT; context_warning starts NULL and
-// is written only by SetChildSettings. Every later change to any of them goes
-// through the dedicated column writers (SetExecutorSet, SetSecretSet,
-// SetNotifyPolicy and SetChildSettings).
+// executor_set, secret_set, notify_policy, context_warning and provider_keys
+// are deliberately absent from the conflict update, so a full-row write built
+// from a stale snapshot can never undo a settings update. A fresh row gets
+// executor_set, secret_set, notify_policy, workspace_tools and provider_keys
+// from the INSERT; context_warning starts NULL and is written only by
+// SetChildSettings. Every later change to any of them goes through the
+// dedicated column writers (SetExecutorSet, SetSecretSet, SetNotifyPolicy and
+// SetChildSettings).
 //
 // Compaction association keys on an existing row belong to the launch-intent
 // and compaction CAS statements. A same-launch snapshot can predate consume,
@@ -173,6 +174,10 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 	if err != nil {
 		return fmt.Errorf("childstoredb: marshal labels: %w", err)
 	}
+	providerKeys, err := marshalProviderKeys(rec.ProviderKeys)
+	if err != nil {
+		return fmt.Errorf("childstoredb: marshal provider keys for %s: %w", rec.ChildID, err)
+	}
 
 	tag, err := s.pool.Exec(ctx, sql,
 		rec.ChildID, nullString(rec.ConversationID), nullString(rec.OwnerUserID),
@@ -186,7 +191,7 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 		rec.MaxDepth, rec.MaxCost, rec.MaxChildren,
 		config, labelsJSON, nullString(rec.Result), rec.SkipDerivedIndex,
 		nullString(rec.LastTurnError), rec.NotifyPolicy,
-		rec.WorkspaceTools, rec.SecretSet)
+		rec.WorkspaceTools, rec.SecretSet, providerKeys)
 	if err != nil {
 		if isSiblingNameViolation(err) {
 			return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, childstore.ErrNameTaken)
@@ -273,6 +278,14 @@ func (s *Store) SetChildSettings(ctx context.Context, childID string, write chil
 		}
 		add("context_warning", level)
 	}
+	if write.ProviderKeys != nil {
+		keys, err := marshalProviderKeys(*write.ProviderKeys)
+		if err != nil {
+			return fmt.Errorf("childstoredb: marshal provider keys for %s: %w", childID, err)
+		}
+		args = append(args, keys)
+		sets = append(sets, fmt.Sprintf("provider_keys = $%d", len(args)))
+	}
 	if len(sets) == 0 {
 		return nil
 	}
@@ -282,6 +295,20 @@ func (s *Store) SetChildSettings(ctx context.Context, childID string, write chil
 		return fmt.Errorf("childstoredb: set child settings %s: %w", childID, err)
 	}
 	return nil
+}
+
+// marshalProviderKeys encodes a provider key selection for a JSONB column,
+// keeping nil (SQL NULL, a row from before user keys) distinct from an empty
+// map ({}).
+func marshalProviderKeys(keys map[string]string) (any, error) {
+	if keys == nil {
+		return nil, nil
+	}
+	data, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // SetWorkspaceProject saves the first non-nil project snapshot on a live row.
@@ -585,7 +612,7 @@ SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::te
        COALESCE(executor_selector,''), COALESCE(workspace_mode,''), executor_set, skip_derived_index,
        max_depth, max_cost, max_children, config, labels, COALESCE(result, ''),
        COALESCE(last_turn_error, ''), notify_policy, coalesce(context_warning, 0), workspace_tools, updated_at,
-       workspace_project, secret_set
+       workspace_project, secret_set, provider_keys
   FROM conversations.child
  WHERE closed_at IS NULL`
 
@@ -614,6 +641,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			configJSON   []byte
 			labelsJSON   []byte
 			projectJSON  []byte
+			keysJSON     []byte
 		)
 		if err := rows.Scan(
 			&rec.ChildID, &rec.ConversationID, &rec.OwnerUserID,
@@ -626,7 +654,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			&rec.ExecutorSelector, &rec.WorkspaceMode, &rec.ExecutorSet, &rec.SkipDerivedIndex,
 			&rec.MaxDepth, &rec.MaxCost, &rec.MaxChildren,
 			&configJSON, &labelsJSON, &rec.Result,
-			&rec.LastTurnError, &rec.NotifyPolicy, &rec.ContextWarning, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet,
+			&rec.LastTurnError, &rec.NotifyPolicy, &rec.ContextWarning, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet, &keysJSON,
 		); err != nil {
 			return nil, fmt.Errorf("childstoredb: scan: %w", err)
 		}
@@ -642,6 +670,11 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 		if projectJSON != nil {
 			if err := json.Unmarshal(projectJSON, &rec.WorkspaceProject); err != nil {
 				return nil, fmt.Errorf("childstoredb: decode workspace project for %s: %w", rec.ChildID, err)
+			}
+		}
+		if keysJSON != nil {
+			if err := json.Unmarshal(keysJSON, &rec.ProviderKeys); err != nil {
+				return nil, fmt.Errorf("childstoredb: decode provider keys for %s: %w", rec.ChildID, err)
 			}
 		}
 		if err := decodeChildLabels(labelsJSON, &rec.Labels); err != nil {

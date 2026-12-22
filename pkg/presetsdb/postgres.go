@@ -6,6 +6,7 @@ package presetsdb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -52,23 +53,38 @@ const selectCols = `id,
 	COALESCE(written_by_child, ''),
 	workspace_tools,
 	deleted_at,
-	created_at`
+	created_at,
+	provider_keys`
 
 // scanRecord scans one row in selectCols order. A NULL jsonb labels column
 // is impossible (NOT NULL DEFAULT '{}'), but a NULL-safe substitute keeps
 // Record's "never nil after a read" contract even for a hand-written row.
 func scanRecord(row pgx.Row) (presets.Record, error) {
 	var r presets.Record
+	var keysJSON []byte
 	err := row.Scan(&r.ID, &r.OwnerUserID, &r.Name, &r.Description, &r.Kind,
 		&r.Provider, &r.Model, &r.Thinking, &r.Executor,
 		&r.Labels, &r.Tools, &r.Skills, &r.MCPServers, &r.Secrets,
 		&r.ContextFiles, &r.Pins, &r.SystemPrompt, &r.AppendSystemPrompt,
 		&r.MaxCost, &r.MaxDepth, &r.MaxChildren,
-		&r.WrittenByChild, &r.WorkspaceTools, &r.DeletedAt, &r.CreatedAt)
+		&r.WrittenByChild, &r.WorkspaceTools, &r.DeletedAt, &r.CreatedAt,
+		&keysJSON)
 	if err == nil && r.Labels == nil {
 		r.Labels = map[string]string{}
 	}
+	if err == nil && keysJSON != nil {
+		err = json.Unmarshal(keysJSON, &r.ProviderKeys)
+	}
 	return r, err
+}
+
+// providerKeysArg keeps a nil provider key selection as SQL NULL (the preset
+// does not choose keys) while a non-nil map, even empty, is stored as JSONB.
+func providerKeysArg(keys map[string]string) any {
+	if keys == nil {
+		return nil
+	}
+	return keys
 }
 
 // ownerArg turns an empty ownerUserID into a real SQL NULL rather than an
@@ -104,17 +120,17 @@ func (s *pgStore) Put(ctx context.Context, ownerUserID string, r presets.Record)
 			owner_user_id, name, description, kind, provider, model, thinking,
 			executor, labels, tools, skills, mcp_servers, secrets, context_files,
 			system_prompt, append_system_prompt, max_cost, max_depth, max_children,
-			written_by_child, workspace_tools, pins)
+			written_by_child, workspace_tools, pins, provider_keys)
 		 VALUES ($1, $2, $3, $4, NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
 			NULLIF($8, ''), $9, $10, $11, $12, $13, $14,
 			NULLIF($15, ''), NULLIF($16, ''), $17, $18, $19,
-			NULLIF($20, ''), NULLIF($21, ''), $22)
+			NULLIF($20, ''), NULLIF($21, ''), $22, $23)
 		 RETURNING `+selectCols,
 		ownerArg(ownerUserID), r.Name, r.Description, r.Kind,
 		r.Provider, r.Model, r.Thinking, r.Executor, labels,
 		r.Tools, r.Skills, r.MCPServers, r.Secrets, r.ContextFiles,
 		r.SystemPrompt, r.AppendSystemPrompt, r.MaxCost, r.MaxDepth, r.MaxChildren,
-		r.WrittenByChild, workspaceTools, r.Pins))
+		r.WrittenByChild, workspaceTools, r.Pins, providerKeysArg(r.ProviderKeys)))
 	if err != nil {
 		return presets.Record{}, fmt.Errorf("put preset: %w", err)
 	}

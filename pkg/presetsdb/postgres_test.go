@@ -450,3 +450,53 @@ func TestPresetStorePinsRoundTrip(t *testing.T) {
 		c.True(slices.Equal(pins, got.Pins))
 	}
 }
+
+// TestPresetStoreProviderKeysKeepsNilAndEmptyDistinct pins the preset column's
+// tri-state: nil is SQL NULL (the preset does not choose keys), {} is a JSONB
+// empty object, and a populated selection round-trips -- through Get and
+// History alike, never collapsed.
+func TestPresetStoreProviderKeysKeepsNilAndEmptyDistinct(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, pool := testStore(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		keys map[string]string
+	}{
+		{"keys-nil", nil},
+		{"keys-empty", map[string]string{}},
+		{"keys-some", map[string]string{"openrouter": "acme", "anthropic": "work"}},
+	}
+	for _, tc := range cases {
+		_, err := st.Put(ctx, "", presets.Record{Name: tc.name, Kind: presets.KindFundi, ProviderKeys: tc.keys})
+		c.NoError(err, "put %s", tc.name)
+	}
+	for _, tc := range cases {
+		got, err := st.Get(ctx, "", tc.name)
+		c.Require().NoError(err, "get %s", tc.name)
+		var isNull bool
+		c.Require().NoError(pool.QueryRow(ctx,
+			`SELECT provider_keys IS NULL FROM conversations.presets WHERE name = $1`, tc.name).Scan(&isNull),
+			"read raw %s row", tc.name)
+		switch {
+		case tc.keys == nil:
+			c.True(isNull, "%s must be stored as SQL NULL", tc.name)
+			c.Nil(got.ProviderKeys, "%s.ProviderKeys = %#v, want nil", tc.name, got.ProviderKeys)
+		case len(tc.keys) == 0:
+			c.False(isNull, "%s must be stored as JSONB {}, not NULL", tc.name)
+			c.Require().NotNil(got.ProviderKeys, "%s.ProviderKeys = nil, want a non-nil empty map", tc.name)
+			c.Len(got.ProviderKeys, 0, "%s.ProviderKeys", tc.name)
+		default:
+			c.False(isNull, "%s must not be NULL", tc.name)
+			c.EqDeep(tc.keys, got.ProviderKeys, "%s.ProviderKeys", tc.name)
+		}
+		hist, err := st.History(ctx, "", tc.name)
+		c.Require().NoError(err, "history %s", tc.name)
+		if tc.keys == nil {
+			c.Nil(hist[0].ProviderKeys, "%s history must keep nil", tc.name)
+		} else {
+			c.EqDeep(tc.keys, hist[0].ProviderKeys, "%s history", tc.name)
+		}
+	}
+}

@@ -59,6 +59,10 @@ type Profile struct {
 	// means. It sits BELOW a preset's set and ABOVE the remembered one.
 	Secrets string            `toml:"secrets,omitempty"`
 	Labels  map[string]string `toml:"labels,omitempty"`
+	// Keys is the profile's selection of user provider keys: provider name to
+	// key name, written as [profile.<name>.keys]. It is sent with a spawn
+	// that names no explicit key selection.
+	Keys map[string]string `toml:"keys,omitempty"`
 }
 
 // Set is the whole parsed manifest.
@@ -174,6 +178,17 @@ func Validate(p Profile) error {
 
 	if _, err := ParseSecretSet(p.Secrets); err != nil {
 		return fmt.Errorf("profiles: %q secrets: %w", p.Name, err)
+	}
+	for provider, name := range p.Keys {
+		if strings.TrimSpace(provider) == "" {
+			return fmt.Errorf("profiles: %q keys: a provider name must not be empty", p.Name)
+		}
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("profiles: %q keys: the key name for provider %q must not be empty", p.Name, provider)
+		}
+		if strings.Contains(provider, "/") || strings.Contains(name, "/") {
+			return fmt.Errorf("profiles: %q keys: provider %q and key name %q must not contain %q", p.Name, provider, name, "/")
+		}
 	}
 	return nil
 }

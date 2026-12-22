@@ -168,6 +168,13 @@ type Session struct {
 	// ContextWarning is the operator-set warning level as a fraction of the window; 0 is the adaptive default. It changes only through the operator's SetSettings.
 	ContextWarning float64
 
+	// ProviderKeys is this child's selection of user provider keys: provider
+	// name to key name. nil is a row from before user keys, which uses the
+	// daemon's key for every provider; a non-nil empty map is a child for
+	// which no key was available. Resolved once at spawn and changed afterwards
+	// only by the operator's SetSettings.
+	ProviderKeys map[string]string
+
 	// WorkspaceTools is protocol.WorkspaceToolsRafiki for a claude child using
 	// rafiki's executor-routed tools, and empty for Claude Code's own built-ins.
 	// It is the mode RESOLVED at spawn — the daemon's default (rafiki wherever it
@@ -314,6 +321,9 @@ type Snapshot struct {
 	// ContextWarning is the operator-set warning level as a fraction of the window; 0 is the adaptive default. It changes only through the operator's SetSettings.
 	ContextWarning float64
 
+	// ProviderKeys mirrors Session.ProviderKeys; see its doc comment.
+	ProviderKeys map[string]string
+
 	// WorkspaceTools mirrors Session.WorkspaceTools — see its doc comment.
 	WorkspaceTools string
 
@@ -416,6 +426,7 @@ func (s *Session) Snapshot() Snapshot {
 		SkipDerivedIndex: s.SkipDerivedIndex,
 		NotifyPolicy:     s.NotifyPolicy,
 		ContextWarning:   s.ContextWarning,
+		ProviderKeys:     copyProviderKeys(s.ProviderKeys),
 		WorkspaceTools:   s.WorkspaceTools,
 		WorkspaceMode:    s.WorkspaceMode,
 
@@ -442,6 +453,20 @@ func copyLabels(m map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(m))
 	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// copyProviderKeys returns a defensive copy of a provider key selection and
+// keeps nil and empty distinct: nil is a row from before user keys, empty is
+// nothing available.
+func copyProviderKeys(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
 		out[k] = v
 	}
 	return out
