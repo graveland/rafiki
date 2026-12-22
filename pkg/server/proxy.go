@@ -1190,9 +1190,10 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 
 	route, rerr := RouteModel(model, passthrough, openRouter)
 	if rerr != nil {
-		if errors.Is(rerr, ErrOpenRouterNotConfigured) && orLookupErr != nil && !isMissingProviderKey(orLookupErr) {
-			p.failTurn(r, cr, "provider key lookup unavailable")
-			http.Error(w, "provider key lookup unavailable", http.StatusServiceUnavailable)
+		if errors.Is(rerr, ErrOpenRouterNotConfigured) && orLookupErr != nil {
+			status, msg := providerKeyFailure(orLookupErr)
+			p.failTurn(r, cr, msg)
+			http.Error(w, msg, status)
 			return nil, "", nil, true
 		}
 		status := http.StatusBadRequest
@@ -1336,14 +1337,16 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 	return resp, "openrouter", err, false
 }
 
-// noteConversationKey records the key name a request with no verified child
-// used on its conversation row, so a later background job can bill the same
-// account. The resolver decides whether and what to write.
+// noteConversationKey records the key name a user-token request used on its
+// conversation row, so a later background job can bill the same account. Only
+// a real user credential writes: a verified child is stamped by its own row,
+// and a per-boot or unauthenticated request never writes. The resolver
+// enforces the owner and child-session checks in its UPDATE.
 func (p *MessagesProxy) noteConversationKey(ctx context.Context, cr captureRef, caller KeyCaller, provider, id string) {
-	if p.keyResolver == nil || caller.ChildID != "" || cr.convID == "" || id == "" {
+	if p.keyResolver == nil || !caller.UserToken || caller.OwnerUserID == "" || cr.convID == "" || id == "" {
 		return
 	}
-	p.keyResolver.NoteConversation(ctx, cr.convID, provider, id)
+	p.keyResolver.NoteConversation(ctx, caller.OwnerUserID, cr.convID, provider, id)
 }
 
 // observeBreakerState refreshes the upstream breaker metric after a result:

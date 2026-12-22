@@ -118,11 +118,13 @@ func (p *providerKeysProxy) defaultName(ctx context.Context, owner, provider str
 	return "", nil
 }
 
-// NoteConversation records the key name a request with no child used on the
-// conversation row, setting only a provider entry that is not there yet. It
-// never fails the request.
-func (p *providerKeysProxy) NoteConversation(ctx context.Context, conversationID, provider, keyID string) {
-	if p == nil || p.pool == nil || conversationID == "" || provider == "" || keyID == "" {
+// NoteConversation records the key name a user-token request used on the
+// conversation row, setting only a provider entry that is not there yet. The
+// UPDATE itself enforces that the row belongs to ownerUserID and belongs to no
+// child, so a user token naming another user's or a child's session writes
+// nothing. It never fails the request.
+func (p *providerKeysProxy) NoteConversation(ctx context.Context, ownerUserID, conversationID, provider, keyID string) {
+	if p == nil || p.pool == nil || ownerUserID == "" || conversationID == "" || provider == "" || keyID == "" {
 		return
 	}
 	name := keyNameFromID(keyID)
@@ -132,15 +134,22 @@ func (p *providerKeysProxy) NoteConversation(ctx context.Context, conversationID
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	_, err := p.pool.Exec(wctx, `
-		UPDATE conversations.conversation
+		UPDATE conversations.conversation c
 		   SET provider_keys = jsonb_set(
-		       COALESCE(provider_keys, '{}'::jsonb),
-		       ARRAY[$2::text],
-		       to_jsonb($3::text),
+		       COALESCE(c.provider_keys, '{}'::jsonb),
+		       ARRAY[$3::text],
+		       to_jsonb($4::text),
 		       true)
-		 WHERE id = $1::uuid
-		   AND (provider_keys IS NULL OR provider_keys->>$2::text IS NULL)`,
-		conversationID, provider, name)
+		 WHERE c.id = $1::uuid
+		   AND c.owner_user_id = $2::uuid
+		   AND (c.provider_keys IS NULL OR c.provider_keys->>$3::text IS NULL)
+		   AND NOT EXISTS (
+		       SELECT 1 FROM conversations.child ch
+		        WHERE ch.conversation_id = c.id
+		           OR ch.child_id = c.external_ref
+		           OR ch.child_id = split_part(c.external_ref, ':', 1)
+		   )`,
+		conversationID, ownerUserID, provider, name)
 	if err != nil {
 		p.log.WarnContext(wctx, "provider keys: note conversation key failed",
 			"conversation", conversationID, "provider", provider, "key", name, "error", err)

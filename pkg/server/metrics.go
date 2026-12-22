@@ -191,12 +191,20 @@ func (m *Metrics) WatchBreaker(upstream string, b *routing.Breaker) {
 
 // WatchBreakerSet wires the upstream gauge to a per-(provider, key) breaker
 // set: the gauge reports whether ANY breaker for upstream is open, and key
-// names never become labels. Call ObserveBreakerSet after recording a result.
+// names never become labels. A set-level transition hook updates the gauge
+// and counter for trips and closes by any user of the shared set, and
+// ObserveBreakerSet remains available after a result is recorded.
 func (m *Metrics) WatchBreakerSet(upstream string, set *routing.BreakerSet) {
 	if m == nil || set == nil {
 		return
 	}
 	m.recordBreakerState(upstream, set.AnyOpen(upstream), false)
+	set.SetOnTransition(func(provider string, _ bool, _ time.Time) {
+		if provider != upstream {
+			return
+		}
+		m.recordBreakerState(upstream, set.AnyOpen(upstream), true)
+	})
 }
 
 // ObserveBreakerSet reports the per-key set's aggregate state, taken with

@@ -20,7 +20,8 @@ import (
 // OwnerUserID is that child's stored owner or a verified user token's user.
 type KeyCaller struct {
 	ChildID     string // verified child, or ""
-	OwnerUserID string // verified child's owner, or the user token's user
+	OwnerUserID string // verified child's stored owner, or the user token's user
+	UserToken   bool   // true only for a real user credential, never per-boot attribution
 	Requested   string // X-Rafiki-Provider-Key value; honoured for user tokens only
 }
 
@@ -30,7 +31,7 @@ type KeyCaller struct {
 // the value is the secret.
 type ProviderKeyResolver interface {
 	ProxyKey(ctx context.Context, caller KeyCaller, provider string) (value, id string, err error)
-	NoteConversation(ctx context.Context, conversationID, provider, keyID string)
+	NoteConversation(ctx context.Context, ownerUserID, conversationID, provider, keyID string)
 }
 
 // VerifiedChild is the child a request proved it is, through the per-child
@@ -97,7 +98,7 @@ func keyCallerForRequest(r *http.Request) (KeyCaller, error) {
 				return KeyCaller{}, err
 			}
 		}
-		return KeyCaller{OwnerUserID: id.UserID, Requested: requested}, nil
+		return KeyCaller{OwnerUserID: id.UserID, UserToken: true, Requested: requested}, nil
 	}
 	return KeyCaller{}, nil
 }

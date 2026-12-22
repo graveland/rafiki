@@ -30,9 +30,10 @@ type resolvedKeyCall struct {
 }
 
 type notedConversationKey struct {
-	convID   string
-	provider string
-	keyID    string
+	ownerUserID string
+	convID      string
+	provider    string
+	keyID       string
 }
 
 // fakeProviderKeyResolver answers ProxyKey from a table keyed by provider and
@@ -75,10 +76,10 @@ func (f *fakeProviderKeyResolver) lookupLocked(provider string) (string, string,
 	return k.value, k.id, k.err
 }
 
-func (f *fakeProviderKeyResolver) NoteConversation(_ context.Context, convID, provider, keyID string) {
+func (f *fakeProviderKeyResolver) NoteConversation(_ context.Context, ownerUserID, convID, provider, keyID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.notes = append(f.notes, notedConversationKey{convID: convID, provider: provider, keyID: keyID})
+	f.notes = append(f.notes, notedConversationKey{ownerUserID: ownerUserID, convID: convID, provider: provider, keyID: keyID})
 }
 
 func (f *fakeProviderKeyResolver) callsFor() []resolvedKeyCall {
@@ -308,6 +309,7 @@ func TestMessagesProxyPerBootTokenAloneUsesCentralOnly(t *testing.T) {
 	})
 	p := NewMessagesProxy(nil, ContextAuthenticator{}, "central-key", upstream.URL, "", nil, discardLogger())
 	p.SetProviderKeyResolver(resolver)
+	p.store = &fakeProxyStore{}
 	auth := childAuth(t, func(token string) (string, string, bool, error) {
 		return "", "", false, nil
 	})
@@ -332,7 +334,9 @@ func TestMessagesProxyPerBootTokenAloneUsesCentralOnly(t *testing.T) {
 		c.Eq("", call.caller.ChildID, "no verified child")
 		c.Eq("", call.caller.OwnerUserID, "no user token owner")
 		c.Eq("", call.caller.Requested, "Requested ignored without a user token")
+		c.False(call.caller.UserToken, "per-boot attribution is not a user token")
 	}
+	c.Len(resolver.noted(), 0, "the per-boot token alone records no conversation key")
 }
 
 func TestMessagesProxyMissingPrimaryKeyIs401NamingTheKey(t *testing.T) {
@@ -398,6 +402,39 @@ func TestMessagesProxyUpstreamKeyRejectionNamesTheSelectedKey(t *testing.T) {
 			c.NotStrContains(body, "sk-user-secret", "the key value never reaches the response")
 		})
 	}
+}
+
+// A slash model with a selected OpenRouter key that is now missing answers 401
+// with the MissingError text naming the key, never a generic 502.
+func TestMessagesProxySlashModelMissingSelectedKeyIs401NamingTheKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	called := false
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		called = true
+		anthropicOK(w, r)
+	}))
+	defer upstream.Close()
+
+	resolver := newFakeKeyResolver(map[string]resolvedKey{
+		"openrouter": {err: &providerkeys.MissingError{Provider: "openrouter", Name: "acme"}},
+	})
+	p := NewMessagesProxy(nil, ContextAuthenticator{}, "central-key", upstream.URL, "", nil, discardLogger())
+	p.SetProviderKeyResolver(resolver)
+	auth := childAuth(t, func(token string) (string, string, bool, error) {
+		return "c_A", "u_A", true, nil
+	})
+	h := auth.Middleware(p)
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"openai/gpt-4o","messages":[]}`))
+	req.Header.Set("Authorization", "Bearer boot-secret")
+	req.Header.Set(proxyenv.ChildTokenHeader, "secret-A")
+	req.Header.Set("X-Rafiki-Session", "c_A")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	c.Eq(http.StatusUnauthorized, rec.Code, "status")
+	c.StrContains(rec.Body.String(), `provider key "acme" for openrouter does not exist`, "MissingError names the key")
+	c.False(called, "no upstream request without a key")
 }
 
 func TestMessagesProxyVerifiedChildSpendsOwnKeyOnFailover(t *testing.T) {
@@ -610,6 +647,7 @@ func TestMessagesProxyUserTokenPassesRequestedKeyAndMalformedIs400(t *testing.T)
 	c.Eq("", calls[0].caller.ChildID, "no child")
 	notes := resolver.noted()
 	c.Require().Len(notes, 1, "a no-child request notes the key it used")
+	c.Eq("u1", notes[0].ownerUserID, "noted owner")
 	c.Eq("conv-1", notes[0].convID, "noted conversation")
 	c.Eq("anthropic", notes[0].provider, "noted provider")
 	c.Eq("u1/anthropic/personal", notes[0].keyID, "noted key")
@@ -818,4 +856,60 @@ func TestChatCompletionsProxyUpstreamKeyRejectionNamesTheKey(t *testing.T) {
 	c.Eq(http.StatusPaymentRequired, rec.Code, "status")
 	c.StrContains(fs.lastFailMsg, `provider key "acme" for openrouter failed`, "the failed turn names the key")
 	c.NotStrContains(fs.lastFailMsg, "sk-chat-secret", "the key value never reaches the turn error")
+}
+
+// NoteConversation runs for a real user token on the OpenAI face, never for a
+// per-boot request whose attribution owner is non-empty.
+func TestChatCompletionsProxyNotesOnlyUserTokens(t *testing.T) {
+	c := assert.NewAborting(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"cc-1","model":"openai/gpt-4o",`+
+			`"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}],`+
+			`"usage":{"prompt_tokens":1,"completion_tokens":1}}`)
+	}))
+	defer upstream.Close()
+
+	resolver := newFakeKeyResolver(map[string]resolvedKey{
+		"openrouter": {value: "sk-chat", id: "u1/openrouter/acme"},
+	})
+	p := NewChatCompletionsProxy(nil, ContextAuthenticator{},
+		[]OpenAIUpstream{{Name: "openrouter", BaseURL: upstream.URL, APIKey: "central-or"}},
+		nil, "openrouter", discardLogger())
+	p.store = &fakeProxyStore{}
+	p.SetProviderKeyResolver(resolver)
+	st := &stubStore{tokens: map[string]users.Identity{
+		"rfk_user": {UserID: "u1", Username: "alice"},
+	}}
+	auth := NewUserTokenAuth(st, "boot-secret", time.Second)
+	auth.SetChildOwnerLookup(func(id string) (string, bool) {
+		if id == "c_child" {
+			return "u1", true
+		}
+		return "", false
+	})
+	h := auth.Middleware(p)
+
+	userReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	userReq.Header.Set("Authorization", "Bearer rfk_user")
+	userReq.Header.Set("X-Rafiki-Session", "sess-user")
+	userRec := httptest.NewRecorder()
+	h.ServeHTTP(userRec, userReq)
+	c.Require().Eq(http.StatusOK, userRec.Code, "user request status = %d body=%s", userRec.Code, userRec.Body.String())
+	notes := resolver.noted()
+	c.Require().Len(notes, 1, "a user token records the key it used")
+	c.Eq("u1", notes[0].ownerUserID, "noted owner")
+	c.Eq("conv-1", notes[0].convID, "noted conversation")
+	c.Eq("openrouter", notes[0].provider, "noted provider")
+	c.Eq("u1/openrouter/acme", notes[0].keyID, "noted key")
+
+	bootReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"openai/gpt-4o","messages":[{"role":"user","content":"hi"}]}`))
+	bootReq.Header.Set("Authorization", "Bearer boot-secret")
+	bootReq.Header.Set("X-Rafiki-Session", "c_child")
+	bootRec := httptest.NewRecorder()
+	h.ServeHTTP(bootRec, bootReq)
+	c.Require().Eq(http.StatusOK, bootRec.Code, "per-boot request status = %d body=%s", bootRec.Code, bootRec.Body.String())
+	c.Len(resolver.noted(), 1, "a per-boot request writes no conversation key")
 }

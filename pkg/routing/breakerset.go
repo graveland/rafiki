@@ -23,6 +23,7 @@ type BreakerSet struct {
 	probeInterval time.Duration
 	now           func() time.Time
 	entries       map[breakerKey]breakerEntry
+	onTransition  func(provider string, open bool, now time.Time)
 }
 
 type breakerKey struct {
@@ -68,10 +69,43 @@ func (s *BreakerSet) For(provider, keyID string) *Breaker {
 	e, ok := s.entries[k]
 	if !ok {
 		e.breaker = NewBreaker(s.probeInterval)
+		e.breaker.SetOnTransition(transitionHook(s.onTransition, provider))
 	}
 	e.lastUsed = ts
 	s.entries[k] = e
 	return e.breaker
+}
+
+// SetOnTransition registers a callback fired when ANY breaker in the set
+// changes open state (trip or close), with the provider that changed. The
+// callback runs outside the breaker's lock, and it is wired onto breakers
+// created before this call as well as those created later. Key IDs never
+// reach the callback.
+func (s *BreakerSet) SetOnTransition(fn func(provider string, open bool, now time.Time)) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.onTransition = fn
+	type existing struct {
+		provider string
+		breaker  *Breaker
+	}
+	list := make([]existing, 0, len(s.entries))
+	for k, e := range s.entries {
+		list = append(list, existing{provider: k.provider, breaker: e.breaker})
+	}
+	s.mu.Unlock()
+	for _, it := range list {
+		it.breaker.SetOnTransition(transitionHook(fn, it.provider))
+	}
+}
+
+func transitionHook(fn func(provider string, open bool, now time.Time), provider string) func(open bool, now time.Time) {
+	if fn == nil {
+		return nil
+	}
+	return func(open bool, now time.Time) { fn(provider, open, now) }
 }
 
 // AnyOpen reports whether any of provider's breakers, across every key, is open.

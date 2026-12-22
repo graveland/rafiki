@@ -1610,10 +1610,11 @@ func (c *Controller) ChildForMCPToken(token string) (childID, ownerUserID string
 }
 
 // ChildTokenProof implements server.ChildTokenProofLookup: it resolves a
-// per-child secret to the child that holds it and that child's stored owner,
-// for the proxy's X-Rafiki-Child-Token proof. Unlike ChildForMCPToken an
-// ownerless child still resolves, with an empty owner (central key only). The
-// lookup is in-memory, so it never reports an outage.
+// per-child secret to the child that holds it and that child's stored owner
+// (the row's own OwnerUserID), for the proxy's X-Rafiki-Child-Token proof.
+// Unlike ChildForMCPToken an ownerless child still resolves, with an empty
+// owner (central key only), and an ancestor's attribution is never borrowed.
+// The lookup is in-memory, so it never reports an outage.
 func (c *Controller) ChildTokenProof(token string) (childID, ownerUserID string, ok bool, err error) {
 	c.mcpTokensMu.RLock()
 	childID, known := c.mcpTokens[token]
@@ -1624,14 +1625,11 @@ func (c *Controller) ChildTokenProof(token string) (childID, ownerUserID string,
 	if c.st == nil {
 		return "", "", false, nil
 	}
-	if snap, exists := c.st.Get(childID); !exists || snap.Status == protocol.StatusExited {
+	snap, exists := c.st.Get(childID)
+	if !exists || snap.Status == protocol.StatusExited {
 		return "", "", false, nil
 	}
-	owner, owned := c.OwnerUserIDForChild(childID)
-	if !owned {
-		return childID, "", true, nil
-	}
-	return childID, owner, true, nil
+	return childID, snap.OwnerUserID, true, nil
 }
 
 // forgetMCPToken drops childID's per-child MCP secret, called from
@@ -6988,10 +6986,11 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 	if _, err := c.upsertChildSnapshot(childID, lastStatus); err != nil {
 		return fmt.Errorf("write child row %s: %w", childID, err)
 	}
-	// Parent enrichment and the provider-key stamp are best-effort and outside
-	// the snapshot write lock. A later row write retries if the parent
+	// stampConversationParent bookkeeps the conversation link and, in the tree
+	// that carries it, the provider-key selection. Both are best-effort and
+	// outside the snapshot write lock. A later row write retries if the parent
 	// conversation is not ready yet; stampConversationParent no-ops and
-	// memoizes a parentless child.
+	// memoizes a parentless child itself.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.stampConversationParent(ctx, childID); err != nil {

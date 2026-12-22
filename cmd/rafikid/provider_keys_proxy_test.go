@@ -244,15 +244,18 @@ func TestProviderKeysNoteConversationSetsOnlyMissingEntries(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	pool := scratchPool(t)
 	ctx := context.Background()
-	var convID string
+	var ownerID, convID string
 	ck.Require().NoError(pool.QueryRow(ctx,
-		`INSERT INTO conversations.conversation (origin_entrypoint, driven_by)
-		 VALUES ('rafiki-claude','client') RETURNING id::text`).Scan(&convID), "insert conversation")
+		`INSERT INTO conversations.users (username, token_sha256)
+		 VALUES ('note-owner', 'note-owner-token') RETURNING id::text`).Scan(&ownerID), "insert owner")
+	ck.Require().NoError(pool.QueryRow(ctx,
+		`INSERT INTO conversations.conversation (origin_entrypoint, driven_by, owner_user_id, external_ref)
+		 VALUES ('rafiki-claude','client',$1::uuid,'sess-ordinary') RETURNING id::text`, ownerID).Scan(&convID), "insert conversation")
 
 	proxy := newProviderKeysProxy(nil, pool, slog.New(slog.DiscardHandler))
-	proxy.NoteConversation(ctx, convID, "openrouter", "u1/openrouter/acme")
-	proxy.NoteConversation(ctx, convID, "openrouter", "u1/openrouter/personal")
-	proxy.NoteConversation(ctx, convID, "anthropic", "u1/anthropic/personal")
+	proxy.NoteConversation(ctx, ownerID, convID, "openrouter", ownerID+"/openrouter/acme")
+	proxy.NoteConversation(ctx, ownerID, convID, "openrouter", ownerID+"/openrouter/personal")
+	proxy.NoteConversation(ctx, ownerID, convID, "anthropic", ownerID+"/anthropic/personal")
 
 	var orName, antName string
 	ck.Require().NoError(pool.QueryRow(ctx,
@@ -260,6 +263,95 @@ func TestProviderKeysNoteConversationSetsOnlyMissingEntries(t *testing.T) {
 		   FROM conversations.conversation WHERE id = $1::uuid`, convID).Scan(&orName, &antName), "read provider_keys")
 	ck.Eq("acme", orName, "the first name written for openrouter stays")
 	ck.Eq("personal", antName, "another provider merges in")
+}
+
+// NoteConversation enforces ownership and child-session exclusion in its
+// UPDATE: a user token cannot write another user's or a child's conversation.
+func TestProviderKeysNoteConversationRefusesForeignOwnerAndChildSessions(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	var ownerA, ownerB string
+	ck.Require().NoError(pool.QueryRow(ctx,
+		`INSERT INTO conversations.users (username, token_sha256)
+		 VALUES ('note-a', 'note-a-token') RETURNING id::text`).Scan(&ownerA), "insert owner A")
+	ck.Require().NoError(pool.QueryRow(ctx,
+		`INSERT INTO conversations.users (username, token_sha256)
+		 VALUES ('note-b', 'note-b-token') RETURNING id::text`).Scan(&ownerB), "insert owner B")
+
+	insertConv := func(owner, ref string) string {
+		var id string
+		ck.Require().NoError(pool.QueryRow(ctx,
+			`INSERT INTO conversations.conversation (origin_entrypoint, driven_by, owner_user_id, external_ref)
+			 VALUES ('rafiki-claude','client',$1::uuid,$2) RETURNING id::text`, owner, ref).Scan(&id), "insert conversation %s", ref)
+		return id
+	}
+	readOpenRouter := func(convID string) string {
+		var name string
+		ck.Require().NoError(pool.QueryRow(ctx,
+			`SELECT COALESCE(provider_keys->>'openrouter', '') FROM conversations.conversation WHERE id = $1::uuid`, convID).Scan(&name), "read provider_keys")
+		return name
+	}
+	proxy := newProviderKeysProxy(nil, pool, slog.New(slog.DiscardHandler))
+
+	foreign := insertConv(ownerA, "sess-foreign")
+	proxy.NoteConversation(ctx, ownerB, foreign, "openrouter", ownerB+"/openrouter/b")
+	ck.Eq("", readOpenRouter(foreign), "user B naming user A's session writes nothing")
+
+	childByRef := insertConv(ownerA, "c_child_1:thread")
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at)
+		VALUES ('c_child_1', 'claude', 'idle', now())`)
+	ck.Require().NoError(err, "insert child row")
+	proxy.NoteConversation(ctx, ownerA, childByRef, "openrouter", ownerA+"/openrouter/acme")
+	ck.Eq("", readOpenRouter(childByRef), "a child session named by external_ref is untouched")
+
+	childLinked := insertConv(ownerA, "sess-linked")
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.child (child_id, conversation_id, kind, status, spawned_at)
+		VALUES ('c_child_2', $1::uuid, 'claude', 'idle', now())`, childLinked)
+	ck.Require().NoError(err, "insert linked child row")
+	proxy.NoteConversation(ctx, ownerA, childLinked, "openrouter", ownerA+"/openrouter/acme")
+	ck.Eq("", readOpenRouter(childLinked), "a conversation linked to a child row is untouched")
+
+	childExact := insertConv(ownerA, "c_child_3")
+	_, err = pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at)
+		VALUES ('c_child_3', 'claude', 'idle', now())`)
+	ck.Require().NoError(err, "insert exact child row")
+	proxy.NoteConversation(ctx, ownerA, childExact, "openrouter", ownerA+"/openrouter/acme")
+	ck.Eq("", readOpenRouter(childExact), "a child id used as the external_ref is untouched")
+
+	ordinary := insertConv(ownerA, "sess-ordinary")
+	proxy.NoteConversation(ctx, ownerA, ordinary, "openrouter", ownerA+"/openrouter/acme")
+	ck.Eq("acme", readOpenRouter(ordinary), "an ordinary rafiki claude session is recorded")
+}
+
+// ChildTokenProof returns the row's stored owner, never an ancestor's
+// attribution owner.
+func TestChildTokenProofUsesStoredOwnerNotAncestor(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_parent", OwnerUserID: "u_parent", Status: "idle",
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_ownerless", OwnerUserID: "", Status: "idle",
+		Labels: map[string]string{"rafiki/parent": "c_parent"},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_owned", OwnerUserID: "u_stored", Status: "idle",
+		Labels: map[string]string{"rafiki/parent": "c_parent"},
+	})
+
+	child, owner, ok, err := ctrl.ChildTokenProof(ctrl.mintMCPToken("c_ownerless"))
+	c.Require().NoError(err, "ownerless child proof")
+	c.True(ok, "ownerless child resolves")
+	c.Eq("c_ownerless", child, "child")
+	c.Eq("", owner, "an ownerless child never borrows an ancestor's owner")
+
+	child, owner, ok, err = ctrl.ChildTokenProof(ctrl.mintMCPToken("c_owned"))
+	c.Require().NoError(err, "owned child proof")
+	c.True(ok, "owned child resolves")
+	c.Eq("c_owned", child, "child")
+	c.Eq("u_stored", owner, "the row's stored owner")
 }
 
 func proxyFaceTestSet(primaryURL, openrouterURL string) *providers.Set {

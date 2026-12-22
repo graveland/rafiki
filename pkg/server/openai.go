@@ -160,8 +160,8 @@ func (p *ChatCompletionsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	usedKeyFrom(r).set(up.Name, keyID)
 
 	cr := p.beginCapture(r, reqBody, model)
-	if p.keyResolver != nil && caller.ChildID == "" && cr.convID != "" {
-		p.keyResolver.NoteConversation(r.Context(), cr.convID, up.Name, keyID)
+	if p.keyResolver != nil && caller.UserToken && caller.OwnerUserID != "" && cr.convID != "" {
+		p.keyResolver.NoteConversation(r.Context(), caller.OwnerUserID, cr.convID, up.Name, keyID)
 	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,

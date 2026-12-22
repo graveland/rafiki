@@ -42,6 +42,34 @@ func TestWatchBreakerSetReportsAnyOpen(t *testing.T) {
 	c.False(set.AnyOpen("openrouter"), "AnyOpen is scoped to the provider")
 }
 
+// TestWatchBreakerSetTracksTransitionsByAnyUser proves the set-level hook
+// moves the gauge and counter for a trip or close by any user of the shared
+// set, without an explicit ObserveBreakerSet call, and ignores other providers.
+func TestWatchBreakerSetTracksTransitionsByAnyUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	m := NewMetrics(prometheus.NewRegistry())
+	set := routing.NewBreakerSet(time.Minute)
+	pre := set.For("anthropic", "central")
+	m.WatchBreakerSet("anthropic", set)
+
+	now := time.Now()
+	breaker := set.For("anthropic", "u_b/anthropic/personal")
+	breaker.RecordResult(now, true)
+	c.Eq(1.0, testutil.ToFloat64(m.breakerState.WithLabelValues("anthropic")), "gauge after another user's key trips")
+	c.Eq(1.0, testutil.ToFloat64(m.breakerTrans.WithLabelValues("anthropic", "open")), "open transition from another user")
+
+	breaker.RecordResult(now, false)
+	c.Eq(0.0, testutil.ToFloat64(m.breakerState.WithLabelValues("anthropic")), "gauge after it closes")
+	c.Eq(1.0, testutil.ToFloat64(m.breakerTrans.WithLabelValues("anthropic", "closed")), "closed transition")
+
+	set.For("openrouter", "u_b/openrouter/personal").RecordResult(now, true)
+	c.Eq(0.0, testutil.ToFloat64(m.breakerState.WithLabelValues("anthropic")), "another provider does not move anthropic's gauge")
+
+	pre.RecordResult(now, true)
+	c.Eq(1.0, testutil.ToFloat64(m.breakerState.WithLabelValues("anthropic")), "a breaker created before WatchBreakerSet is wired too")
+	c.Eq(2.0, testutil.ToFloat64(m.breakerTrans.WithLabelValues("anthropic", "open")), "open transition from the pre-existing breaker")
+}
+
 // TestWatchProviderGuardCountsEjections proves an ejection increments the
 // counter, so a silent routing change is visible on the dashboard rather than
 // only in the logs.
