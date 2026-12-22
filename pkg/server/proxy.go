@@ -1168,10 +1168,15 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 	switch {
 	case passthrough:
 		// Passthrough never resolves a key: the caller supplies the upstream
-		// credential and this face keeps its pre-resolver path exactly.
+		// credential and this face keeps its pre-resolver path exactly. The
+		// provenance is still recorded so a user-token session can mark an
+		// empty selection on its conversation.
 		primaryKey, primaryID = p.apiKey, "central"
 		orKey, orID = p.orKey, "central"
 		openRouter = p.orKey != ""
+		if owner, ok := userTokenOwner(r); ok {
+			caller = KeyCaller{OwnerUserID: owner, UserToken: true}
+		}
 	case p.keyResolver != nil:
 		var kerr error
 		caller, kerr = keyCallerForRequest(r)
@@ -1218,6 +1223,10 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		return nil, "", nil, true
 	}
 	if passthrough {
+		// A user-token passthrough session uses no key of ours, but it still
+		// records an explicit empty selection so a pre-feature NULL keeps its
+		// meaning.
+		p.noteConversationKey(r.Context(), cr, caller, "", "")
 		// No breaker and no failover: every fallback path this function owns
 		// leads to OpenRouter on rafiki's key. An upstream error surfaces to
 		// the caller verbatim instead.
@@ -1340,10 +1349,11 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 // noteConversationKey records the key name a user-token request used on its
 // conversation row, so a later background job can bill the same account. Only
 // a real user credential writes: a verified child is stamped by its own row,
-// and a per-boot or unauthenticated request never writes. The resolver
-// enforces the owner and child-session checks in its UPDATE.
+// and a per-boot or unauthenticated request never writes. A passthrough request
+// calls it with an empty provider and id to record an explicit empty selection.
+// The resolver enforces the owner and child-session checks in its UPDATE.
 func (p *MessagesProxy) noteConversationKey(ctx context.Context, cr captureRef, caller KeyCaller, provider, id string) {
-	if p.keyResolver == nil || !caller.UserToken || caller.OwnerUserID == "" || cr.convID == "" || id == "" {
+	if p.keyResolver == nil || !caller.UserToken || caller.OwnerUserID == "" || cr.convID == "" {
 		return
 	}
 	p.keyResolver.NoteConversation(ctx, caller.OwnerUserID, cr.convID, provider, id)

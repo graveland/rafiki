@@ -597,9 +597,16 @@ func TestMessagesProxyPassthroughResolvesNoKey(t *testing.T) {
 	resolver.failCall = true
 	p := NewMessagesProxy(nil, ContextAuthenticator{}, "central-key", upstream.URL, "", nil, discardLogger())
 	p.SetProviderKeyResolver(resolver)
+	p.store = &fakeProxyStore{}
 	st := &stubStore{tokens: map[string]users.Identity{"rfk_user": {UserID: "u1"}}}
 	auth := NewUserTokenAuth(st, "boot-secret", time.Second)
 	auth.SetChildTokenProofLookup(func(string) (string, string, bool, error) { return "", "", false, nil })
+	auth.SetChildOwnerLookup(func(id string) (string, bool) {
+		if id == "c_child" {
+			return "u1", true
+		}
+		return "", false
+	})
 	h := auth.Middleware(p)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","messages":[]}`))
@@ -612,6 +619,21 @@ func TestMessagesProxyPassthroughResolvesNoKey(t *testing.T) {
 	c.Eq("Bearer sk-ant-oat-client", gotAuth, "caller credential forwarded")
 	c.Eq("", gotAPIKey, "daemon key not attached")
 	c.Len(resolver.callsFor(), 0, "resolver never consulted for passthrough")
+	notes := resolver.noted()
+	c.Require().Len(notes, 1, "a passthrough user-token session records its empty selection")
+	c.Eq("u1", notes[0].ownerUserID, "noted owner")
+	c.Eq("conv-1", notes[0].convID, "noted conversation")
+	c.Eq("", notes[0].provider, "no provider for a passthrough session")
+	c.Eq("", notes[0].keyID, "no key for a passthrough session")
+
+	bootReq := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{"model":"claude-haiku-4-5","messages":[]}`))
+	bootReq.Header.Set("X-Rafiki-Token", "boot-secret")
+	bootReq.Header.Set("Authorization", "Bearer sk-ant-oat-client")
+	bootReq.Header.Set("X-Rafiki-Session", "c_child")
+	bootRec := httptest.NewRecorder()
+	h.ServeHTTP(bootRec, bootReq)
+	c.Require().Eq(http.StatusOK, bootRec.Code, "per-boot passthrough status = %d body=%s", bootRec.Code, bootRec.Body.String())
+	c.Len(resolver.noted(), 1, "a per-boot passthrough request writes no conversation key")
 }
 
 func TestMessagesProxyUserTokenPassesRequestedKeyAndMalformedIs400(t *testing.T) {

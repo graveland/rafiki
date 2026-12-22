@@ -81,6 +81,20 @@ func ParseProviderKeyHeader(value string) (map[string]string, error) {
 	return out, nil
 }
 
+// userTokenOwner reports the owner when the request was authenticated by a
+// real user token. A verified child proof is never a user token, and a per-boot
+// token attributed to an owner is not one either.
+func userTokenOwner(r *http.Request) (string, bool) {
+	if _, verified := VerifiedChildFrom(r.Context()); verified {
+		return "", false
+	}
+	id := IdentityFromContext(r.Context())
+	if id != nil && id.IsUserCredential() && id.UserID != "" {
+		return id.UserID, true
+	}
+	return "", false
+}
+
 // keyCallerForRequest builds the KeyCaller a proxy request may spend keys for.
 // A verified child proof wins and ignores Requested; a user token honours
 // Requested; anything else, including the per-boot token alone, resolves to
@@ -90,15 +104,14 @@ func keyCallerForRequest(r *http.Request) (KeyCaller, error) {
 	if vc, ok := VerifiedChildFrom(r.Context()); ok {
 		return KeyCaller{ChildID: vc.ChildID, OwnerUserID: vc.OwnerUserID}, nil
 	}
-	id := IdentityFromContext(r.Context())
-	if id != nil && id.IsUserCredential() && id.UserID != "" {
+	if owner, ok := userTokenOwner(r); ok {
 		requested := r.Header.Get(proxyenv.ProviderKeyHeader)
 		if requested != "" {
 			if _, err := ParseProviderKeyHeader(requested); err != nil {
 				return KeyCaller{}, err
 			}
 		}
-		return KeyCaller{OwnerUserID: id.UserID, UserToken: true, Requested: requested}, nil
+		return KeyCaller{OwnerUserID: owner, UserToken: true, Requested: requested}, nil
 	}
 	return KeyCaller{}, nil
 }

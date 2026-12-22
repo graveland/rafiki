@@ -324,6 +324,57 @@ func TestProviderKeysNoteConversationRefusesForeignOwnerAndChildSessions(t *test
 	ck.Eq("acme", readOpenRouter(ordinary), "an ordinary rafiki claude session is recorded")
 }
 
+// A passthrough user-token session records an explicit empty object on a NULL
+// provider_keys row; the same owner and no-child predicates still apply, and a
+// later key write merges into it.
+func TestProviderKeysNoteConversationPassthroughRecordsEmptySelection(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	var ownerA, ownerB string
+	ck.Require().NoError(pool.QueryRow(ctx,
+		`INSERT INTO conversations.users (username, token_sha256)
+		 VALUES ('empty-a', 'empty-a-token') RETURNING id::text`).Scan(&ownerA), "insert owner A")
+	ck.Require().NoError(pool.QueryRow(ctx,
+		`INSERT INTO conversations.users (username, token_sha256)
+		 VALUES ('empty-b', 'empty-b-token') RETURNING id::text`).Scan(&ownerB), "insert owner B")
+
+	insertConv := func(owner, ref string) string {
+		var id string
+		ck.Require().NoError(pool.QueryRow(ctx,
+			`INSERT INTO conversations.conversation (origin_entrypoint, driven_by, owner_user_id, external_ref)
+			 VALUES ('rafiki-claude','client',$1::uuid,$2) RETURNING id::text`, owner, ref).Scan(&id), "insert conversation %s", ref)
+		return id
+	}
+	readRaw := func(convID string) string {
+		var raw string
+		ck.Require().NoError(pool.QueryRow(ctx,
+			`SELECT COALESCE(provider_keys::text, 'NULL') FROM conversations.conversation WHERE id = $1::uuid`, convID).Scan(&raw), "read raw provider_keys")
+		return raw
+	}
+	proxy := newProviderKeysProxy(nil, pool, slog.New(slog.DiscardHandler))
+
+	passthrough := insertConv(ownerA, "sess-passthrough")
+	proxy.NoteConversation(ctx, ownerA, passthrough, "", "")
+	ck.Eq("{}", readRaw(passthrough), "a passthrough user-token session records an explicit empty selection")
+	proxy.NoteConversation(ctx, ownerA, passthrough, "openrouter", ownerA+"/openrouter/acme")
+	var orName string
+	ck.Require().NoError(pool.QueryRow(ctx,
+		`SELECT COALESCE(provider_keys->>'openrouter', '') FROM conversations.conversation WHERE id = $1::uuid`, passthrough).Scan(&orName), "read openrouter name")
+	ck.Eq("acme", orName, "a later key write merges into the empty selection")
+
+	foreign := insertConv(ownerA, "sess-foreign-empty")
+	proxy.NoteConversation(ctx, ownerB, foreign, "", "")
+	ck.Eq("NULL", readRaw(foreign), "user B's empty write does not touch user A's conversation")
+
+	child := insertConv(ownerA, "c_child_empty")
+	_, err := pool.Exec(ctx, `INSERT INTO conversations.child (child_id, kind, status, spawned_at)
+		VALUES ('c_child_empty', 'claude', 'idle', now())`)
+	ck.Require().NoError(err, "insert child row")
+	proxy.NoteConversation(ctx, ownerA, child, "", "")
+	ck.Eq("NULL", readRaw(child), "a child session gets no empty selection")
+}
+
 // ChildTokenProof returns the row's stored owner, never an ancestor's
 // attribution owner.
 func TestChildTokenProofUsesStoredOwnerNotAncestor(t *testing.T) {

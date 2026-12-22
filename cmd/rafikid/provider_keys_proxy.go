@@ -119,30 +119,42 @@ func (p *providerKeysProxy) defaultName(ctx context.Context, owner, provider str
 }
 
 // NoteConversation records the key name a user-token request used on the
-// conversation row, setting only a provider entry that is not there yet. The
-// UPDATE itself enforces that the row belongs to ownerUserID and belongs to no
-// child, so a user token naming another user's or a child's session writes
-// nothing. It never fails the request.
+// conversation row, setting only a provider entry that is not there yet. With
+// no provider or key name it records an explicit empty object when the column
+// is NULL, so a passthrough user-token session does not look like a
+// pre-feature row. The UPDATE itself enforces that the row belongs to
+// ownerUserID and belongs to no child, so a user token naming another user's or
+// a child's session writes nothing. It never fails the request.
 func (p *providerKeysProxy) NoteConversation(ctx context.Context, ownerUserID, conversationID, provider, keyID string) {
-	if p == nil || p.pool == nil || ownerUserID == "" || conversationID == "" || provider == "" || keyID == "" {
+	if p == nil || p.pool == nil || ownerUserID == "" || conversationID == "" {
 		return
 	}
-	name := keyNameFromID(keyID)
-	if name == "" {
+	if (provider == "") != (keyID == "") {
 		return
+	}
+	name := ""
+	if provider != "" {
+		name = keyNameFromID(keyID)
+		if name == "" {
+			return
+		}
 	}
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
 	_, err := p.pool.Exec(wctx, `
 		UPDATE conversations.conversation c
-		   SET provider_keys = jsonb_set(
-		       COALESCE(c.provider_keys, '{}'::jsonb),
-		       ARRAY[$3::text],
-		       to_jsonb($4::text),
-		       true)
+		   SET provider_keys = CASE
+		       WHEN $3::text = '' THEN '{}'::jsonb
+		       ELSE jsonb_set(
+		           COALESCE(c.provider_keys, '{}'::jsonb),
+		           ARRAY[$3::text],
+		           to_jsonb($4::text),
+		           true)
+		   END
 		 WHERE c.id = $1::uuid
 		   AND c.owner_user_id = $2::uuid
-		   AND (c.provider_keys IS NULL OR c.provider_keys->>$3::text IS NULL)
+		   AND (($3::text = '' AND c.provider_keys IS NULL)
+		        OR ($3::text <> '' AND (c.provider_keys IS NULL OR c.provider_keys->>$3::text IS NULL)))
 		   AND NOT EXISTS (
 		       SELECT 1 FROM conversations.child ch
 		        WHERE ch.conversation_id = c.id
