@@ -351,8 +351,15 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 	}
 	takesKey := k.takesKeyProviders(set)
 	hasCentral := func(provider string) bool { return k.hasCentral(set, provider) }
-	isChild := req.ParentChildID != ""
+	// The store is probed before every spawn, including a parented spawn that
+	// copies its parent's map: a store outage must answer Unavailable for every
+	// spawn. A nil store answers nil here and central still resolves.
+	defaults, available, err := k.readableKeys(ctx, owner)
+	if err != nil {
+		return nil, err
+	}
 
+	isChild := req.ParentChildID != ""
 	if isChild {
 		var parentSel providerkeys.Selection
 		if parent != nil {
@@ -364,11 +371,6 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 			return nil, err
 		}
 		return sel, nil
-	}
-
-	defaults, available, err := k.readableKeys(ctx, owner)
-	if err != nil {
-		return nil, err
 	}
 
 	if owner == "" {

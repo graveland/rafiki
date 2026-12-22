@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -852,4 +854,118 @@ func TestSetChildSettingsProviderKeysOwnership(t *testing.T) {
 		_, err := ctrl.SetChildSettings(context.Background(), "c_unowned", protocol.SettingsChange{ProviderKeys: &central})
 		ck.Require().NoError(err, "ownerless central change by the local socket")
 	})
+}
+
+// gatedSettingsWriter lets a test hold the first persist inside the settings
+// critical section and then inspect the durable writes in completion order.
+type gatedSettingsWriter struct {
+	mu           sync.Mutex
+	calls        int
+	childIDs     []string
+	writes       []childstore.SettingsWrite
+	firstEntered chan struct{}
+	releaseFirst chan struct{}
+}
+
+func (w *gatedSettingsWriter) SetChildSettings(_ context.Context, childID string, write childstore.SettingsWrite) error {
+	w.mu.Lock()
+	w.calls++
+	call := w.calls
+	w.mu.Unlock()
+	if call == 1 {
+		close(w.firstEntered)
+		<-w.releaseFirst
+	}
+	w.mu.Lock()
+	w.childIDs = append(w.childIDs, childID)
+	w.writes = append(w.writes, write)
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *gatedSettingsWriter) lastKeysFor(childID string) map[string]string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for i := len(w.writes) - 1; i >= 0; i-- {
+		if w.childIDs[i] == childID && w.writes[i].ProviderKeys != nil {
+			return *w.writes[i].ProviderKeys
+		}
+	}
+	return nil
+}
+
+// TestSetChildSettingsSerializesPersistAndNative pins that the merge, persist
+// and native-row propagation are one serialized critical section: a second
+// partial change cannot run while the first persist is still in flight, so
+// memory, durable rows and native rows agree with the last accepted change.
+func TestSetChildSettingsSerializesPersistAndNative(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "personal", "sk-personal-123456", false)
+	store.add("owner-a", "openrouter", "other", "sk-other-123456", false)
+	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+	store.add("owner-a", "openrouter", "work", "sk-work-123456", false)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_conc", Kind: protocol.KindClaude, Status: protocol.StatusIdle, OwnerUserID: "owner-a",
+		ProviderKeys: map[string]string{"anthropic": "acme", "openrouter": "work"}, Labels: map[string]string{},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_native", Kind: protocol.KindClaude, Status: protocol.StatusIdle, Native: true, OwnerUserID: "owner-a",
+		ProviderKeys: map[string]string{"anthropic": "acme", "openrouter": "work"},
+		Labels:       map[string]string{childstore.LabelParent: "c_conc"},
+	})
+	writer := &gatedSettingsWriter{firstEntered: make(chan struct{}), releaseFirst: make(chan struct{})}
+	ctrl.settingsWriter = writer
+
+	sem := make(chan struct{}, 1)
+	var gateCalls atomic.Int32
+	attempts := make(chan int32, 4)
+	releaseSecond := make(chan struct{})
+	ctrl.settingsLock = func() func() {
+		n := gateCalls.Add(1)
+		attempts <- n
+		if n == 2 {
+			<-releaseSecond
+		}
+		sem <- struct{}{}
+		return func() { <-sem }
+	}
+
+	ownerCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
+	changeA := map[string]string{"anthropic": "personal"}
+	changeB := map[string]string{"openrouter": "other"}
+	aDone := make(chan error, 1)
+	go func() {
+		_, err := ctrl.SetChildSettings(ownerCtx, "c_conc", protocol.SettingsChange{ProviderKeys: &changeA})
+		aDone <- err
+	}()
+	<-writer.firstEntered
+
+	bDone := make(chan error, 1)
+	go func() {
+		_, err := ctrl.SetChildSettings(ownerCtx, "c_conc", protocol.SettingsChange{ProviderKeys: &changeB})
+		bDone <- err
+	}()
+	for {
+		select {
+		case n := <-attempts:
+			if n == 2 {
+				goto secondAtGate
+			}
+		case err := <-bDone:
+			t.Fatalf("second settings change ran while the first persist was blocked: err=%v", err)
+		}
+	}
+secondAtGate:
+	close(writer.releaseFirst)
+	ck.NoError(<-aDone, "first change")
+	close(releaseSecond)
+	ck.NoError(<-bDone, "second change")
+
+	want := map[string]string{"anthropic": "personal", "openrouter": "other"}
+	ck.EqDeep(want, providerKeysOf(t, ctrl, "c_conc"), "parent memory selection")
+	ck.EqDeep(want, providerKeysOf(t, ctrl, "c_native"), "native memory selection")
+	ck.EqDeep(want, writer.lastKeysFor("c_conc"), "parent durable selection")
+	ck.EqDeep(want, writer.lastKeysFor("c_native"), "native durable selection")
 }

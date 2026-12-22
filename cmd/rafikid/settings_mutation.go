@@ -36,6 +36,8 @@ const settingsPersistTimeout = 5 * time.Second
 // an executor does not stop a job already running there. An exited child's edit
 // takes effect on resume and sends no notice.
 func (c *Controller) SetChildSettings(ctx context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error) {
+	unlock := c.settingsMutationLock()
+	defer unlock()
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return protocol.SettingsResult{}, notRegisteredErr(childID)
@@ -311,6 +313,17 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		result.ProviderKeys = &cp
 	}
 	return result, nil
+}
+
+// settingsMutationLock acquires the controller-wide settings mutation gate.
+// The lock spans validation, the in-memory update, persistence and native-row
+// propagation so concurrent partial changes land in one order everywhere.
+func (c *Controller) settingsMutationLock() func() {
+	if c.settingsLock != nil {
+		return c.settingsLock()
+	}
+	c.settingsMu.Lock()
+	return c.settingsMu.Unlock
 }
 
 // propagateProviderKeysToNative copies parentID's new provider key selection

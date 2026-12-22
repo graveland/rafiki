@@ -17,12 +17,14 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 
 	"github.com/multigres/testkit/assert"
@@ -484,4 +486,53 @@ func TestProviderSendersViaExecutorUsesKeySource(t *testing.T) {
 	ck.True(errors.As(err, &keyErr), "error %T must carry KeyUnavailableError: %v", err, err)
 	ck.StrContains(err.Error(), "test key unavailable", "error text")
 	ck.Eq(int32(1), calls.Load(), "the key source was consulted once")
+}
+
+// TestAgentRuntimeViaExecutorSenderUsesChildKeySource pins the call site in
+// agentRuntimeOptionsFor: dropping the variadic keySource from providerSenders
+// leaves the via_executor sender without the child's key source, so a missing
+// named key is not reported as a KeyUnavailableError before the relay.
+func TestAgentRuntimeViaExecutorSenderUsesChildKeySource(t *testing.T) {
+	ck := assert.NewAborting(t)
+	set := &providers.Set{
+		DefaultProvider: "vmlx",
+		Providers: map[string]providers.Provider{"vmlx": {
+			Name:      "vmlx",
+			Kind:      providers.KindAnthropic,
+			BaseURL:   "http://127.0.0.1:1",
+			APIKeyEnv: "PK_RELAY_TEST_KEY",
+			ViaExecutor: &providers.ViaExecutor{
+				Selector: "role=workstation",
+				Proxy:    "vmlx",
+			},
+		}},
+	}
+	pool := joinLiveRelayExecutor(t, executors.Executor{
+		ID: "exec-1", Enabled: true,
+		Labels: map[string]string{"role": "workstation"},
+	}, []string{"vmlx"})
+	store := newFakeProviderKeyStore()
+	ctrl := newTestController(t)
+	ctrl.providers = set
+	ctrl.execPoolConn = pool
+	ctrl.SetProviderKeys(newProviderKeys(store, func() *providers.Set { return ctrl.providers }))
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_vmlx", Kind: protocol.KindFundi, Status: protocol.StatusIdle, OwnerUserID: "owner-a",
+		ProviderKeys: map[string]string{"vmlx": "ghost"},
+	})
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: t.TempDir(), Model: "vmlx/qwen"}
+	ro, err := ctrl.agentRuntimeOptionsFor(req, "c_vmlx", false, "", "owner-a", "owner-a", "")
+	ck.Require().NoError(err, "agentRuntimeOptionsFor")
+	sender, ok := ro.ProviderSenders["vmlx"]
+	ck.Require().True(ok, "no via_executor sender built")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = sender.Send(ctx, &msg.Request{
+		Model: "vmlx/qwen", MaxTokens: 16,
+		Messages: []msg.Message{{Role: msg.User, Content: []msg.Block{msg.Text{Text: "hi"}}}},
+	}, msg.EncodeOptions{})
+	ck.Require().Error(err, "send with a missing selected key")
+	var keyErr *llm.KeyUnavailableError
+	ck.True(errors.As(err, &keyErr), "error %T must carry KeyUnavailableError: %v", err, err)
+	ck.StrContains(err.Error(), `provider key "ghost" for vmlx does not exist`, "error names the missing key")
 }

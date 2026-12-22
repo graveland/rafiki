@@ -680,6 +680,13 @@ type Controller struct {
 	// every provider). Attached once at startup via SetProviderKeys.
 	keys *providerKeys
 
+	// settingsMu serializes SetChildSettings from validation through the
+	// in-memory update, the durable persist and native-row propagation, so all
+	// three agree with the last accepted change. settingsLock is a nil-default
+	// test seam that replaces lock acquisition to observe ordering.
+	settingsMu   sync.Mutex
+	settingsLock func() func()
+
 	// mcpOAuth is the daemon's MCP OAuth broker: the interactive login engine
 	// the Control verbs reach, and the owner-bound passive factory every fundi
 	// child binds its direct-URL MCP servers through (RuntimeOptions.MCPHTTP).

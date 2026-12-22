@@ -1183,8 +1183,6 @@ func TestProviderKeySettingsConcurrentPartialMerges(t *testing.T) {
 		ProviderKeys: map[string]string{"anthropic": "acme", "openrouter": "work"},
 		Labels:       map[string]string{},
 	})
-	store.listEntered = make(chan struct{}, 2)
-	store.listRelease = make(chan struct{})
 	changeA := map[string]string{"anthropic": "personal"}
 	changeB := map[string]string{"openrouter": "other"}
 	ownerCtx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
@@ -1197,9 +1195,6 @@ func TestProviderKeySettingsConcurrentPartialMerges(t *testing.T) {
 		_, err := ctrl.SetChildSettings(ownerCtx, "c_conc", protocol.SettingsChange{ProviderKeys: &changeB})
 		errs <- err
 	}()
-	<-store.listEntered
-	<-store.listEntered
-	close(store.listRelease)
 	for range 2 {
 		ck.NoError(<-errs, "concurrent SetChildSettings")
 	}
@@ -1310,21 +1305,31 @@ func TestProviderKeySpawnCasesAroundTheStore(t *testing.T) {
 
 	t.Run("store error is temporary Unavailable for every spawn", func(t *testing.T) {
 		for _, tc := range []struct {
-			name  string
-			model string
-			owner users.Identity
+			name   string
+			model  string
+			owner  users.Identity
+			parent string
 		}{
-			{"owned keyless child", "local/model", users.Identity{UserID: "owner-a"}},
-			{"owned keyed child", "openrouter/some/model", users.Identity{UserID: "owner-a"}},
-			{"ownerless keyless child", "local/model", users.Identity{}},
+			{"owned keyless child", "local/model", users.Identity{UserID: "owner-a"}, ""},
+			{"owned keyed child", "openrouter/some/model", users.Identity{UserID: "owner-a"}, ""},
+			{"ownerless keyless child", "local/model", users.Identity{}, ""},
+			{"parented child copying parent map", "local/model", users.Identity{UserID: "owner-a"}, "c_parent"},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				ck := assert.NewAborting(t)
 				store := newFakeProviderKeyStore()
 				store.listErr = errors.New("database is down")
 				ctrl, _ := newProviderKeyFixture(t, store)
+				if tc.parent != "" {
+					ctrl.st.Insert(&childstore.Session{
+						ChildID: tc.parent, Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+						OwnerUserID: "owner-a", ExecutorSet: []string{childstore.ExecutorSetAll},
+						MaxDepth: 2, MaxChildren: 5, ProviderKeys: map[string]string{"anthropic": providerkeys.Central},
+						Labels: map[string]string{},
+					})
+				}
 				_, err := ctrl.Spawn(context.Background(), protocol.SpawnRequest{
-					Kind: protocol.KindFundi, Model: tc.model, Cwd: t.TempDir(),
+					Kind: protocol.KindFundi, Model: tc.model, Cwd: t.TempDir(), ParentChildID: tc.parent,
 				}, tc.owner)
 				ck.Eq(protocol.ErrUnavailable, controllerErrorCode(t, err), "error code (%v)", err)
 				ck.StrContains(err.Error(), "temporary", "error is worded as a temporary failure")
@@ -1332,4 +1337,57 @@ func TestProviderKeySpawnCasesAroundTheStore(t *testing.T) {
 			})
 		}
 	})
+}
+
+type switchingTagStore struct {
+	fakeTagStore
+	calls  int
+	first  tags.Tag
+	second tags.Tag
+}
+
+func (s *switchingTagStore) ByName(context.Context, string, string) ([]tags.Tag, error) {
+	s.calls++
+	if s.calls == 1 {
+		return []tags.Tag{s.first}, nil
+	}
+	return []tags.Tag{s.second}, nil
+}
+
+// TestProviderKeyFromTagResolvedOnceThroughSpawn pins that Spawn resolves a
+// from_tag source once and passes it to provider-key selection: removing the
+// context handoff would resolve the tag a second time and could inherit keys
+// from a different source than the fork.
+func TestProviderKeyFromTagResolvedOnceThroughSpawn(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+	store.add("owner-a", "anthropic", "other", "sk-other-123456", false)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	ctrl.SetCatalog(seedPricedCatalog(t, "anthropic/claude-sonnet-4.6"))
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_src_a", Kind: protocol.KindFundi, Status: protocol.StatusExited, OwnerUserID: "owner-a",
+		ProviderKeys: map[string]string{"anthropic": "acme"}, Labels: map[string]string{},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_src_b", Kind: protocol.KindFundi, Status: protocol.StatusExited, OwnerUserID: "owner-a",
+		ProviderKeys: map[string]string{"anthropic": "other"}, Labels: map[string]string{},
+	})
+	ts := &switchingTagStore{
+		first: tags.Tag{
+			TagID: "tA", OwnerUserID: "owner-a", Name: "switch", Scope: tags.ScopeOwner,
+			SourceChildID: "c_src_a", NodeID: "node-a",
+		},
+		second: tags.Tag{
+			TagID: "tB", OwnerUserID: "owner-a", Name: "switch", Scope: tags.ScopeOwner,
+			SourceChildID: "c_src_b", NodeID: "node-b",
+		},
+	}
+	ctrl.tagStore = ts
+	res, err := ctrl.Spawn(context.Background(), protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Model: "anthropic/claude-sonnet-4.6", Cwd: t.TempDir(), FromTag: "switch",
+	}, users.Identity{UserID: "owner-a"})
+	ck.Require().NoError(err, "Spawn from_tag")
+	ck.Eq("acme", providerKeysOf(t, ctrl, res.ChildID)["anthropic"], "selection inherited from the first resolution")
+	ck.Eq(1, ts.calls, "tag resolved once through Spawn")
 }
