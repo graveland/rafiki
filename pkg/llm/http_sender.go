@@ -54,9 +54,11 @@ type httpCodec struct {
 type httpSender struct {
 	baseURL string
 	headers http.Header // static per-kind headers
-	// auth sets the credential header: x-api-key for the anthropic kinds,
-	// Authorization: Bearer for openai. nil means keyless, and no header is sent.
-	auth func(*http.Request)
+	// auth sets the credential header for one request: x-api-key for the
+	// anthropic kinds, Authorization: Bearer for openai. It runs once per
+	// request before dialling; an error refuses the request before any network
+	// activity. nil means keyless, and no header is sent.
+	auth func(*http.Request) error
 	// sessionHeader is the header the openai kind sets itself from
 	// sessionIDFromContext; empty for the anthropic kinds, which use
 	// sessionIDTransport so the id rides the context.
@@ -94,7 +96,7 @@ func openAIChatCodec() httpCodec {
 // opt-in per provider — a plain KindAnthropic entry (Fireworks' compatible
 // endpoint, say) wants sticky routing exactly as much as OpenRouter does when
 // it declares the header — so the transport is wrapped only when one is set.
-func newAnthropicSender(p providers.Provider, base, key string, rt http.RoundTripper) (*httpSender, error) {
+func newAnthropicSender(p providers.Provider, base string, auth func(*http.Request) error, rt http.RoundTripper) (*httpSender, error) {
 	headers := http.Header{}
 	headers.Set("Anthropic-Version", "2023-06-01")
 	headers.Set("Content-Type", "application/json")
@@ -102,7 +104,7 @@ func newAnthropicSender(p providers.Provider, base, key string, rt http.RoundTri
 	return &httpSender{
 		baseURL: strings.TrimRight(base, "/"),
 		headers: headers,
-		auth:    apiKeyAuth("X-Api-Key", key),
+		auth:    auth,
 		client:  &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: sessionTransport(rt, p.SessionHeader)}},
 		codec:   anthropicCodec(),
 	}, nil
@@ -112,7 +114,7 @@ func newAnthropicSender(p providers.Provider, base, key string, rt http.RoundTri
 // attribution headers, the session header (which defaults to its own
 // x-session-id), and the same X-Api-Key credential the SDK sent for both
 // anthropic kinds.
-func newOpenRouterSender(p providers.Provider, base, key string, rt http.RoundTripper) (*httpSender, error) {
+func newOpenRouterSender(p providers.Provider, base string, auth func(*http.Request) error, rt http.RoundTripper) (*httpSender, error) {
 	sessionHeader := p.SessionHeader
 	if sessionHeader == "" {
 		// "x-session-id" is OpenRouter's implicit default, unconditional before
@@ -131,7 +133,7 @@ func newOpenRouterSender(p providers.Provider, base, key string, rt http.RoundTr
 	return &httpSender{
 		baseURL: strings.TrimRight(base, "/"),
 		headers: headers,
-		auth:    apiKeyAuth("X-Api-Key", key),
+		auth:    auth,
 		client:  &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: sessionTransport(rt, sessionHeader)}},
 		codec:   anthropicCodec(),
 	}, nil
@@ -148,14 +150,10 @@ func NewAnthropicBearerSender(baseURL, token string, rt http.RoundTripper) Sende
 	headers.Set("Anthropic-Version", "2023-06-01")
 	headers.Set("Content-Type", "application/json")
 	headers.Set("User-Agent", userAgent())
-	var auth func(*http.Request)
-	if token != "" {
-		auth = func(req *http.Request) { req.Header.Set("Authorization", "Bearer "+token) }
-	}
 	return &httpSender{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		headers: headers,
-		auth:    auth,
+		auth:    bearerAuth(token),
 		client:  &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: rt}},
 		codec:   anthropicCodec(),
 	}
@@ -169,21 +167,13 @@ func NewAnthropicBearerSender(baseURL, token string, rt http.RoundTripper) Sende
 // Unlike the Anthropic kinds this sender builds *http.Request values itself
 // rather than going through a RoundTripper, so sessionIDTransport cannot wrap
 // it: the session header is set from sessionIDFromContext on each request.
-func newOpenAISender(p providers.Provider, key string, rt http.RoundTripper) (*httpSender, error) {
+func newOpenAISender(p providers.Provider, auth func(*http.Request) error, rt http.RoundTripper) (*httpSender, error) {
 	if p.BaseURL == "" {
 		return nil, fmt.Errorf("llm: provider %q: kind %q requires a base_url in providers.toml (no canonical default for OpenAI-compatible endpoints)", p.Name, p.Kind)
 	}
 	headers := http.Header{}
 	headers.Set("Content-Type", "application/json")
 	headers.Set("User-Agent", userAgent())
-	var auth func(*http.Request)
-	if key != "" {
-		// Keyless convention: an empty key sends no Authorization header at all —
-		// never "Bearer " with an empty value. That is what lets an
-		// unauthenticated OpenAI-compatible server (Ollama) work with an unset
-		// api_key_env.
-		auth = func(req *http.Request) { req.Header.Set("Authorization", "Bearer "+key) }
-	}
 	return &httpSender{
 		baseURL:       strings.TrimRight(p.BaseURL, "/"),
 		headers:       headers,
@@ -207,11 +197,55 @@ func sessionTransport(rt http.RoundTripper, header string) http.RoundTripper {
 
 // apiKeyAuth returns the credential header setter for a header, or nil when
 // there is no credential: keyless means NO header at all, never an empty one.
-func apiKeyAuth(header, key string) func(*http.Request) {
+func apiKeyAuth(header, key string) func(*http.Request) error {
 	if key == "" {
 		return nil
 	}
-	return func(req *http.Request) { req.Header.Set(header, key) }
+	return func(req *http.Request) error {
+		req.Header.Set(header, key)
+		return nil
+	}
+}
+
+// bearerAuth returns a static Authorization: Bearer setter, or nil for the
+// keyless convention: no header at all, never "Bearer " with an empty value.
+func bearerAuth(key string) func(*http.Request) error {
+	if key == "" {
+		return nil
+	}
+	return func(req *http.Request) error {
+		req.Header.Set("Authorization", "Bearer "+key)
+		return nil
+	}
+}
+
+// sourceKeyAuth returns a per-request credential setter backed by ks. The key
+// is resolved once per request; an error refuses the request before dialling.
+func sourceKeyAuth(header, provider string, ks KeySource) func(*http.Request) error {
+	return func(req *http.Request) error {
+		cred, err := resolveCredential(req.Context(), provider, ks)
+		if err != nil {
+			return err
+		}
+		if cred.Value != "" {
+			req.Header.Set(header, cred.Value)
+		}
+		return nil
+	}
+}
+
+// sourceBearerAuth is sourceKeyAuth for the Authorization: Bearer header.
+func sourceBearerAuth(provider string, ks KeySource) func(*http.Request) error {
+	return func(req *http.Request) error {
+		cred, err := resolveCredential(req.Context(), provider, ks)
+		if err != nil {
+			return err
+		}
+		if cred.Value != "" {
+			req.Header.Set("Authorization", "Bearer "+cred.Value)
+		}
+		return nil
+	}
 }
 
 // Send issues one non-streamed call.
@@ -277,7 +311,9 @@ func (s *httpSender) do(ctx context.Context, req *msg.Request, opts msg.EncodeOp
 	}
 	httpReq.Header.Set("Accept", accept)
 	if s.auth != nil {
-		s.auth(httpReq)
+		if err := s.auth(httpReq); err != nil {
+			return nil, err
+		}
 	}
 	if id, ok := sessionIDFromContext(ctx); ok && s.sessionHeader != "" {
 		httpReq.Header.Set(s.sessionHeader, id)

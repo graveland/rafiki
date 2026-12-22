@@ -140,6 +140,17 @@ type responsesSender struct {
 // newResponsesSender builds the KindOpenAIResponses sender, the api-key
 // dialect. An empty BaseURL means api.openai.com.
 func newResponsesSender(p providers.Provider, key string, rt http.RoundTripper) (*responsesSender, error) {
+	return newResponsesSenderWithTokens(p, StaticToken(key), rt)
+}
+
+// newResponsesSenderFromSource builds the KindOpenAIResponses sender whose
+// credential is resolved per request through ks.
+func newResponsesSenderFromSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (*responsesSender, error) {
+	return newResponsesSenderWithTokens(p, keySourceTokens{provider: p.Name, ks: ks}, rt)
+}
+
+// newResponsesSenderWithTokens builds the Responses API sender around tokens.
+func newResponsesSenderWithTokens(p providers.Provider, tokens TokenSource, rt http.RoundTripper) (*responsesSender, error) {
 	base := p.BaseURL
 	if base == "" {
 		base = openAIResponsesBaseURL
@@ -147,11 +158,33 @@ func newResponsesSender(p providers.Provider, key string, rt http.RoundTripper) 
 	return &responsesSender{
 		baseURL:           strings.TrimRight(base, "/"),
 		codec:             responses.Codec{Mode: responses.ModeAPI},
-		tokens:            StaticToken(key),
+		tokens:            tokens,
 		client:            &http.Client{CheckRedirect: providerhttp.CheckRedirect, Transport: headerCaptureTransport{base: rt}},
 		streamIdleTimeout: defaultResponsesStreamIdleTimeout,
 		maxLineBytes:      responsesMaxLineBytes,
 	}, nil
+}
+
+// keySourceTokens adapts a per-request KeySource to TokenSource. A forced Token
+// (the one retry after a 401) asks the key source again instead of reusing the
+// credential the request resolved earlier.
+type keySourceTokens struct {
+	provider string
+	ks       KeySource
+}
+
+func (t keySourceTokens) Token(ctx context.Context, force bool) (string, http.Header, error) {
+	var cred Credential
+	var err error
+	if force {
+		cred, err = callKeySource(ctx, t.provider, t.ks)
+	} else {
+		cred, err = resolveCredential(ctx, t.provider, t.ks)
+	}
+	if err != nil {
+		return "", nil, err
+	}
+	return cred.Value, nil, nil
 }
 
 // NewChatGPTResponsesSender builds the KindOpenAIResponsesChatGPT sender bound to

@@ -11,6 +11,7 @@ package llm
 import (
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 
 	"go.graveland.dev/rafiki/internal/providerhttp"
@@ -106,6 +107,8 @@ func clipFailureDetail(err error) string {
 //	*msg.APIError Kind ErrRateLimit, unpinned                → FailureNotProvider (cannot attribute)
 //	*msg.APIError Kind ErrNoEligible                         → FailureNoEligible
 //	*msg.APIError Kind ErrUsageLimit, ErrPromptTooLarge, ErrOther → FailureNotProvider
+//	*msg.APIError status 401, 402, 403                       → FailureNotProvider (key account, not the host)
+//	*KeyUnavailableError                                    → FailureNotProvider
 //	local provider policy refusal                           → FailureNotProvider
 //	context.DeadlineExceeded, or other transport error     → FailureTransient
 //
@@ -115,7 +118,7 @@ func failureKind(err error, pinned bool) routing.FailureKind {
 	if err == nil {
 		return routing.FailureNone
 	}
-	if providerhttp.IsTerminal(err) {
+	if providerhttp.IsTerminal(err) || isKeyUnavailable(err) {
 		return routing.FailureNotProvider
 	}
 	var apiErr *msg.APIError
@@ -123,6 +126,11 @@ func failureKind(err error, pinned bool) routing.FailureKind {
 		// A transport failure (a timeout, a reset connection) is the network's,
 		// not the provider's account or request shape.
 		return routing.FailureTransient
+	}
+	switch apiErr.Status {
+	case http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden:
+		// A key's own credential or billing refusal says nothing about the host.
+		return routing.FailureNotProvider
 	}
 	switch apiErr.Kind {
 	case msg.ErrTransient, msg.ErrOverloaded:

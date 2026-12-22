@@ -337,15 +337,15 @@ func SenderForKey(p providers.Provider, key string, rt http.RoundTripper) (Sende
 		if base == "" {
 			base = anthropicBaseURL
 		}
-		return newAnthropicSender(p, base, key, rt)
+		return newAnthropicSender(p, base, apiKeyAuth("X-Api-Key", key), rt)
 	case providers.KindAnthropicOpenRouter:
 		base := p.BaseURL
 		if base == "" {
 			base = openRouterBaseURL
 		}
-		return newOpenRouterSender(p, base, key, rt)
+		return newOpenRouterSender(p, base, apiKeyAuth("X-Api-Key", key), rt)
 	case providers.KindOpenAI:
-		return newOpenAISender(p, key, rt)
+		return newOpenAISender(p, bearerAuth(key), rt)
 	case providers.KindOpenAIResponses:
 		return newResponsesSender(p, key, rt)
 	case providers.KindOpenAIResponsesChatGPT:
@@ -354,6 +354,39 @@ func SenderForKey(p providers.Provider, key string, rt http.RoundTripper) (Sende
 		// (an env var, a daemon-wide login) is exactly what the kind exists to
 		// prevent. NewChatGPTResponsesSender is the only constructor.
 		return nil, fmt.Errorf("%w: provider %q: kind %q uses NewChatGPTResponsesSender and cannot be built from a key", ErrNeedsOwnerSender, p.Name, p.Kind)
+	default:
+		return nil, fmt.Errorf("llm: provider %q: unknown kind %q", p.Name, p.Kind)
+	}
+}
+
+// SenderForSource builds a Sender whose credential is resolved per request by
+// ks. A keyless provider builds the same sender as SenderForKey(p, "", rt) and
+// never calls ks. The ChatGPT kind authenticates as an owner and returns
+// ErrNeedsOwnerSender.
+func SenderForSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (Sender, error) {
+	if p.Kind == providers.KindOpenAIResponsesChatGPT {
+		return SenderForKey(p, "", rt)
+	}
+	if p.Keyless() || ks == nil {
+		return SenderForKey(p, "", rt)
+	}
+	switch p.Kind {
+	case providers.KindAnthropic:
+		base := p.BaseURL
+		if base == "" {
+			base = anthropicBaseURL
+		}
+		return newAnthropicSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt)
+	case providers.KindAnthropicOpenRouter:
+		base := p.BaseURL
+		if base == "" {
+			base = openRouterBaseURL
+		}
+		return newOpenRouterSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt)
+	case providers.KindOpenAI:
+		return newOpenAISender(p, sourceBearerAuth(p.Name, ks), rt)
+	case providers.KindOpenAIResponses:
+		return newResponsesSenderFromSource(p, ks, rt)
 	default:
 		return nil, fmt.Errorf("llm: provider %q: unknown kind %q", p.Name, p.Kind)
 	}

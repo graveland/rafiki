@@ -35,16 +35,17 @@ import (
 )
 
 // Client is the long-lived library handle: configured providers, per-provider
-// breakers, the capture/conversation store, the model catalog and tracing.
-// Conversation-level defaults live on Conversation; per-send overrides on
-// Send.
+// and per-key breakers, the capture/conversation store, the model catalog and
+// tracing. Conversation-level defaults live on Conversation; per-send overrides
+// on Send.
 type Client struct {
-	senders  map[string]Sender
-	breakers map[string]*routing.Breaker
-	set      *providers.Set
-	pool     *pgxpool.Pool
-	capture  *capture.CaptureStore
-	convs    *convpkg.Store
+	senders   map[string]Sender
+	breakers  *routing.BreakerSet
+	keySource KeySource
+	set       *providers.Set
+	pool      *pgxpool.Pool
+	capture   *capture.CaptureStore
+	convs     *convpkg.Store
 	// mem is the backend a store-less client's conversations live in. When no
 	// conv store is supplied it IS convs' backend; when one is supplied it only
 	// gives the "mem-" conversations a place to be created.
@@ -132,10 +133,9 @@ func WithConvStore(cs *convpkg.Store) ClientOption {
 	return func(c *Client) { c.convs = cs }
 }
 
-// WithBreaker enables per-upstream circuit breakers with the given probe
-// interval (one breaker per configured upstream; a storm on one face pins the
-// same breaker every consumer in this process consults — sc's intentional
-// shared-health design).
+// WithBreaker enables circuit breakers, one per (provider, key ID), with the
+// given probe interval: a storm on one account pins only that account to the
+// fallback, never every key using the same provider.
 func WithBreaker(probeInterval time.Duration) ClientOption {
 	return func(c *Client) { c.breakerWindow = probeInterval }
 }
@@ -239,8 +239,7 @@ func (c *Client) spanCtx(ctx context.Context) context.Context {
 
 func NewClient(opts ...ClientOption) (*Client, error) {
 	c := &Client{
-		senders:  map[string]Sender{},
-		breakers: map[string]*routing.Breaker{},
+		senders: map[string]Sender{},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -271,7 +270,13 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		if c.senders[name] != nil {
 			continue
 		}
-		s, err := SenderFor(c.set.Providers[name], nil)
+		var s Sender
+		var err error
+		if c.keySource != nil {
+			s, err = SenderForSource(c.set.Providers[name], c.keySource, nil)
+		} else {
+			s, err = SenderFor(c.set.Providers[name], nil)
+		}
 		if err != nil {
 			if errors.Is(err, ErrNeedsOwnerSender) {
 				c.logger.Debug(
@@ -285,9 +290,7 @@ func NewClient(opts ...ClientOption) (*Client, error) {
 		c.senders[name] = s
 	}
 	if c.breakerWindow > 0 {
-		for u := range c.senders {
-			c.breakers[u] = routing.NewBreaker(c.breakerWindow)
-		}
+		c.breakers = routing.NewBreakerSet(c.breakerWindow)
 	}
 	if c.pool != nil {
 		c.capture = capture.NewCaptureStore(c.pool).WithUsageWriteHook(c.usageWrite)
@@ -336,10 +339,16 @@ func (c *Client) SetLease(l store.Lease) {
 	c.capture = c.capture.WithLease(l)
 }
 
-// Breaker exposes the breaker for a provider so the embedded proxy face can
-// share it (one health signal per provider per process). Nil when breakers
-// are disabled or the provider isn't configured.
-func (c *Client) Breaker(name string) *routing.Breaker { return c.breakers[name] }
+// Breaker exposes the central key's breaker for a provider so the embedded
+// proxy face can share it (one health signal per provider per process). Nil
+// when breakers are disabled.
+func (c *Client) Breaker(name string) *routing.Breaker {
+	return c.breakers.For(name, centralKeyID)
+}
+
+// Breakers exposes the per-provider, per-key breaker set (shared with the proxy
+// face's metrics). Nil when breakers are disabled.
+func (c *Client) Breakers() *routing.BreakerSet { return c.breakers }
 
 // Catalog exposes the model catalog (shared with the proxy face).
 func (c *Client) Catalog() *routing.ModelCatalog { return c.catalog }
@@ -533,6 +542,7 @@ func (c *Client) sendOnce(ctx context.Context, meta SendMeta, req *msg.Request, 
 	}
 	ctx, span := p.ctx, p.span
 	defer span.End()
+	ctx = withResolvedCredential(ctx, p.primary, p.cred)
 
 	if IsBatchModel(p.req.Model) {
 		resp, err := c.parkSend(ctx, span, meta, p)
@@ -548,7 +558,7 @@ func (c *Client) sendOnce(ctx context.Context, meta SendMeta, req *msg.Request, 
 	ctx, hdrs := c.rawTraceContext(ctx)
 
 	start := time.Now()
-	resp, servedBy, err := c.callModel(ctx, span, p.primary, p.fallbacks, p.req, p.extra, p.spec, p.decision, ref)
+	resp, servedBy, err := c.callModel(ctx, span, p.primary, p.cred.ID, p.fallbacks, p.req, p.extra, p.spec, p.decision, ref)
 	latency := int(time.Since(start).Milliseconds())
 	span.SetAttributes(attribute.String("rafiki.upstream", servedBy))
 
@@ -623,7 +633,7 @@ func (c *Client) observeProvider(ref turnRef, decision providerDecision, req *ms
 // an attempt fails the turn, and never for a cancellation: an operator (or a
 // shut-down daemon) cancelling a turn is not a provider misbehaving.
 func (c *Client) observeFailure(ref turnRef, decision providerDecision, primary string, err error) {
-	if errors.Is(err, context.Canceled) {
+	if errors.Is(err, context.Canceled) || isKeyUnavailable(err) {
 		return
 	}
 	p, ok := c.set.Get(primary)
@@ -645,6 +655,7 @@ type preparedSend struct {
 	spec      routing.Spec
 	decision  providerDecision
 	extra     map[string]any
+	cred      Credential
 }
 
 // prepareSend is the ONE place that decides how a request is routed. Every
@@ -736,6 +747,13 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 	if meta.Primary != "" {
 		primary = meta.Primary
 	}
+	// Resolve the primary's credential once for this attempt. Its ID keys the
+	// breaker and the span attribute, and the credential itself rides the
+	// context so the sender spends the key the breaker was asked about.
+	cred, err := c.primaryCredential(ctx, primary)
+	if err != nil {
+		return nil, err
+	}
 	// Resolve the routing spec ONCE for this request and thread the local
 	// through — the body build, the parked batch envelope's only-list, the
 	// tracing attribute and the no-eligible error decoration all read THIS
@@ -760,6 +778,7 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 	attrs := []attribute.KeyValue{
 		attribute.String("rafiki.model", req.Model),
 		attribute.String("rafiki.primary", primary),
+		attribute.String("rafiki.key", cred.ID),
 		attribute.String("gen_ai.operation.name", "chat"),
 		attribute.String("gen_ai.request.model", req.Model),
 		attribute.String("gen_ai.provider.name", primary),
@@ -772,12 +791,13 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 	}
 	sctx, span := c.tracer.Start(c.spanCtx(ctx), "chat "+req.Model,
 		trace.WithSpanKind(trace.SpanKindClient), trace.WithAttributes(attrs...))
-	if b := c.breakers[primary]; b != nil {
+	if b := c.breakers.For(primary, cred.ID); b != nil {
 		span.SetAttributes(attribute.Bool("rafiki.breaker.open", b.Open()))
 	}
 	return &preparedSend{
 		ctx: sctx, span: span, primary: primary, fallbacks: fallbacks,
 		batchOnly: batchOnly, req: req, spec: spec, decision: decision, extra: extra,
+		cred: cred,
 	}, nil
 }
 
@@ -964,6 +984,7 @@ func (c *Client) sendStreamingAttempt(ctx context.Context, meta SendMeta, req *m
 	}
 	ctx, span := p.ctx, p.span
 	defer span.End()
+	ctx = withResolvedCredential(ctx, p.primary, p.cred)
 
 	// The prepareSend park invariant: a ":batch" model here means this send
 	// parks. Step aside BEFORE beginTurn — no turn row, no stream opened — so
@@ -984,7 +1005,7 @@ func (c *Client) sendStreamingAttempt(ctx context.Context, meta SendMeta, req *m
 	}
 
 	now := time.Now()
-	usePrimary, breaker := c.primaryGate(p.primary, p.fallbacks, now)
+	usePrimary, breaker := c.primaryGate(p.primary, p.cred.ID, p.fallbacks, now)
 	if !usePrimary {
 		// The breaker is open and holds no probe slot right now: the primary
 		// is known-bad. Issue nothing at all — no request, no turn row, the
@@ -1150,27 +1171,37 @@ func isDeltaEvent(ev msg.StreamEvent) bool {
 
 // primaryGate is the ONE place that decides whether a send should issue to
 // the primary right now. Both callModel and sendStreaming MUST consult it
-// (and only it) instead of separately reasoning about c.breakers[primary] —
-// two independent copies of this decision drifting apart is exactly the bug
-// class this fixes (C3: streaming read the breaker only to compute a
-// display-only bool, never the live decision).
+// (and only it) instead of separately reasoning about the breaker for the
+// request's key. Two independent copies of this decision drifting apart is
+// exactly the bug class this fixes (C3: streaming read the breaker only to
+// compute a display-only bool, never the live decision).
 //
-// A send with NO fallback configured — or breakers disabled entirely —
-// bypasses the breaker altogether: primary is always used and breaker is nil
+// A send with NO fallback configured, or breakers disabled
+// entirely, bypasses the breaker altogether: primary is always used and breaker is nil
 // (so the caller knows not to record a result either). This mirrors the
 // routing core's fallback-less behavior; per the design, an empty Fallback
 // chain is how a consumer opts out of being pinned.
 //
-// Otherwise the breaker's own live state is consulted via UsePrimary(now) —
-// NOT whether a breaker merely exists — so an open breaker with no probe slot
+// Otherwise the breaker for (primary, keyID) is consulted via UsePrimary(now),
+// not whether a breaker merely exists, so an open breaker with no probe slot
 // available correctly says "don't use primary" rather than always issuing
 // because one is configured.
-func (c *Client) primaryGate(primary string, fallbacks []string, now time.Time) (usePrimary bool, breaker *routing.Breaker) {
-	b := c.breakers[primary]
+func (c *Client) primaryGate(primary, keyID string, fallbacks []string, now time.Time) (usePrimary bool, breaker *routing.Breaker) {
+	b := c.breakers.For(primary, keyID)
 	if len(fallbacks) == 0 || b == nil {
 		return true, nil
 	}
 	return b.UsePrimary(now), b
+}
+
+// primaryCredential resolves the primary provider's credential for one request.
+// A client with no key source uses the central key's ID for breakers and spans.
+// A key source error means the request must not be sent.
+func (c *Client) primaryCredential(ctx context.Context, provider string) (Credential, error) {
+	if c.keySource == nil {
+		return Credential{ID: centralKeyID}, nil
+	}
+	return resolveCredential(ctx, provider, c.keySource)
 }
 
 // recordPrimaryResult mirrors callModel's post-attempt breaker bookkeeping so
@@ -1178,10 +1209,10 @@ func (c *Client) primaryGate(primary string, fallbacks []string, now time.Time) 
 // success closes an open breaker; a failover-worthy failure (retryable, or an
 // out-of-credit account) trips/extends it; any other failure (bad auth,
 // malformed request) is left alone since it says nothing about whether the
-// primary itself is healthy. No-op when breaker is nil (the bypass case from
-// primaryGate).
+// primary itself is healthy. A key-unavailable error is never recorded. No-op
+// when breaker is nil (the bypass case from primaryGate).
 func recordPrimaryResult(breaker *routing.Breaker, now time.Time, err error) {
-	if breaker == nil {
+	if breaker == nil || isKeyUnavailable(err) {
 		return
 	}
 	if err == nil {
@@ -1242,13 +1273,13 @@ func (c *Client) fallbackOpenRouterID(primary, model string) (string, error) {
 // send with NO fallback configured bypasses the breaker entirely (direct
 // primary, mirroring the routing core's fallback-less behavior) — per the
 // design, an empty Fallback chain is how a consumer opts out of being pinned.
-func (c *Client) callModel(ctx context.Context, span trace.Span, primary string, fallbacks []string, req *msg.Request, extra map[string]any, spec routing.Spec, decision providerDecision, ref turnRef) (*msg.Response, string, error) {
+func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID string, fallbacks []string, req *msg.Request, extra map[string]any, spec routing.Spec, decision providerDecision, ref turnRef) (*msg.Response, string, error) {
 	sender := c.senders[primary]
 	if sender == nil {
 		return nil, primary, fmt.Errorf("llm: provider %q not configured", primary)
 	}
 	now := time.Now()
-	usePrimary, breaker := c.primaryGate(primary, fallbacks, now)
+	usePrimary, breaker := c.primaryGate(primary, keyID, fallbacks, now)
 
 	if breaker == nil {
 		resp, err := callSender(ctx, sender, req, extra)
@@ -1259,6 +1290,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary string,
 		return resp, primary, c.noEligibleError(spec, req.Model, err)
 	}
 
+	var primaryErr error
 	if usePrimary {
 		resp, err := callSender(ctx, sender, req, extra)
 		recordPrimaryResult(breaker, now, err)
@@ -1266,6 +1298,10 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary string,
 		if err == nil {
 			return resp, primary, nil
 		}
+		if isKeyUnavailable(err) {
+			return nil, primary, err
+		}
+		primaryErr = err
 		// The PRIMARY's own attempt, observed here rather than by the caller: the
 		// error the caller finally sees may be a fallback's, and a fallback is
 		// never pinned, so it is never attributable. A primary the breaker
@@ -1283,15 +1319,18 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary string,
 	}
 
 	var lastErr error
+	var fallbackFailed bool
 	for _, fb := range fallbacks {
 		fbSender := c.senders[fb]
 		if fbSender == nil {
 			lastErr = fmt.Errorf("llm: fallback provider %q not configured", fb)
+			fallbackFailed = true
 			continue
 		}
 		fbProvider, ok := c.set.Get(fb)
 		if !ok {
 			lastErr = fmt.Errorf("llm: fallback provider %q not in the registry", fb)
+			fallbackFailed = true
 			continue
 		}
 		// A shallow copy: the fallback's model is a translation of the
@@ -1305,6 +1344,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary string,
 			orID, terr := c.fallbackOpenRouterID(primary, req.Model)
 			if terr != nil {
 				lastErr = fmt.Errorf("llm: fallback provider %q: %w", fb, terr)
+				fallbackFailed = true
 				continue
 			}
 			fbReq.Model = orID
@@ -1324,12 +1364,21 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary string,
 			c.modelGate.recordSuccess(gateKey(req.Model, decision.pin))
 			return resp, fb, nil
 		}
+		if isKeyUnavailable(err) {
+			// A fallback with no key is skipped without contacting it.
+			lastErr = err
+			continue
+		}
+		fallbackFailed = true
 		// Wrapped with the fallback's own (translated) model id, so the
 		// message names the id OpenRouter actually rejected, and marked as a
 		// fallback's failure: this request was never pinned, so its refusal is
 		// not evidence about the pin and must not trigger the no-eligible
 		// resend (see resendAfterNoEligible).
 		lastErr = fallbackError{err: c.noEligibleError(spec, fbReq.Model, err)}
+	}
+	if primaryErr != nil && !fallbackFailed {
+		return nil, primary, primaryErr
 	}
 	return nil, primary, lastErr
 }
