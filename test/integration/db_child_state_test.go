@@ -480,33 +480,38 @@ func openPool(t *testing.T, dsn string) *pgxpool.Pool {
 	return pool
 }
 
-// noRealProviderEnv returns exec.Cmd.Env overrides that stop a daemon under
-// test from ever reaching a real, live service, belt-and-suspenders against
-// whatever the developer running this suite happens to have exported.
+// fixtureAnthropicKey is an obviously fake credential for the fixture
+// anthropic provider. The provider declares api_key_env = ANTHROPIC_API_KEY,
+// so it takes a key and the daemon refuses a spawn on it when no key resolves;
+// this constant lets existing fixtures spawn their anthropic-model children
+// without giving the fixture daemon a real account. It is non-empty and set
+// explicitly so a developer's real key is still overridden.
+const fixtureAnthropicKey = "rafiki-fixture-not-a-key"
+
+// noRealProviderEnv returns exec.Cmd.Env overrides that keep a daemon under
+// test away from any real, live service, belt-and-suspenders against whatever
+// the developer running this suite happens to have exported.
 //
-// ANTHROPIC_API_KEY/OPENROUTER_API_KEY blanked: llm.NewClient never fails
-// construction on a missing key — providers.Provider.APIKey's own doc
-// comment says an unset key surfaces as an upstream 401 rather than a
-// startup error — so this cannot break a resume or spawn that depends on
-// engine construction succeeding. What it buys: a fundi engine that reaches
-// a turn calls Engine.consume synchronously, BEFORE it ever tries to reach a
-// model, so no assertion in this file needs, or waits on, a real provider
-// response — but the engine's own subsequent (now harmless, 401) attempt to
-// reach one must not become a REAL one.
+// ANTHROPIC_API_KEY is set to fixtureAnthropicKey so the fixture anthropic
+// provider has a central key and spawns on it pass the spawn-time key check;
+// OPENROUTER_API_KEY stays blank because a non-empty one would switch on
+// OpenRouter failover, catalog and background calls these fixtures do not
+// expect. A fixture whose subject is a missing key must blank
+// ANTHROPIC_API_KEY in its own environment.
 //
-// RAFIKI_URL/ANTHROPIC_BASE_URL blanked for the same reason and found the
-// same way: a developer's .env commonly points both at a real, live rafiki
-// deployment (self-hosted, but still a real service with its own auth and
-// traces) rather than api.anthropic.com directly, and this suite must not
-// depend on, or leave a trace on, whatever that happens to be. Blanking
-// ANTHROPIC_BASE_URL restores the default (api.anthropic.com), which the
-// blanked credentials above then make a harmless 401 against.
+// RAFIKI_URL/ANTHROPIC_BASE_URL blanked because a developer's .env commonly
+// points both at a real, live rafiki deployment (self-hosted, but still a
+// real service with its own auth and traces) rather than api.anthropic.com
+// directly, and this suite must not depend on, or leave a trace on, whatever
+// that happens to be. Blanking ANTHROPIC_BASE_URL restores the default
+// (api.anthropic.com); fixtures that get fixtureAnthropicKey without
+// daemonFixtureEnv's closed proxy must not make an LLM call.
 //
 // Later entries win for a duplicate exec.Cmd.Env key, so appending these
 // after os.Environ() overrides whatever the ambient shell exported.
 func noRealProviderEnv() []string {
 	return []string{
-		"ANTHROPIC_API_KEY=", "OPENROUTER_API_KEY=",
+		"ANTHROPIC_API_KEY=" + fixtureAnthropicKey, "OPENROUTER_API_KEY=",
 		"RAFIKI_URL=", "ANTHROPIC_BASE_URL=",
 	}
 }

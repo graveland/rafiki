@@ -408,7 +408,7 @@ func TestGrantDaemonCommandIsolatesEnvironment(t *testing.T) {
 		"XDG_CONFIG_HOME": home, "XDG_CACHE_HOME": cache,
 		"XDG_DATA_HOME": home, "XDG_STATE_HOME": home, "XDG_RUNTIME_DIR": home,
 		"RAFIKI_PROFILE": "", "RAFIKI_CONFIG": "", "RAFIKI_PROVIDERS": "",
-		"ANTHROPIC_API_KEY": "", "OPENROUTER_API_KEY": "", "ANTHROPIC_BASE_URL": "", "RAFIKI_URL": "",
+		"ANTHROPIC_API_KEY": fixtureAnthropicKey, "OPENROUTER_API_KEY": "", "ANTHROPIC_BASE_URL": "", "RAFIKI_URL": "",
 		"HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0", "NO_PROXY": "localhost,127.0.0.1,::1",
 		"RAFIKI_DB": dsn, "RAFIKI_DAEMON_ID": "grant-fixture-id", "RAFIKI_EXECUTORS_ENABLED": "1",
 		"RAFIKI_CONTROL_LISTEN": "127.0.0.1:12345", "RAFIKI_CONTROL_TLS_CERT": certPath, "RAFIKI_CONTROL_TLS_KEY": keyPath,
