@@ -10,34 +10,62 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
 
 	"go.graveland.dev/rafiki/internal/providerhttp"
 )
 
+// ResolvedKey is one embeddings credential. Name is the effective key name (a
+// stored name or "central") used for blocks and errors, never the value.
+type ResolvedKey struct {
+	Value string
+	Name  string
+}
+
+// KeySource resolves the API key for one embeddings request. provider is the
+// [embeddings] provider name, owner and name come from the selection stored on
+// the context ("" means the owner's default key, then central). An error must
+// be a *recall.KeyUnavailableError naming the effective key so background work
+// can block it; any other error is wrapped as one.
+type KeySource func(ctx context.Context, provider, owner, name string) (ResolvedKey, error)
+
 // Client posts batches of inputs to one OpenAI-shaped /embeddings endpoint.
 type Client struct {
-	cfg providers.EmbeddingsConfig
-	hc  *http.Client
+	cfg    providers.EmbeddingsConfig
+	hc     *http.Client
+	source KeySource
 }
 
 var _ recall.Embedder = (*Client)(nil)
 
-// New builds a client for cfg. A nil hc means http.DefaultClient.
-func New(cfg providers.EmbeddingsConfig, hc *http.Client) *Client {
+// New builds a client for cfg. A nil hc means http.DefaultClient. A source is
+// required to resolve user keys when cfg.Provider is set; when cfg.Provider is
+// empty the endpoint authenticates from api_key_env only, as before, and no
+// user key is ever sent to it.
+func New(cfg providers.EmbeddingsConfig, hc *http.Client, sources ...KeySource) *Client {
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	return &Client{cfg: cfg, hc: providerhttp.Guarded(hc)}
+	c := &Client{cfg: cfg, hc: providerhttp.Guarded(hc)}
+	if len(sources) > 0 {
+		c.source = sources[0]
+	}
+	return c
 }
 
 // Model is the model id sent with every request.
 func (c *Client) Model() string { return c.cfg.Model }
+
+// Provider is the configured provider whose user keys apply ("" when the
+// endpoint uses only api_key_env).
+func (c *Client) Provider() string { return c.cfg.Provider }
 
 // Dimensions is the vector length every response vector must have.
 func (c *Client) Dimensions() int { return c.cfg.Dimensions }
@@ -55,6 +83,60 @@ type embedResponse struct {
 type embedVector struct {
 	Index     int       `json:"index"`
 	Embedding []float32 `json:"embedding"`
+}
+
+// credential resolves the Authorization value for one request. With no
+// configured provider it is api_key_env, unchanged and never a user key. With
+// a provider it resolves through the key source from the selection stored on
+// ctx.
+func (c *Client) credential(ctx context.Context) (ResolvedKey, error) {
+	if c.cfg.Provider == "" {
+		return ResolvedKey{Value: c.cfg.APIKey(), Name: providerkeys.Central}, nil
+	}
+	owner, sel, _ := providerkeys.SelectionFrom(ctx)
+	name := ""
+	if sel != nil {
+		name = sel[c.cfg.Provider]
+	}
+	if c.source == nil {
+		return ResolvedKey{}, &recall.KeyUnavailableError{
+			Provider: c.cfg.Provider,
+			Name:     fallbackKeyName(name),
+			Err:      fmt.Errorf("embeddings provider %q has no key source configured", c.cfg.Provider),
+		}
+	}
+	resolved, err := c.source(ctx, c.cfg.Provider, owner, name)
+	if err != nil {
+		var keyErr *recall.KeyUnavailableError
+		if errors.As(err, &keyErr) {
+			if keyErr.Name != "" {
+				return ResolvedKey{}, err
+			}
+			copied := *keyErr
+			copied.Name = fallbackKeyName(name)
+			return ResolvedKey{}, &copied
+		}
+		return ResolvedKey{}, &recall.KeyUnavailableError{Provider: c.cfg.Provider, Name: fallbackKeyName(name), Err: err}
+	}
+	if resolved.Name == "" {
+		resolved.Name = fallbackKeyName(name)
+	}
+	return resolved, nil
+}
+
+// isKeyStatus reports an upstream refusal that means the key or its account
+// was refused, so the key is blocked rather than retried next tick.
+func isKeyStatus(status int) bool {
+	return status == 401 || status == 402 || status == 403
+}
+
+// fallbackKeyName names the key a resolver error should be attributed to when
+// the resolver did not name an effective key: the requested name, else central.
+func fallbackKeyName(name string) string {
+	if name != "" {
+		return name
+	}
+	return providerkeys.Central
 }
 
 // Embed returns one vector per input, ordered by the server's per-vector
@@ -75,10 +157,14 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 	req.Header.Set("Content-Type", "application/json")
 	// Authorization only when a credential resolves; a keyless endpoint gets
 	// no header at all. Accept-Encoding is deliberately NOT set: the transport
-	// adds it itself and transparently gunzips — setting it by hand disables
+	// adds it itself and transparently gunzips, setting it by hand disables
 	// that decompression and yields raw gzip bytes with no error.
-	if key := c.cfg.APIKey(); key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	key, err := c.credential(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if key.Value != "" {
+		req.Header.Set("Authorization", "Bearer "+key.Value)
 	}
 	resp, err := providerhttp.Do(c.hc, req)
 	if err != nil {
@@ -87,7 +173,11 @@ func (c *Client) Embed(ctx context.Context, inputs []string) ([][]float32, error
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, &HTTPError{Status: resp.StatusCode, StatusText: resp.Status, Body: b}
+		httpErr := &HTTPError{Status: resp.StatusCode, StatusText: resp.Status, Body: b}
+		if c.cfg.Provider != "" && isKeyStatus(resp.StatusCode) {
+			return nil, &recall.KeyUnavailableError{Provider: c.cfg.Provider, Name: key.Name, Err: httpErr}
+		}
+		return nil, httpErr
 	}
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {

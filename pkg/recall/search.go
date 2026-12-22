@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 )
 
 // ErrSearchUnavailable is returned INSTEAD of searching when the database has
@@ -79,9 +81,14 @@ func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit in
 	var vec []float32
 	var embErr error
 	if emb != nil {
-		vecs, err := emb.Embed(ctx, []string{q.Text})
+		ec := providerkeys.WithSelection(ctx, searchOwner(q), searchEmbedSelection(embedProvider(emb)))
+		vecs, err := emb.Embed(ec, []string{q.Text})
 		if err != nil {
-			embErr = err
+			// A query embedding that cannot use the searching user's key falls
+			// back to keyword search and never blocks the key.
+			if !IsKeyFailure(err) {
+				embErr = err
+			}
 		} else if len(vecs) > 0 {
 			vec = vecs[0]
 		}
@@ -120,6 +127,25 @@ func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit in
 		return nil, errors.Join(bm25Err, embErr, vecErr)
 	}
 	return Fuse(lists, limit), nil
+}
+
+// searchOwner is the user whose key pays for the query embedding: the scoped
+// conversation owner, else the memory owner (an admin's own id), else "".
+func searchOwner(q SearchQuery) string {
+	if q.Scope.OwnerUserID != "" {
+		return q.Scope.OwnerUserID
+	}
+	return q.MemoryOwner
+}
+
+// searchEmbedSelection is the query-embedding selection: the provider's entry
+// names no key, which means the owner's default key, then central.
+func searchEmbedSelection(provider string) providerkeys.Selection {
+	sel := providerkeys.Selection{}
+	if provider != "" {
+		sel[provider] = ""
+	}
+	return sel
 }
 
 // clampLimit forces limit into [1, RecallMaxLimit], mapping 0 to the default.

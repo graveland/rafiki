@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/providerkeys"
+
 	"github.com/multigres/testkit/assert"
 )
 
@@ -53,15 +55,24 @@ func (f *searchFakeStore) SearchVector(_ context.Context, q SearchQuery, src Sou
 
 // searchFakeEmbedder records Embed inputs; err fails every call.
 type searchFakeEmbedder struct {
-	model  string
-	err    error
-	vecs   [][]float32
-	inputs [][]string
+	model    string
+	provider string
+	err      error
+	vecs     [][]float32
+	inputs   [][]string
+	owners   []string
+	sels     []map[string]string
+	selOK    []bool
 }
 
-func (f *searchFakeEmbedder) Model() string   { return f.model }
-func (f *searchFakeEmbedder) Dimensions() int { return 8 }
-func (f *searchFakeEmbedder) Embed(_ context.Context, inputs []string) ([][]float32, error) {
+func (f *searchFakeEmbedder) Model() string    { return f.model }
+func (f *searchFakeEmbedder) Provider() string { return f.provider }
+func (f *searchFakeEmbedder) Dimensions() int  { return 8 }
+func (f *searchFakeEmbedder) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
+	owner, sel, ok := providerkeys.SelectionFrom(ctx)
+	f.owners = append(f.owners, owner)
+	f.sels = append(f.sels, map[string]string(sel))
+	f.selOK = append(f.selOK, ok)
 	f.inputs = append(f.inputs, inputs)
 	if f.err != nil {
 		return nil, f.err
@@ -259,4 +270,49 @@ func TestFormatHitsMemoryStaleness(t *testing.T) {
 	c.True(strings.HasSuffix(FormatHits([]Hit{hit}), " · updated 2d ago"), "only updated age: %s", FormatHits([]Hit{hit}))
 	hit.Source = SourceSummary
 	c.False(strings.Contains(FormatHits([]Hit{hit}), " · updated "), "no staleness for summary")
+}
+
+func TestSearchEmbedsQueryWithSearchingUsersDefaultKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	st := &searchFakeStore{}
+	emb := &searchFakeEmbedder{model: "em", provider: "openrouter", vecs: [][]float32{{1, 2}}}
+	q := SearchQuery{Scope: Scope{OwnerUserID: "user-1"}, Text: "needle", Sources: []Source{SourceWindow}}
+	_, err := Search(context.Background(), st, emb, q, 5)
+	c.Require().NoError(err, "Search")
+	c.Require().Len(emb.owners, 1, "Embed calls")
+	c.True(emb.selOK[0], "Embed context carries a selection")
+	c.Eq("user-1", emb.owners[0], "searching user's owner")
+	c.Eq("", emb.sels[0]["openrouter"], "empty key name requests the owner's default")
+
+	// An admin-wide scope has no conversation owner; the searching user's own
+	// memory owner is the user whose key pays.
+	st2 := &searchFakeStore{}
+	q2 := SearchQuery{Scope: Scope{All: true}, MemoryOwner: "admin-1", Text: "needle", Sources: []Source{SourceWindow}}
+	_, err = Search(context.Background(), st2, emb, q2, 5)
+	c.Require().NoError(err, "Search admin")
+	c.Eq("admin-1", emb.owners[1], "admin search bills the admin's own default key")
+}
+
+func TestSearchKeyFailureFallsBackToKeywordSearch(t *testing.T) {
+	c := assert.NewAborting(t)
+	st := &searchFakeStore{bm25: map[Source][]Hit{
+		SourceWindow: {{ID: "w:1", Source: SourceWindow, Rank: 1}},
+	}}
+	emb := &searchFakeEmbedder{
+		model: "em", provider: "openrouter",
+		err: &KeyUnavailableError{Provider: "openrouter", Name: "acme", Err: errors.New("revoked")},
+	}
+	q := SearchQuery{Scope: Scope{OwnerUserID: "user-1"}, Text: "needle", Sources: []Source{SourceWindow}}
+	hits, err := Search(context.Background(), st, emb, q, 5)
+	c.Require().NoError(err, "a key failure falls back to keyword search")
+	c.Require().Len(hits, 1, "keyword hits returned")
+	c.Eq("w:1", hits[0].ID, "hit id")
+	c.Empty(st.vecCalled, "no vector search without a query embedding")
+
+	// When keyword search fails too, the key error is not what surfaces.
+	st2 := &searchFakeStore{bm25Err: errors.New("bm25 down")}
+	_, err = Search(context.Background(), st2, emb, q, 5)
+	c.Require().Error(err, "Search error")
+	c.StrContains(err.Error(), "bm25 down", "keyword failure surfaces")
+	c.NotStrContains(err.Error(), "key", "the embedding key failure does not replace the keyword failure")
 }

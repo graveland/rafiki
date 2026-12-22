@@ -45,10 +45,13 @@ type ConversationMeta struct {
 	Name        string
 	Repo        string // basename(repo_root), "" if none
 	Kind        string // driven_by-derived label: "fundi" when origin_entrypoint="agent", "claude" otherwise
-	CreatedAt   time.Time
-	LastAt      time.Time
-	MaxOrdinal  int
-	Stopped     bool
+	// KeyName is the conversation's named provider key for the provider the
+	// caller asked about. "" means the owner's default key, then central.
+	KeyName    string
+	CreatedAt  time.Time
+	LastAt     time.Time
+	MaxOrdinal int
+	Stopped    bool
 }
 
 // Window is one indexed slice of a conversation: at most WindowTargetChars of
@@ -211,11 +214,16 @@ type Memory struct {
 	Unchanged               bool // Write result: only verification changed.
 }
 
-// EmbedItem is one row awaiting an embedding vector.
+// EmbedItem is one row awaiting an embedding vector. OwnerUserID is the row's
+// owner ("" for unattributed rows) and KeyName is the conversation's named key
+// ("" means the owner's default key, then central; memories have no
+// conversation, so their KeyName is always "").
 type EmbedItem struct {
-	Source Source
-	ID     string
-	Text   string // header + text, ready to embed
+	Source      Source
+	ID          string
+	Text        string // header + text, ready to embed
+	OwnerUserID string
+	KeyName     string
 }
 
 // ExtractCursor is one indexer candidate: the conversation plus its current
@@ -225,10 +233,13 @@ type ExtractCursor struct {
 	Tail         *Window // nil when the conversation has no windows yet
 }
 
-// EligibleOpts selects summary candidates.
+// EligibleOpts selects summary candidates. Provider is the summary model's
+// provider name; empty means no provider is involved and the pending query
+// applies no key or background-spend filter.
 type EligibleOpts struct {
 	PromptVersion int
 	Model         string
+	Provider      string
 	Limit         int
 }
 
@@ -289,9 +300,16 @@ type Store interface {
 	// `through` have been read (negative: none).
 	WriteWindows(ctx context.Context, conversationID string, ws []Window, through int) error
 	MarkDerivedSkip(ctx context.Context, conversationID string) (bool, error)
-	PendingEmbeds(ctx context.Context, model string, limit int) ([]EmbedItem, error)
+	// PendingEmbeds takes the provider whose user keys apply through its
+	// optional last argument ("" or absent when the embedding endpoint uses
+	// only its own key), and excludes owners who turned background work off
+	// and keys blocked for that owner and provider.
+	PendingEmbeds(ctx context.Context, model string, limit int, provider ...string) ([]EmbedItem, error)
 	SetEmbeddings(ctx context.Context, model string, items []EmbedItem, vecs [][]float32) error
 	EnsureVectorIndexes(ctx context.Context, model string, dims int) error
+	// BlockProviderKey marks owner's key unusable for background work until
+	// until. Ownerless rows use central and have no block row.
+	BlockProviderKey(ctx context.Context, owner, provider, name, reason string, until time.Time) error
 
 	// summaries
 	EligibleForSummary(ctx context.Context, excluded []string, o EligibleOpts) ([]ConversationMeta, error)
@@ -330,6 +348,58 @@ type Completer interface {
 	// ContextWindow returns the model's context length in tokens; ok=false if unknown.
 	ContextWindow() (tokens int, ok bool)
 	Complete(ctx context.Context, ownerUserID, system, user string, maxTokens int) (Completion, error)
+}
+
+// KeyUnavailableError reports that background work could not use the provider
+// key it needed, so nothing was sent. Provider and Name name the key (Name is
+// the effective key name, a stored name or "central"); no error carries a key
+// value.
+type KeyUnavailableError struct {
+	Provider string
+	Name     string
+	Err      error
+}
+
+func (e *KeyUnavailableError) Error() string {
+	switch {
+	case e.Provider != "" && e.Name != "":
+		return fmt.Sprintf("recall: provider key %q for %s is unavailable: %v", e.Name, e.Provider, e.Err)
+	case e.Provider != "":
+		return fmt.Sprintf("recall: provider key for %s is unavailable: %v", e.Provider, e.Err)
+	case e.Name != "":
+		return fmt.Sprintf("recall: provider key %q is unavailable: %v", e.Name, e.Err)
+	default:
+		return fmt.Sprintf("recall: provider key is unavailable: %v", e.Err)
+	}
+}
+
+func (e *KeyUnavailableError) Unwrap() error { return e.Err }
+
+// httpStatusError is implemented by an upstream refusal carrying its HTTP
+// status (pkg/msg.APIError, pkg/embed.HTTPError).
+type httpStatusError interface {
+	HTTPStatus() (int, []byte)
+}
+
+// IsKeyFailure reports whether err means a provider key is missing or refused:
+// a *KeyUnavailableError, or an upstream 401, 402 or 403 response.
+func IsKeyFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var keyErr *KeyUnavailableError
+	if errors.As(err, &keyErr) {
+		return true
+	}
+	var statusErr httpStatusError
+	if errors.As(err, &statusErr) {
+		status, _ := statusErr.HTTPStatus()
+		switch status {
+		case 401, 402, 403:
+			return true
+		}
+	}
+	return false
 }
 
 var (

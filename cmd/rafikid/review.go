@@ -4,18 +4,26 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
 	"sync"
+	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/agentcli"
 	"go.graveland.dev/rafiki/pkg/agentcli/local"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
+	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/routing"
 )
 
@@ -34,6 +42,10 @@ type reviewQueue struct {
 	// llmErrors counts the review worker's failed upstream calls; nil counts
 	// nothing. Set before the worker's first call builds the client.
 	llmErrors llm.ErrorObserver
+	// keys resolves the background selection's provider keys for this worker's
+	// LLM client; nil (a queue built apart from the daemon) falls back to the
+	// provider's environment key.
+	keys *providerKeys
 
 	jobs     chan reviewJob
 	mu       sync.Mutex
@@ -73,6 +85,21 @@ type reviewJob struct {
 	budgetUSD      float64
 	minTurns       int32
 	force          bool
+}
+
+// setKeys attaches the daemon's provider-key resolver. It takes q.mu because
+// the worker may already be running while an early job looks one up.
+func (q *reviewQueue) setKeys(keys *providerKeys) {
+	q.mu.Lock()
+	q.keys = keys
+	q.mu.Unlock()
+}
+
+// currentKeys reads the attached resolver safely.
+func (q *reviewQueue) currentKeys() *providerKeys {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.keys
 }
 
 func newReviewQueue(pool *pgxpool.Pool, prov *providers.Set, catalog *routing.ModelCatalog, convs *conv.Store) *reviewQueue {
@@ -202,8 +229,14 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 	if stage != "rank" {
 		stage = "detect"
 	}
+	runCtx, owner, sel, err := q.backgroundAnalyzeContext(ctx, job.conversationID)
+	if err != nil {
+		slog.Warn("conversation review: background selection failed; skipping job",
+			"conversation", job.conversationID, "error", err)
+		return
+	}
 	backend := local.New(q.localOptions(client))
-	events, err := backend.Analyze(ctx, agentcli.AnalyzeRequest{
+	events, err := backend.Analyze(runCtx, agentcli.AnalyzeRequest{
 		ConversationIDs: []string{job.conversationID},
 		Profile:         profile,
 		StopAfter:       stage,
@@ -220,12 +253,137 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 	// the analysis row backing it is already marked status='failed' by
 	// Backend.Analyze's own write path, and a review job can never fail the
 	// close that asked for it (design §4).
+	modelProvider := ""
+	if q.prov != nil && profile.DetectorModel != "" {
+		if p, _, serr := q.prov.Split(profile.DetectorModel); serr == nil {
+			modelProvider = p.Name
+		}
+	}
 	for ev := range events {
 		if ev.Kind == agentcli.EventError && ev.Err != nil {
+			q.blockKeyFailure(runCtx, owner, sel, ev.Err, modelProvider)
 			slog.Warn("conversation review: analyze run failed (analysis row marked failed)",
 				"conversation", job.conversationID, "error", ev.Err)
 		}
 	}
+}
+
+// backgroundAnalyzeContext reads the conversation's owner and provider-key
+// selection and attaches the resolved background selection to ctx: every
+// provider that takes a key gets the conversation's named key for it, else the
+// owner's default, else central. A nil pool (no database to read) leaves ctx
+// unchanged.
+func (q *reviewQueue) backgroundAnalyzeContext(ctx context.Context, conversationID string) (context.Context, string, providerkeys.Selection, error) {
+	if q.pool == nil {
+		return ctx, "", nil, nil
+	}
+	var (
+		owner string
+		raw   []byte
+	)
+	err := q.pool.QueryRow(ctx,
+		`SELECT coalesce(owner_user_id::text, ''), provider_keys
+		   FROM conversations.conversation WHERE id = $1::uuid`, conversationID).Scan(&owner, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ctx, "", nil, nil
+	}
+	if err != nil {
+		return ctx, "", nil, err
+	}
+	var named map[string]string
+	if raw != nil {
+		if err := json.Unmarshal(raw, &named); err != nil {
+			return ctx, "", nil, err
+		}
+	}
+	sel, err := backgroundSelectionFor(ctx, q.currentKeys(), q.prov, owner, named)
+	if err != nil {
+		return ctx, "", nil, err
+	}
+	return providerkeys.WithSelection(ctx, owner, sel), owner, sel, nil
+}
+
+// blockKeyFailure records a blocked key when a review call failed because its
+// key was missing or refused. It never changes the job's outcome.
+func (q *reviewQueue) blockKeyFailure(ctx context.Context, owner string, sel providerkeys.Selection, cause error, hintProvider string) {
+	keys := q.currentKeys()
+	if keys == nil || owner == "" || !reviewIsKeyFailure(cause) {
+		return
+	}
+	provider, name, ok := reviewKeyRef(cause, sel, hintProvider)
+	if !ok || provider == "" {
+		return
+	}
+	if name == "" {
+		name = sel[provider]
+	}
+	if name == "" {
+		name = providerkeys.Central
+	}
+	if err := keys.blockBackgroundKey(ctx, owner, provider, name, reviewKeyFailureReason(cause), time.Now().Add(time.Hour)); err != nil {
+		slog.Warn("conversation review: recording key block failed",
+			"provider", provider, "key", name, "error", err)
+	}
+}
+
+// reviewKeyFailureReason renders a value-free reason for a review key block.
+func reviewKeyFailureReason(err error) string {
+	if err == nil {
+		return "key unavailable"
+	}
+	var keyErr *llm.KeyUnavailableError
+	if errors.As(err, &keyErr) {
+		return keyErr.Error()
+	}
+	var apiErr *msg.APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Sprintf("upstream refused with HTTP %d", apiErr.Status)
+	}
+	return "key unavailable"
+}
+
+// reviewIsKeyFailure reports a key failure as the review worker sees it: the
+// llm client's *llm.KeyUnavailableError or the shared recall classification
+// (upstream 401, 402, 403).
+func reviewIsKeyFailure(err error) bool {
+	if recall.IsKeyFailure(err) {
+		return true
+	}
+	var keyErr *llm.KeyUnavailableError
+	return errors.As(err, &keyErr)
+}
+
+// reviewKeyRef names the provider and key a review key failure points at,
+// using the resolved selection when the error itself does not name the key.
+func reviewKeyRef(err error, sel providerkeys.Selection, hintProvider string) (provider, name string, ok bool) {
+	if !reviewIsKeyFailure(err) {
+		return "", "", false
+	}
+	var keyErr *llm.KeyUnavailableError
+	if errors.As(err, &keyErr) {
+		provider = keyErr.Provider
+	}
+	var missing *providerkeys.MissingError
+	if errors.As(err, &missing) {
+		if provider == "" {
+			provider = missing.Provider
+		}
+		if missing.Name != "" {
+			name = missing.Name
+		}
+	}
+	if provider == "" && len(sel) == 1 {
+		for p, n := range sel {
+			provider, name = p, n
+		}
+	}
+	if provider == "" && hintProvider != "" {
+		provider = hintProvider
+	}
+	if name == "" && provider != "" {
+		name = sel[provider]
+	}
+	return provider, name, true
 }
 
 // turnCount reads one conversation's turn count — the single-row query the
@@ -262,6 +420,20 @@ func (q *reviewQueue) client() (*llm.Client, error) {
 		if q.llmErrors != nil {
 			opts = append(opts, llm.WithErrorObserver(q.llmErrors))
 		}
+		// The closure reads the resolver at request time, so a worker started
+		// before the resolver was attached still uses it on its first call.
+		opts = append(opts, llm.WithKeySource(func(ctx context.Context, provider string) (llm.Credential, error) {
+			keys := q.currentKeys()
+			if keys == nil {
+				if q.prov != nil {
+					if p, ok := q.prov.Get(provider); ok {
+						return llm.Credential{Value: p.APIKey(), ID: "central"}, nil
+					}
+				}
+				return llm.Credential{ID: "central"}, nil
+			}
+			return keys.SourceFromContext()(ctx, provider)
+		}))
 		q.llmClient, q.llmErr = llm.NewClient(opts...)
 	})
 	return q.llmClient, q.llmErr

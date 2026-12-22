@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/providerkeys"
+
 	"github.com/multigres/testkit/assert"
 )
 
@@ -29,8 +31,12 @@ type summarizerFakeCompleter struct {
 	windowOK bool
 	texts    []string // response per call; the last one repeats
 	failAt   int      // call index that errors; -1 = none
+	failErr  error    // returned in place of a completion when set
 
-	calls []summarizerCompleteCall
+	calls     []summarizerCompleteCall
+	ctxOwners []string
+	ctxSels   []map[string]string
+	ctxSelOK  []bool
 }
 
 // summarizerCompleter builds a completer that never fails.
@@ -42,9 +48,16 @@ func (f *summarizerFakeCompleter) Model() string { return f.model }
 
 func (f *summarizerFakeCompleter) ContextWindow() (int, bool) { return f.window, f.windowOK }
 
-func (f *summarizerFakeCompleter) Complete(_ context.Context, owner, system, user string, maxTokens int) (Completion, error) {
+func (f *summarizerFakeCompleter) Complete(ctx context.Context, owner, system, user string, maxTokens int) (Completion, error) {
 	i := len(f.calls)
 	f.calls = append(f.calls, summarizerCompleteCall{owner: owner, system: system, user: user, maxTokens: maxTokens})
+	ctxOwner, sel, ok := providerkeys.SelectionFrom(ctx)
+	f.ctxOwners = append(f.ctxOwners, ctxOwner)
+	f.ctxSels = append(f.ctxSels, map[string]string(sel))
+	f.ctxSelOK = append(f.ctxSelOK, ok)
+	if f.failErr != nil {
+		return Completion{}, f.failErr
+	}
 	if f.failAt == i {
 		return Completion{}, errors.New("completer exploded")
 	}
@@ -90,6 +103,20 @@ type summarizerFakeStore struct {
 	markErrConv string
 	skipConv    string
 	marks       []string
+
+	lastEligibleOpts EligibleOpts
+	blocks           []summarizerBlockCall
+	blockErr         error
+}
+
+type summarizerBlockCall struct {
+	owner, provider, name, reason string
+	until                         time.Time
+}
+
+func (f *summarizerFakeStore) BlockProviderKey(_ context.Context, owner, provider, name, reason string, until time.Time) error {
+	f.blocks = append(f.blocks, summarizerBlockCall{owner: owner, provider: provider, name: name, reason: reason, until: until})
+	return f.blockErr
 }
 
 func (f *summarizerFakeStore) GetState(_ context.Context, key string) (string, bool, error) {
@@ -114,7 +141,8 @@ func (f *summarizerFakeStore) AddState(_ context.Context, key string, delta floa
 	return nil
 }
 
-func (f *summarizerFakeStore) EligibleForSummary(_ context.Context, _ []string, _ EligibleOpts) ([]ConversationMeta, error) {
+func (f *summarizerFakeStore) EligibleForSummary(_ context.Context, _ []string, o EligibleOpts) ([]ConversationMeta, error) {
+	f.lastEligibleOpts = o
 	return f.eligible, nil
 }
 
@@ -274,7 +302,7 @@ func (f *summarizerFakeStore) MarkDerivedSkip(_ context.Context, conversationID 
 	return conversationID == f.skipConv, nil
 }
 
-func (f *summarizerFakeStore) PendingEmbeds(context.Context, string, int) ([]EmbedItem, error) {
+func (f *summarizerFakeStore) PendingEmbeds(context.Context, string, int, ...string) ([]EmbedItem, error) {
 	f.unused("PendingEmbeds")
 	return nil, nil
 }
@@ -752,4 +780,98 @@ func TestSummarizerFailsClosedWhenMarkErrors(t *testing.T) {
 	for _, up := range store.upserts {
 		c.Eq("c2", up.ConversationID, "the errored conversation must not be summarised: %+v", up)
 	}
+}
+
+func TestSummarizerPassCarriesConversationKeySelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := summarizerStore()
+	conv := summarizerConv("c1")
+	conv.OwnerUserID = "owner-1"
+	conv.KeyName = "acme"
+	store.eligible = []ConversationMeta{conv}
+	store.msgs = map[string][]Message{"c1": {
+		summarizerMsg("c1", 0, "user", "hello"),
+	}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	c.Require().NoError(summarizerWith(SummarizerOptions{Store: store, Completer: comp}).Pass(context.Background()), "Pass")
+	c.Eq("openrouter/sum-model", store.lastEligibleOpts.Model, "EligibleForSummary model")
+	c.Eq("openrouter", store.lastEligibleOpts.Provider, "EligibleForSummary provider")
+	c.Require().Len(comp.calls, 1, "Complete calls")
+	c.True(comp.ctxSelOK[0], "completer context carries a selection")
+	c.Eq("owner-1", comp.ctxOwners[0], "selection owner")
+	c.Eq("acme", comp.ctxSels[0]["openrouter"], "selection key name for the summary provider")
+}
+
+func TestSummarizerKeyFailureBlocksKeyAndIsNotAFailure(t *testing.T) {
+	c := assert.NewAborting(t)
+	now := utcDate(2026, 3, 4)
+	store := summarizerStore()
+	conv := summarizerConv("c1")
+	conv.OwnerUserID = "owner-1"
+	conv.KeyName = "acme"
+	store.eligible = []ConversationMeta{conv}
+	store.msgs = map[string][]Message{"c1": {
+		summarizerMsg("c1", 0, "user", "hello"),
+	}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	comp.failErr = &KeyUnavailableError{Provider: "openrouter", Name: "acme", Err: errors.New("revoked")}
+	s := summarizerWith(SummarizerOptions{Store: store, Completer: comp, Now: func() time.Time { return now }})
+	c.Require().NoError(s.Pass(context.Background()), "Pass")
+	c.Empty(store.failures, "a key failure must not count as a summary failure")
+	c.Require().Len(store.blocks, 1, "one key block recorded")
+	b := store.blocks[0]
+	c.Eq("owner-1", b.owner, "blocked owner")
+	c.Eq("openrouter", b.provider, "blocked provider")
+	c.Eq("acme", b.name, "blocked key name")
+	c.Eq(now.Add(time.Hour).UTC(), b.until.UTC(), "blocked for one hour")
+}
+
+func TestSummarizerKeyFailureWithoutErrorNameUsesConversationKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := summarizerStore()
+	conv := summarizerConv("c1")
+	conv.OwnerUserID = "owner-1"
+	conv.KeyName = "acme"
+	store.eligible = []ConversationMeta{conv}
+	store.msgs = map[string][]Message{"c1": {summarizerMsg("c1", 0, "user", "hello")}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	comp.failErr = &KeyUnavailableError{Provider: "openrouter", Err: errors.New("revoked")}
+	c.Require().NoError(summarizerWith(SummarizerOptions{Store: store, Completer: comp}).Pass(context.Background()), "Pass")
+	c.Require().Len(store.blocks, 1, "blocked key")
+	c.Eq("acme", store.blocks[0].name, "conversation's key name fills a nameless failure")
+}
+
+func TestSummarizerSkipsQuietlyForErrSummarySkipped(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := summarizerStore()
+	store.eligible = []ConversationMeta{summarizerConv("c1")}
+	store.msgs = map[string][]Message{"c1": {summarizerMsg("c1", 0, "user", "hello")}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	comp.failErr = ErrSummarySkipped
+	c.Require().NoError(summarizerWith(SummarizerOptions{Store: store, Completer: comp}).Pass(context.Background()), "Pass")
+	c.Empty(store.failures, "a skipped summary is not a failure")
+	c.Empty(store.blocks, "a skipped summary records no key block")
+}
+
+func TestSummarizerUpstream401BlocksTheConversationKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	now := utcDate(2026, 3, 4)
+	store := summarizerStore()
+	conv := summarizerConv("c1")
+	conv.OwnerUserID = "owner-1"
+	conv.KeyName = "acme"
+	store.eligible = []ConversationMeta{conv}
+	store.msgs = map[string][]Message{"c1": {
+		summarizerMsg("c1", 0, "user", "hello"),
+	}}
+	comp := summarizerCompleter("openrouter/sum-model", "TITLE: t\n\nbody")
+	comp.failErr = stubHTTPStatusError{status: 401}
+	s := summarizerWith(SummarizerOptions{Store: store, Completer: comp, Now: func() time.Time { return now }})
+	c.Require().NoError(s.Pass(context.Background()), "Pass")
+	c.Empty(store.failures, "an upstream 401 must not count as a summary failure")
+	c.Require().Len(store.blocks, 1, "one key block recorded")
+	c.Eq("owner-1", store.blocks[0].owner, "blocked owner")
+	c.Eq("openrouter", store.blocks[0].provider, "blocked provider")
+	c.Eq("acme", store.blocks[0].name, "the conversation's key is blocked")
+	c.Eq(now.Add(time.Hour).UTC(), store.blocks[0].until.UTC(), "blocked for one hour")
 }

@@ -459,7 +459,7 @@ func (s *Store) Conversation(ctx context.Context, scope recall.Scope, conversati
 			c.created_at, c.updated_at,
 			(SELECT max(m.ordinal) FROM conversations.conversation_message m WHERE m.conversation_id = c.id),
 			` + lastActivitySQL + `,
-			coalesce(` + stoppedSQL + `, false)
+			coalesce(` + stoppedSQL + `, false), ''::text
 		FROM conversations.conversation c
 		WHERE c.id = ` + b.arg(uid) + `::uuid AND ` + scopeFilter(&b, scope, "c", "owner_user_id"))
 	c, err := scanConversationMeta(s.pool.QueryRow(ctx, b.String(), b.args...))
@@ -575,7 +575,7 @@ func scanConversationMeta(row pgxRow) (recall.ConversationMeta, error) {
 	var lastAt sql.NullTime
 	var updatedAt time.Time // selected for ordering, not part of the meta
 	if err := row.Scan(&c.ID, &c.OwnerUserID, &c.Name, &repo, &entrypoint, &c.CreatedAt, &updatedAt,
-		&maxOrdinal, &lastAt, &c.Stopped); err != nil {
+		&maxOrdinal, &lastAt, &c.Stopped, &c.KeyName); err != nil {
 		return recall.ConversationMeta{}, err
 	}
 	c.Repo = repo

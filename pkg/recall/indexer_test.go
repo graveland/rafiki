@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/providerkeys"
+
 	"github.com/multigres/testkit/assert"
 )
 
@@ -45,17 +47,30 @@ type indexerFakeStore struct {
 	forSeen  chan struct{}
 	fullSeen chan struct{}
 
-	pending       []EmbedItem
-	pendingErr    error
-	pendingCalls  int
-	pendingModels []string
-	pendingLimits []int
+	pending          []EmbedItem
+	pendingErr       error
+	pendingCalls     int
+	pendingModels    []string
+	pendingProviders []string
+	pendingLimits    []int
+	blocked          []indexerBlockCall
 
 	setEmbedCalls  int
 	setEmbedModels []string
 	setEmbedItems  [][]EmbedItem
 	setEmbedVecs   [][][]float32
 	setEmbedErr    error
+	blockErr       error
+}
+
+type indexerBlockCall struct {
+	owner, provider, name, reason string
+	until                         time.Time
+}
+
+func (f *indexerFakeStore) BlockProviderKey(_ context.Context, owner, provider, name, reason string, until time.Time) error {
+	f.blocked = append(f.blocked, indexerBlockCall{owner: owner, provider: provider, name: name, reason: reason, until: until})
+	return f.blockErr
 }
 
 type indexerWriteCall struct {
@@ -110,17 +125,40 @@ func (f *indexerFakeStore) ExtractCursorsFor(ctx context.Context, excluded []str
 	return out, f.cursorsErr
 }
 
-func (f *indexerFakeStore) PendingEmbeds(ctx context.Context, model string, limit int) ([]EmbedItem, error) {
+func (f *indexerFakeStore) PendingEmbeds(ctx context.Context, model string, limit int, providers ...string) ([]EmbedItem, error) {
+	provider := ""
+	if len(providers) > 0 {
+		provider = providers[0]
+	}
 	f.pendingCalls++
 	f.pendingModels = append(f.pendingModels, model)
+	f.pendingProviders = append(f.pendingProviders, provider)
 	f.pendingLimits = append(f.pendingLimits, limit)
 	if f.pendingErr != nil {
 		return nil, f.pendingErr
 	}
-	if len(f.pending) > limit {
-		return f.pending[:limit], nil
+	visible := make([]EmbedItem, 0, len(f.pending))
+	for _, it := range f.pending {
+		blocked := false
+		if provider != "" {
+			for _, b := range f.blocked {
+				if b.owner != it.OwnerUserID || b.provider != provider {
+					continue
+				}
+				if b.name == it.KeyName || (it.KeyName == "" && b.name == "central") {
+					blocked = true
+					break
+				}
+			}
+		}
+		if !blocked {
+			visible = append(visible, it)
+		}
 	}
-	return f.pending, nil
+	if len(visible) > limit {
+		return visible[:limit], nil
+	}
+	return visible, nil
 }
 
 func (f *indexerFakeStore) SetEmbeddings(ctx context.Context, model string, items []EmbedItem, vecs [][]float32) error {
@@ -131,7 +169,17 @@ func (f *indexerFakeStore) SetEmbeddings(ctx context.Context, model string, item
 	if f.setEmbedErr != nil {
 		return f.setEmbedErr
 	}
-	f.pending = f.pending[len(items):]
+	drop := make(map[string]bool, len(items))
+	for _, it := range items {
+		drop[string(it.Source)+":"+it.ID] = true
+	}
+	kept := f.pending[:0]
+	for _, it := range f.pending {
+		if !drop[string(it.Source)+":"+it.ID] {
+			kept = append(kept, it)
+		}
+	}
+	f.pending = kept
 	return nil
 }
 
@@ -598,4 +646,143 @@ func TestIndexerStampsHowFarItReadEvenWhenNothingExtracts(t *testing.T) {
 	c.Require().Eq(2, len(store.writes), "both conversations were written")
 	c.Eq(2, store.writes[0].through, "read through the trailing tool-result messages")
 	c.Eq(-1, store.writes[1].through, "nothing read stamps nothing")
+}
+
+// groupingEmbedder records each Embed call's context selection, so a test can
+// see which owner and key group one request carried.
+type groupingEmbedder struct {
+	Embedder
+	model     string
+	provider  string
+	failOwner map[string]error
+	calls     []groupingEmbedCall
+}
+
+type groupingEmbedCall struct {
+	owner  string
+	sel    providerkeys.Selection
+	selOK  bool
+	inputs []string
+}
+
+func (g *groupingEmbedder) Model() string    { return g.model }
+func (g *groupingEmbedder) Provider() string { return g.provider }
+
+func (g *groupingEmbedder) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
+	owner, sel, ok := providerkeys.SelectionFrom(ctx)
+	g.calls = append(g.calls, groupingEmbedCall{owner: owner, sel: sel, selOK: ok, inputs: append([]string(nil), inputs...)})
+	if err := g.failOwner[owner]; err != nil {
+		return nil, err
+	}
+	out := make([][]float32, len(inputs))
+	for i := range out {
+		out[i] = []float32{0.5}
+	}
+	return out, nil
+}
+
+func TestIndexerEmbedGroupsByOwnerAndKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+		{Source: SourceWindow, ID: "b1", Text: "b1", OwnerUserID: "ownerB", KeyName: ""},
+		{Source: SourceWindow, ID: "a2", Text: "a2", OwnerUserID: "ownerA", KeyName: "acme"},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter"}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "Tick")
+	c.Require().NotEmpty(store.pendingProviders, "PendingEmbeds called")
+	c.Eq("openrouter", store.pendingProviders[0], "PendingEmbeds provider")
+	c.Require().Len(emb.calls, 2, "one request per (owner, key) group")
+	// ownerA first: two texts, selection names acme for openrouter.
+	c.Eq("ownerA", emb.calls[0].owner, "first group owner")
+	c.True(emb.calls[0].selOK, "first group carries a selection")
+	c.Eq("acme", emb.calls[0].sel["openrouter"], "first group key name")
+	c.EqDeep([]string{"a1", "a2"}, emb.calls[0].inputs, "first group inputs")
+	// ownerB second: empty key name means the owner's default, then central.
+	c.Eq("ownerB", emb.calls[1].owner, "second group owner")
+	c.Eq("", emb.calls[1].sel["openrouter"], "second group key name")
+	c.EqDeep([]string{"b1"}, emb.calls[1].inputs, "second group inputs")
+}
+
+func TestIndexerEmbedKeyFailureBlocksAndContinues(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+		{Source: SourceWindow, ID: "b1", Text: "b1", OwnerUserID: "ownerB", KeyName: ""},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": &KeyUnavailableError{Provider: "openrouter", Name: "acme", Err: errors.New("revoked")},
+	}}
+	before := time.Now()
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "a key failure must not fail the pass")
+	c.Require().Len(store.blocked, 1, "one blocked key")
+	b := store.blocked[0]
+	c.Eq("ownerA", b.owner, "blocked owner")
+	c.Eq("openrouter", b.provider, "blocked provider")
+	c.Eq("acme", b.name, "blocked key name")
+	c.True(!b.until.Before(before.Add(time.Hour)) && !b.until.After(time.Now().Add(time.Hour+time.Minute)),
+		"blocked until about one hour from now, got %v", b.until)
+	c.Require().Eq(1, store.setEmbedCalls, "the healthy owner's group was still stored")
+	c.Require().Len(store.setEmbedItems[0], 1, "stored item count")
+	c.Eq("b1", store.setEmbedItems[0][0].ID, "stored item")
+	c.Len(emb.calls, 2, "both groups were attempted")
+}
+
+func TestIndexerEmbedKeyFailureWithoutANameBlocksCentral(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: ""},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": &KeyUnavailableError{Provider: "openrouter", Err: errors.New("no key")},
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "Tick")
+	c.Require().Len(store.blocked, 1, "blocked key")
+	c.Eq("central", store.blocked[0].name, "no name and no group key name falls back to central")
+}
+
+func TestIndexerEmbedKeyFailureLogsNoWarning(t *testing.T) {
+	c := assert.NewAborting(t)
+	var buf strings.Builder
+	logger := slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": &KeyUnavailableError{Provider: "openrouter", Name: "acme", Err: errors.New("revoked")},
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: logger})
+	c.Require().NoError(ix.Tick(context.Background()), "Tick")
+	c.Eq("", buf.String(), "a blocked key must not log a warning or error per tick")
+}
+
+func TestIndexerEmbedProviderIsPassedToPending(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter"}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "Tick")
+	c.Require().NotEmpty(store.pendingProviders, "PendingEmbeds called")
+	c.Eq("openrouter", store.pendingProviders[0], "PendingEmbeds provider")
+}
+
+func TestIndexerEmbedUpstream401BlocksTheGroupKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": stubHTTPStatusError{status: 402},
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "a key refusal must not fail the pass")
+	c.Require().Len(store.blocked, 1, "one blocked key")
+	b := store.blocked[0]
+	c.Eq("ownerA", b.owner, "blocked owner")
+	c.Eq("openrouter", b.provider, "blocked provider")
+	c.Eq("acme", b.name, "the group's key name is blocked")
+	c.Eq("upstream refused with HTTP 402", b.reason, "value-free reason")
 }

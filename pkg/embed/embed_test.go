@@ -15,7 +15,9 @@ import (
 	"testing"
 
 	"go.graveland.dev/rafiki/pkg/embed"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
+	"go.graveland.dev/rafiki/pkg/recall"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -211,4 +213,118 @@ func TestEmbedRefusalIsATypedErrorCarryingStatusAndBody(t *testing.T) {
 	c.StrContains(string(he.Body), "insufficient_quota", "body")
 	c.StrContains(err.Error(), "429 Too Many Requests", "the message still names the status line")
 	c.StrContains(err.Error(), "insufficient_quota", "and the body the operator needs")
+}
+
+func TestEmbedResolvesProviderKeyFromSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	var gotAuth string
+	var gotProvider, gotOwner, gotName string
+	srv := startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	})
+	src := embed.KeySource(func(_ context.Context, provider, owner, name string) (embed.ResolvedKey, error) {
+		gotProvider, gotOwner, gotName = provider, owner, name
+		return embed.ResolvedKey{Value: "user-key", Name: "acme"}, nil
+	})
+	cl := embed.New(providers.EmbeddingsConfig{URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter"}, nil, src)
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"openrouter": "acme"})
+	_, err := cl.Embed(ctx, []string{"x"})
+	c.Require().NoError(err, "Embed")
+	c.Eq("Bearer user-key", gotAuth, "Authorization")
+	c.Eq("openrouter", gotProvider, "provider passed to source")
+	c.Eq("owner-1", gotOwner, "owner passed to source")
+	c.Eq("acme", gotName, "key name passed to source")
+}
+
+func TestEmbedWithoutProviderNeverSendsUserKey(t *testing.T) {
+	t.Setenv("EMBED_TEST_ENV_KEY", "env-key")
+	c := assert.NewAborting(t)
+	var gotAuth string
+	srv := startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	})
+	called := false
+	src := embed.KeySource(func(context.Context, string, string, string) (embed.ResolvedKey, error) {
+		called = true
+		return embed.ResolvedKey{Value: "user-key", Name: "acme"}, nil
+	})
+	cl := embed.New(providers.EmbeddingsConfig{
+		URL: srv.URL, APIKeyEnv: "EMBED_TEST_ENV_KEY", Model: "m", Dimensions: 1,
+	}, nil, src)
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"openrouter": "acme"})
+	_, err := cl.Embed(ctx, []string{"x"})
+	c.Require().NoError(err, "Embed")
+	c.Eq("Bearer env-key", gotAuth, "only api_key_env is used when provider is unset")
+	c.False(called, "the key source must not be consulted without a provider")
+}
+
+func TestEmbedKeySourceFailureIsKeyUnavailable(t *testing.T) {
+	c := assert.NewAborting(t)
+	hits := 0
+	srv := startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	})
+	src := embed.KeySource(func(context.Context, string, string, string) (embed.ResolvedKey, error) {
+		return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: "openrouter", Name: "acme", Err: errors.New("revoked")}
+	})
+	cl := embed.New(providers.EmbeddingsConfig{URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter"}, nil, src)
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"openrouter": "acme"})
+	_, err := cl.Embed(ctx, []string{"x"})
+	c.Require().Error(err, "Embed error")
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
+	c.Eq("openrouter", keyErr.Provider, "provider")
+	c.Eq("acme", keyErr.Name, "key name")
+	c.Eq(0, hits, "no request may be sent without a key")
+
+	// An untyped source error is wrapped with the requested key name.
+	src2 := embed.KeySource(func(context.Context, string, string, string) (embed.ResolvedKey, error) {
+		return embed.ResolvedKey{}, errors.New("plain failure")
+	})
+	cl2 := embed.New(providers.EmbeddingsConfig{URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter"}, nil, src2)
+	_, err = cl2.Embed(ctx, []string{"x"})
+	var keyErr2 *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr2), "wrapped error")
+	c.Eq("acme", keyErr2.Name, "requested key name names the failure")
+}
+
+func TestEmbedProviderKeyNameMayBeEmptyForDefault(t *testing.T) {
+	c := assert.NewAborting(t)
+	var gotName string
+	srv := startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	})
+	src := embed.KeySource(func(_ context.Context, _, _, name string) (embed.ResolvedKey, error) {
+		gotName = name
+		return embed.ResolvedKey{Value: "default-key", Name: "default-key"}, nil
+	})
+	cl := embed.New(providers.EmbeddingsConfig{URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter"}, nil, src)
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"openrouter": ""})
+	_, err := cl.Embed(ctx, []string{"x"})
+	c.Require().NoError(err, "Embed")
+	c.Eq("", gotName, "empty key name resolves through the owner's default")
+}
+
+func TestEmbedUpstream401IsAKeyFailureNamingTheEffectiveKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	srv := startServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad key"}}`))
+	})
+	src := embed.KeySource(func(_ context.Context, _, _, name string) (embed.ResolvedKey, error) {
+		return embed.ResolvedKey{Value: "sk-user-123456", Name: "default-key"}, nil
+	})
+	cl := embed.New(providers.EmbeddingsConfig{URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter"}, nil, src)
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"openrouter": ""})
+	_, err := cl.Embed(ctx, []string{"x"})
+	c.Require().Error(err, "Embed error")
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "a 401 is a *recall.KeyUnavailableError, got %T", err)
+	c.Eq("openrouter", keyErr.Provider, "provider")
+	c.Eq("default-key", keyErr.Name, "effective key name")
+	var he *embed.HTTPError
+	c.True(errors.As(err, &he), "the upstream HTTPError stays in the chain")
 }

@@ -205,11 +205,16 @@ func (p Provider) APIKey() string {
 
 // EmbeddingsConfig is the [embeddings] table: a self-contained,
 // OpenAI-shaped /embeddings endpoint. Absent = BM25-only recall.
+//
+// Provider, when set, names a configured provider whose user keys background
+// embedding work uses. When empty the endpoint authenticates only from
+// APIKeyEnv, and no user key is ever sent to it.
 type EmbeddingsConfig struct {
 	URL        string `toml:"url"`
 	APIKeyEnv  string `toml:"api_key_env"`
 	Model      string `toml:"model"`
 	Dimensions int    `toml:"dimensions"`
+	Provider   string `toml:"provider"`
 }
 
 // APIKey resolves the embeddings credential from the environment, mirroring
@@ -453,6 +458,11 @@ func (s *Set) Validate() error {
 	if s.Embeddings != nil {
 		if err := s.Embeddings.validate(); err != nil {
 			return err
+		}
+		if s.Embeddings.Provider != "" {
+			if _, ok := s.Providers[s.Embeddings.Provider]; !ok {
+				return errors.New("providers: [embeddings] provider must name a configured provider")
+			}
 		}
 	}
 	if s.Summaries != nil {

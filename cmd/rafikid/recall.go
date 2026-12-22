@@ -5,20 +5,24 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/embed"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
@@ -35,6 +39,20 @@ import (
 type llmCompleter struct {
 	client *llm.Client
 	model  string
+	// providerName is the model's provider prefix; providerKind drives the
+	// ChatGPT-login summary path.
+	providerName     string
+	providerKind     providers.Kind
+	providerFallback []string
+	providers        *providers.Set
+	// Background key resolution and the ChatGPT per-owner sender path.
+	keys           *providerKeys
+	creds          providerSenderCreds
+	pool           *pgxpool.Pool
+	convs          *conv.Store
+	logger         *slog.Logger
+	mu             sync.Mutex
+	chatGPTClients map[string]*llm.Client
 	// catalogModel is the model id the shared catalog indexes — the provider-
 	// local half of model ("z-ai/glm-5.3-flash" for "openrouter/z-ai/glm-5.3-flash").
 	// The pricing fallback queries the catalog with it: the snapshot holds
@@ -55,15 +73,33 @@ type llmCompleter struct {
 
 var _ recall.Completer = (*llmCompleter)(nil)
 
+// recallDeps carries the daemon services background recall work needs: key
+// resolution, ChatGPT owner logins and the shared conversation store.
+type recallDeps struct {
+	keys   *providerKeys
+	creds  providerSenderCreds
+	pool   *pgxpool.Pool
+	convs  *conv.Store
+	logger *slog.Logger
+}
+
 // newLLMCompleter resolves the configured model against the provider set once,
 // at construction: model stays the configured string (the stable identity the
 // summarizer records and keys eligibility on), catalogModel is what the shared
 // catalog indexes, and catalogIDs is every id it may be indexed under.
-func newLLMCompleter(client *llm.Client, prov *providers.Set, model string, pricer insights.Pricer) *llmCompleter {
-	c := &llmCompleter{client: client, model: model, catalogModel: model, pricer: pricer}
+func newLLMCompleter(client *llm.Client, prov *providers.Set, model string, pricer insights.Pricer, deps ...recallDeps) *llmCompleter {
+	c := &llmCompleter{client: client, model: model, catalogModel: model, pricer: pricer, providers: prov}
+	c.providerName, _ = providers.SplitRaw(model)
+	if len(deps) > 0 {
+		d := deps[0]
+		c.keys, c.creds, c.pool, c.convs, c.logger = d.keys, d.creds, d.pool, d.convs, d.logger
+	}
 	if prov != nil {
-		if _, id, err := prov.Split(model); err == nil {
+		if p, id, err := prov.Split(model); err == nil {
 			c.catalogModel = id
+			c.providerName = p.Name
+			c.providerKind = p.Kind
+			c.providerFallback = p.Fallback
 		}
 		c.catalogIDs = prov.CatalogIDs(c.catalogModel)
 	}
@@ -77,8 +113,8 @@ func newLLMCompleter(client *llm.Client, prov *providers.Set, model string, pric
 // ids, so a [summaries] model on an openai-responses provider ("gpt-6.1-sol",
 // or the qualified "oa/gpt-6.1-sol") priced as 0 and the pass recorded a real
 // spend as free. A nil catalog still leaves the pricer nil (unpriced).
-func newSummaryCompleter(client *llm.Client, prov *providers.Set, model string) *llmCompleter {
-	return newLLMCompleter(client, prov, model, catalogPricer(client.Catalog(), prov))
+func newSummaryCompleter(client *llm.Client, prov *providers.Set, model string, deps ...recallDeps) *llmCompleter {
+	return newLLMCompleter(client, prov, model, catalogPricer(client.Catalog(), prov), deps...)
 }
 
 func (c *llmCompleter) Model() string { return c.model }
@@ -107,16 +143,35 @@ func (c *llmCompleter) ContextWindow() (int, bool) {
 func (c *llmCompleter) Complete(ctx context.Context, ownerUserID, system, user string, maxTokens int) (recall.Completion, error) {
 	// ownerUserID is a conversations.users id; "" is the analyze path's
 	// unattributed shape for the daemon's own LLM jobs.
-	conv, err := c.client.Conversation(ctx,
+	sendCtx, effective, err := c.backgroundContext(ctx)
+	if err != nil {
+		return recall.Completion{}, err
+	}
+	client := c.client
+	if c.providerKind == providers.KindOpenAIResponsesChatGPT {
+		owner := ownerUserID
+		if selOwner, _, ok := providerkeys.SelectionFrom(ctx); ok && selOwner != "" {
+			owner = selOwner
+		}
+		chatClient, skip, err := c.chatGPTClient(ctx, owner)
+		if err != nil {
+			return recall.Completion{}, err
+		}
+		if skip {
+			return recall.Completion{}, recall.ErrSummarySkipped
+		}
+		client = chatClient
+	}
+	conv, err := client.Conversation(sendCtx,
 		llm.NewConversation(ownerUserID, recall.SummaryEntrypoint),
 		llm.Model(c.model), llm.SystemText(system))
 	if err != nil {
-		return recall.Completion{}, fmt.Errorf("recall summaries: %w", err)
+		return recall.Completion{}, c.summaryError(sendCtx, err, effective)
 	}
-	resp, err := conv.Send(ctx, llm.UserText(user),
+	resp, err := conv.Send(sendCtx, llm.UserText(user),
 		llm.WithMaxTokens(int64(maxTokens)), llm.WithSource(recall.SummaryEntrypoint))
 	if err != nil {
-		return recall.Completion{}, fmt.Errorf("recall summaries: %w", err)
+		return recall.Completion{}, c.summaryError(sendCtx, err, effective)
 	}
 	var text strings.Builder
 	for _, blk := range resp.Content {
@@ -132,6 +187,158 @@ func (c *llmCompleter) Complete(ctx context.Context, ownerUserID, system, user s
 		OutputTokens: msg.Val(resp.Usage.Output),
 		CostUSD:      completionCost(c.pricer, model, c.catalogModel, resp.Usage),
 	}, nil
+}
+
+// backgroundContext attaches the background selection for the summary model's
+// provider (and its configured fallbacks) to ctx. A context without a
+// selection resolves to central only and is left as it is. An empty named key
+// means the owner's default key, then central.
+func (c *llmCompleter) backgroundContext(ctx context.Context) (context.Context, string, error) {
+	owner, sel, ok := providerkeys.SelectionFrom(ctx)
+	if !ok || sel == nil {
+		return ctx, providerkeys.Central, nil
+	}
+	primary := c.providerName
+	names := make([]string, 0, 1+len(c.providerFallback))
+	if primary != "" {
+		names = append(names, primary)
+	}
+	names = append(names, c.providerFallback...)
+	if len(names) == 0 {
+		return ctx, providerkeys.Central, nil
+	}
+	out := providerkeys.Selection{}
+	effective := providerkeys.Central
+	for _, provider := range names {
+		raw := ""
+		if provider == primary && sel != nil {
+			raw = sel[primary]
+		}
+		name, err := c.keys.backgroundKeyName(ctx, owner, provider, raw)
+		if err != nil {
+			return ctx, backgroundKeyFallbackName(raw), &recall.KeyUnavailableError{
+				Provider: provider, Name: backgroundKeyFallbackName(raw), Err: err,
+			}
+		}
+		out[provider] = name
+		if provider == primary {
+			effective = name
+		}
+	}
+	return providerkeys.WithSelection(ctx, owner, out), effective, nil
+}
+
+// summaryError translates a completion failure: a key failure becomes a
+// *recall.KeyUnavailableError naming the key, never a summary failure.
+func (c *llmCompleter) summaryError(ctx context.Context, err error, effective string) error {
+	if err == nil {
+		return nil
+	}
+	var keyErr *llm.KeyUnavailableError
+	if errors.As(err, &keyErr) {
+		name := ""
+		if keyErr.Provider == c.providerName {
+			name = effective
+		} else if _, sel, ok := providerkeys.SelectionFrom(ctx); ok && sel != nil {
+			name = sel[keyErr.Provider]
+		}
+		if name == "" {
+			var missing *providerkeys.MissingError
+			if errors.As(err, &missing) && missing.Name != "" {
+				name = missing.Name
+			}
+		}
+		return &recall.KeyUnavailableError{Provider: keyErr.Provider, Name: name, Err: err}
+	}
+	if recall.IsKeyFailure(err) {
+		return &recall.KeyUnavailableError{Provider: c.providerName, Name: effective, Err: err}
+	}
+	return fmt.Errorf("recall summaries: %w", err)
+}
+
+// ownerCredentialChecker reports whether an owner has a usable stored login
+// for a provider. *providerCreds implements it.
+type ownerCredentialChecker interface {
+	HasCredential(ctx context.Context, owner, provider string) (bool, error)
+}
+
+// chatGPTClient builds (once per owner) a client carrying that owner's
+// ChatGPT-login sender for the summary provider. skip is true when the owner
+// has no usable login, so the summary pass skips the conversation silently.
+func (c *llmCompleter) chatGPTClient(ctx context.Context, owner string) (*llm.Client, bool, error) {
+	if c.providers == nil || c.creds == nil {
+		return nil, true, nil
+	}
+	p, ok := c.providers.Get(c.providerName)
+	if !ok || p.Kind != providers.KindOpenAIResponsesChatGPT {
+		return nil, true, nil
+	}
+	if checker, ok := c.creds.(ownerCredentialChecker); ok {
+		has, err := checker.HasCredential(ctx, owner, p.Name)
+		if err != nil {
+			if c.logger != nil {
+				c.logger.Warn("recall summaries: could not check the owner's ChatGPT login; skipping",
+					"provider", p.Name, "error", err)
+			}
+			return nil, true, nil
+		}
+		if !has {
+			return nil, true, nil
+		}
+	}
+	sender, why, err := chatGPTSenderFor(p, owner, c.creds)
+	if err != nil {
+		return nil, false, err
+	}
+	if sender == nil {
+		if c.logger != nil {
+			c.logger.Debug("recall summaries: ChatGPT provider has no owner sender; skipping",
+				"provider", p.Name, "reason", why)
+		}
+		return nil, true, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.chatGPTClients == nil {
+		c.chatGPTClients = make(map[string]*llm.Client)
+	}
+	if cl, ok := c.chatGPTClients[owner]; ok {
+		return cl, false, nil
+	}
+	opts := []llm.ClientOption{
+		llm.WithProviders(c.providers),
+		llm.WithProviderSender(p.Name, sender),
+	}
+	if c.logger != nil {
+		opts = append(opts, llm.WithLogger(c.logger))
+	}
+	if c.client != nil && c.client.Catalog() != nil {
+		opts = append(opts, llm.WithCatalog(c.client.Catalog()))
+	}
+	if c.pool != nil {
+		opts = append(opts, llm.WithStore(c.pool))
+	}
+	if c.convs != nil {
+		opts = append(opts, llm.WithConvStore(c.convs))
+	}
+	if c.keys != nil {
+		opts = append(opts, llm.WithKeySource(c.keys.SourceFromContext()))
+	}
+	cl, err := llm.NewClient(opts...)
+	if err != nil {
+		return nil, false, fmt.Errorf("recall summaries: ChatGPT client: %w", err)
+	}
+	c.chatGPTClients[owner] = cl
+	return cl, false, nil
+}
+
+// backgroundKeyFallbackName names a key whose name could not be resolved: the
+// requested name, else central.
+func backgroundKeyFallbackName(name string) string {
+	if name != "" {
+		return name
+	}
+	return providerkeys.Central
 }
 
 // completionCost prices one response's usage via pricer, returning 0 when the
@@ -556,6 +763,105 @@ func (b *recallBinding) MemoryDeleteTree(ctx context.Context, path string, expec
 	return b.st.DeleteMemoryTree(recall.WithWriterChild(ctx, b.actor.ChildID), b.owner, path, expectCount)
 }
 
+// backgroundKeyName resolves the effective key name for background work: the
+// named key when one is given, else the owner's default key for provider, else
+// central. An ownerless row uses central.
+func (k *providerKeys) backgroundKeyName(ctx context.Context, owner, provider, name string) (string, error) {
+	if owner == "" {
+		return providerkeys.Central, nil
+	}
+	if name != "" {
+		return name, nil
+	}
+	if provider == "" || k == nil || k.store == nil {
+		return providerkeys.Central, nil
+	}
+	rows, err := k.store.List(ctx, owner)
+	if err != nil {
+		return "", err
+	}
+	for _, r := range rows {
+		if r.Provider == provider && r.Default {
+			return r.Name, nil
+		}
+	}
+	return providerkeys.Central, nil
+}
+
+// backgroundEmbedKey resolves the embeddings credential for one group from the
+// selection stored on ctx. A failure is a *recall.KeyUnavailableError naming
+// the effective key so the indexer can block it.
+func (k *providerKeys) backgroundEmbedKey(ctx context.Context, provider, owner, name string) (embed.ResolvedKey, error) {
+	effective, err := k.backgroundKeyName(ctx, owner, provider, name)
+	if err != nil {
+		return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: provider, Name: backgroundKeyFallbackName(name), Err: err}
+	}
+	if k == nil {
+		return embed.ResolvedKey{}, &recall.KeyUnavailableError{
+			Provider: provider, Name: effective,
+			Err: errors.New("provider keys are not configured"),
+		}
+	}
+	value, err := k.Value(ctx, providerkeys.Ref{Owner: owner, Provider: provider, Name: effective})
+	if err != nil {
+		return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: provider, Name: effective, Err: err}
+	}
+	return embed.ResolvedKey{Value: value, Name: effective}, nil
+}
+
+// providerKeyBlocker is the block operation of the Postgres provider-key
+// store, asserted off the store interface this daemon's adapter exposes.
+type providerKeyBlocker interface {
+	Block(ctx context.Context, ref providerkeys.Ref, reason string, until time.Time) error
+}
+
+// blockBackgroundKey records a failed key for background work. A store that
+// cannot block is a no-op; ownerless rows have no block row.
+func (k *providerKeys) blockBackgroundKey(ctx context.Context, owner, provider, name, reason string, until time.Time) error {
+	if k == nil || k.store == nil || owner == "" || provider == "" || name == "" {
+		return nil
+	}
+	blocker, ok := k.store.(providerKeyBlocker)
+	if !ok {
+		return nil
+	}
+	return blocker.Block(ctx, providerkeys.Ref{Owner: owner, Provider: provider, Name: name}, reason, until)
+}
+
+// backgroundSelectionFor resolves the selection background work on a
+// conversation uses: every provider that takes a key gets the conversation's
+// named key for it, else the owner's default, else central.
+func backgroundSelectionFor(ctx context.Context, keys *providerKeys, prov *providers.Set, owner string, named map[string]string) (providerkeys.Selection, error) {
+	if prov == nil && keys != nil {
+		prov = keys.providerSet()
+	}
+	out := providerkeys.Selection{}
+	if prov == nil {
+		for provider, name := range named {
+			if name != "" {
+				out[provider] = name
+			}
+		}
+		return out, nil
+	}
+	for _, provider := range prov.Names() {
+		p, ok := prov.Get(provider)
+		if !ok || !providerTakesKey(p) {
+			continue
+		}
+		raw := ""
+		if named != nil {
+			raw = named[provider]
+		}
+		name, err := keys.backgroundKeyName(ctx, owner, provider, raw)
+		if err != nil {
+			return nil, err
+		}
+		out[provider] = name
+	}
+	return out, nil
+}
+
 // recallRuntime is the daemon's wired recall subsystem. Nil on a DB-less
 // daemon; the store is present whenever the runtime is, the embedder and
 // summarizer follow their provider tables.
@@ -587,21 +893,44 @@ type recallRuntime struct {
 // installed, because without it the embedding columns are bytea placeholders
 // that no vector query can read. searchOff records the missing bm25 access
 // method, which startRecall uses to skip the indexer entirely.
-func buildRecallRuntime(pool *pgxpool.Pool, prov *providers.Set, client *llm.Client, logger *slog.Logger, caps recallCaps) *recallRuntime {
+func buildRecallRuntime(pool *pgxpool.Pool, prov *providers.Set, client *llm.Client, logger *slog.Logger, caps recallCaps, deps ...recallDeps) *recallRuntime {
+	var d recallDeps
+	if len(deps) > 0 {
+		d = deps[0]
+	}
+	if d.logger == nil {
+		d.logger = logger
+	}
+	if d.pool == nil {
+		d.pool = pool
+	}
 	st := recalldb.New(pool)
 	var emb recall.Embedder
 	var sums recall.SummaryPass
 	var summaryModel string
 	if prov != nil {
 		if prov.Embeddings != nil && caps.vector {
-			emb = embed.New(*prov.Embeddings, nil)
+			if prov.Embeddings.Provider != "" {
+				var src embed.KeySource
+				if d.keys != nil {
+					src = d.keys.backgroundEmbedKey
+				}
+				emb = embed.New(*prov.Embeddings, nil, src)
+			} else {
+				emb = embed.New(*prov.Embeddings, nil)
+			}
 		}
 		if prov.Summaries != nil {
 			summaryModel = prov.Summaries.Model
 			if client != nil {
+				summaryProvider := ""
+				if p, _, err := prov.Split(prov.Summaries.Model); err == nil {
+					summaryProvider = p.Name
+				}
 				sums = recall.NewSummarizer(recall.SummarizerOptions{
 					Store:            st,
-					Completer:        newSummaryCompleter(client, prov, prov.Summaries.Model),
+					Completer:        newSummaryCompleter(client, prov, prov.Summaries.Model, d),
+					Provider:         summaryProvider,
 					MaxSegmentTokens: prov.Summaries.MaxSegmentTokens,
 					Logger:           logger,
 				})
@@ -634,6 +963,11 @@ func startRecall(ctx context.Context, c *Controller, pool *pgxpool.Pool, prov *p
 		logger.Info("recall disabled: no agent database")
 		return
 	}
+	// The review worker's client resolves background keys from the request's
+	// selection, the same resolver the recall paths use.
+	if c.reviewQ != nil {
+		c.reviewQ.setKeys(c.keys)
+	}
 	caps := recallCaps{textsearch: true, vector: true}
 	ts, vec, err := recalldb.New(pool).InstalledExtensions(ctx)
 	if err != nil {
@@ -644,7 +978,13 @@ func startRecall(ctx context.Context, c *Controller, pool *pgxpool.Pool, prov *p
 	if !caps.vector && prov != nil && prov.Embeddings != nil {
 		logger.Warn("recall: embeddings are configured but the vector extension is not installed; search is BM25-only")
 	}
-	rt := buildRecallRuntime(pool, prov, client, logger, caps)
+	var creds providerSenderCreds
+	if c.providerCreds != nil {
+		creds = c.providerCreds
+	}
+	rt := buildRecallRuntime(pool, prov, client, logger, caps, recallDeps{
+		keys: c.keys, creds: creds, pool: pool, convs: c.convs, logger: logger,
+	})
 	if prov != nil && prov.Summaries != nil && client == nil {
 		logger.Warn("recall summaries configured but the daemon has no llm client; continuing without summaries")
 	}

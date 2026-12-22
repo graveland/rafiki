@@ -691,7 +691,7 @@ func TestStorePendingEmbedsSkipsLiveTail(t *testing.T) {
 	sealedID := insertWindow(t, pool, conv, owner, 0, 0, 0, "sealed window text", true)
 	tailID := insertWindow(t, pool, conv, owner, 1, 1, 1, "unsealed tail text", false)
 
-	items, err := st.PendingEmbeds(ctx, "pm", 10)
+	items, err := st.PendingEmbeds(ctx, "pm", 10, "")
 	c.Require().NoError(err, "pending embeds")
 	windowIDs := map[string]bool{}
 	for _, it := range items {
@@ -705,7 +705,7 @@ func TestStorePendingEmbedsSkipsLiveTail(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE conversations.conversation SET closed_at = now() WHERE id = $1::uuid`, conv); err != nil {
 		t.Fatalf("close conversation: %v", err)
 	}
-	items, err = st.PendingEmbeds(ctx, "pm", 10)
+	items, err = st.PendingEmbeds(ctx, "pm", 10, "")
 	c.Require().NoError(err, "pending embeds after close")
 	tailFound, headerOK := false, false
 	for _, it := range items {
@@ -735,7 +735,7 @@ func TestStorePendingEmbedsNullNameConversation(t *testing.T) {
 	insertMessage(t, pool, conv, 0, "user", "sealed content", ago(3*time.Hour))
 	sealedID := insertWindow(t, pool, conv, owner, 0, 0, 0, "sealed window text", true)
 
-	items, err := st.PendingEmbeds(ctx, "pn", 10)
+	items, err := st.PendingEmbeds(ctx, "pn", 10, "")
 	c.NoError(err, "pending embeds with a NULL-name conversation")
 	var found *recall.EmbedItem
 	for i := range items {
@@ -979,7 +979,7 @@ func TestSkipDerivedIndexGatesEmbedsAndSummaries(t *testing.T) {
 	controlWin := insertWindow(t, pool, control, owner, 0, 0, 0, "control window text", true)
 	controlSum := insertSummary(t, pool, control, owner, "conversation", 0, 0, 0, "control title", "control summary", promptVersion)
 
-	winRows, err := st.pendingWindowEmbeds(ctx, "skip-model", 50)
+	winRows, err := st.pendingWindowEmbeds(ctx, "skip-model", "", 50)
 	ck.Require().NoError(err, "pending window embeds")
 	winSeen := map[string]bool{}
 	for _, it := range winRows {
@@ -988,7 +988,7 @@ func TestSkipDerivedIndexGatesEmbedsAndSummaries(t *testing.T) {
 	ck.True(winSeen[controlWin], "control window must still embed")
 	ck.False(winSeen[flaggedWin], "window of a derived-skip conversation must not embed")
 
-	sumRows, err := st.pendingSummaryEmbeds(ctx, "skip-model", 50)
+	sumRows, err := st.pendingSummaryEmbeds(ctx, "skip-model", "", 50)
 	ck.Require().NoError(err, "pending summary embeds")
 	sumSeen := map[string]bool{}
 	for _, it := range sumRows {
@@ -1031,7 +1031,7 @@ func TestSkipDerivedIndexCoversClaudeLinkage(t *testing.T) {
 	control := insertConversation(t, pool, convFixture{Owner: owner, Name: "control"})
 	controlWin := insertWindow(t, pool, control, owner, 0, 0, 0, "control window", true)
 
-	rows, err := st.pendingWindowEmbeds(ctx, "skip-model", 50)
+	rows, err := st.pendingWindowEmbeds(ctx, "skip-model", "", 50)
 	ck.Require().NoError(err, "pending window embeds")
 	seen := map[string]bool{}
 	for _, it := range rows {
@@ -1078,7 +1078,7 @@ func TestMarkerDoesNotDeleteExistingEmbeddings(t *testing.T) {
 	insertChild(t, pool, childFixture{ID: fmt.Sprintf("c_skipidx%d", time.Now().UnixNano()), Status: "running", SkipDerivedIndex: true}, conv)
 	markDerivedSkip(t, st, conv)
 
-	rows, err := st.pendingWindowEmbeds(ctx, "skip-model", 50)
+	rows, err := st.pendingWindowEmbeds(ctx, "skip-model", "", 50)
 	ck.Require().NoError(err, "pending window embeds")
 	for _, it := range rows {
 		ck.False(it.ID == win, "an already-embedded window of a marked conversation must not reappear as pending")
@@ -1105,7 +1105,7 @@ func TestSkipDerivedIndexDoesNotGateMemoryEmbeds(t *testing.T) {
 	markDerivedSkip(t, st, conv)
 
 	memID := mustPut(t, st, owner, "proj.skipmem", "notes")
-	rows, err := st.pendingMemoryEmbeds(ctx, "skip-model", 50)
+	rows, err := st.pendingMemoryEmbeds(ctx, "skip-model", "", 50)
 	ck.Require().NoError(err, "pending memory embeds")
 	found := false
 	for _, it := range rows {
@@ -1315,7 +1315,7 @@ func TestSkipDerivedIndexPendingQueryIsFast(t *testing.T) {
 	insertWindow(t, pool, control, owner, 0, 0, 0, "perf control window", true)
 
 	start := time.Now()
-	rows, err := st.pendingWindowEmbeds(ctx, "skip-model", 50)
+	rows, err := st.pendingWindowEmbeds(ctx, "skip-model", "", 50)
 	elapsed := time.Since(start)
 	ck.Require().NoError(err, "pending window embeds")
 	ck.True(elapsed < time.Second, "pending-window query took %s over %d flagged windows", elapsed, convs*windowsPerConv)

@@ -3,9 +3,12 @@ package recall
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"time"
+
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 )
 
 // SummaryPass is the summarizer stage the indexer drives after extraction and
@@ -334,35 +337,178 @@ func (ix *Indexer) extractConversation(ctx context.Context, c ExtractCursor) err
 	return ix.store.WriteWindows(ctx, c.Conversation.ID, ws, through)
 }
 
+// providerNamer is implemented by an Embedder that resolves user keys for a
+// configured provider. A provider of "" means the endpoint uses only its own
+// api_key_env and no user key is sent.
+type providerNamer interface {
+	Provider() string
+}
+
+// embedProvider returns the embedder's configured provider name, if any.
+func embedProvider(emb Embedder) string {
+	if p, ok := emb.(providerNamer); ok {
+		return p.Provider()
+	}
+	return ""
+}
+
+// embedGroup is one (owner, key name) batch inside a fetched set of rows. One
+// EMBEDDINGS request is sent per group so every request carries exactly one
+// selection.
+type embedGroup struct {
+	owner   string
+	keyName string
+	items   []EmbedItem
+	texts   []string
+}
+
+// groupEmbedItems splits items by (owner, key name), preserving first-seen
+// order so a deterministic pending query gives a deterministic pass.
+func groupEmbedItems(items []EmbedItem) []embedGroup {
+	index := make(map[string]int, len(items))
+	var groups []embedGroup
+	for _, it := range items {
+		key := it.OwnerUserID + "\x00" + it.KeyName
+		gi, ok := index[key]
+		if !ok {
+			gi = len(groups)
+			index[key] = gi
+			groups = append(groups, embedGroup{owner: it.OwnerUserID, keyName: it.KeyName})
+		}
+		groups[gi].items = append(groups[gi].items, it)
+		groups[gi].texts = append(groups[gi].texts, it.Text)
+	}
+	return groups
+}
+
+// embedSelectionContext attaches the group's owner and key selection to ctx.
+// The provider's entry names the group's conversation-selected key; an empty
+// name means the owner's default key, then central.
+func embedSelectionContext(ctx context.Context, provider, owner, keyName string) context.Context {
+	sel := providerkeys.Selection{}
+	if provider != "" {
+		sel[provider] = keyName
+	}
+	return providerkeys.WithSelection(ctx, owner, sel)
+}
+
 // embedPass embeds pending rows in EmbedBatchSize chunks, at most
 // embedBatchesPerTick chunks per pass so extraction and summaries are not
-// starved. The first error stops the pass for this tick.
+// starved. A fetched batch is grouped by (owner, key name) and each group is
+// one request carrying its selection. A group whose key is unavailable is
+// blocked for one hour and the pass CONTINUES with the other groups; any other
+// error stops the pass for this tick.
 func (ix *Indexer) embedPass(ctx context.Context) error {
 	model := ix.embedder.Model()
+	provider := embedProvider(ix.embedder)
 	for i := 0; i < embedBatchesPerTick; i++ {
 		if ctx.Err() != nil {
 			return nil
 		}
-		items, err := ix.store.PendingEmbeds(ctx, model, EmbedBatchSize)
+		items, err := ix.store.PendingEmbeds(ctx, model, EmbedBatchSize, provider)
 		if err != nil {
 			return err
 		}
 		if len(items) == 0 {
 			return nil
 		}
-		texts := make([]string, len(items))
-		for j, it := range items {
-			texts[j] = it.Text
+		for _, g := range groupEmbedItems(items) {
+			if ctx.Err() != nil {
+				return nil
+			}
+			gctx := embedSelectionContext(ctx, provider, g.owner, g.keyName)
+			vecs, err := ix.embedder.Embed(gctx, g.texts)
+			if err != nil {
+				ix.stats.countEmbedError(err)
+				if provider != "" && IsKeyFailure(err) {
+					if berr := ix.blockEmbedKey(ctx, provider, g, err); berr != nil {
+						ix.logger.Warn("recall embeddings: recording key block failed", "provider", provider, "error", berr)
+					}
+					ix.logger.Debug("recall embeddings: provider key unavailable; skipped the group",
+						"provider", provider, "key", keyFailureName(err, g.keyName))
+					continue
+				}
+				return err
+			}
+			if err := ix.store.SetEmbeddings(ctx, model, g.items, vecs); err != nil {
+				return err
+			}
+			ix.stats.rowsEmbedded.Add(uint64(len(g.items)))
 		}
-		vecs, err := ix.embedder.Embed(ctx, texts)
-		if err != nil {
-			ix.stats.countEmbedError(err)
-			return err
-		}
-		if err := ix.store.SetEmbeddings(ctx, model, items, vecs); err != nil {
-			return err
-		}
-		ix.stats.rowsEmbedded.Add(uint64(len(items)))
 	}
 	return nil
 }
+
+// blockEmbedKey records the failed effective key for one hour. Ownerless rows
+// have no block row (they resolve to central).
+func (ix *Indexer) blockEmbedKey(ctx context.Context, provider string, g embedGroup, cause error) error {
+	if g.owner == "" {
+		return nil
+	}
+	return ix.store.BlockProviderKey(ctx, g.owner, provider, keyFailureName(cause, g.keyName),
+		keyFailureReason(cause), time.Now().Add(time.Hour))
+}
+
+// keyFailureName is the effective key name a failure is attributed to: the
+// error's own name when it carries one, else the group's requested name, else
+// central.
+func keyFailureName(err error, fallback string) string {
+	var keyErr *KeyUnavailableError
+	if errors.As(err, &keyErr) && keyErr.Name != "" {
+		return keyErr.Name
+	}
+	if fallback != "" {
+		return fallback
+	}
+	return providerkeys.Central
+}
+
+// keyFailureReason renders a short, value-free diagnostic for a key block
+// row: the key's name for a KeyUnavailableError, the status for an upstream
+// refusal, never an arbitrary error body.
+func keyFailureReason(err error) string {
+	if err == nil {
+		return "key unavailable"
+	}
+	var keyErr *KeyUnavailableError
+	if errors.As(err, &keyErr) {
+		return keyErr.Error()
+	}
+	var statusErr httpStatusError
+	if errors.As(err, &statusErr) {
+		status, _ := statusErr.HTTPStatus()
+		return fmt.Sprintf("upstream refused with HTTP %d", status)
+	}
+	return "key unavailable"
+}
+
+// keyFailureRef extracts the provider and effective key name a key failure
+// names. ok is true for any key failure; provider or name may be empty when
+// the error did not carry them.
+func keyFailureRef(err error) (provider, name string, ok bool) {
+	if !IsKeyFailure(err) {
+		return "", "", false
+	}
+	var keyErr *KeyUnavailableError
+	if errors.As(err, &keyErr) {
+		return keyErr.Provider, keyErr.Name, true
+	}
+	return "", "", true
+}
+
+// summaryKeyRef names the provider and key a summary key failure blocked or
+// would block, using the model's provider and the conversation's selected key
+// as fallbacks when the error does not carry them.
+func summaryKeyRef(err error, modelProvider string) (provider, name string, ok bool) {
+	provider, name, ok = keyFailureRef(err)
+	if !ok {
+		return "", "", false
+	}
+	if provider == "" {
+		provider = modelProvider
+	}
+	return provider, name, true
+}
+
+// keyBlockUntil is when a background key block expires.
+func keyBlockUntil(now time.Time) time.Time { return now.Add(time.Hour) }

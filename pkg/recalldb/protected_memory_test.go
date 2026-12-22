@@ -111,7 +111,7 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 			c.Eq("", row.Body)
 		}
 	}
-	embeds, err := st.pendingMemoryEmbeds(t.Context(), "model", 25)
+	embeds, err := st.pendingMemoryEmbeds(t.Context(), "model", "", 25)
 	c.NoError(err)
 	c.Eq(1, len(embeds))
 	c.True(strings.HasSuffix(embeds[0].Text, live.Body))

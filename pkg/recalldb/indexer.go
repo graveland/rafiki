@@ -254,26 +254,57 @@ func (s *Store) WriteWindows(ctx context.Context, conversationID string, ws []re
 	return tx.Commit(ctx)
 }
 
+// backgroundOwnerFilterSQL returns the pending-work predicates for rows whose
+// owner column is ownerCol: exclude rows whose owner turned background work
+// off, and rows whose (owner, provider, effective key name) has a live
+// provider_key_block. keyExpr is the conversation's provider_keys JSONB
+// expression, or "" for memories (which have no conversation, so their
+// effective name is the owner's default, else central). An empty provider
+// returns "" so the query keeps its old shape when no provider is involved.
+func backgroundOwnerFilterSQL(b *sqlb, provider, ownerCol, keyExpr string) string {
+	if provider == "" {
+		return ""
+	}
+	p := b.arg(provider)
+	named := "NULL::text"
+	if keyExpr != "" {
+		named = "nullif(" + keyExpr + "->>" + p + ", '')"
+	}
+	defaultName := "(SELECT pk.name FROM conversations.provider_key pk WHERE pk.owner_user_id = " + ownerCol +
+		" AND pk.provider = " + p + " AND pk.is_default)"
+	effective := "CASE WHEN " + ownerCol + " IS NULL THEN 'central' ELSE coalesce(" + named + ", " + defaultName + ", 'central') END"
+	return " AND (" + ownerCol + " IS NULL OR EXISTS (SELECT 1 FROM conversations.users u WHERE u.id = " + ownerCol + " AND u.background_llm))" +
+		" AND NOT EXISTS (SELECT 1 FROM conversations.provider_key_block b WHERE b.owner_user_id = " + ownerCol +
+		" AND b.provider = " + p + " AND b.name = " + effective + " AND b.blocked_until > now())"
+}
+
 // PendingEmbeds collects rows missing a vector for model: memories (live),
 // summaries, and windows that are sealed or whose conversation is stopped.
 // Conversation-derived rows exclude the daemon's own machine conversations.
+// provider is the provider whose user keys apply ("" when the embedding
+// endpoint uses only its own key); when set, rows of owners who turned
+// background work off and rows using a currently blocked key are excluded.
 // Each source gets an even share of limit, so one table cannot starve the
 // others; sources order their rows oldest first.
-func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int) ([]recall.EmbedItem, error) {
+func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int, providers ...string) ([]recall.EmbedItem, error) {
 	if limit <= 0 {
 		return nil, nil
 	}
+	provider := ""
+	if len(providers) > 0 {
+		provider = providers[0]
+	}
 	per := (limit + 2) / 3
 
-	memories, err := s.pendingMemoryEmbeds(ctx, model, per)
+	memories, err := s.pendingMemoryEmbeds(ctx, model, provider, per)
 	if err != nil {
 		return nil, err
 	}
-	summaries, err := s.pendingSummaryEmbeds(ctx, model, per)
+	summaries, err := s.pendingSummaryEmbeds(ctx, model, provider, per)
 	if err != nil {
 		return nil, err
 	}
-	windows, err := s.pendingWindowEmbeds(ctx, model, per)
+	windows, err := s.pendingWindowEmbeds(ctx, model, provider, per)
 	if err != nil {
 		return nil, err
 	}
@@ -284,12 +315,15 @@ func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int) ([]r
 	return out, nil
 }
 
-func (s *Store) pendingMemoryEmbeds(ctx context.Context, model string, per int) ([]recall.EmbedItem, error) {
-	rows, err := s.pool.Query(ctx, `SELECT m.id::text, m.path::text, m.body
+func (s *Store) pendingMemoryEmbeds(ctx context.Context, model, provider string, per int) ([]recall.EmbedItem, error) {
+	var b sqlb
+	modelArg := b.arg(model)
+	b.WriteString(`SELECT m.id::text, m.path::text, m.body, coalesce(m.owner_user_id::text, '')
 		FROM conversations.memory m
-		WHERE (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM $1) AND m.deleted_at IS NULL AND m.published
-		ORDER BY m.updated_at
-		LIMIT $2`, model, per)
+		WHERE (m.embedding IS NULL OR m.embedding_model IS DISTINCT FROM ` + modelArg + `) AND m.deleted_at IS NULL AND m.published`)
+	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "m.owner_user_id", ""))
+	b.WriteString(` ORDER BY m.updated_at LIMIT ` + strconv.Itoa(per))
+	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +332,7 @@ func (s *Store) pendingMemoryEmbeds(ctx context.Context, model string, per int) 
 	for rows.Next() {
 		var it recall.EmbedItem
 		var path, body string
-		if err := rows.Scan(&it.ID, &path, &body); err != nil {
+		if err := rows.Scan(&it.ID, &path, &body, &it.OwnerUserID); err != nil {
 			return nil, err
 		}
 		it.Source = recall.SourceMemory
@@ -308,15 +342,22 @@ func (s *Store) pendingMemoryEmbeds(ctx context.Context, model string, per int) 
 	return out, rows.Err()
 }
 
-func (s *Store) pendingSummaryEmbeds(ctx context.Context, model string, per int) ([]recall.EmbedItem, error) {
-	rows, err := s.pool.Query(ctx, `SELECT s.id::text, s.title, s.summary, coalesce(c.name, ''), `+repoBaseSQL+`, c.origin_entrypoint, c.created_at
+func (s *Store) pendingSummaryEmbeds(ctx context.Context, model, provider string, per int) ([]recall.EmbedItem, error) {
+	var b sqlb
+	modelArg := b.arg(model)
+	excludedSQL := b.arg(excludedArg(recall.ExcludedEntrypoints))
+	providerArg := b.arg(provider)
+	keyNameExpr := "coalesce(c.provider_keys->>" + providerArg + ", '')"
+	b.WriteString(`SELECT s.id::text, s.title, s.summary, coalesce(c.name, ''), ` + repoBaseSQL + `, c.origin_entrypoint, c.created_at,
+			coalesce(c.owner_user_id::text, ''), ` + keyNameExpr + `
 		FROM conversations.conversation_summary s
 		JOIN conversations.conversation c ON c.id = s.conversation_id
-		WHERE (s.embedding IS NULL OR s.embedding_model IS DISTINCT FROM $1)
-		  AND c.origin_entrypoint <> ALL($2)
-		  AND NOT c.derived_skip
-		ORDER BY s.created_at
-		LIMIT $3`, model, recall.ExcludedEntrypoints, per)
+		WHERE (s.embedding IS NULL OR s.embedding_model IS DISTINCT FROM ` + modelArg + `)
+		  AND c.origin_entrypoint <> ALL(` + excludedSQL + `)
+		  AND NOT c.derived_skip`)
+	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "c.owner_user_id", "c.provider_keys"))
+	b.WriteString(` ORDER BY s.created_at LIMIT ` + strconv.Itoa(per))
+	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -326,11 +367,13 @@ func (s *Store) pendingSummaryEmbeds(ctx context.Context, model string, per int)
 		var it recall.EmbedItem
 		var title, summary, repo, entrypoint string
 		var meta recall.ConversationMeta
-		if err := rows.Scan(&it.ID, &title, &summary, &meta.Name, &repo, &entrypoint, &meta.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &title, &summary, &meta.Name, &repo, &entrypoint, &meta.CreatedAt,
+			&it.OwnerUserID, &it.KeyName); err != nil {
 			return nil, err
 		}
 		meta.Repo = repo
 		meta.Kind = kindOf(entrypoint)
+		meta.OwnerUserID = it.OwnerUserID
 		it.Source = recall.SourceSummary
 		it.Text = recall.EmbedHeader(meta) + title + "\n\n" + summary
 		out = append(out, it)
@@ -338,16 +381,23 @@ func (s *Store) pendingSummaryEmbeds(ctx context.Context, model string, per int)
 	return out, rows.Err()
 }
 
-func (s *Store) pendingWindowEmbeds(ctx context.Context, model string, per int) ([]recall.EmbedItem, error) {
-	rows, err := s.pool.Query(ctx, `SELECT w.id::text, w.text, coalesce(c.name, ''), `+repoBaseSQL+`, c.origin_entrypoint, c.created_at
+func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string, per int) ([]recall.EmbedItem, error) {
+	var b sqlb
+	modelArg := b.arg(model)
+	excludedSQL := b.arg(excludedArg(recall.ExcludedEntrypoints))
+	providerArg := b.arg(provider)
+	keyNameExpr := "coalesce(c.provider_keys->>" + providerArg + ", '')"
+	b.WriteString(`SELECT w.id::text, w.text, coalesce(c.name, ''), ` + repoBaseSQL + `, c.origin_entrypoint, c.created_at,
+			coalesce(c.owner_user_id::text, ''), ` + keyNameExpr + `
 		FROM conversations.conversation_window w
 		JOIN conversations.conversation c ON c.id = w.conversation_id
-		WHERE (w.embedding IS NULL OR w.embedding_model IS DISTINCT FROM $1)
-		  AND c.origin_entrypoint <> ALL($2)
-		  AND (w.sealed OR coalesce(`+stoppedSQL+`, false))
-		  AND NOT c.derived_skip
-		ORDER BY w.created_at
-		LIMIT $3`, model, recall.ExcludedEntrypoints, per)
+		WHERE (w.embedding IS NULL OR w.embedding_model IS DISTINCT FROM ` + modelArg + `)
+		  AND c.origin_entrypoint <> ALL(` + excludedSQL + `)
+		  AND (w.sealed OR coalesce(` + stoppedSQL + `, false))
+		  AND NOT c.derived_skip`)
+	b.WriteString(backgroundOwnerFilterSQL(&b, provider, "c.owner_user_id", "c.provider_keys"))
+	b.WriteString(` ORDER BY w.created_at LIMIT ` + strconv.Itoa(per))
+	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
 		return nil, err
 	}
@@ -357,16 +407,41 @@ func (s *Store) pendingWindowEmbeds(ctx context.Context, model string, per int) 
 		var it recall.EmbedItem
 		var text, repo, entrypoint string
 		var meta recall.ConversationMeta
-		if err := rows.Scan(&it.ID, &text, &meta.Name, &repo, &entrypoint, &meta.CreatedAt); err != nil {
+		if err := rows.Scan(&it.ID, &text, &meta.Name, &repo, &entrypoint, &meta.CreatedAt,
+			&it.OwnerUserID, &it.KeyName); err != nil {
 			return nil, err
 		}
 		meta.Repo = repo
 		meta.Kind = kindOf(entrypoint)
+		meta.OwnerUserID = it.OwnerUserID
 		it.Source = recall.SourceWindow
 		it.Text = recall.EmbedHeader(meta) + text
 		out = append(out, it)
 	}
 	return out, rows.Err()
+}
+
+// BlockProviderKey marks owner's key unusable for background work until until.
+// A later block replaces the reason and expiry.
+func (s *Store) BlockProviderKey(ctx context.Context, owner, provider, name, reason string, until time.Time) error {
+	if owner == "" {
+		return nil
+	}
+	uid, ok := parseID(owner)
+	if !ok {
+		return recall.ErrNotFound
+	}
+	if provider == "" || name == "" {
+		return errors.New("recalldb: a provider key block needs a provider and a name")
+	}
+	_, err := s.pool.Exec(ctx, `INSERT INTO conversations.provider_key_block
+			(owner_user_id, provider, name, reason, blocked_until)
+		VALUES ($1::uuid, $2, $3, $4, $5)
+		ON CONFLICT (owner_user_id, provider, name) DO UPDATE SET
+			reason = EXCLUDED.reason,
+			blocked_until = EXCLUDED.blocked_until`,
+		uid, provider, name, reason, until)
+	return err
 }
 
 // SetEmbeddings writes one transaction of (row, vector) pairs, table chosen

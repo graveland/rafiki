@@ -567,3 +567,38 @@ base_url = "https://openrouter.ai/api"
 	c.EqDeep([]string{"openrouter/deepseek/deepseek-chat"}, catalogShaped.CatalogIDs("openrouter/deepseek/deepseek-chat"),
 		"a catalog-shaped provider must not have its prefix stripped")
 }
+
+// [embeddings] may name a provider whose user keys background embedding work
+// uses. It must name a configured provider; an unknown name is refused without
+// quoting the input.
+func TestEmbeddingsProviderMustBeConfigured(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	base := `
+default_provider = "openrouter"
+
+[providers.openrouter]
+kind = "anthropic-openrouter"
+base_url = "https://openrouter.ai/api"
+api_key_env = "OPENROUTER_API_KEY"
+
+[embeddings]
+url = "https://embed.example/v1"
+model = "bge-large"
+dimensions = 1024
+`
+	set, err := providers.Parse([]byte(base))
+	c.Require().NoError(err, "embeddings without provider parses")
+	c.Eq("", set.Embeddings.Provider, "provider defaults empty")
+
+	set, err = providers.Parse([]byte(base + `provider = "openrouter"` + "\n"))
+	c.Require().NoError(err, "a configured provider parses")
+	c.Eq("openrouter", set.Embeddings.Provider, "provider")
+
+	_, err = providers.Parse([]byte(base + `provider = "missing"` + "\n"))
+	c.Error(err, "an unknown embeddings provider must be refused")
+	if err != nil {
+		c.StrContains(err.Error(), "[embeddings] provider must name a configured provider", "error")
+		c.NotStrContains(err.Error(), "missing", "the error must not quote the input")
+	}
+}

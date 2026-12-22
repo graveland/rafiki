@@ -11,18 +11,23 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"go.graveland.dev/rafiki/pkg/embed"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/insights"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/llm/llmtest"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -630,4 +635,380 @@ func TestMemoryOutlineBudgetKeepsMultipleLines(t *testing.T) {
 	_, err := fmt.Sscanf(footer, "(%d more memories under p;", &omitted)
 	c.NoError(err, "outline ends with an omission footer")
 	c.Eq(len(memories), len(rows)+omitted, "count includes rows beyond fetched previews")
+}
+
+// summaryTestServer answers one Anthropic message request with valid JSON and
+// records the credential header it saw.
+func summaryTestServer(t *testing.T, header *string, hits *int, status int, body string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		*hits++
+		if header != nil {
+			*header = r.Header.Get("X-Api-Key")
+		}
+		if status == 0 {
+			status = http.StatusOK
+		}
+		if body == "" {
+			body = `{"id":"msg_1","type":"message","role":"assistant","model":"m-summary","content":[{"type":"text","text":"the summary"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// TestSummaryCompleterSpendsTheConversationKey is the summary path with a
+// client built by the test: SourceFromContext resolves the selection the
+// Summarizer stores on the context, and the request carries that key.
+func TestSummaryCompleterSpendsTheConversationKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	var header string
+	hits := 0
+	srv := summaryTestServer(t, &header, &hits, 0, "")
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "acme", "sk-user-acme-123456", false)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": "acme"})
+	got, err := comp.Complete(ctx, "owner-1", "system", "user", 512)
+	c.Require().NoError(err, "Complete")
+	c.Eq("the summary", got.Text, "summary text")
+	c.Eq(1, hits, "one request")
+	c.Eq("sk-user-acme-123456", header, "the named key was spent")
+}
+
+func TestSummaryCompleterEmptyKeyNameUsesOwnersDefault(t *testing.T) {
+	c := assert.NewAborting(t)
+	var header string
+	hits := 0
+	srv := summaryTestServer(t, &header, &hits, 0, "")
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "default-key", "sk-default-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": ""})
+	_, err = comp.Complete(ctx, "owner-1", "system", "user", 512)
+	c.Require().NoError(err, "Complete")
+	c.Eq("sk-default-123456", header, "the owner's default key was spent")
+}
+
+func TestSummaryCompleterNamedKeyNeverFallsBack(t *testing.T) {
+	c := assert.NewAborting(t)
+	var header string
+	hits := 0
+	srv := summaryTestServer(t, &header, &hits, 0, "")
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "default-key", "sk-default-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": "deleted"})
+	_, err = comp.Complete(ctx, "owner-1", "system", "user", 512)
+	c.Require().Error(err, "a deleted named key must fail")
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
+	c.Eq("anthropic", keyErr.Provider, "provider")
+	c.Eq("deleted", keyErr.Name, "key name")
+	c.StrContains(err.Error(), "deleted", "error names the key")
+	c.Eq(0, hits, "no request may be sent with another key")
+}
+
+func TestSummaryCompleterUpstream401IsAKeyFailure(t *testing.T) {
+	c := assert.NewAborting(t)
+	var header string
+	hits := 0
+	srv := summaryTestServer(t, &header, &hits, http.StatusUnauthorized,
+		`{"type":"error","error":{"type":"authentication_error","message":"bad key"}}`)
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "acme", "sk-user-acme-123456", false)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": "acme"})
+	_, err = comp.Complete(ctx, "owner-1", "system", "user", 512)
+	c.Require().Error(err, "Complete error")
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
+	c.Eq("anthropic", keyErr.Provider, "provider")
+	c.Eq("acme", keyErr.Name, "key name")
+	c.Eq(1, hits, "the upstream was contacted once")
+}
+
+func TestSummaryCompleterSkipsWithoutAChatGPTLogin(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providerKeyTestSet("http://127.0.0.1:0")
+	client, err := llm.NewClient(llm.WithProviders(set), llm.WithLogger(discardLogger()))
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "chatgpt/gpt-summary")
+	_, err = comp.Complete(context.Background(), "owner-1", "system", "user", 512)
+	c.True(errors.Is(err, recall.ErrSummarySkipped), "a ChatGPT summary provider with no owner login skips, got %v", err)
+}
+
+func TestSummaryCompleterNoSelectionResolvesCentralOnly(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+	var header string
+	hits := 0
+	srv := summaryTestServer(t, &header, &hits, 0, "")
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "acme", "sk-user-acme-123456", false)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "anthropic/m-summary", recallDeps{keys: keys, logger: discardLogger()})
+	_, err = comp.Complete(context.Background(), "owner-1", "system", "user", 512)
+	c.Require().NoError(err, "Complete")
+	c.Eq("sk-central-123456", header, "a context with no selection resolves to the central key")
+}
+
+// TestBackgroundEmbedKeyResolvesOwnerKeysAndNeverFallsBack pins the embedding
+// key rule: an unnamed selection uses the owner's default key, a named key is
+// never replaced by the default, central or another account, and an ownerless
+// row uses central only.
+func TestBackgroundEmbedKeyResolvesOwnerKeysAndNeverFallsBack(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providerKeyTestSet("http://127.0.0.1:0")
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "default-key", "sk-default-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	ctx := context.Background()
+
+	resolved, err := keys.backgroundEmbedKey(ctx, "anthropic", "owner-1", "")
+	c.Require().NoError(err, "empty name resolves the owner's default")
+	c.Eq("sk-default-123456", resolved.Value, "default key value")
+	c.Eq("default-key", resolved.Name, "effective key name")
+
+	resolved, err = keys.backgroundEmbedKey(ctx, "anthropic", "owner-1", "deleted")
+	c.Require().Error(err, "a deleted named key must fail")
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
+	c.Eq("anthropic", keyErr.Provider, "provider")
+	c.Eq("deleted", keyErr.Name, "the deleted key is named, never the default")
+	c.Eq("", resolved.Value, "no key value on failure")
+	c.StrContains(err.Error(), "deleted", "error names the key")
+
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+	resolved, err = keys.backgroundEmbedKey(ctx, "anthropic", "", "")
+	c.Require().NoError(err, "ownerless resolves central")
+	c.Eq("sk-central-123456", resolved.Value, "central key value")
+	c.Eq("central", resolved.Name, "central key name")
+
+	t.Setenv("PK_TEST_ANTHROPIC", "")
+	_, err = keys.backgroundEmbedKey(ctx, "anthropic", "owner-2", "")
+	c.Require().Error(err, "no keys and no central fails")
+	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
+	c.Eq("central", keyErr.Name, "the missing effective key is central")
+}
+
+// TestBackgroundEmbedClientSendsEachOwnersKey drives the real embeddings
+// client with the daemon's per-owner key resolution: two owners in one batch
+// produce two requests, each carrying its own key, and a deleted named key
+// sends nothing at all.
+func TestBackgroundEmbedClientSendsEachOwnersKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "openrouter", "acme", "sk-acme-123456", true)
+	store.add("owner-b", "openrouter", "personal", "sk-personal-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	cl := embed.New(providers.EmbeddingsConfig{
+		URL: srv.URL, Model: "m", Dimensions: 1, Provider: "openrouter",
+	}, nil, keys.backgroundEmbedKey)
+
+	ctxA := providerkeys.WithSelection(context.Background(), "owner-a", providerkeys.Selection{"openrouter": "acme"})
+	_, err := cl.Embed(ctxA, []string{"from owner A"})
+	c.Require().NoError(err, "owner A embed")
+	ctxB := providerkeys.WithSelection(context.Background(), "owner-b", providerkeys.Selection{"openrouter": ""})
+	_, err = cl.Embed(ctxB, []string{"from owner B"})
+	c.Require().NoError(err, "owner B embed")
+	c.Require().Len(auths, 2, "one request per owner")
+	c.Eq("Bearer sk-acme-123456", auths[0], "owner A's named key")
+	c.Eq("Bearer sk-personal-123456", auths[1], "owner B's default key")
+
+	// A named key that was deleted is never replaced by owner A's default or
+	// the central key.
+	t.Setenv("PK_TEST_OPENROUTER", "sk-central-123456")
+	ctxDeleted := providerkeys.WithSelection(context.Background(), "owner-a", providerkeys.Selection{"openrouter": "deleted"})
+	_, err = cl.Embed(ctxDeleted, []string{"must not send"})
+	c.Require().Error(err, "deleted named key fails")
+	var keyErr *recall.KeyUnavailableError
+	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
+	c.Eq("deleted", keyErr.Name, "deleted key named")
+	c.Len(auths, 2, "no request may be sent with another key")
+}
+
+// fakeSummaryCreds is the slice of providerCreds the summary completer uses
+// for a ChatGPT-login provider, plus HasCredential to pin the owner-login
+// check.
+type fakeSummaryCreds struct {
+	has        map[string]bool
+	hasErr     error
+	tokenCalls int
+}
+
+func (f *fakeSummaryCreds) Available() (bool, string) { return true, "" }
+
+func (f *fakeSummaryCreds) TokenSourceFor(owner, provider string) llm.TokenSource {
+	f.tokenCalls++
+	return llm.StaticToken("sk-chatgpt-stub")
+}
+
+func (f *fakeSummaryCreds) ModelFactsFor(_, _ string) llm.ModelFacts { return nil }
+
+func (f *fakeSummaryCreds) HasCredential(_ context.Context, owner, provider string) (bool, error) {
+	if f.hasErr != nil {
+		return false, f.hasErr
+	}
+	return f.has[owner+"/"+provider], nil
+}
+
+func TestSummaryCompleterChatGPTUsesOwnerLoginWhenPresent(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providerKeyTestSet("http://127.0.0.1:0")
+	client, err := llm.NewClient(llm.WithProviders(set), llm.WithLogger(discardLogger()))
+	c.Require().NoError(err, "llm.NewClient")
+	creds := &fakeSummaryCreds{has: map[string]bool{"owner-1/chatgpt": true}}
+	comp := newSummaryCompleter(client, set, "chatgpt/gpt-summary", recallDeps{creds: creds, logger: discardLogger()})
+
+	got, skip, err := comp.chatGPTClient(context.Background(), "owner-1")
+	c.Require().NoError(err, "chatGPTClient")
+	c.False(skip, "an owner with a login is not skipped")
+	c.True(got != nil, "a client carrying the owner's login sender is built")
+	c.Eq(1, creds.tokenCalls, "the owner's token source was wired into the sender")
+
+	noLogin := &fakeSummaryCreds{has: map[string]bool{}}
+	comp = newSummaryCompleter(client, set, "chatgpt/gpt-summary", recallDeps{creds: noLogin, logger: discardLogger()})
+	got, skip, err = comp.chatGPTClient(context.Background(), "owner-1")
+	c.Require().NoError(err, "chatGPTClient without login")
+	c.True(skip, "an owner without a login is skipped quietly")
+	c.True(got == nil, "no client is built without a login")
+	c.Eq(0, noLogin.tokenCalls, "no sender is built for an owner with no login")
+}
+
+func TestSummaryCompleterChatGPTCredentialCheckErrorSkips(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providerKeyTestSet("http://127.0.0.1:0")
+	client, err := llm.NewClient(llm.WithProviders(set), llm.WithLogger(discardLogger()))
+	c.Require().NoError(err, "llm.NewClient")
+	creds := &fakeSummaryCreds{hasErr: errors.New("credential store down")}
+	comp := newSummaryCompleter(client, set, "chatgpt/gpt-summary", recallDeps{creds: creds, logger: discardLogger()})
+	got, skip, err := comp.chatGPTClient(context.Background(), "owner-1")
+	c.Require().NoError(err, "a credential-check error skips rather than failing the pass")
+	c.True(skip, "skip")
+	c.True(got == nil, "no client")
+	c.Eq(0, creds.tokenCalls, "no sender is built")
+}
+
+// TestRecallSearchWithoutCentralKeyFallsBackToKeyword pins that keyword search
+// still works when no key resolves for the query embedding, with no embedding
+// request sent.
+func TestRecallSearchWithoutCentralKeyFallsBackToKeyword(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("PK_TEST_ANTHROPIC", "")
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	cl := embed.New(providers.EmbeddingsConfig{
+		URL: srv.URL, Model: "m", Dimensions: 1, Provider: "anthropic",
+	}, nil, keys.backgroundEmbedKey)
+	st := &fakeRecallStore{searchHits: []recall.Hit{{ID: "h1", Source: recall.SourceWindow}}}
+	q := recall.SearchQuery{
+		Scope:   recall.Scope{OwnerUserID: "owner-1"},
+		Text:    "needle",
+		Sources: []recall.Source{recall.SourceWindow},
+	}
+	got, err := recall.Search(context.Background(), st, cl, q, 5)
+	c.Require().NoError(err, "keyword search still works when no key resolves")
+	c.Require().Len(got, 1, "keyword hits returned")
+	c.Eq("h1", got[0].ID, "hit id")
+	c.Eq(0, hits, "no embedding request with no usable key")
+}
+
+// TestRecallEmbeddingsProviderWiresUserKeys pins buildRecallRuntime's
+// [embeddings] wiring: with provider set the embeddings client resolves user
+// keys through it; with provider unset only api_key_env is used and no user
+// key reaches the endpoint.
+func TestRecallEmbeddingsProviderWiresUserKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+	}))
+	t.Cleanup(srv.Close)
+	set := providerKeyTestSet(srv.URL)
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "acme", "sk-user-acme-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+
+	bothCaps := recallCaps{textsearch: true, vector: true}
+	prov := &providers.Set{
+		Providers: set.Providers,
+		Embeddings: &providers.EmbeddingsConfig{
+			URL: srv.URL, APIKeyEnv: "PK_TEST_ANTHROPIC", Model: "m", Dimensions: 1, Provider: "anthropic",
+		},
+	}
+	rt := buildRecallRuntime(nil, prov, nil, discardLogger(), bothCaps, recallDeps{keys: keys})
+	c.Require().NotNil(rt.emb, "embedder built")
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": "acme"})
+	_, err := rt.emb.Embed(ctx, []string{"with provider"})
+	c.Require().NoError(err, "embed with provider")
+	c.Require().Len(auths, 1, "one request")
+	c.Eq("Bearer sk-user-acme-123456", auths[0], "the configured provider's user key is sent")
+
+	// Without provider, the endpoint uses only api_key_env and never the
+	// stored user key.
+	prov.Embeddings.Provider = ""
+	rt = buildRecallRuntime(nil, prov, nil, discardLogger(), bothCaps, recallDeps{keys: keys})
+	_, err = rt.emb.Embed(ctx, []string{"without provider"})
+	c.Require().NoError(err, "embed without provider")
+	c.Require().Len(auths, 2, "second request")
+	c.Eq("Bearer sk-central-123456", auths[1], "only api_key_env is used when provider is unset")
 }

@@ -291,3 +291,40 @@ func TestCacheWriteTTLSpendAndSubtree(t *testing.T) {
 	c.Require().NoError(pool.QueryRow(ctx, `SELECT sum(cache_write_usd) FROM conversations.v_turn WHERE model='ttl-m'`).Scan(&sqlCost))
 	c.Eq(3600.0, sqlCost)
 }
+
+// TestQuerySpendSeparatesBackgroundRows pins that turns whose conversation
+// entrypoint is in recall.ExcludedEntrypoints land in their own background row
+// per day, model and provider (background=1), never merged with agent turns.
+func TestQuerySpendSeparatesBackgroundRows(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx := context.Background()
+	pool := newTestPool(t)
+	agentConv := insertConversation(t, pool, "client", "spend-agent")
+	bgConv := insertConversation(t, pool, "client", "spend-background")
+	if _, err := pool.Exec(ctx,
+		`UPDATE conversations.conversation SET origin_entrypoint = 'recall-summary' WHERE id = $1::uuid`, bgConv); err != nil {
+		t.Fatalf("set background entrypoint: %v", err)
+	}
+	at := time.Date(2026, 10, 3, 4, 0, 0, 0, time.UTC)
+	insertTurn(t, pool, agentConv, seedTurn{ordinal: 0, model: "m-shared", servedProvider: "p1", inTok: 10, outTok: 1, createdAt: at})
+	insertTurn(t, pool, bgConv, seedTurn{ordinal: 0, model: "m-shared", servedProvider: "p1", inTok: 20, outTok: 2, createdAt: at})
+
+	got, err := New(pool).Query(ctx, ScopeAll(), "spend", StatsFilter{})
+	c.Require().NoError(err, "query spend")
+	c.Require().Len(got.Rows, 2, "rows = %d, want 2 (agent and background)", len(got.Rows))
+	c.Require().Len(got.Columns, 12, "columns")
+	c.Eq("background", got.Columns[11].Name, "last column name")
+
+	byBackground := map[int64][]Entry{}
+	for _, row := range got.Rows {
+		byBackground[spendCellInt(t, row[11])] = row
+	}
+	agentRow := byBackground[0]
+	bgRow := byBackground[1]
+	c.Require().NotNil(agentRow, "no background=0 row")
+	c.Require().NotNil(bgRow, "no background=1 row")
+	c.Eq(int64(10), spendCellInt(t, agentRow[4]), "agent input")
+	c.Eq(int64(20), spendCellInt(t, bgRow[4]), "background input")
+	c.Eq("m-shared", spendCellString(t, bgRow[1]), "background model")
+	c.Eq("2026-10-03", spendCellString(t, bgRow[0]), "background day")
+}

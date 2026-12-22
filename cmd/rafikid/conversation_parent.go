@@ -107,6 +107,12 @@ func (c *Controller) stampConversationParent(ctx context.Context, childID string
 	if c.pool == nil {
 		return nil
 	}
+	// The provider-key selection is stamped on every child row write, ahead of
+	// the parent memo: unlike the parent link, which is filled once, the
+	// selection follows later changes.
+	if err := c.stampConversationKeys(ctx, childID); err != nil {
+		return err
+	}
 	if _, done := c.stampedParents.Load(childID); done {
 		return nil
 	}

@@ -8,6 +8,8 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
 func init() {
@@ -51,18 +53,23 @@ func querySpend(ctx context.Context, pool *pgxpool.Pool, pricer Pricer, scope Sc
 	// An unknown model is a row, not an exclusion: model is COALESCEd to ''
 	// rather than filtered on IS NOT NULL, so unpriced/unknown-model turns
 	// still show up (priced = 0) instead of silently vanishing from spend.
+	// Turns from the daemon's own background jobs (recall summaries, analyze)
+	// are reported in their own background row per day, model and provider. The
+	// background column is 1 for those entrypoints and 0 for agent turns.
+	excluded := a.next(recall.ExcludedEntrypoints)
 	query := `
 SELECT to_char(date_trunc('day', t.created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
        coalesce(t.model, '') AS model,
        coalesce(t.served_provider, '') AS provider,
        count(*) AS turns,
        coalesce(sum(t.input_tokens),0), coalesce(sum(t.output_tokens),0),
-       coalesce(sum(t.cache_read_tokens),0), coalesce(sum(t.cache_creation_tokens),0), coalesce(sum(t.cache_creation_1h_tokens),0)
+       coalesce(sum(t.cache_read_tokens),0), coalesce(sum(t.cache_creation_tokens),0), coalesce(sum(t.cache_creation_1h_tokens),0),
+       (c.origin_entrypoint = ANY(` + excluded + `)) AS background
 FROM conversations.conversation_turn t
 JOIN conversations.conversation c ON c.id = t.conversation_id
 WHERE ` + strings.Join(conds, " AND ") + `
-GROUP BY 1, 2, 3
-ORDER BY 1, 2, 3`
+GROUP BY 1, 2, 3, 10
+ORDER BY 1, 2, 3, 10`
 
 	rows, err := pool.Query(ctx, query, a.args...)
 	if err != nil {
@@ -72,12 +79,13 @@ ORDER BY 1, 2, 3`
 	type spendRow struct {
 		day, model, provider                          string
 		turns, in, out, cacheRead, cacheCr, cacheCr1h int64
+		background                                    bool
 	}
 	var scanned []spendRow
 	for rows.Next() {
 		var r spendRow
 		if err := rows.Scan(&r.day, &r.model, &r.provider, &r.turns,
-			&r.in, &r.out, &r.cacheRead, &r.cacheCr, &r.cacheCr1h); err != nil {
+			&r.in, &r.out, &r.cacheRead, &r.cacheCr, &r.cacheCr1h, &r.background); err != nil {
 			rows.Close()
 			return QueryResult{}, fmt.Errorf("query spend: scan: %w", err)
 		}
@@ -100,6 +108,7 @@ ORDER BY 1, 2, 3`
 		{Name: "cost_usd", Kind: ColFloat, Format: "usd"},
 		{Name: "priced", Kind: ColInt},
 		{Name: "cache_creation_1h_tokens", Kind: ColInt},
+		{Name: "background", Kind: ColInt},
 	}}
 	// Price only after the DB cursor is released, so a pricer that consults the
 	// model catalog can't contend with an open rows cursor on the pool.
@@ -112,11 +121,16 @@ ORDER BY 1, 2, 3`
 				priced = 1
 			}
 		}
+		background := int64(0)
+		if r.background {
+			background = 1
+		}
 		result.Rows = append(result.Rows, []Entry{
 			StringEntry(r.day), StringEntry(r.model), StringEntry(r.provider),
 			IntEntry(r.turns), IntEntry(r.in), IntEntry(r.out),
 			IntEntry(r.cacheRead), IntEntry(r.cacheCr),
 			FloatEntry(cost), IntEntry(priced), IntEntry(r.cacheCr1h),
+			IntEntry(background),
 		})
 	}
 	return result, nil

@@ -4,12 +4,16 @@ package main
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/insights"
+	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
 
@@ -517,4 +521,102 @@ func TestReviewAcceptancePathsMatchTheVerifyPattern(t *testing.T) {
 	t.Run("drops out-of-scope ids silently", TestConversationReviewDropsOutOfScopeIDSilently)
 	t.Run("unknown model fails whole request", TestConversationReviewUnknownModelFailsWholeRequest)
 	t.Run("known model passes validation", TestConversationReviewKnownModelPassesValidation)
+}
+
+// blockingKeyStore adds the provider-key store's Block operation to the fake
+// used by the provider-key tests.
+type blockingKeyStore struct {
+	*fakeProviderKeyStore
+	blocks []providerkeys.Ref
+	until  []time.Time
+}
+
+func (b *blockingKeyStore) Block(_ context.Context, ref providerkeys.Ref, _ string, until time.Time) error {
+	b.blocks = append(b.blocks, ref)
+	b.until = append(b.until, until)
+	return nil
+}
+
+func TestReviewBlockKeyFailureRecordsTheEffectiveKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	base := newFakeProviderKeyStore()
+	store := &blockingKeyStore{fakeProviderKeyStore: base}
+	keys := newProviderKeys(store, func() *providers.Set { return providers.Default() })
+	q := newReviewQueue(nil, providers.Default(), nil, nil)
+	q.keys = keys
+	sel := providerkeys.Selection{"openrouter": "acme"}
+
+	cause := &llm.KeyUnavailableError{Provider: "openrouter", Err: &providerkeys.MissingError{Provider: "openrouter", Name: "acme"}}
+	q.blockKeyFailure(context.Background(), "owner-1", sel, cause, "")
+	c.Require().Len(store.blocks, 1, "one block recorded")
+	c.Eq("owner-1", store.blocks[0].Owner, "blocked owner")
+	c.Eq("openrouter", store.blocks[0].Provider, "blocked provider")
+	c.Eq("acme", store.blocks[0].Name, "blocked key name")
+
+	// An upstream 401 names no provider; with one resolved provider in the
+	// selection it blocks that provider's effective key.
+	q.blockKeyFailure(context.Background(), "owner-1", sel, &msg.APIError{Status: 401}, "openrouter")
+	c.Require().Len(store.blocks, 2, "upstream 401 blocks too")
+	c.Eq("openrouter", store.blocks[1].Provider, "401 provider")
+	c.Eq("acme", store.blocks[1].Name, "401 key name")
+
+	// A non-key failure records nothing.
+	q.blockKeyFailure(context.Background(), "owner-1", sel, errors.New("transport down"), "")
+	c.Len(store.blocks, 2, "a non-key failure records no block")
+}
+
+func TestReviewBackgroundAnalyzeContextResolvesSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	var owner string
+	c.Require().NoError(pool.QueryRow(ctx,
+		`INSERT INTO conversations.users (username, token_sha256) VALUES ('review-owner', 'tok') RETURNING id::text`).Scan(&owner), "insert user")
+	insertConv := func(keysJSON string) string {
+		t.Helper()
+		var id string
+		var err error
+		if keysJSON == "" {
+			err = pool.QueryRow(ctx,
+				`INSERT INTO conversations.conversation (owner_user_id, origin_entrypoint, driven_by)
+				 VALUES ($1::uuid, 'test', 'server') RETURNING id::text`, owner).Scan(&id)
+		} else {
+			err = pool.QueryRow(ctx,
+				`INSERT INTO conversations.conversation (owner_user_id, origin_entrypoint, driven_by, provider_keys)
+				 VALUES ($1::uuid, 'test', 'server', $2::jsonb) RETURNING id::text`, owner, keysJSON).Scan(&id)
+		}
+		c.Require().NoError(err, "insert conversation")
+		return id
+	}
+
+	store := newFakeProviderKeyStore()
+	store.add(owner, "openrouter", "acme", "sk-or-v1-1234567890", true)
+	store.add(owner, "openrouter", "personal", "sk-or-v1-0987654321", false)
+	keys := newProviderKeys(store, func() *providers.Set { return providers.Default() })
+	q := newReviewQueue(pool, providers.Default(), nil, nil)
+	q.keys = keys
+
+	named := insertConv(`{"openrouter":"personal"}`)
+	runCtx, gotOwner, sel, err := q.backgroundAnalyzeContext(ctx, named)
+	c.Require().NoError(err, "backgroundAnalyzeContext")
+	c.Eq(owner, gotOwner, "owner")
+	c.Eq("personal", sel["openrouter"], "named key resolved")
+	ctxOwner, ctxSel, ok := providerkeys.SelectionFrom(runCtx)
+	c.True(ok, "context carries a selection")
+	c.Eq(owner, ctxOwner, "context owner")
+	c.Eq("personal", ctxSel["openrouter"], "context key name")
+
+	unnamed := insertConv("")
+	_, _, sel, err = q.backgroundAnalyzeContext(ctx, unnamed)
+	c.Require().NoError(err, "backgroundAnalyzeContext default")
+	c.Eq("acme", sel["openrouter"], "owner's default key when the conversation names none")
+
+	ownerless := insertConv("")
+	if _, err := pool.Exec(ctx, `UPDATE conversations.conversation SET owner_user_id = NULL WHERE id = $1::uuid`, ownerless); err != nil {
+		t.Fatalf("clear owner: %v", err)
+	}
+	_, gotOwner, sel, err = q.backgroundAnalyzeContext(ctx, ownerless)
+	c.Require().NoError(err, "backgroundAnalyzeContext ownerless")
+	c.Eq("", gotOwner, "ownerless")
+	c.Eq("central", sel["openrouter"], "ownerless work uses central")
 }

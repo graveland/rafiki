@@ -2,6 +2,7 @@ package recall
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sort"
@@ -10,12 +11,33 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 )
+
+// ErrSummarySkipped says a summary candidate was skipped quietly, not failed:
+// an owner with no usable credential for a ChatGPT-login summary provider, or
+// any other condition that is not worth a failure count.
+var ErrSummarySkipped = errors.New("recall: summary skipped")
+
+// summaryModelProvider is the provider prefix of a configured summary model
+// ("openrouter/z-ai/glm" -> "openrouter"); "" when the model names none.
+func summaryModelProvider(model string) string {
+	provider, _, ok := strings.Cut(model, "/")
+	if !ok {
+		return ""
+	}
+	return provider
+}
 
 // SummarizerOptions configures a Summarizer.
 type SummarizerOptions struct {
-	Store            Store
-	Completer        Completer
+	Store     Store
+	Completer Completer
+	// Provider is the summary model's provider name, resolved by the caller
+	// when the model is bare and would otherwise default. Empty derives it from
+	// the model's prefix.
+	Provider         string
 	MaxSegmentTokens int // 0 = derive only
 	Logger           *slog.Logger
 	Now              func() time.Time // nil = time.Now
@@ -28,6 +50,7 @@ type Summarizer struct {
 	store       Store
 	completer   Completer
 	maxTokens   int
+	provider    string
 	logger      *slog.Logger
 	now         func() time.Time
 	unknownOnce sync.Once
@@ -43,10 +66,15 @@ func NewSummarizer(o SummarizerOptions) *Summarizer {
 	if now == nil {
 		now = time.Now
 	}
+	provider := o.Provider
+	if provider == "" && o.Completer != nil {
+		provider = summaryModelProvider(o.Completer.Model())
+	}
 	return &Summarizer{
 		store:     o.Store,
 		completer: o.Completer,
 		maxTokens: o.MaxSegmentTokens,
+		provider:  provider,
 		logger:    logger,
 		now:       now,
 	}
@@ -75,6 +103,7 @@ func (s *Summarizer) Pass(ctx context.Context) error {
 	convs, err := s.store.EligibleForSummary(ctx, ExcludedEntrypoints, EligibleOpts{
 		PromptVersion: SummaryPromptVersion,
 		Model:         s.completer.Model(),
+		Provider:      s.provider,
 		Limit:         5,
 	})
 	if err != nil {
@@ -101,6 +130,14 @@ func (s *Summarizer) Pass(ctx context.Context) error {
 		if err := s.summarizeConversation(ctx, enabledAt, conv); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if errors.Is(err, ErrSummarySkipped) {
+				s.logger.Debug("recall summaries: skipped the conversation", "conversation", conv.ID)
+				continue
+			}
+			if IsKeyFailure(err) {
+				s.blockKey(ctx, conv, err)
+				continue
 			}
 			s.recordFailure(ctx, conv.ID, err)
 			continue
@@ -179,6 +216,7 @@ func (s *Summarizer) summarizeConversation(ctx context.Context, enabledAt time.T
 		}
 	}
 
+	callCtx := s.selectionContext(ctx, c)
 	spent := 0.0
 	base := kept
 	var prev string
@@ -190,7 +228,7 @@ func (s *Summarizer) summarizeConversation(ctx context.Context, enabledAt time.T
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		completion, err := s.completer.Complete(ctx, c.OwnerUserID, summarySegmentPrompt, rollingUserPrompt(prev, seg.text), SummaryMaxOutputTokens)
+		completion, err := s.completer.Complete(callCtx, c.OwnerUserID, summarySegmentPrompt, rollingUserPrompt(prev, seg.text), SummaryMaxOutputTokens)
 		if err != nil {
 			return err
 		}
@@ -226,7 +264,7 @@ func (s *Summarizer) summarizeConversation(ctx context.Context, enabledAt time.T
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		reduction, err := s.completer.Complete(ctx, c.OwnerUserID, summaryReducePrompt, reduceUserPrompt(chain), SummaryMaxOutputTokens)
+		reduction, err := s.completer.Complete(callCtx, c.OwnerUserID, summaryReducePrompt, reduceUserPrompt(chain), SummaryMaxOutputTokens)
 		if err != nil {
 			return err
 		}
@@ -297,6 +335,40 @@ func (s *Summarizer) clearSpentBackfill(ctx context.Context) error {
 		return s.store.SetState(ctx, "backfill_since", "")
 	}
 	return nil
+}
+
+// selectionContext attaches the conversation's owner and its named key for the
+// summary model's provider to ctx. An empty key name means the owner's default
+// key, then central; a provider-less model gets an empty selection map.
+func (s *Summarizer) selectionContext(ctx context.Context, c ConversationMeta) context.Context {
+	sel := providerkeys.Selection{}
+	if s.provider != "" {
+		sel[s.provider] = c.KeyName
+	}
+	return providerkeys.WithSelection(ctx, c.OwnerUserID, sel)
+}
+
+// blockKey records a failed key for one hour instead of counting a summary
+// failure, so the conversation is left out of pending work until the block
+// expires or the owner's keys change.
+func (s *Summarizer) blockKey(ctx context.Context, conv ConversationMeta, cause error) {
+	provider, name, ok := summaryKeyRef(cause, s.provider)
+	if !ok || conv.OwnerUserID == "" || provider == "" {
+		return
+	}
+	if name == "" {
+		name = conv.KeyName
+	}
+	if name == "" {
+		name = providerkeys.Central
+	}
+	if err := s.store.BlockProviderKey(ctx, conv.OwnerUserID, provider, name, keyFailureReason(cause), keyBlockUntil(s.now())); err != nil {
+		s.logger.Warn("recall summaries: recording key block failed",
+			"conversation", conv.ID, "provider", provider, "key", name, "err", err)
+		return
+	}
+	s.logger.Debug("recall summaries: provider key unavailable; skipped the conversation",
+		"conversation", conv.ID, "provider", provider, "key", name)
 }
 
 // recordFailure notes one conversation's failure on the summary-failure
