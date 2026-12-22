@@ -619,6 +619,7 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		HomeExecutor:       "home",
 		WorkspaceTools:     "rafiki",
 		Secrets:            &rafikiv1.StringList{Items: []string{"all", "aws-*"}},
+		ProviderKeys:       &rafikiv1.ProviderKeys{Keys: map[string]string{"openrouter": "acme"}},
 		Pins: []*rafikiv1.PinSpec{
 			{Text: "Use the private test database", Why: "isolation"},
 			{MemoryPath: "projects.rafiki.testing.gates", Why: "verification"},
@@ -643,7 +644,12 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	}
 
 	clone := cloneRequest(req)
-	c.True(proto.Equal(req, clone), "cloneRequest must copy every field")
+	want := proto.CloneOf(req)
+	// A compaction fork never carries the source's provider keys as explicit
+	// keys: the daemon's source rule chooses them from the fork edge.
+	want.ProviderKeys = nil
+	c.True(proto.Equal(want, clone), "cloneRequest must copy every field except provider_keys")
+	c.Nil(clone.GetProviderKeys(), "cloneRequest must clear provider_keys")
 	clone.Name = "changed"
 	c.Eq("name", req.GetName(), "the clone is not the caller's message")
 
@@ -651,6 +657,34 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c.Eq("projects.rafiki.testing.gates", req.Pins[1].GetMemoryPath(), "the clone must own its pin slice")
 	clone.Pins[0].Text = "changed text"
 	c.Eq("Use the private test database", req.Pins[0].GetText(), "the clone must own its pin messages")
+}
+
+// TestCompactForkClearsProviderKeys pins that neither spawn a compaction fork
+// makes carries the caller's provider keys as explicit keys: the daemon picks
+// them from the fork edge, so the source's selection travels that way and not
+// through an explicit map.
+func TestCompactForkClearsProviderKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &fakeControl{
+		spawnIDs: []string{intermediateID, forkID},
+		history: func(call int) []*rafikiv1.Event {
+			events := []*rafikiv1.Event{userTextEvent(0, "the prompt"), assistantTextEvent(1, "the reply")}
+			if call > 1 {
+				events = append(events, boundaryEvent(2))
+			}
+			return events
+		},
+	}
+	opt := fastOptions()
+	opt.DestWindow = 200_000
+
+	request := baseRequest()
+	request.ProviderKeys = &rafikiv1.ProviderKeys{Keys: map[string]string{"openrouter": "acme"}}
+	_, err := Run(context.Background(), f, request, opt)
+	c.Require().NoError(err, "run")
+	c.Require().Len(f.spawns, 2, "one intermediate and one fork")
+	c.Nil(f.spawns[0].GetProviderKeys(), "intermediate provider_keys")
+	c.Nil(f.spawns[1].GetProviderKeys(), "fork provider_keys")
 }
 
 // TestCompactForkKeepsNotify pins that the notify policy rides every spawn the

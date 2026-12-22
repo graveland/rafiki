@@ -597,6 +597,7 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		ParentChildID:      m.GetParentChildId(),
 		ExecutorSelector:   m.GetExecutorSelector(),
 		Executors:          m.GetExecutors(),
+		ProviderKeys:       providerKeysFromProto(m.GetProviderKeys()),
 		Secrets:            stringListPtr(m.GetSecrets()),
 		Pins:               presets.PinsFromProto(m.GetPins()),
 		SkipDerivedIndex:   m.GetSkipDerivedIndex(),

@@ -377,6 +377,16 @@ var controlPolicyTable = map[string]controlPolicy{
 	"PutSecretValue":          policyNamedUser,
 	"ImportSecretDefinitions": policyNamedUser,
 
+	// Provider keys are namedUser for the same reason as secret definitions:
+	// the owner is always the caller's own durable user id, so the unix socket
+	// has no owner to act as and every child credential is refused, and no RPC
+	// returns a value.
+	"PutProviderKey":        policyNamedUser,
+	"ListProviderKeys":      policyNamedUser,
+	"SetDefaultProviderKey": policyNamedUser,
+	"DeleteProviderKey":     policyNamedUser,
+	"SetBackgroundSpend":    policyNamedUser,
+
 	// Operator questions. AnswerQuestion, AnswerGroup and WatchQuestions are
 	// namedUser: an answer is the person's decision and a child credential can
 	// never answer or watch. The other six are namedUserOrChildToken, because

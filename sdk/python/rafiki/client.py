@@ -473,6 +473,7 @@ class Client:
         executor_ref: "str | None" = None,
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
+        provider_keys: "dict | _gen.control_pb.ProviderKeys | None" = None,
         pins: "list[dict | _gen.control_pb.PinSpec] | None" = None,
         home_executor: "str | None" = None,
         script: "dict | _gen.control_pb.SpawnRequest.ScriptSpec | None" = None,
@@ -566,6 +567,13 @@ class Client:
         set AND every ancestor's, so a child can narrow but never widen. A
         bare string raises ``TypeError``.
 
+        ``provider_keys`` selects which stored key each provider uses, as a
+        dict mapping provider name to key name (or ``"central"`` for the
+        daemon's own key), or a generated ``ProviderKeys``. ``None`` leaves the
+        field absent so the parent, source, preset, default and central keys
+        still apply; ``{}`` is an explicit empty selection, distinct from
+        ``None``. A child credential may not set it (the daemon refuses it).
+
         ``pins`` is a list of pinned instructions. Each dict (or generated
         ``PinSpec``) sets exactly one of ``text`` and ``memory_path`` and a
         nonempty ``why``. Supply at most 32 entries. The new child must be
@@ -640,6 +648,9 @@ class Client:
             # Tri-state: None stays absent (inherit), [] becomes an EMPTY
             # StringList (none), a list becomes those patterns.
             req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
+        if provider_keys is not None:
+            # Tri-state: None stays absent, {} becomes a present empty message.
+            req.provider_keys = _provider_keys(provider_keys)
         resp = self._call("Spawn", req, _gen.control_pb.SpawnResponse)
         child_id = resp.child_id
         for w in resp.warnings:
@@ -668,31 +679,36 @@ class Client:
         *,
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
+        provider_keys: "dict | _gen.control_pb.ProviderKeys | None" = None,
         notify: "str | None" = None,
         context_warning: "str | None" = None,
     ) -> _gen.control_pb.SetSettingsResponse:
-        """Replace a child's executor set, secret set, notify policy and/or
-        context warning level.
+        """Replace a child's executor set, secret set, provider key selection,
+        notify policy and/or context warning level.
 
         Operator credential only: a child credential is refused. ``None``
         leaves a field unchanged. ``executors`` and ``secrets`` are lists:
         ``secrets=[]`` is a PRESENT EMPTY set meaning none (distinct from
-        ``None``, which leaves the set unchanged). ``notify`` is ``"all"`` or
+        ``None``, which leaves the set unchanged). ``provider_keys`` is a dict
+        mapping provider name to key name (or ``"central"``), or a generated
+        ``ProviderKeys``: a present map replaces the listed providers and keeps
+        the others. ``notify`` is ``"all"`` or
         ``"result"``. ``context_warning`` is ``"default"`` to clear the
         setting, or a decimal fraction of the model window from 0.3 to 0.9:
         the level at which the daemon warns the child to compact, and the
         response echoes ``"default"`` or the stored fraction. At least one of
-        the four fields is required and raises ValueError before any request.
+        the five fields is required and raises ValueError before any request.
         The write is atomic across the fields given, and the response echoes
         only those fields, holding the values now stored."""
         if (
             executors is None
             and secrets is None
+            and provider_keys is None
             and notify is None
             and context_warning is None
         ):
             raise ValueError(
-                "set at least one of executors, secrets, notify, context_warning"
+                "set at least one of executors, secrets, provider_keys, notify, context_warning"
             )
         if isinstance(executors, (str, bytes)):
             # list("greyshift") would silently address one-letter executors.
@@ -705,6 +721,8 @@ class Client:
             req.executors = _gen.control_pb.StringList(items=[str(s) for s in executors])
         if secrets is not None:
             req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
+        if provider_keys is not None:
+            req.provider_keys = _provider_keys(provider_keys)
         if notify is not None:
             req.notify = notify
         if context_warning is not None:
@@ -1220,6 +1238,63 @@ class Client:
             req,
             _gen.control_pb.ImportSecretDefinitionsResponse,
         )
+
+    # -- provider keys -------------------------------------------------------
+
+    def put_provider_key(
+        self,
+        provider: str,
+        name: str,
+        value: "str | bytes",
+        *,
+        make_default: bool = False,
+    ) -> _gen.control_pb.ProviderKeyRow:
+        """Store one of the calling user's API keys for a provider under
+        ``name``. ``value`` is the key itself (a string or UTF-8 bytes) and is
+        never returned: the answer carries only the row's metadata and
+        ``hint``, its last four characters (empty for a value shorter than 16
+        characters). ``make_default`` makes it the provider's default key.
+        Needs a user credential: the owner is always the caller, and a child
+        credential is refused ``permission_denied``."""
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        req = _gen.control_pb.PutProviderKeyRequest(
+            provider=provider, name=name, value=value, make_default=make_default
+        )
+        return self._call("PutProviderKey", req, _gen.control_pb.PutProviderKeyResponse).row
+
+    def list_provider_keys(self) -> _gen.control_pb.ListProviderKeysResponse:
+        """The calling user's stored provider keys: each row names provider and
+        key name, its default flag and last four characters (never the value),
+        plus whether background work may spend the user's keys
+        (``background_spend``) and the providers the daemon holds its own
+        central key for. Needs a user credential."""
+        req = _gen.control_pb.ListProviderKeysRequest()
+        return self._call("ListProviderKeys", req, _gen.control_pb.ListProviderKeysResponse)
+
+    def set_default_provider_key(self, provider: str, name: str) -> None:
+        """Make ``name`` the default key for ``provider``. Needs a user
+        credential; an unknown key raises ConnectError ``not_found``."""
+        req = _gen.control_pb.SetDefaultProviderKeyRequest(provider=provider, name=name)
+        self._call("SetDefaultProviderKey", req, _gen.control_pb.SetDefaultProviderKeyResponse)
+
+    def delete_provider_key(
+        self, provider: str, name: str, *, force: bool = False
+    ) -> _gen.control_pb.DeleteProviderKeyResponse:
+        """Delete one of the caller's stored keys. Without ``force`` a key a
+        live agent is using is not deleted and ``in_use_by`` lists those
+        agents; with ``force`` it is deleted anyway. Needs a user credential."""
+        req = _gen.control_pb.DeleteProviderKeyRequest(
+            provider=provider, name=name, force=force
+        )
+        return self._call("DeleteProviderKey", req, _gen.control_pb.DeleteProviderKeyResponse)
+
+    def set_background_spend(self, enabled: bool) -> None:
+        """Turn background work (conversation summaries, reviews and
+        embeddings) spending the calling user's keys on or off. Needs a user
+        credential."""
+        req = _gen.control_pb.SetBackgroundSpendRequest(enabled=bool(enabled))
+        self._call("SetBackgroundSpend", req, _gen.control_pb.SetBackgroundSpendResponse)
 
     # ── recall and memories ──────────────────────────────────────────────────
 
@@ -2484,6 +2559,14 @@ def _pin_specs(pins: "list[dict | _gen.control_pb.PinSpec]") -> "list[_gen.contr
     return [p if isinstance(p, _gen.control_pb.PinSpec) else _gen.control_pb.PinSpec(**p) for p in pins]
 
 
+def _provider_keys(keys) -> _gen.control_pb.ProviderKeys:
+    if isinstance(keys, _gen.control_pb.ProviderKeys):
+        return keys
+    if isinstance(keys, dict):
+        return _gen.control_pb.ProviderKeys(keys={str(k): str(v) for k, v in keys.items()})
+    raise TypeError("provider_keys must be a dict of provider name to key name, or ProviderKeys")
+
+
 def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
     fields = {f.name for f in dataclasses.fields(_gen.control_pb.PresetRow)}
     unknown = sorted(set(d) - fields)
@@ -2497,6 +2580,8 @@ def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
             kw[k] = _gen.control_pb.StringList(items=[str(x) for x in kw[k]])
     if kw.get("pins") is not None:
         kw["pins"] = _pin_specs(kw["pins"])
+    if kw.get("provider_keys") is not None:
+        kw["provider_keys"] = _provider_keys(kw["provider_keys"])
     return _gen.control_pb.PresetRow(**kw)
 
 

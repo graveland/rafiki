@@ -86,6 +86,18 @@ func TestMcpLoginRPCsAreOwnerExempt(t *testing.T) {
 	}
 }
 
+// TestProviderKeyRPCsOwnerIsolation pins the owner-isolation class of the five
+// provider-key verbs: ListProviderKeys is ownerFiltered and the four writes
+// are ownerGuarded. Their handler resolves the owner from the connection, and
+// the policy gate admits only a named user credential.
+func TestProviderKeyRPCsOwnerIsolation(t *testing.T) {
+	c := assert.NewCollecting(t)
+	c.Eq(ownerFiltered, ownerIsolationTable["ListProviderKeys"], "ListProviderKeys")
+	for _, name := range []string{"PutProviderKey", "SetDefaultProviderKey", "DeleteProviderKey", "SetBackgroundSpend"} {
+		c.Eq(ownerGuarded, ownerIsolationTable[name], "%s", name)
+	}
+}
+
 // TestOwnerGuardForIdentityShapes pins the source's identity table: only a
 // non-admin user credential resolves a guard. Everything else — the unix
 // socket's local trust, an admin, a child credential (ChildScope governs), and

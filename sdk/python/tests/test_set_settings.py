@@ -85,7 +85,7 @@ def test_set_settings_requires_a_field_before_io():
         return response_cls()
 
     client._call = fake_call
-    with pytest.raises(ValueError, match="set at least one of executors, secrets, notify, context_warning"):
+    with pytest.raises(ValueError, match="set at least one of executors, secrets, provider_keys, notify, context_warning"):
         client.set_settings("c_1")
     assert calls == []
 

@@ -664,6 +664,60 @@ impl Client {
         self.unary("ImportSecretDefinitions", req).await
     }
 
+    // -- provider keys -------------------------------------------------------
+
+    /// Store one of the calling user's API keys for a provider under `name`.
+    /// `value` is the key itself and is never returned: the answer carries only
+    /// the row's metadata and `hint`, its last four characters (empty for a
+    /// value shorter than 16 characters). `make_default` makes it the provider's
+    /// default key. Needs a user credential: the owner is always the caller,
+    /// and a child credential is `permission_denied`.
+    pub async fn put_provider_key(
+        &self,
+        req: &pb::PutProviderKeyRequest,
+    ) -> Result<pb::PutProviderKeyResponse, Error> {
+        self.unary("PutProviderKey", req).await
+    }
+
+    /// The calling user's stored provider keys: each row names the provider and
+    /// key name, its default flag and last four characters (never the value),
+    /// plus whether background work may spend the user's keys and the providers
+    /// the daemon holds its own central key for. Needs a user credential.
+    pub async fn list_provider_keys(
+        &self,
+        req: &pb::ListProviderKeysRequest,
+    ) -> Result<pb::ListProviderKeysResponse, Error> {
+        self.unary("ListProviderKeys", req).await
+    }
+
+    /// Make `name` the default key for `provider`. Needs a user credential; an
+    /// unknown key is `not_found`.
+    pub async fn set_default_provider_key(
+        &self,
+        req: &pb::SetDefaultProviderKeyRequest,
+    ) -> Result<pb::SetDefaultProviderKeyResponse, Error> {
+        self.unary("SetDefaultProviderKey", req).await
+    }
+
+    /// Delete one of the caller's stored keys. Without `force` a key a live
+    /// agent is using is not deleted and `in_use_by` lists those agents; with
+    /// `force` it is deleted anyway. Needs a user credential.
+    pub async fn delete_provider_key(
+        &self,
+        req: &pb::DeleteProviderKeyRequest,
+    ) -> Result<pb::DeleteProviderKeyResponse, Error> {
+        self.unary("DeleteProviderKey", req).await
+    }
+
+    /// Turn background work (conversation summaries, reviews and embeddings)
+    /// spending the calling user's keys on or off. Needs a user credential.
+    pub async fn set_background_spend(
+        &self,
+        req: &pb::SetBackgroundSpendRequest,
+    ) -> Result<pb::SetBackgroundSpendResponse, Error> {
+        self.unary("SetBackgroundSpend", req).await
+    }
+
     // ── operator questions ───────────────────────────────────────────────────
     //
     // A question is a record the operator opens, never a retelling: every

@@ -52,11 +52,13 @@ following `StreamEvents` can also receive child-scoped `warning` events. A
 memory omission warning means that relaunch withheld a saved, eligible,
 nonempty block, not that the child started without one.
 
-`client.set_settings(child_id, executors=..., secrets=..., notify=...,
-context_warning=...)` is operator-credential-only (a child credential is
-refused). It replaces only the fields you pass: `None` leaves a field
+`client.set_settings(child_id, executors=..., secrets=..., provider_keys=...,
+notify=..., context_warning=...)` is operator-credential-only (a child credential
+is refused). It replaces only the fields you pass: `None` leaves a field
 unchanged, `executors` and `secrets` are lists (`secrets=[]` is a present
-empty set meaning none), `notify` is `"all"` or `"result"`, and
+empty set meaning none), `provider_keys` is a dict mapping provider name to key
+name (or `"central"`) and a present map replaces the listed providers while
+keeping the others, `notify` is `"all"` or `"result"`, and
 `context_warning` is `"default"` to clear the setting, or a decimal fraction
 of the model window from 0.3 to 0.9 (the level at which the daemon warns the
 child to compact). Anything else raises `ValueError` before any request. At
@@ -180,6 +182,8 @@ c.stop(child)                             # graceful, then the kill ladder;
 # Presets (owner-scoped; a child credential may read, only a user may put).
 # put_preset takes a PresetRow or `rafiki preset get -j`'s dict shape:
 # tools/skills/mcp_servers/secrets absent = the kind's default, [] = none.
+# provider_keys absent = the preset does not set it, {} = an explicit empty
+# selection; a child credential never sees a preset's key names.
 seats = c.list_presets("review:")         # latest live row per name
 seat  = c.get_preset("review:reviewer")   # not_found raises ConnectError
 c.put_preset({"name": "review:reviewer", "kind": "fundi", "model": "...", "skills": []})
@@ -216,6 +220,23 @@ print(out.updated, [(m.key, m.reason) for m in out.missing])
 # for a top-level spawn), [] means none, and a list is that set. A child can
 # narrow what it was given but never widen it.
 remote = c.spawn(preset="impl", secrets=["github", "aws-*"])
+
+# Provider keys (per-user API keys; the owner is always the caller, and no RPC
+# returns a value: a row carries only its last four characters as `hint`).
+row = c.put_provider_key("openrouter", "acme", "sk-...", make_default=True)
+keys = c.list_provider_keys()               # rows, background_spend, central_providers
+c.set_default_provider_key("openrouter", "acme")
+out = c.delete_provider_key("openrouter", "acme")  # not deleted while in use;
+                                           # out.in_use_by lists the live agents
+c.delete_provider_key("openrouter", "acme", force=True)
+c.set_background_spend(False)              # never spend these keys on summaries/embeddings
+
+# `provider_keys` on a spawn maps provider name to key name (or "central"):
+# None leaves it absent (parent, source, preset, default and central still
+# apply) and {} is an explicit empty selection. A child credential may not
+# set it; its own selection is inherited from its parent and never listed.
+scoped = c.spawn("audit this", kind="fundi",
+                 provider_keys={"openrouter": "acme"})
 
 # Pinned instructions render at each launch. Each entry has exactly one of text
 # or memory_path and a nonempty why. The new child must be allowed to read

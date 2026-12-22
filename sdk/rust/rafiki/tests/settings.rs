@@ -48,6 +48,7 @@ async fn set_settings_sends_present_fields_only() {
                 items: vec!["pima".to_string(), "silvershift".to_string()],
             }),
             secrets: None,
+            provider_keys: None,
             notify: Some("result".to_string()),
             context_warning: None,
         }
@@ -62,6 +63,7 @@ async fn set_settings_sends_present_fields_only() {
             items: vec!["pima".to_string(), "silvershift".to_string()],
         }),
         secrets: None,
+        provider_keys: None,
         notify: Some("result".to_string()),
         context_warning: None,
     };
@@ -94,6 +96,7 @@ async fn set_settings_present_empty_secrets_is_present() {
             child_id: "c_1".to_string(),
             executors: None,
             secrets: Some(pb::StringList { items: vec![] }),
+            provider_keys: None,
             notify: None,
             context_warning: None,
         }
@@ -106,6 +109,7 @@ async fn set_settings_present_empty_secrets_is_present() {
         child_id: "c_1".to_string(),
         executors: None,
         secrets: Some(pb::StringList { items: vec![] }),
+        provider_keys: None,
         notify: None,
         context_warning: None,
     };
@@ -141,6 +145,7 @@ async fn set_settings_context_warning_is_sent_and_echoed() {
             child_id: "c_1".to_string(),
             executors: None,
             secrets: None,
+            provider_keys: None,
             notify: None,
             context_warning: Some("0.6".to_string()),
         }
@@ -153,6 +158,7 @@ async fn set_settings_context_warning_is_sent_and_echoed() {
         child_id: "c_1".to_string(),
         executors: None,
         secrets: None,
+        provider_keys: None,
         notify: None,
         context_warning: Some("0.6".to_string()),
     };
@@ -182,6 +188,7 @@ async fn set_settings_context_warning_default_clears() {
             child_id: "c_1".to_string(),
             executors: None,
             secrets: None,
+            provider_keys: None,
             notify: None,
             context_warning: Some("default".to_string()),
         }
@@ -194,6 +201,7 @@ async fn set_settings_context_warning_default_clears() {
         child_id: "c_1".to_string(),
         executors: None,
         secrets: None,
+        provider_keys: None,
         notify: None,
         context_warning: Some("default".to_string()),
     };

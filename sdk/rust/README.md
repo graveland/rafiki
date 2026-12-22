@@ -97,6 +97,8 @@ idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
 `delete_secret_definition`, `put_secret_value`, `import_secret_definitions`,
+`put_provider_key`, `list_provider_keys`, `set_default_provider_key`,
+`delete_provider_key`, `set_background_spend`,
 `list_questions`, `get_question`, `watch_questions(req, idle)`,
 `create_question`, `update_question`, `withdraw_question`, `reply_question`,
 `answer_question`, `answer_group`.
@@ -196,6 +198,14 @@ an empty `items` list means none; a non-empty one is that set. Stored as
 patterns and never expanded at spawn, and checked at use against the child's
 set AND every ancestor's, so a child can narrow what it was given but never
 widen it.
+
+`SpawnRequest.provider_keys` selects which stored key each provider uses as a
+`pb::ProviderKeys { keys: HashMap<String, String> }` mapping provider name to key
+name (or `"central"` for the daemon's own key). TRI-STATE: `None` leaves the
+field absent so the parent, source, preset, default and central keys still
+apply; a present message with an empty map is an explicit empty selection. The
+field is operator-only, so a child credential may not set it; the child's own
+selection is inherited from its parent and never listed in its summary.
 
 Set `SpawnRequest.pins` to supply pinned instructions rendered into the
 child's system prompt at each launch. Each `pb::PinSpec` sets exactly one of
@@ -316,8 +326,10 @@ below the live count kills nothing: the next spawn under it is refused
 `at_capacity`. `ChildSummary.max_children` (31) reports the stored cap.
 
 `set_settings` takes a `SetSettingsRequest` naming the child and any of
-`executors`, `secrets`, `notify` and `context_warning`; an omitted field is
-left unchanged, and a present-empty `secrets` list means none.
+`executors`, `secrets`, `provider_keys`, `notify` and `context_warning`; an
+omitted field is left unchanged, and a present-empty `secrets` list means none.
+A present `provider_keys` map replaces the listed providers and keeps the
+others.
 `context_warning` is `"default"` to clear the setting, or a decimal fraction
 of the model window from 0.3 to 0.9, the level at which the daemon warns the
 child to compact; an empty or zero value is refused `invalid_argument`. At
@@ -462,6 +474,21 @@ to rewrite existing definitions from their entry's metadata (reported in
 caller has, and an entry that is gone or unreadable is listed in `missing` and
 never deleted. The answer's lists account for every key the import looked at. A
 daemon with no Vault configured answers `unavailable`.
+
+`put_provider_key` / `list_provider_keys` / `set_default_provider_key` /
+`delete_provider_key` / `set_background_spend` manage the CALLING USER's own
+per-provider API keys. The owner is resolved from the connection, never from a
+request field, so an admin gets no cross-owner read or write; all five are
+`namedUser` and refuse the unix socket's local trust and every child
+credential (`permission_denied`). No response ever carries a key value:
+`ProviderKeyRow` has the provider, name, last four characters as `hint` (empty
+for a value shorter than 16 characters), the default flag and a version.
+`list_provider_keys` also answers whether background work may spend the user's
+keys (`background_spend`) and the providers the daemon holds its own central
+key for (`central_providers`). `delete_provider_key` without `force` does not
+remove a key a live agent is using and returns those agents in `in_use_by`;
+with `force` it deletes anyway. `set_background_spend` turns conversation
+summaries, reviews and embeddings spending the user's keys on or off.
 
 ### Operator questions
 

@@ -61,6 +61,8 @@ func setOperatorOnlyField(t *testing.T, req *rafikiv1.SpawnRequest, fd protorefl
 		m.Set(fd, protoreflect.ValueOfBool(true))
 	case fd.Kind() == protoreflect.StringKind:
 		m.Set(fd, protoreflect.ValueOfString("x"))
+	case fd.Kind() == protoreflect.MessageKind:
+		m.Set(fd, m.NewField(fd))
 	default:
 		t.Fatalf("field %s: unsupported kind %v for this test", fd.Name(), fd.Kind())
 	}
@@ -80,7 +82,7 @@ const (
 
 // Fields outside the original operator-only range are classified explicitly.
 func isOperatorOnlyField(n protoreflect.FieldNumber) bool {
-	return (n >= operatorOnlyFieldMin && n <= operatorOnlyFieldMax) || n == 41 || n == 42 // carry_schedules_from, adopt_children_from
+	return (n >= operatorOnlyFieldMin && n <= operatorOnlyFieldMax) || n == 41 || n == 42 || n == 43 // carry_schedules_from, adopt_children_from, provider_keys
 }
 
 // childAllowedFieldNumbers mirrors verbs.go's childAllowedSpawnFields (fields

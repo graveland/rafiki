@@ -36,6 +36,7 @@ func TestPresetProtoRoundTripTriState(t *testing.T) {
 			record: Record{
 				ID: 2, Name: "b", Kind: KindFundi, Labels: map[string]string{},
 				Tools: []string{}, Skills: []string{}, MCPServers: []string{}, Secrets: []string{},
+				ProviderKeys: map[string]string{},
 				ContextFiles: ptr(false),
 				MaxCost:      ptr(0.0), MaxDepth: ptr(0), MaxChildren: ptr(0),
 				CreatedAt: created, DeletedAt: &deleted,
@@ -51,6 +52,7 @@ func TestPresetProtoRoundTripTriState(t *testing.T) {
 				Skills:       []string{"b"},
 				MCPServers:   []string{"c"},
 				Secrets:      []string{"all", "aws-*"},
+				ProviderKeys: map[string]string{"openrouter": "acme"},
 				ContextFiles: ptr(false),
 				SystemPrompt: "sys", AppendSystemPrompt: "append",
 				MaxCost: ptr(1.5), MaxDepth: ptr(2), MaxChildren: ptr(3),
@@ -77,6 +79,16 @@ func TestPresetProtoRoundTripTriState(t *testing.T) {
 		assertPtrEqual(t, tc.name+"/max_cost", tc.record.MaxCost, got.MaxCost)
 		assertPtrEqual(t, tc.name+"/max_depth", tc.record.MaxDepth, got.MaxDepth)
 		assertPtrEqual(t, tc.name+"/max_children", tc.record.MaxChildren, got.MaxChildren)
+
+		if (tc.record.ProviderKeys == nil) != (got.ProviderKeys == nil) {
+			t.Errorf("%s: provider_keys nil-ness changed: want nil=%v, got nil=%v", tc.name, tc.record.ProviderKeys == nil, got.ProviderKeys == nil)
+		} else if len(tc.record.ProviderKeys) != len(got.ProviderKeys) {
+			t.Errorf("%s: provider_keys = %v, want %v", tc.name, got.ProviderKeys, tc.record.ProviderKeys)
+		} else {
+			for k, v := range tc.record.ProviderKeys {
+				c.Eq(v, got.ProviderKeys[k], "%s: provider_keys[%q] = %q, want", tc.name, k, got.ProviderKeys[k])
+			}
+		}
 
 		if (tc.record.Labels == nil) != (got.Labels == nil) {
 			t.Errorf("%s: labels nil-ness changed: want nil=%v, got nil=%v", tc.name, tc.record.Labels == nil, got.Labels == nil)

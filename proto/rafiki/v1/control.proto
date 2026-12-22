@@ -390,6 +390,10 @@ message ChildSummary {
   string notify = 34;
   // context_warning is the child's stored warning level: "" (the adaptive default) or a fraction of the window such as "0.6".
   string context_warning = 35;
+  // provider_keys is the child's provider key selection: provider name to key
+  // name. Omitted for a child credential's reads; present-empty is an explicit
+  // empty selection, distinct from absent.
+  ProviderKeys provider_keys = 36;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -625,6 +629,12 @@ message SpawnRequest {
   // carry_schedules_from. The source must have the new child's owner.
   string adopt_children_from = 42;
 
+  // Operator-only. The child's provider key selection: provider name to key
+  // name, or "central" for the daemon's own key. Absent means no explicit
+  // choice (the parent, source, preset, default and central keys still apply);
+  // a present empty message is an explicit empty selection.
+  ProviderKeys provider_keys = 43;
+
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
   // spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -739,33 +749,40 @@ message SetBudgetResponse {
   optional int32 max_children = 3;
 }
 
-// SetSettingsRequest replaces a child's executor set, secret set, notify
-// policy and/or context warning level with OPERATOR authority only (a child
-// credential is refused: a child must never widen or rewrite another agent's
-// sets). Every field is optional: absent means unchanged. executors names
-// machine labels or ids, or the single entry "all"; present-empty is not
-// allowed for executors. secrets are patterns; present-empty means none.
-// notify is "" or "all" (the default) or "result". context_warning is
-// "default" (clear the setting) or a fraction of the window from 0.3 to 0.9;
-// an empty or zero value is refused, never read as a reset. At least one
-// field must be present. The write is atomic across the present fields.
+// SetSettingsRequest replaces a child's executor set, secret set, provider key
+// selection, notify policy and/or context warning level with OPERATOR authority
+// only (a child credential is refused: a child must never widen or rewrite
+// another agent's sets). Every field is optional: absent means unchanged.
+// executors names machine labels or ids, or the single entry "all";
+// present-empty is not allowed for executors. secrets are patterns;
+// present-empty means none. provider_keys replaces the listed providers of the
+// child's selection and keeps the others; its message presence says whether a
+// selection was supplied. notify is "" or "all" (the default) or "result".
+// context_warning is "default" (clear the setting) or a fraction of the window
+// from 0.3 to 0.9; an empty or zero value is refused, never read as a reset.
+// At least one field must be present. The write is atomic across the present
+// fields.
 message SetSettingsRequest {
   string child_id = 1;
   optional StringList executors = 2;
   optional StringList secrets = 3;
   optional string notify = 4;
   optional string context_warning = 5;
+  // provider_keys replaces the listed providers of the child's selection and
+  // keeps the others. Absent means unchanged.
+  ProviderKeys provider_keys = 6;
 }
 // SetSettingsResponse echoes only the fields the request carried, holding
 // the value now stored: executors as ids (or ["all"]), secrets as
 // patterns, notify as "all" or "result", context_warning as "default" or
-// the stored fraction.
+// the stored fraction, provider_keys as the selection after the change.
 message SetSettingsResponse {
   string child_id = 1;
   optional StringList executors = 2;
   optional StringList secrets = 3;
   optional string notify = 4;
   optional string context_warning = 5;
+  ProviderKeys provider_keys = 6;
 }
 
 // RenameRequest renames a live child and every conversation linked to it
@@ -1931,6 +1948,17 @@ service Control {
   // Unavailable.
   rpc ImportSecretDefinitions(ImportSecretDefinitionsRequest) returns (ImportSecretDefinitionsResponse);
 
+  // Provider keys are WRITE-ONLY over this plane: no RPC returns a value, and a
+  // row carries only its last four characters as hint. The owner is never a
+  // request field: it is the caller's own durable user id. All five are
+  // namedUser in the policy table, so the unix socket's local trust and every
+  // child credential are refused.
+  rpc PutProviderKey(PutProviderKeyRequest) returns (PutProviderKeyResponse);
+  rpc ListProviderKeys(ListProviderKeysRequest) returns (ListProviderKeysResponse);
+  rpc SetDefaultProviderKey(SetDefaultProviderKeyRequest) returns (SetDefaultProviderKeyResponse);
+  rpc DeleteProviderKey(DeleteProviderKeyRequest) returns (DeleteProviderKeyResponse);
+  rpc SetBackgroundSpend(SetBackgroundSpendRequest) returns (SetBackgroundSpendResponse);
+
   // ─── Operator questions ─────────────────────────────────────────────────
   // A question is a record the operator opens, never a retelling: every client
   // shows the record as it now stands, and an answer binds to the revision the
@@ -2225,6 +2253,10 @@ message PresetRow {
   StringList secrets = 25;
   // Pinned instructions applied when spawning from this preset.
   repeated PinSpec pins = 26;
+  // ProviderKeys is the preset's selection of user provider keys: provider
+  // name to key name. Absent means the preset does not set it; present-empty
+  // is an explicit empty selection. Omitted from reads for a child credential.
+  ProviderKeys provider_keys = 27;
 
   reserved 20, 21;
 }
@@ -3744,3 +3776,48 @@ message ImportSecretDefinitionsResponse {
   repeated string updated = 4;
   repeated ImportSkipped missing = 5;
 }
+
+// ProviderKeyRow never carries the value; hint is its last four characters.
+message ProviderKeyRow {
+  string provider = 1;
+  string name = 2;
+  string hint = 3;
+  bool is_default = 4;
+  int64 version = 5;
+  google.protobuf.Timestamp created_at = 6;
+  google.protobuf.Timestamp updated_at = 7;
+}
+message PutProviderKeyRequest {
+  string provider = 1;
+  string name = 2;
+  string value = 3;
+  bool make_default = 4;
+}
+message PutProviderKeyResponse { ProviderKeyRow row = 1; }
+message ListProviderKeysRequest {}
+// central_providers are the providers the daemon has its own key for.
+message ListProviderKeysResponse {
+  repeated ProviderKeyRow rows = 1;
+  bool background_spend = 2;
+  repeated string central_providers = 3;
+}
+message SetDefaultProviderKeyRequest {
+  string provider = 1;
+  string name = 2;
+}
+message SetDefaultProviderKeyResponse {}
+message DeleteProviderKeyRequest {
+  string provider = 1;
+  string name = 2;
+  bool force = 3;
+}
+// in_use_by lists the caller's live agents using the key. Without force, a key in
+// use is not deleted and this is non-empty.
+message DeleteProviderKeyResponse {
+  bool deleted = 1;
+  repeated string in_use_by = 2;
+}
+message SetBackgroundSpendRequest { bool enabled = 1; }
+message SetBackgroundSpendResponse {}
+// ProviderKeys maps a provider name to a key name, or "central".
+message ProviderKeys { map<string, string> keys = 1; }

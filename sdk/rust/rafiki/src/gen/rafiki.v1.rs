@@ -1063,6 +1063,11 @@ pub struct ChildSummary {
     /// context_warning is the child's stored warning level: "" (the adaptive default) or a fraction of the window such as "0.6".
     #[prost(string, tag = "35")]
     pub context_warning: ::prost::alloc::string::String,
+    /// provider_keys is the child's provider key selection: provider name to key
+    /// name. Omitted for a child credential's reads; present-empty is an explicit
+    /// empty selection, distinct from absent.
+    #[prost(message, optional, tag = "36")]
+    pub provider_keys: ::core::option::Option<ProviderKeys>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1308,6 +1313,12 @@ pub struct SpawnRequest {
     /// carry_schedules_from. The source must have the new child's owner.
     #[prost(string, tag = "42")]
     pub adopt_children_from: ::prost::alloc::string::String,
+    /// Operator-only. The child's provider key selection: provider name to key
+    /// name, or "central" for the daemon's own key. Absent means no explicit
+    /// choice (the parent, source, preset, default and central keys still apply);
+    /// a present empty message is an explicit empty selection.
+    #[prost(message, optional, tag = "43")]
+    pub provider_keys: ::core::option::Option<ProviderKeys>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -1474,16 +1485,19 @@ pub struct SetBudgetResponse {
     #[prost(int32, optional, tag = "3")]
     pub max_children: ::core::option::Option<i32>,
 }
-/// SetSettingsRequest replaces a child's executor set, secret set, notify
-/// policy and/or context warning level with OPERATOR authority only (a child
-/// credential is refused: a child must never widen or rewrite another agent's
-/// sets). Every field is optional: absent means unchanged. executors names
-/// machine labels or ids, or the single entry "all"; present-empty is not
-/// allowed for executors. secrets are patterns; present-empty means none.
-/// notify is "" or "all" (the default) or "result". context_warning is
-/// "default" (clear the setting) or a fraction of the window from 0.3 to 0.9;
-/// an empty or zero value is refused, never read as a reset. At least one
-/// field must be present. The write is atomic across the present fields.
+/// SetSettingsRequest replaces a child's executor set, secret set, provider key
+/// selection, notify policy and/or context warning level with OPERATOR authority
+/// only (a child credential is refused: a child must never widen or rewrite
+/// another agent's sets). Every field is optional: absent means unchanged.
+/// executors names machine labels or ids, or the single entry "all";
+/// present-empty is not allowed for executors. secrets are patterns;
+/// present-empty means none. provider_keys replaces the listed providers of the
+/// child's selection and keeps the others; its message presence says whether a
+/// selection was supplied. notify is "" or "all" (the default) or "result".
+/// context_warning is "default" (clear the setting) or a fraction of the window
+/// from 0.3 to 0.9; an empty or zero value is refused, never read as a reset.
+/// At least one field must be present. The write is atomic across the present
+/// fields.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsRequest {
     #[prost(string, tag = "1")]
@@ -1496,11 +1510,15 @@ pub struct SetSettingsRequest {
     pub notify: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "5")]
     pub context_warning: ::core::option::Option<::prost::alloc::string::String>,
+    /// provider_keys replaces the listed providers of the child's selection and
+    /// keeps the others. Absent means unchanged.
+    #[prost(message, optional, tag = "6")]
+    pub provider_keys: ::core::option::Option<ProviderKeys>,
 }
 /// SetSettingsResponse echoes only the fields the request carried, holding
 /// the value now stored: executors as ids (or \["all"\]), secrets as
 /// patterns, notify as "all" or "result", context_warning as "default" or
-/// the stored fraction.
+/// the stored fraction, provider_keys as the selection after the change.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsResponse {
     #[prost(string, tag = "1")]
@@ -1513,6 +1531,8 @@ pub struct SetSettingsResponse {
     pub notify: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "5")]
     pub context_warning: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "6")]
+    pub provider_keys: ::core::option::Option<ProviderKeys>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).
@@ -3198,6 +3218,11 @@ pub struct PresetRow {
     /// Pinned instructions applied when spawning from this preset.
     #[prost(message, repeated, tag = "26")]
     pub pins: ::prost::alloc::vec::Vec<PinSpec>,
+    /// ProviderKeys is the preset's selection of user provider keys: provider
+    /// name to key name. Absent means the preset does not set it; present-empty
+    /// is an explicit empty selection. Omitted from reads for a child credential.
+    #[prost(message, optional, tag = "27")]
+    pub provider_keys: ::core::option::Option<ProviderKeys>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPresetsRequest {
@@ -5542,6 +5567,95 @@ pub struct ImportSecretDefinitionsResponse {
     pub updated: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, repeated, tag = "5")]
     pub missing: ::prost::alloc::vec::Vec<ImportSkipped>,
+}
+/// ProviderKeyRow never carries the value; hint is its last four characters.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderKeyRow {
+    #[prost(string, tag = "1")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub hint: ::prost::alloc::string::String,
+    #[prost(bool, tag = "4")]
+    pub is_default: bool,
+    #[prost(int64, tag = "5")]
+    pub version: i64,
+    #[prost(message, optional, tag = "6")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "7")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutProviderKeyRequest {
+    #[prost(string, tag = "1")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub value: ::prost::alloc::string::String,
+    #[prost(bool, tag = "4")]
+    pub make_default: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutProviderKeyResponse {
+    #[prost(message, optional, tag = "1")]
+    pub row: ::core::option::Option<ProviderKeyRow>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListProviderKeysRequest {}
+/// central_providers are the providers the daemon has its own key for.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListProviderKeysResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<ProviderKeyRow>,
+    #[prost(bool, tag = "2")]
+    pub background_spend: bool,
+    #[prost(string, repeated, tag = "3")]
+    pub central_providers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SetDefaultProviderKeyRequest {
+    #[prost(string, tag = "1")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SetDefaultProviderKeyResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteProviderKeyRequest {
+    #[prost(string, tag = "1")]
+    pub provider: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub force: bool,
+}
+/// in_use_by lists the caller's live agents using the key. Without force, a key in
+/// use is not deleted and this is non-empty.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteProviderKeyResponse {
+    #[prost(bool, tag = "1")]
+    pub deleted: bool,
+    #[prost(string, repeated, tag = "2")]
+    pub in_use_by: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SetBackgroundSpendRequest {
+    #[prost(bool, tag = "1")]
+    pub enabled: bool,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SetBackgroundSpendResponse {}
+/// ProviderKeys maps a provider name to a key name, or "central".
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ProviderKeys {
+    #[prost(map = "string, string", tag = "1")]
+    pub keys: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
 }
 /// EventTier is the guarantee a subscriber asks for, not a storage detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

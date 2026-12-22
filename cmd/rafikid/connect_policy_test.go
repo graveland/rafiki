@@ -354,6 +354,22 @@ func TestMemoryLifecycleWirePolicies(t *testing.T) {
 	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "named caller reaches the unwired handler")
 }
 
+// TestProviderKeyRPCsAreNamedUser pins the provider-key verbs' policy class:
+// namedUser on every one, so the unix socket's local trust and every child
+// credential are refused, and a named user reads and writes only its own keys.
+func TestProviderKeyRPCsAreNamedUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, name := range []string{"PutProviderKey", "ListProviderKeys", "SetDefaultProviderKey", "DeleteProviderKey", "SetBackgroundSpend"} {
+		procedure := controlProcedurePrefix + name
+		c.Eq(policyNamedUser, policyFor(procedure), "policyFor(%q)", procedure)
+		for _, id := range []*server.Identity{nil, {Via: server.ProvenanceUser, IsAdmin: true}, {Via: server.ProvenanceChildToken, UserID: "owner"}} {
+			err := authorizeControlProcedure(server.WithIdentity(t.Context(), id), procedure)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s with a non-named-user credential", name)
+		}
+		c.NoError(authorizeControlProcedure(server.WithIdentity(t.Context(), &server.Identity{Via: server.ProvenanceUser, UserID: "owner"}), procedure))
+	}
+}
+
 // TestPolicyForDefaultsClosed pins the fail-closed resolution: a procedure
 // outside the service and an unknown Control RPC are both userOnly, so a
 // gap in the table can only over-refuse, never admit.

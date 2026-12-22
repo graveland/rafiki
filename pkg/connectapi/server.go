@@ -98,6 +98,7 @@ type Server struct {
 	execInstaller   atomic.Pointer[ExecutorInstaller]
 	secretDefs      atomic.Pointer[SecretManager]
 	secretImports   atomic.Pointer[SecretImporter]
+	providerKeys    atomic.Pointer[ProviderKeyManager]
 	questions       atomic.Pointer[QuestionManager]
 
 	taskLedgers atomic.Pointer[TaskLedgerSource]

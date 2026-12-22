@@ -99,6 +99,12 @@ func toProtoChild(c protocol.ChildSummary, elog eventlog.Store, ctx context.Cont
 	out.SecretSet = c.SecretSet
 	out.Notify = c.Notify
 	out.ContextWarning = c.ContextWarning
+	// A child credential never sees its owner's provider key names. The
+	// child's own selection still governs its requests; only the wire field is
+	// withheld.
+	if ctx == nil || !childCredential(ctx) {
+		out.ProviderKeys = providerKeysToProto(c.ProviderKeys)
+	}
 	if elog != nil && ctx != nil {
 		if latest, err := elog.Latest(ctx, c.ChildID); err == nil {
 			out.LatestOrdinal = &latest
@@ -144,6 +150,11 @@ type SpawnParams struct {
 	// from "none" (non-nil empty). Never expanded here: the daemon stores the
 	// patterns and checks them at use.
 	Secrets *[]string
+	// ProviderKeys: see SpawnRequest.provider_keys; operator-only. TRI-STATE,
+	// nil when the wire carried no ProviderKeys message and a non-nil map
+	// (even empty) when it did, so an explicit empty selection stays distinct
+	// from no choice.
+	ProviderKeys map[string]string
 	// Pins are the caller's own instructions, never inherited pins.
 	Pins []protocol.PinSpec
 	// SkipDerivedIndex: see SpawnRequest.skip_derived_index; child-allowed.

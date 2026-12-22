@@ -716,6 +716,7 @@ class ChildSummary:
     secret_set: list[str] = dataclasses.field(default_factory=list)
     notify: str = ""
     context_warning: str = ""
+    provider_keys: Optional[ProviderKeys] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -785,6 +786,8 @@ class ChildSummary:
             out["notify"] = self.notify
         if self.context_warning != "":
             out["contextWarning"] = self.context_warning
+        if self.provider_keys is not None:
+            out["providerKeys"] = self.provider_keys.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -888,6 +891,9 @@ class ChildSummary:
         _v = _d.get("contextWarning")
         if _v is not None:
             obj.context_warning = _v
+        _v = _d.get("providerKeys")
+        if _v is not None:
+            obj.provider_keys = ProviderKeys.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -1070,6 +1076,7 @@ class SpawnRequest:
     pins: list[PinSpec] = dataclasses.field(default_factory=list)
     carry_schedules_from: str = ""
     adopt_children_from: str = ""
+    provider_keys: Optional[ProviderKeys] = None
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1154,6 +1161,8 @@ class SpawnRequest:
             out["carrySchedulesFrom"] = self.carry_schedules_from
         if self.adopt_children_from != "":
             out["adoptChildrenFrom"] = self.adopt_children_from
+        if self.provider_keys is not None:
+            out["providerKeys"] = self.provider_keys.to_dict()
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1281,6 +1290,9 @@ class SpawnRequest:
         _v = _d.get("adoptChildrenFrom")
         if _v is not None:
             obj.adopt_children_from = _v
+        _v = _d.get("providerKeys")
+        if _v is not None:
+            obj.provider_keys = ProviderKeys.from_dict(_v)
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)
@@ -1584,6 +1596,7 @@ class SetSettingsRequest:
     secrets: Optional[StringList] = None
     notify: Optional[str] = None
     context_warning: Optional[str] = None
+    provider_keys: Optional[ProviderKeys] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1597,6 +1610,8 @@ class SetSettingsRequest:
             out["notify"] = self.notify
         if self.context_warning is not None:
             out["contextWarning"] = self.context_warning
+        if self.provider_keys is not None:
+            out["providerKeys"] = self.provider_keys.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsRequest":
@@ -1616,6 +1631,9 @@ class SetSettingsRequest:
         _v = _d.get("contextWarning")
         if _v is not None:
             obj.context_warning = _v
+        _v = _d.get("providerKeys")
+        if _v is not None:
+            obj.provider_keys = ProviderKeys.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -1625,6 +1643,7 @@ class SetSettingsResponse:
     secrets: Optional[StringList] = None
     notify: Optional[str] = None
     context_warning: Optional[str] = None
+    provider_keys: Optional[ProviderKeys] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1638,6 +1657,8 @@ class SetSettingsResponse:
             out["notify"] = self.notify
         if self.context_warning is not None:
             out["contextWarning"] = self.context_warning
+        if self.provider_keys is not None:
+            out["providerKeys"] = self.provider_keys.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsResponse":
@@ -1657,6 +1678,9 @@ class SetSettingsResponse:
         _v = _d.get("contextWarning")
         if _v is not None:
             obj.context_warning = _v
+        _v = _d.get("providerKeys")
+        if _v is not None:
+            obj.provider_keys = ProviderKeys.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -5540,6 +5564,7 @@ class PresetRow:
     workspace_tools: str = ""
     secrets: Optional[StringList] = None
     pins: list[PinSpec] = dataclasses.field(default_factory=list)
+    provider_keys: Optional[ProviderKeys] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -5591,6 +5616,8 @@ class PresetRow:
             out["secrets"] = self.secrets.to_dict()
         if self.pins:
             out["pins"] = [x.to_dict() for x in self.pins]
+        if self.provider_keys is not None:
+            out["providerKeys"] = self.provider_keys.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "PresetRow":
@@ -5667,6 +5694,9 @@ class PresetRow:
         _v = _d.get("pins")
         if _v is not None:
             obj.pins = [PinSpec.from_dict(x) for x in _v]
+        _v = _d.get("providerKeys")
+        if _v is not None:
+            obj.provider_keys = ProviderKeys.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -11824,6 +11854,285 @@ class ImportSecretDefinitionsResponse:
         _v = _d.get("missing")
         if _v is not None:
             obj.missing = [ImportSkipped.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ProviderKeyRow:
+    provider: str = ""
+    name: str = ""
+    hint: str = ""
+    is_default: bool = False
+    version: int = 0
+    created_at: Optional[datetime.datetime] = None
+    updated_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.provider != "":
+            out["provider"] = self.provider
+        if self.name != "":
+            out["name"] = self.name
+        if self.hint != "":
+            out["hint"] = self.hint
+        if self.is_default != False:
+            out["isDefault"] = self.is_default
+        if self.version != 0:
+            out["version"] = str(self.version)
+        if self.created_at is not None:
+            out["createdAt"] = _ts_out(self.created_at)
+        if self.updated_at is not None:
+            out["updatedAt"] = _ts_out(self.updated_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ProviderKeyRow":
+        obj = cls()
+        _v = _d.get("provider")
+        if _v is not None:
+            obj.provider = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("hint")
+        if _v is not None:
+            obj.hint = _v
+        _v = _d.get("isDefault")
+        if _v is not None:
+            obj.is_default = _v
+        _v = _d.get("version")
+        if _v is not None:
+            obj.version = _int_in(_v)
+        _v = _d.get("createdAt")
+        if _v is not None:
+            obj.created_at = _ts_in(_v, "createdAt")
+        _v = _d.get("updatedAt")
+        if _v is not None:
+            obj.updated_at = _ts_in(_v, "updatedAt")
+        return obj
+
+@dataclasses.dataclass
+class PutProviderKeyRequest:
+    provider: str = ""
+    name: str = ""
+    value: str = ""
+    make_default: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.provider != "":
+            out["provider"] = self.provider
+        if self.name != "":
+            out["name"] = self.name
+        if self.value != "":
+            out["value"] = self.value
+        if self.make_default != False:
+            out["makeDefault"] = self.make_default
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutProviderKeyRequest":
+        obj = cls()
+        _v = _d.get("provider")
+        if _v is not None:
+            obj.provider = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("value")
+        if _v is not None:
+            obj.value = _v
+        _v = _d.get("makeDefault")
+        if _v is not None:
+            obj.make_default = _v
+        return obj
+
+@dataclasses.dataclass
+class PutProviderKeyResponse:
+    row: Optional[ProviderKeyRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.row is not None:
+            out["row"] = self.row.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutProviderKeyResponse":
+        obj = cls()
+        _v = _d.get("row")
+        if _v is not None:
+            obj.row = ProviderKeyRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class ListProviderKeysRequest:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListProviderKeysRequest":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ListProviderKeysResponse:
+    rows: list[ProviderKeyRow] = dataclasses.field(default_factory=list)
+    background_spend: bool = False
+    central_providers: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.rows:
+            out["rows"] = [x.to_dict() for x in self.rows]
+        if self.background_spend != False:
+            out["backgroundSpend"] = self.background_spend
+        if self.central_providers:
+            out["centralProviders"] = [x for x in self.central_providers]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListProviderKeysResponse":
+        obj = cls()
+        _v = _d.get("rows")
+        if _v is not None:
+            obj.rows = [ProviderKeyRow.from_dict(x) for x in _v]
+        _v = _d.get("backgroundSpend")
+        if _v is not None:
+            obj.background_spend = _v
+        _v = _d.get("centralProviders")
+        if _v is not None:
+            obj.central_providers = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class SetDefaultProviderKeyRequest:
+    provider: str = ""
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.provider != "":
+            out["provider"] = self.provider
+        if self.name != "":
+            out["name"] = self.name
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetDefaultProviderKeyRequest":
+        obj = cls()
+        _v = _d.get("provider")
+        if _v is not None:
+            obj.provider = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        return obj
+
+@dataclasses.dataclass
+class SetDefaultProviderKeyResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetDefaultProviderKeyResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class DeleteProviderKeyRequest:
+    provider: str = ""
+    name: str = ""
+    force: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.provider != "":
+            out["provider"] = self.provider
+        if self.name != "":
+            out["name"] = self.name
+        if self.force != False:
+            out["force"] = self.force
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeleteProviderKeyRequest":
+        obj = cls()
+        _v = _d.get("provider")
+        if _v is not None:
+            obj.provider = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("force")
+        if _v is not None:
+            obj.force = _v
+        return obj
+
+@dataclasses.dataclass
+class DeleteProviderKeyResponse:
+    deleted: bool = False
+    in_use_by: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.deleted != False:
+            out["deleted"] = self.deleted
+        if self.in_use_by:
+            out["inUseBy"] = [x for x in self.in_use_by]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeleteProviderKeyResponse":
+        obj = cls()
+        _v = _d.get("deleted")
+        if _v is not None:
+            obj.deleted = _v
+        _v = _d.get("inUseBy")
+        if _v is not None:
+            obj.in_use_by = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class SetBackgroundSpendRequest:
+    enabled: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.enabled != False:
+            out["enabled"] = self.enabled
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetBackgroundSpendRequest":
+        obj = cls()
+        _v = _d.get("enabled")
+        if _v is not None:
+            obj.enabled = _v
+        return obj
+
+@dataclasses.dataclass
+class SetBackgroundSpendResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SetBackgroundSpendResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ProviderKeys:
+    keys: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.keys:
+            out["keys"] = dict((k, v) for k, v in self.keys.items())
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ProviderKeys":
+        obj = cls()
+        _v = _d.get("keys")
+        if _v is not None:
+            obj.keys = {k: v for k, v in _v.items()}
         return obj
 
 

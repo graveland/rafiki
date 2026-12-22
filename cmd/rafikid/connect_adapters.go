@@ -310,6 +310,13 @@ func snapshotToSummary(snap childstore.Snapshot, contextWindow func(model string
 	if snap.ContextWarning != 0 {
 		cs.ContextWarning = protocol.FormatContextWarning(snap.ContextWarning)
 	}
+	if snap.ProviderKeys != nil {
+		keys := make(map[string]string, len(snap.ProviderKeys))
+		for k, v := range snap.ProviderKeys {
+			keys[k] = v
+		}
+		cs.ProviderKeys = keys
+	}
 	// MaxChildren is always set: 0 is a real cap meaning the child may not
 	// spawn, so an unset field would be indistinguishable from it.
 	maxChildren := snap.MaxChildren
@@ -554,7 +561,10 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		// TRI-STATE, copied as the pointer: nil is "the wire sent no set, so the
 		// child inherits its spawner's", which Controller.Spawn resolves once at
 		// spawn. Dereferencing it here would collapse that into "none".
-		Secrets:          p.Secrets,
+		Secrets: p.Secrets,
+		// TRI-STATE as a pointer-valued map: nil means no explicit choice, a
+		// non-nil map (even empty) is an explicit selection.
+		ProviderKeys:     p.ProviderKeys,
 		Pins:             p.Pins,
 		SkipDerivedIndex: p.SkipDerivedIndex,
 		Notify:           p.Notify,

@@ -428,7 +428,11 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		// The secret set rides both spawns the fork makes: it is the caller's
 		// grant, and a destination preset or budget is no more allowed to lose it
 		// than any other field.
-		Secrets:            req.Secrets,
+		Secrets: req.Secrets,
+		// ProviderKeys is deliberately cleared: a compaction fork does not
+		// forward a caller's key selection as explicit keys. The fork's provider
+		// keys follow from the fork edge, resolved by the daemon.
+		ProviderKeys:       nil,
 		Pins:               pins,
 		Sandbox:            req.Sandbox,
 		ForkFrom:           req.ForkFrom,

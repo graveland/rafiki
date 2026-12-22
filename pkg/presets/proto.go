@@ -36,6 +36,7 @@ func ToProto(r Record) *rafikiv1.PresetRow {
 		MaxDepth:           int32Ptr(r.MaxDepth),
 		MaxChildren:        int32Ptr(r.MaxChildren),
 		WorkspaceTools:     stringOrEmpty(r.WorkspaceTools),
+		ProviderKeys:       providerKeysToProto(r.ProviderKeys),
 		WrittenByChild:     r.WrittenByChild,
 		CreatedAt:          timestamppb.New(r.CreatedAt),
 	}
@@ -75,6 +76,7 @@ func FromProto(p *rafikiv1.PresetRow) Record {
 		MaxDepth:           intPtr(p.MaxDepth),
 		MaxChildren:        intPtr(p.MaxChildren),
 		WorkspaceTools:     optionalString(p.GetWorkspaceTools()),
+		ProviderKeys:       providerKeysFromProto(p.GetProviderKeys()),
 		WrittenByChild:     p.GetWrittenByChild(),
 	}
 	if t := p.GetCreatedAt(); t != nil {
@@ -171,4 +173,30 @@ func intPtr(p *int32) *int {
 	}
 	v := int(*p)
 	return &v
+}
+
+// providerKeysToProto maps the tri-state selection onto the wire: nil stays an
+// absent message, a non-nil map (empty included) becomes a present message,
+// so "no choice" stays distinct from an explicit empty selection.
+func providerKeysToProto(keys map[string]string) *rafikiv1.ProviderKeys {
+	if keys == nil {
+		return nil
+	}
+	out := make(map[string]string, len(keys))
+	for k, v := range keys {
+		out[k] = v
+	}
+	return &rafikiv1.ProviderKeys{Keys: out}
+}
+
+// providerKeysFromProto is providerKeysToProto's inverse.
+func providerKeysFromProto(m *rafikiv1.ProviderKeys) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m.GetKeys()))
+	for k, v := range m.GetKeys() {
+		out[k] = v
+	}
+	return out
 }

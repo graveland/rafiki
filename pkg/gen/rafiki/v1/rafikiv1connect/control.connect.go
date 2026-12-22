@@ -340,6 +340,20 @@ const (
 	// ControlImportSecretDefinitionsProcedure is the fully-qualified name of the Control's
 	// ImportSecretDefinitions RPC.
 	ControlImportSecretDefinitionsProcedure = "/rafiki.v1.Control/ImportSecretDefinitions"
+	// ControlPutProviderKeyProcedure is the fully-qualified name of the Control's PutProviderKey RPC.
+	ControlPutProviderKeyProcedure = "/rafiki.v1.Control/PutProviderKey"
+	// ControlListProviderKeysProcedure is the fully-qualified name of the Control's ListProviderKeys
+	// RPC.
+	ControlListProviderKeysProcedure = "/rafiki.v1.Control/ListProviderKeys"
+	// ControlSetDefaultProviderKeyProcedure is the fully-qualified name of the Control's
+	// SetDefaultProviderKey RPC.
+	ControlSetDefaultProviderKeyProcedure = "/rafiki.v1.Control/SetDefaultProviderKey"
+	// ControlDeleteProviderKeyProcedure is the fully-qualified name of the Control's DeleteProviderKey
+	// RPC.
+	ControlDeleteProviderKeyProcedure = "/rafiki.v1.Control/DeleteProviderKey"
+	// ControlSetBackgroundSpendProcedure is the fully-qualified name of the Control's
+	// SetBackgroundSpend RPC.
+	ControlSetBackgroundSpendProcedure = "/rafiki.v1.Control/SetBackgroundSpend"
 	// ControlListQuestionsProcedure is the fully-qualified name of the Control's ListQuestions RPC.
 	ControlListQuestionsProcedure = "/rafiki.v1.Control/ListQuestions"
 	// ControlGetQuestionProcedure is the fully-qualified name of the Control's GetQuestion RPC.
@@ -563,6 +577,16 @@ type ControlClient interface {
 	// caller's own user id. A daemon with no Vault configured answers
 	// Unavailable.
 	ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error)
+	// Provider keys are WRITE-ONLY over this plane: no RPC returns a value, and a
+	// row carries only its last four characters as hint. The owner is never a
+	// request field: it is the caller's own durable user id. All five are
+	// namedUser in the policy table, so the unix socket's local trust and every
+	// child credential are refused.
+	PutProviderKey(context.Context, *connect.Request[v1.PutProviderKeyRequest]) (*connect.Response[v1.PutProviderKeyResponse], error)
+	ListProviderKeys(context.Context, *connect.Request[v1.ListProviderKeysRequest]) (*connect.Response[v1.ListProviderKeysResponse], error)
+	SetDefaultProviderKey(context.Context, *connect.Request[v1.SetDefaultProviderKeyRequest]) (*connect.Response[v1.SetDefaultProviderKeyResponse], error)
+	DeleteProviderKey(context.Context, *connect.Request[v1.DeleteProviderKeyRequest]) (*connect.Response[v1.DeleteProviderKeyResponse], error)
+	SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error)
 	// ─── Operator questions ─────────────────────────────────────────────────
 	// A question is a record the operator opens, never a retelling: every client
 	// shows the record as it now stands, and an answer binds to the revision the
@@ -1430,6 +1454,36 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("ImportSecretDefinitions")),
 			connect.WithClientOptions(opts...),
 		),
+		putProviderKey: connect.NewClient[v1.PutProviderKeyRequest, v1.PutProviderKeyResponse](
+			httpClient,
+			baseURL+ControlPutProviderKeyProcedure,
+			connect.WithSchema(controlMethods.ByName("PutProviderKey")),
+			connect.WithClientOptions(opts...),
+		),
+		listProviderKeys: connect.NewClient[v1.ListProviderKeysRequest, v1.ListProviderKeysResponse](
+			httpClient,
+			baseURL+ControlListProviderKeysProcedure,
+			connect.WithSchema(controlMethods.ByName("ListProviderKeys")),
+			connect.WithClientOptions(opts...),
+		),
+		setDefaultProviderKey: connect.NewClient[v1.SetDefaultProviderKeyRequest, v1.SetDefaultProviderKeyResponse](
+			httpClient,
+			baseURL+ControlSetDefaultProviderKeyProcedure,
+			connect.WithSchema(controlMethods.ByName("SetDefaultProviderKey")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteProviderKey: connect.NewClient[v1.DeleteProviderKeyRequest, v1.DeleteProviderKeyResponse](
+			httpClient,
+			baseURL+ControlDeleteProviderKeyProcedure,
+			connect.WithSchema(controlMethods.ByName("DeleteProviderKey")),
+			connect.WithClientOptions(opts...),
+		),
+		setBackgroundSpend: connect.NewClient[v1.SetBackgroundSpendRequest, v1.SetBackgroundSpendResponse](
+			httpClient,
+			baseURL+ControlSetBackgroundSpendProcedure,
+			connect.WithSchema(controlMethods.ByName("SetBackgroundSpend")),
+			connect.WithClientOptions(opts...),
+		),
 		listQuestions: connect.NewClient[v1.ListQuestionsRequest, v1.ListQuestionsResponse](
 			httpClient,
 			baseURL+ControlListQuestionsProcedure,
@@ -1626,6 +1680,11 @@ type controlClient struct {
 	listSecretDefinitions    *connect.Client[v1.ListSecretDefinitionsRequest, v1.ListSecretDefinitionsResponse]
 	putSecretValue           *connect.Client[v1.PutSecretValueRequest, v1.PutSecretValueResponse]
 	importSecretDefinitions  *connect.Client[v1.ImportSecretDefinitionsRequest, v1.ImportSecretDefinitionsResponse]
+	putProviderKey           *connect.Client[v1.PutProviderKeyRequest, v1.PutProviderKeyResponse]
+	listProviderKeys         *connect.Client[v1.ListProviderKeysRequest, v1.ListProviderKeysResponse]
+	setDefaultProviderKey    *connect.Client[v1.SetDefaultProviderKeyRequest, v1.SetDefaultProviderKeyResponse]
+	deleteProviderKey        *connect.Client[v1.DeleteProviderKeyRequest, v1.DeleteProviderKeyResponse]
+	setBackgroundSpend       *connect.Client[v1.SetBackgroundSpendRequest, v1.SetBackgroundSpendResponse]
 	listQuestions            *connect.Client[v1.ListQuestionsRequest, v1.ListQuestionsResponse]
 	getQuestion              *connect.Client[v1.GetQuestionRequest, v1.GetQuestionResponse]
 	createQuestion           *connect.Client[v1.CreateQuestionRequest, v1.CreateQuestionResponse]
@@ -2322,6 +2381,31 @@ func (c *controlClient) ImportSecretDefinitions(ctx context.Context, req *connec
 	return c.importSecretDefinitions.CallUnary(ctx, req)
 }
 
+// PutProviderKey calls rafiki.v1.Control.PutProviderKey.
+func (c *controlClient) PutProviderKey(ctx context.Context, req *connect.Request[v1.PutProviderKeyRequest]) (*connect.Response[v1.PutProviderKeyResponse], error) {
+	return c.putProviderKey.CallUnary(ctx, req)
+}
+
+// ListProviderKeys calls rafiki.v1.Control.ListProviderKeys.
+func (c *controlClient) ListProviderKeys(ctx context.Context, req *connect.Request[v1.ListProviderKeysRequest]) (*connect.Response[v1.ListProviderKeysResponse], error) {
+	return c.listProviderKeys.CallUnary(ctx, req)
+}
+
+// SetDefaultProviderKey calls rafiki.v1.Control.SetDefaultProviderKey.
+func (c *controlClient) SetDefaultProviderKey(ctx context.Context, req *connect.Request[v1.SetDefaultProviderKeyRequest]) (*connect.Response[v1.SetDefaultProviderKeyResponse], error) {
+	return c.setDefaultProviderKey.CallUnary(ctx, req)
+}
+
+// DeleteProviderKey calls rafiki.v1.Control.DeleteProviderKey.
+func (c *controlClient) DeleteProviderKey(ctx context.Context, req *connect.Request[v1.DeleteProviderKeyRequest]) (*connect.Response[v1.DeleteProviderKeyResponse], error) {
+	return c.deleteProviderKey.CallUnary(ctx, req)
+}
+
+// SetBackgroundSpend calls rafiki.v1.Control.SetBackgroundSpend.
+func (c *controlClient) SetBackgroundSpend(ctx context.Context, req *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error) {
+	return c.setBackgroundSpend.CallUnary(ctx, req)
+}
+
 // ListQuestions calls rafiki.v1.Control.ListQuestions.
 func (c *controlClient) ListQuestions(ctx context.Context, req *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
 	return c.listQuestions.CallUnary(ctx, req)
@@ -2565,6 +2649,16 @@ type ControlHandler interface {
 	// caller's own user id. A daemon with no Vault configured answers
 	// Unavailable.
 	ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error)
+	// Provider keys are WRITE-ONLY over this plane: no RPC returns a value, and a
+	// row carries only its last four characters as hint. The owner is never a
+	// request field: it is the caller's own durable user id. All five are
+	// namedUser in the policy table, so the unix socket's local trust and every
+	// child credential are refused.
+	PutProviderKey(context.Context, *connect.Request[v1.PutProviderKeyRequest]) (*connect.Response[v1.PutProviderKeyResponse], error)
+	ListProviderKeys(context.Context, *connect.Request[v1.ListProviderKeysRequest]) (*connect.Response[v1.ListProviderKeysResponse], error)
+	SetDefaultProviderKey(context.Context, *connect.Request[v1.SetDefaultProviderKeyRequest]) (*connect.Response[v1.SetDefaultProviderKeyResponse], error)
+	DeleteProviderKey(context.Context, *connect.Request[v1.DeleteProviderKeyRequest]) (*connect.Response[v1.DeleteProviderKeyResponse], error)
+	SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error)
 	// ─── Operator questions ─────────────────────────────────────────────────
 	// A question is a record the operator opens, never a retelling: every client
 	// shows the record as it now stands, and an answer binds to the revision the
@@ -3428,6 +3522,36 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("ImportSecretDefinitions")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlPutProviderKeyHandler := connect.NewUnaryHandler(
+		ControlPutProviderKeyProcedure,
+		svc.PutProviderKey,
+		connect.WithSchema(controlMethods.ByName("PutProviderKey")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListProviderKeysHandler := connect.NewUnaryHandler(
+		ControlListProviderKeysProcedure,
+		svc.ListProviderKeys,
+		connect.WithSchema(controlMethods.ByName("ListProviderKeys")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlSetDefaultProviderKeyHandler := connect.NewUnaryHandler(
+		ControlSetDefaultProviderKeyProcedure,
+		svc.SetDefaultProviderKey,
+		connect.WithSchema(controlMethods.ByName("SetDefaultProviderKey")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDeleteProviderKeyHandler := connect.NewUnaryHandler(
+		ControlDeleteProviderKeyProcedure,
+		svc.DeleteProviderKey,
+		connect.WithSchema(controlMethods.ByName("DeleteProviderKey")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlSetBackgroundSpendHandler := connect.NewUnaryHandler(
+		ControlSetBackgroundSpendProcedure,
+		svc.SetBackgroundSpend,
+		connect.WithSchema(controlMethods.ByName("SetBackgroundSpend")),
+		connect.WithHandlerOptions(opts...),
+	)
 	controlListQuestionsHandler := connect.NewUnaryHandler(
 		ControlListQuestionsProcedure,
 		svc.ListQuestions,
@@ -3758,6 +3882,16 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlPutSecretValueHandler.ServeHTTP(w, r)
 		case ControlImportSecretDefinitionsProcedure:
 			controlImportSecretDefinitionsHandler.ServeHTTP(w, r)
+		case ControlPutProviderKeyProcedure:
+			controlPutProviderKeyHandler.ServeHTTP(w, r)
+		case ControlListProviderKeysProcedure:
+			controlListProviderKeysHandler.ServeHTTP(w, r)
+		case ControlSetDefaultProviderKeyProcedure:
+			controlSetDefaultProviderKeyHandler.ServeHTTP(w, r)
+		case ControlDeleteProviderKeyProcedure:
+			controlDeleteProviderKeyHandler.ServeHTTP(w, r)
+		case ControlSetBackgroundSpendProcedure:
+			controlSetBackgroundSpendHandler.ServeHTTP(w, r)
 		case ControlListQuestionsProcedure:
 			controlListQuestionsHandler.ServeHTTP(w, r)
 		case ControlGetQuestionProcedure:
@@ -4331,6 +4465,26 @@ func (UnimplementedControlHandler) PutSecretValue(context.Context, *connect.Requ
 
 func (UnimplementedControlHandler) ImportSecretDefinitions(context.Context, *connect.Request[v1.ImportSecretDefinitionsRequest]) (*connect.Response[v1.ImportSecretDefinitionsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ImportSecretDefinitions is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutProviderKey(context.Context, *connect.Request[v1.PutProviderKeyRequest]) (*connect.Response[v1.PutProviderKeyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutProviderKey is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListProviderKeys(context.Context, *connect.Request[v1.ListProviderKeysRequest]) (*connect.Response[v1.ListProviderKeysResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListProviderKeys is not implemented"))
+}
+
+func (UnimplementedControlHandler) SetDefaultProviderKey(context.Context, *connect.Request[v1.SetDefaultProviderKeyRequest]) (*connect.Response[v1.SetDefaultProviderKeyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetDefaultProviderKey is not implemented"))
+}
+
+func (UnimplementedControlHandler) DeleteProviderKey(context.Context, *connect.Request[v1.DeleteProviderKeyRequest]) (*connect.Response[v1.DeleteProviderKeyResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteProviderKey is not implemented"))
+}
+
+func (UnimplementedControlHandler) SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetBackgroundSpend is not implemented"))
 }
 
 func (UnimplementedControlHandler) ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {

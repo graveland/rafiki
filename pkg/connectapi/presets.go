@@ -91,7 +91,7 @@ func (s *Server) ListPresets(
 	if err != nil {
 		return nil, presetError(err)
 	}
-	return connect.NewResponse(&rafikiv1.ListPresetsResponse{Rows: presetRows(rows)}), nil
+	return connect.NewResponse(&rafikiv1.ListPresetsResponse{Rows: presetRows(ctx, rows)}), nil
 }
 
 func (s *Server) GetPreset(
@@ -108,7 +108,7 @@ func (s *Server) GetPreset(
 	if err != nil {
 		return nil, presetError(err)
 	}
-	return connect.NewResponse(&rafikiv1.GetPresetResponse{Rows: presetRows(rows)}), nil
+	return connect.NewResponse(&rafikiv1.GetPresetResponse{Rows: presetRows(ctx, rows)}), nil
 }
 
 func (s *Server) PutPreset(
@@ -128,7 +128,7 @@ func (s *Server) PutPreset(
 	if err != nil {
 		return nil, presetError(err)
 	}
-	return connect.NewResponse(&rafikiv1.PutPresetResponse{Preset: presets.ToProto(rec)}), nil
+	return connect.NewResponse(&rafikiv1.PutPresetResponse{Preset: presetRow(ctx, rec)}), nil
 }
 
 func (s *Server) DeletePreset(
@@ -148,10 +148,22 @@ func (s *Server) DeletePreset(
 }
 
 // presetRows converts a manager's records for a repeated-PresetRow response.
-func presetRows(rows []presets.Record) []*rafikiv1.PresetRow {
+// A child credential never sees the preset's provider key names, on reads or
+// on a write echo: an agent cannot list or learn which keys its owner chose.
+func presetRows(ctx context.Context, rows []presets.Record) []*rafikiv1.PresetRow {
 	out := make([]*rafikiv1.PresetRow, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, presets.ToProto(r))
+		out = append(out, presetRow(ctx, r))
 	}
 	return out
+}
+
+// presetRow renders one record with ProviderKeys removed for a child
+// credential.
+func presetRow(ctx context.Context, r presets.Record) *rafikiv1.PresetRow {
+	row := presets.ToProto(r)
+	if childCredential(ctx) {
+		row.ProviderKeys = nil
+	}
+	return row
 }

@@ -49,9 +49,14 @@ func (s *Server) SetSettings(
 		warning := *req.Msg.ContextWarning
 		change.ContextWarning = &warning
 	}
-	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil {
+	if req.Msg.ProviderKeys != nil {
+		keys := providerKeysFromProto(req.Msg.ProviderKeys)
+		change.ProviderKeys = &keys
+	}
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil &&
+		change.ContextWarning == nil && change.ProviderKeys == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("set at least one of executors, secrets, notify, context_warning"))
+			errors.New("set at least one of executors, secrets, notify, context_warning, provider_keys"))
 	}
 	// ownerGuard: a non-admin user credential acts only on children it owns;
 	// foreign, unknown and unowned ids refuse identically, before any side
@@ -91,6 +96,9 @@ func (s *Server) SetSettings(
 	if result.ContextWarning != nil {
 		warning := *result.ContextWarning
 		resp.ContextWarning = &warning
+	}
+	if result.ProviderKeys != nil {
+		resp.ProviderKeys = providerKeysToProto(*result.ProviderKeys)
 	}
 	return connect.NewResponse(resp), nil
 }
