@@ -2,9 +2,9 @@
 
 // Package batch is the daemon-wide parked-call batcher: the durable row state
 // machine (Store), the OpenRouter Batch API client (OpenRouter), and the
-// Batcher that coalesces parked calls per model over a short window, submits
-// one batch per model, polls batches to their terminal status, and delivers
-// each outcome to the parked caller.
+// Batcher that coalesces parked calls per model, provider and key over a short
+// window, submits one batch per group, polls batches to their terminal status,
+// and delivers each outcome to the parked caller.
 //
 // The package is pgx-free and must not import pkg/llm. pkg/llm holds the
 // Batcher through a single-method interface,
@@ -172,8 +172,17 @@ func (b *Batcher) Start(ctx context.Context) {
 	}
 }
 
-// Park parks one Messages-API call. It returns when the call's batch result
-// is delivered, or ctx is cancelled.
+// Park parks one Messages-API call billed to the daemon's central key. It
+// delegates to ParkFor with CentralKey.
+func (b *Batcher) Park(ctx context.Context, customID, model string, body json.RawMessage, provider json.RawMessage) (json.RawMessage, error) {
+	return b.ParkFor(ctx, CentralKey, customID, model, body, provider)
+}
+
+// ParkFor parks one Messages-API call billed to key. It returns when the
+// call's batch result is delivered, or ctx is cancelled.
+//
+// The key is part of the submit-time GROUP KEY: calls billed to different keys
+// never share a batch. An invalid KeyRef is refused before any store call.
 //
 // provider is the raw JSON of the NARROWED provider object placed at the
 // batch envelope's TOP level — {"only": [...]}, the only key OpenRouter's
@@ -187,12 +196,15 @@ func (b *Batcher) Start(ctx context.Context) {
 // the window down with it.
 //
 // A parked call is adopted, not duplicated: if a live row for customID
-// already exists, Park registers on it — completed rows return the stored
+// already exists, ParkFor registers on it: completed rows return the stored
 // response with no POST, pending rows wait, failed rows are tombstoned and
 // replaced by a fresh queued row. On ctx cancellation the row stays and
 // completes later (a resumed child adopts it by custom_id); ctx.Err() is
 // returned raw, never wrapped in *Error.
-func (b *Batcher) Park(ctx context.Context, customID, model string, body json.RawMessage, provider json.RawMessage) (json.RawMessage, error) {
+func (b *Batcher) ParkFor(ctx context.Context, key KeyRef, customID, model string, body json.RawMessage, provider json.RawMessage) (json.RawMessage, error) {
+	if !key.Valid() {
+		return nil, &Error{Msg: fmt.Sprintf("invalid key ref: owner %q name %q", key.Owner, key.Name)}
+	}
 	if !validCustomID(customID) {
 		return nil, &Error{Msg: fmt.Sprintf("invalid custom_id %q: must match %s", customID, customIDPattern)}
 	}
@@ -206,7 +218,7 @@ func (b *Batcher) Park(ctx context.Context, customID, model string, body json.Ra
 	// out to be a failed one to tombstone first. Eight passes is already
 	// far beyond anything reachable.
 	for attempt := 0; attempt < 8; attempt++ {
-		waitCh, done, err := b.adoptOrInsert(ctx, customID, model, call, provider)
+		waitCh, done, err := b.adoptOrInsert(ctx, key, customID, model, call, provider)
 		switch {
 		case err != nil:
 			return nil, err
@@ -219,10 +231,10 @@ func (b *Batcher) Park(ctx context.Context, customID, model string, body json.Ra
 	return nil, &Error{Msg: fmt.Sprintf("custom_id %q could not be adopted or inserted", customID)}
 }
 
-// adoptOrInsert performs Park's decision under b.mu: return a resolved
+// adoptOrInsert performs ParkFor's decision under b.mu: return a resolved
 // outcome (done), a channel to wait on (waitCh), or neither (retry the
 // decision — the existing row was failed and needs tombstoning first).
-func (b *Batcher) adoptOrInsert(ctx context.Context, customID, model string, body, provider json.RawMessage) (<-chan parkOutcome, *parkOutcome, error) {
+func (b *Batcher) adoptOrInsert(ctx context.Context, key KeyRef, customID, model string, body, provider json.RawMessage) (<-chan parkOutcome, *parkOutcome, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	row, ok, err := b.store.Live(ctx, customID)
@@ -247,6 +259,7 @@ func (b *Batcher) adoptOrInsert(ctx context.Context, customID, model string, bod
 	row, err = b.store.Insert(ctx, Row{
 		CustomID:  customID,
 		Model:     model,
+		Key:       key,
 		State:     StateQueued,
 		Request:   body,
 		Provider:  provider,
@@ -313,15 +326,17 @@ func (b *Batcher) deliver(customID string, out parkOutcome) {
 }
 
 // flushQueued coalesces every queued row into one batch per (model, provider
-// JSON): each group is marked submitting BEFORE its POST, so a crash between
-// POST and MarkSubmitted lands in the recovery sweep instead of a blind
-// resubmission. The provider object is part of the GROUP KEY, not something
-// one row stands for: the only-list is a function of the parking CLIENT's
-// spec (and its declaration pin), and two children parking the same model with
-// different only-lists inside one window must submit as distinct batches —
-// coalescing them would impose one caller's pin on another's calls (or 404
-// the whole batch at submit). A nil provider groups with nil and submits no
-// provider key.
+// JSON, key): each group is marked submitting BEFORE its POST, so a crash
+// between POST and MarkSubmitted lands in the recovery sweep instead of a
+// blind resubmission. The provider object and the key are part of the GROUP
+// KEY, not something one row stands for: the only-list is a function of the
+// parking CLIENT's spec (and its declaration pin), and two children parking
+// the same model with different only-lists inside one window must submit as
+// distinct batches, since coalescing them would impose one caller's pin on another's
+// calls (or 404 the whole batch at submit). Calls billed to different keys
+// never share a batch either. A nil provider groups with nil and submits no
+// provider key. A group whose key cannot be resolved fails its queued rows
+// with the resolver's error text and does not stop the other groups.
 func (b *Batcher) flushQueued(ctx context.Context) {
 	if b.api == nil {
 		return
@@ -330,14 +345,19 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 	if err != nil || len(rows) == 0 {
 		return
 	}
+	type groupMeta struct {
+		model       string
+		providerRaw string
+		key         KeyRef
+	}
 	groups := make(map[string][]Row)
-	keys := make(map[string][2]string)
+	keys := make(map[string]groupMeta)
 	for _, r := range rows {
-		// (model, provider JSON) is the group key: distinct pins must not
-		// share a batch (see the doc comment above).
-		key := r.Model + "\x00" + string(r.Provider)
+		// (model, provider JSON, key) is the group key: distinct pins or keys
+		// must not share a batch (see the doc comment above).
+		key := r.Model + "\x00" + string(r.Provider) + "\x00" + r.Key.Owner + "\x00" + r.Key.Name
 		if _, ok := groups[key]; !ok {
-			keys[key] = [2]string{r.Model, string(r.Provider)}
+			keys[key] = groupMeta{model: r.Model, providerRaw: string(r.Provider), key: r.Key}
 		}
 		groups[key] = append(groups[key], r)
 	}
@@ -346,13 +366,13 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 		groupKeys = append(groupKeys, k)
 	}
 	sort.Strings(groupKeys)
-	for _, key := range groupKeys {
-		model, providerRaw := keys[key][0], keys[key][1]
+	for _, groupKey := range groupKeys {
+		meta := keys[groupKey]
 		var provider json.RawMessage
-		if providerRaw != "" {
-			provider = json.RawMessage(providerRaw)
+		if meta.providerRaw != "" {
+			provider = json.RawMessage(meta.providerRaw)
 		}
-		group := groups[key]
+		group := groups[groupKey]
 		ids := make([]int64, len(group))
 		for i, r := range group {
 			ids[i] = r.ID
@@ -367,7 +387,7 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 		for i, r := range group {
 			requests[i] = BatchRequest{CustomID: r.CustomID, Body: r.Request}
 		}
-		batch, err := b.api.Submit(ctx, model, provider, requests)
+		batch, err := b.api.Submit(ctx, meta.key, meta.model, provider, requests)
 		if err != nil {
 			b.submitFailed(ctx, group, err)
 			if ctx.Err() != nil {
@@ -383,6 +403,15 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 
 // submitFailed classifies a failed POST by what it PROVES about the batch.
 func (b *Batcher) submitFailed(ctx context.Context, group []Row, err error) {
+	var ke *keyError
+	if errors.As(err, &ke) {
+		// The key could not be resolved before any request left: the call
+		// is terminal and its error text is the resolver's own.
+		for _, row := range group {
+			b.failRow(ctx, row, ke.Error())
+		}
+		return
+	}
 	if errors.Is(err, providerhttp.ErrUnsafeRedirect) {
 		// The original endpoint already received the POST. A refusal to
 		// follow its redirect does not prove it rejected the batch.
@@ -412,9 +441,10 @@ func (b *Batcher) submitFailed(ctx context.Context, group []Row, err error) {
 	}
 }
 
-// pollSubmitted GETs each distinct provider batch id among submitted rows and
-// applies terminal outcomes. A failed GET proves nothing about the batch, so
-// its rows simply stay submitted and the next poll retries.
+// pollSubmitted GETs each distinct (key, provider batch id) among submitted
+// rows and applies terminal outcomes. A failed GET proves nothing about the
+// batch, so its rows simply stay submitted and the next poll retries; one
+// key's failure does not stop the other keys' rows.
 func (b *Batcher) pollSubmitted(ctx context.Context) {
 	if b.api == nil {
 		return
@@ -423,17 +453,29 @@ func (b *Batcher) pollSubmitted(ctx context.Context) {
 	if err != nil || len(rows) == 0 {
 		return
 	}
-	seen := make(map[string]bool)
-	ids := make([]string, 0, len(rows))
-	for _, r := range rows {
-		if r.ProviderBatchID != "" && !seen[r.ProviderBatchID] {
-			seen[r.ProviderBatchID] = true
-			ids = append(ids, r.ProviderBatchID)
-		}
+	type pollTarget struct {
+		key KeyRef
+		id  string
 	}
-	sort.Strings(ids)
-	for _, id := range ids {
-		batch, err := b.api.Batch(ctx, id)
+	seen := make(map[string]bool)
+	targets := make(map[string]pollTarget)
+	order := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.ProviderBatchID == "" {
+			continue
+		}
+		targetKey := r.Key.Owner + "\x00" + r.Key.Name + "\x00" + r.ProviderBatchID
+		if seen[targetKey] {
+			continue
+		}
+		seen[targetKey] = true
+		targets[targetKey] = pollTarget{key: r.Key, id: r.ProviderBatchID}
+		order = append(order, targetKey)
+	}
+	sort.Strings(order)
+	for _, targetKey := range order {
+		target := targets[targetKey]
+		batch, err := b.api.Batch(ctx, target.key, target.id)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -443,7 +485,7 @@ func (b *Batcher) pollSubmitted(ctx context.Context) {
 		if !batch.Terminal() {
 			continue
 		}
-		b.applyTerminal(ctx, batch)
+		b.applyTerminal(ctx, target.key, batch)
 		if ctx.Err() != nil {
 			return
 		}
@@ -451,13 +493,14 @@ func (b *Batcher) pollSubmitted(ctx context.Context) {
 }
 
 // applyTerminal applies one terminal batch to its submitted rows: results
-// per call when completed, a batch-level failure fan-out otherwise.
-func (b *Batcher) applyTerminal(ctx context.Context, batch Batch) {
+// per call when completed, a batch-level failure fan-out otherwise. Only
+// rows billed to the batch's key are candidates.
+func (b *Batcher) applyTerminal(ctx context.Context, key KeyRef, batch Batch) {
 	if batch.Status == "completed" {
-		b.applyResults(ctx, batch)
+		b.applyResults(ctx, key, batch)
 		return
 	}
-	b.failRowsOfBatch(ctx, batch.ID, batchFailureMessage(batch))
+	b.failRowsOfBatch(ctx, key, batch.ID, batchFailureMessage(batch))
 }
 
 // batchFailureMessage builds the failure text for a whole failed batch.
@@ -472,19 +515,19 @@ func batchFailureMessage(batch Batch) string {
 	return "batch " + batch.Status + ": " + msg
 }
 
-// applyResults matches results to submitted rows by custom_id — NEVER by
-// index, results arrive out of order — completing or failing each row and
+// applyResults matches results to submitted rows of key by custom_id (NEVER
+// by index; results arrive out of order), completing or failing each row and
 // delivering each outcome. A result item with a non-null error fails that
 // call even when it also carries a 200 response with a body: the two fields
 // are contradictory, and the error is the provider's last word.
-func (b *Batcher) applyResults(ctx context.Context, batch Batch) {
+func (b *Batcher) applyResults(ctx context.Context, key KeyRef, batch Batch) {
 	rows, err := b.store.InState(ctx, StateSubmitted)
 	if err != nil {
 		return
 	}
 	byCustom := make(map[string]Row)
 	for _, r := range rows {
-		if r.ProviderBatchID == batch.ID {
+		if r.ProviderBatchID == batch.ID && r.Key == key {
 			byCustom[r.CustomID] = r
 		}
 	}
@@ -534,26 +577,27 @@ func (b *Batcher) failRow(ctx context.Context, row Row, msg string) {
 	b.deliver(row.CustomID, parkOutcome{err: &Error{Msg: msg}})
 }
 
-// failRowsOfBatch fails every submitted row of one batch with the batch-level
-// message and delivers each outcome.
-func (b *Batcher) failRowsOfBatch(ctx context.Context, batchID, msg string) {
+// failRowsOfBatch fails every submitted row of one batch billed to key with
+// the batch-level message and delivers each outcome.
+func (b *Batcher) failRowsOfBatch(ctx context.Context, key KeyRef, batchID, msg string) {
 	rows, err := b.store.InState(ctx, StateSubmitted)
 	if err != nil {
 		return
 	}
 	for _, r := range rows {
-		if r.ProviderBatchID != batchID {
+		if r.ProviderBatchID != batchID || r.Key != key {
 			continue
 		}
 		b.failRow(ctx, r, msg)
 	}
 }
 
-// recoverSubmitting resolves submitting rows — rows whose POST outcome is
-// unknown, e.g. after a crash between the POST and MarkSubmitted — without
-// ever resubmitting them blind. It lists recent batches newest-first (paging
-// stops once created_at passes the oldest submitting row's candidate window)
-// and decides per row:
+// recoverSubmitting resolves submitting rows: rows whose POST outcome is
+// unknown, e.g. after a crash between the POST and MarkSubmitted, without
+// ever resubmitting them blind. It runs one listing per distinct key among
+// the submitting rows, newest-first per listing (paging stops once created_at
+// passes the oldest row of that key's candidate window), and matches only
+// that key's rows:
 //
 //   - a terminal candidate whose results contain the row's custom_id: the
 //     POST landed; adopt that batch id and apply its results;
@@ -562,6 +606,10 @@ func (b *Batcher) failRowsOfBatch(ctx context.Context, batchID, msg string) {
 //   - all candidates terminal and none contains the custom_id (zero
 //     candidates count once Now() passes the grace window): the POST never
 //     landed; requeue.
+//
+// A key that cannot be resolved (or whose listing fails) decides nothing for
+// its rows this sweep: they stay submitting and retry on the next sweep, and
+// the other keys' rows are still processed.
 func (b *Batcher) recoverSubmitting(ctx context.Context) {
 	if b.api == nil {
 		return
@@ -570,72 +618,87 @@ func (b *Batcher) recoverSubmitting(ctx context.Context) {
 	if err != nil || len(rows) == 0 {
 		return
 	}
-	now := b.now()
-	cutoff := now
+	byKey := make(map[KeyRef][]Row)
+	keyOrder := make(map[string]KeyRef)
+	var order []string
 	for _, r := range rows {
-		if r.UpdatedAt.Before(cutoff) {
-			cutoff = r.UpdatedAt
+		k := r.Key.Owner + "\x00" + r.Key.Name
+		if _, ok := byKey[r.Key]; !ok {
+			order = append(order, k)
+			keyOrder[k] = r.Key
 		}
+		byKey[r.Key] = append(byKey[r.Key], r)
 	}
-	cutoff = cutoff.Add(-submitMatchBefore)
-
-	recent, ok := b.listRecent(ctx, cutoff)
-	if !ok {
-		return // the listing failed; decide nothing this sweep
-	}
-	for _, row := range rows {
-		lo := row.UpdatedAt.Add(-submitMatchBefore)
-		hi := row.UpdatedAt.Add(submitGraceWindow)
-		var matched *Batch
-		nonTerminal, anyCandidate := false, false
-		for i := range recent {
-			bt := &recent[i]
-			created := time.Unix(bt.CreatedAt, 0)
-			if created.Before(lo) || created.After(hi) {
-				continue
-			}
-			anyCandidate = true
-			if !bt.Terminal() {
-				nonTerminal = true
-				continue
-			}
-			if matched == nil && containsCustomID(bt, row.CustomID) {
-				matched = bt
+	sort.Strings(order)
+	now := b.now()
+	for _, k := range order {
+		key := keyOrder[k]
+		keyRows := byKey[key]
+		cutoff := now
+		for _, r := range keyRows {
+			if r.UpdatedAt.Before(cutoff) {
+				cutoff = r.UpdatedAt
 			}
 		}
-		switch {
-		case matched != nil:
-			// Positive proof the POST landed: adopt the batch id and
-			// apply its results (which may also resolve sibling rows).
-			if err := b.store.MarkSubmitted(ctx, []int64{row.ID}, matched.ID); err != nil {
+		cutoff = cutoff.Add(-submitMatchBefore)
+		recent, ok := b.listRecent(ctx, key, cutoff)
+		if !ok {
+			continue // this key's listing failed; decide nothing for it this sweep
+		}
+		for _, row := range keyRows {
+			lo := row.UpdatedAt.Add(-submitMatchBefore)
+			hi := row.UpdatedAt.Add(submitGraceWindow)
+			var matched *Batch
+			nonTerminal, anyCandidate := false, false
+			for i := range recent {
+				bt := &recent[i]
+				created := time.Unix(bt.CreatedAt, 0)
+				if created.Before(lo) || created.After(hi) {
+					continue
+				}
+				anyCandidate = true
+				if !bt.Terminal() {
+					nonTerminal = true
+					continue
+				}
+				if matched == nil && containsCustomID(bt, row.CustomID) {
+					matched = bt
+				}
+			}
+			switch {
+			case matched != nil:
+				// Positive proof the POST landed: adopt the batch id and
+				// apply its results (which may also resolve sibling rows).
+				if err := b.store.MarkSubmitted(ctx, []int64{row.ID}, matched.ID); err != nil {
+					return
+				}
+				b.applyTerminal(ctx, key, *matched)
+			case nonTerminal:
+				// Accept the wait; a later poll sees the terminal status.
+			case anyCandidate:
+				// Every candidate is terminal and none carries the
+				// custom_id: the POST never landed.
+				_ = b.store.Requeue(ctx, []int64{row.ID})
+			case now.After(row.UpdatedAt.Add(submitGraceWindow)):
+				// Zero candidates and the grace window has passed: nothing
+				// in the listing could be ours.
+				_ = b.store.Requeue(ctx, []int64{row.ID})
+			}
+			if ctx.Err() != nil {
 				return
 			}
-			b.applyTerminal(ctx, *matched)
-		case nonTerminal:
-			// Accept the wait; a later poll sees the terminal status.
-		case anyCandidate:
-			// Every candidate is terminal and none carries the
-			// custom_id: the POST never landed.
-			_ = b.store.Requeue(ctx, []int64{row.ID})
-		case now.After(row.UpdatedAt.Add(submitGraceWindow)):
-			// Zero candidates and the grace window has passed: nothing
-			// in the listing could be ours.
-			_ = b.store.Requeue(ctx, []int64{row.ID})
-		}
-		if ctx.Err() != nil {
-			return
 		}
 	}
 }
 
-// listRecent walks the batch listing newest-first until a page's oldest
+// listRecent walks one key's batch listing newest-first until a page's oldest
 // created_at passes cutoff, the listing says has_more=false, or maxListPages
 // pages have been read. The second return is false when the listing failed.
-func (b *Batcher) listRecent(ctx context.Context, cutoff time.Time) ([]Batch, bool) {
+func (b *Batcher) listRecent(ctx context.Context, key KeyRef, cutoff time.Time) ([]Batch, bool) {
 	var recent []Batch
 	after := ""
 	for page := 0; page < maxListPages; page++ {
-		list, err := b.api.List(ctx, after, batchListLimit)
+		list, err := b.api.List(ctx, key, after, batchListLimit)
 		if err != nil {
 			if errors.Is(err, providerhttp.ErrUnsafeRedirect) {
 				b.warnBlockedRedirect(ctx, &b.lastListRedirectWarn, "batch reconciliation listing redirect blocked; submissions remain pending; correct the configured endpoint (do not resubmit)")

@@ -57,8 +57,9 @@ func validState(st batch.State) bool {
 }
 
 // liveCols is the column list shared by every SELECT and RETURNING of a row,
-// in scanRow's order.
-const liveCols = `id, custom_id, model, state, provider, provider_batch_id, request, response, error, created_at, updated_at`
+// in scanRow's order. key_owner is cast to text so a NULL owner reads as ""
+// and the row's KeyRef compares directly with CentralKey or a user key.
+const liveCols = `id, custom_id, model, state, key_owner::text AS key_owner, key_name, provider, provider_batch_id, request, response, error, created_at, updated_at`
 
 // Live returns the non-tombstoned row for customID.
 func (s *Store) Live(ctx context.Context, customID string) (batch.Row, bool, error) {
@@ -76,9 +77,10 @@ func (s *Store) Live(ctx context.Context, customID string) (batch.Row, bool, err
 	return got, true, nil
 }
 
-// Insert stores a new queued row. It refuses a State other than StateQueued
-// and an empty CustomID before touching the database; a live-duplicate
-// custom_id surfaces the underlying unique violation.
+// Insert stores a new queued row. It refuses a State other than StateQueued,
+// an invalid KeyRef and an empty CustomID before touching the database; a
+// live-duplicate custom_id surfaces the underlying unique violation. A
+// KeyRef with an empty Owner is stored with key_owner NULL.
 //
 // Deliberate divergences from MemStore (see batch.Store.Insert): the caller's
 // CreatedAt/UpdatedAt are replaced by the database clock (the Batcher passes
@@ -92,16 +94,20 @@ func (s *Store) Insert(ctx context.Context, r batch.Row) (batch.Row, error) {
 	if r.CustomID == "" {
 		return batch.Row{}, fmt.Errorf("batch: insert requires a custom_id")
 	}
+	if !r.Key.Valid() {
+		return batch.Row{}, fmt.Errorf("batch: insert requires a valid key ref, got owner %q name %q", r.Key.Owner, r.Key.Name)
+	}
 	var out batch.Row
 	var request, response []byte
 	var provider *[]byte
 	var providerBatchID, errText *string
+	var keyOwner *string
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO conversations.batch_call (custom_id, model, state, provider, request, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, now(), now())
+		INSERT INTO conversations.batch_call (custom_id, model, state, key_owner, key_name, provider, request, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, now(), now())
 		RETURNING `+liveCols,
-		r.CustomID, r.Model, string(batch.StateQueued), jsonbArg(r.Provider), jsonbArg(r.Request)).Scan(
-		&out.ID, &out.CustomID, &out.Model, (*stateScanner)(&out.State), &provider, &providerBatchID,
+		r.CustomID, r.Model, string(batch.StateQueued), keyOwnerArg(r.Key), r.Key.Name, jsonbArg(r.Provider), jsonbArg(r.Request)).Scan(
+		&out.ID, &out.CustomID, &out.Model, (*stateScanner)(&out.State), &keyOwner, &out.Key.Name, &provider, &providerBatchID,
 		&request, &response, &errText, &out.CreatedAt, &out.UpdatedAt)
 	if err == nil {
 		if provider != nil {
@@ -117,6 +123,7 @@ func (s *Store) Insert(ctx context.Context, r batch.Row) (batch.Row, error) {
 		}
 		return batch.Row{}, fmt.Errorf("batchdb: insert %q: %w", r.CustomID, err)
 	}
+	out.Key.Owner = deref(keyOwner)
 	return out, nil
 }
 
@@ -248,17 +255,28 @@ func scanRow(rs rowScanner, r *batch.Row) error {
 	var request, response []byte
 	var provider *[]byte
 	var providerBatchID, errText *string
+	var keyOwner *string
 	if err := rs.Scan(
-		&r.ID, &r.CustomID, &r.Model, (*stateScanner)(&r.State), &provider, &providerBatchID,
+		&r.ID, &r.CustomID, &r.Model, (*stateScanner)(&r.State), &keyOwner, &r.Key.Name, &provider, &providerBatchID,
 		&request, &response, &errText, &r.CreatedAt, &r.UpdatedAt); err != nil {
 		return err
 	}
 	if provider != nil {
 		r.Provider = jsonRaw(*provider)
 	}
+	r.Key.Owner = deref(keyOwner)
 	r.ProviderBatchID, r.Error = deref(providerBatchID), deref(errText)
 	setRaw(r, request, response)
 	return nil
+}
+
+// keyOwnerArg binds a KeyRef's owner: NULL for the daemon's central key,
+// which keeps key_owner NULL and lets a pre-feature row read as CentralKey.
+func keyOwnerArg(key batch.KeyRef) any {
+	if key.Owner == "" {
+		return nil
+	}
+	return key.Owner
 }
 
 // deref maps a nullable text column to the empty string.

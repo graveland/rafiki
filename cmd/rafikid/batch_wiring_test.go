@@ -45,6 +45,36 @@ func testPool(t *testing.T) *pgxpool.Pool {
 	return pool
 }
 
+// TestBatchKeyFuncResolvesOnlyCentral pins the batcher's KeyFunc: the central
+// key is the provider's configured API key, a central row with no central key
+// fails naming the add command, and any other KeyRef is refused for now.
+func TestBatchKeyFuncResolvesOnlyCentral(t *testing.T) {
+	t.Run("central key resolves", func(t *testing.T) {
+		c := assert.NewCollecting(t)
+		t.Setenv("BATCH_TEST_OPENROUTER_KEY", "sk-batch-test")
+		p := providers.Provider{Name: "openrouter", Kind: providers.KindAnthropicOpenRouter, APIKeyEnv: "BATCH_TEST_OPENROUTER_KEY"}
+		key, err := batchKeyFunc(p)(context.Background(), batch.CentralKey)
+		c.NoError(err, "resolve central key")
+		c.Eq("sk-batch-test", key, "central key")
+	})
+	t.Run("central key unset names the add command", func(t *testing.T) {
+		c := assert.NewCollecting(t)
+		p := providers.Provider{Name: "openrouter", Kind: providers.KindAnthropicOpenRouter, APIKeyEnv: "BATCH_TEST_OPENROUTER_KEY_UNSET"}
+		_, err := batchKeyFunc(p)(context.Background(), batch.CentralKey)
+		c.Require().Error(err, "resolve unset central key")
+		c.Eq("no API key for openrouter; add one with: rafiki key add openrouter/<name>", err.Error(), "error text")
+	})
+	t.Run("non-central ref is refused", func(t *testing.T) {
+		c := assert.NewCollecting(t)
+		t.Setenv("BATCH_TEST_OPENROUTER_KEY", "sk-batch-test")
+		p := providers.Provider{Name: "openrouter", Kind: providers.KindAnthropicOpenRouter, APIKeyEnv: "BATCH_TEST_OPENROUTER_KEY"}
+		_, err := batchKeyFunc(p)(context.Background(), batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "work"})
+		c.Require().Error(err, "resolve user key")
+		c.StrContains(err.Error(), "work", "error names the key, never a value")
+		c.NotStrContains(err.Error(), "sk-batch-test", "error text")
+	})
+}
+
 func TestNewBatcherNeedsOpenRouterKey(t *testing.T) {
 	t.Run("nil pool refuses even with a perfect provider", func(t *testing.T) {
 		t.Setenv("BATCH_TEST_OPENROUTER_KEY", "sk-batch-test")
@@ -69,11 +99,12 @@ func TestNewBatcherNeedsOpenRouterKey(t *testing.T) {
 		assert.NewCollecting(t).False(ok || b != nil, "newBatcher(wrong kind) = (%v, %v), want (nil, false)", b, ok)
 	})
 
-	t.Run("empty key", func(t *testing.T) {
-		// Deliberately NOT set: the refusal case.
+	t.Run("unset central key still builds a batcher", func(t *testing.T) {
+		// Deliberately NOT set: the batcher is built and a central row's call
+		// fails naming the command that adds a key.
 		set := openrouterSet(providers.KindAnthropicOpenRouter, "BATCH_TEST_OPENROUTER_KEY_UNSET")
 		b, ok := newBatcher(set, testPool(t))
-		assert.NewCollecting(t).False(ok || b != nil, "newBatcher(empty key) = (%v, %v), want (nil, false)", b, ok)
+		assert.NewAborting(t).False(!ok || b == nil, "newBatcher(unset central key) = (%v, %v), want non-nil, true", b, ok)
 	})
 
 	t.Run("fully-qualified provider builds a batcher", func(t *testing.T) {

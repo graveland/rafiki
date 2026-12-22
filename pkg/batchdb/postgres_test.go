@@ -62,7 +62,7 @@ func TestStaleClobberNoOps(t *testing.T) {
 	ctx := context.Background()
 	s := freshStore(t, pool)
 
-	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", Model: "vendor/m:batch", State: batch.StateQueued})
+	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", Model: "vendor/m:batch", Key: batch.CentralKey, State: batch.StateQueued})
 	c.NoError(err, "Insert")
 	c.NoError(s.MarkSubmitting(ctx, []int64{row.ID}), "MarkSubmitting")
 	c.NoError(s.MarkSubmitted(ctx, []int64{row.ID}, "batch-9"), "MarkSubmitted")
@@ -107,7 +107,7 @@ func TestProviderRoundTrip(t *testing.T) {
 	s := freshStore(t, pool)
 
 	pinned, err := s.Insert(ctx, batch.Row{
-		CustomID: "conv-pin", Model: "vendor/m:batch", State: batch.StateQueued,
+		CustomID: "conv-pin", Model: "vendor/m:batch", Key: batch.CentralKey, State: batch.StateQueued,
 		Request:  json.RawMessage(`{"max_tokens":16}`),
 		Provider: json.RawMessage(`{"only": ["gmicloud"]}`),
 	})
@@ -115,7 +115,7 @@ func TestProviderRoundTrip(t *testing.T) {
 	c.Eq(`{"only": ["gmicloud"]}`, string(pinned.Provider), "Insert returns the provider")
 
 	unpinned, err := s.Insert(ctx, batch.Row{
-		CustomID: "conv-bare", Model: "vendor/m:batch", State: batch.StateQueued,
+		CustomID: "conv-bare", Model: "vendor/m:batch", Key: batch.CentralKey, State: batch.StateQueued,
 		Request: json.RawMessage(`{"max_tokens":16}`),
 	})
 	c.NoError(err, "Insert without provider")

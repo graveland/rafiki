@@ -50,13 +50,17 @@ func NewMemStoreWithClock(now func() time.Time) *MemStore {
 }
 
 // Insert stores a new queued row. It refuses a State other than StateQueued,
-// an empty CustomID, and a CustomID that collides with a live row.
+// an invalid KeyRef, an empty CustomID, and a CustomID that collides with a
+// live row.
 func (m *MemStore) Insert(_ context.Context, r Row) (Row, error) {
 	if r.State != StateQueued {
 		return Row{}, insertStateErr(r.State)
 	}
 	if r.CustomID == "" {
 		return Row{}, fmt.Errorf("batch: insert requires a custom_id")
+	}
+	if !r.Key.Valid() {
+		return Row{}, fmt.Errorf("batch: insert requires a valid key ref, got owner %q name %q", r.Key.Owner, r.Key.Name)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()

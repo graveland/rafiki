@@ -46,9 +46,9 @@ func TestBatchRedirectRetainsAmbiguousPostAndRecoversAfterCorrection(t *testing.
 	clock := func() time.Time { return now }
 	store := NewMemStoreWithClock(clock)
 	var logs bytes.Buffer
-	b := New(store, NewOpenRouter(orig.URL, "synthetic-key", nil), Options{Now: clock, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	b := New(store, NewOpenRouter(orig.URL, centralKeyFunc("synthetic-key"), nil), Options{Now: clock, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	ctx := t.Context()
-	_, err := store.Insert(ctx, Row{CustomID: "job-test", Model: "synthetic-model", State: StateQueued, Request: json.RawMessage(`{"messages":[{"role":"user","content":"synthetic-prompt"}]}`)})
+	_, err := store.Insert(ctx, Row{CustomID: "job-test", Model: "synthetic-model", Key: CentralKey, State: StateQueued, Request: json.RawMessage(`{"messages":[{"role":"user","content":"synthetic-prompt"}]}`)})
 	c.NoError(err)
 	b.flushQueued(ctx)
 	now = now.Add(submitGraceWindow + time.Second)
@@ -111,9 +111,9 @@ func TestBatchRedirectRequeuesOnlyAfterEvidenceNoBatchLanded(t *testing.T) {
 	clock := func() time.Time { return now }
 	store := NewMemStoreWithClock(clock)
 	var logs bytes.Buffer
-	b := New(store, NewOpenRouter(origin.URL, "synthetic-key", nil), Options{Now: clock, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	b := New(store, NewOpenRouter(origin.URL, centralKeyFunc("synthetic-key"), nil), Options{Now: clock, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
 	ctx := t.Context()
-	_, err := store.Insert(ctx, Row{CustomID: "job-test", Model: "test-model", State: StateQueued, Request: json.RawMessage(`{"prompt":"synthetic-prompt"}`)})
+	_, err := store.Insert(ctx, Row{CustomID: "job-test", Model: "test-model", Key: CentralKey, State: StateQueued, Request: json.RawMessage(`{"prompt":"synthetic-prompt"}`)})
 	c.NoError(err)
 	check := func(state State, postCount int32) {
 		t.Helper()

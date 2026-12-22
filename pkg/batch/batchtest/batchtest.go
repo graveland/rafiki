@@ -34,6 +34,8 @@ func Run(t *testing.T, newStore StoreMaker) {
 	t.Run("in state excludes tombstoned rows", func(t *testing.T) { testInStateExcludesTombstoned(t, newStore(t)) })
 	t.Run("in state refuses empty and unknown state", func(t *testing.T) { testInStateRefusesUnknown(t, newStore(t)) })
 	t.Run("timestamps stamped and bumped", func(t *testing.T) { testTimestamps(t, newStore(t)) })
+	t.Run("key ref round trips", func(t *testing.T) { testKeyRoundTrip(t, newStore(t)) })
+	t.Run("insert refuses invalid key ref", func(t *testing.T) { testInsertRefusesInvalidKey(t, newStore(t)) })
 }
 
 func testInsertAndLive(t *testing.T, s batch.Store) {
@@ -42,6 +44,7 @@ func testInsertAndLive(t *testing.T, s batch.Store) {
 	row, err := s.Insert(ctx, batch.Row{
 		CustomID: "conv-1",
 		Model:    "vendor/m:batch",
+		Key:      batch.CentralKey,
 		State:    batch.StateQueued,
 		Request:  json.RawMessage(`{"max_tokens":16}`),
 	})
@@ -80,7 +83,7 @@ func testInsertRefusesNonQueued(t *testing.T, s batch.Store) {
 		batch.StateFailed,
 		batch.State("nope"),
 	} {
-		if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-" + string(st), State: st}); err == nil {
+		if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-" + string(st), State: st, Key: batch.CentralKey}); err == nil {
 			t.Errorf("Insert with state %q: expected an error", st)
 		}
 	}
@@ -89,10 +92,10 @@ func testInsertRefusesNonQueued(t *testing.T, s batch.Store) {
 func testUniqueLiveCustomID(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued}); err != nil {
+	if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey}); err != nil {
 		t.Fatalf("first Insert: %v", err)
 	}
-	if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued}); err == nil {
+	if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey}); err == nil {
 		t.Fatal("second Insert with the same live custom_id: expected an error")
 	}
 }
@@ -100,7 +103,7 @@ func testUniqueLiveCustomID(t *testing.T, s batch.Store) {
 func testTombstoneFreesID(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	first, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued})
+	first, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("first Insert: %v", err)
 	}
@@ -110,7 +113,7 @@ func testTombstoneFreesID(t *testing.T, s batch.Store) {
 	if _, ok, _ := s.Live(ctx, "conv-1"); ok {
 		t.Fatal("Live after Tombstone: row still visible")
 	}
-	second, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued})
+	second, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("second Insert after Tombstone: %v", err)
 	}
@@ -122,7 +125,7 @@ func testTombstoneFreesID(t *testing.T, s batch.Store) {
 func testSubmitTransitions(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued})
+	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
@@ -152,7 +155,7 @@ func testSubmitTransitions(t *testing.T, s batch.Store) {
 func testRequeue(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Request: json.RawMessage(`{"max_tokens":16}`)})
+	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey, Request: json.RawMessage(`{"max_tokens":16}`)})
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
@@ -186,11 +189,11 @@ func testRequeue(t *testing.T, s batch.Store) {
 func testFail(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	fromSubmitting, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued})
+	fromSubmitting, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("first Insert: %v", err)
 	}
-	fromSubmitted, err := s.Insert(ctx, batch.Row{CustomID: "conv-2", State: batch.StateQueued})
+	fromSubmitted, err := s.Insert(ctx, batch.Row{CustomID: "conv-2", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("second Insert: %v", err)
 	}
@@ -219,11 +222,11 @@ func testFail(t *testing.T, s batch.Store) {
 func testInStateExcludesTombstoned(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	kept, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued})
+	kept, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("first Insert: %v", err)
 	}
-	gone, err := s.Insert(ctx, batch.Row{CustomID: "conv-2", State: batch.StateQueued})
+	gone, err := s.Insert(ctx, batch.Row{CustomID: "conv-2", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("second Insert: %v", err)
 	}
@@ -252,7 +255,7 @@ func testInStateRefusesUnknown(t *testing.T, s batch.Store) {
 func testTimestamps(t *testing.T, s batch.Store) {
 	t.Helper()
 	ctx := context.Background()
-	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued})
+	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
@@ -270,5 +273,63 @@ func testTimestamps(t *testing.T, s batch.Store) {
 	}
 	if got.UpdatedAt.After(time.Now().Add(time.Minute)) {
 		t.Errorf("UpdatedAt is in the future: %v", got.UpdatedAt)
+	}
+}
+
+func testKeyRoundTrip(t *testing.T, s batch.Store) {
+	t.Helper()
+	ctx := context.Background()
+	owner := "11111111-1111-1111-1111-111111111111"
+	userKey := batch.KeyRef{Owner: owner, Name: "work"}
+	central, err := s.Insert(ctx, batch.Row{CustomID: "conv-central", State: batch.StateQueued, Key: batch.CentralKey})
+	if err != nil {
+		t.Fatalf("Insert central: %v", err)
+	}
+	user, err := s.Insert(ctx, batch.Row{CustomID: "conv-user", State: batch.StateQueued, Key: userKey})
+	if err != nil {
+		t.Fatalf("Insert user key: %v", err)
+	}
+	if central.Key != batch.CentralKey {
+		t.Errorf("Insert central: Key = %+v, want %+v", central.Key, batch.CentralKey)
+	}
+	if user.Key != userKey {
+		t.Errorf("Insert user key: Key = %+v, want %+v", user.Key, userKey)
+	}
+	gotCentral, _, _ := s.Live(ctx, "conv-central")
+	if gotCentral.Key != batch.CentralKey {
+		t.Errorf("Live central: Key = %+v, want %+v", gotCentral.Key, batch.CentralKey)
+	}
+	gotUser, _, _ := s.Live(ctx, "conv-user")
+	if gotUser.Key != userKey {
+		t.Errorf("Live user key: Key = %+v, want %+v", gotUser.Key, userKey)
+	}
+	rows, err := s.InState(ctx, batch.StateQueued)
+	if err != nil {
+		t.Fatalf("InState: %v", err)
+	}
+	keys := make(map[string]batch.KeyRef, len(rows))
+	for _, r := range rows {
+		keys[r.CustomID] = r.Key
+	}
+	if keys["conv-central"] != batch.CentralKey {
+		t.Errorf("InState central: Key = %+v, want %+v", keys["conv-central"], batch.CentralKey)
+	}
+	if keys["conv-user"] != userKey {
+		t.Errorf("InState user key: Key = %+v, want %+v", keys["conv-user"], userKey)
+	}
+}
+
+func testInsertRefusesInvalidKey(t *testing.T, s batch.Store) {
+	t.Helper()
+	ctx := context.Background()
+	invalid := []batch.KeyRef{
+		{},
+		{Name: "central", Owner: "11111111-1111-1111-1111-111111111111"},
+		{Name: "work"},
+	}
+	for _, key := range invalid {
+		if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: key}); err == nil {
+			t.Errorf("Insert with key %+v: expected an error", key)
+		}
 	}
 }

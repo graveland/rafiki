@@ -40,6 +40,30 @@ func validState(s State) bool {
 	return false
 }
 
+// KeyRef is the key a parked call is billed to. Owner "" with Name "central" is the
+// daemon's key. The zero value is invalid and refused by Insert.
+type KeyRef struct{ Owner, Name string }
+
+// CentralKey is the daemon's own provider key: no owner and the reserved name
+// "central".
+var CentralKey = KeyRef{Name: "central"}
+
+// KeyFunc resolves a KeyRef to the key's secret value at call time.
+type KeyFunc func(ctx context.Context, ref KeyRef) (string, error)
+
+// Valid reports whether r names a key: a user key has a non-empty owner and a
+// non-empty name other than "central", and only the daemon key has an empty
+// owner and the name "central".
+func (r KeyRef) Valid() bool {
+	if r.Name == "" {
+		return false
+	}
+	if r.Name == "central" {
+		return r.Owner == ""
+	}
+	return r.Owner != ""
+}
+
 // Row is one parked call's durable state. Rows are never deleted: a finished
 // call whose conversation is gone is tombstoned (Tombstone), which frees its
 // custom_id for a fresh insert.
@@ -47,16 +71,17 @@ type Row struct {
 	ID              int64
 	CustomID        string
 	Model           string
+	Key             KeyRef
 	State           State
 	ProviderBatchID string          // "" until submitted
 	Request         json.RawMessage // the call's request body (params JSON, model/stream/provider removed)
 	// Provider is the raw JSON of the batch envelope's narrowed provider
 	// object ({"only": [...]}) this call parked with, nil when none. It is
 	// carried per row and is part of the submit-time GROUP KEY (model +
-	// provider): rows with different pins submit as distinct batches, never
-	// one row's pin imposed on another's calls. The object rides at the
-	// envelope's TOP level — never inside the per-call body, where the Batch
-	// API refuses it.
+	// provider + key): rows with different pins or keys submit as distinct
+	// batches, never one row's pin imposed on another's calls. The object
+	// rides at the envelope's TOP level, never inside the per-call body,
+	// where the Batch API refuses it.
 	Provider  json.RawMessage
 	Response  json.RawMessage // nil until completed
 	Error     string
@@ -70,8 +95,9 @@ type Row struct {
 type Store interface {
 	// Live returns the non-tombstoned row for customID, ok=false if none.
 	Live(ctx context.Context, customID string) (Row, bool, error)
-	// Insert stores a new row; State must be StateQueued and the custom_id
-	// must not collide with a live row. Timestamp contract: a zero
+	// Insert stores a new row; State must be StateQueued, Key must be a valid
+	// KeyRef and the custom_id must not collide with a live row. Timestamp
+	// contract: a zero
 	// CreatedAt/UpdatedAt is stamped by the store; a caller-provided value may
 	// be preserved (MemStore) or replaced by the store's clock (batchdb) —
 	// callers must not rely on either, and the Batcher passes its own now()

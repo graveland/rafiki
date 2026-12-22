@@ -35,14 +35,38 @@ const (
 // HTTP.
 type OpenRouter struct {
 	baseURL string
-	apiKey  string
+	keys    KeyFunc
 	hc      *http.Client
 }
 
+// keyError is a key that could not be resolved before any request left. Its
+// text is the resolver's own so a failed call reports exactly why its key is
+// unavailable.
+type keyError struct{ err error }
+
+func (e *keyError) Error() string { return e.err.Error() }
+func (e *keyError) Unwrap() error { return e.err }
+
+// resolveKey resolves ref through the client's KeyFunc at call time.
+func (o *OpenRouter) resolveKey(ctx context.Context, ref KeyRef) (string, error) {
+	if o.keys == nil {
+		return "", &keyError{fmt.Errorf("batch: no key resolver configured")}
+	}
+	key, err := o.keys(ctx, ref)
+	if err != nil {
+		return "", &keyError{err}
+	}
+	if key == "" {
+		return "", &keyError{fmt.Errorf("no API key named %q for openrouter", ref.Name)}
+	}
+	return key, nil
+}
+
 // NewOpenRouter returns a client rooted at baseURL (DefaultBaseURL when
-// empty), authenticating with apiKey. hc may be nil, which selects a client
-// with a two-minute timeout; every request also carries the caller's ctx.
-func NewOpenRouter(baseURL, apiKey string, hc *http.Client) *OpenRouter {
+// empty), authenticating each request with the key keys resolves for its
+// KeyRef. hc may be nil, which selects a client with a two-minute timeout;
+// every request also carries the caller's ctx.
+func NewOpenRouter(baseURL string, keys KeyFunc, hc *http.Client) *OpenRouter {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
@@ -51,7 +75,7 @@ func NewOpenRouter(baseURL, apiKey string, hc *http.Client) *OpenRouter {
 	}
 	return &OpenRouter{
 		baseURL: strings.TrimRight(baseURL, "/"),
-		apiKey:  apiKey,
+		keys:    keys,
 		hc:      providerhttp.Guarded(hc),
 	}
 }
@@ -122,14 +146,14 @@ func (e *httpStatusError) Error() string {
 	return fmt.Sprintf("batch API returned %d: %s", e.Status, e.Body)
 }
 
-// Submit creates one batch from requests against batchModel (the `:batch`
-// model id) on the /v1/messages endpoint. provider is the raw JSON of the
-// NARROWED provider object at the batch envelope's TOP level — next to
-// endpoint/model, BEFORE requests — or nil to omit the key. It carries only
+// Submit creates one batch from requests under key against batchModel (the
+// `:batch` model id) on the /v1/messages endpoint. provider is the raw JSON
+// of the NARROWED provider object at the batch envelope's TOP level, next to
+// endpoint/model, BEFORE requests, or nil to omit the key. It carries only
 // {"only": [...]}: OpenRouter's Batch wire rejects every other provider key
 // at submit with 400 "Unrecognized key(s)". A non-2xx response is returned
 // as an *httpStatusError carrying the response body text.
-func (o *OpenRouter) Submit(ctx context.Context, batchModel string, provider json.RawMessage, requests []BatchRequest) (Batch, error) {
+func (o *OpenRouter) Submit(ctx context.Context, key KeyRef, batchModel string, provider json.RawMessage, requests []BatchRequest) (Batch, error) {
 	payload, err := json.Marshal(struct {
 		Endpoint string          `json:"endpoint"`
 		Model    string          `json:"model"`
@@ -140,27 +164,27 @@ func (o *OpenRouter) Submit(ctx context.Context, batchModel string, provider jso
 		return Batch{}, fmt.Errorf("batch: marshal submit body: %w", err)
 	}
 	var out Batch
-	err = o.do(ctx, http.MethodPost, "/v1/batches", payload, &out)
+	err = o.do(ctx, key, http.MethodPost, "/v1/batches", payload, &out)
 	if err != nil {
 		return Batch{}, err
 	}
 	return out, nil
 }
 
-// Batch fetches one batch by provider id.
-func (o *OpenRouter) Batch(ctx context.Context, id string) (Batch, error) {
+// Batch fetches one batch by provider id under key.
+func (o *OpenRouter) Batch(ctx context.Context, key KeyRef, id string) (Batch, error) {
 	var out Batch
-	err := o.do(ctx, http.MethodGet, "/v1/batches/"+url.PathEscape(id), nil, &out)
+	err := o.do(ctx, key, http.MethodGet, "/v1/batches/"+url.PathEscape(id), nil, &out)
 	if err != nil {
 		return Batch{}, err
 	}
 	return out, nil
 }
 
-// List fetches one page of the batch listing, newest first. after continues
-// the page at (exclusive of) the given batch id; limit is the page size
-// (batchListLimit when <= 0).
-func (o *OpenRouter) List(ctx context.Context, after string, limit int) (BatchList, error) {
+// List fetches one page of the key's batch listing, newest first. after
+// continues the page at (exclusive of) the given batch id; limit is the page
+// size (batchListLimit when <= 0).
+func (o *OpenRouter) List(ctx context.Context, key KeyRef, after string, limit int) (BatchList, error) {
 	if limit <= 0 {
 		limit = batchListLimit
 	}
@@ -170,15 +194,20 @@ func (o *OpenRouter) List(ctx context.Context, after string, limit int) (BatchLi
 		q.Set("after", after)
 	}
 	var out BatchList
-	err := o.do(ctx, http.MethodGet, "/v1/batches?"+q.Encode(), nil, &out)
+	err := o.do(ctx, key, http.MethodGet, "/v1/batches?"+q.Encode(), nil, &out)
 	if err != nil {
 		return BatchList{}, err
 	}
 	return out, nil
 }
 
-// do performs one authenticated request and decodes the 2xx body into out.
-func (o *OpenRouter) do(ctx context.Context, method, path string, body []byte, out any) error {
+// do performs one authenticated request under key (resolved per call) and
+// decodes the 2xx body into out.
+func (o *OpenRouter) do(ctx context.Context, key KeyRef, method, path string, body []byte, out any) error {
+	apiKey, err := o.resolveKey(ctx, key)
+	if err != nil {
+		return err
+	}
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)
@@ -192,9 +221,7 @@ func (o *OpenRouter) do(ctx context.Context, method, path string, body []byte, o
 	// API is as able to reject Go's default "Go-http-client/2.0" as the
 	// Messages API is.
 	req.Header.Set("User-Agent", version.UserAgent())
-	if o.apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+o.apiKey)
-	}
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	resp, err := providerhttp.Do(o.hc, req)
 	if err != nil {
 		// Transport error, no response: the caller cannot know whether the

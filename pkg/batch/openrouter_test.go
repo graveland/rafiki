@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,9 +19,9 @@ import (
 
 func TestOpenRouterDefaultsToPublicBase(t *testing.T) {
 	c := assert.NewCollecting(t)
-	o := NewOpenRouter("", "sk-test", nil)
+	o := NewOpenRouter("", centralKeyFunc("sk-test"), nil)
 	c.Eq(DefaultBaseURL, o.baseURL, "baseURL")
-	o = NewOpenRouter("https://example.org/api/", "sk-test", nil)
+	o = NewOpenRouter("https://example.org/api/", centralKeyFunc("sk-test"), nil)
 	c.Eq("https://example.org/api", o.baseURL, "trailing slash not trimmed")
 }
 
@@ -36,8 +37,8 @@ func TestOpenRouterSubmit(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := NewOpenRouter(srv.URL, "sk-test", srv.Client())
-	batch, err := o.Submit(context.Background(), "vendor/m:batch", nil, []BatchRequest{
+	o := NewOpenRouter(srv.URL, centralKeyFunc("sk-test"), srv.Client())
+	batch, err := o.Submit(context.Background(), CentralKey, "vendor/m:batch", nil, []BatchRequest{
 		{CustomID: "conv-1", Body: json.RawMessage(`{"max_tokens":16}`)},
 	})
 	c.Require().NoError(err, "Submit")
@@ -62,8 +63,8 @@ func TestOpenRouterSubmitNon2xxCarriesBody(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := NewOpenRouter(srv.URL, "sk-test", srv.Client())
-	_, err := o.Submit(context.Background(), "vendor/m:batch", nil, nil)
+	o := NewOpenRouter(srv.URL, centralKeyFunc("sk-test"), srv.Client())
+	_, err := o.Submit(context.Background(), CentralKey, "vendor/m:batch", nil, nil)
 	var he *httpStatusError
 	c.Require().False(err == nil || !errors.As(err, &he), "Submit: want *httpStatusError, got %v", err)
 	c.False(he.Status != http.StatusTooManyRequests || !strings.Contains(he.Body, "slow down"), "httpStatusError = %+v", he)
@@ -81,8 +82,8 @@ func TestOpenRouterBatchGet(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := NewOpenRouter(srv.URL, "sk-test", srv.Client())
-	b, err := o.Batch(context.Background(), "batch-7")
+	o := NewOpenRouter(srv.URL, centralKeyFunc("sk-test"), srv.Client())
+	b, err := o.Batch(context.Background(), CentralKey, "batch-7")
 	c.Require().NoError(err, "Batch")
 	c.Eq("/v1/batches/batch-7", gotPath, "path =")
 	c.Eq("Bearer sk-test", gotAuth, "Authorization =")
@@ -103,8 +104,8 @@ func TestOpenRouterSendsARealUserAgent(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := NewOpenRouter(srv.URL, "sk-test", srv.Client())
-	_, err := o.Batch(context.Background(), "batch-1")
+	o := NewOpenRouter(srv.URL, centralKeyFunc("sk-test"), srv.Client())
+	_, err := o.Batch(context.Background(), CentralKey, "batch-1")
 	c.Require().NoError(err, "Batch")
 	c.Eq(version.UserAgent(), got, "User-Agent")
 	c.False(strings.HasPrefix(got, "Go-http-client"), "User-Agent is Go's default: %q", got)
@@ -119,8 +120,8 @@ func TestOpenRouterListPagingParams(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := NewOpenRouter(srv.URL, "sk-test", srv.Client())
-	list, err := o.List(context.Background(), "batch-3", 0)
+	o := NewOpenRouter(srv.URL, centralKeyFunc("sk-test"), srv.Client())
+	list, err := o.List(context.Background(), CentralKey, "batch-3", 0)
 	c.Require().NoError(err, "List")
 	c.Eq("after=batch-3&limit=100", gotQuery, "query =")
 	c.False(!list.HasMore || len(list.Data) != 1 || list.Data[0].ID != "batch-9", "decoded list = %+v", list)
@@ -153,8 +154,8 @@ func TestBatchRoutingEnvelopeCarriesProviderOnly(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	o := NewOpenRouter(srv.URL, "sk-test", srv.Client())
-	batch, err := o.Submit(context.Background(), "vendor/m:batch", json.RawMessage(`{"only":["deepinfra"]}`), []BatchRequest{
+	o := NewOpenRouter(srv.URL, centralKeyFunc("sk-test"), srv.Client())
+	batch, err := o.Submit(context.Background(), CentralKey, "vendor/m:batch", json.RawMessage(`{"only":["deepinfra"]}`), []BatchRequest{
 		{CustomID: "conv-1", Body: json.RawMessage(`{"max_tokens":16}`)},
 	})
 	c.Require().NoError(err, "Submit")
@@ -183,9 +184,57 @@ func TestBatchRoutingEnvelopeCarriesProviderOnly(t *testing.T) {
 		"the per-call body must carry no provider key: %s", envelope.Requests[0].Body)
 
 	// Nil provider: the key is omitted, not an empty object.
-	_, err = o.Submit(context.Background(), "vendor/m:batch", nil, []BatchRequest{
+	_, err = o.Submit(context.Background(), CentralKey, "vendor/m:batch", nil, []BatchRequest{
 		{CustomID: "conv-2", Body: json.RawMessage(`{"max_tokens":16}`)},
 	})
 	c.Require().NoError(err, "Submit (nil provider)")
 	c.NotStrContains(string(gotBody), `"provider"`, "nil provider omits the key entirely: %s", gotBody)
+}
+
+// centralKeyFunc is a test KeyFunc that resolves only the daemon's central key.
+func centralKeyFunc(key string) KeyFunc {
+	return func(_ context.Context, ref KeyRef) (string, error) {
+		if ref != CentralKey {
+			return "", fmt.Errorf("no API key named %q", ref.Name)
+		}
+		return key, nil
+	}
+}
+
+// TestOpenRouterResolvesKeyPerCall pins that Submit, Batch and List resolve
+// the KeyRef they are handed at call time: the Authorization header is the
+// resolved key's value, not a value fixed at construction, and a resolver
+// failure returns the resolver's error text without sending a request.
+func TestOpenRouterResolvesKeyPerCall(t *testing.T) {
+	c := assert.NewCollecting(t)
+	userKey := KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "work"}
+	var auths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auths = append(auths, r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"data":[],"has_more":false}`))
+	}))
+	defer srv.Close()
+	keys := func(_ context.Context, ref KeyRef) (string, error) {
+		switch ref {
+		case CentralKey:
+			return "sk-central", nil
+		case userKey:
+			return "sk-work", nil
+		}
+		return "", fmt.Errorf("no API key named %q", ref.Name)
+	}
+	o := NewOpenRouter(srv.URL, keys, srv.Client())
+	_, err := o.Submit(context.Background(), userKey, "vendor/m:batch", nil, nil)
+	c.Require().NoError(err, "Submit with user key")
+	_, err = o.Batch(context.Background(), CentralKey, "batch-1")
+	c.Require().NoError(err, "Batch with central key")
+	_, err = o.List(context.Background(), userKey, "", 0)
+	c.Require().NoError(err, "List with user key")
+	c.EqDiff([]string{"Bearer sk-work", "Bearer sk-central", "Bearer sk-work"}, auths, "Authorization headers per call")
+
+	missing := KeyRef{Owner: userKey.Owner, Name: "deleted"}
+	_, err = o.Submit(context.Background(), missing, "vendor/m:batch", nil, nil)
+	c.Require().Error(err, "Submit with unresolvable key")
+	c.Eq(`no API key named "deleted"`, err.Error(), "resolver error text")
+	c.Len(auths, 3, "no request sent for an unresolvable key")
 }

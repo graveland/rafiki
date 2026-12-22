@@ -79,7 +79,7 @@ func TestSensitiveProviderClientsKeepRedirectsOnOrigin(t *testing.T) {
 				var err error
 				switch op {
 				case "batch":
-					_, err = batch.NewOpenRouter(origin.URL, "synthetic-provider-key", hc).Submit(ctx, "test", nil, []batch.BatchRequest{{CustomID: "test", Body: []byte(`{"prompt":"` + marker + `"}`)}})
+					_, err = batch.NewOpenRouter(origin.URL, func(context.Context, batch.KeyRef) (string, error) { return "synthetic-provider-key", nil }, hc).Submit(ctx, batch.CentralKey, "test", nil, []batch.BatchRequest{{CustomID: "test", Body: []byte(`{"prompt":"` + marker + `"}`)}})
 				case "embed":
 					_, err = embed.New(providers.EmbeddingsConfig{URL: origin.URL, Model: "test", Dimensions: 2}, hc).Embed(ctx, []string{marker})
 				default:

@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -20,9 +23,10 @@ import (
 //   - pool is nil (a DSN-less daemon has nowhere to keep batch rows);
 //   - no provider named `openrouter` is configured (batch rows and Batch-API
 //     calls are OpenRouter-shaped, so nothing else can back them);
-//   - that provider's kind is not anthropic-openrouter;
-//   - its APIKey() resolves empty (an unset OPENROUTER_API_KEY) — a batcher
-//     that can only produce 401s is worse than none.
+//   - that provider's kind is not anthropic-openrouter.
+//
+// An unset central API key does NOT refuse here: the batcher is built, and a
+// central row's call fails naming the command that adds a key.
 //
 // One case deliberately does NOT refuse here: a :batch model that resolves to
 // a provider OTHER than `openrouter` still spawns fine. Its first call parks
@@ -57,11 +61,23 @@ func newBatcher(set *providers.Set, pool *pgxpool.Pool) (*batch.Batcher, bool) {
 			"kind", string(p.Kind))
 		return nil, false
 	}
-	if p.APIKey() == "" {
-		slog.Info("batch transport disabled: the \"openrouter\" provider's API key is unset")
-		return nil, false
-	}
-	api := batch.NewOpenRouter(p.BaseURL, p.APIKey(), nil)
+	api := batch.NewOpenRouter(p.BaseURL, batchKeyFunc(p), nil)
 	store := batchdb.New(pool)
 	return batch.New(store, api, batch.Options{}), true
+}
+
+// batchKeyFunc resolves a parked openrouter call's key. The central key is the
+// provider's configured API key; any other KeyRef is refused until user keys
+// are wired into the batcher. A central row with no central key fails the
+// call naming the command that adds one.
+func batchKeyFunc(p providers.Provider) batch.KeyFunc {
+	return func(_ context.Context, ref batch.KeyRef) (string, error) {
+		if ref != batch.CentralKey {
+			return "", fmt.Errorf("no API key named %q for openrouter", ref.Name)
+		}
+		if key := p.APIKey(); key != "" {
+			return key, nil
+		}
+		return "", errors.New("no API key for openrouter; add one with: rafiki key add openrouter/<name>")
+	}
 }
