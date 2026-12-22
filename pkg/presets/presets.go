@@ -56,8 +56,9 @@ type Record struct {
 	// non-empty = those patterns. Resolved once at spawn, never on resume.
 	Secrets []string // TRI-STATE, same rule
 	// ProviderKeys is the preset's selection of user provider keys: provider
-	// name to key name. nil means the preset does not choose keys; a non-nil
-	// map, even empty, is the preset's selection.
+	// name to key name. nil means the preset does not choose keys; an empty
+	// map is treated exactly like nil (the preset does not say, so resolution
+	// falls through to the default).
 	ProviderKeys       map[string]string
 	ContextFiles       *bool  // nil = default (on)
 	SystemPrompt       string // "" = unset (NULL)
@@ -222,8 +223,9 @@ func recordSlice(xs []string) *[]string {
 }
 
 // copyProviderKeys returns a defensive copy of a provider key selection and
-// keeps nil and empty distinct: nil means the preset does not choose keys,
-// an empty map is a preset that chooses none for every provider.
+// keeps nil and empty distinct in the struct. Resolution treats an empty
+// preset map exactly like nil: the preset does not say, so the default key
+// applies.
 func copyProviderKeys(in map[string]string) map[string]string {
 	if in == nil {
 		return nil

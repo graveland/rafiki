@@ -362,9 +362,11 @@ type SpawnRequest struct {
 	Thinking string `json:"thinking,omitempty"` // off|low|medium|high|xhigh
 	APIKey   string `json:"apiKey,omitempty"`
 	// ProviderKeys selects which stored key each provider uses: provider name
-	// to key name. nil leaves the daemon's key in place for every provider;
-	// an empty map says no key was available. Operator-only on the wire.
-	ProviderKeys map[string]string `json:"providerKeys,omitempty"`
+	// to key name. nil means no explicit choice, so the parent, source, preset,
+	// default and central key still apply; a non-nil map, even empty, is an
+	// explicit selection and stays distinct from nil in JSON (omitzero: nil is
+	// absent, {} is present). A child-provenance request cannot name keys.
+	ProviderKeys map[string]string `json:"providerKeys,omitzero"`
 
 	// Routing is the resolved canonical routing spec (routing.Spec.String(),
 	// e.g. "sort=price,nodata") this spawn runs under: spawn spec merged over
@@ -590,8 +592,9 @@ type BudgetChange struct {
 // single entry "all". A non-nil empty Secrets is the empty set (none). Notify
 // is "", "all" or "result". ContextWarning is "default" to clear, or a number
 // from 0.3 to 0.9 as a fraction of the model window. ProviderKeys is a pointer
-// to a map so a nil map selection (SQL NULL, central for every provider) is
-// distinct from an empty map (no key available).
+// to a map: a nil pointer leaves the child's selection unchanged, and a
+// non-nil map replaces the listed providers while keeping the others (a
+// partial update, never a whole-selection overwrite).
 type SettingsChange struct {
 	Executors      *[]string
 	Secrets        *[]string
@@ -603,7 +606,7 @@ type SettingsChange struct {
 // SettingsResult echoes what SettingsChange stored, field for field: a nil
 // field was not part of the change. Executors holds ids or "all"; Notify is
 // the normalized "all" or "result"; ContextWarning is "default" or the
-// stored fraction.
+// stored fraction; ProviderKeys is the child's selection after the change.
 type SettingsResult struct {
 	Executors      *[]string
 	Secrets        *[]string
@@ -756,9 +759,9 @@ type ChildSummary struct {
 	// default, or a fraction of the window such as "0.6".
 	ContextWarning string `json:"contextWarning,omitempty"`
 	// ProviderKeys is the child's provider key selection: provider name to
-	// key name. Omitted when nil (a row from before user keys), present and
-	// empty when no key was available.
-	ProviderKeys map[string]string `json:"providerKeys,omitempty"`
+	// key name. nil (a row from before user keys) is absent from JSON; a
+	// non-nil empty map stays present as {}, distinct from nil.
+	ProviderKeys map[string]string `json:"providerKeys,omitzero"`
 }
 
 // SpawnResponseData is the data payload of a Spawn/Resume answer (§6.3).

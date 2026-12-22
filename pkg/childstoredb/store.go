@@ -125,11 +125,12 @@ WHERE conversations.child.closed_at IS NULL
 // executor_set, secret_set, notify_policy, context_warning and provider_keys
 // are deliberately absent from the conflict update, so a full-row write built
 // from a stale snapshot can never undo a settings update. A fresh row gets
-// executor_set, secret_set, notify_policy, workspace_tools and provider_keys
-// from the INSERT; context_warning starts NULL and is written only by
-// SetChildSettings. Every later change to any of them goes through the
-// dedicated column writers (SetExecutorSet, SetSecretSet, SetNotifyPolicy and
-// SetChildSettings).
+// executor_set, secret_set, notify_policy and provider_keys from the INSERT;
+// context_warning starts NULL and is written only by SetChildSettings. Every
+// later change to executor_set, secret_set, notify_policy, context_warning or
+// provider_keys goes through the dedicated column writers (SetExecutorSet,
+// SetSecretSet, SetNotifyPolicy and SetChildSettings). workspace_tools is not
+// a dedicated-writer column: it is in the conflict update below.
 //
 // Compaction association keys on an existing row belong to the launch-intent
 // and compaction CAS statements. A same-launch snapshot can predate consume,
