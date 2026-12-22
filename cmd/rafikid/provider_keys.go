@@ -23,6 +23,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
+	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/users"
 )
@@ -576,7 +577,9 @@ func providerKeyErrorIsDefinitive(err error) bool {
 	var missing *providerkeys.MissingError
 	return errors.As(err, &missing) ||
 		errors.Is(err, providerkeysdb.ErrNoSecretsKey) ||
-		errors.Is(err, providerkeysdb.ErrUndecryptable)
+		errors.Is(err, providerkeysdb.ErrUndecryptable) ||
+		errors.Is(err, secretbox.ErrOpen) ||
+		errors.Is(err, secretbox.ErrUnknownKey)
 }
 
 // selectionName returns the key name childID's current selection names for
@@ -653,17 +656,26 @@ func (k *providerKeys) SourceForChild(childID, owner string) llm.KeySource {
 // no selection resolves to central only.
 func (k *providerKeys) SourceFromContext() llm.KeySource {
 	return func(ctx context.Context, provider string) (llm.Credential, error) {
-		if set := k.providerSet(); set != nil {
-			if p, ok := set.Get(provider); ok && !providerTakesKey(p) {
-				return llm.Credential{ID: "central"}, nil
-			}
-		}
 		owner, sel, ok := providerkeys.SelectionFrom(ctx)
 		if !ok {
 			owner, sel = "", nil
 		}
+		hasSelection := ok && owner != "" && sel != nil
+		if set := k.providerSet(); set != nil {
+			if p, ok := set.Get(provider); ok && !providerTakesKey(p) {
+				// A keyless or ChatGPT-login provider sends no API key, but a
+				// selection that does not include it must still make it
+				// unavailable: otherwise a named-key background job could fail
+				// over to it with a central credential.
+				if hasSelection && sel[provider] != providerkeys.Central {
+					missing := &providerkeys.MissingError{Provider: provider}
+					return llm.Credential{}, &llm.KeyUnavailableError{Provider: provider, Err: missing}
+				}
+				return llm.Credential{ID: "central"}, nil
+			}
+		}
 		name := providerkeys.Central
-		if ok && owner != "" && sel != nil {
+		if hasSelection {
 			n := sel[provider]
 			if n == "" {
 				missing := &providerkeys.MissingError{Provider: provider}

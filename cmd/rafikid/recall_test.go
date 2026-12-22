@@ -1475,6 +1475,27 @@ func TestBackgroundEmbedAndSummaryTransientErrorsAreNotKeyBlocks(t *testing.T) {
 		ck.Eq("acme", keyErr.Name, "effective key name")
 	})
 
+	t.Run("embed no-secrets and corrupt keys block", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			err  error
+		}{
+			{"no secrets key", providerkeysdb.ErrNoSecretsKey},
+			{"corrupt ciphertext", secretbox.ErrOpen},
+		} {
+			ck := assert.NewAborting(t)
+			store := newFakeProviderKeyStore()
+			store.add("owner-1", "anthropic", "acme", "sk-acme-123456", true)
+			store.openErr = tc.err
+			keys := newProviderKeys(store, func() *providers.Set { return set })
+			_, err := keys.backgroundEmbedKey(ctx, "anthropic", "owner-1", "acme")
+			ck.Require().Error(err, "%s surfaces", tc.name)
+			var keyErr *recall.KeyUnavailableError
+			ck.True(errors.As(err, &keyErr), "%s is a definitive key failure", tc.name)
+			ck.Eq("acme", keyErr.Name, "effective key name")
+		}
+	})
+
 	t.Run("summary default lookup failure", func(t *testing.T) {
 		ck := assert.NewAborting(t)
 		var header string
@@ -1567,4 +1588,127 @@ func TestSummariesOwnerDefaultNamedPrimaryNeverFailsOver(t *testing.T) {
 			c.Eq(0, bHits, "the owner's default makes the primary named, so there is no failover")
 		})
 	}
+}
+
+// TestBackgroundKeySourceGatesProviderSelection pins that a keyless or
+// ChatGPT-login provider is unavailable when a selection exists and does not
+// name it: a named-key background job must not fail over to it with a central
+// credential. A selection naming it central (or no selection) still allows it.
+func TestBackgroundKeySourceGatesProviderSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providerKeyTestSet("http://127.0.0.1:0")
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "anthropic", "acme", "sk-acme-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	src := keys.SourceFromContext()
+	ctxNamed := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": "acme"})
+	for _, provider := range []string{"local", "chatgpt"} {
+		_, err := src(ctxNamed, provider)
+		c.Require().Error(err, "provider %s absent from a named selection must be unavailable", provider)
+		var keyErr *llm.KeyUnavailableError
+		c.True(errors.As(err, &keyErr), "provider %s: %T", provider, err)
+		c.Eq(provider, keyErr.Provider, "provider")
+		cred, err := src(providerkeys.WithSelection(context.Background(), "owner-1",
+			providerkeys.Selection{"anthropic": "acme", provider: "central"}), provider)
+		c.Require().NoError(err, "provider %s explicitly selected central is allowed", provider)
+		c.Eq("central", cred.ID, "central credential")
+		cred, err = src(context.Background(), provider)
+		c.Require().NoError(err, "no selection allows provider %s with central", provider)
+		c.Eq("central", cred.ID, "central credential")
+	}
+	cred, err := src(ctxNamed, "anthropic")
+	c.Require().NoError(err, "the named provider resolves its key")
+	c.Eq("sk-acme-123456", cred.Value, "key value")
+}
+
+// TestRecallEmbedIndexerNamedKeyNoSecretsOrCorruptBlocksAndServesOthers pins
+// that a stored named key the daemon cannot open (no RAFIKI_SECRETS_KEY, or a
+// corrupt ciphertext) blocks that key for an hour instead of failing embedPass
+// every tick and starving another user's rows.
+func TestRecallEmbedIndexerNamedKeyNoSecretsOrCorruptBlocksAndServesOthers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		noSecrets bool
+	}{
+		{"no secrets key", true},
+		{"corrupt ciphertext", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			pool := scratchPool(t)
+			ctx := context.Background()
+			ownerA := insertRecallUser(t, pool, "recall-unopenable-a-"+strings.ReplaceAll(tc.name, " ", "-"))
+			ownerB := insertRecallUser(t, pool, "recall-unopenable-b-"+strings.ReplaceAll(tc.name, " ", "-"))
+			box, err := secretbox.New(bytes.Repeat([]byte{1}, 32))
+			c.NoError(err, "secretbox.New")
+			writeStore := providerkeysdb.New(pool, box)
+			_, err = writeStore.Put(ctx, ownerA, "anthropic", "acme", "sk-acme-123456", true)
+			c.Require().NoError(err, "Put acme")
+			daemonStore := writeStore
+			if tc.noSecrets {
+				daemonStore = providerkeysdb.New(pool, nil)
+			} else {
+				if _, err := pool.Exec(ctx, `UPDATE conversations.provider_key SET sealed = '\x00'::bytea
+					WHERE owner_user_id = $1::uuid AND name = 'acme'`, ownerA); err != nil {
+					t.Fatalf("corrupt sealed key: %v", err)
+				}
+			}
+			t.Setenv("PK_TEST_ANTHROPIC", "sk-central-123456")
+			var auths []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auths = append(auths, r.Header.Get("Authorization"))
+				_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+			}))
+			t.Cleanup(srv.Close)
+			set := providerKeyTestSet(srv.URL)
+			keys := newProviderKeys(daemonStore, func() *providers.Set { return set })
+			convA := insertRecallConversation(t, pool, ownerA, "", `{"anthropic":"acme"}`, false)
+			convB := insertRecallConversation(t, pool, ownerB, "", `{}`, false)
+			insertRecallWindow(t, pool, convA, ownerA, "acme text")
+			insertRecallWindow(t, pool, convB, ownerB, "central text")
+			st := recalldb.New(pool)
+			emb := embed.New(providers.EmbeddingsConfig{
+				URL: srv.URL, Model: "m-embed", Dimensions: 1, Provider: "anthropic",
+			}, nil, keys.backgroundEmbedKey)
+			ix := recall.NewIndexer(recall.IndexerOptions{Store: st, Embedder: emb, Logger: discardLogger()})
+			c.Require().NoError(ix.Tick(ctx), "the unopenable key must not fail embedPass")
+			c.Require().NoError(ix.Tick(ctx), "the next tick stays clean")
+			c.Require().Len(auths, 1, "only the other user's row was embedded")
+			c.Eq("Bearer sk-central-123456", auths[0], "the other user's central key")
+			var blocks int
+			c.Require().NoError(pool.QueryRow(ctx, `SELECT count(*) FROM conversations.provider_key_block
+				WHERE owner_user_id = $1::uuid AND provider = 'anthropic' AND name = 'acme' AND blocked_until > now()`,
+				ownerA).Scan(&blocks), "count blocks")
+			c.Eq(1, blocks, "the unopenable named key is blocked for an hour")
+		})
+	}
+}
+
+// TestSummaryBatchModelKeepsProviderSelection pins that a :batch model suffix
+// does not break the summary provider resolution or its selection.
+func TestSummaryBatchModelKeepsProviderSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	set := providerKeyTestSet("http://127.0.0.1:0")
+	store := newFakeProviderKeyStore()
+	store.add("owner-1", "openrouter", "acme", "sk-or-acme-123456", true)
+	keys := newProviderKeys(store, func() *providers.Set { return set })
+	client, err := llm.NewClient(
+		llm.WithProviders(set),
+		llm.WithKeySource(keys.SourceFromContext()),
+		llm.WithLogger(discardLogger()),
+	)
+	c.Require().NoError(err, "llm.NewClient")
+	comp := newSummaryCompleter(client, set, "openrouter/deepseek/deepseek-chat:batch", recallDeps{keys: keys, logger: discardLogger()})
+	c.Eq("openrouter", comp.providerName, "provider name from the :batch model")
+	ctx := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"openrouter": "acme"})
+	ctx = recall.WithConversationKeys(ctx, map[string]string{"openrouter": "acme"}, false)
+	sendCtx, effective, fallbacks, named, err := comp.backgroundContext(ctx)
+	c.Require().NoError(err, "backgroundContext")
+	c.Eq("acme", effective, "effective key")
+	c.True(named, "named primary")
+	c.Len(fallbacks, 0, "named primary has no fallback chain")
+	ctxOwner, sel, ok := providerkeys.SelectionFrom(sendCtx)
+	c.True(ok, "selection context")
+	c.Eq("owner-1", ctxOwner, "owner")
+	c.Eq("acme", sel["openrouter"], "selection key for the :batch provider")
 }

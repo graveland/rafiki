@@ -23,7 +23,6 @@ import (
 	"go.graveland.dev/rafiki/pkg/memwatchdb"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
-	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/recalldb"
@@ -327,14 +326,7 @@ type statusCoder interface {
 // missing, or sealed under another secrets key. A transient store, context or
 // database error is not definitive and must never create a block.
 func isDefinitiveKeyFailure(err error) bool {
-	if err == nil {
-		return false
-	}
-	var missing *providerkeys.MissingError
-	if errors.As(err, &missing) {
-		return true
-	}
-	return errors.Is(err, providerkeysdb.ErrUndecryptable)
+	return providerKeyErrorIsDefinitive(err)
 }
 
 // isKeyBlockFailure reports whether err is a key failure that blocks its key:
@@ -946,40 +938,6 @@ func (k *providerKeys) blockBackgroundKey(ctx context.Context, owner, provider, 
 		return nil
 	}
 	return blocker.Block(ctx, providerkeys.Ref{Owner: owner, Provider: provider, Name: name}, reason, until)
-}
-
-// backgroundSelectionFor resolves the selection background work on a
-// conversation uses: every provider that takes a key gets the conversation's
-// effective named key for it (its map, central-only rule, owner's default,
-// then central).
-func backgroundSelectionFor(ctx context.Context, keys *providerKeys, prov *providers.Set, owner string, named map[string]string, centralOnly bool) (providerkeys.Selection, error) {
-	if prov == nil && keys != nil {
-		prov = keys.providerSet()
-	}
-	out := providerkeys.Selection{}
-	if prov == nil {
-		if centralOnly {
-			return out, nil
-		}
-		for provider, name := range named {
-			if name != "" {
-				out[provider] = name
-			}
-		}
-		return out, nil
-	}
-	for _, provider := range prov.Names() {
-		p, ok := prov.Get(provider)
-		if !ok || !providerTakesKey(p) {
-			continue
-		}
-		name, err := backgroundEffectiveName(ctx, keys, owner, provider, named, true, centralOnly, nil, provider)
-		if err != nil {
-			return nil, err
-		}
-		out[provider] = name
-	}
-	return out, nil
 }
 
 // recallRuntime is the daemon's wired recall subsystem. Nil on a DB-less

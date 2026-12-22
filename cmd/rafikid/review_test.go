@@ -803,3 +803,268 @@ func TestReviewKeyRefUsesRecordedProviderNotDetector(t *testing.T) {
 	c.Eq("rank", store.blocks[0].Provider, "the provider that actually refused")
 	c.Eq("central", store.blocks[0].Name, "its effective key")
 }
+
+func reviewBlocksForOwner(t *testing.T, pool *pgxpool.Pool, owner string) ([]string, []string, []time.Time) {
+	t.Helper()
+	rows, err := pool.Query(context.Background(), `SELECT provider, name, blocked_until
+		FROM conversations.provider_key_block WHERE owner_user_id = $1::uuid AND blocked_until > now()
+		ORDER BY provider, name`, owner)
+	assert.NewAborting(t).NoError(err, "read blocks")
+	defer rows.Close()
+	var providersOut, names []string
+	var untils []time.Time
+	for rows.Next() {
+		var p, n string
+		var u time.Time
+		assert.NewAborting(t).NoError(rows.Scan(&p, &n, &u), "scan block")
+		providersOut = append(providersOut, p)
+		names = append(names, n)
+		untils = append(untils, u)
+	}
+	assert.NewAborting(t).NoError(rows.Err(), "blocks rows")
+	return providersOut, names, untils
+}
+
+func TestReviewRecorderSkippedFallbackDoesNotOverwritePrimary(t *testing.T) {
+	c := assert.NewAborting(t)
+	rec := &reviewJobRecorder{}
+	rec.record("a", &msg.APIError{Status: 402})
+	rec.record("b", &llm.KeyUnavailableError{Provider: "b", Err: &providerkeys.MissingError{Provider: "b"}})
+	p, err := rec.last()
+	c.Eq("a", p, "a skipped fallback key error keeps the primary provider")
+	var apiErr *msg.APIError
+	c.True(errors.As(err, &apiErr) && apiErr.Status == 402, "keeps the primary's 402 error, got %v", err)
+
+	rec2 := &reviewJobRecorder{}
+	rec2.record("a", &msg.APIError{Status: 500})
+	rec2.record("b", &llm.KeyUnavailableError{Provider: "b", Err: &providerkeys.MissingError{Provider: "b"}})
+	p, err = rec2.last()
+	c.Eq("a", p, "a skipped fallback keeps the primary 500")
+	c.True(errors.As(err, &apiErr) && apiErr.Status == 500, "primary 500 kept, got %v", err)
+
+	// A real fallback refusal does replace the primary's earlier error.
+	rec3 := &reviewJobRecorder{}
+	rec3.record("a", &msg.APIError{Status: 500})
+	rec3.record("b", &msg.APIError{Status: 401})
+	p, err = rec3.last()
+	c.Eq("b", p, "an actual fallback refusal is the failing provider")
+	c.True(errors.As(err, &apiErr) && apiErr.Status == 401, "fallback 401 kept, got %v", err)
+}
+
+func TestReviewNamedPrimaryNeverFailsOverAndBlocksThePrimary(t *testing.T) {
+	maps := []struct {
+		name string
+		keys string
+	}{
+		{"both named", `{"a":"acme","b":"bkey"}`},
+		{"named primary central fallback", `{"a":"acme","b":"central"}`},
+		{"named primary only", `{"a":"acme"}`},
+	}
+	for _, m := range maps {
+		for _, failure := range []string{"402", "500"} {
+			t.Run(m.name+"/"+failure, func(t *testing.T) {
+				c := assert.NewAborting(t)
+				pool := scratchPool(t)
+				ctx := context.Background()
+				owner := insertRecallUser(t, pool, "review-named-owner-"+strings.ReplaceAll(m.name, " ", "-")+"-"+failure)
+				box, err := secretbox.New(bytes.Repeat([]byte{2}, 32))
+				c.NoError(err, "secretbox.New")
+				keyStore := providerkeysdb.New(pool, box)
+				_, err = keyStore.Put(ctx, owner, "a", "acme", "sk-a-acme", true)
+				c.Require().NoError(err, "Put a/acme")
+				_, err = keyStore.Put(ctx, owner, "b", "bkey", "sk-b-key", true)
+				c.Require().NoError(err, "Put b/bkey")
+				t.Setenv("PK_A_CENTRAL", "sk-a-central")
+				t.Setenv("PK_B_CENTRAL", "sk-b-central")
+				aStatus := http.StatusPaymentRequired
+				if failure == "500" {
+					aStatus = http.StatusInternalServerError
+				}
+				var aAuths, bAuths []string
+				aHits, bHits := 0, 0
+				srvA := backgroundAnthropicServer(t, aStatus, &aAuths, &aHits)
+				srvB := backgroundAnthropicServer(t, http.StatusUnauthorized, &bAuths, &bHits)
+				set := summaryFallbackProvider(srvA.URL, srvB.URL)
+				keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+				writeReviewAnalyzerDir(t, "a/m-test")
+				conv := insertRecallConversation(t, pool, owner, "", m.keys, false)
+				insertRecallMessage(t, pool, conv, "hello")
+				q := newReviewQueue(pool, set, nil, nil)
+				q.keys = keys
+				q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+				c.Eq(1, aHits, "primary contacted once")
+				c.Eq(0, bHits, "a named primary has no fallback")
+				bp, bn, _ := reviewBlocksForOwner(t, pool, owner)
+				if failure == "402" {
+					c.EqDeep([]string{"a"}, bp, "only the primary provider is blocked")
+					c.EqDeep([]string{"acme"}, bn, "the primary's named key is blocked")
+				} else {
+					c.Len(bp, 0, "a 500 counts as a failure, not a key block on either provider")
+				}
+			})
+		}
+	}
+}
+
+func TestReviewNamedPrimaryOpenBreakerBlocksFiveMinutes(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "review-breaker-owner")
+	box, err := secretbox.New(bytes.Repeat([]byte{3}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	_, err = keyStore.Put(ctx, owner, "a", "acme", "sk-a-acme", true)
+	c.Require().NoError(err, "Put a/acme")
+	t.Setenv("PK_A_CENTRAL", "sk-a-central")
+	t.Setenv("PK_B_CENTRAL", "sk-b-central")
+	var aAuths, bAuths []string
+	aHits, bHits := 0, 0
+	srvA := backgroundAnthropicServer(t, http.StatusOK, &aAuths, &aHits)
+	srvB := backgroundAnthropicServer(t, http.StatusOK, &bAuths, &bHits)
+	set := summaryFallbackProvider(srvA.URL, srvB.URL)
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+	writeReviewAnalyzerDir(t, "a/m-test")
+	conv := insertRecallConversation(t, pool, owner, "", `{"a":"acme"}`, false)
+	insertRecallMessage(t, pool, conv, "hello")
+	q := newReviewQueue(pool, set, nil, nil)
+	q.keys = keys
+	q.breakerSet().For("a", backgroundKeyID(owner, "a", "acme")).RecordResult(time.Now(), true)
+	before := time.Now()
+	q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+	c.Eq(0, aHits, "an open breaker sends nothing to the primary")
+	c.Eq(0, bHits, "a named primary sends nothing to a fallback")
+	bp, bn, untils := reviewBlocksForOwner(t, pool, owner)
+	c.EqDeep([]string{"a"}, bp, "the primary provider is blocked")
+	c.EqDeep([]string{"acme"}, bn, "its named key is blocked")
+	c.Require().Len(untils, 1, "one block")
+	c.True(untils[0].After(before.Add(4*time.Minute)) && untils[0].Before(before.Add(6*time.Minute)),
+		"open breaker blocks for five minutes, until %v", untils[0])
+}
+
+func TestReviewCentralPrimaryFallbackNamedNeverFailsOver(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "review-central-named-fallback")
+	box, err := secretbox.New(bytes.Repeat([]byte{4}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	_, err = keyStore.Put(ctx, owner, "b", "bkey", "sk-b-key", true)
+	c.Require().NoError(err, "Put b/bkey")
+	t.Setenv("PK_A_CENTRAL", "sk-a-central")
+	t.Setenv("PK_B_CENTRAL", "sk-b-central")
+	var aAuths, bAuths []string
+	aHits, bHits := 0, 0
+	srvA := backgroundAnthropicServer(t, http.StatusInternalServerError, &aAuths, &aHits)
+	srvB := backgroundAnthropicServer(t, http.StatusOK, &bAuths, &bHits)
+	set := summaryFallbackProvider(srvA.URL, srvB.URL)
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+	writeReviewAnalyzerDir(t, "a/m-test")
+	conv := insertRecallConversation(t, pool, owner, "", `{"a":"central","b":"bkey"}`, false)
+	insertRecallMessage(t, pool, conv, "hello")
+	q := newReviewQueue(pool, set, nil, nil)
+	q.keys = keys
+	q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+	c.Eq(1, aHits, "primary contacted")
+	c.Eq(0, bHits, "a named fallback never runs from a central primary")
+	bp, _, _ := reviewBlocksForOwner(t, pool, owner)
+	c.Len(bp, 0, "no provider is blocked for a 500")
+}
+
+func TestReviewNamedPrimaryStripsKeylessFallback(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := scratchPool(t)
+	ctx := context.Background()
+	owner := insertRecallUser(t, pool, "review-keyless-fallback")
+	box, err := secretbox.New(bytes.Repeat([]byte{5}, 32))
+	c.NoError(err, "secretbox.New")
+	keyStore := providerkeysdb.New(pool, box)
+	_, err = keyStore.Put(ctx, owner, "a", "acme", "sk-a-acme", true)
+	c.Require().NoError(err, "Put a/acme")
+	t.Setenv("PK_A_CENTRAL", "sk-a-central")
+	var aAuths, lAuths []string
+	aHits, lHits := 0, 0
+	srvA := backgroundAnthropicServer(t, http.StatusPaymentRequired, &aAuths, &aHits)
+	srvLocal := backgroundAnthropicServer(t, http.StatusOK, &lAuths, &lHits)
+	set := &providers.Set{
+		DefaultProvider: "a",
+		Providers: map[string]providers.Provider{
+			"a":     {Name: "a", Kind: providers.KindAnthropic, BaseURL: srvA.URL, APIKeyEnv: "PK_A_CENTRAL", Fallback: []string{"local"}},
+			"local": {Name: "local", Kind: providers.KindAnthropic, BaseURL: srvLocal.URL},
+		},
+	}
+	keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+	plan, err := qPlan(t, pool, set, keys, owner, `{"a":"acme"}`, "a", nil)
+	c.Require().NoError(err, "backgroundPlan")
+	if p, ok := plan.prov.Get("a"); ok {
+		c.Len(p.Fallback, 0, "a named primary keeps no fallback chain, including keyless fallbacks")
+	}
+	writeReviewAnalyzerDir(t, "a/m-test")
+	conv := insertRecallConversation(t, pool, owner, "", `{"a":"acme"}`, false)
+	insertRecallMessage(t, pool, conv, "hello")
+	q := newReviewQueue(pool, set, nil, nil)
+	q.keys = keys
+	q.runJob(ctx, reviewJob{conversationID: conv, stage: "detect", minTurns: 0, force: true})
+	c.Eq(1, aHits, "primary contacted")
+	c.Eq(0, lHits, "the keyless fallback never receives a central credential from a named primary")
+	bp, bn, _ := reviewBlocksForOwner(t, pool, owner)
+	c.EqDeep([]string{"a"}, bp, "the named provider is blocked")
+	c.EqDeep([]string{"acme"}, bn, "its named key is blocked")
+}
+
+// qPlan is a small helper to build a background plan over an inserted
+// conversation for selection assertions.
+func qPlan(t *testing.T, pool *pgxpool.Pool, set *providers.Set, keys *providerKeys, owner, keysJSON, primary string, extra []string) (reviewBackgroundPlan, error) {
+	t.Helper()
+	conv := insertRecallConversation(t, pool, owner, "", keysJSON, false)
+	q := newReviewQueue(pool, set, nil, nil)
+	q.keys = keys
+	return q.backgroundPlan(context.Background(), conv, primary, extra)
+}
+
+func TestReviewBackgroundPlanKeepsEveryModelProviderKey(t *testing.T) {
+	cases := []struct {
+		name          string
+		keys          string
+		wantA         string
+		wantB         string
+		wantAFallback int
+	}{
+		{"detector named rank named", `{"a":"acme","b":"bkey"}`, "acme", "bkey", 0},
+		{"detector named rank central", `{"a":"acme","b":"central"}`, "acme", "central", 0},
+		{"detector central rank named", `{"a":"central","b":"bkey"}`, "central", "bkey", 0},
+		{"detector central rank central", `{"a":"central","b":"central"}`, "central", "central", 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			pool := scratchPool(t)
+			owner := insertRecallUser(t, pool, "review-plan-owner-"+strings.ReplaceAll(tc.name, " ", "-"))
+			box, err := secretbox.New(bytes.Repeat([]byte{6}, 32))
+			c.NoError(err, "secretbox.New")
+			keyStore := providerkeysdb.New(pool, box)
+			_, err = keyStore.Put(context.Background(), owner, "a", "acme", "sk-a-acme", true)
+			c.Require().NoError(err, "Put a/acme")
+			_, err = keyStore.Put(context.Background(), owner, "b", "bkey", "sk-b-key", true)
+			c.Require().NoError(err, "Put b/bkey")
+			t.Setenv("PK_A_CENTRAL", "sk-a-central")
+			t.Setenv("PK_B_CENTRAL", "sk-b-central")
+			set := summaryFallbackProvider("http://127.0.0.1:1", "http://127.0.0.1:1")
+			keys := newProviderKeys(keyStore, func() *providers.Set { return set })
+			plan, err := qPlan(t, pool, set, keys, owner, tc.keys, "a", []string{"b"})
+			c.Require().NoError(err, "backgroundPlan")
+			c.Eq(tc.wantA, plan.sel["a"], "detector provider selection")
+			c.Eq(tc.wantB, plan.sel["b"], "rank provider selection")
+			if p, ok := plan.prov.Get("a"); ok {
+				c.Len(p.Fallback, tc.wantAFallback, "detector fallback chain")
+			}
+			q := newReviewQueue(pool, set, nil, nil)
+			q.keys = keys
+			q.blockKeyFailure(context.Background(), owner, plan.sel, &msg.APIError{Status: 401}, "b")
+			bp, bn, _ := reviewBlocksForOwner(t, pool, owner)
+			c.EqDeep([]string{"b"}, bp, "a rank-stage refusal blocks the rank provider, not detector")
+			c.EqDeep([]string{tc.wantB}, bn, "the rank provider's own selected key")
+		})
+	}
+}

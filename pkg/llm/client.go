@@ -143,6 +143,17 @@ func WithBreaker(probeInterval time.Duration) ClientOption {
 	return func(c *Client) { c.breakerWindow = probeInterval }
 }
 
+// WithBreakerSet shares an existing breaker set (one per provider and key ID)
+// across clients built for the same daemon work, so breaker state survives a
+// per-job client. A nil set is ignored.
+func WithBreakerSet(set *routing.BreakerSet) ClientOption {
+	return func(c *Client) {
+		if set != nil {
+			c.breakers = set
+		}
+	}
+}
+
 // WithCatalog shares an existing OpenRouter model catalog (e.g. sc's server
 // catalog). Without it the client constructs its own (TTL 1h).
 func WithCatalog(cat *routing.ModelCatalog) ClientOption {

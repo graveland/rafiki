@@ -286,3 +286,32 @@ func TestConversationKeysClosingAChildDropsItsMemo(t *testing.T) {
 	_, ok := ctrl.conversationKeyStamps.Load(childID)
 	c.False(ok, "closing a child drops its conversation-key stamp memo")
 }
+
+// TestConversationKeysNilSelectionStampsSQLNull pins that a nil child
+// selection is stored as SQL NULL, not the JSON literal null, so the legacy
+// central-only rule applies.
+func TestConversationKeysNilSelectionStampsSQLNull(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := openTestPool(t)
+	ctx := context.Background()
+	uniq := fmt.Sprintf("%d", time.Now().UnixNano())
+	childID := "c_" + uniq + "_nil_map_child"
+
+	conv := insertStampConversation(t, pool, childID)
+	cleanupStampRows(t, pool, []string{childID}, []string{conv})
+	insertStampChild(t, pool, childID, "", nil)
+	// The child row's provider_keys is SQL NULL (the pre-feature / no-selection
+	// shape); the conversation previously carried a map.
+	if _, err := pool.Exec(ctx, `UPDATE conversations.conversation SET provider_keys = '{"openrouter":"acme"}'::jsonb WHERE id = $1::uuid`, conv); err != nil {
+		t.Fatalf("seed conversation keys: %v", err)
+	}
+
+	ctrl := &Controller{pool: pool, st: childstore.New()}
+	insertKeysSession(t, ctrl, childID, nil)
+	c.Require().NoError(ctrl.stampConversationKeys(ctx, childID), "stamp nil selection")
+	var isNull, isJSONNull bool
+	c.Require().NoError(pool.QueryRow(ctx, `SELECT provider_keys IS NULL, coalesce(provider_keys = 'null'::jsonb, false)
+		FROM conversations.conversation WHERE id = $1::uuid`, conv).Scan(&isNull, &isJSONNull), "read column")
+	c.True(isNull, "a nil selection is stored as SQL NULL")
+	c.False(isJSONNull, "and never as jsonb 'null'")
+}

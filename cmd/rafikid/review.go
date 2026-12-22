@@ -57,6 +57,11 @@ type reviewQueue struct {
 	llmOnce   sync.Once
 	llmClient *llm.Client
 	llmErr    error
+
+	// breakers is shared by every review LLM client built for a job, so the
+	// breaker state for one (provider, key id) survives per-job provider-set
+	// filtering. Guarded by mu.
+	breakers *routing.BreakerSet
 }
 
 // reviewQueueCapacity bounds the queue. 8 is generous for the design's cost
@@ -178,12 +183,19 @@ func (r *reviewJobRecorder) record(provider string, err error) {
 	if r == nil || err == nil {
 		return
 	}
+	var keyErr *llm.KeyUnavailableError
+	skipped := errors.As(err, &keyErr)
 	r.mu.Lock()
+	defer r.mu.Unlock()
+	// A skipped key-unavailable fallback sends nothing and must never overwrite
+	// the error of a primary (or an earlier fallback) that actually failed.
+	if skipped && r.err != nil {
+		return
+	}
 	r.err = err
 	if provider != "" {
 		r.provider = provider
 	}
-	r.mu.Unlock()
 }
 
 func (r *reviewJobRecorder) last() (provider string, err error) {
@@ -246,41 +258,57 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 		return
 	}
 
-	// Step 3: the LLM client, built once lazily. Mirrors fundi's
-	// Config.clientOptions minus the child-specific escape hatches
-	// (FakeTurns/APIKeyOverride/ProviderSenders) this worker has no use for.
-	client, err := q.client()
-	if err != nil {
-		slog.Warn("conversation review: LLM client failed to build; skipping job",
-			"conversation", job.conversationID, "error", err)
-		return
-	}
-
-	// Step 4: run the pipeline, stopping after the job's stage. AnalyzedSet/
-	// force skip logic lives inside Backend.Analyze — not re-derived here.
-	// The stage is re-normalized here even though ConversationReview already
-	// did: this is the one point that feeds StopAfter, and the constraint
-	// (design §7) is StopAfter is never "" — draft must never run from this
-	// verb, however the job was constructed. SkillFiles stays nil
-	// deliberately: it is consumed only by the draft stage's skill-matching.
+	// Step 3: the stage is re-normalized here even though ConversationReview
+	// already did: this is the one point that feeds StopAfter, and the
+	// constraint (design §7) is StopAfter is never "" — draft must never run
+	// from this verb, however the job was constructed.
 	stage := job.stage
 	if stage != "rank" {
 		stage = "detect"
 	}
 	modelProvider := q.modelProvider(profile.DetectorModel)
-	runCtx, owner, sel, skip, err := q.backgroundAnalyzeContext(ctx, job.conversationID, modelProvider)
+	modelProviders := []string{modelProvider}
+	for _, model := range []string{profile.RankModel, profile.DraftModel} {
+		if pn := q.modelProvider(model); pn != "" {
+			modelProviders = append(modelProviders, pn)
+		}
+	}
+	plan, err := q.backgroundPlan(ctx, job.conversationID, modelProvider, modelProviders)
 	if err != nil {
 		slog.Warn("conversation review: background selection failed; skipping job",
 			"conversation", job.conversationID, "error", err)
 		return
 	}
-	if skip {
+	if plan.skip {
 		slog.Info("conversation review: background work off or key blocked; skipping",
 			"conversation", job.conversationID)
 		return
 	}
+	// A named primary with an open breaker fails without sending: block its
+	// key for five minutes instead of contacting a fallback or the primary.
+	if plan.primaryProvider != "" && plan.primaryName != providerkeys.Central && plan.owner != "" {
+		keyID := backgroundKeyID(plan.owner, plan.primaryProvider, plan.primaryName)
+		if b := q.breakerSet().For(plan.primaryProvider, keyID); b != nil && b.Open() {
+			q.recordKeyBlock(plan.ctx, plan.owner, plan.primaryProvider, plan.primaryName,
+				"provider breaker is open", time.Now().Add(5*time.Minute))
+			slog.Info("conversation review: primary breaker open; skipping",
+				"conversation", job.conversationID)
+			return
+		}
+	}
+
+	// Step 4: the LLM client, built per job over the job's filtered provider
+	// set: named primaries have no fallback chain, and central primaries keep
+	// only central-key fallbacks. Mirrors fundi's Config.clientOptions minus
+	// the child-specific escape hatches this worker has no use for.
+	client, err := q.clientFor(plan.prov)
+	if err != nil {
+		slog.Warn("conversation review: LLM client failed to build; skipping job",
+			"conversation", job.conversationID, "error", err)
+		return
+	}
 	rec := &reviewJobRecorder{}
-	runCtx = withReviewRecorder(runCtx, rec)
+	runCtx := withReviewRecorder(plan.ctx, rec)
 	backend := local.New(q.localOptions(client))
 	events, err := backend.Analyze(runCtx, agentcli.AnalyzeRequest{
 		ConversationIDs: []string{job.conversationID},
@@ -311,7 +339,7 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 				if p, _ := rec.last(); p != "" {
 					hint = p
 				}
-				q.blockKeyFailure(runCtx, owner, sel, ev.Err, hint)
+				q.blockKeyFailure(runCtx, plan.owner, plan.sel, ev.Err, hint)
 				slog.Warn("conversation review: analyze run failed (analysis row marked failed)",
 					"conversation", job.conversationID, "error", ev.Err)
 			}
@@ -327,7 +355,7 @@ func (q *reviewQueue) runJob(ctx context.Context, job reviewJob) {
 			if p != "" {
 				hint = p
 			}
-			q.blockKeyFailure(runCtx, owner, sel, rerr, hint)
+			q.blockKeyFailure(runCtx, plan.owner, plan.sel, rerr, hint)
 		}
 	}
 }
@@ -343,75 +371,171 @@ func (q *reviewQueue) modelProvider(model string) string {
 	return ""
 }
 
-// backgroundAnalyzeContext reads the conversation's owner and effective
-// provider-key selection, attaches it to ctx, and reports whether the job must
-// be skipped: the owner turned background work off, or the model provider's
-// effective key is blocked. A nil pool (no database to read) leaves ctx
-// unchanged.
-func (q *reviewQueue) backgroundAnalyzeContext(ctx context.Context, conversationID, primaryProvider string) (context.Context, string, providerkeys.Selection, bool, error) {
+// reviewBackgroundPlan is one review job's resolved background selection:
+// the filtered provider set with background failover rules applied, the
+// selection context every LLM call runs under, and whether the job is skipped.
+type reviewBackgroundPlan struct {
+	ctx             context.Context
+	owner           string
+	sel             providerkeys.Selection
+	skip            bool
+	prov            *providers.Set
+	primaryProvider string
+	primaryName     string
+}
+
+// backgroundPlan resolves the conversation's background key selection.
+//
+// Background failover runs only from a central key to a central key: a model
+// provider whose key for this conversation is named keeps no fallback chain;
+// a central model provider keeps only fallbacks whose own key for this
+// conversation is central. Every model provider a review stage can call is in
+// the selection (resolved from the conversation map, then the owner's default,
+// then central), so a rank model on another provider keeps its own key. A
+// nested provider set carries the filtered chains. The job is skipped when the
+// owner turned background work off or the primary's effective key is blocked.
+func (q *reviewQueue) backgroundPlan(ctx context.Context, conversationID, primaryProvider string, modelProviders []string) (reviewBackgroundPlan, error) {
+	plan := reviewBackgroundPlan{ctx: ctx, prov: q.prov, primaryProvider: primaryProvider}
 	if q.pool == nil {
-		return ctx, "", nil, false, nil
+		return plan, nil
 	}
 	owner, named, centralOnly, err := recalldb.ConversationKeySelection(ctx, q.pool, conversationID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ctx, "", nil, false, nil
+		return plan, nil
 	}
 	if err != nil {
-		return ctx, "", nil, false, err
+		return plan, err
 	}
+	plan.owner = owner
 	if owner != "" {
 		var on bool
 		err := q.pool.QueryRow(ctx, `SELECT background_llm FROM conversations.users WHERE id = $1::uuid`, owner).Scan(&on)
 		if err == nil && !on {
-			return ctx, owner, nil, true, nil
+			plan.skip = true
+			return plan, nil
 		}
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return ctx, "", nil, false, err
+			return plan, err
 		}
 	}
-	sel, err := backgroundSelectionFor(ctx, q.currentKeys(), q.prov, owner, named, centralOnly)
-	if err != nil {
-		return ctx, "", nil, false, err
+	resolve := func(provider string) (string, error) {
+		if provider == "" || owner == "" || centralOnly {
+			return providerkeys.Central, nil
+		}
+		if q.prov != nil {
+			if p, ok := q.prov.Get(provider); ok && !providerTakesKey(p) {
+				return providerkeys.Central, nil
+			}
+		}
+		return backgroundEffectiveName(ctx, q.currentKeys(), owner, provider, named, true, centralOnly, nil, provider)
+	}
+	var clone *providers.Set
+	if q.prov != nil {
+		clone = &providers.Set{
+			DefaultProvider: q.prov.DefaultProvider,
+			Providers:       make(map[string]providers.Provider, len(q.prov.Providers)),
+			Embeddings:      q.prov.Embeddings,
+			Summaries:       q.prov.Summaries,
+		}
+		for name, p := range q.prov.Providers {
+			clone.Providers[name] = p
+		}
+	}
+	seen := map[string]bool{}
+	addModel := func(p string) {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			modelProviders = append(modelProviders, p)
+		}
+	}
+	modelProviders = append([]string(nil), modelProviders...)
+	addModel(primaryProvider)
+	sel := providerkeys.Selection{}
+	for _, mp := range modelProviders {
+		eff, err := resolve(mp)
+		if err != nil {
+			return plan, err
+		}
+		sel[mp] = eff
+		if clone == nil {
+			continue
+		}
+		p, ok := clone.Providers[mp]
+		if !ok {
+			continue
+		}
+		if eff != providerkeys.Central {
+			p.Fallback = nil
+			clone.Providers[mp] = p
+			continue
+		}
+		var allowed []string
+		for _, fb := range p.Fallback {
+			fbEff, err := resolve(fb)
+			if err != nil {
+				return plan, err
+			}
+			if fbEff == providerkeys.Central {
+				allowed = append(allowed, fb)
+				sel[fb] = providerkeys.Central
+			}
+		}
+		p.Fallback = allowed
+		clone.Providers[mp] = p
 	}
 	if primaryProvider != "" {
-		effective, err := backgroundEffectiveName(ctx, q.currentKeys(), owner, primaryProvider, named, true, centralOnly, nil, primaryProvider)
+		eff, err := resolve(primaryProvider)
 		if err != nil {
-			return ctx, "", nil, false, err
+			return plan, err
 		}
-		sel = restrictBackgroundSelection(sel, primaryProvider, effective)
+		plan.primaryName = eff
+		sel[primaryProvider] = eff
 		if owner != "" {
 			var blocked bool
 			if err := q.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM conversations.provider_key_block
 				WHERE owner_user_id = $1::uuid AND provider = $2 AND name = $3 AND blocked_until > now())`,
-				owner, primaryProvider, effective).Scan(&blocked); err != nil {
-				return ctx, "", nil, false, err
+				owner, primaryProvider, eff).Scan(&blocked); err != nil {
+				return plan, err
 			}
 			if blocked {
-				return ctx, owner, sel, true, nil
+				plan.sel = sel
+				plan.skip = true
+				return plan, nil
 			}
 		}
+	} else {
+		plan.primaryName = providerkeys.Central
 	}
+	if clone != nil {
+		plan.prov = clone
+	}
+	plan.sel = sel
 	sctx := providerkeys.WithSelection(ctx, owner, sel)
-	sctx = recall.WithConversationKeys(sctx, named, centralOnly)
-	return sctx, owner, sel, false, nil
+	plan.ctx = recall.WithConversationKeys(sctx, named, centralOnly)
+	return plan, nil
 }
 
-// restrictBackgroundSelection enforces the background failover rule: failover
-// runs only from a central key to a central key. A named primary leaves only
-// its own provider selected; a central primary leaves only providers whose
-// effective key is central.
-func restrictBackgroundSelection(sel providerkeys.Selection, primaryProvider, primaryName string) providerkeys.Selection {
-	out := providerkeys.Selection{}
-	if primaryName != providerkeys.Central {
-		out[primaryProvider] = primaryName
-		return out
+// backgroundAnalyzeContext keeps the selection-only shape for tests and
+// callers that do not need a per-job provider set.
+func (q *reviewQueue) backgroundAnalyzeContext(ctx context.Context, conversationID, primaryProvider string, extraProviders ...string) (context.Context, string, providerkeys.Selection, bool, error) {
+	plan, err := q.backgroundPlan(ctx, conversationID, primaryProvider, extraProviders)
+	if err != nil {
+		return ctx, "", nil, false, err
 	}
-	for provider, name := range sel {
-		if name == providerkeys.Central {
-			out[provider] = name
-		}
+	return plan.ctx, plan.owner, plan.sel, plan.skip, nil
+}
+
+// recordKeyBlock writes one background key block row. A nil resolver or an
+// ownerless row is a no-op (ownerless rows have no block row).
+func (q *reviewQueue) recordKeyBlock(ctx context.Context, owner, provider, name, reason string, until time.Time) {
+	keys := q.currentKeys()
+	if keys == nil || owner == "" || provider == "" || name == "" {
+		return
 	}
-	return out
+	if err := keys.blockBackgroundKey(ctx, owner, provider, name, reason, until); err != nil {
+		slog.Warn("conversation review: recording key block failed",
+			"provider", provider, "key", name, "error", err)
+	}
 }
 
 // blockKeyFailure records a blocked key when a review call failed because its
@@ -431,10 +555,12 @@ func (q *reviewQueue) blockKeyFailure(ctx context.Context, owner string, sel pro
 	if name == "" {
 		name = providerkeys.Central
 	}
-	if err := keys.blockBackgroundKey(ctx, owner, provider, name, keyRefusalReason(cause), time.Now().Add(time.Hour)); err != nil {
-		slog.Warn("conversation review: recording key block failed",
-			"provider", provider, "key", name, "error", err)
+	until := time.Now().Add(time.Hour)
+	var keyErr *recall.KeyUnavailableError
+	if errors.As(cause, &keyErr) && keyErr.BlockFor > 0 {
+		until = time.Now().Add(keyErr.BlockFor)
 	}
+	q.recordKeyBlock(ctx, owner, provider, name, keyRefusalReason(cause), until)
 }
 
 // reviewIsKeyFailure reports a key failure that should block: a definitive key
@@ -491,6 +617,56 @@ func (q *reviewQueue) turnCount(ctx context.Context, conversationID string) (int
 	return n, err
 }
 
+// breakerSet returns the review worker's shared breaker set.
+func (q *reviewQueue) breakerSet() *routing.BreakerSet {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.breakers == nil {
+		q.breakers = routing.NewBreakerSet(15 * time.Minute)
+	}
+	return q.breakers
+}
+
+// clientOptions is the option list shared by the worker's cached client and
+// each job's filtered-provider client.
+func (q *reviewQueue) clientOptions(prov *providers.Set) []llm.ClientOption {
+	opts := []llm.ClientOption{llm.WithProviders(prov), llm.WithBreakerSet(q.breakerSet())}
+	if q.catalog != nil {
+		opts = append(opts, llm.WithCatalog(q.catalog))
+	}
+	// The daemon's one conversation store: an analyze run reads the very
+	// conversation the proxy face just captured, so it must read it through
+	// the same node cache rather than a private one of its own.
+	if q.convs != nil {
+		opts = append(opts, llm.WithConvStore(q.convs))
+	}
+	if q.llmErrors != nil {
+		opts = append(opts, llm.WithErrorObserver(q.llmErrors))
+	}
+	// The closure reads the resolver at request time, so a worker started
+	// before the resolver was attached still uses it on its first call.
+	opts = append(opts, llm.WithKeySource(func(ctx context.Context, provider string) (llm.Credential, error) {
+		keys := q.currentKeys()
+		if keys == nil {
+			if prov != nil {
+				if p, ok := prov.Get(provider); ok {
+					return llm.Credential{Value: p.APIKey(), ID: "central"}, nil
+				}
+			}
+			return llm.Credential{ID: "central"}, nil
+		}
+		cred, err := keys.SourceFromContext()(ctx, provider)
+		if err != nil {
+			reviewRecorderFrom(ctx).record(provider, err)
+		}
+		return cred, err
+	}))
+	opts = append(opts, llm.WithRawErrorObserver(func(ctx context.Context, provider string, err error) {
+		reviewRecorderFrom(ctx).record(provider, err)
+	}))
+	return opts
+}
+
 // client builds the worker's shared LLM client on first use. WithProviders
 // is the whole option list except one: the daemon's own catalog is passed
 // through WithCatalog, because a client without one builds a SECOND
@@ -499,43 +675,18 @@ func (q *reviewQueue) turnCount(ctx context.Context, conversationID string) (int
 // where each provider's credentials come from).
 func (q *reviewQueue) client() (*llm.Client, error) {
 	q.llmOnce.Do(func() {
-		opts := []llm.ClientOption{llm.WithProviders(q.prov), llm.WithBreaker(15 * time.Minute)}
-		if q.catalog != nil {
-			opts = append(opts, llm.WithCatalog(q.catalog))
-		}
-		// The daemon's one conversation store: an analyze run reads the very
-		// conversation the proxy face just captured, so it must read it through
-		// the same node cache rather than a private one of its own.
-		if q.convs != nil {
-			opts = append(opts, llm.WithConvStore(q.convs))
-		}
-		if q.llmErrors != nil {
-			opts = append(opts, llm.WithErrorObserver(q.llmErrors))
-		}
-		// The closure reads the resolver at request time, so a worker started
-		// before the resolver was attached still uses it on its first call.
-		opts = append(opts, llm.WithKeySource(func(ctx context.Context, provider string) (llm.Credential, error) {
-			keys := q.currentKeys()
-			if keys == nil {
-				if q.prov != nil {
-					if p, ok := q.prov.Get(provider); ok {
-						return llm.Credential{Value: p.APIKey(), ID: "central"}, nil
-					}
-				}
-				return llm.Credential{ID: "central"}, nil
-			}
-			cred, err := keys.SourceFromContext()(ctx, provider)
-			if err != nil {
-				reviewRecorderFrom(ctx).record(provider, err)
-			}
-			return cred, err
-		}))
-		opts = append(opts, llm.WithRawErrorObserver(func(ctx context.Context, provider string, err error) {
-			reviewRecorderFrom(ctx).record(provider, err)
-		}))
-		q.llmClient, q.llmErr = llm.NewClient(opts...)
+		q.llmClient, q.llmErr = llm.NewClient(q.clientOptions(q.prov)...)
 	})
 	return q.llmClient, q.llmErr
+}
+
+// clientFor builds one job's LLM client over the job's filtered provider set,
+// sharing the breaker set and the rest of the worker's options.
+func (q *reviewQueue) clientFor(prov *providers.Set) (*llm.Client, error) {
+	if prov == nil {
+		prov = q.prov
+	}
+	return llm.NewClient(q.clientOptions(prov)...)
 }
 
 // localOptions is the option set every review job's analyze Backend is built

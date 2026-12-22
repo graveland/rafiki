@@ -264,19 +264,30 @@ func (s *Store) WriteWindows(ctx context.Context, conversationID string, ws []re
 // subagent branch is never attributed to its parent.
 const conversationChildJoinSQL = `
 LEFT JOIN LATERAL (
-    SELECT ch.provider_keys
-      FROM conversations.child ch
-     WHERE ch.conversation_id = c.id
-        OR c.external_ref = ch.child_id
-        OR (c.external_ref LIKE replace(replace(ch.child_id,'_','\_'),'%','\%') || ':%' ESCAPE '\'
-            AND NOT EXISTS (SELECT 1 FROM conversations.child own
-                             WHERE own.conversation_id = c.id AND own.child_id <> ch.child_id))
-     ORDER BY CASE WHEN ch.conversation_id = c.id THEN 0
-                   WHEN c.external_ref = ch.child_id THEN 1
-                   ELSE 2 END,
-              ch.closed_at NULLS FIRST, ch.spawned_at DESC
+    SELECT x.provider_keys
+      FROM (
+        SELECT ch.provider_keys, 0 AS priority, ch.closed_at, ch.spawned_at, ch.child_id
+          FROM conversations.child ch
+         WHERE ch.conversation_id = c.id
+        UNION ALL
+        SELECT ch.provider_keys, 1, ch.closed_at, ch.spawned_at, ch.child_id
+          FROM conversations.child ch
+         WHERE ch.child_id = c.external_ref
+        UNION ALL
+        SELECT ch.provider_keys, 2, ch.closed_at, ch.spawned_at, ch.child_id
+          FROM conversations.child ch
+         WHERE c.external_ref IS NOT NULL
+           AND ch.child_id = ANY (ARRAY(
+                 SELECT left(c.external_ref, pos - 1)
+                   FROM generate_series(1, length(c.external_ref)) AS pos
+                  WHERE substr(c.external_ref, pos, 1) = ':'))
+           AND c.external_ref LIKE replace(replace(ch.child_id,'_','\_'),'%','\%') || ':%' ESCAPE '\'
+           AND NOT EXISTS (SELECT 1 FROM conversations.child own
+                            WHERE own.conversation_id = c.id AND own.child_id <> ch.child_id)
+      ) x
+     ORDER BY x.priority, x.closed_at NULLS FIRST, x.spawned_at DESC, x.child_id
      LIMIT 1
-) ch ON TRUE`
+) ch ON c.provider_keys IS NULL AND c.owner_user_id IS NOT NULL`
 
 // conversationKeyNameSQL returns a non-null SQL expression for the key a
 // conversation resolves for providerArg, assuming the conversation alias c and
