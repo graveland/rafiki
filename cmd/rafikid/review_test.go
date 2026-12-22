@@ -182,12 +182,12 @@ func TestReviewQueuePricerPricesResponsesModelByCatalogID(t *testing.T) {
 	c := assert.NewCollecting(t)
 	cat := seedResponsesCatalog()
 	q := newReviewQueue(nil, mustParseProviders(t, responsesProvidersTOML), cat, nil)
-	client, err := q.client()
+	client, err := q.clientFor(q.prov)
 	c.Require().NoError(err, "the review queue built no client")
 	c.Require().True(client.Catalog() == cat, "the queue's client does not share the queue's catalog")
 
 	// The real worker builds its options from this queue; the only substitution
-	// is the client, which q.client() just built the way runJob builds it.
+	// is the client, which clientFor just built the way runJob builds it.
 	pricer := q.localOptions(client).Pricer
 	c.Require().True(pricer != nil, "the review backend was built unpriced")
 

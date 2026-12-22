@@ -49,15 +49,6 @@ type reviewQueue struct {
 	mu       sync.Mutex
 	inFlight map[string]bool // conversation_id -> true while queued or running
 
-	// llmOnce/llmClient build the worker's LLM client on the first job that
-	// needs one, not at startup: a daemon whose providers.toml carries no
-	// usable credentials still serves every read verb, and an analyze run is
-	// the only thing that would notice. Cached for the daemon's lifetime —
-	// one client shares the catalog the proxy face warms.
-	llmOnce   sync.Once
-	llmClient *llm.Client
-	llmErr    error
-
 	// breakers is shared by every review LLM client built for a job, so the
 	// breaker state for one (provider, key id) survives per-job provider-set
 	// filtering. Guarded by mu.
@@ -667,21 +658,13 @@ func (q *reviewQueue) clientOptions(prov *providers.Set) []llm.ClientOption {
 	return opts
 }
 
-// client builds the worker's shared LLM client on first use. WithProviders
+// clientFor builds one job's LLM client over the job's filtered provider set,
+// sharing the breaker set and the rest of the worker's options. WithProviders
 // is the whole option list except one: the daemon's own catalog is passed
 // through WithCatalog, because a client without one builds a SECOND
 // OpenRouter fetcher with its own cache and TTL — the exact regression
 // CLAUDE.md documents for daemon paths (the provider registry itself resolves
 // where each provider's credentials come from).
-func (q *reviewQueue) client() (*llm.Client, error) {
-	q.llmOnce.Do(func() {
-		q.llmClient, q.llmErr = llm.NewClient(q.clientOptions(q.prov)...)
-	})
-	return q.llmClient, q.llmErr
-}
-
-// clientFor builds one job's LLM client over the job's filtered provider set,
-// sharing the breaker set and the rest of the worker's options.
 func (q *reviewQueue) clientFor(prov *providers.Set) (*llm.Client, error) {
 	if prov == nil {
 		prov = q.prov
