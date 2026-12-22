@@ -479,6 +479,23 @@ so a keyed provider's credential transits whatever machine relays it — treat
 `via_executor` like any other tool call an executor already runs on your
 behalf.
 
+**Which executors may relay.** For a provider and for an MCP server alike, an
+agent uses only its owner's own executors and unowned ones, its owner's first and
+then by lowest id. An executor owned by another user is never used, even when it
+is the only match. An agent with no owner can use unowned executors only, so an
+older agent whose row records no owner cannot reach an MCP server on an owned
+executor. A sandbox never relays, because the agent that creates one chooses what
+it advertises.
+
+To serve one local model or MCP server to every user, enroll that executor
+unowned: run `rafiki executor enroll` or `rafiki executor create` over the
+daemon's local socket with a profile that has no token. Its `owner` label still
+shows your OS username, but the executor belongs to no user and **every** user's
+agents may relay through it.
+
+When nothing usable is found and a matching executor belongs to another user, the
+daemon log says so. The spawn error does not name it.
+
 ### MCP servers on an executor
 
 A provider is one thing a `via_executor` entry can name; an MCP server is the
@@ -526,7 +543,8 @@ error naming the real problem rather than a silently toolless child:
 |---|---|
 | Selector matches no live executor | spawn refused, naming the selector |
 | Executor live, name not declared | spawn refused, telling you to start it with `--mcp-command name=…` |
-| Executor live, name declared, more than one matches | the lowest executor ID wins, deterministically |
+| Executor live, name declared, more than one matches | the owner's own executor wins over an unowned one, then the lowest executor ID, deterministically |
+| The only match belongs to another user | spawn refused as if no executor were live |
 | The server dies mid-session | the CALL fails with its exit status and stderr tail, and is **not** retried; the next call redials |
 | The daemon disconnects, or the child is killed | the executor kills the process group (SIGTERM, then SIGKILL) |
 | The hosted process forks a helper and exits | the leftover group is swept too; nothing outlives the stream |

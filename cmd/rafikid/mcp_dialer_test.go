@@ -36,7 +36,7 @@ func writeMCPConfig(t *testing.T, body string) string {
 func TestResolveMCPDialerNilWithoutViaExecutor(t *testing.T) {
 	c := assert.NewAborting(t)
 	path := writeMCPConfig(t, `{"mcpServers":{"local":{"command":"hesabu","args":["mcp"]}}}`)
-	dial, err := resolveMCPDialer(path, "", nil)
+	dial, err := resolveMCPDialer(path, "", "", nil)
 	c.NoError(err, "resolveMCPDialer")
 	c.Nil(dial, "dialer for a config with no via_executor server")
 }
@@ -46,7 +46,7 @@ func TestResolveMCPDialerNilWithoutViaExecutor(t *testing.T) {
 func TestResolveMCPDialerRefusesWithoutAPool(t *testing.T) {
 	c := assert.NewCollecting(t)
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
-	_, err := resolveMCPDialer(path, "", nil)
+	_, err := resolveMCPDialer(path, "", "", nil)
 	c.Require().Error(err, "resolved a via_executor server with no executor plane")
 	c.StrContains(err.Error(), `mcp server "hesabu"`, "error names the server")
 	c.StrContains(err.Error(), "via_executor requires the executor plane", "error")
@@ -63,7 +63,7 @@ func TestResolveMCPDialerNoExecutorDeclaresTheName(t *testing.T) {
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
 
-	_, err := resolveMCPDialer(path, "", pool)
+	_, err := resolveMCPDialer(path, "", "", pool)
 	c.Require().Error(err, "resolved a server no executor declares")
 	c.StrContains(err.Error(), "declares MCP command", "error")
 	c.StrContains(err.Error(), "--mcp-command hesabu=", "error names the flag")
@@ -81,7 +81,7 @@ func TestResolveMCPDialerNamesAMismatchedSelector(t *testing.T) {
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
 
-	_, err := resolveMCPDialer(path, "", pool)
+	_, err := resolveMCPDialer(path, "", "", pool)
 	c.Require().Error(err, "resolved a server on a non-matching executor")
 	c.StrContains(err.Error(), "no executor matching selector", "error")
 	c.StrContains(err.Error(), "name=greyshift", "error names the selector")
@@ -98,7 +98,7 @@ func TestResolveMCPDialerProxyNamesTheProxyFlag(t *testing.T) {
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"codescan":{"via_executor":{"selector":"name=greyshift","proxy":"codescan"}}}}`)
 
-	_, err := resolveMCPDialer(path, "", pool)
+	_, err := resolveMCPDialer(path, "", "", pool)
 	c.Require().Error(err, "resolved a proxy server no executor advertises")
 	c.StrContains(err.Error(), "advertises proxy", "error")
 	c.StrContains(err.Error(), "--proxy codescan=", "error names the flag")
@@ -114,7 +114,7 @@ func TestResolveMCPDialerRefusesABadSelector(t *testing.T) {
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"=bad","command":"hesabu"}}}}`)
 
-	_, err := resolveMCPDialer(path, "", pool)
+	_, err := resolveMCPDialer(path, "", "", pool)
 	c.Require().Error(err, "resolved a server through a malformed selector")
 	c.StrContains(err.Error(), `mcp server "hesabu"`, "error names the server")
 	c.StrContains(err.Error(), "via_executor.selector", "error names the field")
@@ -138,7 +138,7 @@ func TestResolveMCPDialerPicksTheLowestExecutorID(t *testing.T) {
 	)
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
 
-	resolved, err := resolveMCPEntries(path, "", pool)
+	resolved, err := resolveMCPEntries(path, "", "", pool)
 	c.NoError(err, "resolveMCPEntries")
 	c.Require().True(len(resolved) == 1, "resolved %d entries, want 1", len(resolved))
 	c.Eq(resolved["hesabu"].executorID, "exec-a", "resolved executor")
@@ -154,7 +154,7 @@ func TestResolveMCPDialerSkipsEntriesOutsideTheAllowlist(t *testing.T) {
 		"codescan":{"via_executor":{"selector":"name=greyshift","proxy":"codescan"}}
 	}}`)
 
-	dial, err := resolveMCPDialer(path, "localonly", pool)
+	dial, err := resolveMCPDialer(path, "localonly", "", pool)
 	c.NoError(err, "a server outside the allowlist refused the spawn")
 	c.Nil(dial, "dialer for a config whose via_executor servers are all excluded")
 }
@@ -272,7 +272,7 @@ func TestResolveMCPExecutorMarksOnlyTheNotLiveCase(t *testing.T) {
 		token: "t_one",
 		exec:  executors.Executor{ID: "exec-1", Enabled: true, Labels: map[string]string{"name": "greyshift"}},
 	})
-	_, err := resolveMCPDialer(writeMCPConfig(t, cfg), "", empty)
+	_, err := resolveMCPDialer(writeMCPConfig(t, cfg), "", "", empty)
 	c.True(errors.Is(err, errMCPExecutorNotLive), "no executor declares the command: %v", err)
 
 	wrongLabels := newMCPPool(t, fakeMCPExec{
@@ -280,7 +280,7 @@ func TestResolveMCPExecutorMarksOnlyTheNotLiveCase(t *testing.T) {
 		exec:        executors.Executor{ID: "exec-2", Enabled: true, Labels: map[string]string{"name": "other"}},
 		mcpCommands: []string{"hesabu"},
 	})
-	_, err = resolveMCPDialer(writeMCPConfig(t, cfg), "", wrongLabels)
+	_, err = resolveMCPDialer(writeMCPConfig(t, cfg), "", "", wrongLabels)
 	c.Require().Error(err, "mismatched selector")
 	c.False(errors.Is(err, errMCPExecutorNotLive), "a selector mismatch is not transient: %v", err)
 }

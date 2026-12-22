@@ -26,7 +26,10 @@ import (
 // docs/reference/executor-protocol.md's confinement postmortems all come back
 // to: a guard that silently degrades into the wrong resource is worse than one
 // that refuses.
-func relayTransport(p providers.Provider, pool *execpool.Pool) (http.RoundTripper, error) {
+//
+// Only executors in relayCandidates are considered: the request carries the
+// child's whole prompt, so it never goes through another user's machine.
+func relayTransport(p providers.Provider, ownerUserID string, pool *execpool.Pool) (http.RoundTripper, error) {
 	if p.ViaExecutor == nil {
 		return nil, nil
 	}
@@ -42,7 +45,7 @@ func relayTransport(p providers.Provider, pool *execpool.Pool) (http.RoundTrippe
 	}
 
 	var sawProxy bool
-	for _, le := range pool.Live() {
+	for _, le := range relayCandidates(pool, ownerUserID) {
 		if !hasProxy(le.Proxies, p.ViaExecutor.Proxy) {
 			continue
 		}
@@ -51,6 +54,9 @@ func relayTransport(p providers.Provider, pool *execpool.Pool) (http.RoundTrippe
 			return execpool.NewProviderProxyTransport(pool, le.Executor.ID, p.ViaExecutor.Proxy), nil
 		}
 	}
+	logForeignRelay(pool, ownerUserID, sel, "provider", p.Name, func(le execpool.LiveExecutor) bool {
+		return hasProxy(le.Proxies, p.ViaExecutor.Proxy)
+	})
 	if !sawProxy {
 		return nil, fmt.Errorf("provider %q: no live executor matching selector %q advertises proxy %q (start one with --proxy %s=%s)",
 			p.Name, p.ViaExecutor.Selector, p.ViaExecutor.Proxy, p.ViaExecutor.Proxy, p.BaseURL)
@@ -146,7 +152,7 @@ func providerSenders(set *providers.Set, pool *execpool.Pool, model, owner strin
 		if p.ViaExecutor == nil {
 			continue
 		}
-		rt, err := relayTransport(p, pool)
+		rt, err := relayTransport(p, owner, pool)
 		if err != nil {
 			if !reachable[name] {
 				slog.Warn("via_executor provider has no live executor; skipping it (not reachable by this spawn's model)",

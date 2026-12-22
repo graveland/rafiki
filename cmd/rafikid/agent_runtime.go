@@ -634,8 +634,9 @@ func (c *Controller) spawnAgentRuntimeOptions(req protocol.SpawnRequest, childID
 // and on resume/recovery it is best-effort, so a legacy row with no owner column
 // resolves it from the owner label. credentialOwner is the user a PER-USER
 // PROVIDER CREDENTIAL is spent as, and only a stored, authenticated identity may
-// ever fill it: see credentialOwnerUserID. Nothing else in this function reads
-// credentialOwner.
+// ever fill it: see credentialOwnerUserID. The same id bounds which executors may
+// relay an MCP server or a provider (relayServesOwner), because a relay runs with
+// its machine's credentials.
 //
 // argv is built the same way for every spawn path (buildAgentArgv, the single
 // source of per-child agent config) and then parsed back with parseAgentFlags
@@ -734,8 +735,9 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// via_executor MCP servers resolve ONCE here, at spawn, with the chosen
 	// executor id closed into the dialer: a config error refuses the spawn
 	// rather than leaving the child quietly toolless, and a server cannot hop
-	// machines mid-life. nil when this child has no via_executor entries.
-	dial, err := c.mcpDialer(ro)
+	// machines mid-life. nil when this child has no via_executor entries. Bound
+	// to credentialOwner because the server runs with its machine's credentials.
+	dial, err := c.mcpDialer(ro, credentialOwner)
 	if err != nil {
 		return fundi.RuntimeOptions{}, fmt.Errorf("agent runtime options: %w", err)
 	}

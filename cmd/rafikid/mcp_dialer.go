@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"sort"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -36,11 +35,13 @@ var errMCPExecutorNotLive = errors.New("no live executor serves the mcp server")
 //
 // A child with no via_executor entries gets a nil dialer and no executor lookup
 // at all — every ordinary mcp.json behaves exactly as before.
-func (c *Controller) mcpDialer(ro fundi.RuntimeOptions) (tools.MCPDialer, error) {
+//
+// ownerUserID bounds which executors may serve it (relayServesOwner).
+func (c *Controller) mcpDialer(ro fundi.RuntimeOptions, ownerUserID string) (tools.MCPDialer, error) {
 	if ro.NoMCP || ro.MCPConfig == "" {
 		return nil, nil
 	}
-	return resolveMCPDialer(ro.MCPConfig, ro.MCPServers, c.execPoolConn)
+	return resolveMCPDialer(ro.MCPConfig, ro.MCPServers, ownerUserID, c.execPoolConn)
 }
 
 // resolveMCPDialer does the resolution: it reads the child's mcp.json, keeps the
@@ -54,8 +55,8 @@ func (c *Controller) mcpDialer(ro fundi.RuntimeOptions) (tools.MCPDialer, error)
 //     it (the laptop has not been updated);
 //   - an executor advertises the name but none matching the selector says
 //     THAT, which is a selector problem rather than a missing flag.
-func resolveMCPDialer(cfgPath, allowlist string, pool *execpool.Pool) (tools.MCPDialer, error) {
-	resolved, err := resolveMCPEntries(cfgPath, allowlist, pool)
+func resolveMCPDialer(cfgPath, allowlist, ownerUserID string, pool *execpool.Pool) (tools.MCPDialer, error) {
+	resolved, err := resolveMCPEntries(cfgPath, allowlist, ownerUserID, pool)
 	if err != nil {
 		return nil, err
 	}
@@ -94,7 +95,7 @@ func resolveMCPDialer(cfgPath, allowlist string, pool *execpool.Pool) (tools.MCP
 // resolveMCPEntries is the resolution half, split out so a test can assert on
 // WHICH executor each server was bound to rather than only that a dialer came
 // back.
-func resolveMCPEntries(cfgPath, allowlist string, pool *execpool.Pool) (map[string]resolvedMCP, error) {
+func resolveMCPEntries(cfgPath, allowlist, ownerUserID string, pool *execpool.Pool) (map[string]resolvedMCP, error) {
 	cfg, err := tools.LoadMCPConfig(cfgPath)
 	if err != nil {
 		return nil, err
@@ -110,7 +111,7 @@ func resolveMCPEntries(cfgPath, allowlist string, pool *execpool.Pool) (map[stri
 		if ve == nil {
 			continue
 		}
-		executorID, err := resolveMCPExecutor(name, ve, pool)
+		executorID, err := resolveMCPExecutor(name, ve, ownerUserID, pool)
 		if err != nil {
 			return nil, err
 		}
@@ -136,15 +137,15 @@ type resolvedMCP struct {
 	via        tools.MCPViaExecutor
 }
 
-// resolveMCPExecutor picks the executor for one via_executor entry: the lowest
-// ID among live executors whose labels match the selector AND which advertises
-// the declared name. Determinism matters — two live executors can satisfy one
+// resolveMCPExecutor picks the executor for one via_executor entry: the first
+// of relayCandidates whose labels match the selector AND which advertises the
+// declared name. Another user's executor is never a candidate. Determinism matters — two live executors can satisfy one
 // selector, and a child's server must land on the same machine twice in a row.
 //
 // A child's OWN executor gets no preference (D10): coupling "child is bound at
 // A, server is advertised at B" would fail in a way that reads as a puzzle
 // rather than a message.
-func resolveMCPExecutor(name string, ve *tools.MCPViaExecutor, pool *execpool.Pool) (string, error) {
+func resolveMCPExecutor(name string, ve *tools.MCPViaExecutor, ownerUserID string, pool *execpool.Pool) (string, error) {
 	if pool == nil {
 		return "", fmt.Errorf("mcp server %q: via_executor requires the executor plane (set RAFIKI_EXECUTORS_ENABLED=1 and RAFIKI_DB)", name)
 	}
@@ -153,21 +154,19 @@ func resolveMCPExecutor(name string, ve *tools.MCPViaExecutor, pool *execpool.Po
 		return "", fmt.Errorf("mcp server %q: via_executor.selector %q: %w", name, ve.Selector, err)
 	}
 
-	var matching []string
 	sawAdvertised := false
-	for _, le := range pool.Live() {
+	for _, le := range relayCandidates(pool, ownerUserID) {
 		if !advertisesMCPName(le, ve) {
 			continue
 		}
 		sawAdvertised = true
 		if sel.Matches(le.Executor.Labels) {
-			matching = append(matching, le.Executor.ID)
+			return le.Executor.ID, nil
 		}
 	}
-	if len(matching) > 0 {
-		sort.Strings(matching)
-		return matching[0], nil
-	}
+	logForeignRelay(pool, ownerUserID, sel, "mcp server", name, func(le execpool.LiveExecutor) bool {
+		return advertisesMCPName(le, ve)
+	})
 	if !sawAdvertised {
 		if ve.Proxy != "" {
 			return "", fmt.Errorf("mcp server %q: no live executor matching selector %q advertises proxy %q (start one with --proxy %s=…): %w",

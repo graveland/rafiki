@@ -30,7 +30,7 @@ import (
 func TestRelayTransportNilWithoutViaExecutor(t *testing.T) {
 	c := assert.NewAborting(t)
 	p := providers.Provider{Name: "anthropic", Kind: providers.KindAnthropic}
-	rt, err := relayTransport(p, nil)
+	rt, err := relayTransport(p, "", nil)
 	c.NoError(err, "relayTransport")
 	c.Nil(rt, "rt")
 }
@@ -53,7 +53,7 @@ func TestRelayTransportNoMatchingExecutorErrors(t *testing.T) {
 		},
 	}
 
-	rt, err := relayTransport(p, pool)
+	rt, err := relayTransport(p, "", pool)
 	c.Require().Error(err, "relayTransport succeeded against an empty pool")
 	c.Require().Nil(rt, "rt")
 	c.StrContains(err.Error(), "vmlx", "error")
@@ -79,7 +79,7 @@ func TestRelayTransportErrorNamesTheProxy(t *testing.T) {
 		},
 	}
 
-	rt, err := relayTransport(p, pool)
+	rt, err := relayTransport(p, "", pool)
 	c.Require().Error(err, "relayTransport succeeded against an executor advertising no proxies")
 	c.Require().Nil(rt, "rt")
 	c.StrContains(err.Error(), "vmlx", "error")
@@ -105,7 +105,7 @@ func TestRelayTransportSucceedsWhenExecutorAdvertisesProxy(t *testing.T) {
 		},
 	}
 
-	rt, err := relayTransport(p, pool)
+	rt, err := relayTransport(p, "", pool)
 	c.NoError(err, "relayTransport")
 	c.NotNil(rt, "rt = nil, want a relay transport")
 }
