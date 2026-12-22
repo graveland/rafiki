@@ -594,7 +594,7 @@ func TestDaemonRestartKeepsFixtureEnv(t *testing.T) {
 			c := assert.NewAborting(t)
 			type request struct {
 				model string
-				auth  bool
+				key   string
 				err   error
 			}
 			requests := make(chan request, 8)
@@ -602,7 +602,7 @@ func TestDaemonRestartKeepsFixtureEnv(t *testing.T) {
 				var body struct{ Model string }
 				err := json.NewDecoder(r.Body).Decode(&body)
 				select {
-				case requests <- request{body.Model, r.Header.Get("X-Api-Key") != "" || r.Header.Get("Authorization") != "", err}:
+				case requests <- request{body.Model, r.Header.Get("X-Api-Key"), err}:
 				default:
 				}
 			})
@@ -619,7 +619,7 @@ base_url = %q
 			checkEnv := func(d *daemon, config string) {
 				t.Helper()
 				env := d.proc.Environ()
-				for _, want := range []string{"RAFIKI_CONFIG=" + config, "ANTHROPIC_API_KEY=", "OPENROUTER_API_KEY=", "XDG_CACHE_HOME=" + filepath.Join(d1.homeDir, "cache"), "HTTPS_PROXY=http://127.0.0.1:0"} {
+				for _, want := range []string{"RAFIKI_CONFIG=" + config, "ANTHROPIC_API_KEY=" + fixtureAnthropicKey, "OPENROUTER_API_KEY=", "XDG_CACHE_HOME=" + filepath.Join(d1.homeDir, "cache"), "HTTPS_PROXY=http://127.0.0.1:0"} {
 					c.True(slices.Contains(env, want), "wrong fixture env for %s", strings.SplitN(want, "=", 2)[0])
 				}
 			}
@@ -640,7 +640,7 @@ base_url = %q
 				case got := <-requests:
 					c.NoError(got.err, "%s decode fake provider request", prompt)
 					c.Eq("claude-sonnet-4-6", got.model, "%s resolved model", prompt)
-					c.False(got.auth, "%s fake provider received a credential", prompt)
+					c.Eq(fixtureAnthropicKey, got.key, "%s fake provider must receive the fixture key, not the ambient canary", prompt)
 				case <-ctx.Done():
 					t.Fatalf("no %s request at loopback provider\n%s", prompt, d.stderr.tail(6000))
 				}
