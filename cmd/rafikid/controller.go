@@ -2624,17 +2624,6 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
-	// The child's provider-key selection resolves ONCE here, after the preset is
-	// applied, beside the secret set and before anything is minted or written.
-	// A child copies its parent's selection; a no-parent fork/adoption/carry
-	// inherits its source's; otherwise explicit, preset, default and central
-	// apply in that order. A keyless, ChatGPT-login or passthrough child needs
-	// no key, and a missing fallback key never refuses a spawn.
-	providerKeySel, err := c.selectProviderKeys(ctx, owner.UserID, req, presetRec)
-	if err != nil {
-		return protocol.SpawnResponseData{}, err
-	}
-
 	if req.AdoptChildrenFrom != "" {
 		c.lineageBirth.Lock()
 		defer c.lineageBirth.Unlock()
@@ -2659,6 +2648,22 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 	req, err = c.inheritForkAppendPrompt(ctx, req)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+
+	// The child's provider-key selection resolves ONCE here, after the preset is
+	// applied and after a fork's source child is resolved, before anything is
+	// minted or written. A child copies its parent's selection; a no-parent
+	// fork/adoption/carry inherits its source's; otherwise explicit, preset,
+	// default and central apply in that order. A keyless, ChatGPT-login or
+	// passthrough child needs no key, and a missing fallback key never refuses a
+	// spawn. The fork's already-resolved source rides the context so a from_tag
+	// source is not resolved a second time.
+	if forkSourceChild != "" {
+		ctx = withSpawnSourceChild(ctx, forkSourceChild)
+	}
+	providerKeySel, err := c.selectProviderKeys(ctx, owner.UserID, req, presetRec)
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}

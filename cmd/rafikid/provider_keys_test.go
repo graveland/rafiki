@@ -4,7 +4,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -48,6 +50,12 @@ type fakeProviderKeyStore struct {
 	openErr    error
 	listErr    error
 	openAllErr error
+
+	// Optional hooks let a test hold List or Open open while another call runs.
+	listEntered chan struct{}
+	listRelease chan struct{}
+	openEntered chan struct{}
+	openRelease chan struct{}
 }
 
 func newFakeProviderKeyStore() *fakeProviderKeyStore {
@@ -109,9 +117,10 @@ func (s *fakeProviderKeyStore) Put(_ context.Context, owner, provider, name, val
 
 func (s *fakeProviderKeyStore) List(_ context.Context, owner string) ([]providerkeys.Row, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.listErr != nil {
-		return nil, s.listErr
+		err := s.listErr
+		s.mu.Unlock()
+		return nil, err
 	}
 	rows := make([]providerkeys.Row, 0, len(s.keys[owner]))
 	for _, row := range s.keys[owner] {
@@ -123,6 +132,14 @@ func (s *fakeProviderKeyStore) List(_ context.Context, owner string) ([]provider
 		}
 		return rows[i].Name < rows[j].Name
 	})
+	entered, release := s.listEntered, s.listRelease
+	s.mu.Unlock()
+	if entered != nil {
+		entered <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
 	return rows, nil
 }
 
@@ -163,16 +180,32 @@ func (s *fakeProviderKeyStore) DeleteOwner(_ context.Context, owner string) erro
 
 func (s *fakeProviderKeyStore) Open(_ context.Context, ref providerkeys.Ref) (string, int64, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.openCalls++
 	if s.openErr != nil {
-		return "", 0, s.openErr
+		err := s.openErr
+		s.mu.Unlock()
+		return "", 0, err
 	}
 	row := s.keys[ref.Owner][ref.Provider+"/"+ref.Name]
+	var (
+		value   string
+		version int64
+	)
+	if row != nil {
+		value, version = row.value, row.version
+	}
+	entered, release := s.openEntered, s.openRelease
+	s.mu.Unlock()
+	if entered != nil {
+		entered <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
 	if row == nil {
 		return "", 0, &providerkeys.MissingError{Provider: ref.Provider, Name: ref.Name}
 	}
-	return row.value, row.version, nil
+	return value, version, nil
 }
 
 func (s *fakeProviderKeyStore) OpenAll(_ context.Context, owner string) ([]string, error) {
@@ -850,6 +883,14 @@ func TestProviderKeyCacheAndValue(t *testing.T) {
 	ck.Error(err, "missing key must not use the stale cache")
 	var missing *providerkeys.MissingError
 	ck.True(errors.As(err, &missing), "missing error carries MissingError")
+
+	// The definitive missing answer evicted the cached value, so a later store
+	// outage cannot serve the deleted key within the stale window.
+	store.openErr = errors.New("connection refused")
+	now = now.Add(10 * time.Second)
+	_, err = ctrl.keys.Value(context.Background(), ref)
+	ck.Error(err, "an evicted deleted key must not be served during a later outage")
+	ck.NotStrContains(err.Error(), "sk-acme-123456", "the deleted key value is not returned")
 	store.openErr = nil
 
 	// Central resolves from the provider's environment key.
@@ -953,4 +994,267 @@ func TestProviderKeyErrorMessagesNameNoValue(t *testing.T) {
 	if strings.Contains(err.Error(), "sk-") {
 		t.Errorf("error names a value-shaped token: %v", err)
 	}
+}
+
+// TestProviderKeyChildBatcherUsesOpenRouterAndWraps pins both the per-child
+// batcher wrap and the batcher's own provider name: the model has already had
+// its provider prefix stripped, so splitting it would pick anthropic and bill
+// the central key instead of openrouter/acme.
+func TestProviderKeyChildBatcherUsesOpenRouterAndWraps(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "openrouter", "acme", "sk-or-acme-123456", false)
+	ctrl, set := newProviderKeyFixture(t, store)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_batch", Kind: protocol.KindFundi, Status: protocol.StatusIdle,
+		OwnerUserID:  "owner-a",
+		ProviderKeys: map[string]string{"anthropic": providerkeys.Central, "openrouter": "acme"},
+	})
+	mem := batch.NewMemStore()
+	ctrl.SetBatcher(batch.New(mem, nil, batch.Options{Window: time.Hour}))
+
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: t.TempDir(), Model: "anthropic/claude-sonnet-4-5"}
+	ro, err := ctrl.agentRuntimeOptionsFor(req, "c_batch", false, "", "owner-a", "owner-a", "")
+	ck.Require().NoError(err, "agentRuntimeOptionsFor")
+	ck.Require().NotNil(ro.Batcher, "runtime options carry no batcher")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := ro.Batcher.Park(ctx, "conv-batch-1", "anthropic/claude-x:batch", json.RawMessage(`{"max_tokens":16}`), nil)
+		done <- err
+	}()
+	var row batch.Row
+	found := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		row, found, _ = mem.Live(context.Background(), "conv-batch-1")
+		if found {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	ck.Require().True(found, "no batch row was parked")
+	ck.EqDeep(batch.KeyRef{Owner: "owner-a", Name: "acme"}, row.Key, "parked row key")
+	key, err := batchKeyFunc(set.Providers["openrouter"], ctrl.keys)(context.Background(), row.Key)
+	ck.Require().NoError(err, "batchKeyFunc")
+	ck.Eq("sk-or-acme-123456", key, "the acme key is spent")
+}
+
+// TestProviderKeyLegacyNullSettingsKeepCentral pins that a legacy NULL
+// provider_keys row means central everywhere, so a partial settings change
+// seeds central for every provider that has a central key first.
+func TestProviderKeyLegacyNullSettingsKeepCentral(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_null", Kind: protocol.KindClaude, Status: protocol.StatusIdle, OwnerUserID: "owner-a",
+		ProviderKeys: nil, Labels: map[string]string{},
+	})
+	change := map[string]string{"anthropic": "acme"}
+	res, err := ctrl.SetChildSettings(context.Background(), "c_null", protocol.SettingsChange{ProviderKeys: &change})
+	ck.Require().NoError(err, "SetChildSettings")
+	ck.EqDeep(map[string]string{"anthropic": "acme", "openrouter": providerkeys.Central}, *res.ProviderKeys, "seeded central for unlisted providers")
+	ck.EqDeep(map[string]string{"anthropic": "acme", "openrouter": providerkeys.Central}, providerKeysOf(t, ctrl, "c_null"), "stored selection")
+}
+
+// TestProviderKeyMissingChildRowErrors pins that a missing child row is not a
+// legacy NULL row: selecting a key for it is an error, never central.
+func TestProviderKeyMissingChildRowErrors(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	ctrl, _ := newProviderKeyFixture(t, store)
+	_, err := ctrl.keys.SourceForChild("c_missing", "owner-a")(context.Background(), "anthropic")
+	ck.Require().Error(err, "missing child row must not resolve to central")
+	var keyErr *llm.KeyUnavailableError
+	ck.True(errors.As(err, &keyErr), "error %T must be KeyUnavailableError", err)
+	ck.StrContains(err.Error(), "not found", "error names the missing child")
+	_, err = ctrl.keys.childKeyRef("c_missing", "owner-a", "anthropic")
+	ck.Error(err, "batch key ref for a missing child row")
+}
+
+type transientTagStore struct {
+	fakeTagStore
+	calls int
+	err   error
+}
+
+func (s *transientTagStore) ByName(context.Context, string, string) ([]tags.Tag, error) {
+	s.calls++
+	return nil, s.err
+}
+
+// TestProviderKeyFromTagResolverErrorFails pins that a tag-resolution failure
+// during selection is propagated, never swallowed into default/central.
+func TestProviderKeyFromTagResolverErrorFails(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "personal", "sk-personal-123456", true)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	ts := &transientTagStore{err: errors.New("tag store transient failure")}
+	ctrl.tagStore = ts
+	req := protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Model: "anthropic/claude-sonnet-4-5", FromTag: "switch-tag",
+	}
+	sel, err := ctrl.selectProviderKeys(context.Background(), "owner-a", req, nil)
+	ck.Require().Error(err, "a tag resolver failure must fail selection")
+	ck.StrContains(err.Error(), "tag store transient failure", "error text")
+	ck.Nil(sel, "no fallback selection")
+	ck.Eq(1, ts.calls, "the tag resolver is consulted once")
+}
+
+// TestProviderKeyInFlightOpenCannotRecacheAfterWrite pins the cache generation:
+// an Open begun before a local write drop cannot install its stale value.
+func TestProviderKeyInFlightOpenCannotRecacheAfterWrite(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "acme", "sk-acme-old-1111", false)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	ref := providerkeys.Ref{Owner: "owner-a", Provider: "anthropic", Name: "acme"}
+	store.openEntered = make(chan struct{})
+	store.openRelease = make(chan struct{})
+
+	type result struct {
+		value string
+		err   error
+	}
+	opened := make(chan result, 1)
+	go func() {
+		v, err := ctrl.keys.Value(context.Background(), ref)
+		opened <- result{value: v, err: err}
+	}()
+	<-store.openEntered
+	_, err := ctrl.keys.Put(context.Background(), "owner-a", "anthropic", "acme", "sk-acme-new-2222", false)
+	ck.Require().NoError(err, "Put new value")
+	close(store.openRelease)
+	store.openEntered = nil
+	store.openRelease = nil
+	res := <-opened
+	ck.NoError(res.err, "in-flight Value")
+
+	// The in-flight Open must not have installed the old value; the next read
+	// opens the rotated value.
+	got, err := ctrl.keys.Value(context.Background(), ref)
+	ck.Require().NoError(err, "Value after write")
+	ck.Eq("sk-acme-new-2222", got, "the write's new value is read, not the in-flight old one")
+}
+
+// TestProviderKeyExplicitCentralNeedsACentralKey pins that an explicit central
+// choice resolves only when the daemon has a central key; otherwise the
+// provider is left out and the normal model-key refusal fires.
+func TestProviderKeyExplicitCentralNeedsACentralKey(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "openrouter", "acme", "sk-or-acme-123456", true)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	req := protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Model: "openrouter/some/model",
+		ProviderKeys: map[string]string{"openrouter": providerkeys.Central},
+	}
+	sel, err := ctrl.selectProviderKeys(context.Background(), "owner-a", req, nil)
+	ck.Require().NoError(err, "explicit central with a central key")
+	ck.Eq(providerkeys.Central, sel["openrouter"], "central selection")
+
+	t.Setenv("PK_TEST_OPENROUTER", "")
+	sel, err = ctrl.selectProviderKeys(context.Background(), "owner-a", req, nil)
+	ck.Eq(protocol.ErrFailedPrecondition, controllerErrorCode(t, err), "error code (%v)", err)
+	ck.Eq(`no API key for openrouter; add one with: rafiki key add openrouter/<name>`, err.Error(), "empty-name MissingError text")
+	ck.Nil(sel, "no selection when central is unresolved")
+}
+
+// TestProviderKeySettingsConcurrentPartialMerges pins that two concurrent
+// partial merges both survive.
+func TestProviderKeySettingsConcurrentPartialMerges(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+	store.add("owner-a", "anthropic", "personal", "sk-personal-123456", false)
+	store.add("owner-a", "openrouter", "work", "sk-work-123456", false)
+	store.add("owner-a", "openrouter", "other", "sk-other-123456", false)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_conc", Kind: protocol.KindClaude, Status: protocol.StatusIdle, OwnerUserID: "owner-a",
+		ProviderKeys: map[string]string{"anthropic": "acme", "openrouter": "work"},
+		Labels:       map[string]string{},
+	})
+	store.listEntered = make(chan struct{}, 2)
+	store.listRelease = make(chan struct{})
+	changeA := map[string]string{"anthropic": "personal"}
+	changeB := map[string]string{"openrouter": "other"}
+	errs := make(chan error, 2)
+	go func() {
+		_, err := ctrl.SetChildSettings(context.Background(), "c_conc", protocol.SettingsChange{ProviderKeys: &changeA})
+		errs <- err
+	}()
+	go func() {
+		_, err := ctrl.SetChildSettings(context.Background(), "c_conc", protocol.SettingsChange{ProviderKeys: &changeB})
+		errs <- err
+	}()
+	<-store.listEntered
+	<-store.listEntered
+	close(store.listRelease)
+	for range 2 {
+		ck.NoError(<-errs, "concurrent SetChildSettings")
+	}
+	got := providerKeysOf(t, ctrl, "c_conc")
+	ck.Eq("personal", got["anthropic"], "first merge survived")
+	ck.Eq("other", got["openrouter"], "second merge survived")
+}
+
+// TestUserRmDeletesProviderKeys pins that removing a user deletes that user's
+// provider keys and drops cached values beside DeleteOwnerCredentials.
+func TestUserRmDeletesProviderKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("id_alice", "anthropic", "acme", "sk-acme-123456", false)
+	store.add("id_bob", "anthropic", "bobkey", "sk-bob-1234567", false)
+	ctrl := &Controller{
+		users: &userAdminFakeStore{},
+		keys:  newProviderKeys(store, func() *providers.Set { return providerKeyTestSet("http://127.0.0.1:1") }),
+	}
+	// Prime the cache for alice before removal.
+	_, err := ctrl.keys.Value(context.Background(), providerkeys.Ref{Owner: "id_alice", Provider: "anthropic", Name: "acme"})
+	ck.Require().NoError(err, "prime cache")
+
+	ck.NoError(ctrl.UserRm(context.Background(), "alice"), "UserRm")
+	rows, _, _, err := ctrl.keys.List(context.Background(), "id_alice")
+	ck.Require().NoError(err, "List after UserRm")
+	ck.Empty(rows, "alice's provider keys deleted")
+	rows, _, _, err = ctrl.keys.List(context.Background(), "id_bob")
+	ck.Require().NoError(err, "List bob")
+	ck.Len(rows, 1, "another user's keys untouched")
+	store.openErr = errors.New("store outage")
+	_, err = ctrl.keys.Value(context.Background(), providerkeys.Ref{Owner: "id_alice", Provider: "anthropic", Name: "acme"})
+	ck.Error(err, "the removed user's cached value was dropped")
+}
+
+// TestProviderKeyClosedSourceRowInherited pins the durable SELECT fallback for
+// a closed fork source, whose key selection is not in the live child store.
+func TestProviderKeyClosedSourceRowInherited(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newForkFixture(t)
+	ctrl := f.ctrl
+	ctrl.providers = providerKeyTestSet("http://127.0.0.1:1")
+	t.Setenv("PK_TEST_ANTHROPIC", "sk-ant-central-123456")
+	t.Setenv("PK_TEST_OPENROUTER", "sk-or-central-123456")
+	ctrl.SetProviderKeys(newProviderKeys(newFakeProviderKeyStore(), func() *providers.Set { return ctrl.providers }))
+	ctx := context.Background()
+	sourceID := fmt.Sprintf("c_closed_source_%d", time.Now().UnixNano())
+	ck.NoError(f.store.Upsert(ctx, childstore.ChildRecord{
+		ChildID: sourceID, OwnerUserID: f.owner, Kind: protocol.KindFundi,
+		Status: string(protocol.StatusExited), ProviderKeys: map[string]string{"anthropic": "acme"},
+		SpawnedAt: time.Now(), Labels: map[string]string{},
+	}), "insert durable source")
+	ck.NoError(f.store.Delete(ctx, sourceID), "close durable source")
+	_, live := ctrl.st.Get(sourceID)
+	ck.False(live, "the source must not be in the live child store")
+
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Model: "anthropic/claude-sonnet-4-5", AdoptChildrenFrom: sourceID}
+	sel, err := ctrl.selectProviderKeys(ctx, f.owner, req, nil)
+	ck.Require().NoError(err, "selection from a closed source")
+	ck.Eq("acme", sel["anthropic"], "closed source selection inherited through the durable row")
 }

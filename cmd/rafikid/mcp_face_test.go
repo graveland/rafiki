@@ -1428,3 +1428,27 @@ func TestMCPFaceNoticeProductionBinding(t *testing.T) {
 	a.False(isErr, text)
 	a.NotStrContains(text, `<rafiki-event source="context-usage">`)
 }
+
+// TestMCPFacePresetGetHidesProviderKeysForChild pins HideProviderKeys in
+// getServer: a per-child MCP caller's preset_get omits provider_keys, while a
+// user credential still sees the names.
+func TestMCPFacePresetGetHidesProviderKeysForChild(t *testing.T) {
+	ck := assert.NewAborting(t)
+	face, _ := mcpFaceFixture(t)
+	ctrl := face.controller()
+	rec := presetFixture("default:implementer")
+	rec.ProviderKeys = map[string]string{"openrouter": "client-acme"}
+	ctrl.presetStore = newFakePresetStore("u-alice", rec)
+
+	userSess := mcpConnect(t, face.getServer(mcpRequestFor("u-alice")))
+	childSess := mcpConnect(t, face.getServer(mcpChildRequestFor("u-alice", "c-child")))
+	args := map[string]any{"name": "default:implementer"}
+
+	userText := mcpToolText(t, userSess, "preset_get", args)
+	ck.StrContains(userText, "provider_keys", "user credential sees the field")
+	ck.StrContains(userText, "client-acme", "user credential sees the key name")
+
+	childText := mcpToolText(t, childSess, "preset_get", args)
+	ck.NotStrContains(childText, "provider_keys", "child caller omits the field")
+	ck.NotStrContains(childText, "client-acme", "child caller omits the key name")
+}

@@ -4,12 +4,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -438,4 +440,48 @@ func joinRelayWithHandler(t *testing.T, exec executors.Executor, h http.Handler)
 	}
 	t.Fatal("fake executor never joined the pool")
 	return nil
+}
+
+// TestProviderSendersViaExecutorUsesKeySource pins that a via_executor sender
+// is built with llm.SenderForSource: a send resolves its key through the given
+// KeySource and never falls back to the static environment key.
+func TestProviderSendersViaExecutorUsesKeySource(t *testing.T) {
+	ck := assert.NewAborting(t)
+	set := &providers.Set{
+		DefaultProvider: "vmlx",
+		Providers: map[string]providers.Provider{"vmlx": {
+			Name:      "vmlx",
+			Kind:      providers.KindAnthropic,
+			BaseURL:   "http://127.0.0.1:1",
+			APIKeyEnv: "PK_RELAY_TEST_KEY",
+			ViaExecutor: &providers.ViaExecutor{
+				Selector: "role=workstation",
+				Proxy:    "vmlx",
+			},
+		}},
+	}
+	pool := joinLiveRelayExecutor(t, executors.Executor{
+		ID: "exec-1", Enabled: true,
+		Labels: map[string]string{"role": "workstation"},
+	}, []string{"vmlx"})
+	var calls atomic.Int32
+	ks := llm.KeySource(func(context.Context, string) (llm.Credential, error) {
+		calls.Add(1)
+		return llm.Credential{}, &llm.KeyUnavailableError{Provider: "vmlx", Err: errors.New("test key unavailable")}
+	})
+	senders, err := providerSenders(set, pool, "vmlx/qwen", "", nil, ks)
+	ck.Require().NoError(err, "providerSenders")
+	sender, ok := senders["vmlx"]
+	ck.Require().True(ok, "no sender for the via_executor provider")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, err = sender.Send(ctx, &msg.Request{
+		Model: "vmlx/qwen", MaxTokens: 16,
+		Messages: []msg.Message{{Role: msg.User, Content: []msg.Block{msg.Text{Text: "hi"}}}},
+	}, msg.EncodeOptions{})
+	ck.Require().Error(err, "the key source error must refuse the send")
+	var keyErr *llm.KeyUnavailableError
+	ck.True(errors.As(err, &keyErr), "error %T must carry KeyUnavailableError: %v", err, err)
+	ck.StrContains(err.Error(), "test key unavailable", "error text")
+	ck.Eq(int32(1), calls.Load(), "the key source was consulted once")
 }

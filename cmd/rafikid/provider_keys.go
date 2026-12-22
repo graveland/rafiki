@@ -98,6 +98,7 @@ type providerKeys struct {
 	now func() time.Time
 
 	mu    sync.Mutex
+	gen   uint64
 	cache map[providerKeyCacheKey]providerKeyCacheEntry
 }
 
@@ -346,6 +347,7 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 			parentSel = parent.ProviderKeys
 		}
 		sel := providerkeys.Resolve(takesKey, parentSel, nil, nil, true, nil, hasCentral)
+		dropUnresolvedCentral(sel, hasCentral)
 		if err := k.ensureModelKey(req, set, sel); err != nil {
 			return nil, err
 		}
@@ -362,6 +364,7 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 			return nil, err
 		}
 		sel := providerkeys.Resolve(takesKey, nil, nil, nil, false, nil, hasCentral)
+		dropUnresolvedCentral(sel, hasCentral)
 		if err := k.ensureModelKey(req, set, sel); err != nil {
 			return nil, err
 		}
@@ -419,10 +422,22 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 	}
 
 	sel := providerkeys.Resolve(takesKey, nil, explicit, preset, false, defaults, hasCentral)
+	dropUnresolvedCentral(sel, hasCentral)
 	if err := k.ensureModelKey(req, set, sel); err != nil {
 		return nil, err
 	}
 	return sel, nil
+}
+
+// dropUnresolvedCentral removes a selection entry that names central for a
+// provider the daemon has no central key for. An explicit central choice then
+// leaves the provider out of the map so the normal model-key refusal fires.
+func dropUnresolvedCentral(sel providerkeys.Selection, hasCentral func(string) bool) {
+	for provider, name := range sel {
+		if name == providerkeys.Central && !hasCentral(provider) {
+			delete(sel, provider)
+		}
+	}
 }
 
 // ensureModelKey refuses a spawn whose model's own provider takes a key and
@@ -509,6 +524,7 @@ func (k *providerKeys) Value(ctx context.Context, ref providerkeys.Ref) (string,
 	ck := providerKeyCacheKey{owner: ref.Owner, provider: ref.Provider, name: ref.Name}
 	k.mu.Lock()
 	entry, cached := k.cache[ck]
+	gen := k.gen
 	k.mu.Unlock()
 	if cached && now.Sub(entry.fetchedAt) < providerKeyCacheTTL {
 		return entry.value, nil
@@ -518,16 +534,26 @@ func (k *providerKeys) Value(ctx context.Context, ref providerkeys.Ref) (string,
 	}
 	value, _, err := k.store.Open(ctx, ref)
 	if err != nil {
-		if cached && !providerKeyErrorIsDefinitive(err) && now.Sub(entry.fetchedAt) < providerKeyStaleTTL {
+		if providerKeyErrorIsDefinitive(err) {
+			k.mu.Lock()
+			if k.gen == gen {
+				delete(k.cache, ck)
+			}
+			k.mu.Unlock()
+			return "", err
+		}
+		if cached && now.Sub(entry.fetchedAt) < providerKeyStaleTTL {
 			return entry.value, nil
 		}
 		return "", err
 	}
 	k.mu.Lock()
-	if k.cache == nil {
-		k.cache = make(map[providerKeyCacheKey]providerKeyCacheEntry)
+	if k.gen == gen {
+		if k.cache == nil {
+			k.cache = make(map[providerKeyCacheKey]providerKeyCacheEntry)
+		}
+		k.cache[ck] = providerKeyCacheEntry{value: value, fetchedAt: k.clock()}
 	}
-	k.cache[ck] = providerKeyCacheEntry{value: value, fetchedAt: k.clock()}
 	k.mu.Unlock()
 	return value, nil
 }
@@ -546,19 +572,21 @@ func (k *providerKeys) selectionName(childID, owner, provider string) (string, e
 	if owner == "" {
 		return providerkeys.Central, nil
 	}
-	if k.snapshot != nil {
-		if snap, ok := k.snapshot(childID); ok {
-			if snap.ProviderKeys == nil {
-				return providerkeys.Central, nil
-			}
-			name := snap.ProviderKeys[provider]
-			if name == "" {
-				return "", &providerkeys.MissingError{Provider: provider}
-			}
-			return name, nil
-		}
+	if k.snapshot == nil {
+		return "", fmt.Errorf("provider keys: no child store for %s", childID)
 	}
-	return providerkeys.Central, nil
+	snap, ok := k.snapshot(childID)
+	if !ok {
+		return "", fmt.Errorf("provider keys: child %s not found", childID)
+	}
+	if snap.ProviderKeys == nil {
+		return providerkeys.Central, nil
+	}
+	name := snap.ProviderKeys[provider]
+	if name == "" {
+		return "", &providerkeys.MissingError{Provider: provider}
+	}
+	return name, nil
 }
 
 // credential resolves the credential for provider when the selection names
@@ -771,6 +799,7 @@ func (k *providerKeys) dropCache(owner string) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	k.gen++
 	for key := range k.cache {
 		if key.owner == owner {
 			delete(k.cache, key)
@@ -812,6 +841,20 @@ func copyProviderKeysMap(in map[string]string) map[string]string {
 	return out
 }
 
+type spawnSourceChildKey struct{}
+
+// withSpawnSourceChild carries the source child a fork spawn already resolved,
+// so provider-key selection inherits from the same resolution instead of
+// resolving the tag a second time.
+func withSpawnSourceChild(ctx context.Context, childID string) context.Context {
+	return context.WithValue(ctx, spawnSourceChildKey{}, childID)
+}
+
+func spawnSourceChildFrom(ctx context.Context) (string, bool) {
+	childID, ok := ctx.Value(spawnSourceChildKey{}).(string)
+	return childID, ok && childID != ""
+}
+
 // providerKeySourceChild resolves the source child a no-parent spawn inherits
 // its key selection from: fork_from or from_tag first, then
 // adopt_children_from, then carry_schedules_from.
@@ -819,15 +862,16 @@ func (c *Controller) providerKeySourceChild(ctx context.Context, owner string, r
 	if req.ParentChildID != "" {
 		return "", nil
 	}
+	if sourceID, ok := spawnSourceChildFrom(ctx); ok {
+		return sourceID, nil
+	}
 	if req.ForkFrom != nil {
 		return req.ForkFrom.ChildID, nil
 	}
 	if req.FromTag != "" {
 		tag, err := c.resolveTagFork(ctx, users.Identity{UserID: owner}, "", req.FromTag)
 		if err != nil {
-			// resolveFork later reports the same refusal with its own ordering;
-			// selection just has no source to inherit from.
-			return "", nil
+			return "", err
 		}
 		return tag.SourceChildID, nil
 	}
@@ -916,13 +960,12 @@ func (c *Controller) selectProviderKeys(ctx context.Context, owner string, req p
 	return c.keys.SelectAtSpawn(ctx, owner, req, parent, presetKeys)
 }
 
-// applySettings merges an operator's provider-key selection change into the
-// child's current selection: listed providers are replaced, the others kept.
-// It refuses an unknown name, a provider that cannot take a key, and central
-// where the daemon holds no central key.
-func (k *providerKeys) applySettings(ctx context.Context, snap childstore.Snapshot, requested map[string]string) (map[string]string, error) {
+// validateSettings checks an operator's provider-key selection change before
+// anything is written: an unknown name, a provider that cannot take a key, and
+// central where the daemon holds no central key are refused.
+func (k *providerKeys) validateSettings(ctx context.Context, snap childstore.Snapshot, requested map[string]string) error {
 	if k == nil {
-		return nil, &connectapi.ControllerError{
+		return &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
 			Message: providerKeysUnavailable.Error(),
 			Err:     providerKeysUnavailable,
@@ -937,8 +980,7 @@ func (k *providerKeys) applySettings(ctx context.Context, snap childstore.Snapsh
 
 	needStore := false
 	for _, provider := range providersList {
-		name := requested[provider]
-		if name != providerkeys.Central {
+		if requested[provider] != providerkeys.Central {
 			needStore = true
 			break
 		}
@@ -946,10 +988,10 @@ func (k *providerKeys) applySettings(ctx context.Context, snap childstore.Snapsh
 	var available map[string]map[string]bool
 	if needStore {
 		if snap.OwnerUserID == "" {
-			return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: providerKeysNeedOwner.Error()}
+			return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: providerKeysNeedOwner.Error()}
 		}
 		if k.store == nil {
-			return nil, &connectapi.ControllerError{
+			return &connectapi.ControllerError{
 				Code:    protocol.ErrUnavailable,
 				Message: providerKeysUnavailable.Error(),
 				Err:     providerKeysUnavailable,
@@ -957,19 +999,19 @@ func (k *providerKeys) applySettings(ctx context.Context, snap childstore.Snapsh
 		}
 		_, avail, err := k.readableKeys(ctx, snap.OwnerUserID)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		available = avail
 	}
 
 	for _, provider := range providersList {
 		if _, err := k.requireConfiguredProvider(provider); err != nil {
-			return nil, err
+			return err
 		}
 		name := requested[provider]
 		if name == providerkeys.Central {
 			if !k.hasCentral(set, provider) {
-				return nil, &connectapi.ControllerError{
+				return &connectapi.ControllerError{
 					Code:    protocol.ErrInvalidArgs,
 					Message: fmt.Sprintf("provider %q has no central API key", provider),
 				}
@@ -977,24 +1019,45 @@ func (k *providerKeys) applySettings(ctx context.Context, snap childstore.Snapsh
 			continue
 		}
 		if err := providerkeys.ValidName(name); err != nil {
-			return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+			return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
 		}
 		if !available[provider][name] {
 			missing := &providerkeys.MissingError{Provider: provider, Name: name}
-			return nil, &connectapi.ControllerError{
+			return &connectapi.ControllerError{
 				Code:    protocol.ErrInvalidArgs,
 				Message: missing.Error(),
 				Err:     missing,
 			}
 		}
 	}
+	return nil
+}
 
-	merged := copyProviderKeysMap(snap.ProviderKeys)
-	for _, provider := range providersList {
+// mergeSettings applies requested providers over current, keeping the others.
+// A legacy NULL map means central for every provider that has a central key,
+// so it is seeded with those entries before the change is applied.
+func (k *providerKeys) mergeSettings(current, requested map[string]string) map[string]string {
+	set := k.providerSet()
+	var merged map[string]string
+	if current == nil {
+		if set != nil {
+			for _, provider := range k.takesKeyProviders(set) {
+				if k.hasCentral(set, provider) {
+					if merged == nil {
+						merged = make(map[string]string)
+					}
+					merged[provider] = providerkeys.Central
+				}
+			}
+		}
+	} else {
+		merged = copyProviderKeysMap(current)
+	}
+	for provider, name := range requested {
 		if merged == nil {
 			merged = make(map[string]string)
 		}
-		merged[provider] = requested[provider]
+		merged[provider] = name
 	}
-	return merged, nil
+	return merged
 }

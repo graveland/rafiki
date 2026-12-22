@@ -46,6 +46,12 @@ import (
 //
 // Start is the CALLER's job (go b.Start(ctx) — it blocks), so the daemon owns
 // the goroutine and the lifetime, not this constructor.
+// batchProviderName is the provider the batch API is built for: newBatcher
+// requires a provider named openrouter, and the batch envelope is always an
+// OpenRouter one. The per-child batcher uses this name for key lookup rather
+// than splitting a model id that has already been prefix-stripped.
+const batchProviderName = "openrouter"
+
 func newBatcher(set *providers.Set, pool *pgxpool.Pool, keyStores ...*providerKeys) (*batch.Batcher, bool) {
 	if pool == nil {
 		return nil, false
@@ -53,7 +59,7 @@ func newBatcher(set *providers.Set, pool *pgxpool.Pool, keyStores ...*providerKe
 	if set == nil {
 		set = providers.Default()
 	}
-	p, ok := set.Get("openrouter")
+	p, ok := set.Get(batchProviderName)
 	if !ok {
 		slog.Info("batch transport disabled: no provider named \"openrouter\"")
 		return nil, false
@@ -115,13 +121,7 @@ type childBatcher struct {
 var _ llm.Batcher = childBatcher{}
 
 func (b childBatcher) Park(ctx context.Context, customID, model string, body json.RawMessage, provider json.RawMessage) (json.RawMessage, error) {
-	providerName := "openrouter"
-	if set := b.keys.providerSet(); set != nil {
-		if p, _, err := set.Split(model); err == nil {
-			providerName = p.Name
-		}
-	}
-	ref, err := b.keys.childKeyRef(b.childID, b.owner, providerName)
+	ref, err := b.keys.childKeyRef(b.childID, b.owner, batchProviderName)
 	if err != nil {
 		return nil, err
 	}

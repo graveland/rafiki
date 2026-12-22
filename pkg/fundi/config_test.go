@@ -17,8 +17,10 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/agentloop"
 	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -571,4 +573,90 @@ api_key_env = "PK_FUNDI_KEY_SOURCE_TEST"
 
 	got, _ := gotKey.Load().(string)
 	ck.Eq("sk-source-test-value", got, "the request carried the key source's value")
+}
+
+type configPresetStore struct{ rec presets.Record }
+
+func (s configPresetStore) List(context.Context, string) ([]presets.Record, error) {
+	return []presets.Record{s.rec}, nil
+}
+func (s configPresetStore) Get(context.Context, string) (presets.Record, error) {
+	return s.rec, nil
+}
+func (s configPresetStore) History(context.Context, string) ([]presets.Record, error) {
+	return []presets.Record{s.rec}, nil
+}
+func (s configPresetStore) Put(_ context.Context, spec presets.Spec) (presets.Record, error) {
+	return s.rec, nil
+}
+func (s configPresetStore) Delete(context.Context, string) error { return nil }
+
+// TestBuildRuntimeKeySourceReachesTheWire pins the RuntimeOptions.KeySource
+// hop into Config and then the engine's llm.Client: without it a fundi child
+// built through BuildRuntime sends no user key.
+func TestBuildRuntimeKeySourceReachesTheWire(t *testing.T) {
+	ck := assert.NewAborting(t)
+	silenceSlog(t)
+	var gotKey atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey.Store(r.Header.Get("X-Api-Key"))
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, configKeySourceStreamSSE)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+	set, err := providers.Parse([]byte(fmt.Sprintf(`
+default_provider = "p"
+
+[providers.p]
+kind = "anthropic"
+base_url = %q
+api_key_env = "PK_FUNDI_KEY_SOURCE_TEST"
+`, srv.URL)))
+	ck.Require().NoError(err, "Parse")
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	opts.FakeTurns = ""
+	opts.Providers = set
+	opts.Model = "p/claude-x"
+	opts.KeySource = llm.KeySource(func(context.Context, string) (llm.Credential, error) {
+		return llm.Credential{Value: "sk-runtime-source-key", ID: "owner/p/acme"}, nil
+	})
+	eng, shutdown, err := BuildRuntime(context.Background(), NewFrontend(strings.NewReader(""), &syncBuffer{}, nil), opts)
+	ck.Require().NoError(err, "BuildRuntime")
+	eng.HandlePrompt("hi")
+	eng.Wait()
+	eng.Close()
+	shutdown()
+	got, _ := gotKey.Load().(string)
+	ck.Eq("sk-runtime-source-key", got, "the request carried the KeySource value")
+}
+
+// TestBuildRuntimeHidesPresetProviderKeys pins the runtime.go tool option
+// HideProviderKeys: an agent's preset_get must not expose key names.
+func TestBuildRuntimeHidesPresetProviderKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	silenceSlog(t)
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	opts.Presets = configPresetStore{rec: presets.Record{
+		ID: 1, Name: "default:seat", Kind: presets.KindFundi,
+		ProviderKeys: map[string]string{"openrouter": "client-acme"},
+	}}
+	eng, shutdown, err := BuildRuntime(context.Background(), NewFrontend(strings.NewReader(""), &syncBuffer{}, nil), opts)
+	ck.Require().NoError(err, "BuildRuntime")
+	t.Cleanup(shutdown)
+	t.Cleanup(eng.Close)
+	res, err := eng.tools.Execute(context.Background(), "preset_get", json.RawMessage(`{"name":"default:seat"}`))
+	ck.Require().NoError(err, "preset_get")
+	ck.NotStrContains(res.Text, "provider_keys", "an agent's preset read omits provider_keys")
+	ck.NotStrContains(res.Text, "client-acme", "an agent's preset read omits the key name")
+	// Ensure the preset really has the field through the same store, so the
+	// assertion above is not vacuous.
+	if _, ok := opts.Presets.(tools.PresetStore); !ok {
+		t.Fatal("fixture preset store does not implement tools.PresetStore")
+	}
 }

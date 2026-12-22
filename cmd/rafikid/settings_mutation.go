@@ -122,11 +122,9 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 				Message: "provider keys can only be changed by the owning user",
 			}
 		}
-		merged, err := c.keys.applySettings(ctx, snap, *change.ProviderKeys)
-		if err != nil {
+		if err := c.keys.validateSettings(ctx, snap, *change.ProviderKeys); err != nil {
 			return protocol.SettingsResult{}, err
 		}
-		newProviderKeys = merged
 	}
 	var rows []executors.Executor
 	if change.Executors != nil {
@@ -213,6 +211,9 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			s.ContextWarning = warningLevel
 		}
 		if change.ProviderKeys != nil {
+			// Merge against the session's CURRENT map under its own lock, so
+			// two concurrent partial merges both survive.
+			newProviderKeys = c.keys.mergeSettings(s.ProviderKeys, *change.ProviderKeys)
 			s.ProviderKeys = copyProviderKeysMap(newProviderKeys)
 		}
 	})
