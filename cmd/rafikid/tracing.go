@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
+	"strings"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -50,7 +53,7 @@ func setupTracing(ctx context.Context, cfg telemetry.Config, daemonID string) (t
 	case "http/protobuf":
 		var opts []otlptracehttp.Option
 		if endpoint != "" {
-			opts = append(opts, otlptracehttp.WithEndpointURL(endpoint))
+			opts = append(opts, otlptracehttp.WithEndpointURL(tracesEndpointURL(endpoint)))
 		}
 		exp, err = otlptracehttp.New(ctx, opts...)
 	default:
@@ -78,6 +81,26 @@ func setupTracing(ctx context.Context, cfg telemetry.Config, daemonID string) (t
 		defer cancel()
 		_ = tp.Shutdown(shutCtx)
 	}, nil
+}
+
+// tracesEndpointURL turns the [telemetry] endpoint into the URL the HTTP
+// exporter posts to. The config documents the endpoint as a base URL and
+// appends the per-signal path itself. otlptracehttp.WithEndpointURL no longer
+// does that: since v1.44 a URL with no path targets "/" rather than
+// /v1/traces, so an endpoint of http://tempo:4318 exported to the root and
+// Tempo answered 404. Append the path here so the config contract does not
+// depend on the SDK's reading of the spec.
+func tracesEndpointURL(endpoint string) string {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		// Malformed: hand it to the exporter unchanged so it reports the error.
+		return endpoint
+	}
+	u.Path = strings.TrimSuffix(u.Path, "/")
+	if !strings.HasSuffix(u.Path, "/v1/traces") {
+		u.Path = path.Join(u.Path, "/v1/traces")
+	}
+	return u.String()
 }
 
 // resolveOTLP decides whether tracing is on, and how to reach the collector.

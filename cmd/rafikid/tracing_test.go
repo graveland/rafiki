@@ -4,7 +4,10 @@ package main
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/multigres/testkit/assert"
@@ -105,4 +108,59 @@ func TestSetupTracingEnabledBuildsProvider(t *testing.T) {
 	c.NoError(err, "setupTracing with an endpoint")
 	c.NotNil(tp, "provider")
 	defer shutdown()
+}
+
+func TestTracesEndpointURL(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"no path", "http://tempo.tempo.svc:4318", "http://tempo.tempo.svc:4318/v1/traces"},
+		{"root path", "http://tempo.tempo.svc:4318/", "http://tempo.tempo.svc:4318/v1/traces"},
+		{"base prefix", "http://collector:4318/prefix", "http://collector:4318/prefix/v1/traces"},
+		{"full path already", "http://collector:4318/v1/traces", "http://collector:4318/v1/traces"},
+		{"full path trailing slash", "http://collector:4318/v1/traces/", "http://collector:4318/v1/traces"},
+		{"https", "https://collector", "https://collector/v1/traces"},
+		{"malformed", "collector:4318", "collector:4318"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tracesEndpointURL(tc.in)
+			if got != tc.want {
+				t.Fatalf("tracesEndpointURL(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSetupTracingConfigEndpointReachesTracesPath is the regression test for a
+// [telemetry] endpoint with no path: otlptracehttp v1.44+ sends WithEndpointURL
+// verbatim to "/", so the daemon's documented base-URL contract must append
+// /v1/traces itself. A 404 from Tempo is what exposed the regression.
+func TestSetupTracingConfigEndpointReachesTracesPath(t *testing.T) {
+	var hits atomic.Int32
+	var gotPath atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath.Store(r.URL.Path)
+		if r.URL.Path != "/v1/traces" {
+			http.NotFound(w, r)
+			return
+		}
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	tp, shutdown, err := setupTracing(ctx, telemetry.Config{Endpoint: srv.URL, Protocol: "http/protobuf", Content: "off"}, "test-daemon")
+	if err != nil {
+		t.Fatalf("setupTracing: %v", err)
+	}
+	_, span := tp.Tracer("test").Start(ctx, "probe")
+	span.End()
+	shutdown()
+
+	if hits.Load() == 0 {
+		path, _ := gotPath.Load().(string)
+		t.Fatalf("exporter sent no request to /v1/traces (saw path %q)", path)
+	}
 }
