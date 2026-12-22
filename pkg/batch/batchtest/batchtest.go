@@ -36,6 +36,9 @@ func Run(t *testing.T, newStore StoreMaker) {
 	t.Run("timestamps stamped and bumped", func(t *testing.T) { testTimestamps(t, newStore(t)) })
 	t.Run("key ref round trips", func(t *testing.T) { testKeyRoundTrip(t, newStore(t)) })
 	t.Run("insert refuses invalid key ref", func(t *testing.T) { testInsertRefusesInvalidKey(t, newStore(t)) })
+	t.Run("rekey replaces a queued row's key conditionally", func(t *testing.T) { testRekey(t, newStore(t)) })
+	t.Run("claim submitting transitions only matching queued rows", func(t *testing.T) { testClaimSubmitting(t, newStore(t)) })
+	t.Run("fail from queued", func(t *testing.T) { testFailQueued(t, newStore(t)) })
 }
 
 func testInsertAndLive(t *testing.T, s batch.Store) {
@@ -331,5 +334,110 @@ func testInsertRefusesInvalidKey(t *testing.T, s batch.Store) {
 		if _, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: key}); err == nil {
 			t.Errorf("Insert with key %+v: expected an error", key)
 		}
+	}
+}
+
+func testRekey(t *testing.T, s batch.Store) {
+	t.Helper()
+	ctx := context.Background()
+	oldKey := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "old"}
+	newKey := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "new"}
+	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: oldKey})
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	ok, err := s.Rekey(ctx, row.ID, newKey)
+	if err != nil || !ok {
+		t.Fatalf("Rekey queued row = (%v, %v), want (true, nil)", ok, err)
+	}
+	got, _, _ := s.Live(ctx, "conv-1")
+	if got.Key != newKey {
+		t.Errorf("after Rekey: Key = %+v, want %+v", got.Key, newKey)
+	}
+	if err := s.MarkSubmitting(ctx, []int64{row.ID}); err != nil {
+		t.Fatalf("MarkSubmitting: %v", err)
+	}
+	ok, err = s.Rekey(ctx, row.ID, oldKey)
+	if err != nil || ok {
+		t.Fatalf("Rekey submitting row = (%v, %v), want (false, nil)", ok, err)
+	}
+	got, _, _ = s.Live(ctx, "conv-1")
+	if got.State != batch.StateSubmitting || got.Key != newKey {
+		t.Errorf("Rekey changed a submitting row: state = %q key = %+v", got.State, got.Key)
+	}
+}
+
+func testClaimSubmitting(t *testing.T, s batch.Store) {
+	t.Helper()
+	ctx := context.Background()
+	keyA := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "a"}
+	keyB := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "b"}
+	rowA, err := s.Insert(ctx, batch.Row{CustomID: "conv-a", State: batch.StateQueued, Key: keyA})
+	if err != nil {
+		t.Fatalf("Insert A: %v", err)
+	}
+	rowB, err := s.Insert(ctx, batch.Row{CustomID: "conv-b", State: batch.StateQueued, Key: keyB})
+	if err != nil {
+		t.Fatalf("Insert B: %v", err)
+	}
+	claimed, err := s.ClaimSubmitting(ctx, []int64{rowA.ID, rowB.ID}, keyA)
+	if err != nil {
+		t.Fatalf("ClaimSubmitting: %v", err)
+	}
+	if len(claimed) != 1 || claimed[0] != rowA.ID {
+		t.Fatalf("ClaimSubmitting = %v, want only row %d", claimed, rowA.ID)
+	}
+	gotA, _, _ := s.Live(ctx, "conv-a")
+	gotB, _, _ := s.Live(ctx, "conv-b")
+	if gotA.State != batch.StateSubmitting {
+		t.Errorf("row A state = %q, want submitting", gotA.State)
+	}
+	if gotB.State != batch.StateQueued || gotB.Key != keyB {
+		t.Errorf("row B changed: state = %q key = %+v", gotB.State, gotB.Key)
+	}
+	again, err := s.ClaimSubmitting(ctx, []int64{rowA.ID, rowB.ID}, keyA)
+	if err != nil {
+		t.Fatalf("second ClaimSubmitting: %v", err)
+	}
+	if len(again) != 0 {
+		t.Errorf("second ClaimSubmitting = %v, want none", again)
+	}
+}
+
+func testFailQueued(t *testing.T, s batch.Store) {
+	t.Helper()
+	ctx := context.Background()
+	keyA := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "a"}
+	keyB := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "b"}
+	row, err := s.Insert(ctx, batch.Row{CustomID: "conv-1", State: batch.StateQueued, Key: batch.CentralKey})
+	if err != nil {
+		t.Fatalf("Insert: %v", err)
+	}
+	if err := s.Fail(ctx, row.ID, "key deleted"); err != nil {
+		t.Fatalf("Fail queued: %v", err)
+	}
+	got, _, _ := s.Live(ctx, "conv-1")
+	if got.State != batch.StateFailed || got.Error != "key deleted" {
+		t.Errorf("after Fail: state = %q error = %q", got.State, got.Error)
+	}
+	keyed, err := s.Insert(ctx, batch.Row{CustomID: "conv-2", State: batch.StateQueued, Key: keyA})
+	if err != nil {
+		t.Fatalf("Insert keyed: %v", err)
+	}
+	failed, err := s.FailQueued(ctx, keyed.ID, keyB, "wrong key")
+	if err != nil || failed {
+		t.Fatalf("FailQueued wrong key = (%v, %v), want (false, nil)", failed, err)
+	}
+	got, _, _ = s.Live(ctx, "conv-2")
+	if got.State != batch.StateQueued || got.Key != keyA {
+		t.Errorf("wrong-key FailQueued changed the row: state = %q key = %+v", got.State, got.Key)
+	}
+	failed, err = s.FailQueued(ctx, keyed.ID, keyA, "rekey failed")
+	if err != nil || !failed {
+		t.Fatalf("FailQueued right key = (%v, %v), want (true, nil)", failed, err)
+	}
+	got, _, _ = s.Live(ctx, "conv-2")
+	if got.State != batch.StateFailed || got.Error != "rekey failed" {
+		t.Errorf("after FailQueued: state = %q error = %q", got.State, got.Error)
 	}
 }

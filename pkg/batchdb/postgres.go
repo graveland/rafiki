@@ -146,6 +146,55 @@ func (s *Store) MarkSubmitting(ctx context.Context, ids []int64) error {
 		`provider_batch_id = NULL`, nil)
 }
 
+// ClaimSubmitting moves the queued rows billed to key to StateSubmitting and
+// returns the ids it transitioned, conditionally on the row still being live,
+// queued and on that key.
+func (s *Store) ClaimSubmitting(ctx context.Context, ids []int64, key batch.KeyRef) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	rows, err := s.pool.Query(ctx, `
+		UPDATE conversations.batch_call
+		SET state = $2, provider_batch_id = NULL, updated_at = now()
+		WHERE id = ANY($1) AND deleted_at IS NULL AND state = $3
+		  AND key_name = $5
+		  AND key_owner IS NOT DISTINCT FROM $4::uuid
+		RETURNING id`,
+		ids, string(batch.StateSubmitting), string(batch.StateQueued), keyOwnerArg(key), key.Name)
+	if err != nil {
+		return nil, fmt.Errorf("batchdb: claim submitting: %w", err)
+	}
+	defer rows.Close()
+	var claimed []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("batchdb: claim submitting: %w", err)
+		}
+		claimed = append(claimed, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("batchdb: claim submitting: %w", err)
+	}
+	return claimed, nil
+}
+
+// Rekey conditionally replaces a queued row's key, reporting whether it did.
+func (s *Store) Rekey(ctx context.Context, id int64, key batch.KeyRef) (bool, error) {
+	if !key.Valid() {
+		return false, fmt.Errorf("batch: rekey requires a valid key ref, got owner %q name %q", key.Owner, key.Name)
+	}
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE conversations.batch_call
+		SET key_owner = $2, key_name = $3, updated_at = now()
+		WHERE id = $1 AND deleted_at IS NULL AND state = $4`,
+		id, keyOwnerArg(key), key.Name, string(batch.StateQueued))
+	if err != nil {
+		return false, fmt.Errorf("batchdb: rekey %d: %w", id, err)
+	}
+	return tag.RowsAffected() > 0, nil
+}
+
 // MarkSubmitted records the provider batch id on submitting rows.
 func (s *Store) MarkSubmitted(ctx context.Context, ids []int64, providerBatchID string) error {
 	return s.transition(ctx, ids, batch.StateSubmitting, batch.StateSubmitted,
@@ -166,16 +215,35 @@ func (s *Store) Complete(ctx context.Context, id int64, response json.RawMessage
 		func(args []any) []any { return append(args, jsonbArg(response)) })
 }
 
-// Fail stores the error text on a submitting or submitted row.
+// Fail stores the error text on a queued, submitting or submitted row.
 func (s *Store) Fail(ctx context.Context, id int64, msg string) error {
 	fail := func(from batch.State) error {
 		return s.transition(ctx, []int64{id}, from, batch.StateFailed,
 			`error = $4`, func(args []any) []any { return append(args, msg) })
 	}
+	if err := fail(batch.StateQueued); err != nil {
+		return err
+	}
 	if err := fail(batch.StateSubmitting); err != nil {
 		return err
 	}
 	return fail(batch.StateSubmitted)
+}
+
+// FailQueued conditionally stores the error text on a queued row still parked
+// on key.
+func (s *Store) FailQueued(ctx context.Context, id int64, key batch.KeyRef, msg string) (bool, error) {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE conversations.batch_call
+		SET state = $2, error = $4, updated_at = now()
+		WHERE id = $1 AND deleted_at IS NULL AND state = $3
+		  AND key_name = $6
+		  AND key_owner IS NOT DISTINCT FROM $5::uuid`,
+		id, string(batch.StateFailed), string(batch.StateQueued), msg, keyOwnerArg(key), key.Name)
+	if err != nil {
+		return false, fmt.Errorf("batchdb: fail queued %d: %w", id, err)
+	}
+	return tag.RowsAffected() > 0, nil
 }
 
 // InState returns the live rows in state st, oldest first. An empty or unknown

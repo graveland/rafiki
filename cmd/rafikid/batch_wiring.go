@@ -67,9 +67,8 @@ func newBatcher(set *providers.Set, pool *pgxpool.Pool) (*batch.Batcher, bool) {
 }
 
 // batchKeyFunc resolves a parked openrouter call's key. The central key is the
-// provider's configured API key; any other KeyRef is refused until user keys
-// are wired into the batcher. A central row with no central key fails the
-// call naming the command that adds one.
+// provider's configured API key; any other KeyRef is refused. A central row
+// with no central key fails the call naming the command that adds one.
 func batchKeyFunc(p providers.Provider) batch.KeyFunc {
 	return func(_ context.Context, ref batch.KeyRef) (string, error) {
 		if ref != batch.CentralKey {

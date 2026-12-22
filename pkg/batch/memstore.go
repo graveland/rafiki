@@ -18,7 +18,8 @@ import (
 // Transitions are conditional: a transition applies only to the live row in
 // the state it moves from (MarkSubmitting from queued, MarkSubmitted from
 // submitting, Requeue from submitting, Complete from submitted, Fail from
-// submitting or submitted) and is a silent no-op otherwise. The Batcher is the
+// queued, submitting or submitted) and is a silent no-op otherwise. The
+// Batcher is the
 // only writer and never issues an out-of-order transition; the condition
 // guards the row against a stale sweep racing an outcome that already landed.
 type MemStore struct {
@@ -108,6 +109,40 @@ func (m *MemStore) MarkSubmitting(_ context.Context, ids []int64) error {
 	})
 }
 
+// ClaimSubmitting moves the queued rows billed to key to StateSubmitting and
+// returns the ids it transitioned.
+func (m *MemStore) ClaimSubmitting(_ context.Context, ids []int64, key KeyRef) ([]int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var claimed []int64
+	for _, id := range ids {
+		row, ok := m.rows[id]
+		if !ok || !row.deletedAt.IsZero() || row.State != StateQueued || row.Key != key {
+			continue
+		}
+		row.State = StateSubmitting
+		row.UpdatedAt = m.now()
+		claimed = append(claimed, id)
+	}
+	return claimed, nil
+}
+
+// Rekey conditionally replaces a queued row's key, reporting whether it did.
+func (m *MemStore) Rekey(_ context.Context, id int64, key KeyRef) (bool, error) {
+	if !key.Valid() {
+		return false, fmt.Errorf("batch: rekey requires a valid key ref, got owner %q name %q", key.Owner, key.Name)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.rows[id]
+	if !ok || !row.deletedAt.IsZero() || row.State != StateQueued {
+		return false, nil
+	}
+	row.Key = key
+	row.UpdatedAt = m.now()
+	return true, nil
+}
+
 // MarkSubmitted records the provider batch id on submitting rows.
 func (m *MemStore) MarkSubmitted(_ context.Context, ids []int64, providerBatchID string) error {
 	m.mu.Lock()
@@ -139,21 +174,36 @@ func (m *MemStore) Complete(_ context.Context, id int64, response json.RawMessag
 	})
 }
 
-// Fail stores the error text on a submitting or submitted row.
+// Fail stores the error text on a queued, submitting or submitted row.
 func (m *MemStore) Fail(_ context.Context, id int64, msg string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.failLocked(id, msg)
 }
 
+// FailQueued conditionally stores the error text on a queued row still parked
+// on key.
+func (m *MemStore) FailQueued(_ context.Context, id int64, key KeyRef, msg string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	row, ok := m.rows[id]
+	if !ok || !row.deletedAt.IsZero() || row.State != StateQueued || row.Key != key {
+		return false, nil
+	}
+	row.State = StateFailed
+	row.Error = msg
+	row.UpdatedAt = m.now()
+	return true, nil
+}
+
 // failLocked applies Fail to the row when it is live in a state Fail may move
-// (submitting or submitted); otherwise it is a no-op.
+// (queued, submitting or submitted); otherwise it is a no-op.
 func (m *MemStore) failLocked(id int64, msg string) error {
 	row, ok := m.rows[id]
 	if !ok || !row.deletedAt.IsZero() {
 		return nil
 	}
-	if row.State != StateSubmitting && row.State != StateSubmitted {
+	if row.State != StateQueued && row.State != StateSubmitting && row.State != StateSubmitted {
 		return nil
 	}
 	row.State = StateFailed

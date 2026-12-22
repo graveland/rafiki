@@ -111,6 +111,8 @@ type Batcher struct {
 	// Start owns these timestamps, one per operation, to bound log volume.
 	lastSubmitRedirectWarn time.Time
 	lastListRedirectWarn   time.Time
+	lastPollKeyWarn        time.Time
+	lastRecoveryKeyWarn    time.Time
 }
 
 // parkOutcome is what a waiter receives: the raw response body, or the plain
@@ -196,11 +198,13 @@ func (b *Batcher) Park(ctx context.Context, customID, model string, body json.Ra
 // the window down with it.
 //
 // A parked call is adopted, not duplicated: if a live row for customID
-// already exists, ParkFor registers on it: completed rows return the stored
-// response with no POST, pending rows wait, failed rows are tombstoned and
-// replaced by a fresh queued row. On ctx cancellation the row stays and
-// completes later (a resumed child adopts it by custom_id); ctx.Err() is
-// returned raw, never wrapped in *Error.
+// already exists, ParkFor registers on it. A queued row parked on another key
+// is re-keyed to this call's key; a submitting or submitted row parked on
+// another key fails this call naming the provider and the old key's name. A
+// completed row returns the stored response with no POST, failed rows are
+// tombstoned and replaced by a fresh queued row. On ctx cancellation the row
+// stays and completes later (a resumed child adopts it by custom_id);
+// ctx.Err() is returned raw, never wrapped in *Error.
 func (b *Batcher) ParkFor(ctx context.Context, key KeyRef, customID, model string, body json.RawMessage, provider json.RawMessage) (json.RawMessage, error) {
 	if !key.Valid() {
 		return nil, &Error{Msg: fmt.Sprintf("invalid key ref: owner %q name %q", key.Owner, key.Name)}
@@ -233,7 +237,8 @@ func (b *Batcher) ParkFor(ctx context.Context, key KeyRef, customID, model strin
 
 // adoptOrInsert performs ParkFor's decision under b.mu: return a resolved
 // outcome (done), a channel to wait on (waitCh), or neither (retry the
-// decision — the existing row was failed and needs tombstoning first).
+// decision, for example when the existing row was failed and needs
+// tombstoning first).
 func (b *Batcher) adoptOrInsert(ctx context.Context, key KeyRef, customID, model string, body, provider json.RawMessage) (<-chan parkOutcome, *parkOutcome, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -242,18 +247,15 @@ func (b *Batcher) adoptOrInsert(ctx context.Context, key KeyRef, customID, model
 		return nil, nil, err
 	}
 	if ok {
-		switch row.State {
-		case StateCompleted:
-			return nil, &parkOutcome{body: row.Response}, nil
-		case StateQueued, StateSubmitting, StateSubmitted:
-			return b.registerLocked(customID), nil, nil
-		case StateFailed:
+		if row.State == StateFailed {
 			// A failed row is tombstoned and replaced by a fresh queued
 			// row: a parked call must not return a stale failure that a
 			// new submit could still succeed on.
 			if err := b.store.Tombstone(ctx, row.ID); err != nil {
 				return nil, nil, err
 			}
+		} else {
+			return b.adoptLiveLocked(ctx, row, key, customID)
 		}
 	}
 	row, err = b.store.Insert(ctx, Row{
@@ -273,16 +275,44 @@ func (b *Batcher) adoptOrInsert(ctx context.Context, key KeyRef, customID, model
 		if lerr != nil || !ok {
 			return nil, nil, err
 		}
-		switch live.State {
-		case StateCompleted:
-			return nil, &parkOutcome{body: live.Response}, nil
-		case StateFailed:
-			return nil, nil, nil // retry: tombstone it on the next pass
-		default:
-			return b.registerLocked(customID), nil, nil
-		}
+		return b.adoptLiveLocked(ctx, live, key, customID)
 	}
 	return b.registerLocked(customID), nil, nil
+}
+
+// adoptLiveLocked decides what to do with a live row for customID. A queued
+// row parked on another key is conditionally re-keyed in the Store, so a
+// concurrent flush can never submit it under the old key; a submitting or
+// submitted row parked on another key fails this caller rather than re-keying
+// or re-submitting work already in flight. It returns neither a waiter nor an
+// outcome when the row changed under it and the decision should be retried.
+func (b *Batcher) adoptLiveLocked(ctx context.Context, row Row, key KeyRef, customID string) (<-chan parkOutcome, *parkOutcome, error) {
+	switch row.State {
+	case StateCompleted:
+		return nil, &parkOutcome{body: row.Response}, nil
+	case StateFailed:
+		return nil, nil, nil // retry: tombstone it on the next pass
+	}
+	if row.Key != key {
+		if row.State == StateQueued {
+			rekeyed, err := b.store.Rekey(ctx, row.ID, key)
+			if err != nil {
+				return nil, nil, err
+			}
+			if !rekeyed {
+				return nil, nil, nil // raced with a claim; re-read the row
+			}
+			return b.registerLocked(customID), nil, nil
+		}
+		return nil, nil, &Error{Msg: keyMismatchMessage(customID, row.Key, key)}
+	}
+	return b.registerLocked(customID), nil, nil
+}
+
+// keyMismatchMessage names the provider and the old key's name, never a key
+// value, when a caller selects a different key than an in-flight row uses.
+func keyMismatchMessage(customID string, parked, requested KeyRef) string {
+	return fmt.Sprintf("custom_id %q is parked on openrouter key %q; refusing to switch to key %q", customID, parked.Name, requested.Name)
 }
 
 // wait blocks on the waiter channel and ctx. Exactly one of the two fires:
@@ -368,6 +398,15 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 	sort.Strings(groupKeys)
 	for _, groupKey := range groupKeys {
 		meta := keys[groupKey]
+		// Resolve the group's key BEFORE marking any row submitting: a key
+		// that cannot be resolved fails the queued rows with that error's
+		// text and leaves none of them submitting.
+		if _, err := b.api.resolveKey(ctx, meta.key); err != nil {
+			for _, row := range groups[groupKey] {
+				b.failQueuedRow(ctx, row, meta.key, err.Error())
+			}
+			continue
+		}
 		var provider json.RawMessage
 		if meta.providerRaw != "" {
 			provider = json.RawMessage(meta.providerRaw)
@@ -379,23 +418,39 @@ func (b *Batcher) flushQueued(ctx context.Context) {
 		}
 		// BEFORE the POST: from here on the outcome is unknown until the
 		// POST proves it, and only the recovery sweep may resolve a row
-		// left in this state.
-		if err := b.store.MarkSubmitting(ctx, ids); err != nil {
+		// left in this state. Claiming is conditional on the row still being
+		// queued on this group's key, so a row re-keyed or claimed by another
+		// writer since the snapshot is never submitted under a stale key.
+		claimedIDs, err := b.store.ClaimSubmitting(ctx, ids, meta.key)
+		if err != nil {
 			return // store outage; the next window retries
 		}
-		requests := make([]BatchRequest, len(group))
-		for i, r := range group {
+		if len(claimedIDs) == 0 {
+			continue
+		}
+		claimedSet := make(map[int64]bool, len(claimedIDs))
+		for _, id := range claimedIDs {
+			claimedSet[id] = true
+		}
+		claimed := make([]Row, 0, len(claimedIDs))
+		for _, r := range group {
+			if claimedSet[r.ID] {
+				claimed = append(claimed, r)
+			}
+		}
+		requests := make([]BatchRequest, len(claimed))
+		for i, r := range claimed {
 			requests[i] = BatchRequest{CustomID: r.CustomID, Body: r.Request}
 		}
 		batch, err := b.api.Submit(ctx, meta.key, meta.model, provider, requests)
 		if err != nil {
-			b.submitFailed(ctx, group, err)
+			b.submitFailed(ctx, claimed, err)
 			if ctx.Err() != nil {
 				return
 			}
 			continue
 		}
-		if err := b.store.MarkSubmitted(ctx, ids, batch.ID); err != nil {
+		if err := b.store.MarkSubmitted(ctx, claimedIDs, batch.ID); err != nil {
 			return // store outage; the recovery sweep matches the batch
 		}
 	}
@@ -429,6 +484,16 @@ func (b *Batcher) submitFailed(ctx context.Context, group []Row, err error) {
 	case he.Status == http.StatusTooManyRequests:
 		// 429 proves nothing was created: requeue for the next window.
 		_ = b.store.Requeue(ctx, idsOf(group))
+	case he.Status == http.StatusUnauthorized || he.Status == http.StatusPaymentRequired || he.Status == http.StatusForbidden:
+		// A user key the provider refused (revoked, out of credit, forbidden)
+		// fails naming the provider and the key's name, never its value.
+		msg := he.Body
+		if len(group) > 0 && group[0].Key != CentralKey {
+			msg = fmt.Sprintf("openrouter key %q: %s", group[0].Key.Name, he.Body)
+		}
+		for _, row := range group {
+			b.failRow(ctx, row, msg)
+		}
 	case he.Status >= 400 && he.Status < 500:
 		// A validation error (e.g. the 422 for a bad custom_id) fails
 		// identically on every retry, so requeueing would loop forever.
@@ -479,6 +544,10 @@ func (b *Batcher) pollSubmitted(ctx context.Context) {
 		if err != nil {
 			if ctx.Err() != nil {
 				return
+			}
+			var ke *keyError
+			if errors.As(err, &ke) {
+				b.warnKeyResolveFailure(ctx, &b.lastPollKeyWarn, "batch poll skipped submitted rows whose key cannot be resolved", target.key)
 			}
 			continue
 		}
@@ -567,6 +636,17 @@ func resultErrorMessage(res BatchResult) string {
 	return "no response in batch result"
 }
 
+// failQueuedRow fails a queued row only if it is still queued on key, then
+// delivers the outcome to its waiters. A row re-keyed or claimed concurrently
+// is left alone.
+func (b *Batcher) failQueuedRow(ctx context.Context, row Row, key KeyRef, msg string) {
+	failed, err := b.store.FailQueued(ctx, row.ID, key, msg)
+	if err != nil || !failed {
+		return
+	}
+	b.deliver(row.CustomID, parkOutcome{err: &Error{Msg: msg}})
+}
+
 // failRow stores the failure on one row and delivers it to that row's
 // waiters. A store error leaves the row in its current state so the next
 // poll re-applies the outcome; nothing is delivered that is not durable.
@@ -641,8 +721,12 @@ func (b *Batcher) recoverSubmitting(ctx context.Context) {
 			}
 		}
 		cutoff = cutoff.Add(-submitMatchBefore)
-		recent, ok := b.listRecent(ctx, key, cutoff)
-		if !ok {
+		recent, err := b.listRecent(ctx, key, cutoff)
+		if err != nil {
+			var ke *keyError
+			if errors.As(err, &ke) {
+				b.warnKeyResolveFailure(ctx, &b.lastRecoveryKeyWarn, "batch recovery skipped submitting rows whose key cannot be resolved", key)
+			}
 			continue // this key's listing failed; decide nothing for it this sweep
 		}
 		for _, row := range keyRows {
@@ -693,8 +777,8 @@ func (b *Batcher) recoverSubmitting(ctx context.Context) {
 
 // listRecent walks one key's batch listing newest-first until a page's oldest
 // created_at passes cutoff, the listing says has_more=false, or maxListPages
-// pages have been read. The second return is false when the listing failed.
-func (b *Batcher) listRecent(ctx context.Context, key KeyRef, cutoff time.Time) ([]Batch, bool) {
+// pages have been read.
+func (b *Batcher) listRecent(ctx context.Context, key KeyRef, cutoff time.Time) ([]Batch, error) {
 	var recent []Batch
 	after := ""
 	for page := 0; page < maxListPages; page++ {
@@ -703,7 +787,7 @@ func (b *Batcher) listRecent(ctx context.Context, key KeyRef, cutoff time.Time) 
 			if errors.Is(err, providerhttp.ErrUnsafeRedirect) {
 				b.warnBlockedRedirect(ctx, &b.lastListRedirectWarn, "batch reconciliation listing redirect blocked; submissions remain pending; correct the configured endpoint (do not resubmit)")
 			}
-			return nil, false
+			return nil, err
 		}
 		recent = append(recent, list.Data...)
 		if len(list.Data) > 0 {
@@ -717,7 +801,7 @@ func (b *Batcher) listRecent(ctx context.Context, key KeyRef, cutoff time.Time) 
 			break
 		}
 	}
-	return recent, true
+	return recent, nil
 }
 
 // Log only a fixed message; never include the redirect, request or batch data.
@@ -728,6 +812,18 @@ func (b *Batcher) warnBlockedRedirect(ctx context.Context, last *time.Time, mess
 	}
 	*last = now
 	b.opts.Logger.WarnContext(ctx, message)
+}
+
+// warnKeyResolveFailure logs one rate-limited warning per operation when a
+// row's key cannot be resolved. It names the key owner and key name, never a
+// key value, and never the resolver's error text.
+func (b *Batcher) warnKeyResolveFailure(ctx context.Context, last *time.Time, message string, key KeyRef) {
+	now := b.now()
+	if !last.IsZero() && now.Sub(*last) < time.Minute {
+		return
+	}
+	*last = now
+	b.opts.Logger.WarnContext(ctx, message, "owner", key.Owner, "key", key.Name)
 }
 
 // containsCustomID reports whether a batch's results carry the custom_id.

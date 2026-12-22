@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -1000,9 +1001,9 @@ func TestBatchGroupsByKey(t *testing.T) {
 }
 
 // TestBatchRecoverySubmittingUsesEachRowsKey pins that recovery lists once
-// per distinct key among submitting rows with that key, and matches only that
-// key's rows: key A's listing carries conv-b's custom_id in its results, which
-// must not complete key B's row.
+// per distinct key among submitting rows with that key, however many rows
+// share the key, and matches only that key's rows: key A's listing carries
+// conv-b's custom_id in its results, which must not complete key B's row.
 func TestBatchRecoverySubmittingUsesEachRowsKey(t *testing.T) {
 	c := assert.NewCollecting(t)
 	h := newHarness(t)
@@ -1012,6 +1013,7 @@ func TestBatchRecoverySubmittingUsesEachRowsKey(t *testing.T) {
 	h.setKey(keyA, "sk-a")
 	h.setKey(keyB, "sk-b")
 	h.seedSubmittingKey(t, keyA, "conv-a", model)
+	h.seedSubmittingKey(t, keyA, "conv-a2", model)
 	h.seedSubmittingKey(t, keyB, "conv-b", model)
 	created := h.clock.Now().Unix()
 	aList, err := json.Marshal(batch.BatchList{Data: []batch.Batch{{
@@ -1020,49 +1022,68 @@ func TestBatchRecoverySubmittingUsesEachRowsKey(t *testing.T) {
 		CreatedAt: created,
 		Results: []batch.BatchResult{
 			{CustomID: "conv-a", Response: &batch.BatchResponse{StatusCode: 200, Body: msgBody("msg_a")}},
+			{CustomID: "conv-a2", Response: &batch.BatchResponse{StatusCode: 200, Body: msgBody("msg_a2")}},
 			{CustomID: "conv-b", Response: &batch.BatchResponse{StatusCode: 200, Body: msgBody("msg_b_from_a")}},
 		},
 	}}})
-	c.Require().NoError(err, "marshal list")
+	c.Require().NoError(err, "marshal list A")
+	bList, err := json.Marshal(batch.BatchList{Data: []batch.Batch{{
+		ID:        "batch-b",
+		Status:    "completed",
+		CreatedAt: created,
+		Results: []batch.BatchResult{
+			{CustomID: "conv-b", Response: &batch.BatchResponse{StatusCode: 200, Body: msgBody("msg_b")}},
+		},
+	}}})
+	c.Require().NoError(err, "marshal list B")
 	h.setListFn(func(auth string) (int, string) {
-		if auth == "Bearer sk-a" {
+		switch auth {
+		case "Bearer sk-a":
 			return http.StatusOK, string(aList)
+		case "Bearer sk-b":
+			return http.StatusOK, string(bList)
 		}
 		return http.StatusOK, `{"data":[],"has_more":false}`
 	})
 	h.clock.Advance(10 * time.Second)
 	// Window and Poll are an hour: only Start's initial recovery sweep runs.
-	b := batch.New(h.ms, h.api, batch.Options{Window: time.Hour, Poll: time.Hour, Now: h.clock.Now})
+	b := batch.New(h.ms, h.api, batch.Options{Window: time.Hour, Poll: time.Hour, Now: h.clock.Now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
 	go b.Start(ctx)
 
+	want := map[string]string{
+		"conv-a":  "batch-a",
+		"conv-a2": "batch-a",
+		"conv-b":  "batch-b",
+	}
 	deadline := time.Now().Add(5 * time.Second)
-	var gotA batch.Row
 	for {
-		row, ok, err := h.ms.Live(h.ctx, "conv-a")
-		c.Require().NoError(err, "Live conv-a")
-		if ok && row.State == batch.StateCompleted {
-			gotA = row
+		allDone := true
+		for id, batchID := range want {
+			row, ok, err := h.ms.Live(h.ctx, id)
+			c.Require().NoError(err, "Live %s", id)
+			if !ok || row.State != batch.StateCompleted || row.ProviderBatchID != batchID {
+				allDone = false
+			}
+		}
+		if allDone {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("conv-a did not complete: state = %q", row.State)
+			t.Fatalf("rows did not complete in the recovery sweep")
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	c.Eq(batch.StateCompleted, gotA.State, "conv-a state")
-	c.Eq("batch-a", gotA.ProviderBatchID, "conv-a batch id")
-	gotB, ok, err := h.ms.Live(h.ctx, "conv-b")
-	c.Require().False(err != nil || !ok, "Live conv-b: %v", err)
-	c.Eq(batch.StateSubmitting, gotB.State, "conv-b must stay submitting: another key's listing cannot resolve it")
-
-	for time.Now().Before(deadline) && len(h.listAuthsSnapshot()) < 2 {
-		time.Sleep(2 * time.Millisecond)
-	}
+	// The sweep is finished only after the last key's list returns and its
+	// row completes; now there can be no further List in this sweep.
+	gotB, _, err := h.ms.Live(h.ctx, "conv-b")
+	c.Require().NoError(err, "Live conv-b")
+	c.NotStrContains(string(gotB.Response), "msg_b_from_a", "conv-b must take key B's result, not key A's batch")
+	c.StrContains(string(gotB.Response), "msg_b", "conv-b response")
 	auths := h.listAuthsSnapshot()
 	sort.Strings(auths)
-	c.EqDiff([]string{"Bearer sk-a", "Bearer sk-b"}, auths, "one listing per distinct key, each with its own key")
+	c.EqDiff([]string{"Bearer sk-a", "Bearer sk-b"}, auths, "one listing per distinct key, even with two rows under key A")
 }
 
 // TestBatchDeletedKeyFailsQueuedKeepsSubmittedAndOthers pins the failure
@@ -1148,4 +1169,306 @@ func TestBatchParkForRefusesZeroKeyRef(t *testing.T) {
 	rows, err := h.ms.InState(h.ctx, batch.StateQueued)
 	c.Require().NoError(err, "InState")
 	c.Empty(rows, "no row persisted for a refused KeyRef")
+}
+
+// TestBatchParkForRekeysAQueuedRowFromAnotherKey pins that a queued row
+// parked on a different key is re-keyed to the caller's key and submitted
+// with that key's header.
+func TestBatchParkForRekeysAQueuedRowFromAnotherKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	h := newHarness(t)
+	const model = "vendor/m:batch"
+	keyOld := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "old"}
+	keyNew := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "new"}
+	h.setKey(keyOld, "sk-old")
+	h.setKey(keyNew, "sk-new")
+	now := h.clock.Now()
+	_, err := h.ms.Insert(h.ctx, batch.Row{
+		CustomID: "conv-1", Model: model, Key: keyOld, State: batch.StateQueued,
+		Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+	})
+	c.Require().NoError(err, "seed Insert")
+
+	ch := h.parkKey(keyNew, "conv-1", model)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		row, ok, err := h.ms.Live(h.ctx, "conv-1")
+		c.Require().NoError(err, "Live")
+		if ok && row.Key == keyNew {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("row was not re-keyed: key = %+v", row.Key)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	h.start()
+	submits := h.waitSubmits(t, 1, 5*time.Second)
+	c.Require().Len(submits, 1, "submits")
+	c.Eq("Bearer sk-new", submits[0].auth, "submit uses the re-keyed row's key")
+	h.completeBatch(submits[0].batchID,
+		batch.BatchResult{CustomID: "conv-1", Response: &batch.BatchResponse{StatusCode: 200, Body: msgBody("msg_1")}},
+	)
+	res := h.await(t, ch, 5*time.Second)
+	c.False(res.err != nil || parkID(t, res.body) != "msg_1", "park: body=%s err=%v", res.body, res.err)
+}
+
+// TestBatchParkForRejectsADifferentKeyOnAnInFlightRow pins that a submitting
+// or submitted row parked on another key fails this caller naming the provider
+// and the old key's name, leaves the row on its own key and submits nothing.
+func TestBatchParkForRejectsADifferentKeyOnAnInFlightRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	h := newHarness(t)
+	const model = "vendor/m:batch"
+	keyOld := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "old"}
+	keyNew := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "new"}
+	h.setKey(keyOld, "sk-old")
+	h.setKey(keyNew, "sk-new")
+	h.seedSubmittingKey(t, keyOld, "conv-submitting", model)
+	h.seedSubmittedKey(t, keyOld, "conv-submitted", model, "batch-a")
+	wantState := map[string]batch.State{
+		"conv-submitting": batch.StateSubmitting,
+		"conv-submitted":  batch.StateSubmitted,
+	}
+	for id, want := range wantState {
+		body, err := h.b.ParkFor(h.ctx, keyNew, id, model, testBody(model), nil)
+		c.Require().Error(err, "ParkFor(%s) with a different key", id)
+		c.Nil(body, "ParkFor(%s) returned a body with the error", id)
+		var be *batch.Error
+		c.True(errors.As(err, &be), "ParkFor(%s): err %v (%T) is not *batch.Error", id, err, err)
+		c.StrContains(err.Error(), "openrouter", "ParkFor(%s) error", id)
+		c.StrContains(err.Error(), `"old"`, "ParkFor(%s): error names the old key", id)
+		c.NotStrContains(err.Error(), "sk-old", "ParkFor(%s) error leaks a key value", id)
+		c.NotStrContains(err.Error(), "sk-new", "ParkFor(%s) error leaks a key value", id)
+		got, ok, lerr := h.ms.Live(h.ctx, id)
+		c.Require().NoError(lerr, "Live %s", id)
+		c.Require().True(ok, "row %s", id)
+		c.Eq(want, got.State, "row %s state", id)
+		c.Eq(keyOld, got.Key, "row %s stays on its old key", id)
+	}
+	c.Empty(h.submitsSnapshot(), "submits")
+}
+
+// TestBatchUserKeyUpstreamRefusalNamesTheKey pins that a 401/402/403 submit on
+// a user key fails the row naming the provider and the key's name, never the
+// key's value.
+func TestBatchUserKeyUpstreamRefusalNamesTheKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	h := newHarness(t)
+	const model = "vendor/m:batch"
+	key := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "work"}
+	h.setKey(key, "sk-user-secret")
+	h.setSubmit(func([]byte) (int, string) {
+		return http.StatusUnauthorized, `{"error":{"message":"invalid api key"}}`
+	})
+	ch := h.parkKey(key, "conv-1", model)
+	h.waitInState(t, batch.StateQueued, 1, 5*time.Second)
+	h.start()
+	res := h.await(t, ch, 5*time.Second)
+	c.Require().Error(res.err, "park error")
+	var be *batch.Error
+	c.Require().True(errors.As(res.err, &be), "err %v (%T) is not *batch.Error", res.err, res.err)
+	for _, want := range []string{"openrouter", `"work"`, "invalid api key"} {
+		c.StrContains(res.err.Error(), want, "waiter error")
+	}
+	c.NotStrContains(res.err.Error(), "sk-user-secret", "waiter error leaks the key value")
+	rows, err := h.ms.InState(h.ctx, batch.StateFailed)
+	c.Require().NoError(err, "InState(failed)")
+	c.Require().Len(rows, 1, "failed rows")
+	for _, want := range []string{"openrouter", `"work"`, "invalid api key"} {
+		c.StrContains(rows[0].Error, want, "stored row error")
+	}
+	c.NotStrContains(rows[0].Error, "sk-user-secret", "stored row error leaks the key value")
+}
+
+// TestBatchRecoveryKeyFailureDoesNotStopLaterKey pins that one key's resolver
+// failure leaves its submitting row in place and still lets a later-sorting
+// key's submitting row complete in the same recovery sweep.
+func TestBatchRecoveryKeyFailureDoesNotStopLaterKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	h := newHarness(t)
+	const model = "vendor/m:batch"
+	keyA := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "a"}
+	keyB := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "b"}
+	h.setKey(keyB, "sk-b")
+	h.setKeyError(keyA, errors.New(`key "a" is deleted`))
+	h.seedSubmittingKey(t, keyA, "conv-a", model)
+	h.seedSubmittingKey(t, keyB, "conv-b", model)
+	created := h.clock.Now().Unix()
+	bList, err := json.Marshal(batch.BatchList{Data: []batch.Batch{{
+		ID:        "batch-b",
+		Status:    "completed",
+		CreatedAt: created,
+		Results: []batch.BatchResult{
+			{CustomID: "conv-b", Response: &batch.BatchResponse{StatusCode: 200, Body: msgBody("msg_b")}},
+		},
+	}}})
+	c.Require().NoError(err, "marshal list B")
+	h.setListFn(func(auth string) (int, string) {
+		if auth == "Bearer sk-b" {
+			return http.StatusOK, string(bList)
+		}
+		return http.StatusOK, `{"data":[],"has_more":false}`
+	})
+	h.clock.Advance(10 * time.Second)
+	b := batch.New(h.ms, h.api, batch.Options{Window: time.Hour, Poll: time.Hour, Now: h.clock.Now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ctx, cancel := context.WithCancel(h.ctx)
+	defer cancel()
+	go b.Start(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		row, ok, err := h.ms.Live(h.ctx, "conv-b")
+		c.Require().NoError(err, "Live conv-b")
+		if ok && row.State == batch.StateCompleted {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("conv-b did not complete: %+v", row)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	gotA, ok, err := h.ms.Live(h.ctx, "conv-a")
+	c.Require().False(err != nil || !ok, "Live conv-a: %v", err)
+	c.Eq(batch.StateSubmitting, gotA.State, "the failed key's row stays submitting")
+}
+
+// claimSpy counts Store transitions used to claim queued rows.
+type claimSpy struct {
+	batch.Store
+	mu     sync.Mutex
+	claims int
+}
+
+func (s *claimSpy) ClaimSubmitting(ctx context.Context, ids []int64, key batch.KeyRef) ([]int64, error) {
+	s.mu.Lock()
+	s.claims++
+	s.mu.Unlock()
+	return s.Store.ClaimSubmitting(ctx, ids, key)
+}
+
+func (s *claimSpy) MarkSubmitting(ctx context.Context, ids []int64) error {
+	s.mu.Lock()
+	s.claims++
+	s.mu.Unlock()
+	return s.Store.MarkSubmitting(ctx, ids)
+}
+
+func (s *claimSpy) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claims
+}
+
+// TestBatchUnresolvableKeyFailsQueuedRowWithoutClaiming pins that a group's
+// key is resolved before any row is marked submitting: a resolver failure
+// fails the queued row with its error text and claims nothing.
+func TestBatchUnresolvableKeyFailsQueuedRowWithoutClaiming(t *testing.T) {
+	c := assert.NewCollecting(t)
+	h := newHarness(t)
+	const model = "vendor/m:batch"
+	key := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "work"}
+	keyErr := errors.New(`key "work" is deleted`)
+	h.setKeyError(key, keyErr)
+	now := h.clock.Now()
+	_, err := h.ms.Insert(h.ctx, batch.Row{
+		CustomID: "conv-1", Model: model, Key: key, State: batch.StateQueued,
+		Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+	})
+	c.Require().NoError(err, "seed Insert")
+	spy := &claimSpy{Store: h.ms}
+	b := batch.New(spy, h.api, batch.Options{Window: 10 * time.Millisecond, Poll: time.Hour, Now: h.clock.Now, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	ctx, cancel := context.WithCancel(h.ctx)
+	defer cancel()
+	go b.Start(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		row, ok, err := h.ms.Live(h.ctx, "conv-1")
+		c.Require().NoError(err, "Live")
+		if ok && row.State == batch.StateFailed {
+			c.Eq(keyErr.Error(), row.Error, "failed row error text")
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued row did not fail: %+v", row)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	c.Eq(0, spy.count(), "no row may be claimed or marked submitting when key resolution fails")
+	c.Len(h.submitsSnapshot(), 0, "submits")
+}
+
+// syncBuffer is a mutex-guarded log sink safe to read while the Batcher logs.
+type syncBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
+}
+
+// TestBatchUnresolvableKeyWarnsRateLimited pins that poll and recovery log a
+// rate-limited warning naming the key owner and key name, never a key value or
+// the resolver's error text.
+func TestBatchUnresolvableKeyWarnsRateLimited(t *testing.T) {
+	c := assert.NewCollecting(t)
+	const (
+		pollMsg    = "batch poll skipped submitted rows whose key cannot be resolved"
+		recoverMsg = "batch recovery skipped submitting rows whose key cannot be resolved"
+	)
+	key := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "work"}
+	store := batch.NewMemStore()
+	keys := func(_ context.Context, ref batch.KeyRef) (string, error) {
+		if ref == key {
+			return "", errors.New(`key "work" is deleted`)
+		}
+		return "sk-central", nil
+	}
+	api := batch.NewOpenRouter("http://127.0.0.1:1", keys, nil)
+	var logs syncBuffer
+	b := batch.New(store, api, batch.Options{
+		Window: time.Hour,
+		Poll:   10 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	now := time.Now()
+	submitted, err := store.Insert(context.Background(), batch.Row{
+		CustomID: "conv-s", Model: "vendor/m:batch", Key: key, State: batch.StateQueued,
+		Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+	})
+	c.Require().NoError(err, "insert submitted row")
+	c.Require().NoError(store.MarkSubmitting(context.Background(), []int64{submitted.ID}), "MarkSubmitting")
+	c.Require().NoError(store.MarkSubmitted(context.Background(), []int64{submitted.ID}, "batch-1"), "MarkSubmitted")
+	submitting, err := store.Insert(context.Background(), batch.Row{
+		CustomID: "conv-u", Model: "vendor/m:batch", Key: key, State: batch.StateQueued,
+		Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+	})
+	c.Require().NoError(err, "insert submitting row")
+	c.Require().NoError(store.MarkSubmitting(context.Background(), []int64{submitting.ID}), "MarkSubmitting")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Start(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for !(strings.Contains(logs.String(), pollMsg) && strings.Contains(logs.String(), recoverMsg)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("warnings not logged: %s", logs.String())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	out := logs.String()
+	c.Eq(1, strings.Count(out, pollMsg), "poll warning count")
+	c.Eq(1, strings.Count(out, recoverMsg), "recovery warning count")
+	c.StrContains(out, key.Owner, "owner attribute")
+	c.StrContains(out, "key=work", "key name attribute")
+	c.NotStrContains(out, "sk-central", "central key value leaked")
+	c.NotStrContains(out, "deleted", "resolver error text logged")
 }

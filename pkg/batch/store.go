@@ -97,13 +97,12 @@ type Store interface {
 	Live(ctx context.Context, customID string) (Row, bool, error)
 	// Insert stores a new row; State must be StateQueued, Key must be a valid
 	// KeyRef and the custom_id must not collide with a live row. Timestamp
-	// contract: a zero
-	// CreatedAt/UpdatedAt is stamped by the store; a caller-provided value may
-	// be preserved (MemStore) or replaced by the store's clock (batchdb) —
-	// callers must not rely on either, and the Batcher passes its own now()
-	// for both. A caller-provided ProviderBatchID is likewise advisory:
-	// MemStore stores it, batchdb leaves it for MarkSubmitted. The Batcher
-	// never sets ProviderBatchID at insert time.
+	// contract: a zero CreatedAt/UpdatedAt is stamped by the store; a
+	// caller-provided value may be preserved (MemStore) or replaced by the
+	// store's clock (batchdb): callers must not rely on either, and the Batcher
+	// passes its own now() for both. A caller-provided ProviderBatchID is
+	// likewise advisory: MemStore stores it, batchdb leaves it for
+	// MarkSubmitted. The Batcher never sets ProviderBatchID at insert time.
 	Insert(ctx context.Context, r Row) (Row, error)
 	// Tombstone marks the row deleted. It never removes the row.
 	Tombstone(ctx context.Context, id int64) error
@@ -111,6 +110,15 @@ type Store interface {
 	// provider POST, so a crash between POST and MarkSubmitted is visible to
 	// the recovery sweep.
 	MarkSubmitting(ctx context.Context, ids []int64) error
+	// ClaimSubmitting moves the queued rows billed to key to StateSubmitting
+	// and returns the ids it actually transitioned. A row no longer live in
+	// StateQueued or parked on a different key is skipped and absent from the
+	// result, so a caller submits only the rows it claimed.
+	ClaimSubmitting(ctx context.Context, ids []int64, key KeyRef) ([]int64, error)
+	// Rekey conditionally replaces a queued row's key. It returns true when
+	// the live row was in StateQueued and now carries key; a row in any other
+	// state is untouched and returns false.
+	Rekey(ctx context.Context, id int64, key KeyRef) (bool, error)
 	// MarkSubmitted records the provider batch id on submitting rows.
 	MarkSubmitted(ctx context.Context, ids []int64, providerBatchID string) error
 	// Requeue returns submitting rows to StateQueued for a fresh submit
@@ -118,8 +126,12 @@ type Store interface {
 	Requeue(ctx context.Context, ids []int64) error
 	// Complete stores the response on a submitted row.
 	Complete(ctx context.Context, id int64, response json.RawMessage) error
-	// Fail stores the error text on a submitting or submitted row.
+	// Fail stores the error text on a queued, submitting or submitted row.
 	Fail(ctx context.Context, id int64, msg string) error
+	// FailQueued conditionally stores the error text on a queued row that is
+	// still parked on key, reporting whether it failed the row. A row already
+	// claimed or re-keyed is untouched and returns false.
+	FailQueued(ctx context.Context, id int64, key KeyRef, msg string) (bool, error)
 	// InState returns the live rows in state s, oldest first. An empty or
 	// unknown State is refused.
 	InState(ctx context.Context, s State) ([]Row, error)
