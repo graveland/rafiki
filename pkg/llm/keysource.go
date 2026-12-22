@@ -110,3 +110,18 @@ func isKeyUnavailable(err error) bool {
 	var keyErr *KeyUnavailableError
 	return errors.As(err, &keyErr)
 }
+
+// keySourceBacked is implemented by a sender that resolves its credential from a
+// KeySource per request. The client consults its key source for such a sender
+// (including one installed with WithProviderSender) so the breaker and span
+// identify the key the request spends.
+type keySourceBacked interface {
+	usesKeySource() bool
+}
+
+// senderUsesKeySource reports whether s resolves its credential from a
+// KeySource per request.
+func senderUsesKeySource(s Sender) bool {
+	b, ok := s.(keySourceBacked)
+	return ok && b.usesKeySource()
+}

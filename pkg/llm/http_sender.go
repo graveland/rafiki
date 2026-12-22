@@ -59,6 +59,10 @@ type httpSender struct {
 	// request before dialling; an error refuses the request before any network
 	// activity. nil means keyless, and no header is sent.
 	auth func(*http.Request) error
+	// keySourced is true when the sender resolves its credential per request
+	// through a KeySource, so the client knows to resolve that key for the
+	// breaker and span before the request is made.
+	keySourced bool
 	// sessionHeader is the header the openai kind sets itself from
 	// sessionIDFromContext; empty for the anthropic kinds, which use
 	// sessionIDTransport so the id rides the context.
@@ -247,6 +251,8 @@ func sourceBearerAuth(provider string, ks KeySource) func(*http.Request) error {
 		return nil
 	}
 }
+
+func (s *httpSender) usesKeySource() bool { return s.keySourced }
 
 // Send issues one non-streamed call.
 func (s *httpSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {

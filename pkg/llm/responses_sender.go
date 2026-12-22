@@ -107,6 +107,9 @@ type responsesSender struct {
 	codec   responses.Codec
 
 	tokens TokenSource // never nil: NewChatGPTResponsesSender refuses nil, newResponsesSender wraps the key
+	// keySourced is true when tokens resolves its credential per request from a
+	// KeySource rather than a static key.
+	keySourced bool
 
 	client *http.Client
 
@@ -146,8 +149,15 @@ func newResponsesSender(p providers.Provider, key string, rt http.RoundTripper) 
 // newResponsesSenderFromSource builds the KindOpenAIResponses sender whose
 // credential is resolved per request through ks.
 func newResponsesSenderFromSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (*responsesSender, error) {
-	return newResponsesSenderWithTokens(p, keySourceTokens{provider: p.Name, ks: ks}, rt)
+	s, err := newResponsesSenderWithTokens(p, keySourceTokens{provider: p.Name, ks: ks}, rt)
+	if err != nil {
+		return nil, err
+	}
+	s.keySourced = true
+	return s, nil
 }
+
+func (s *responsesSender) usesKeySource() bool { return s.keySourced }
 
 // newResponsesSenderWithTokens builds the Responses API sender around tokens.
 func newResponsesSenderWithTokens(p providers.Provider, tokens TokenSource, rt http.RoundTripper) (*responsesSender, error) {

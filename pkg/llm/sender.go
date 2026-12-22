@@ -361,14 +361,18 @@ func SenderForKey(p providers.Provider, key string, rt http.RoundTripper) (Sende
 
 // SenderForSource builds a Sender whose credential is resolved per request by
 // ks. A keyless provider builds the same sender as SenderForKey(p, "", rt) and
-// never calls ks. The ChatGPT kind authenticates as an owner and returns
-// ErrNeedsOwnerSender.
+// never calls ks. A nil ks means no per-request source, so a keyed provider
+// uses SenderFor and its environment key. The ChatGPT kind authenticates as an
+// owner and returns ErrNeedsOwnerSender.
 func SenderForSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (Sender, error) {
 	if p.Kind == providers.KindOpenAIResponsesChatGPT {
 		return SenderForKey(p, "", rt)
 	}
-	if p.Keyless() || ks == nil {
+	if p.Keyless() {
 		return SenderForKey(p, "", rt)
+	}
+	if ks == nil {
+		return SenderFor(p, rt)
 	}
 	switch p.Kind {
 	case providers.KindAnthropic:
@@ -376,18 +380,27 @@ func SenderForSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (
 		if base == "" {
 			base = anthropicBaseURL
 		}
-		return newAnthropicSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt)
+		return sourceSender(newAnthropicSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt))
 	case providers.KindAnthropicOpenRouter:
 		base := p.BaseURL
 		if base == "" {
 			base = openRouterBaseURL
 		}
-		return newOpenRouterSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt)
+		return sourceSender(newOpenRouterSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt))
 	case providers.KindOpenAI:
-		return newOpenAISender(p, sourceBearerAuth(p.Name, ks), rt)
+		return sourceSender(newOpenAISender(p, sourceBearerAuth(p.Name, ks), rt))
 	case providers.KindOpenAIResponses:
 		return newResponsesSenderFromSource(p, ks, rt)
 	default:
 		return nil, fmt.Errorf("llm: provider %q: unknown kind %q", p.Name, p.Kind)
 	}
+}
+
+// sourceSender marks an httpSender as resolving its credential from a KeySource.
+func sourceSender(s *httpSender, err error) (Sender, error) {
+	if err != nil {
+		return nil, err
+	}
+	s.keySourced = true
+	return s, nil
 }

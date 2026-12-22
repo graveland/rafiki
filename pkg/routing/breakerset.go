@@ -10,6 +10,11 @@ import (
 // breakerUnusedFor is how long an idle entry is kept before For drops it.
 const breakerUnusedFor = time.Hour
 
+// centralKeyID names the daemon's own key, whose breaker is handed out by the
+// client and held by the proxy and metrics for the process lifetime, so it is
+// never dropped by idle pruning.
+const centralKeyID = "central"
+
 // BreakerSet is one Breaker per (provider, key ID). A key that trips its own
 // breaker pins only that key to the fallback, never another key using the same
 // provider. Entries unused for an hour are dropped during For, except open ones.
@@ -54,7 +59,7 @@ func (s *BreakerSet) For(provider, keyID string) *Breaker {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for k, e := range s.entries {
-		if e.breaker.Open() || ts.Sub(e.lastUsed) < breakerUnusedFor {
+		if k.keyID == centralKeyID || e.breaker.Open() || ts.Sub(e.lastUsed) < breakerUnusedFor {
 			continue
 		}
 		delete(s.entries, k)

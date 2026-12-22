@@ -750,7 +750,7 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 	// Resolve the primary's credential once for this attempt. Its ID keys the
 	// breaker and the span attribute, and the credential itself rides the
 	// context so the sender spends the key the breaker was asked about.
-	cred, err := c.primaryCredential(ctx, primary)
+	cred, err := c.primaryCredential(ctx, primary, c.senders[primary])
 	if err != nil {
 		return nil, err
 	}
@@ -1195,10 +1195,20 @@ func (c *Client) primaryGate(primary, keyID string, fallbacks []string, now time
 }
 
 // primaryCredential resolves the primary provider's credential for one request.
-// A client with no key source uses the central key's ID for breakers and spans.
-// A key source error means the request must not be sent.
-func (c *Client) primaryCredential(ctx context.Context, provider string) (Credential, error) {
+// A client with no key source, a provider that takes no key (keyless or the
+// ChatGPT owner login), or an override sender that does not resolve keys per
+// request uses the central key's ID without consulting the key source. A key
+// source error on a source-backed primary means the request must not be sent.
+func (c *Client) primaryCredential(ctx context.Context, provider string, sender Sender) (Credential, error) {
 	if c.keySource == nil {
+		return Credential{ID: centralKeyID}, nil
+	}
+	if p, ok := c.set.Get(provider); ok {
+		if p.Keyless() || p.Kind == providers.KindOpenAIResponsesChatGPT {
+			return Credential{ID: centralKeyID}, nil
+		}
+	}
+	if !senderUsesKeySource(sender) {
 		return Credential{ID: centralKeyID}, nil
 	}
 	return resolveCredential(ctx, provider, c.keySource)
@@ -1319,18 +1329,16 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 	}
 
 	var lastErr error
-	var fallbackFailed bool
+	var keyErr error
 	for _, fb := range fallbacks {
 		fbSender := c.senders[fb]
 		if fbSender == nil {
 			lastErr = fmt.Errorf("llm: fallback provider %q not configured", fb)
-			fallbackFailed = true
 			continue
 		}
 		fbProvider, ok := c.set.Get(fb)
 		if !ok {
 			lastErr = fmt.Errorf("llm: fallback provider %q not in the registry", fb)
-			fallbackFailed = true
 			continue
 		}
 		// A shallow copy: the fallback's model is a translation of the
@@ -1344,7 +1352,6 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 			orID, terr := c.fallbackOpenRouterID(primary, req.Model)
 			if terr != nil {
 				lastErr = fmt.Errorf("llm: fallback provider %q: %w", fb, terr)
-				fallbackFailed = true
 				continue
 			}
 			fbReq.Model = orID
@@ -1365,11 +1372,11 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 			return resp, fb, nil
 		}
 		if isKeyUnavailable(err) {
-			// A fallback with no key is skipped without contacting it.
-			lastErr = err
+			// A fallback with no key is skipped without contacting it, and it
+			// must not replace a real failure from an earlier fallback.
+			keyErr = err
 			continue
 		}
-		fallbackFailed = true
 		// Wrapped with the fallback's own (translated) model id, so the
 		// message names the id OpenRouter actually rejected, and marked as a
 		// fallback's failure: this request was never pinned, so its refusal is
@@ -1377,10 +1384,33 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 		// resend (see resendAfterNoEligible).
 		lastErr = fallbackError{err: c.noEligibleError(spec, fbReq.Model, err)}
 	}
-	if primaryErr != nil && !fallbackFailed {
+	if !usePrimary && lastErr == nil {
+		// The breaker was open and no fallback could run because none has a
+		// usable key. Bypass the breaker so the primary still gets its own
+		// attempt instead of returning another provider's key error, and record
+		// the result so a success closes the breaker.
+		resp, err := callSender(ctx, sender, req, extra)
+		recordPrimaryResult(breaker, now, err)
+		c.recordModelResult(req, err, decision)
+		if err == nil {
+			return resp, primary, nil
+		}
+		if isKeyUnavailable(err) {
+			return nil, primary, err
+		}
+		c.observeFailure(ref, decision, primary, err)
+		return nil, primary, c.noEligibleError(spec, req.Model, err)
+	}
+	if lastErr != nil {
+		return nil, primary, lastErr
+	}
+	if primaryErr != nil {
 		return nil, primary, primaryErr
 	}
-	return nil, primary, lastErr
+	if keyErr != nil {
+		return nil, primary, keyErr
+	}
+	return nil, primary, fmt.Errorf("llm: no fallback available for provider %q", primary)
 }
 
 // applyProviderPrefs injects OpenRouter provider-routing preferences as the

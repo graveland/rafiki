@@ -46,7 +46,7 @@ type observedSender struct {
 
 func (o *observedSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {
 	resp, err := o.inner.Send(ctx, req, opts)
-	if err != nil {
+	if err != nil && !isKeyUnavailable(err) {
 		o.observe(o.provider, errclass.FromError(err))
 	}
 	return resp, err
@@ -55,11 +55,17 @@ func (o *observedSender) Send(ctx context.Context, req *msg.Request, opts msg.En
 func (o *observedSender) Stream(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (msg.StreamDecoder, error) {
 	dec, err := o.inner.Stream(ctx, req, opts)
 	if err != nil {
-		o.observe(o.provider, errclass.FromError(err))
+		if !isKeyUnavailable(err) {
+			o.observe(o.provider, errclass.FromError(err))
+		}
 		return dec, err
 	}
 	return &observedDecoder{inner: dec, provider: o.provider, observe: o.observe}, nil
 }
+
+// usesKeySource forwards the source-backed marker an ErrorObserver-wrapped
+// sender may carry.
+func (o *observedSender) usesKeySource() bool { return senderUsesKeySource(o.inner) }
 
 // observedDecoder reports a stream that ends in an error, once. io.EOF is the
 // clean end of a stream and is not a failure.
@@ -72,7 +78,7 @@ type observedDecoder struct {
 
 func (d *observedDecoder) Next() (msg.StreamEvent, error) {
 	ev, err := d.inner.Next()
-	if err != nil && !errors.Is(err, io.EOF) {
+	if err != nil && !errors.Is(err, io.EOF) && !isKeyUnavailable(err) {
 		d.once.Do(func() { d.observe(d.provider, errclass.FromError(err)) })
 	}
 	return ev, err

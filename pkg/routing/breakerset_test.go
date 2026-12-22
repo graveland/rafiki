@@ -57,6 +57,19 @@ func TestBreakerSetDropsEntriesUnusedForAnHour(t *testing.T) {
 	c.True(s.For("openrouter", "key-a") != a, "an entry unused for more than an hour must be dropped")
 }
 
+func TestBreakerSetNeverDropsCentralEntry(t *testing.T) {
+	c := assert.NewAborting(t)
+	clock := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	s := NewBreakerSet(15 * time.Minute)
+	s.now = func() time.Time { return clock }
+
+	central := s.For("anthropic", "central")
+	other := s.For("anthropic", "key-a")
+	clock = clock.Add(2 * time.Hour)
+	c.True(s.For("anthropic", "central") == central, "the central entry must survive idle pruning")
+	c.True(s.For("anthropic", "key-a") != other, "a non-central entry idle over an hour must be dropped")
+}
+
 func TestBreakerSetKeepsOpenEntryPastAnHour(t *testing.T) {
 	c := assert.NewAborting(t)
 	clock := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
