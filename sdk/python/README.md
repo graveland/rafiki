@@ -234,7 +234,9 @@ c.set_background_spend(False)              # never spend these keys on summaries
 # `provider_keys` on a spawn maps provider name to key name (or "central"):
 # None leaves it absent (parent, source, preset, default and central still
 # apply) and {} is an explicit empty selection. A child credential may not
-# set it; its own selection is inherited from its parent and never listed.
+# set it; its own selection is inherited from its parent, and provider_keys is
+# omitted from summaries read with a child credential while user credentials
+# and the unix socket see it in ChildSummary.provider_keys.
 scoped = c.spawn("audit this", kind="fundi",
                  provider_keys={"openrouter": "acme"})
 

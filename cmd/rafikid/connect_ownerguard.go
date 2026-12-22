@@ -131,20 +131,16 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"SetBudget":   ownerGuarded,
 	"SetRouting":  ownerGuarded,
 	"SetSettings": ownerGuarded,
-	"Rename":      ownerGuarded,
 	// Provider key writes act on the caller's own keys. The policy gate admits
 	// only a named user credential, and the handler resolves the owner from
 	// that credential; no request field names an owner.
-	"PutProviderKey":        ownerGuarded,
-	"SetDefaultProviderKey": ownerGuarded,
-	"DeleteProviderKey":     ownerGuarded,
-	"SetBackgroundSpend":    ownerGuarded,
-	"Resume":                ownerGuarded,
-	"SetLabels":             ownerGuarded,
-	"SendFrame":             ownerGuarded,
-	"GetStreams":            ownerGuarded,
-	"ListTasks":             ownerGuarded,
-	"StreamEvents":          ownerGuarded, // child/subtree subject; the All subject is filtered below
+	"Rename":       ownerGuarded,
+	"Resume":       ownerGuarded,
+	"SetLabels":    ownerGuarded,
+	"SendFrame":    ownerGuarded,
+	"GetStreams":   ownerGuarded,
+	"ListTasks":    ownerGuarded,
+	"StreamEvents": ownerGuarded, // child/subtree subject; the All subject is filtered below
 	// GetHistory is guarded on its child_id. Its conversation_id form carries
 	// no child to authorize: that read skips the guard and is owner-scoped by
 	// childConversationScope to insights.ScopeOwner for a non-admin user (the
@@ -159,11 +155,10 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	// Filtered: the handler narrows its answer to children the caller owns.
 	// StreamEvents' All subject is filtered by a send-side wrapper; the rest
 	// filter the rows they return.
-	"ListChildren":     ownerFiltered,
-	"ListProviderKeys": ownerFiltered,
-	"Search":           ownerFiltered,
-	"CloseAllExited":   ownerFiltered,
-	"Status":           ownerFiltered,
+	"ListChildren":   ownerFiltered,
+	"Search":         ownerFiltered,
+	"CloseAllExited": ownerFiltered,
+	"Status":         ownerFiltered,
 
 	// Task scopes are bound to the caller's owner.
 	"AddTasks":         ownerExempt,
@@ -305,6 +300,15 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"PutSecretValue":          ownerExempt,
 	"ImportSecretDefinitions": ownerExempt,
 
+	// Provider keys: the owner is the caller's own user id, resolved from the
+	// connection, and no request field names one. Delete's in_use_by lists
+	// only that owner's live agents.
+	"PutProviderKey":        ownerExempt,
+	"ListProviderKeys":      ownerExempt,
+	"SetDefaultProviderKey": ownerExempt,
+	"DeleteProviderKey":     ownerExempt,
+	"SetBackgroundSpend":    ownerExempt,
+
 	"Notify": ownerExempt,
 
 	// Operator questions: the store scopes every read and write to the owner the
@@ -403,6 +407,12 @@ var ownerExemptReasons = map[string]string{
 	"ListSecretDefinitions":   "owner is the caller's own user id; no request field names an owner",
 	"PutSecretValue":          "owner is the caller's own user id; no request field names an owner",
 	"ImportSecretDefinitions": "owner is the caller's own user id; no request field names an owner",
+
+	"PutProviderKey":        "owner is the caller's own user id; no request field names an owner",
+	"ListProviderKeys":      "owner is the caller's own user id; no request field names an owner",
+	"SetDefaultProviderKey": "owner is the caller's own user id; no request field names an owner",
+	"DeleteProviderKey":     "owner is the caller's own user id; no request field names an owner; in_use_by lists only that owner's agents",
+	"SetBackgroundSpend":    "owner is the caller's own user id; no request field names an owner",
 
 	"Untag":    "tags are keyed by the connection's owner in pkg/tagsdb; a foreign tag id is not found",
 	"ListTags": "tags are keyed by the connection's owner in pkg/tagsdb; a foreign tag id is not found",

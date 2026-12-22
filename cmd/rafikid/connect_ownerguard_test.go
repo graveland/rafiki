@@ -86,15 +86,23 @@ func TestMcpLoginRPCsAreOwnerExempt(t *testing.T) {
 	}
 }
 
-// TestProviderKeyRPCsOwnerIsolation pins the owner-isolation class of the five
-// provider-key verbs: ListProviderKeys is ownerFiltered and the four writes
-// are ownerGuarded. Their handler resolves the owner from the connection, and
-// the policy gate admits only a named user credential.
+// TestProviderKeyRPCsOwnerIsolation pins the owner-isolation class and reason
+// of the five provider-key verbs: all five are ownerExempt because the owner is
+// the caller's own user id and no request field names one, while the policy
+// gate admits only a named user credential.
 func TestProviderKeyRPCsOwnerIsolation(t *testing.T) {
 	c := assert.NewCollecting(t)
-	c.Eq(ownerFiltered, ownerIsolationTable["ListProviderKeys"], "ListProviderKeys")
-	for _, name := range []string{"PutProviderKey", "SetDefaultProviderKey", "DeleteProviderKey", "SetBackgroundSpend"} {
-		c.Eq(ownerGuarded, ownerIsolationTable[name], "%s", name)
+	const baseReason = "owner is the caller's own user id; no request field names an owner"
+	const deleteReason = baseReason + "; in_use_by lists only that owner's agents"
+	for name, wantReason := range map[string]string{
+		"PutProviderKey":        baseReason,
+		"ListProviderKeys":      baseReason,
+		"SetDefaultProviderKey": baseReason,
+		"DeleteProviderKey":     deleteReason,
+		"SetBackgroundSpend":    baseReason,
+	} {
+		c.Eq(ownerExempt, ownerIsolationTable[name], "ownerIsolationTable[%q]", name)
+		c.Eq(wantReason, ownerExemptReasons[name], "ownerExemptReasons[%q]", name)
 	}
 }
 
