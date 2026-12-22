@@ -40,7 +40,7 @@ func newProviderKeysProxy(keys *providerKeys, pool *pgxpool.Pool, logger *slog.L
 // key that does not exist is a MissingError and never falls back to central.
 func (p *providerKeysProxy) ProxyKey(ctx context.Context, caller server.KeyCaller, provider string) (value, id string, err error) {
 	if p == nil || p.keys == nil {
-		return "", "", providerKeysUnavailable
+		return "", "", errProviderKeysUnavailable
 	}
 	set := p.keys.providerSet()
 	if set != nil {

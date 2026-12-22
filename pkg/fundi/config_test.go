@@ -17,7 +17,6 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/agentloop"
 	"go.graveland.dev/rafiki/pkg/conv"
-	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/presets"
@@ -642,10 +641,11 @@ func TestBuildRuntimeHidesPresetProviderKeys(t *testing.T) {
 	ck := assert.NewAborting(t)
 	silenceSlog(t)
 	opts := fakeRuntimeOptions(t, t.TempDir())
-	opts.Presets = configPresetStore{rec: presets.Record{
+	store := configPresetStore{rec: presets.Record{
 		ID: 1, Name: "default:seat", Kind: presets.KindFundi,
 		ProviderKeys: map[string]string{"openrouter": "client-acme"},
 	}}
+	opts.Presets = store
 	eng, shutdown, err := BuildRuntime(context.Background(), NewFrontend(strings.NewReader(""), &syncBuffer{}, nil), opts)
 	ck.Require().NoError(err, "BuildRuntime")
 	t.Cleanup(shutdown)
@@ -656,7 +656,5 @@ func TestBuildRuntimeHidesPresetProviderKeys(t *testing.T) {
 	ck.NotStrContains(res.Text, "client-acme", "an agent's preset read omits the key name")
 	// Ensure the preset really has the field through the same store, so the
 	// assertion above is not vacuous.
-	if _, ok := opts.Presets.(tools.PresetStore); !ok {
-		t.Fatal("fixture preset store does not implement tools.PresetStore")
-	}
+	ck.Eq("client-acme", store.rec.ProviderKeys["openrouter"], "fixture preset carries the provider key field")
 }

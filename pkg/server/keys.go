@@ -127,13 +127,6 @@ func providerKeyFailure(err error) (int, string) {
 	return http.StatusServiceUnavailable, "provider key lookup unavailable"
 }
 
-// isMissingProviderKey reports whether err says no key exists for the
-// provider, as opposed to the lookup itself failing.
-func isMissingProviderKey(err error) bool {
-	var missing *providerkeys.MissingError
-	return errors.As(err, &missing)
-}
-
 // usedKeyState records which provider key a request spent, so an upstream
 // key rejection can name it without widening selectUpstream's return values.
 type usedKeyState struct {

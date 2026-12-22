@@ -38,12 +38,12 @@ const providerKeyCacheTTL = 30 * time.Second
 // vouch for anymore.
 const providerKeyStaleTTL = 5 * time.Minute
 
-// providerKeysUnavailable means the daemon has no store behind provider keys.
+// errProviderKeysUnavailable means the daemon has no store behind provider keys.
 // Central keys still resolve because they come from the provider registry.
-var providerKeysUnavailable = errors.New("provider key storage is unavailable: the daemon has no database")
+var errProviderKeysUnavailable = errors.New("provider key storage is unavailable: the daemon has no database")
 
-// providerKeysNeedOwner is the refusal for naming a user key without an owner.
-var providerKeysNeedOwner = errors.New("provider keys require an owned agent")
+// errProviderKeysNeedOwner is the refusal for naming a user key without an owner.
+var errProviderKeysNeedOwner = errors.New("provider keys require an owned agent")
 
 // providerKeyStore is the slice of the Postgres provider key store this daemon
 // uses. It is an interface so the daemon's tests can inject failures and values
@@ -287,7 +287,7 @@ func (k *providerKeys) validateExplicit(ctx context.Context, owner string, expli
 		names := make([]string, 0, len(explicit))
 		for provider, name := range explicit {
 			if name != providerkeys.Central {
-				return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: providerKeysNeedOwner.Error()}
+				return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: errProviderKeysNeedOwner.Error()}
 			}
 			names = append(names, provider)
 		}
@@ -316,8 +316,8 @@ func (k *providerKeys) validateExplicit(ctx context.Context, owner string, expli
 			if k.store == nil {
 				return &connectapi.ControllerError{
 					Code:    protocol.ErrUnavailable,
-					Message: providerKeysUnavailable.Error(),
-					Err:     providerKeysUnavailable,
+					Message: errProviderKeysUnavailable.Error(),
+					Err:     errProviderKeysUnavailable,
 				}
 			}
 			return &connectapi.ControllerError{
@@ -532,7 +532,7 @@ func (k *providerKeys) Value(ctx context.Context, ref providerkeys.Ref) (string,
 		return key, nil
 	}
 	if ref.Owner == "" {
-		return "", providerKeysNeedOwner
+		return "", errProviderKeysNeedOwner
 	}
 
 	now := k.clock()
@@ -545,7 +545,7 @@ func (k *providerKeys) Value(ctx context.Context, ref providerkeys.Ref) (string,
 		return entry.value, nil
 	}
 	if k.store == nil {
-		return "", providerKeysUnavailable
+		return "", errProviderKeysUnavailable
 	}
 	value, _, err := k.store.Open(ctx, ref)
 	if err != nil {
@@ -710,8 +710,8 @@ func (k *providerKeys) Put(ctx context.Context, owner, provider, name, value str
 	if k.store == nil {
 		return providerkeys.Row{}, &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: providerKeysUnavailable.Error(),
-			Err:     providerKeysUnavailable,
+			Message: errProviderKeysUnavailable.Error(),
+			Err:     errProviderKeysUnavailable,
 		}
 	}
 	row, err := k.store.Put(ctx, owner, provider, name, value, makeDefault)
@@ -728,8 +728,8 @@ func (k *providerKeys) List(ctx context.Context, owner string) (rows []providerk
 	if k.store == nil {
 		return nil, false, nil, &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: providerKeysUnavailable.Error(),
-			Err:     providerKeysUnavailable,
+			Message: errProviderKeysUnavailable.Error(),
+			Err:     errProviderKeysUnavailable,
 		}
 	}
 	rows, err = k.store.List(ctx, owner)
@@ -752,8 +752,8 @@ func (k *providerKeys) SetDefault(ctx context.Context, owner, provider, name str
 	if k.store == nil {
 		return &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: providerKeysUnavailable.Error(),
-			Err:     providerKeysUnavailable,
+			Message: errProviderKeysUnavailable.Error(),
+			Err:     errProviderKeysUnavailable,
 		}
 	}
 	if err := k.store.SetDefault(ctx, owner, provider, name); err != nil {
@@ -769,8 +769,8 @@ func (k *providerKeys) Delete(ctx context.Context, owner, provider, name string)
 	if k.store == nil {
 		return &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: providerKeysUnavailable.Error(),
-			Err:     providerKeysUnavailable,
+			Message: errProviderKeysUnavailable.Error(),
+			Err:     errProviderKeysUnavailable,
 		}
 	}
 	if err := k.store.Delete(ctx, owner, provider, name); err != nil {
@@ -785,8 +785,8 @@ func (k *providerKeys) SetBackground(ctx context.Context, owner string, on bool)
 	if k.store == nil {
 		return &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: providerKeysUnavailable.Error(),
-			Err:     providerKeysUnavailable,
+			Message: errProviderKeysUnavailable.Error(),
+			Err:     errProviderKeysUnavailable,
 		}
 	}
 	if err := k.store.SetBackground(ctx, owner, on); err != nil {
@@ -993,8 +993,8 @@ func (k *providerKeys) validateSettings(ctx context.Context, snap childstore.Sna
 	if k == nil {
 		return &connectapi.ControllerError{
 			Code:    protocol.ErrUnavailable,
-			Message: providerKeysUnavailable.Error(),
-			Err:     providerKeysUnavailable,
+			Message: errProviderKeysUnavailable.Error(),
+			Err:     errProviderKeysUnavailable,
 		}
 	}
 	set := k.providerSet()
@@ -1014,13 +1014,13 @@ func (k *providerKeys) validateSettings(ctx context.Context, snap childstore.Sna
 	var available map[string]map[string]bool
 	if needStore {
 		if snap.OwnerUserID == "" {
-			return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: providerKeysNeedOwner.Error()}
+			return &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: errProviderKeysNeedOwner.Error()}
 		}
 		if k.store == nil {
 			return &connectapi.ControllerError{
 				Code:    protocol.ErrUnavailable,
-				Message: providerKeysUnavailable.Error(),
-				Err:     providerKeysUnavailable,
+				Message: errProviderKeysUnavailable.Error(),
+				Err:     errProviderKeysUnavailable,
 			}
 		}
 		_, avail, err := k.readableKeys(ctx, snap.OwnerUserID)

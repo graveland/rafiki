@@ -1036,7 +1036,9 @@ func TestProviderKeyChildBatcherUsesOpenRouterAndWraps(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
-	<-done
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Park returned %v", err)
+	}
 	ck.Require().True(found, "no batch row was parked")
 	ck.EqDeep(batch.KeyRef{Owner: "owner-a", Name: "acme"}, row.Key, "parked row key")
 	key, err := batchKeyFunc(set.Providers["openrouter"], ctrl.keys)(context.Background(), row.Key)

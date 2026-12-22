@@ -1457,7 +1457,7 @@ func TestBatchUnresolvableKeyWarnsRateLimited(t *testing.T) {
 	defer cancel()
 	go b.Start(ctx)
 	deadline := time.Now().Add(5 * time.Second)
-	for !(strings.Contains(logs.String(), pollMsg) && strings.Contains(logs.String(), recoverMsg)) {
+	for !strings.Contains(logs.String(), pollMsg) || !strings.Contains(logs.String(), recoverMsg) {
 		if time.Now().After(deadline) {
 			t.Fatalf("warnings not logged: %s", logs.String())
 		}
@@ -1535,7 +1535,7 @@ func TestBatchRefusedStoredKeyWarnsWithoutStallingSilently(t *testing.T) {
 	defer cancel()
 	go b.Start(ctx)
 	deadline := time.Now().Add(5 * time.Second)
-	for !(strings.Contains(logs.String(), pollMsg) && strings.Contains(logs.String(), recoverMsg)) {
+	for !strings.Contains(logs.String(), pollMsg) || !strings.Contains(logs.String(), recoverMsg) {
 		if time.Now().After(deadline) {
 			t.Fatalf("warnings not logged: %s", logs.String())
 		}

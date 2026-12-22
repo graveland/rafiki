@@ -294,6 +294,11 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 		logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
 	}
 	openrouterURL, openrouterKey, openrouterConfigured := faceOpenRouter(set)
+	// A fallback chain needs a fallback key to resolve: the central OpenRouter
+	// key when there is one, or the user-key resolver this face is wired with.
+	// With neither, no request could carry an OpenRouter key, so the face keeps
+	// the single-provider shape it had before user keys existed.
+	hasOpenRouterFallback := openrouterConfigured && (openrouterKey != "" || opts.ProviderKeys != nil)
 
 	// The daemon's one conversation store, in scope here because this function
 	// also mounts the Connect plane below. Nil (tests) leaves every store and
@@ -326,7 +331,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	if convs != nil {
 		llmOpts = append(llmOpts, llm.WithConvStore(convs))
 	}
-	if openrouterConfigured {
+	if hasOpenRouterFallback {
 		llmOpts = append(llmOpts, llm.WithBreaker(15*time.Minute))
 	}
 	if opts.ProviderKeys != nil {
@@ -364,7 +369,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// for a turn that spent real money.
 	messages.SetProviders(set)
 	messages.SetBreakers(client.Breakers())
-	if openrouterConfigured {
+	if hasOpenRouterFallback {
 		messages.SetFallback(openrouterKey, openrouterURL, client.Breaker("anthropic"))
 	}
 	var keyResolver server.ProviderKeyResolver
