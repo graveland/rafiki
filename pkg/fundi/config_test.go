@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -499,4 +504,71 @@ func TestBuildEnginePromptCachePolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+const configKeySourceStreamSSE = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_s","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+
+// TestConfigKeySourceResolvesTheRequestKey pins Config.KeySource reaching the
+// engine's llm.Client: one request spends the value the source returns for
+// that provider.
+func TestConfigKeySourceResolvesTheRequestKey(t *testing.T) {
+	ck := assert.NewAborting(t)
+	silenceSlog(t)
+	var gotKey atomic.Value
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey.Store(r.Header.Get("X-Api-Key"))
+		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), `"stream":true`) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, configKeySourceStreamSSE)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	set, err := providers.Parse([]byte(fmt.Sprintf(`
+default_provider = "p"
+
+[providers.p]
+kind = "anthropic"
+base_url = %q
+api_key_env = "PK_FUNDI_KEY_SOURCE_TEST"
+`, srv.URL)))
+	ck.Require().NoError(err, "Parse")
+	cfg := Config{
+		Model: "p/claude-x", Cwd: t.TempDir(), Name: "source-test",
+		Tools: fakeToolSet{}, Providers: set,
+		KeySource: llm.KeySource(func(context.Context, string) (llm.Credential, error) {
+			return llm.Credential{Value: "sk-source-test-value", ID: "owner/p/acme"}, nil
+		}),
+	}
+	eng, shutdown, err := cfg.BuildEngine(context.Background(), NewFrontend(strings.NewReader(""), &syncBuffer{}, nil))
+	ck.Require().NoError(err, "BuildEngine")
+	eng.HandlePrompt("hi")
+	eng.Wait()
+	eng.Close()
+	shutdown()
+
+	got, _ := gotKey.Load().(string)
+	ck.Eq("sk-source-test-value", got, "the request carried the key source's value")
 }

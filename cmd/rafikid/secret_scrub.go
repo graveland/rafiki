@@ -226,7 +226,8 @@ func (c *Controller) scrubberForOwner(owner string) *scrub.Scrubber {
 }
 
 // buildOwnerScrubber composes every registered source's values for owner into
-// one automaton.
+// one automaton. The owner's provider-key values join the set through
+// OpenAll on the provider key store, the same way sealed secret values do.
 //
 // A source can return the values it COULD read together with an error: the
 // sealed store answers with every row it decrypted plus a joined error for the
@@ -237,7 +238,7 @@ func (c *Controller) buildOwnerScrubber(owner string) (*scrub.Scrubber, error) {
 	// Sources are appended once, by SetSecretStore during startup, before the
 	// daemon serves a tool call; there is nothing to lock against here.
 	sources := c.secrets.scrubSources
-	if len(sources) == 0 {
+	if len(sources) == 0 && (c.keys == nil || c.keys.store == nil) {
 		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(c.controlContext(), secretScrubBuildTimeout)
@@ -250,6 +251,15 @@ func (c *Controller) buildOwnerScrubber(owner string) (*scrub.Scrubber, error) {
 		got, err := src.ScrubValues(ctx, owner)
 		if err != nil {
 			failures = append(failures, fmt.Errorf("scrub source: %w", err))
+		}
+		for _, v := range got {
+			values = append(values, scrub.Value{Name: v.Name, Field: v.Field, Value: v.Value})
+		}
+	}
+	if c.keys != nil {
+		got, err := c.keys.scrubValues(ctx, owner)
+		if err != nil {
+			failures = append(failures, err)
 		}
 		for _, v := range got {
 			values = append(values, scrub.Value{Name: v.Name, Field: v.Field, Value: v.Value})

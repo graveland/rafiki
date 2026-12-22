@@ -2,7 +2,7 @@ package main
 
 import (
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 
@@ -10,6 +10,8 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/batch"
 	"go.graveland.dev/rafiki/pkg/batchdb"
+	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 )
 
@@ -44,7 +46,7 @@ import (
 //
 // Start is the CALLER's job (go b.Start(ctx) — it blocks), so the daemon owns
 // the goroutine and the lifetime, not this constructor.
-func newBatcher(set *providers.Set, pool *pgxpool.Pool) (*batch.Batcher, bool) {
+func newBatcher(set *providers.Set, pool *pgxpool.Pool, keyStores ...*providerKeys) (*batch.Batcher, bool) {
 	if pool == nil {
 		return nil, false
 	}
@@ -61,22 +63,67 @@ func newBatcher(set *providers.Set, pool *pgxpool.Pool) (*batch.Batcher, bool) {
 			"kind", string(p.Kind))
 		return nil, false
 	}
-	api := batch.NewOpenRouter(p.BaseURL, batchKeyFunc(p), nil)
+	var keys *providerKeys
+	if len(keyStores) > 0 {
+		keys = keyStores[0]
+	}
+	api := batch.NewOpenRouter(p.BaseURL, batchKeyFunc(p, keys), nil)
 	store := batchdb.New(pool)
 	return batch.New(store, api, batch.Options{}), true
 }
 
-// batchKeyFunc resolves a parked openrouter call's key. The central key is the
-// provider's configured API key; any other KeyRef is refused. A central row
-// with no central key fails the call naming the command that adds one.
-func batchKeyFunc(p providers.Provider) batch.KeyFunc {
-	return func(_ context.Context, ref batch.KeyRef) (string, error) {
-		if ref != batch.CentralKey {
-			return "", fmt.Errorf("no API key named %q for openrouter", ref.Name)
-		}
-		if key := p.APIKey(); key != "" {
-			return key, nil
-		}
-		return "", errors.New("no API key for openrouter; add one with: rafiki key add openrouter/<name>")
+// batchKeyFunc resolves a parked openrouter call's key through the daemon's
+// provider-key resolver. The central KeyRef resolves the provider's configured
+// API key; a user KeyRef resolves that owner's named key and never falls back
+// to central. Without a resolver the central key is the provider's API key and
+// user refs are refused.
+func batchKeyFunc(p providers.Provider, keyStores ...*providerKeys) batch.KeyFunc {
+	var keys *providerKeys
+	if len(keyStores) > 0 {
+		keys = keyStores[0]
 	}
+	return func(ctx context.Context, ref batch.KeyRef) (string, error) {
+		if ref == batch.CentralKey {
+			if keys != nil {
+				return keys.Value(ctx, providerkeys.Ref{Provider: p.Name, Name: providerkeys.Central})
+			}
+			if key := p.APIKey(); key != "" {
+				return key, nil
+			}
+			return "", &providerkeys.MissingError{Provider: p.Name}
+		}
+		if ref.Name == providerkeys.Central || !ref.Valid() {
+			return "", &batch.Error{Msg: fmt.Sprintf("invalid key ref: owner %q name %q", ref.Owner, ref.Name)}
+		}
+		if keys == nil {
+			return "", fmt.Errorf("no API key named %q for %s", ref.Name, p.Name)
+		}
+		return keys.Value(ctx, providerkeys.Ref{Owner: ref.Owner, Provider: p.Name, Name: ref.Name})
+	}
+}
+
+// childBatcher is the per-child llm.Batcher: each parked call is billed to the
+// key the child's current selection names, read at park time so a settings
+// change or rotation reaches the next parked call.
+type childBatcher struct {
+	batcher *batch.Batcher
+	keys    *providerKeys
+	childID string
+	owner   string
+}
+
+var _ llm.Batcher = childBatcher{}
+
+func (b childBatcher) Park(ctx context.Context, customID, model string, body json.RawMessage, provider json.RawMessage) (json.RawMessage, error) {
+	providerName := "openrouter"
+	if set := b.keys.providerSet(); set != nil {
+		if p, _, err := set.Split(model); err == nil {
+			providerName = p.Name
+		}
+	}
+	ref, err := b.keys.childKeyRef(b.childID, b.owner, providerName)
+	if err != nil {
+		return nil, err
+	}
+	return b.batcher.ParkFor(ctx, ref, customID, model, body, provider)
 }

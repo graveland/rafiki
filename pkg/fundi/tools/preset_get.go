@@ -43,12 +43,13 @@ func (PresetGetBlueprint) Materialize(opts ToolOpts) (Tool, error) {
 	if opts.Presets == nil {
 		return nil, nil
 	}
-	return &presetGetTool{PresetGetBlueprint: PresetGetBlueprint{}, store: opts.Presets}, nil
+	return &presetGetTool{PresetGetBlueprint: PresetGetBlueprint{}, store: opts.Presets, hideProviderKeys: opts.HideProviderKeys}, nil
 }
 
 type presetGetTool struct {
 	PresetGetBlueprint
-	store PresetStore
+	store            PresetStore
+	hideProviderKeys bool
 }
 
 type presetGetInput struct {
@@ -78,12 +79,16 @@ type presetVersionJSON struct {
 	Spec           presets.Spec `json:"spec"`
 }
 
-func presetVersionJSONOf(r presets.Record) presetVersionJSON {
+func presetVersionJSONOf(r presets.Record, hideProviderKeys bool) presetVersionJSON {
+	spec := presets.SpecOf(r)
+	if hideProviderKeys {
+		spec.ProviderKeys = nil
+	}
 	v := presetVersionJSON{
 		Version:        r.ID,
 		CreatedAt:      r.CreatedAt.UTC().Format(time.RFC3339),
 		WrittenByChild: r.WrittenByChild,
-		Spec:           presets.SpecOf(r),
+		Spec:           spec,
 	}
 	if r.DeletedAt != nil {
 		v.DeletedAt = r.DeletedAt.UTC().Format(time.RFC3339)
@@ -113,7 +118,7 @@ func (t *presetGetTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 		}
 		versions := make([]presetVersionJSON, 0, len(recs))
 		for _, r := range recs {
-			versions = append(versions, presetVersionJSONOf(r))
+			versions = append(versions, presetVersionJSONOf(r, t.hideProviderKeys))
 		}
 		out = versions
 	} else {
@@ -124,7 +129,7 @@ func (t *presetGetTool) Execute(ctx context.Context, input ToolInput) (ToolResul
 			}
 			return ToolResult{}, fmt.Errorf("preset_get: %w", err)
 		}
-		out = presetVersionJSONOf(rec)
+		out = presetVersionJSONOf(rec, t.hideProviderKeys)
 	}
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {

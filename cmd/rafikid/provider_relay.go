@@ -117,9 +117,13 @@ var _ providerSenderCreds = (*providerCreds)(nil)
 // A registry that needs neither (providers.Default(), and every providers.toml
 // until an operator opts in) returns a nil map: no lookup, no error, no
 // behaviour change.
-func providerSenders(set *providers.Set, pool *execpool.Pool, model, owner string, creds providerSenderCreds) (map[string]llm.Sender, error) {
+func providerSenders(set *providers.Set, pool *execpool.Pool, model, owner string, creds providerSenderCreds, keySources ...llm.KeySource) (map[string]llm.Sender, error) {
 	if set == nil {
 		return nil, nil
+	}
+	var keySource llm.KeySource
+	if len(keySources) > 0 {
+		keySource = keySources[0]
 	}
 	reachable, err := reachableProviders(set, model)
 	if err != nil {
@@ -161,7 +165,7 @@ func providerSenders(set *providers.Set, pool *execpool.Pool, model, owner strin
 			}
 			return nil, err
 		}
-		sender, err := llm.SenderFor(p, rt)
+		sender, err := llm.SenderForSource(p, keySource, rt)
 		if err != nil {
 			return nil, fmt.Errorf("provider %q: %w", name, err)
 		}

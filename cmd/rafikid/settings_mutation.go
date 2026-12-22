@@ -16,6 +16,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/server"
 )
 
 // settingsPersistTimeout bounds one targeted settings-column write, matching
@@ -23,12 +24,14 @@ import (
 const settingsPersistTimeout = 5 * time.Second
 
 // SetChildSettings applies an operator's partial update to childID's executor
-// set, secret set, notify policy and context warning level. Operator authority
-// only: the Connect handler's policy row is the gate; this method trusts its
-// caller. Every field is validated before anything is written, so an invalid
-// field stores nothing.
+// set, secret set, notify policy, context warning level and provider key
+// selection. Operator authority only: the Connect handler's policy row is the
+// gate; this method trusts its caller. Every field is validated before
+// anything is written, so an invalid field stores nothing.
 //
-// Scope is the one child; descendants are untouched. The secret chain still
+// Scope is the one child, except that a provider key selection change also
+// updates the parent's live native Task subagent rows, which spend through the
+// parent's session. Other descendants are untouched. The secret chain still
 // narrows them at use time, while an executor set does not propagate. Removing
 // an executor does not stop a job already running there. An exited child's edit
 // takes effect on resume and sends no notice.
@@ -43,10 +46,10 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			Message: "native subagents have no settings of their own; change their parent",
 		}
 	}
-	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil {
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil && change.ProviderKeys == nil {
 		return protocol.SettingsResult{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
-			Message: "set at least one of executors, secrets, notify, context_warning",
+			Message: "set at least one of executors, secrets, notify, context_warning, provider_keys",
 		}
 	}
 
@@ -111,6 +114,20 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	}
 
 	var newExecutors []string
+	var newProviderKeys map[string]string
+	if change.ProviderKeys != nil {
+		if id := server.IdentityFromContext(ctx); id != nil && !id.IsUserCredential() {
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrPermissionDenied,
+				Message: "provider keys can only be changed by the owning user",
+			}
+		}
+		merged, err := c.keys.applySettings(ctx, snap, *change.ProviderKeys)
+		if err != nil {
+			return protocol.SettingsResult{}, err
+		}
+		newProviderKeys = merged
+	}
 	var rows []executors.Executor
 	if change.Executors != nil {
 		var named []string
@@ -195,6 +212,9 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		if change.ContextWarning != nil {
 			s.ContextWarning = warningLevel
 		}
+		if change.ProviderKeys != nil {
+			s.ProviderKeys = copyProviderKeysMap(newProviderKeys)
+		}
 	})
 	if errors.Is(err, childstore.ErrNotFound) {
 		return protocol.SettingsResult{}, notRegisteredErr(childID)
@@ -216,8 +236,13 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.ContextWarning != nil {
 		settings.ContextWarning = &warningLevel
 	}
+	var providerKeysWrite map[string]string
+	if change.ProviderKeys != nil {
+		providerKeysWrite = copyProviderKeysMap(newProviderKeys)
+		settings.ProviderKeys = &providerKeysWrite
+	}
 	var persistErr error
-	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil {
+	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil || settings.ProviderKeys != nil {
 		if c.settingsWriter != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), settingsPersistTimeout)
 			persistErr = c.settingsWriter.SetChildSettings(ctx, childID, settings)
@@ -226,6 +251,9 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 				slog.Error("settings: persist", "childId", childID, "error", persistErr)
 			}
 		}
+	}
+	if change.ProviderKeys != nil {
+		c.propagateProviderKeysToNative(childID, newProviderKeys, &persistErr)
 	}
 
 	if noticeRecipient(snap) {
@@ -270,7 +298,38 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		w := protocol.FormatContextWarning(warningLevel)
 		result.ContextWarning = &w
 	}
+	if change.ProviderKeys != nil {
+		cp := copyProviderKeysMap(newProviderKeys)
+		result.ProviderKeys = &cp
+	}
 	return result, nil
+}
+
+// propagateProviderKeysToNative copies parentID's new provider key selection
+// onto its live native Task subagent rows, because they spend through the
+// parent's session. Other descendants keep their own selection.
+func (c *Controller) propagateProviderKeysToNative(parentID string, keys map[string]string, persistErr *error) {
+	for _, nativeID := range c.nativeChildrenOf(parentID) {
+		if err := c.st.Update(nativeID, func(s *childstore.Session) {
+			s.ProviderKeys = copyProviderKeysMap(keys)
+		}); err != nil {
+			slog.Warn("settings: update native child provider keys", "childId", nativeID, "parentId", parentID, "error", err)
+			continue
+		}
+		if c.settingsWriter == nil {
+			continue
+		}
+		writeKeys := copyProviderKeysMap(keys)
+		ctx, cancel := context.WithTimeout(context.Background(), settingsPersistTimeout)
+		err := c.settingsWriter.SetChildSettings(ctx, nativeID, childstore.SettingsWrite{ProviderKeys: &writeKeys})
+		cancel()
+		if err != nil {
+			slog.Error("settings: persist native child provider keys", "childId", nativeID, "parentId", parentID, "error", err)
+			if persistErr != nil && *persistErr == nil {
+				*persistErr = err
+			}
+		}
+	}
 }
 
 // executorSetChangedNotice tells an agent its executor set was replaced by an

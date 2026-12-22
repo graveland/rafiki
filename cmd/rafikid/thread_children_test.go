@@ -221,3 +221,36 @@ func TestEnsureThreadChildOfALegacyParentResolvesLikeTheParent(t *testing.T) {
 	ck.Eq(pSel, tSel, "selector")
 	ck.False(tAll, "a legacy parent with a selector never becomes all for its subagent")
 }
+
+// TestEnsureThreadChildClonesParentProviderKeys pins that a native Task
+// subagent's row copies its parent's provider-key selection when created,
+// preserving nil versus empty.
+func TestEnsureThreadChildClonesParentProviderKeys(t *testing.T) {
+	cases := []struct {
+		name   string
+		parent map[string]string
+		want   map[string]string
+		empty  bool
+	}{
+		{"nil stays nil", nil, nil, false},
+		{"empty stays empty", map[string]string{}, map[string]string{}, true},
+		{"selection copied", map[string]string{"anthropic": "acme"}, map[string]string{"anthropic": "acme"}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c := newTestController(t)
+			c.st.Insert(&childstore.Session{
+				ChildID: "c_parent", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+				ProviderKeys: tc.parent,
+			})
+			ck.NoError(c.EnsureThreadChild("c_parent", "thread-keys", "conv-keys"), "EnsureThreadChild")
+			snap, ok := c.st.Get(threadChildID("c_parent", "thread-keys"))
+			ck.Require().True(ok, "native child row")
+			ck.EqDeep(tc.want, snap.ProviderKeys, "native child provider keys")
+			if tc.empty {
+				ck.NotNil(snap.ProviderKeys, "an empty parent selection stays non-nil")
+			}
+		})
+	}
+}

@@ -152,6 +152,10 @@ func (c *Controller) EnsureThreadChild(parentChildID, threadID, conversationID s
 		// The subagent folds into the parent's subtree, so it inherits the
 		// parent's derived-index suppression rather than re-deriving it.
 		SkipDerivedIndex: parent.SkipDerivedIndex,
+		// The subagent spends through its parent's session, so its row copies
+		// the parent's provider-key selection at creation, preserving nil
+		// versus empty.
+		ProviderKeys: copyProviderKeysMap(parent.ProviderKeys),
 		// Copied, never left nil: nil is a legacy row, which resolves to every
 		// executor of the owner, so a subagent of a restricted parent would escape.
 		// A legacy parent's nil set is read through its selector, so the selector

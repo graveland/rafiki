@@ -757,3 +757,134 @@ func TestPutPresetPinsRefusesSecret(t *testing.T) {
 	_, err = ctl.presetStore.Get(t.Context(), "u1", "seat")
 	c.ErrorIs(err, presets.ErrNotFound)
 }
+
+// versionedPresetStore keeps every preset version, including deleted ones, so
+// the child carry-forward rule can be exercised through delete and recreate.
+type versionedPresetStore struct {
+	rows   []presets.Record
+	nextID int64
+}
+
+func (s *versionedPresetStore) Put(_ context.Context, ownerUserID string, r presets.Record) (presets.Record, error) {
+	if r.Kind == "" {
+		r.Kind = presets.KindFundi
+	}
+	s.nextID++
+	r.ID = s.nextID
+	r.OwnerUserID = ownerUserID
+	r.CreatedAt = time.Now()
+	s.rows = append(s.rows, r)
+	return r, nil
+}
+
+func (s *versionedPresetStore) Get(_ context.Context, ownerUserID, name string) (presets.Record, error) {
+	for i := len(s.rows) - 1; i >= 0; i-- {
+		r := s.rows[i]
+		if r.OwnerUserID == ownerUserID && r.Name == name && r.DeletedAt == nil {
+			return r, nil
+		}
+	}
+	return presets.Record{}, presets.ErrNotFound
+}
+
+func (s *versionedPresetStore) List(_ context.Context, ownerUserID, prefix string) ([]presets.Record, error) {
+	latest := map[string]presets.Record{}
+	for _, r := range s.rows {
+		if r.OwnerUserID != ownerUserID || r.DeletedAt != nil || !strings.HasPrefix(r.Name, prefix) {
+			continue
+		}
+		latest[r.Name] = r
+	}
+	out := make([]presets.Record, 0, len(latest))
+	for _, r := range latest {
+		out = append(out, r)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func (s *versionedPresetStore) History(_ context.Context, ownerUserID, name string) ([]presets.Record, error) {
+	var out []presets.Record
+	for i := len(s.rows) - 1; i >= 0; i-- {
+		r := s.rows[i]
+		if r.OwnerUserID == ownerUserID && r.Name == name {
+			out = append(out, r)
+		}
+	}
+	if len(out) == 0 {
+		return nil, presets.ErrNotFound
+	}
+	return out, nil
+}
+
+func (s *versionedPresetStore) Delete(_ context.Context, ownerUserID, name string) error {
+	for i := len(s.rows) - 1; i >= 0; i-- {
+		r := &s.rows[i]
+		if r.OwnerUserID == ownerUserID && r.Name == name && r.DeletedAt == nil {
+			now := time.Now()
+			r.DeletedAt = &now
+			return nil
+		}
+	}
+	return presets.ErrNotFound
+}
+
+func TestPutPresetRefusesChildProviderKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := &versionedPresetStore{}
+	c := &Controller{presetStore: store}
+	ctx := context.Background()
+
+	_, err := c.putPreset(ctx, "owner-1", "child-1", presets.Spec{
+		Name: "seat", ProviderKeys: map[string]string{"openrouter": "acme"},
+	})
+	ck.Require().Error(err, "child caller supplying provider_keys must be refused")
+	ck.ErrorIs(err, errPresetInvalid, "refusal wraps errPresetInvalid")
+	ck.StrContains(err.Error(), "provider_keys", "refusal names the field")
+
+	rec, err := c.putPreset(ctx, "owner-1", "", presets.Spec{
+		Name: "seat", ProviderKeys: map[string]string{"openrouter": "acme"},
+	})
+	ck.Require().NoError(err, "operator may set provider_keys")
+	ck.Eq("acme", rec.ProviderKeys["openrouter"], "stored provider key")
+}
+
+func TestPutPresetChildCarriesProviderKeysForward(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := &versionedPresetStore{}
+	c := &Controller{presetStore: store}
+	ctx := context.Background()
+
+	_, err := c.putPreset(ctx, "owner-1", "", presets.Spec{
+		Name: "seat", ProviderKeys: map[string]string{"openrouter": "acme"},
+	})
+	ck.Require().NoError(err, "operator version")
+
+	rec, err := c.putPreset(ctx, "owner-1", "child-1", presets.Spec{Name: "seat"})
+	ck.Require().NoError(err, "child version omitting provider_keys")
+	ck.Eq("acme", rec.ProviderKeys["openrouter"], "child write carries the operator's choice forward")
+
+	cleared, err := c.putPreset(ctx, "owner-1", "", presets.Spec{Name: "seat"})
+	ck.Require().NoError(err, "operator write omitting provider_keys")
+	ck.Nil(cleared.ProviderKeys, "a user caller who omits the field clears it")
+}
+
+func TestPutPresetChildCannotClearProviderKeysByDeleteAndRecreate(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := &versionedPresetStore{}
+	c := &Controller{presetStore: store}
+	ctx := context.Background()
+
+	_, err := c.putPreset(ctx, "owner-1", "", presets.Spec{
+		Name: "seat", ProviderKeys: map[string]string{"openrouter": "acme"},
+	})
+	ck.Require().NoError(err, "operator version")
+	ck.NoError(store.Delete(ctx, "owner-1", "seat"), "delete the preset")
+
+	rec, err := c.putPreset(ctx, "owner-1", "child-1", presets.Spec{Name: "seat"})
+	ck.Require().NoError(err, "child recreates the deleted preset")
+	ck.Eq("acme", rec.ProviderKeys["openrouter"], "the deleted version's provider_keys are carried forward")
+	got, err := store.Get(ctx, "owner-1", "seat")
+	ck.Require().NoError(err, "Get recreated preset")
+	ck.Eq("acme", got.ProviderKeys["openrouter"], "stored recreated preset keeps the operator's choice")
+}

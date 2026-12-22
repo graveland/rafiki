@@ -489,6 +489,10 @@ type ToolOpts struct {
 	// tool argument can ever name a different owner.
 	Presets PresetStore
 
+	// HideProviderKeys omits provider_keys from preset reads for an agent
+	// caller. User credentials on the MCP face still see key names.
+	HideProviderKeys bool
+
 	// Questions, when non-nil, gives this agent the question_create,
 	// question_update, question_withdraw, question_reply, question_list and
 	// question_get tools -- asking the operator a question and reading the

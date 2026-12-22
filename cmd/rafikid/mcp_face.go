@@ -483,10 +483,11 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		conversations = newMCPChildConversationReader(r.Context(), ctrl, id.ChildID)
 	}
 	opts := tools.ToolOpts{
-		Agents:        spawner,
-		OwnerUserID:   owner.UserID,
-		Quota:         quotaReader,
-		Conversations: conversations,
+		Agents:           spawner,
+		OwnerUserID:      owner.UserID,
+		Quota:            quotaReader,
+		Conversations:    conversations,
+		HideProviderKeys: isChild,
 	}
 	// The owner's scrub set for a tool FAILURE's text, resolved per call so a
 	// value written after this server was built is still hidden. It is the same

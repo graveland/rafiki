@@ -13,6 +13,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -162,7 +163,7 @@ func TestSetChildSettingsRequiresAField(t *testing.T) {
 	insertSecretChild(c, "c_kid", "", "c_kid", nil)
 	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{})
 	msg := wantInvalidArgs(t, err)
-	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning", msg, "empty change refusal")
+	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning, provider_keys", msg, "empty change refusal")
 }
 
 func TestSetChildSettingsRefusesDroppingHomeExecutor(t *testing.T) {
@@ -710,4 +711,52 @@ func TestSettingsMutationContextWarningSummaryShowsIt(t *testing.T) {
 	snap.ContextWarning = 0
 	cs = snapshotToSummary(snap, nil, nil)
 	ck.Eq("", cs.ContextWarning, "the adaptive default is empty on the summary")
+}
+
+// TestSetChildSettingsProviderKeysUpdatesNativeChildren pins that a provider
+// key selection change on a parent also updates its live native Task subagent
+// rows, while other descendants stay unchanged.
+func TestSetChildSettingsProviderKeysUpdatesNativeChildren(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+	store.add("owner-a", "anthropic", "personal", "sk-personal-123456", false)
+	ctrl := newTestController(t)
+	ctrl.providers = providerKeyTestSet("http://127.0.0.1:1")
+	ctrl.SetProviderKeys(newProviderKeys(store, func() *providers.Set { return ctrl.providers }))
+	recorder := &recordingSettingsWriter{}
+	ctrl.settingsWriter = recorder
+
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_parent", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		OwnerUserID: "owner-a", ProviderKeys: map[string]string{"anthropic": "acme"},
+		Labels: map[string]string{},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_native", Kind: protocol.KindClaude, Status: protocol.StatusIdle, Native: true,
+		OwnerUserID: "owner-a", ProviderKeys: map[string]string{"anthropic": "acme"},
+		Labels: map[string]string{childstore.LabelParent: "c_parent"},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_desc", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		OwnerUserID: "owner-a", ProviderKeys: map[string]string{"anthropic": "acme"},
+		Labels: map[string]string{childstore.LabelParent: "c_parent"},
+	})
+
+	change := map[string]string{"anthropic": "personal"}
+	res, err := ctrl.SetChildSettings(ctx, "c_parent", protocol.SettingsChange{ProviderKeys: &change})
+	ck.Require().NoError(err, "SetChildSettings")
+	ck.EqDeep(map[string]string{"anthropic": "personal"}, *res.ProviderKeys, "result")
+	ck.Eq("personal", providerKeysOf(t, ctrl, "c_parent")["anthropic"], "parent updated")
+	ck.Eq("personal", providerKeysOf(t, ctrl, "c_native")["anthropic"], "native child updated")
+	ck.Eq("acme", providerKeysOf(t, ctrl, "c_desc")["anthropic"], "descendant unchanged")
+	ck.True(recorder.calls() >= 2, "settings writes for parent and native child = %d", recorder.calls())
+	wroteNative := false
+	for _, w := range recorder.writes {
+		if w.ProviderKeys != nil && (*w.ProviderKeys)["anthropic"] == "personal" {
+			wroteNative = true
+		}
+	}
+	ck.True(wroteNative, "the native child's provider_keys column was persisted")
 }

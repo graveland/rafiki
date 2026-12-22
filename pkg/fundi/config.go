@@ -172,6 +172,12 @@ type Config struct {
 	// can never land on a provider the caller did not address.
 	APIKeyOverride string
 
+	// KeySource resolves each request's API key at request time, passed to
+	// the engine's llm.Client via llm.WithKeySource. A per-spawn APIKeyOverride
+	// still wins for its provider because its sender does not resolve from the
+	// source. nil keeps the client's static environment key behaviour.
+	KeySource llm.KeySource
+
 	// Routing is the DECLARED canonical routing spec (routing.Spec.String(),
 	// e.g. "sort=price,nodata"): the spawn bracket merged with its preset's,
 	// resolved once by the daemon and stamped on this child. The routing policy
@@ -582,6 +588,9 @@ func (c Config) clientOptions() ([]llm.ClientOption, error) {
 	// operator who configures both; the same trade as the catalog above.
 	if c.Batcher != nil {
 		opts = append(opts, llm.WithBatcher(c.Batcher))
+	}
+	if c.KeySource != nil {
+		opts = append(opts, llm.WithKeySource(c.KeySource))
 	}
 	if c.ProviderGuard != nil {
 		opts = append(opts, llm.WithProviderGuard(c.ProviderGuard))

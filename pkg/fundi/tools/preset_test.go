@@ -327,3 +327,35 @@ func mustMaterialize(t *testing.T, bp Materializer, store PresetStore) Tool {
 	c.NotNil(tool, "%T.Materialize declined with a store configured", bp)
 	return tool
 }
+
+func TestPresetGetHidesProviderKeysForChildCaller(t *testing.T) {
+	rec := presets.Record{
+		ID: 3, Name: "default:seat", Kind: presets.KindFundi,
+		ProviderKeys: map[string]string{"openrouter": "client-acme"},
+	}
+	for _, tc := range []struct {
+		name           string
+		hide           bool
+		wantProviderKy bool
+	}{
+		{"child caller hides names", true, false},
+		{"user credential sees names", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			store := &fakePresetStore{getRec: rec}
+			tool, err := PresetGetBlueprint{}.Materialize(ToolOpts{Presets: store, HideProviderKeys: tc.hide})
+			ck.Require().NoError(err, "Materialize")
+			res, err := tool.Execute(context.Background(), ToolInput(`{"name":"default:seat"}`))
+			ck.Require().NoError(err, "Execute")
+			text := res.Text
+			if tc.wantProviderKy {
+				ck.StrContains(text, "provider_keys", "the operator's preset read keeps the field")
+				ck.StrContains(text, "client-acme", "the operator's preset read keeps the key name")
+			} else {
+				ck.NotStrContains(text, "provider_keys", "a child's preset read omits the field")
+				ck.NotStrContains(text, "client-acme", "a child's preset read omits the key name")
+			}
+		})
+	}
+}

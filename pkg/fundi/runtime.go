@@ -180,6 +180,9 @@ type RuntimeOptions struct {
 	FakeTurns      string
 	Providers      *providers.Set
 	APIKeyOverride string
+	// KeySource resolves each request's API key at request time. nil keeps
+	// the client's static environment key behaviour.
+	KeySource llm.KeySource
 	// Routing is the child's DECLARED canonical routing spec
 	// (routing.Spec.String()) — the spawn bracket merged with its preset's,
 	// plus every steer, resolved once by the daemon. The routing policy is NOT
@@ -965,6 +968,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		PyModules:          opts.PyModules,
 		PyModulesInventory: opts.PyModulesInventory,
 		Presets:            opts.Presets,
+		HideProviderKeys:   true,
 		Questions:          opts.Questions,
 		Recall:             opts.Recall,
 		Watches:            opts.Watches,
@@ -1090,6 +1094,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		FakeTurns:              opts.FakeTurns,
 		Providers:              opts.Providers,
 		APIKeyOverride:         opts.APIKeyOverride,
+		KeySource:              opts.KeySource,
 		Routing:                opts.Routing,
 		ForkFromNodeID:         opts.ForkFromNodeID,
 		RoutingSource:          opts.RoutingSource,

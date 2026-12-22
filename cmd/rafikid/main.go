@@ -46,6 +46,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providercreds"
 	"go.graveland.dev/rafiki/pkg/providercredsdb"
+	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/pymodules"
 	"go.graveland.dev/rafiki/pkg/pymodulesdb"
@@ -631,15 +632,21 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// environment once it is in memory, so nothing this daemon execs can read
 	// it.
 	//
-	// ONE box, TWO sealed stores (provider credentials and MCP OAuth). They are
-	// built from the same box because the key is read once and then unset: a
-	// second secretbox.FromEnv after this point would find nothing, and a
-	// second read of the environment would be a second chance to leak it.
+	// ONE box, THREE sealed stores (provider credentials, MCP OAuth and
+	// per-user provider API keys). They are built from the same box because the
+	// key is read once and then unset: a second secretbox.FromEnv after this
+	// point would find nothing, and a second read of the environment would be a
+	// second chance to leak it.
 	credBox, credsWhy := newCredentialBox(pool)
 	var credStore providercreds.Store
 	if credBox != nil {
 		credStore = providercredsdb.New(pool, credBox)
 	}
+	var providerKeyStore providerKeyStore
+	if pool != nil {
+		providerKeyStore = providerkeysdb.New(pool, credBox)
+	}
+	pk := newProviderKeys(providerKeyStore, func() *providers.Set { return prov })
 	// Secret definitions share the same box and, unlike the provider store,
 	// tolerate a nil one: definition CRUD works without RAFIKI_SECRETS_KEY and
 	// a value write then answers Unavailable naming the variable. A nil pool
@@ -714,7 +721,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// calls fail with pkg/llm's "no batcher configured" error. Start BLOCKS
 	// and is begun after ctrl exists (below), on the daemon's base context,
 	// so shutdown cancels it alongside the sweeper and the recall indexer.
-	batcher, batcherOK := newBatcher(prov, pool)
+	batcher, batcherOK := newBatcher(prov, pool, pk)
 
 	// The routing-policy store and the in-memory view the request paths
 	// consult. Built once, here: the Connect adapter (newConnectRoutes) writes
@@ -817,6 +824,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// source; it is attached before any child can spawn, so the spawn-time typo
 	// check and a later call resolve see the same store.
 	ctrl.SetSecretStore(secretStore)
+	// Provider-key resolution and selection: attached before any child spawns
+	// or recovers, with its store shared with the batch transport above.
+	ctrl.SetProviderKeys(pk)
 	// The Vault secret source: off unless RAFIKI_VAULT_ADDR is set, and never a
 	// boot dependency. A missing or locally invalid configuration logs one error
 	// and leaves the source disabled while the daemon serves; construction makes

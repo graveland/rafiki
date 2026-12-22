@@ -362,13 +362,31 @@ func knownToolNames() map[string]bool {
 // putPreset validates and stores spec for ownerUserID, stamping childID as
 // written_by_child ("" for the operator). Validation failures wrap
 // errPresetInvalid so a surface can tell them from store failures.
+//
+// A child caller may not set provider_keys: the field is refused when present.
+// When omitted, the new version carries the value forward from the latest
+// version of that name, deleted versions included, so a delete and recreate
+// cannot clear an operator's key choice. A user caller who omits it clears the
+// field as with any other preset field.
 func (c *Controller) putPreset(ctx context.Context, ownerUserID, childID string, spec presets.Spec) (presets.Record, error) {
 	if c.presetStore == nil {
 		return presets.Record{}, errors.New("presets unavailable: this daemon has no database")
 	}
+	if childID != "" && spec.ProviderKeys != nil {
+		return presets.Record{}, fmt.Errorf("%w: provider_keys is operator-set and cannot be written by an agent", errPresetInvalid)
+	}
 	rec := spec.Record()
 	if err := presets.Validate(rec); err != nil {
 		return presets.Record{}, fmt.Errorf("%w: %w", errPresetInvalid, err)
+	}
+	if childID != "" && rec.ProviderKeys == nil {
+		hist, err := c.presetStore.History(ctx, ownerUserID, rec.Name)
+		switch {
+		case err == nil && len(hist) > 0:
+			rec.ProviderKeys = copyProviderKeysMap(hist[0].ProviderKeys)
+		case err != nil && !errors.Is(err, presets.ErrNotFound):
+			return presets.Record{}, fmt.Errorf("carry forward provider_keys: %w", err)
+		}
 	}
 	if rec.Tools != nil {
 		known := knownToolNames()

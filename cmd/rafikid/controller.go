@@ -675,6 +675,11 @@ type Controller struct {
 	// ChatGPT-kind provider as having no usable credential and says why.
 	providerCreds *providerCreds
 
+	// keys is the daemon's provider-key selection and value resolver. Nil on a
+	// hand-built Controller, which keeps the legacy nil selection (central for
+	// every provider). Attached once at startup via SetProviderKeys.
+	keys *providerKeys
+
 	// mcpOAuth is the daemon's MCP OAuth broker: the interactive login engine
 	// the Control verbs reach, and the owner-bound passive factory every fundi
 	// child binds its direct-URL MCP servers through (RuntimeOptions.MCPHTTP).
@@ -2619,6 +2624,17 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
+	// The child's provider-key selection resolves ONCE here, after the preset is
+	// applied, beside the secret set and before anything is minted or written.
+	// A child copies its parent's selection; a no-parent fork/adoption/carry
+	// inherits its source's; otherwise explicit, preset, default and central
+	// apply in that order. A keyless, ChatGPT-login or passthrough child needs
+	// no key, and a missing fallback key never refuses a spawn.
+	providerKeySel, err := c.selectProviderKeys(ctx, owner.UserID, req, presetRec)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+
 	if req.AdoptChildrenFrom != "" {
 		c.lineageBirth.Lock()
 		defer c.lineageBirth.Unlock()
@@ -3148,6 +3164,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		ExecutorSelector:   req.ExecutorSelector,
 		ExecutorSet:        req.Executors,
 		SecretSet:          secretSet,
+		ProviderKeys:       map[string]string(providerKeySel),
 		SkipDerivedIndex:   req.SkipDerivedIndex,
 		NotifyPolicy:       notifyPolicy,
 		WorkspaceMode:      req.WorkspaceMode,
@@ -3572,6 +3589,7 @@ func (c *Controller) activateLiveChild(
 		// Read back verbatim: nil stays a legacy row, empty stays "addresses nothing".
 		ExecutorSet:      snap.ExecutorSet,
 		SecretSet:        snap.SecretSet,
+		ProviderKeys:     copyProviderKeysMap(snap.ProviderKeys),
 		SkipDerivedIndex: snap.SkipDerivedIndex,
 		NotifyPolicy:     snap.NotifyPolicy,
 		ContextWarning:   snap.ContextWarning,
@@ -3718,6 +3736,9 @@ func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol
 		// pointer form keeps the tri-state, so a legacy nil row stays "the field
 		// was absent" rather than becoming an explicit empty set.
 		Secrets: secretSetPtr(snap.SecretSet),
+		// The stored provider-key selection, carried verbatim across resume and
+		// respawn: neither re-resolves it. nil versus empty stays distinct.
+		ProviderKeys: copyProviderKeysMap(snap.ProviderKeys),
 		// The child's persisted home executor, carried into the request so home
 		// resolution REPRODUCES it exactly rather than re-running the rules and
 		// landing the child on a different machine than the one its cwd and
@@ -8188,6 +8209,11 @@ func (c *Controller) UserRm(ctx context.Context, username string) error {
 	// keeps billing the account. Deleting them is best effort — it logs a WARN
 	// and does not fail the removal, which has already happened.
 	c.providerCreds.DeleteOwnerCredentials(ctx, userID)
+	if c.keys != nil {
+		if err := c.keys.DeleteOwner(ctx, userID); err != nil {
+			slog.Warn("user removed: delete provider keys failed", "username", username, "error", err)
+		}
+	}
 	// The MCP grants go the same way, with the order the design fixes: local
 	// invalidation FIRST (cancel this daemon's pending logins, then advance
 	// every grant/binding/endpoint fence), and only a bounded best-effort

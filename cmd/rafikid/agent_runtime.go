@@ -30,6 +30,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inproc"
+	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/pins"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -726,11 +727,20 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	if c.providerCreds != nil {
 		senderCreds = c.providerCreds
 	}
-	senders, err := providerSenders(ro.Providers, c.execPoolConn, ro.Model, credentialOwner, senderCreds)
+	// The child's key source is its own current selection, read on every
+	// request, bound to the STORED owner id (credentialOwner) rather than the
+	// attribution owner. A controller with no provider-key resolver keeps the
+	// legacy nil source.
+	var keySource llm.KeySource
+	if c.keys != nil {
+		keySource = c.keys.SourceForChild(childID, credentialOwner)
+	}
+	senders, err := providerSenders(ro.Providers, c.execPoolConn, ro.Model, credentialOwner, senderCreds, keySource)
 	if err != nil {
 		return fundi.RuntimeOptions{}, fmt.Errorf("agent runtime options: %w", err)
 	}
 	ro.ProviderSenders = senders
+	ro.KeySource = keySource
 
 	// via_executor MCP servers resolve ONCE here, at spawn, with the chosen
 	// executor id closed into the dialer: a config error refuses the spawn
@@ -797,7 +807,11 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// one; the explicit nil check keeps the guard true even if a test or a
 	// future caller sets the field directly.
 	if c.batcher != nil {
-		ro.Batcher = c.batcher
+		if c.keys != nil {
+			ro.Batcher = childBatcher{batcher: c.batcher, keys: c.keys, childID: childID, owner: credentialOwner}
+		} else {
+			ro.Batcher = c.batcher
+		}
 	}
 
 	// The single lease-acquisition site. Every agent path — spawn, resume,
