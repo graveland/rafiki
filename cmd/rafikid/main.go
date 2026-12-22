@@ -938,6 +938,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		Metrics:      metrics,
 		SpanParent:   obs,
 		ConnectTrace: tel,
+		ProviderKeys: pk,
 	})
 	if err != nil {
 		// Not fatal: agent children reach the library in-process and are
@@ -1120,6 +1121,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			// Per-child MCP secrets minted at spawn resolve here; the proxy
 			// face's MCP agent-control surface authenticates on them.
 			face.TokenAuth.SetChildTokenLookup(ctrl.ChildForMCPToken)
+			// The same secret proves which child is calling the proxy, for
+			// provider key selection only (X-Rafiki-Child-Token).
+			face.TokenAuth.SetChildTokenProofLookup(ctrl.ChildTokenProof)
 		}
 		if face.Control != nil {
 			// The OIDC login engine — wired BEFORE SetUserAdmin below, which
@@ -1215,6 +1219,12 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			face.Control.SetUserAdmin(connectUserAdmin{c: ctrl, loginConfigured: face.Control.LoginConfigured})
 			face.Control.SetRawChildIO(connectRawChildIO{c: ctrl})
 			face.Control.SetExecutorSessions(connectExecutorSessions{c: ctrl})
+			// Per-user provider API keys: the adapter maps the caller's own
+			// durable user id from the connection identity and refuses a
+			// delete of a key a live child of that owner still selects.
+			face.Control.SetProviderKeyManager(newProviderKeysManager(pk, func() []childstore.Snapshot {
+				return ctrl.st.List()
+			}))
 			if skillStore != nil {
 				// Push-on-write: a skill edit reaches every eligible executor on
 				// the write itself, not on a reconnect or a timer.

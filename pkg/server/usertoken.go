@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/proxyenv"
 	"go.graveland.dev/rafiki/pkg/users"
 )
 
@@ -25,6 +26,12 @@ type ChildOwnerLookup func(childID string) (userID string, ok bool)
 // ChildTokenLookup resolves a per-child secret to the child that holds it and
 // that child's owner. ok is false for an unknown or expired secret.
 type ChildTokenLookup func(token string) (childID, ownerUserID string, ok bool)
+
+// ChildTokenProofLookup is the outage-aware form of ChildTokenLookup used for
+// the proxy's X-Rafiki-Child-Token proof. A non-nil err means the lookup could
+// not be performed, never that the token is bad. An ownerless child resolves
+// with an empty ownerUserID: it may select the central key only.
+type ChildTokenProofLookup func(token string) (childID, ownerUserID string, ok bool, err error)
 
 // DefaultAuthCacheTTL bounds how long a verified token is trusted without
 // re-checking the store. Daemon-side revocation (Connect's RevokeToken,
@@ -59,6 +66,7 @@ type UserTokenAuth struct {
 
 	childOwnerLookup ChildOwnerLookup
 	childTokenLookup ChildTokenLookup
+	childProofLookup ChildTokenProofLookup
 }
 
 type cachedIdentity struct {
@@ -99,6 +107,14 @@ func (a *UserTokenAuth) SetChildOwnerLookup(lookup ChildOwnerLookup) {
 // concurrently with requests in flight, same as SetChildOwnerLookup.
 func (a *UserTokenAuth) SetChildTokenLookup(lookup ChildTokenLookup) {
 	a.childTokenLookup = lookup
+}
+
+// SetChildTokenProofLookup wires the outage-aware lookup for the proxy's
+// X-Rafiki-Child-Token proof. Unset (the zero value), the header resolves
+// through SetChildTokenLookup with no outage path. Call once before serving
+// traffic, same as SetChildTokenLookup.
+func (a *UserTokenAuth) SetChildTokenProofLookup(lookup ChildTokenProofLookup) {
+	a.childProofLookup = lookup
 }
 
 // ErrAuthUnavailable distinguishes "I could not check" from "invalid". It is
@@ -144,6 +160,22 @@ func (a *UserTokenAuth) Middleware(next http.Handler) http.Handler {
 		// private to capture; it confers no Control/MCP child authority.
 		if id.Via != ProvenanceChildToken && a.isBootChildToken(token) {
 			ctx = context.WithValue(ctx, captureBootSessionKey{}, r.Header.Get("X-Rafiki-Session"))
+		}
+		if proof := r.Header.Get(proxyenv.ChildTokenHeader); proof != "" {
+			childID, owner, ok, err := a.resolveChildProof(proof)
+			if errors.Is(err, ErrAuthUnavailable) {
+				http.Error(w, "child token lookup unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if err != nil || !ok || childID == "" {
+				http.Error(w, "unknown child token", http.StatusUnauthorized)
+				return
+			}
+			if session := r.Header.Get("X-Rafiki-Session"); session != "" && session != childID {
+				http.Error(w, "child token does not match the requested session", http.StatusForbidden)
+				return
+			}
+			ctx = withVerifiedChild(ctx, VerifiedChild{ChildID: childID, OwnerUserID: owner})
 		}
 		if passthrough {
 			// X-Rafiki-Token means "Authorization is mine, bill it
@@ -251,6 +283,33 @@ func (a *UserTokenAuth) ForgetUser(userID string) {
 
 func (a *UserTokenAuth) isBootChildToken(token string) bool {
 	return a.childToken != "" && subtle.ConstantTimeCompare([]byte(token), []byte(a.childToken)) == 1
+}
+
+// resolveChildProof resolves the X-Rafiki-Child-Token header through the
+// outage-aware lookup when wired, otherwise through the ordinary child-token
+// lookup. An ownerless child keeps its empty owner; only a missing or expired
+// secret is not ok.
+func (a *UserTokenAuth) resolveChildProof(token string) (childID, ownerUserID string, ok bool, err error) {
+	if a.childProofLookup != nil {
+		childID, ownerUserID, ok, err = a.childProofLookup(token)
+		if errors.Is(err, ErrAuthUnavailable) {
+			return "", "", false, err
+		}
+		if err != nil {
+			return "", "", false, ErrAuthUnavailable
+		}
+		if !ok || childID == "" {
+			return "", "", false, nil
+		}
+		return childID, ownerUserID, true, nil
+	}
+	if a.childTokenLookup != nil {
+		cid, uid, found := a.childTokenLookup(token)
+		if found && cid != "" {
+			return cid, uid, true, nil
+		}
+	}
+	return "", "", false, nil
 }
 
 // resolve returns the identity for token; the per-child and per-boot child

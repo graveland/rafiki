@@ -227,6 +227,10 @@ type faceOptions struct {
 
 	// CaptureReady is optional startup admission, installed before serving.
 	CaptureReady func() bool
+
+	// ProviderKeys is the daemon's per-user provider key resolver, shared with
+	// the Controller. Nil leaves the proxy on the fixed central keys.
+	ProviderKeys *providerKeys
 }
 
 func captureStartupGate(ready func() bool, next http.Handler) http.Handler {
@@ -289,7 +293,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	} else if anthropic.Keyless() && messagesUpstreamURL(set) == "https://api.anthropic.com" {
 		logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
 	}
-	openrouterURL, openrouterKey := faceOpenRouter(set)
+	openrouterURL, openrouterKey, openrouterConfigured := faceOpenRouter(set)
 
 	// The daemon's one conversation store, in scope here because this function
 	// also mounts the Connect plane below. Nil (tests) leaves every store and
@@ -322,8 +326,11 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	if convs != nil {
 		llmOpts = append(llmOpts, llm.WithConvStore(convs))
 	}
-	if openrouterKey != "" {
+	if openrouterConfigured {
 		llmOpts = append(llmOpts, llm.WithBreaker(15*time.Minute))
+	}
+	if opts.ProviderKeys != nil {
+		llmOpts = append(llmOpts, llm.WithKeySource(opts.ProviderKeys.SourceFromContext()))
 	}
 	if opts.Tracer != nil {
 		llmOpts = append(llmOpts, llm.WithTracerProvider(opts.Tracer))
@@ -356,8 +363,14 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// "gpt-6.1-sol", or provider-qualified, "oa/gpt-6.1-sol") logs no cost at all
 	// for a turn that spent real money.
 	messages.SetProviders(set)
-	if openrouterKey != "" {
+	messages.SetBreakers(client.Breakers())
+	if openrouterConfigured {
 		messages.SetFallback(openrouterKey, openrouterURL, client.Breaker("anthropic"))
+	}
+	var keyResolver server.ProviderKeyResolver
+	if opts.ProviderKeys != nil {
+		keyResolver = newProviderKeysProxy(opts.ProviderKeys, pool, logger)
+		messages.SetProviderKeyResolver(keyResolver)
 	}
 	if opts.RawTrace != nil {
 		messages.SetRawTrace(opts.RawTrace, opts.RawTraceAll)
@@ -378,26 +391,28 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 		if metrics == nil {
 			metrics = server.NewMetrics(opts.Registry)
 		}
-		metrics.WatchBreaker("anthropic", client.Breaker("anthropic"))
+		metrics.WatchBreakerSet("anthropic", client.Breakers())
 		metrics.WatchProviderGuard(guard)
 		messages.SetMetrics(metrics)
 		messages.SetTracing(opts.Tracer, spanParentResolver(opts.SpanParent))
 	}
 
-	var chat *server.ChatCompletionsProxy
-	if openrouterKey != "" {
-		routes := make([]server.OpenAIRoute, 0, len(opts.Config.OpenAIRoutes))
-		for _, r := range opts.Config.OpenAIRoutes {
-			routes = append(routes, server.OpenAIRoute{Prefix: r.Prefix, Upstream: r.Upstream})
-		}
-		chat = server.NewChatCompletionsProxy(captureStore, auth,
-			[]server.OpenAIUpstream{{Name: "openrouter", BaseURL: openrouterURL + "/v1", APIKey: openrouterKey}},
-			routes, "openrouter", logger)
-		if metrics != nil {
-			chat.SetMetrics(metrics)
-		}
-		chat.SetTracing(opts.Tracer, spanParentResolver(opts.SpanParent))
+	routes := make([]server.OpenAIRoute, 0, len(opts.Config.OpenAIRoutes))
+	for _, r := range opts.Config.OpenAIRoutes {
+		routes = append(routes, server.OpenAIRoute{Prefix: r.Prefix, Upstream: r.Upstream})
 	}
+	upstreams := make([]server.OpenAIUpstream, 0, 1)
+	if openrouterConfigured {
+		upstreams = append(upstreams, server.OpenAIUpstream{Name: "openrouter", BaseURL: openrouterURL + "/v1", APIKey: openrouterKey})
+	}
+	chat := server.NewChatCompletionsProxy(captureStore, auth, upstreams, routes, "openrouter", logger)
+	if keyResolver != nil {
+		chat.SetProviderKeyResolver(keyResolver)
+	}
+	if metrics != nil {
+		chat.SetMetrics(metrics)
+	}
+	chat.SetTracing(opts.Tracer, spanParentResolver(opts.SpanParent))
 
 	token, err := randomToken()
 	if err != nil {
@@ -633,21 +648,19 @@ func messagesUpstreamURL(set *providers.Set) string {
 	return strings.TrimRight(p.BaseURL, "/")
 }
 
-// faceOpenRouter resolves the named OpenRouter HTTP upstream. Both the
-// endpoint and the credential must belong to that registry entry.
-func faceOpenRouter(set *providers.Set) (baseURL, key string) {
+// faceOpenRouter resolves the named OpenRouter HTTP upstream. configured is
+// false when the registry has no openrouter provider of that kind; key may be
+// empty when only user keys exist, and the endpoint is still usable then.
+func faceOpenRouter(set *providers.Set) (baseURL, key string, configured bool) {
 	p, ok := providersOrDefault(set).Get("openrouter")
 	if !ok || p.Kind != providers.KindAnthropicOpenRouter {
-		return "", ""
+		return "", "", false
 	}
 	key = p.APIKey()
-	if key == "" {
-		return "", ""
-	}
 	if p.BaseURL == "" {
-		return "https://openrouter.ai/api", key
+		return "https://openrouter.ai/api", key, true
 	}
-	return strings.TrimRight(p.BaseURL, "/"), key
+	return strings.TrimRight(p.BaseURL, "/"), key, true
 }
 
 // providersOrDefault returns set when non-nil, otherwise providers.Default().

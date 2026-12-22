@@ -58,6 +58,10 @@ type ChatCompletionsProxy struct {
 	// SetTracing). Both are inert until wiring calls SetTracing.
 	tracer     trace.Tracer
 	spanParent SpanParentResolver
+
+	// keyResolver resolves the upstream's provider key per request when set;
+	// nil keeps each upstream's fixed APIKey.
+	keyResolver ProviderKeyResolver
 }
 
 func NewChatCompletionsProxy(cs *capture.CaptureStore, auth Authenticator, upstreams []OpenAIUpstream, routes []OpenAIRoute, defaultUpstream string, logger *slog.Logger) *ChatCompletionsProxy {
@@ -81,6 +85,12 @@ func NewChatCompletionsProxy(cs *capture.CaptureStore, auth Authenticator, upstr
 
 // SetMetrics attaches Prometheus instrumentation (optional).
 func (p *ChatCompletionsProxy) SetMetrics(m *Metrics) { p.metrics = m }
+
+// SetProviderKeyResolver attaches the daemon's per-request provider key
+// resolver (optional; nil keeps each upstream's fixed APIKey).
+func (p *ChatCompletionsProxy) SetProviderKeyResolver(r ProviderKeyResolver) {
+	p.keyResolver = r
+}
 
 // SetTracing attaches tracing (optional). A nil tp leaves the noop tracer in
 // place; a nil resolver leaves chat spans as roots unless the request already
@@ -123,7 +133,36 @@ func (p *ChatCompletionsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	span.SetAttributes(attribute.String("gen_ai.provider.name", up.Name))
 
+	upstreamKey := up.APIKey
+	keyID := "central"
+	var caller KeyCaller
+	if p.keyResolver != nil {
+		var kerr error
+		caller, kerr = keyCallerForRequest(r)
+		if kerr != nil {
+			recordSpanError(r.Context(), kerr.Error())
+			http.Error(w, kerr.Error(), http.StatusBadRequest)
+			return
+		}
+		value, id, rerr := p.keyResolver.ProxyKey(r.Context(), caller, up.Name)
+		if rerr != nil {
+			recordSpanError(r.Context(), rerr.Error())
+			status, msg := providerKeyFailure(rerr)
+			http.Error(w, msg, status)
+			return
+		}
+		upstreamKey = value
+		if id != "" {
+			keyID = id
+		}
+	}
+	r, _ = withUsedKeyHolder(r)
+	usedKeyFrom(r).set(up.Name, keyID)
+
 	cr := p.beginCapture(r, reqBody, model)
+	if p.keyResolver != nil && caller.ChildID == "" && cr.convID != "" {
+		p.keyResolver.NoteConversation(r.Context(), cr.convID, up.Name, keyID)
+	}
 
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost,
 		strings.TrimSuffix(up.BaseURL, "/")+"/chat/completions", bytes.NewReader(reqBody))
@@ -134,7 +173,9 @@ func (p *ChatCompletionsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	upReq.Header.Set("Content-Type", "application/json")
-	upReq.Header.Set("Authorization", "Bearer "+up.APIKey)
+	if p.keyResolver == nil || upstreamKey != "" {
+		upReq.Header.Set("Authorization", "Bearer "+upstreamKey)
+	}
 	sid := r.Header.Get("x-session-id")
 	if sid == "" {
 		sid = cr.convID // fall back to rafiki's own conversation id so pinning is always present
@@ -202,10 +243,16 @@ func (p *ChatCompletionsProxy) streamAndCapture(w http.ResponseWriter, r *http.R
 	elapsed := time.Since(start)
 	switch {
 	case resp.StatusCode >= 400:
+		reason := "upstream status " + strconv.Itoa(resp.StatusCode)
+		if u := usedKeyFrom(r); u != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden || routing.CreditExhausted(resp.StatusCode, acc.Bytes())) {
+			if provider, name, ok := userKeyLabel(u.id); ok {
+				reason += fmt.Sprintf("; provider key %q for %s failed", name, provider)
+			}
+		}
 		p.logger.WarnContext(r.Context(), "llm turn failed", "conversation", cr.convID, "upstream", upstream, "model", model, "protocol", "openai", "status", resp.StatusCode, "latency", latency(elapsed))
-		recordSpanError(r.Context(), "upstream status "+strconv.Itoa(resp.StatusCode))
+		recordSpanError(r.Context(), reason)
 		p.metrics.ObserveTurnError(r.Context(), upstream, "openai", errclass.FromHTTP(resp.StatusCode, acc.Bytes()), elapsed)
-		p.failTurn(r, cr, "upstream status "+strconv.Itoa(resp.StatusCode))
+		p.failTurn(r, cr, reason)
 		return
 	case streamErr != nil:
 		p.logger.WarnContext(r.Context(), "llm turn truncated", "conversation", cr.convID, "upstream", upstream, "model", model, "protocol", "openai", "error", streamErr)

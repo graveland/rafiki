@@ -3,13 +3,18 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/spf13/cobra"
 
@@ -483,4 +488,99 @@ func TestRunClaude_NoTokenIsError(t *testing.T) {
 	err := runClaude(cmd, nil)
 	c.Require().Error(err, "expected error with no token resolvable from any source, got nil")
 	c.StrContains(err.Error(), "rafiki user create", "error = %v, want it to name `rafiki user create`", err)
+}
+
+// The profile's keys become the X-Rafiki-Provider-Key header, sorted by
+// provider so the same selection always sends the same value.
+func TestClaudeProviderKeyHeader(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	header, err := claudeProviderKeyHeader(map[string]string{"openrouter": "acme", "anthropic": "personal"})
+	c.NoError(err, "valid selection")
+	c.Eq("anthropic/personal,openrouter/acme", header, "header value")
+
+	header, err = claudeProviderKeyHeader(nil)
+	c.NoError(err, "no keys")
+	c.Eq("", header, "empty header")
+
+	_, err = claudeProviderKeyHeader(map[string]string{"openrouter": "ACME"})
+	c.Error(err, "an invalid key name is refused before launch")
+}
+
+// `rafiki claude` tells the proxy which profile keys to spend, with the same
+// header name the profile table holds.
+func TestRunClaudeSendsProfileProviderKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+	c.NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"work": {Name: "work", URL: "https://rafiki.example.net", Proxy: srv.URL, Keys: map[string]string{"openrouter": "acme", "anthropic": "personal"}},
+	}}), "save profiles")
+	c.NoError(profile.SavePointer("work"), "save pointer")
+
+	var captured claudeInvocation
+	origExec := execClaude
+	execClaude = func(inv claudeInvocation) error {
+		captured = inv
+		return nil
+	}
+	t.Cleanup(func() { execClaude = origExec })
+
+	cmd := newClaudeCmd()
+	for flag, val := range map[string]string{"token": "tok", "model": "claude-opus-5", "session": "sess-keys"} {
+		c.NoError(cmd.Flags().Set(flag, val), "set --%s", flag)
+	}
+	c.NoError(runClaude(cmd, nil), "runClaude")
+	c.StrContains(strings.Join(captured.Env, "\n"), "X-Rafiki-Provider-Key: anthropic/personal,openrouter/acme", "provider key header")
+}
+
+// A daraja-hosted claude child carries the per-child proof header the daemon
+// sends, built from the MCP secret the launch passed over the authenticated
+// RPC.
+func TestDarajaClaudeChildTokenHeader(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_DARAJA_TICKET", "test-ticket")
+	t.Setenv("RAFIKI_MCP_TOKEN", "child-secret-123")
+	dir, err := os.MkdirTemp("/tmp", "rafiki-daraja-")
+	ck.NoError(err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	fifo := filepath.Join(dir, "probe")
+	ck.NoError(unix.Mkfifo(fifo, 0600))
+	t.Setenv("DARAJA_TEST_PROBE", fifo)
+	fd, err := unix.Open(fifo, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	ck.NoError(err)
+	probe := os.NewFile(uintptr(fd), fifo)
+	t.Cleanup(func() { _ = probe.Close() })
+	binary := filepath.Join(dir, "claude")
+	ck.NoError(os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%s\n' "${ANTHROPIC_CUSTOM_HEADERS-unset}" > "$DARAJA_TEST_PROBE"
+read -r line
+`), 0700))
+	socket := filepath.Join(dir, "daemon.sock")
+	ln, err := net.Listen("unix", socket)
+	ck.NoError(err)
+	values := make(chan string, 1)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		value, _ := bufio.NewReader(probe).ReadString('\n')
+		values <- value
+		w.WriteHeader(http.StatusUnauthorized)
+	})}
+	t.Cleanup(func() { _ = srv.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	ck.NoError(probe.SetReadDeadline(time.Now().Add(5 * time.Second)))
+
+	cmd := newDarajaServeCmd()
+	cmd.SetArgs([]string{"--connect-socket", socket, "--child-id", "c_env", "--binary", binary, "--proxy-url", "http://example.test"})
+	ck.NoError(cmd.Execute())
+	select {
+	case got := <-values:
+		ck.StrContains(got, "X-Rafiki-Child-Token: child-secret-123", "child token header in the daraja child's env")
+	case <-time.After(5 * time.Second):
+		t.Fatal("daraja child never reached the probe handler")
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -22,6 +23,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/promptfile"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 )
 
@@ -253,6 +255,20 @@ func runClaude(cmd *cobra.Command, args []string) error {
 	if model != "" {
 		autoCompact = claudeAutoCompactWindow(context.Background(), cmd, model)
 	}
+	providerKeysHeader, err := claudeProviderKeyHeader(p.Keys)
+	if err != nil {
+		return err
+	}
+	claudeHeaders := map[string]string{
+		// Correlates every turn of this session onto ONE captured
+		// conversation; without it the proxy falls back to one
+		// conversation per request.
+		"X-Rafiki-Session": sessionID,
+		"X-Rafiki-Source":  "rafiki-claude",
+	}
+	if providerKeysHeader != "" {
+		claudeHeaders[proxyenv.ProviderKeyHeader] = providerKeysHeader
+	}
 
 	env, vals := proxyenv.ClaudeEnv(os.Environ(), proxyenv.ClaudeOptions{
 		URL:               url,
@@ -260,13 +276,7 @@ func runClaude(cmd *cobra.Command, args []string) error {
 		Model:             model,
 		AutoCompactWindow: autoCompact,
 		PassthroughAuth:   passthrough,
-		Headers: map[string]string{
-			// Correlates every turn of this session onto ONE captured
-			// conversation; without it the proxy falls back to one
-			// conversation per request.
-			"X-Rafiki-Session": sessionID,
-			"X-Rafiki-Source":  "rafiki-claude",
-		},
+		Headers:           claudeHeaders,
 	})
 	// ModeInteractive is what keeps this path free of -p, stream-json,
 	// --dangerously-skip-permissions and --disallowedTools: a human owns this
@@ -314,6 +324,31 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// claudeProviderKeyHeader renders a profile's provider key selection as the
+// X-Rafiki-Provider-Key header value: "provider/name,provider/name" sorted by
+// provider so the same selection always sends the same header. Each entry is
+// validated as a provider key reference; a malformed profile selection is an
+// error rather than a silent miss.
+func claudeProviderKeyHeader(keys map[string]string) (string, error) {
+	if len(keys) == 0 {
+		return "", nil
+	}
+	providers := make([]string, 0, len(keys))
+	for provider := range keys {
+		providers = append(providers, provider)
+	}
+	sort.Strings(providers)
+	parts := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		ref := provider + "/" + keys[provider]
+		if _, _, err := providerkeys.ParseRef(ref); err != nil {
+			return "", fmt.Errorf("profile provider key %q: %w", ref, err)
+		}
+		parts = append(parts, ref)
+	}
+	return strings.Join(parts, ","), nil
 }
 
 // resolveClaudeToken resolves the proxy bearer token: flagToken (the --token

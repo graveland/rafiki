@@ -22,6 +22,26 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
+// TestWatchBreakerSetReportsAnyOpen proves the upstream gauge tracks a per-key
+// breaker set: it is 1 whenever any key's breaker is open, and key names never
+// become labels.
+func TestWatchBreakerSetReportsAnyOpen(t *testing.T) {
+	c := assert.NewCollecting(t)
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg)
+	set := routing.NewBreakerSet(time.Minute)
+	m.WatchBreakerSet("anthropic", set)
+	c.Eq(0.0, testutil.ToFloat64(m.breakerState.WithLabelValues("anthropic")), "initial gauge")
+
+	now := time.Now()
+	set.For("anthropic", "u_a/anthropic/acme").RecordResult(now, true)
+	m.ObserveBreakerSet("anthropic", set)
+	c.True(set.AnyOpen("anthropic"), "A's breaker open")
+	c.Eq(1.0, testutil.ToFloat64(m.breakerState.WithLabelValues("anthropic")), "gauge after A trips")
+	c.Eq(1.0, testutil.ToFloat64(m.breakerTrans.WithLabelValues("anthropic", "open")), "open transition")
+	c.False(set.AnyOpen("openrouter"), "AnyOpen is scoped to the provider")
+}
+
 // TestWatchProviderGuardCountsEjections proves an ejection increments the
 // counter, so a silent routing change is visible on the dashboard rather than
 // only in the logs.

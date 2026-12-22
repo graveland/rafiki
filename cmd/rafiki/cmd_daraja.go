@@ -151,6 +151,11 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 		"X-Rafiki-Session": childID,
 		"X-Rafiki-Source":  "claude",
 	}
+	if mcpToken != "" {
+		// The same per-child secret behind RAFIKI_MCP_TOKEN proves which child
+		// is calling the proxy, for provider key selection only.
+		headers[proxyenv.ChildTokenHeader] = mcpToken
+	}
 	if recordRequests {
 		headers["X-Rafiki-Record-Requests"] = "1"
 	}

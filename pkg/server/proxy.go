@@ -66,11 +66,18 @@ type MessagesProxy struct {
 	logger      *slog.Logger
 
 	// Fallback (OpenRouter) target, set via setFallback. When orKey is empty
-	// (the default), the proxy behaves exactly as primary-only: no breaker
-	// consultation, no failover.
+	// (the default) and no resolver is attached, the proxy behaves exactly as
+	// primary-only: no breaker consultation, no failover.
 	orKey   string
 	orURL   string
 	breaker *routing.Breaker
+
+	// keyResolver resolves the caller's provider key per request. When nil,
+	// apiKey and orKey are used exactly as before.
+	keyResolver ProviderKeyResolver
+	// breakers is the daemon's per-(provider, key) breaker set; used when a
+	// resolver is attached so one user's exhausted key never pins another's.
+	breakers *routing.BreakerSet
 
 	// Model resolution (server-owned default + -latest). catalog may be nil
 	// (resolution then no-ops and the incoming model is forwarded as-is).
@@ -401,6 +408,17 @@ func (p *MessagesProxy) SetFallback(orKey, orURL string, b *routing.Breaker) {
 	p.breaker = b
 }
 
+// SetProviderKeyResolver attaches the daemon's per-request provider key
+// resolver (optional; nil leaves the fixed apiKey/orKey behaviour unchanged).
+func (p *MessagesProxy) SetProviderKeyResolver(r ProviderKeyResolver) {
+	p.keyResolver = r
+}
+
+// SetBreakers attaches the per-(provider, key) breaker set (optional).
+func (p *MessagesProxy) SetBreakers(s *routing.BreakerSet) {
+	p.breakers = s
+}
+
 // doUpstream forwards req to url with the real key (stripping the
 // caller's inbound auth) and the caller's anthropic-version/anthropic-beta
 // headers. bearer selects the auth scheme: Anthropic's API takes the key in
@@ -451,7 +469,11 @@ func (p *MessagesProxy) buildAndDo(ctx context.Context, url, key, path string, b
 	cred := PassthroughCredential(r.Context())
 	switch {
 	case bearer:
-		up.Header.Set("Authorization", "Bearer "+key)
+		// A keyless OpenRouter-compatible provider needs no credential at all;
+		// sending an empty bearer would be a credential it cannot use.
+		if key != "" {
+			up.Header.Set("Authorization", "Bearer "+key)
+		}
 	case cred != "":
 		up.Header.Set("Authorization", cred)
 	case key != "":
@@ -487,7 +509,7 @@ func (p *MessagesProxy) buildAndDo(ctx context.Context, url, key, path string, b
 // direct path for user-requested slash (OpenRouter-native) models. OpenRouter
 // authenticates via Authorization: Bearer (its universal convention), not
 // Anthropic's x-api-key.
-func (p *MessagesProxy) doOpenRouter(ctx context.Context, path string, req *anthropicreq.Request, r *http.Request, convID string) (*http.Response, error) {
+func (p *MessagesProxy) doOpenRouter(ctx context.Context, path string, req *anthropicreq.Request, r *http.Request, convID, key string) (*http.Response, error) {
 	// Only "model" and "provider" are decoded: the rewrite translates the model
 	// id and layers provider routing onto that one key, so every other field is
 	// forwarded byte-exact out of the parse rather than through a whole-body
@@ -542,7 +564,7 @@ func (p *MessagesProxy) doOpenRouter(ctx context.Context, path string, req *anth
 	if err != nil {
 		return nil, err
 	}
-	resp, err := p.upstreamRequest(ctx, p.orURL, p.orKey, path, true /* bearer */, rewritten, r, convID)
+	resp, err := p.upstreamRequest(ctx, p.orURL, key, path, true /* bearer */, rewritten, r, convID)
 	return resp, err
 }
 
@@ -1001,6 +1023,9 @@ func (p *MessagesProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "rafiki capture unavailable: "+cr.refused, http.StatusServiceUnavailable)
 		return
 	}
+	// Record the selected key for this request so an upstream key rejection
+	// can name it in the turn error.
+	r, _ = withUsedKeyHolder(r)
 	// Whether the client asked for a stream decides what a well-formed 2xx
 	// Content-Type must be — see the guard in streamAndCapture.
 	stream := req.Stream()
@@ -1133,8 +1158,43 @@ func (p *MessagesProxy) primaryOutOfCredit(resp *http.Response, status int) bool
 func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, req *anthropicreq.Request, model, path string, cr captureRef) (resp *http.Response, upstream string, err error, handled bool) {
 	passthrough := PassthroughCredential(r.Context()) != ""
 
-	route, rerr := RouteModel(model, passthrough, p.orKey != "")
+	var (
+		primaryKey, primaryID string
+		orKey, orID           string
+		openRouter            bool
+		caller                KeyCaller
+		orLookupErr           error
+	)
+	switch {
+	case passthrough:
+		// Passthrough never resolves a key: the caller supplies the upstream
+		// credential and this face keeps its pre-resolver path exactly.
+		primaryKey, primaryID = p.apiKey, "central"
+		orKey, orID = p.orKey, "central"
+		openRouter = p.orKey != ""
+	case p.keyResolver != nil:
+		var kerr error
+		caller, kerr = keyCallerForRequest(r)
+		if kerr != nil {
+			p.failTurn(r, cr, kerr.Error())
+			http.Error(w, kerr.Error(), http.StatusBadRequest)
+			return nil, "", nil, true
+		}
+		orKey, orID, orLookupErr = p.keyResolver.ProxyKey(r.Context(), caller, "openrouter")
+		openRouter = orLookupErr == nil
+	default:
+		primaryKey, primaryID = p.apiKey, "central"
+		orKey, orID = p.orKey, "central"
+		openRouter = p.orKey != ""
+	}
+
+	route, rerr := RouteModel(model, passthrough, openRouter)
 	if rerr != nil {
+		if errors.Is(rerr, ErrOpenRouterNotConfigured) && orLookupErr != nil && !isMissingProviderKey(orLookupErr) {
+			p.failTurn(r, cr, "provider key lookup unavailable")
+			http.Error(w, "provider key lookup unavailable", http.StatusServiceUnavailable)
+			return nil, "", nil, true
+		}
 		status := http.StatusBadRequest
 		if errors.Is(rerr, ErrOpenRouterNotConfigured) {
 			status = http.StatusBadGateway
@@ -1146,7 +1206,9 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 	if route == RouteOpenRouter {
 		// No failover: the caller asked for this specific model.
 		// doOpenRouter forwards slash ids untranslated.
-		resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID)
+		usedKeyFrom(r).set("openrouter", orID)
+		p.noteConversationKey(r.Context(), cr, caller, "openrouter", orID)
+		resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID, orKey)
 		return resp, "openrouter", err, false
 	}
 	if p.upstreamURL == "" {
@@ -1184,10 +1246,34 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		}
 		return resp, "anthropic", err, false
 	}
+	if p.keyResolver != nil {
+		primaryKey, primaryID, err = p.keyResolver.ProxyKey(r.Context(), caller, "anthropic")
+		if err != nil {
+			status, msg := providerKeyFailure(err)
+			p.failTurn(r, cr, msg)
+			http.Error(w, msg, status)
+			return nil, "", nil, true
+		}
+	}
+	if primaryID == "" {
+		primaryID = "central"
+	}
+	usedKeyFrom(r).set("anthropic", primaryID)
+	p.noteConversationKey(r.Context(), cr, caller, "anthropic", primaryID)
+	breaker := p.breaker
+	if p.keyResolver != nil {
+		// A breaker pins to the fallback, so it only applies when this caller
+		// has a fallback key: otherwise a primary failure returns its own
+		// response and the next request tries the primary again.
+		breaker = nil
+		if p.breakers != nil && openRouter {
+			breaker = p.breakers.For("anthropic", primaryID)
+		}
+	}
 	now := time.Now()
-	if p.breaker == nil || p.breaker.UsePrimary(now) {
-		resp, err = p.doUpstream(r.Context(), p.upstreamURL, p.apiKey, path, false /* x-api-key */, req, r)
-		if p.breaker == nil {
+	if breaker == nil || breaker.UsePrimary(now) {
+		resp, err = p.doUpstream(r.Context(), p.upstreamURL, primaryKey, path, false /* x-api-key */, req, r)
+		if breaker == nil {
 			return resp, "anthropic", err, false
 		}
 		status := statusOf(resp)
@@ -1213,15 +1299,16 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 			}
 			p.logger.WarnContext(r.Context(), "proxy: primary failed, retrying before failover",
 				"attempt", i+1, "status", status, "error", err)
-			resp, err = p.doUpstream(r.Context(), p.upstreamURL, p.apiKey, path, false, req, r)
+			resp, err = p.doUpstream(r.Context(), p.upstreamURL, primaryKey, path, false, req, r)
 			status = statusOf(resp)
 			primaryFailed = routing.ClassifyFailure(status, err)
 		}
 		// Both an exhausted retry budget and an out-of-credit account trip the
 		// breaker: each means "stop sending traffic to the primary", and the
 		// breaker's periodic probe is what notices the account is funded again.
-		p.breaker.RecordResult(now, primaryFailed || outOfCredit)
-		if (!primaryFailed && !outOfCredit) || p.orKey == "" {
+		breaker.RecordResult(now, primaryFailed || outOfCredit)
+		p.observeBreakerState()
+		if (!primaryFailed && !outOfCredit) || !openRouter {
 			return resp, "anthropic", err, false
 		}
 		// Failing over to OpenRouter. Log it (mirrors core.go's in-process path) so
@@ -1235,16 +1322,43 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		if resp != nil {
 			resp.Body.Close()
 		}
-		resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID)
+		usedKeyFrom(r).set("openrouter", orID)
+		resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID, orKey)
 		return resp, "openrouter", err, false
 	}
-	if p.orKey == "" {
+	if !openRouter {
 		p.failTurn(r, cr, "no upstream available")
 		http.Error(w, "no upstream available", http.StatusBadGateway)
 		return nil, "", nil, true
 	}
-	resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID)
+	usedKeyFrom(r).set("openrouter", orID)
+	resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID, orKey)
 	return resp, "openrouter", err, false
+}
+
+// noteConversationKey records the key name a request with no verified child
+// used on its conversation row, so a later background job can bill the same
+// account. The resolver decides whether and what to write.
+func (p *MessagesProxy) noteConversationKey(ctx context.Context, cr captureRef, caller KeyCaller, provider, id string) {
+	if p.keyResolver == nil || caller.ChildID != "" || cr.convID == "" || id == "" {
+		return
+	}
+	p.keyResolver.NoteConversation(ctx, cr.convID, provider, id)
+}
+
+// observeBreakerState refreshes the upstream breaker metric after a result:
+// the gauge reports whether ANY breaker for this provider is open.
+func (p *MessagesProxy) observeBreakerState() {
+	if p.metrics == nil {
+		return
+	}
+	if p.breakers != nil {
+		p.metrics.ObserveBreakerSet("anthropic", p.breakers)
+		return
+	}
+	if p.breaker != nil {
+		p.metrics.ObserveBreakerState("anthropic", p.breaker.Open())
+	}
 }
 
 // maskedPrimaryClass classifies the primary failure a failover is about to
@@ -1751,6 +1865,14 @@ func (p *MessagesProxy) handleUpstreamError(w http.ResponseWriter, r *http.Reque
 	if s, ok := surfaceProviderError(raw); ok {
 		clientBody, surfaced = s, true
 	}
+	keyNote := ""
+	if u := usedKeyFrom(r); u != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden || routing.CreditExhausted(resp.StatusCode, raw)) {
+		if provider, name, ok := userKeyLabel(u.id); ok {
+			clientBody = annotateProviderKeyError(clientBody, provider, name)
+			surfaced = true
+			keyNote = fmt.Sprintf("; provider key %q for %s failed", name, provider)
+		}
+	}
 	for k, vs := range resp.Header {
 		// Content-Length is recomputed below. When we rewrote the body to
 		// plaintext, an upstream Content-Encoding would mislabel it, so drop that
@@ -1778,6 +1900,7 @@ func (p *MessagesProxy) handleUpstreamError(w http.ResponseWriter, r *http.Reque
 	if errBody != "" {
 		reason += ": " + errBody
 	}
+	reason += keyNote
 	p.logger.WarnContext(r.Context(), "llm turn failed", "conversation", cr.convID, "user", user, "upstream", upstream, "model", model, "status", resp.StatusCode, "body", errBody, "latency", latency(elapsed))
 	recordSpanError(r.Context(), reason)
 	p.metrics.ObserveTurnError(r.Context(), upstream, "anthropic", errclass.FromHTTP(resp.StatusCode, []byte(errBody)), elapsed)

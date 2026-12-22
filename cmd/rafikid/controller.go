@@ -1609,6 +1609,31 @@ func (c *Controller) ChildForMCPToken(token string) (childID, ownerUserID string
 	return childID, owner, true
 }
 
+// ChildTokenProof implements server.ChildTokenProofLookup: it resolves a
+// per-child secret to the child that holds it and that child's stored owner,
+// for the proxy's X-Rafiki-Child-Token proof. Unlike ChildForMCPToken an
+// ownerless child still resolves, with an empty owner (central key only). The
+// lookup is in-memory, so it never reports an outage.
+func (c *Controller) ChildTokenProof(token string) (childID, ownerUserID string, ok bool, err error) {
+	c.mcpTokensMu.RLock()
+	childID, known := c.mcpTokens[token]
+	c.mcpTokensMu.RUnlock()
+	if !known || childID == "" {
+		return "", "", false, nil
+	}
+	if c.st == nil {
+		return "", "", false, nil
+	}
+	if snap, exists := c.st.Get(childID); !exists || snap.Status == protocol.StatusExited {
+		return "", "", false, nil
+	}
+	owner, owned := c.OwnerUserIDForChild(childID)
+	if !owned {
+		return childID, "", true, nil
+	}
+	return childID, owner, true, nil
+}
+
 // forgetMCPToken drops childID's per-child MCP secret, called from
 // handleChildExit — already the one place an exit is recorded — so a dead
 // child's secret stops resolving. Both indexes go together: keeping the
@@ -2714,7 +2739,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
-	if err := c.checkClaudeModelRoutable(req); err != nil {
+	if err := c.checkClaudeModelRoutable(req, providerKeySel); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
 
@@ -6960,18 +6985,17 @@ func (c *Controller) writeRecordLastStatus(childID string, lastStatus string) er
 	if c.children == nil {
 		return nil
 	}
-	hasParent, err := c.upsertChildSnapshot(childID, lastStatus)
-	if err != nil {
+	if _, err := c.upsertChildSnapshot(childID, lastStatus); err != nil {
 		return fmt.Errorf("write child row %s: %w", childID, err)
 	}
-	// Parent enrichment is best-effort and outside the snapshot write lock.
-	// A later row write retries if the parent conversation is not ready yet.
-	if hasParent {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := c.stampConversationParent(ctx, childID); err != nil {
-			slog.Warn("stamp conversation parent", "childId", childID, "error", err)
-		}
+	// Parent enrichment and the provider-key stamp are best-effort and outside
+	// the snapshot write lock. A later row write retries if the parent
+	// conversation is not ready yet; stampConversationParent no-ops and
+	// memoizes a parentless child.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := c.stampConversationParent(ctx, childID); err != nil {
+		slog.Warn("stamp conversation parent", "childId", childID, "error", err)
 	}
 	return nil
 }

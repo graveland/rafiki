@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -31,6 +32,9 @@ type Metrics struct {
 	toolDur      *prometheus.HistogramVec
 	costUSD      *prometheus.CounterVec
 	llmErrors    *prometheus.CounterVec
+
+	breakerMu   sync.Mutex
+	breakerLast map[string]bool
 }
 
 func NewMetrics(reg prometheus.Registerer) *Metrics {
@@ -183,6 +187,54 @@ func (m *Metrics) WatchBreaker(upstream string, b *routing.Breaker) {
 		m.breakerState.WithLabelValues(upstream).Set(v)
 		m.breakerTrans.WithLabelValues(upstream, to).Inc()
 	})
+}
+
+// WatchBreakerSet wires the upstream gauge to a per-(provider, key) breaker
+// set: the gauge reports whether ANY breaker for upstream is open, and key
+// names never become labels. Call ObserveBreakerSet after recording a result.
+func (m *Metrics) WatchBreakerSet(upstream string, set *routing.BreakerSet) {
+	if m == nil || set == nil {
+		return
+	}
+	m.recordBreakerState(upstream, set.AnyOpen(upstream), false)
+}
+
+// ObserveBreakerSet reports the per-key set's aggregate state, taken with
+// AnyOpen, after a result was recorded. The transition counter moves when the
+// aggregate state changes.
+func (m *Metrics) ObserveBreakerSet(upstream string, set *routing.BreakerSet) {
+	if m == nil || set == nil {
+		return
+	}
+	m.recordBreakerState(upstream, set.AnyOpen(upstream), true)
+}
+
+// ObserveBreakerState reports a single breaker's state with the same aggregate
+// gauge and transition counter.
+func (m *Metrics) ObserveBreakerState(upstream string, open bool) {
+	if m == nil {
+		return
+	}
+	m.recordBreakerState(upstream, open, true)
+}
+
+func (m *Metrics) recordBreakerState(upstream string, open, countTransition bool) {
+	m.breakerMu.Lock()
+	if m.breakerLast == nil {
+		m.breakerLast = make(map[string]bool)
+	}
+	was, seen := m.breakerLast[upstream]
+	m.breakerLast[upstream] = open
+	m.breakerMu.Unlock()
+	v := 0.0
+	to := "closed"
+	if open {
+		v, to = 1, "open"
+	}
+	m.breakerState.WithLabelValues(upstream).Set(v)
+	if countTransition && seen && was != open {
+		m.breakerTrans.WithLabelValues(upstream, to).Inc()
+	}
 }
 
 // WatchProviderGuard wires the ejection counter and the currently-ejected

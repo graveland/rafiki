@@ -7,6 +7,7 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -39,7 +40,7 @@ func TestClaudeSpawnRefusesPassthroughWithANonAnthropicModel(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := proxiedClaude(t, "or-key")
 
-	err := c.checkClaudeModelRoutable(claudeReq("z-ai/glm-5.3-flash", "on"))
+	err := c.checkClaudeModelRoutable(claudeReq("z-ai/glm-5.3-flash", "on"), nil)
 
 	ck.Require().Error(err, "passthrough on + an OpenRouter model must be refused")
 	ce := refusal(t, err)
@@ -54,7 +55,7 @@ func TestClaudeSpawnRefusesAnOpenRouterModelWithNoOpenRouterKey(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := proxiedClaude(t, "")
 
-	err := c.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""))
+	err := c.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""), nil)
 
 	ck.Require().Error(err, "an OpenRouter model with no key must be refused")
 	ce := refusal(t, err)
@@ -78,7 +79,7 @@ func TestClaudeSpawnAdmitsWhatTheProxyCanServe(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			c := proxiedClaude(t, tc.key)
-			assert.NewCollecting(t).NoError(c.checkClaudeModelRoutable(claudeReq(tc.model, tc.passthrough)), "admit")
+			assert.NewCollecting(t).NoError(c.checkClaudeModelRoutable(claudeReq(tc.model, tc.passthrough), nil), "admit")
 		})
 	}
 }
@@ -90,12 +91,12 @@ func TestClaudeModelCheckOnlyAppliesToProxiedClaudeChildren(t *testing.T) {
 
 	unproxied := &Controller{}
 	t.Setenv("OPENROUTER_API_KEY", "")
-	ck.NoError(unproxied.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", "on")), "no proxy URL: the child talks to whatever base URL is ambient")
+	ck.NoError(unproxied.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", "on"), nil), "no proxy URL: the child talks to whatever base URL is ambient")
 
 	c := proxiedClaude(t, "")
 	fundi := claudeReq("openai/gpt-5.6-sol", "on")
 	fundi.Kind = protocol.KindFundi
-	ck.NoError(c.checkClaudeModelRoutable(fundi), "fundi is not proxied")
+	ck.NoError(c.checkClaudeModelRoutable(fundi, nil), "fundi is not proxied")
 }
 
 // Spawn must run the check before anything is created.
@@ -130,10 +131,10 @@ func TestClaudeSpawnAdmitsAnAnthropicIDWithNoAnthropicProvider(t *testing.T) {
 		ck := assert.NewCollecting(t)
 		for _, model := range []string{"claude-opus-4-8", "anthropic/claude-opus-4-8", ""} {
 			for _, auth := range []string{"on", "off"} {
-				ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, auth)), "%s model=%q auth=%q", name, model, auth)
+				ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, auth), nil), "%s model=%q auth=%q", name, model, auth)
 			}
 		}
-		ck.NoError(c.checkClaudeModelRoutable(claudeReq("openai/gpt-5", "off")), "configured direct slash route remains available")
+		ck.NoError(c.checkClaudeModelRoutable(claudeReq("openai/gpt-5", "off"), nil), "configured direct slash route remains available")
 	}
 }
 
@@ -144,13 +145,34 @@ func TestClaudeSpawnAdmitsNativeTierWithColdCatalog(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := proxiedClaude(t, "synthetic-router-key") // nil catalog
 	for _, model := range []string{"anthropic/opus-latest", "~anthropic/claude-opus-latest", "anthropic/opus-latest[sort=price]", "anthropic/claude-opus-latest[nodata]", "~anthropic/claude-opus-latest[sort=price]"} {
-		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on")), "native route exists; catalog may still warm")
+		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on"), nil), "native route exists; catalog may still warm")
 	}
 	c.providers = providers.Default()
 	delete(c.providers.Providers, "anthropic")
 	c.providers.DefaultProvider = "openrouter"
 	for _, model := range []string{"anthropic/opus-latest", "~anthropic/claude-opus-latest", "anthropic/opus-latest[sort=price]", "anthropic/claude-opus-latest[nodata]", "~anthropic/claude-opus-latest[sort=price]"} {
-		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on")), "built-in native provider keeps the route")
+		ck.NoError(c.checkClaudeModelRoutable(claudeReq(model, "on"), nil), "built-in native provider keeps the route")
 	}
-	ck.NoError(c.checkClaudeModelRoutable(claudeReq("~anthropic/non-tier-model", "off")), "ordinary slash model uses OpenRouter")
+	ck.NoError(c.checkClaudeModelRoutable(claudeReq("~anthropic/non-tier-model", "off"), nil), "ordinary slash model uses OpenRouter")
+}
+
+// The spawn-time check asks whether THIS spawn's selection has an OpenRouter
+// entry: a selection that lacks one refuses even when the daemon holds a
+// central OpenRouter key, and one that names openrouter admits a slash model
+// with no central key at all.
+func TestClaudeModelRouteUsesTheSpawnSelection(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	withCentral := proxiedClaude(t, "or-key")
+	err := withCentral.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""), providerkeys.Selection{"anthropic": "central"})
+	ce := refusal(t, err)
+	c.Eq(protocol.ErrInvalidArgs, ce.Code, "code")
+	c.StrContains(ce.Message, "openrouter", "refusal names openrouter")
+
+	noCentral := proxiedClaude(t, "")
+	c.NoError(noCentral.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""), providerkeys.Selection{"openrouter": "acme"}), "a selection naming openrouter admits the slash model")
+
+	perr := noCentral.checkClaudeModelRoutable(claudeReq("z-ai/glm-5.3-flash", "on"), providerkeys.Selection{"openrouter": "acme"})
+	ce = refusal(t, perr)
+	c.StrContains(ce.Message, "passthrough", "passthrough on a slash model keeps its own refusal")
 }

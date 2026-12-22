@@ -19,6 +19,14 @@ import (
 	"strings"
 )
 
+// ChildTokenHeader carries the per-child secret a claude child proves itself
+// to the proxy with, for key selection only. ProviderKeyHeader names the user
+// provider key a user-token request selects, as "provider/name,...".
+const (
+	ChildTokenHeader  = "X-Rafiki-Child-Token"
+	ProviderKeyHeader = "X-Rafiki-Provider-Key"
+)
+
 // Managed are the variables this package sets. They are stripped from the
 // inherited environment before being set, so that launching a session from
 // inside one does not adopt the outer session's base URL, model or correlation
@@ -322,11 +330,18 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	}
 
 	headers := o.Headers
-	if o.PassthroughAuth && o.Token != "" {
+	if (o.PassthroughAuth && o.Token != "") || o.MCPToken != "" {
 		// Copy rather than mutate: the caller owns this map and may reuse it.
-		headers = make(map[string]string, len(o.Headers)+1)
+		headers = make(map[string]string, len(o.Headers)+2)
 		maps.Copy(headers, o.Headers)
-		headers["X-Rafiki-Token"] = o.Token
+		if o.PassthroughAuth && o.Token != "" {
+			headers["X-Rafiki-Token"] = o.Token
+		}
+		if o.MCPToken != "" {
+			// The same per-child secret behind RAFIKI_MCP_TOKEN proves which
+			// child is calling the proxy, for key selection only.
+			headers[ChildTokenHeader] = o.MCPToken
+		}
 	}
 	if h := FormatHeaders(headers); h != "" {
 		env = append(env, "ANTHROPIC_CUSTOM_HEADERS="+h)

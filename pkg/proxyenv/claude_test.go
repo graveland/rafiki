@@ -291,6 +291,27 @@ func TestMCPTokenFallsBackToToken(t *testing.T) {
 	assert.NewCollecting(t).Eq("tok", got["RAFIKI_MCP_TOKEN"], "RAFIKI_MCP_TOKEN")
 }
 
+// A child's own secret rides X-Rafiki-Child-Token so the proxy can prove which
+// child is calling, for provider key selection only. An interactive launch has
+// no per-child secret, so the header is absent there.
+func TestClaudeEnvChildTokenHeader(t *testing.T) {
+	c := assert.NewCollecting(t)
+	child, _ := ClaudeEnv(nil, ClaudeOptions{
+		URL: "http://x", Token: "proxy", MCPToken: "child-secret",
+		Headers: map[string]string{"X-Rafiki-Session": "c_1"},
+	})
+	got, _ := envMap(t, child)
+	c.StrContains(got["ANTHROPIC_CUSTOM_HEADERS"], ChildTokenHeader+": child-secret", "child token header")
+	c.StrContains(got["ANTHROPIC_CUSTOM_HEADERS"], "X-Rafiki-Session: c_1", "session header kept")
+
+	user, _ := ClaudeEnv(nil, ClaudeOptions{
+		URL: "http://x", Token: "user-token",
+		Headers: map[string]string{"X-Rafiki-Session": "sess-1"},
+	})
+	gotUser, _ := envMap(t, user)
+	c.NotStrContains(gotUser["ANTHROPIC_CUSTOM_HEADERS"], ChildTokenHeader, "no child token for a user launch")
+}
+
 // Values.MCPConfig is the BARE inline JSON — the shape claudeargv.Params.MCPConfig
 // expects, with Build itself prepending the flag. The pre-fix producer assigned
 // the rendered element, so every consumer that fed the value to Params verbatim
