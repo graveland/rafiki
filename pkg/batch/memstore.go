@@ -18,7 +18,7 @@ import (
 // Transitions are conditional: a transition applies only to the live row in
 // the state it moves from (MarkSubmitting from queued, MarkSubmitted from
 // submitting, Requeue from submitting, Complete from submitted, Fail from
-// queued, submitting or submitted) and is a silent no-op otherwise. The
+// submitting or submitted) and is a silent no-op otherwise. The
 // Batcher is the
 // only writer and never issues an out-of-order transition; the condition
 // guards the row against a stale sweep racing an outcome that already landed.
@@ -174,7 +174,7 @@ func (m *MemStore) Complete(_ context.Context, id int64, response json.RawMessag
 	})
 }
 
-// Fail stores the error text on a queued, submitting or submitted row.
+// Fail stores the error text on a submitting or submitted row.
 func (m *MemStore) Fail(_ context.Context, id int64, msg string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -197,13 +197,13 @@ func (m *MemStore) FailQueued(_ context.Context, id int64, key KeyRef, msg strin
 }
 
 // failLocked applies Fail to the row when it is live in a state Fail may move
-// (queued, submitting or submitted); otherwise it is a no-op.
+// (submitting or submitted); otherwise it is a no-op.
 func (m *MemStore) failLocked(id int64, msg string) error {
 	row, ok := m.rows[id]
 	if !ok || !row.deletedAt.IsZero() {
 		return nil
 	}
-	if row.State != StateQueued && row.State != StateSubmitting && row.State != StateSubmitted {
+	if row.State != StateSubmitting && row.State != StateSubmitted {
 		return nil
 	}
 	row.State = StateFailed

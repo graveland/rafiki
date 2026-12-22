@@ -215,14 +215,11 @@ func (s *Store) Complete(ctx context.Context, id int64, response json.RawMessage
 		func(args []any) []any { return append(args, jsonbArg(response)) })
 }
 
-// Fail stores the error text on a queued, submitting or submitted row.
+// Fail stores the error text on a submitting or submitted row.
 func (s *Store) Fail(ctx context.Context, id int64, msg string) error {
 	fail := func(from batch.State) error {
 		return s.transition(ctx, []int64{id}, from, batch.StateFailed,
 			`error = $4`, func(args []any) []any { return append(args, msg) })
-	}
-	if err := fail(batch.StateQueued); err != nil {
-		return err
 	}
 	if err := fail(batch.StateSubmitting); err != nil {
 		return err

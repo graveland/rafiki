@@ -413,12 +413,12 @@ func testFailQueued(t *testing.T, s batch.Store) {
 	if err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
-	if err := s.Fail(ctx, row.ID, "key deleted"); err != nil {
+	if err := s.Fail(ctx, row.ID, "not allowed from queued"); err != nil {
 		t.Fatalf("Fail queued: %v", err)
 	}
 	got, _, _ := s.Live(ctx, "conv-1")
-	if got.State != batch.StateFailed || got.Error != "key deleted" {
-		t.Errorf("after Fail: state = %q error = %q", got.State, got.Error)
+	if got.State != batch.StateQueued || got.Error != "" {
+		t.Errorf("Fail on a queued row = state %q error %q, want the row untouched", got.State, got.Error)
 	}
 	keyed, err := s.Insert(ctx, batch.Row{CustomID: "conv-2", State: batch.StateQueued, Key: keyA})
 	if err != nil {

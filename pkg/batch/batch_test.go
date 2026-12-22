@@ -1472,3 +1472,169 @@ func TestBatchUnresolvableKeyWarnsRateLimited(t *testing.T) {
 	c.NotStrContains(out, "sk-central", "central key value leaked")
 	c.NotStrContains(out, "deleted", "resolver error text logged")
 }
+
+// TestBatchRefusedStoredKeyWarnsWithoutStallingSilently pins that an upstream
+// 401 on a poll GET or 403 on a recovery List logs a rate-limited warning
+// naming the provider and key owner/name (never a value or upstream body)
+// while the row and its waiter remain pending.
+func TestBatchRefusedStoredKeyWarnsWithoutStallingSilently(t *testing.T) {
+	c := assert.NewCollecting(t)
+	const (
+		pollMsg    = "batch poll skipped submitted rows after openrouter refused the key"
+		recoverMsg = "batch recovery skipped submitting rows after openrouter refused the key"
+	)
+	key := batch.KeyRef{Owner: "33333333-3333-3333-3333-333333333333", Name: "refused"}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/batches" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"forbidden-upstream"}}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"unauthorized-upstream"}}`))
+	}))
+	defer srv.Close()
+	keys := func(_ context.Context, ref batch.KeyRef) (string, error) {
+		if ref == key {
+			return "sk-refused-secret", nil
+		}
+		return "sk-central", nil
+	}
+	api := batch.NewOpenRouter(srv.URL, keys, srv.Client())
+	store := batch.NewMemStore()
+	var logs syncBuffer
+	b := batch.New(store, api, batch.Options{
+		Window: time.Hour,
+		Poll:   10 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	now := time.Now()
+	submitted, err := store.Insert(context.Background(), batch.Row{
+		CustomID: "conv-s", Model: "vendor/m:batch", Key: key, State: batch.StateQueued,
+		Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+	})
+	c.Require().NoError(err, "insert submitted row")
+	c.Require().NoError(store.MarkSubmitting(context.Background(), []int64{submitted.ID}), "MarkSubmitting")
+	c.Require().NoError(store.MarkSubmitted(context.Background(), []int64{submitted.ID}, "batch-s"), "MarkSubmitted")
+	submitting, err := store.Insert(context.Background(), batch.Row{
+		CustomID: "conv-u", Model: "vendor/m:batch", Key: key, State: batch.StateQueued,
+		Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+	})
+	c.Require().NoError(err, "insert submitting row")
+	c.Require().NoError(store.MarkSubmitting(context.Background(), []int64{submitting.ID}), "MarkSubmitting")
+
+	parkCtx, parkCancel := context.WithCancel(context.Background())
+	defer parkCancel()
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := b.ParkFor(parkCtx, key, "conv-s", "vendor/m:batch", json.RawMessage(`{"max_tokens":16}`), nil)
+		waiterErr <- err
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Start(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for !(strings.Contains(logs.String(), pollMsg) && strings.Contains(logs.String(), recoverMsg)) {
+		if time.Now().After(deadline) {
+			t.Fatalf("warnings not logged: %s", logs.String())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	select {
+	case err := <-waiterErr:
+		t.Fatalf("waiter resolved while its key was refused: %v", err)
+	default:
+	}
+	out := logs.String()
+	c.Eq(1, strings.Count(out, pollMsg), "poll refusal warning count")
+	c.Eq(1, strings.Count(out, recoverMsg), "recovery refusal warning count")
+	for _, want := range []string{"provider=openrouter", key.Owner, "key=refused"} {
+		c.StrContains(out, want, "warning log")
+	}
+	c.NotStrContains(out, "sk-refused-secret", "key value leaked")
+	c.NotStrContains(out, "forbidden-upstream", "upstream body logged")
+	c.NotStrContains(out, "unauthorized-upstream", "upstream body logged")
+
+	parkCancel()
+	select {
+	case err := <-waiterErr:
+		c.ErrorIs(err, context.Canceled, "waiter error after cancel")
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiter did not return after context cancellation")
+	}
+	gotS, ok, err := store.Live(context.Background(), "conv-s")
+	c.Require().False(err != nil || !ok, "Live conv-s: %v", err)
+	c.Eq(batch.StateSubmitted, gotS.State, "submitted row stays submitted")
+	gotU, ok, err := store.Live(context.Background(), "conv-u")
+	c.Require().False(err != nil || !ok, "Live conv-u: %v", err)
+	c.Eq(batch.StateSubmitting, gotU.State, "submitting row stays submitting")
+}
+
+// TestBatchUnresolvableKeysWarnOncePerKey pins that key warnings are
+// rate-limited per key: two distinct broken keys each get one warning per
+// operation instead of sharing a single timestamp.
+func TestBatchUnresolvableKeysWarnOncePerKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	const (
+		pollMsg    = "batch poll skipped submitted rows whose key cannot be resolved"
+		recoverMsg = "batch recovery skipped submitting rows whose key cannot be resolved"
+	)
+	keyA := batch.KeyRef{Owner: "11111111-1111-1111-1111-111111111111", Name: "a"}
+	keyB := batch.KeyRef{Owner: "22222222-2222-2222-2222-222222222222", Name: "b"}
+	store := batch.NewMemStore()
+	keys := func(_ context.Context, ref batch.KeyRef) (string, error) {
+		if ref == keyA || ref == keyB {
+			return "", fmt.Errorf("key %q is deleted", ref.Name)
+		}
+		return "sk-central", nil
+	}
+	api := batch.NewOpenRouter("http://127.0.0.1:1", keys, nil)
+	var logs syncBuffer
+	b := batch.New(store, api, batch.Options{
+		Window: time.Hour,
+		Poll:   10 * time.Millisecond,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	now := time.Now()
+	for _, item := range []struct {
+		key batch.KeyRef
+		id  string
+	}{
+		{keyA, "conv-a"},
+		{keyB, "conv-b"},
+	} {
+		submitted, err := store.Insert(context.Background(), batch.Row{
+			CustomID: item.id + "-s", Model: "vendor/m:batch", Key: item.key, State: batch.StateQueued,
+			Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+		})
+		c.Require().NoError(err, "insert submitted %s", item.id)
+		c.Require().NoError(store.MarkSubmitting(context.Background(), []int64{submitted.ID}), "MarkSubmitting")
+		c.Require().NoError(store.MarkSubmitted(context.Background(), []int64{submitted.ID}, "batch-"+item.id), "MarkSubmitted")
+		submitting, err := store.Insert(context.Background(), batch.Row{
+			CustomID: item.id + "-u", Model: "vendor/m:batch", Key: item.key, State: batch.StateQueued,
+			Request: json.RawMessage(`{"max_tokens":16}`), CreatedAt: now, UpdatedAt: now,
+		})
+		c.Require().NoError(err, "insert submitting %s", item.id)
+		c.Require().NoError(store.MarkSubmitting(context.Background(), []int64{submitting.ID}), "MarkSubmitting")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go b.Start(ctx)
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Count(logs.String(), pollMsg) < 2 || strings.Count(logs.String(), recoverMsg) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("warnings for two keys not logged: %s", logs.String())
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	time.Sleep(60 * time.Millisecond)
+	out := logs.String()
+	c.Eq(2, strings.Count(out, pollMsg), "poll warning count across two broken keys")
+	c.Eq(2, strings.Count(out, recoverMsg), "recovery warning count across two broken keys")
+	c.StrContains(out, keyA.Owner, "key A owner")
+	c.StrContains(out, keyB.Owner, "key B owner")
+	c.StrContains(out, "key=a", "key A name")
+	c.StrContains(out, "key=b", "key B name")
+	c.NotStrContains(out, "sk-central", "key value leaked")
+}

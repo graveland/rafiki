@@ -126,7 +126,7 @@ type Store interface {
 	Requeue(ctx context.Context, ids []int64) error
 	// Complete stores the response on a submitted row.
 	Complete(ctx context.Context, id int64, response json.RawMessage) error
-	// Fail stores the error text on a queued, submitting or submitted row.
+	// Fail stores the error text on a submitting or submitted row.
 	Fail(ctx context.Context, id int64, msg string) error
 	// FailQueued conditionally stores the error text on a queued row that is
 	// still parked on key, reporting whether it failed the row. A row already

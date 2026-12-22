@@ -111,8 +111,10 @@ type Batcher struct {
 	// Start owns these timestamps, one per operation, to bound log volume.
 	lastSubmitRedirectWarn time.Time
 	lastListRedirectWarn   time.Time
-	lastPollKeyWarn        time.Time
-	lastRecoveryKeyWarn    time.Time
+	// Key warnings are rate-limited per operation and per key, so two broken
+	// keys each log once.
+	pollKeyWarns     map[KeyRef]time.Time
+	recoveryKeyWarns map[KeyRef]time.Time
 }
 
 // parkOutcome is what a waiter receives: the raw response body, or the plain
@@ -142,11 +144,13 @@ func New(store Store, api *OpenRouter, opts Options) *Batcher {
 		now = time.Now
 	}
 	return &Batcher{
-		store:   store,
-		api:     api,
-		opts:    opts,
-		now:     now,
-		waiters: make(map[string][]chan parkOutcome),
+		store:            store,
+		api:              api,
+		opts:             opts,
+		now:              now,
+		waiters:          make(map[string][]chan parkOutcome),
+		pollKeyWarns:     make(map[KeyRef]time.Time),
+		recoveryKeyWarns: make(map[KeyRef]time.Time),
 	}
 }
 
@@ -547,7 +551,11 @@ func (b *Batcher) pollSubmitted(ctx context.Context) {
 			}
 			var ke *keyError
 			if errors.As(err, &ke) {
-				b.warnKeyResolveFailure(ctx, &b.lastPollKeyWarn, "batch poll skipped submitted rows whose key cannot be resolved", target.key)
+				b.warnKeyIssue(ctx, b.pollKeyWarns, "batch poll skipped submitted rows whose key cannot be resolved", target.key)
+			}
+			var he *httpStatusError
+			if errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden) {
+				b.warnKeyIssue(ctx, b.pollKeyWarns, "batch poll skipped submitted rows after openrouter refused the key", target.key)
 			}
 			continue
 		}
@@ -725,7 +733,11 @@ func (b *Batcher) recoverSubmitting(ctx context.Context) {
 		if err != nil {
 			var ke *keyError
 			if errors.As(err, &ke) {
-				b.warnKeyResolveFailure(ctx, &b.lastRecoveryKeyWarn, "batch recovery skipped submitting rows whose key cannot be resolved", key)
+				b.warnKeyIssue(ctx, b.recoveryKeyWarns, "batch recovery skipped submitting rows whose key cannot be resolved", key)
+			}
+			var he *httpStatusError
+			if errors.As(err, &he) && (he.Status == http.StatusUnauthorized || he.Status == http.StatusForbidden) {
+				b.warnKeyIssue(ctx, b.recoveryKeyWarns, "batch recovery skipped submitting rows after openrouter refused the key", key)
 			}
 			continue // this key's listing failed; decide nothing for it this sweep
 		}
@@ -814,16 +826,16 @@ func (b *Batcher) warnBlockedRedirect(ctx context.Context, last *time.Time, mess
 	b.opts.Logger.WarnContext(ctx, message)
 }
 
-// warnKeyResolveFailure logs one rate-limited warning per operation when a
-// row's key cannot be resolved. It names the key owner and key name, never a
-// key value, and never the resolver's error text.
-func (b *Batcher) warnKeyResolveFailure(ctx context.Context, last *time.Time, message string, key KeyRef) {
+// warnKeyIssue logs at most one warning per key per minute for one operation.
+// It names the provider, the key owner and the key name, never a key value,
+// a resolver error or an upstream body.
+func (b *Batcher) warnKeyIssue(ctx context.Context, last map[KeyRef]time.Time, message string, key KeyRef) {
 	now := b.now()
-	if !last.IsZero() && now.Sub(*last) < time.Minute {
+	if t, ok := last[key]; ok && now.Sub(t) < time.Minute {
 		return
 	}
-	*last = now
-	b.opts.Logger.WarnContext(ctx, message, "owner", key.Owner, "key", key.Name)
+	last[key] = now
+	b.opts.Logger.WarnContext(ctx, message, "provider", "openrouter", "owner", key.Owner, "key", key.Name)
 }
 
 // containsCustomID reports whether a batch's results carry the custom_id.
