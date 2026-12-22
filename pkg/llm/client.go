@@ -542,7 +542,9 @@ func (c *Client) sendOnce(ctx context.Context, meta SendMeta, req *msg.Request, 
 	}
 	ctx, span := p.ctx, p.span
 	defer span.End()
-	ctx = withResolvedCredential(ctx, p.primary, p.cred)
+	if p.credFromSource {
+		ctx = withResolvedCredential(ctx, p.primary, p.cred)
+	}
 
 	if IsBatchModel(p.req.Model) {
 		resp, err := c.parkSend(ctx, span, meta, p)
@@ -656,6 +658,11 @@ type preparedSend struct {
 	decision  providerDecision
 	extra     map[string]any
 	cred      Credential
+	// credFromSource is true only when cred was resolved through the client's
+	// key source. A placeholder central credential is not attached to the
+	// request context, so a source-backed sender resolves through its own
+	// source.
+	credFromSource bool
 }
 
 // prepareSend is the ONE place that decides how a request is routed. Every
@@ -748,9 +755,10 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 		primary = meta.Primary
 	}
 	// Resolve the primary's credential once for this attempt. Its ID keys the
-	// breaker and the span attribute, and the credential itself rides the
-	// context so the sender spends the key the breaker was asked about.
-	cred, err := c.primaryCredential(ctx, primary, c.senders[primary])
+	// breaker and the span attribute, and a credential that came from the key
+	// source rides the context so the sender spends the key the breaker was
+	// asked about. A placeholder central credential is not attached.
+	cred, credFromSource, err := c.primaryCredential(ctx, primary, c.senders[primary])
 	if err != nil {
 		return nil, err
 	}
@@ -797,7 +805,7 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 	return &preparedSend{
 		ctx: sctx, span: span, primary: primary, fallbacks: fallbacks,
 		batchOnly: batchOnly, req: req, spec: spec, decision: decision, extra: extra,
-		cred: cred,
+		cred: cred, credFromSource: credFromSource,
 	}, nil
 }
 
@@ -984,7 +992,9 @@ func (c *Client) sendStreamingAttempt(ctx context.Context, meta SendMeta, req *m
 	}
 	ctx, span := p.ctx, p.span
 	defer span.End()
-	ctx = withResolvedCredential(ctx, p.primary, p.cred)
+	if p.credFromSource {
+		ctx = withResolvedCredential(ctx, p.primary, p.cred)
+	}
 
 	// The prepareSend park invariant: a ":batch" model here means this send
 	// parks. Step aside BEFORE beginTurn — no turn row, no stream opened — so
@@ -1199,19 +1209,23 @@ func (c *Client) primaryGate(primary, keyID string, fallbacks []string, now time
 // ChatGPT owner login), or an override sender that does not resolve keys per
 // request uses the central key's ID without consulting the key source. A key
 // source error on a source-backed primary means the request must not be sent.
-func (c *Client) primaryCredential(ctx context.Context, provider string, sender Sender) (Credential, error) {
+func (c *Client) primaryCredential(ctx context.Context, provider string, sender Sender) (Credential, bool, error) {
 	if c.keySource == nil {
-		return Credential{ID: centralKeyID}, nil
+		return Credential{ID: centralKeyID}, false, nil
 	}
 	if p, ok := c.set.Get(provider); ok {
 		if p.Keyless() || p.Kind == providers.KindOpenAIResponsesChatGPT {
-			return Credential{ID: centralKeyID}, nil
+			return Credential{ID: centralKeyID}, false, nil
 		}
 	}
 	if !senderUsesKeySource(sender) {
-		return Credential{ID: centralKeyID}, nil
+		return Credential{ID: centralKeyID}, false, nil
 	}
-	return resolveCredential(ctx, provider, c.keySource)
+	cred, err := resolveCredential(ctx, provider, c.keySource)
+	if err != nil {
+		return Credential{}, false, err
+	}
+	return cred, true, nil
 }
 
 // recordPrimaryResult mirrors callModel's post-attempt breaker bookkeeping so
@@ -1330,6 +1344,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 
 	var lastErr error
 	var keyErr error
+	var fallbackContacted bool
 	for _, fb := range fallbacks {
 		fbSender := c.senders[fb]
 		if fbSender == nil {
@@ -1377,6 +1392,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 			keyErr = err
 			continue
 		}
+		fallbackContacted = true
 		// Wrapped with the fallback's own (translated) model id, so the
 		// message names the id OpenRouter actually rejected, and marked as a
 		// fallback's failure: this request was never pinned, so its refusal is
@@ -1384,11 +1400,11 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 		// resend (see resendAfterNoEligible).
 		lastErr = fallbackError{err: c.noEligibleError(spec, fbReq.Model, err)}
 	}
-	if !usePrimary && lastErr == nil {
-		// The breaker was open and no fallback could run because none has a
-		// usable key. Bypass the breaker so the primary still gets its own
-		// attempt instead of returning another provider's key error, and record
-		// the result so a success closes the breaker.
+	if !usePrimary && !fallbackContacted {
+		// The breaker was open and no fallback was actually contacted: missing
+		// senders, model-translation errors and unavailable keys all leave the
+		// primary with no alternative. Bypass the breaker so the primary still
+		// gets its own attempt, and record the result so a success closes it.
 		resp, err := callSender(ctx, sender, req, extra)
 		recordPrimaryResult(breaker, now, err)
 		c.recordModelResult(req, err, decision)

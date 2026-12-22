@@ -1266,3 +1266,210 @@ func TestSenderForSourceNilKeySourceUsesCentralEnvKey(t *testing.T) {
 	c.Nil(s2, "SenderForSource(chatgpt, nil) returned a sender")
 	c.ErrorIs(err, ErrNeedsOwnerSender, "SenderForSource(chatgpt, nil) must still refuse")
 }
+
+func TestSourceBackedOverrideOnClientWithoutKeySourceUsesItsOwnSource(t *testing.T) {
+	c := assert.NewCollecting(t)
+	var mu sync.Mutex
+	var seen []string
+	srv := keysourceAnthropicServer(t, func(r *http.Request) (int, string) {
+		mu.Lock()
+		seen = append(seen, r.Header.Get("X-Api-Key"))
+		mu.Unlock()
+		return http.StatusOK, ""
+	})
+	p := providers.Provider{Name: "p", Kind: providers.KindAnthropic, BaseURL: srv.URL, APIKeyEnv: "KEYS_ONE"}
+	set := keysourceParseSet(t, fmt.Sprintf(`
+default_provider = "p"
+
+[providers.p]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_ONE"
+`, srv.URL))
+	var sourceCalls atomic.Int32
+	overrideSource := KeySource(func(context.Context, string) (Credential, error) {
+		sourceCalls.Add(1)
+		return Credential{Value: "override-key", ID: "owner/p/override"}, nil
+	})
+	overrideSender, err := SenderForSource(p, overrideSource, nil)
+	c.Require().NoError(err, "SenderForSource")
+	client, err := NewClient(WithProviders(set), WithProviderSender("p", overrideSender), WithLogger(testLogger(t)))
+	c.Require().NoError(err, "NewClient")
+	if _, err := client.send(context.Background(), SendMeta{}, userTextRequest("p/m"), nil); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), seen...)
+	mu.Unlock()
+	c.EqDeep([]string{"override-key"}, got, "the override must spend its own key")
+	c.Eq(int32(1), sourceCalls.Load(), "the override's own key source must be called")
+}
+
+func TestErrorObserverWrappedSourceSenderResolvesKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	var mu sync.Mutex
+	var primaryKeys []string
+	primary := keysourceAnthropicServer(t, func(r *http.Request) (int, string) {
+		mu.Lock()
+		primaryKeys = append(primaryKeys, r.Header.Get("X-Api-Key"))
+		mu.Unlock()
+		return http.StatusServiceUnavailable, `{"type":"error","error":{"type":"api_error","message":"primary unavailable"}}`
+	})
+	var backupHits atomic.Int32
+	backup := keysourceAnthropicServer(t, func(*http.Request) (int, string) {
+		backupHits.Add(1)
+		return http.StatusOK, ""
+	})
+	set := keysourceParseSet(t, fmt.Sprintf(`
+default_provider = "primary"
+
+[providers.primary]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_PRIMARY"
+fallback = ["backup"]
+
+[providers.backup]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_BACKUP"
+`, primary.URL, backup.URL))
+	ks := KeySource(func(context.Context, string) (Credential, error) {
+		return Credential{Value: "user-key", ID: "owner/p/acme"}, nil
+	})
+	var rep reports
+	client, err := NewClient(
+		WithProviders(set),
+		WithKeySource(ks),
+		WithErrorObserver(rep.observe),
+		WithBreaker(15*time.Minute),
+		WithLogger(testLogger(t)),
+	)
+	c.Require().NoError(err, "NewClient")
+	if _, err := client.send(context.Background(), SendMeta{}, userTextRequest("primary/m"), nil); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	mu.Lock()
+	got := append([]string(nil), primaryKeys...)
+	mu.Unlock()
+	c.EqDeep([]string{"user-key"}, got, "the observer-wrapped primary must carry the user's key")
+	breakers := client.Breakers()
+	c.True(breakers.For("primary", "owner/p/acme").Open(), "the primary's user-key breaker must be open")
+	c.False(breakers.For("primary", centralKeyID).Open(), "the central breaker must not be used")
+	c.Eq(int32(1), backupHits.Load(), "fallback hits")
+}
+
+func TestOpenBreakerBypassesWithUnconfiguredAndKeylessFallbacks(t *testing.T) {
+	c := assert.NewCollecting(t)
+	var primaryHits, backupHits atomic.Int32
+	primary := keysourceAnthropicServer(t, func(*http.Request) (int, string) {
+		n := primaryHits.Add(1)
+		if n == 1 {
+			return http.StatusServiceUnavailable, `{"type":"error","error":{"type":"api_error","message":"primary unavailable"}}`
+		}
+		return http.StatusOK, ""
+	})
+	backup := keysourceAnthropicServer(t, func(*http.Request) (int, string) {
+		backupHits.Add(1)
+		return http.StatusOK, ""
+	})
+	set := keysourceParseSet(t, fmt.Sprintf(`
+default_provider = "primary"
+
+[providers.primary]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_PRIMARY"
+fallback = ["ghost", "backup"]
+
+[providers.ghost]
+kind = "openai-responses-chatgpt"
+
+[providers.backup]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_BACKUP"
+`, primary.URL, backup.URL))
+	ks := KeySource(func(_ context.Context, provider string) (Credential, error) {
+		if provider == "backup" {
+			return Credential{}, &KeyUnavailableError{Provider: "backup", Err: errors.New("missing backup key")}
+		}
+		return Credential{Value: "primary-key", ID: "owner/primary/acme"}, nil
+	})
+	client, err := NewClient(WithProviders(set), WithKeySource(ks), WithBreaker(15*time.Minute), WithLogger(testLogger(t)))
+	c.Require().NoError(err, "NewClient")
+	breaker := client.Breakers().For("primary", "owner/primary/acme")
+
+	_, err = client.send(context.Background(), SendMeta{}, userTextRequest("primary/m"), nil)
+	c.Error(err, "send 0 must fail on the primary")
+	c.True(breaker.Open(), "send 0 must open the primary breaker")
+	c.Eq(int32(1), primaryHits.Load(), "send 0 primary hits")
+
+	resp, err := client.send(context.Background(), SendMeta{}, userTextRequest("primary/m"), nil)
+	c.Require().NoError(err, "send 1 must bypass the open breaker when no fallback was contacted")
+	c.NotNil(resp, "send 1 response")
+	c.False(breaker.Open(), "a successful bypass must close the breaker")
+	c.Eq(int32(2), primaryHits.Load(), "send 1 must call the primary")
+	c.Eq(int32(0), backupHits.Load(), "the keyless fallback must not be contacted")
+}
+
+func TestOpenBreakerBypassesWithTranslationErrorFallback(t *testing.T) {
+	c := assert.NewCollecting(t)
+	var primaryHits, transHits, backupHits atomic.Int32
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		primaryHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"message":"unavailable","type":"server_error"}}`)
+	}))
+	defer primary.Close()
+	trans := keysourceAnthropicServer(t, func(*http.Request) (int, string) {
+		transHits.Add(1)
+		return http.StatusOK, ""
+	})
+	backup := keysourceAnthropicServer(t, func(*http.Request) (int, string) {
+		backupHits.Add(1)
+		return http.StatusOK, ""
+	})
+	set := keysourceParseSet(t, fmt.Sprintf(`
+default_provider = "primary"
+
+[providers.primary]
+kind = "openai"
+base_url = %q
+api_key_env = "KEYS_PRIMARY"
+fallback = ["trans", "backup"]
+
+[providers.trans]
+kind = "anthropic-openrouter"
+base_url = %q
+api_key_env = "KEYS_TRANS"
+
+[providers.backup]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_BACKUP"
+`, primary.URL, trans.URL, backup.URL))
+	ks := KeySource(func(_ context.Context, provider string) (Credential, error) {
+		if provider == "backup" {
+			return Credential{}, &KeyUnavailableError{Provider: "backup", Err: errors.New("missing backup key")}
+		}
+		return Credential{Value: provider + "-key", ID: "owner/" + provider + "/key"}, nil
+	})
+	client, err := NewClient(WithProviders(set), WithKeySource(ks), WithBreaker(15*time.Minute), WithLogger(testLogger(t)))
+	c.Require().NoError(err, "NewClient")
+	breaker := client.Breakers().For("primary", "owner/primary/key")
+
+	_, err = client.send(context.Background(), SendMeta{}, userTextRequest("primary/m"), nil)
+	c.Error(err, "send 0 must fail")
+	c.True(breaker.Open(), "send 0 must open the primary breaker")
+	c.Eq(int32(1), primaryHits.Load(), "send 0 primary hits")
+
+	_, err = client.send(context.Background(), SendMeta{}, userTextRequest("primary/m"), nil)
+	var apiErr *msg.APIError
+	c.Require().True(errors.As(err, &apiErr), "send 1: error %T must be the primary's *msg.APIError", err)
+	c.Eq(http.StatusServiceUnavailable, apiErr.Status, "send 1 must return the primary's error")
+	c.Eq(int32(2), primaryHits.Load(), "send 1 must call the primary")
+	c.Eq(int32(0), transHits.Load(), "the translation-error fallback must not be contacted")
+	c.Eq(int32(0), backupHits.Load(), "the keyless fallback must not be contacted")
+}
