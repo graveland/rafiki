@@ -1,0 +1,374 @@
+package tools
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/multigres/testkit/assert"
+)
+
+// TestMCPStdioHelperProcess is the stdio MCP server the session-lifetime test
+// runs as a child process of itself.
+func TestMCPStdioHelperProcess(t *testing.T) {
+	if os.Getenv("RAFIKI_MCP_STDIO_HELPER") != "1" {
+		return
+	}
+	server := mcp.NewServer(&mcp.Implementation{Name: "stdio-helper"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "add", Description: "add two integers"},
+		func(_ context.Context, _ *mcp.CallToolRequest, args addArgs) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: fmt.Sprintf("%d", args.A+args.B)}},
+			}, nil, nil
+		})
+	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+// ctxGrabTransport records the context Connect was called with so a test can
+// assert the connected session outlived it.
+type ctxGrabTransport struct {
+	mcp.Transport
+
+	mu  sync.Mutex
+	ctx context.Context
+}
+
+func (t *ctxGrabTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	t.mu.Lock()
+	t.ctx = ctx
+	t.mu.Unlock()
+	return t.Transport.Connect(ctx)
+}
+
+func (t *ctxGrabTransport) captured() context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.ctx
+}
+
+func TestMCPClientListPaginationCapsAndScrubsBeforeSave(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	const marker = "[secret:github.token]"
+	server := mcp.NewServer(&mcp.Implementation{Name: "many"}, nil)
+	for i := 0; i < 1005; i++ {
+		name := fmt.Sprintf("tool%d", i)
+		mcp.AddTool(server, &mcp.Tool{Name: name, Description: "uses token=" + secret},
+			func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+			})
+	}
+	var saved []MCPTool
+	savedCh := make(chan struct{}, 1)
+	srv := MCPServer{
+		Name:   "many",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+				return nil, err
+			}
+			return clientTransport, nil
+		},
+		Save: func(_ context.Context, tools []MCPTool) {
+			saved = tools
+			select {
+			case savedCh <- struct{}{}:
+			default:
+			}
+		},
+	}
+	client := NewMCPClient(srv, func(s string) string {
+		return strings.ReplaceAll(s, secret, marker)
+	})
+	t.Cleanup(client.Close)
+
+	tools, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "Tools")
+	c.True(live, "a live connection must answer live=true")
+	c.Len(tools, 1000, "tool list cap")
+	for _, tool := range tools {
+		c.False(strings.Contains(tool.Description, secret), "description was not scrubbed: %q", tool.Description)
+	}
+	select {
+	case <-savedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Save was not called")
+	}
+	c.Len(saved, 1000, "saved list cap")
+	c.StrContains(saved[0].Description, marker, "saved description is scrubbed")
+}
+
+func TestMCPClientSlowStartContinuesInBackgroundAndSaves(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("late")
+	release := make(chan struct{})
+	dialStarted := make(chan struct{}, 1)
+	savedCh := make(chan []MCPTool, 1)
+	srv := MCPServer{
+		Name:   "late",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			<-release
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+				return nil, err
+			}
+			return clientTransport, nil
+		},
+		Save: func(_ context.Context, tools []MCPTool) {
+			select {
+			case savedCh <- tools:
+			default:
+			}
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, _, err := client.Tools(short)
+	c.Error(err, "Tools with a short deadline must not claim a connection")
+	<-dialStarted
+	close(release)
+
+	select {
+	case saved := <-savedCh:
+		c.True(len(saved) > 0, "the late connection saved no tools")
+	case <-time.After(3 * time.Second):
+		t.Fatal("late connection did not save its list")
+	}
+	tools, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "second Tools")
+	c.True(live, "the kept session answers live=true")
+	found := false
+	for _, tool := range tools {
+		if tool.Name == "add" {
+			found = true
+		}
+	}
+	c.True(found, "late list is missing add: %+v", tools)
+}
+
+func TestMCPClientConcurrentCallsMakeOneDial(t *testing.T) {
+	c := assert.NewAborting(t)
+	var dials atomic.Int32
+	srv := MCPServer{
+		Name:   "offline",
+		Digest: "d",
+		Dial: func(context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			return nil, errors.New("offline")
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, 50)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = client.Call(context.Background(), &mcp.CallToolParams{Name: "ping"})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	c.Eq(int32(1), dials.Load(), "concurrent calls must share one dial")
+	for i, err := range errs {
+		c.Require().Error(err, "call %d succeeded against an offline server", i)
+		c.StrContains(err.Error(), "offline is unavailable:", "call %d error", i)
+	}
+}
+
+func TestMCPClientUnavailableCallIsScrubbed(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	srv := MCPServer{
+		Name:   "linear-acme",
+		Digest: "d",
+		Dial: func(context.Context) (mcp.Transport, error) {
+			return nil, errors.New("token=" + secret + " rejected")
+		},
+	}
+	client := NewMCPClient(srv, func(s string) string {
+		return strings.ReplaceAll(s, secret, "[secret:linear-acme.token]")
+	})
+	t.Cleanup(client.Close)
+
+	_, err := client.Call(context.Background(), &mcp.CallToolParams{Name: "create_issue"})
+	c.Require().Error(err, "an offline server must fail the call")
+	c.StrContains(err.Error(), "linear-acme is unavailable:", "error")
+	c.False(strings.Contains(err.Error(), secret), "the error carries the secret: %v", err)
+	c.StrContains(err.Error(), "[secret:linear-acme.token]", "the error keeps the marker")
+}
+
+func TestMCPClientCloseDuringDialCancelsTheAttempt(t *testing.T) {
+	c := assert.NewAborting(t)
+	dialStarted := make(chan struct{}, 1)
+	dialExited := make(chan struct{}, 1)
+	srv := MCPServer{
+		Name:   "slow",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dialStarted <- struct{}{}
+			<-ctx.Done()
+			dialExited <- struct{}{}
+			return nil, ctx.Err()
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Call(context.Background(), &mcp.CallToolParams{Name: "ping"})
+		done <- err
+	}()
+	<-dialStarted
+	client.Close()
+	select {
+	case <-dialExited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not cancel the in-flight dial")
+	}
+	select {
+	case err := <-done:
+		c.Error(err, "the call must fail after Close")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting call did not return after Close")
+	}
+	c.Nil(client.currentSession(), "a session must not survive Close")
+}
+
+// A session that connects after Close is closed at once, even when its dial
+// ignores cancellation.
+func TestMCPClientSessionArrivingAfterCloseIsClosed(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("late")
+	release := make(chan struct{})
+	client := NewMCPClient(MCPServer{
+		Name:   "late",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			<-release
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+				return nil, err
+			}
+			return clientTransport, nil
+		},
+	}, nil)
+	done := make(chan struct{})
+	go func() {
+		_, _, _ = client.Tools(context.Background())
+		close(done)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	client.Close()
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Tools did not return after the late session arrived")
+	}
+	// The arriving session was closed by the attempt; no live session remains.
+	c.Nil(client.currentSession(), "a session arriving after Close must not be kept")
+}
+
+func TestMCPClientSessionOutlivesAttemptContext(t *testing.T) {
+	t.Run("executor", func(t *testing.T) {
+		server := newTestMCPServer("exec")
+		grab := &ctxGrabTransport{}
+		srv := MCPServer{
+			Name:   "exec",
+			Digest: "d",
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				serverTransport, clientTransport := mcp.NewInMemoryTransports()
+				if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+					return nil, err
+				}
+				grab.Transport = clientTransport
+				return grab, nil
+			},
+		}
+		checkSessionOutlives(t, srv, grab)
+	})
+
+	t.Run("http", func(t *testing.T) {
+		fixture := newMCPOAuthFixture(t)
+		srv := NewMCPServer("http", MCPServerConfig{URL: fixture.endpoint()}, nil, nil, nil)
+		orig := srv.Dial
+		grab := &ctxGrabTransport{}
+		srv.Dial = func(ctx context.Context) (mcp.Transport, error) {
+			tr, err := orig(ctx)
+			if err != nil {
+				return nil, err
+			}
+			grab.Transport = tr
+			return grab, nil
+		}
+		checkSessionOutlives(t, srv, grab)
+	})
+
+	t.Run("stdio", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		exe, err := os.Executable()
+		c.Require().NoError(err, "os.Executable")
+		srv := NewMCPServer("stdio", MCPServerConfig{
+			Command: exe,
+			Args:    []string{"-test.run=^TestMCPStdioHelperProcess$"},
+			Env:     map[string]string{"RAFIKI_MCP_STDIO_HELPER": "1"},
+		}, nil, nil, nil)
+		orig := srv.Dial
+		grab := &ctxGrabTransport{}
+		srv.Dial = func(ctx context.Context) (mcp.Transport, error) {
+			tr, err := orig(ctx)
+			if err != nil {
+				return nil, err
+			}
+			grab.Transport = tr
+			return grab, nil
+		}
+		checkSessionOutlives(t, srv, grab)
+	})
+}
+
+func checkSessionOutlives(t *testing.T, srv MCPServer, grab *ctxGrabTransport) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	callerCtx, cancel := context.WithCancel(context.Background())
+	tools, live, err := client.Tools(callerCtx)
+	c.Require().NoError(err, "Tools")
+	c.True(live, "live")
+	c.True(len(tools) > 0, "no tools listed")
+	cancel()
+
+	attemptCtx := grab.captured()
+	c.Require().NotNil(attemptCtx, "Connect was never called")
+	c.NoError(attemptCtx.Err(), "the attempt context was cancelled on success")
+
+	res, err := client.Call(context.Background(), &mcp.CallToolParams{Name: "add", Arguments: map[string]any{"a": 2, "b": 3}})
+	c.Require().NoError(err, "call after the caller context was cancelled")
+	c.NotNil(res, "result")
+}

@@ -5,17 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -171,94 +167,40 @@ type MCPToolOptions struct {
 // ConnectMCP dials every server in cfg (stdio via Command, HTTP via URL),
 // lists each server's tools, and registers each one on r as
 // mcp__<server>__<tool>, with every character outside [a-zA-Z0-9_] in both
-// the server and tool name normalized to underscore (see normalizeMCPName).
+// the server and tool name normalized to underscore (see NormalizeMCPName).
 // Tool results are scrubbed with MCPToolOptions.Scrub (when the caller supplies
 // one) and passed through p.Clip before being handed to the model.
 //
-// A server that fails to connect, or whose tool list can't be fetched, is
-// logged and skipped: MCP servers are third-party subprocesses/endpoints and
-// a single broken one must not prevent the rest from being usable or take
-// down the agent. ConnectMCP itself therefore does not fail for per-server
-// problems; its error return is reserved for conditions that would leave the
-// registry in an inconsistent state (there are currently none, but the
-// signature keeps that door open rather than encoding "always nil" into
-// every caller).
+// ConnectMCP is NewMCPSet plus one Reload over the config file's servers. A
+// server that fails to connect, or whose tool list cannot be fetched, is
+// logged and skipped unless it has a saved list; MCP servers are third-party
+// subprocesses/endpoints and a single broken one must not prevent the rest
+// from being usable or take down the agent. ConnectMCP itself therefore does
+// not fail for per-server problems; its error return continues to exist for
+// conditions that would leave the registry in an inconsistent state (there are
+// currently none).
 //
-// Each session is wrapped in mcpServerSession: it is expected to outlive the
-// server's own session (servers MAY terminate at any time; the SDK treats
-// that as terminal), so a dead session is redialed through the same config
-// on the next tool call rather than bricking the server's tools for the
-// agent's lifetime.
-//
-// Two more per-tool failure modes are handled the same way, with a
-// slog.Warn rather than slog.Error since these are expected in the wild
-// rather than exceptional: a normalized name that still fails the
-// Anthropic API's name grammar (e.g. exceeds 128 characters) is skipped
-// rather than registered invalid, and a normalized name that collides with
-// one already registered earlier in this same ConnectMCP call is skipped
-// rather than silently shadowing the first (Registry.Register overwrites
-// same-name entries with no warning of its own).
-//
-// The returned shutdown func closes every session that was successfully
-// connected. It is always non-nil and safe to call even if every server was
-// skipped.
+// The returned shutdown func closes every client the set owns. It is always
+// non-nil and safe to call even if every server was skipped.
 //
 // dial builds the transport for a via_executor entry and httpFactory the HTTP
 // side of a direct-URL one; either may be nil, and each is consulted only for
-// the entries it owns (see dialMCPServer). toolOpts carries the per-agent
+// the entries it owns (see dialMCPTransport). toolOpts carries the per-agent
 // scrub function and is absent for a runtime with no owner.
 func ConnectMCP(ctx context.Context, r *Registry, cfg MCPConfig, p OutputPolicy, env []string, dial MCPDialer, httpFactory MCPHTTPFactory, toolOpts ...MCPToolOptions) (func(), error) {
 	var opts MCPToolOptions
 	if len(toolOpts) > 0 {
 		opts = toolOpts[0]
 	}
-
-	var refs []*mcpServerSession
-
-	// registeredNames tracks every mcp__server__tool name registered so far
-	// across ALL servers processed by this ConnectMCP call, mapping it to a
-	// description of the tool that claimed it first. Two distinct
-	// (server, tool) pairs can normalize to the same name (e.g. servers
-	// "my-server"/"my_server", or tools "list-items"/"list_items" on the
-	// same server); since Registry.Register silently replaces a duplicate
-	// name, the later one must be skipped here instead, with a warning
-	// naming both sources.
-	registeredNames := make(map[string]string)
-
+	set := NewMCPSet(r, p, opts.Scrub)
+	servers := make([]MCPServer, 0, len(cfg.MCPServers))
 	for name, sc := range cfg.MCPServers {
-		session, health, err := dialMCPServer(ctx, name, sc, env, dial, httpFactory)
-		if err != nil {
-			// The reason is named, not swallowed: for a via_executor entry the
-			// operator needs to see WHICH resolution step failed, and for an
-			// OAuth-backed one the reason carries the login hint.
-			slog.Error("agent/tools: mcp: failed to connect to server, skipping", "server", name, "error", err)
-			continue
-		}
-
-		// The redial closure carries BOTH factories, so a session that dies and
-		// is replaced mid-life goes back through the same executor resolution and
-		// the same owner-bound credential lookup. Capturing them here (rather
-		// than re-reading anything later) is what keeps a reconnect from
-		// silently degrading into an anonymous dial.
-		ref := &mcpServerSession{name: name, sess: session, health: health, dial: func(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-			return dialMCPServer(ctx, name, sc, env, dial, httpFactory)
-		}}
-
-		if err := registerMCPServerTools(ctx, r, name, ref, p, registeredNames, opts.Scrub); err != nil {
-			slog.Error("agent/tools: mcp: failed to list tools, skipping server", "server", name, "error", err)
-			ref.close()
-			continue
-		}
-
-		refs = append(refs, ref)
+		servers = append(servers, NewMCPServer(name, sc, env, dial, httpFactory))
 	}
-
-	shutdown := func() {
-		for _, ref := range refs {
-			ref.close()
-		}
+	for _, warning := range set.Reload(ctx, servers) {
+		slog.Warn("agent/tools: mcp", "warning", warning)
 	}
-	return shutdown, nil
+	return set.Close, nil
 }
 
 // MCPDialer builds the transport for one via_executor server, resolving the
@@ -338,58 +280,6 @@ func mcpClientOptions() *mcp.ClientOptions {
 	}
 }
 
-// dialMCPServer connects to a single configured server, choosing a via_executor,
-// stdio or HTTP transport based on the config. A stdio server is spawned under
-// env (ToolOpts.Env) when one is pinned, else the process environment — the same
-// base every other subprocess-spawning tool uses.
-//
-// httpFactory is consulted for a DIRECT-URL entry only, and only when the entry
-// carries no Authorization header of its own. A stdio server's argv, a
-// via_executor entry's synthetic URL and an entry with an explicit
-// Authorization all mean "this entry's transport is already decided", so no
-// owner-bound, daemon-side credential is looked up for them.
-//
-// The returned health is nil for a transport that cannot report an observed
-// exit (a local stdio subprocess, an HTTP endpoint); call() reads it to decide
-// whether an error is retryable.
-func dialMCPServer(ctx context.Context, name string, sc MCPServerConfig, env []string, dial MCPDialer, httpFactory MCPHTTPFactory) (*mcp.ClientSession, MCPServerHealth, error) {
-	var transport mcp.Transport
-	switch {
-	case sc.ViaExecutor != nil:
-		if dial == nil {
-			return nil, nil, fmt.Errorf("mcp: server %q: via_executor requires the executor plane (set RAFIKI_EXECUTORS_ENABLED=1 and RAFIKI_DB)", name)
-		}
-		tr, err := dial(ctx, name, sc)
-		if err != nil {
-			return nil, nil, fmt.Errorf("mcp: server %q: %w", name, err)
-		}
-		transport = tr
-	case sc.Command != "":
-		cmd := exec.Command(sc.Command, sc.Args...)
-		cmd.Env = mcpServerEnv(env, sc.Env)
-		transport = &mcp.CommandTransport{Command: cmd}
-	case sc.URL != "":
-		handler, httpClient, err := mcpHTTPClient(ctx, name, sc, httpFactory)
-		if err != nil {
-			return nil, nil, fmt.Errorf("mcp: server %q: %w", name, err)
-		}
-		transport = &mcp.StreamableClientTransport{Endpoint: sc.URL, HTTPClient: httpClient, OAuthHandler: handler}
-	default:
-		return nil, nil, fmt.Errorf("mcp: server %q has neither command nor url configured", name)
-	}
-
-	client := mcp.NewClient(&mcp.Implementation{Name: mcpClientName}, mcpClientOptions())
-	session, err := client.Connect(ctx, transport, nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("mcp: connecting to server %q: %w", name, err)
-	}
-	var health MCPServerHealth
-	if h, ok := transport.(MCPServerHealth); ok {
-		health = h
-	}
-	return session, health, nil
-}
-
 // mcpHTTPClient builds the (handler, client) pair one direct-URL entry dials
 // with. It is the ONLY place the HTTP factory is consulted, and the two rules
 // it enforces are the whole point of the seam:
@@ -416,27 +306,27 @@ func mcpHTTPClient(ctx context.Context, name string, sc MCPServerConfig, factory
 	}
 
 	var handler auth.OAuthHandler
-	client := &http.Client{}
-	base := http.RoundTripper(http.DefaultTransport)
+	var client *http.Client
 	if factory != nil && !hasHeader(sc.Headers, "Authorization") {
 		h, c, err := factory(ctx, name, sc.URL, sc.Headers)
 		if err != nil {
 			return nil, nil, err
 		}
 		handler = h
-		if c != nil {
-			client = c
-			if c.Transport != nil {
-				base = c.Transport
-			}
-		}
+		client = c
 	}
-
-	if handler == nil && len(sc.Headers) == 0 {
-		if factory == nil {
+	if client == nil {
+		if factory == nil && handler == nil && len(sc.Headers) == 0 {
 			return nil, http.DefaultClient, nil
 		}
+		client = &http.Client{}
+	}
+	if handler == nil && len(sc.Headers) == 0 {
 		return nil, client, nil
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
 	}
 	wrapped := *client
 	wrapped.Transport = headerRoundTripper{endpoint: endpoint, headers: sc.Headers, base: base}
@@ -452,186 +342,6 @@ func hasHeader(headers map[string]string, key string) bool {
 		}
 	}
 	return false
-}
-
-// mcpRedialCooldown throttles reconnection attempts after a FAILED dial: a
-// dead server would otherwise be re-dialed on every tool call the model
-// makes (connection-refused fails in milliseconds, so a hot retry loop is
-// cheap to enter). Successful dials do not set it — a session that dies
-// moments after connecting is redialed immediately, since each attempt costs
-// a real HTTP round trip, not a hammering loop.
-const mcpRedialCooldown = 2 * time.Second
-
-// mcpServerSession couples one configured server with its live client
-// session and knows how to replace a dead one.
-//
-// The go-sdk treats a server-side session termination as TERMINAL: per the
-// MCP spec a server MAY terminate a session at any time, after which a
-// reconnecting client gets HTTP 404; the SDK maps that to ErrSessionMissing,
-// fails the connection, and every later CallTool on it returns "client is
-// closing" forever (its own docs cite this as too strict — issue #683 — but
-// neither v1.7.0 nor v1.8.0 re-initializes). A fundi agent holds its MCP
-// sessions for its whole lifetime — days — so any server restart or session
-// eviction would otherwise permanently brick every mcp__ tool from that
-// server while Definitions() still advertises them.
-//
-// call() therefore treats a dead-session error as recoverable: drop the
-// session, dial a fresh one through the same config, and retry the call
-// once. Tool REGISTRATION is deliberately not refreshed on redial: the
-// registered names must stay stable for the model across the agent's
-// lifetime, and a server that starts answering differently mid-session is a
-// problem for the human to notice, not for a retry to paper over.
-type mcpServerSession struct {
-	name string
-	// dial (re)connects to the server. Derived from the MCPServerConfig in
-	// production; tests inject an in-memory equivalent.
-	dial func(context.Context) (*mcp.ClientSession, MCPServerHealth, error)
-
-	mu   sync.Mutex
-	sess *mcp.ClientSession
-	// health is the CURRENT session's exit record, if its transport has one.
-	// call() reads it to tell an OBSERVED process exit from an ambiguous
-	// transport death: the first must not be retried (replaying a
-	// non-idempotent tool against a server that just died is a side effect the
-	// model has to see), the second may be.
-	health     MCPServerHealth
-	lastRedial time.Time
-}
-
-// current returns the live session, dialing a new one if the stored session
-// was dropped. Failed dials set mcpRedialCooldown; a call inside the
-// cooldown window fails fast rather than re-attempting the dial.
-func (s *mcpServerSession) current(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sess != nil {
-		return s.sess, s.health, nil
-	}
-	if !s.lastRedial.IsZero() && time.Since(s.lastRedial) < mcpRedialCooldown {
-		return nil, nil, fmt.Errorf("mcp: server %q is unreachable (redial attempted %v ago)", s.name, time.Since(s.lastRedial).Round(time.Millisecond))
-	}
-	sess, health, err := s.dial(ctx)
-	if err != nil {
-		s.lastRedial = time.Now()
-		return nil, nil, fmt.Errorf("mcp: redialing server %q: %w", s.name, err)
-	}
-	s.sess = sess
-	s.health = health
-	return sess, health, nil
-}
-
-// noteDead drops the stored session if it is still the one that failed —
-// a concurrent redial may have already replaced it. The failed session
-// object itself is simply dropped: the SDK's connection loops have already
-// exited by the time its errors reach us (terminal failure is signaled
-// before CallTool returns), and Close on it would be a no-op at best.
-func (s *mcpServerSession) noteDead(sess *mcp.ClientSession) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sess == sess {
-		s.sess = nil
-	}
-}
-
-// call performs one CallTool against the live session, recovering once from
-// a dead session by redialing and retrying. Every other error — including
-// tool-level failures (which arrive as IsError results, not Go errors) and
-// caller-side context cancellation — passes through untouched.
-func (s *mcpServerSession) call(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
-	sess, health, err := s.current(ctx)
-	if err != nil {
-		return nil, err
-	}
-	// The exit record is read BEFORE the call and consulted on the SAME
-	// transport after it. Both halves matter:
-	//
-	//   - before, because a server that died while the session sat IDLE has an
-	//     exit record too, and that death is not this call's: the next call is
-	//     supposed to redial silently (the agent never learns of it). Only an
-	//     exit observed DURING the call suppresses the retry.
-	//   - the same transport, because a concurrent call may have redialled and
-	//     replaced the session; the record that explains THIS failure belongs to
-	//     the session that failed.
-	_, _, exitedBefore := exitOf(health)
-	res, err := sess.CallTool(ctx, params)
-	if err == nil || !deadSession(err) {
-		return res, err
-	}
-	if status, tail, ok := exitOf(health); ok && !exitedBefore {
-		// The executor SAW the process end while this call was in flight.
-		// Retrying would replay a possibly non-idempotent tool against a server
-		// that just died, and would repeat itself on every call while it
-		// crash-loops. The session is dropped so the next call redials.
-		s.noteDead(sess)
-		if tail == "" {
-			return nil, fmt.Errorf("mcp: calling tool %q: server %q exited (%s); not retried", params.Name, s.name, status)
-		}
-		return nil, fmt.Errorf("mcp: calling tool %q: server %q exited (%s): %s; not retried", params.Name, s.name, status, tail)
-	}
-	s.noteDead(sess)
-	slog.Warn("agent/tools: mcp: session to server died; redialing", "server", s.name)
-	fresh, _, rerr := s.current(ctx)
-	if rerr != nil {
-		return nil, fmt.Errorf("mcp: calling tool %q: %w (session to server %q was dead and redial failed: %v)", params.Name, err, s.name, rerr)
-	}
-	return fresh.CallTool(ctx, params)
-}
-
-// exitOf reports whether health's server process was seen to end, and how. It
-// reads the health FLAG rather than an error value, because the SDK wraps and
-// unwraps errors on the way up — an error identity would be a rule that
-// silently stops holding after an SDK bump. A nil health (a local subprocess, an
-// HTTP endpoint) never reports an exit.
-func exitOf(health MCPServerHealth) (status, tail string, ok bool) {
-	if health == nil {
-		return "", "", false
-	}
-	return health.Exited()
-}
-
-// deadSession reports whether err means "this session is finished and no
-// amount of retrying it will help" — the signal to redial. Two public
-// sentinels carry most terminal shapes: ErrSessionMissing (HTTP 404 on a
-// reconnect — the server terminated the session) and ErrConnectionClosed,
-// which mcp.call wraps AROUND the internal jsonrpc2 closing errors
-// ("client is closing"/"server is closing"). The io.EOF pair covers the
-// transport dying under an in-flight call, which no sentinel is guaranteed
-// to wrap on every transport (the in-memory pair surfaces a bare io.EOF);
-// a live connection never legitimately ends a call with EOF. ErrClosedPipe
-// and net.ErrClosed are the same signal one step earlier, in the race
-// against the client's own read loop: after a server-side death the call
-// whose write reaches the dead pipe first surfaces io: read/write on
-// closed pipe rather than the terminal error the read loop would have
-// produced, and a network transport reset by the server surfaces use of
-// closed network connection the same way. A live session never
-// legitimately ends a call with any of them, which is the whole test this
-// function makes. Caller-side context cancellation is excluded: the CALL
-// gave up, the session did not die.
-func deadSession(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	return errors.Is(err, mcp.ErrSessionMissing) ||
-		errors.Is(err, mcp.ErrConnectionClosed) ||
-		errors.Is(err, io.EOF) ||
-		errors.Is(err, io.ErrUnexpectedEOF) ||
-		errors.Is(err, io.ErrClosedPipe) ||
-		errors.Is(err, net.ErrClosed)
-}
-
-// close drops the live session, if any. Safe to call repeatedly.
-func (s *mcpServerSession) close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.sess != nil {
-		if err := s.sess.Close(); err != nil {
-			slog.Warn("agent/tools: mcp: error closing session", "server", s.name, "error", err)
-		}
-		s.sess = nil
-	}
 }
 
 // headerRoundTripper injects a configured entry's headers (e.g. a static
@@ -709,34 +419,26 @@ func sameMCPOrigin(u, endpoint *url.URL) bool {
 	return strings.EqualFold(u.Scheme, endpoint.Scheme) && strings.EqualFold(u.Host, endpoint.Host)
 }
 
-// registerMCPServerTools lists session's tools and registers each on r under
+// registerMCPServerTools lists client's tools and registers each on r under
 // its normalized mcp__<server>__<tool> name. All tools registered by one
-// call share a spillCounter (see newMCPToolFunc), giving each a distinct
-// fallback spill name when called outside a real agentloop turn.
+// call share a spillCounter, giving each a distinct fallback spill name when
+// called outside a real agentloop turn.
 //
 // registeredNames tracks every name registered so far across the whole
-// ConnectMCP call (not just this server) so a normalization collision — two
-// distinct tools whose names fold to the same mcp__server__tool string — is
+// registration pass (not just this server) so a normalization collision (two
+// distinct tools whose names fold to the same mcp__server__tool string) is
 // caught and the later one skipped, rather than silently shadowing the
 // first via Registry.Register's overwrite semantics.
-func registerMCPServerTools(ctx context.Context, r *Registry, serverName string, ref *mcpServerSession, p OutputPolicy, registeredNames map[string]string, scrub func(string) string) error {
-	session, _, err := ref.current(ctx)
+func registerMCPServerTools(ctx context.Context, r *Registry, serverName string, client *MCPClient, p OutputPolicy, registeredNames map[string]string, scrub func(string) string) error {
+	tools, _, err := client.Tools(ctx)
 	if err != nil {
 		return fmt.Errorf("mcp: listing tools for server %q: %w", serverName, err)
 	}
-	res, err := session.ListTools(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("mcp: listing tools for server %q: %w", serverName, err)
-	}
-
-	normServer := normalizeMCPName(serverName)
+	normServer := NormalizeMCPName(serverName)
 	var spillCounter atomic.Int64
-	for _, t := range res.Tools {
-		name := fmt.Sprintf("mcp__%s__%s", normServer, normalizeMCPName(t.Name))
+	for _, t := range tools {
+		name := fmt.Sprintf("mcp__%s__%s", normServer, NormalizeMCPName(t.Name))
 		if !anthropicToolNameRE.MatchString(name) {
-			// A single invalid name 400s the ENTIRE tools array on the next
-			// turn, disabling every tool - so this tool is skipped rather
-			// than registered under a name the API will reject.
 			slog.Warn("agent/tools: mcp: skipping tool whose normalized name is invalid for the Anthropic API", "server", serverName, "tool", t.Name, "normalized_name", name)
 			continue
 		}
@@ -744,22 +446,25 @@ func registerMCPServerTools(ctx context.Context, r *Registry, serverName string,
 			slog.Warn("agent/tools: mcp: skipping tool whose normalized name collides with an already-registered tool", "server", serverName, "tool", t.Name, "normalized_name", name, "colliding_with", origin)
 			continue
 		}
-
 		registeredNames[name] = fmt.Sprintf("server %q, tool %q", serverName, t.Name)
-		adapter := &mcpAdapter{
-			name:           name,
-			description:    scrubDescription(scrub, t.Description),
-			rawSchema:      rawSchemaJSON(t.InputSchema),
-			ref:            ref,
-			toolName:       t.Name,
-			registeredName: name,
-			p:              p,
-			spillCounter:   &spillCounter,
-			scrub:          scrub,
-		}
-		r.Register(adapter)
+		r.Register(newMCPAdapter(name, t, client, p, &spillCounter, scrub))
 	}
 	return nil
+}
+
+// newMCPAdapter builds the Tool that dispatches one MCP tool through client.
+func newMCPAdapter(registeredName string, t MCPTool, client *MCPClient, p OutputPolicy, spillCounter *atomic.Int64, scrub func(string) string) *mcpAdapter {
+	return &mcpAdapter{
+		name:           registeredName,
+		description:    scrubDescription(scrub, t.Description),
+		rawSchema:      t.InputSchema,
+		client:         client,
+		toolName:       t.Name,
+		registeredName: registeredName,
+		p:              p,
+		spillCounter:   spillCounter,
+		scrub:          scrub,
+	}
 }
 
 // scrubDescription hides the owner's secret values in a tool description the
@@ -779,7 +484,7 @@ type mcpAdapter struct {
 	name           string
 	description    string
 	rawSchema      json.RawMessage
-	ref            *mcpServerSession
+	client         *MCPClient
 	toolName       string
 	registeredName string
 	p              OutputPolicy
@@ -800,12 +505,16 @@ func (a *mcpAdapter) Execute(ctx context.Context, input ToolInput) (ToolResult, 
 		args = rawIn
 	}
 
-	res, err := a.ref.call(ctx, &mcp.CallToolParams{Name: a.toolName, Arguments: args})
+	res, err := a.client.Call(ctx, &mcp.CallToolParams{Name: a.toolName, Arguments: args})
 	if err != nil {
 		// A JSON-RPC error response carries text the SERVER wrote, and it
 		// reaches the model as a tool error, the capture and the always-exported
 		// error span. Scrub it here, the one place a protocol error crosses into
 		// the daemon.
+		var unavailable *unavailableError
+		if errors.As(err, &unavailable) {
+			return ToolResult{}, a.scrubError(err)
+		}
 		return ToolResult{}, a.scrubError(fmt.Errorf("mcp: calling tool %q: %w", a.toolName, err))
 	}
 	if res == nil {
@@ -898,12 +607,6 @@ var nonTokenChars = regexp.MustCompile(`[^a-zA-Z0-9_]`)
 // combined name past 128 characters is still invalid even though every
 // character in it is otherwise legal.
 var anthropicToolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
-
-// normalizeMCPName folds every character outside [a-zA-Z0-9_] to an
-// underscore (see nonTokenChars).
-func normalizeMCPName(s string) string {
-	return nonTokenChars.ReplaceAllString(s, "_")
-}
 
 // mcpServerEnv builds the environment for a stdio MCP server: the daemon's own,
 // minus everything rafiki owns, plus the server's configured values.

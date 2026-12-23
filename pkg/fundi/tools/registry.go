@@ -679,6 +679,37 @@ func (r *Registry) Retains(name string) bool {
 	return ok
 }
 
+// Swap replaces the named tools in one lock: remove is dropped and add is
+// registered together, so a turn never sees half a dynamic tool set.
+func (r *Registry) Swap(remove []string, add []Tool) {
+	type entry struct {
+		def msg.ToolDef
+		fn  func(context.Context, json.RawMessage) (toolmeta.Result, error)
+	}
+	entries := make([]entry, 0, len(add))
+	for _, t := range add {
+		t := t
+		def := BuildDef(t)
+		entries = append(entries, entry{def: def, fn: func(ctx context.Context, input json.RawMessage) (toolmeta.Result, error) {
+			result, err := t.Execute(ctx, ToolInput(input))
+			if err != nil {
+				return toolmeta.Result{}, err
+			}
+			return result.toToolmeta(), nil
+		}})
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, name := range remove {
+		delete(r.defs, name)
+		delete(r.fns, name)
+	}
+	for _, e := range entries {
+		r.defs[e.def.Name] = e.def
+		r.fns[e.def.Name] = e.fn
+	}
+}
+
 // Remove unregisters the named tool if it is present. It exists for a runtime
 // that rebuilds a DYNAMIC tool inventory (the skill tool after a /clear) and
 // finds it now has nothing to offer, so tools[] and the prompt cannot disagree.

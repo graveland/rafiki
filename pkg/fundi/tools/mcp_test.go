@@ -94,27 +94,24 @@ func newBigOutputMCPServer(serverName, toolName, output string) *mcp.Server {
 	return server
 }
 
-// inMemoryRef connects an in-process server the way connectInMemory did, but
-// wraps it in the redialable mcpServerSession, whose dial creates a FRESH
-// transport pair (and a fresh client) on every call — the in-process analogue
-// of a server that restarted and accepts a new initialize between calls.
-// The session is closed automatically via t.Cleanup.
-func inMemoryRef(t *testing.T, server *mcp.Server) *mcpServerSession {
+// inMemoryRef builds an MCPClient over an in-process server whose dial creates
+// a FRESH transport pair (and a fresh client) on every call — the in-process
+// analogue of a server that restarted and accepts a new initialize between
+// calls. The client is closed automatically via t.Cleanup.
+func inMemoryRef(t *testing.T, server *mcp.Server) *MCPClient {
 	t.Helper()
-	ctx := context.Background()
-	ref := &mcpServerSession{name: "test-server", dial: func(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
-			return nil, nil, err
-		}
-		client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
-		sess, err := client.Connect(ctx, clientTransport, nil)
-		return sess, nil, err
-	}}
-	sess, _, err := ref.dial(ctx)
-	assert.NewAborting(t).NoError(err, "dial")
-	ref.sess = sess
-	t.Cleanup(ref.close)
+	ref := NewMCPClient(MCPServer{
+		Name:   "test-server",
+		Digest: "test-server-digest",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+				return nil, err
+			}
+			return clientTransport, nil
+		},
+	}, nil)
+	t.Cleanup(ref.Close)
 	return ref
 }
 
@@ -275,13 +272,10 @@ func TestConnectMCPSkipsServerWithNoCommandOrURL(t *testing.T) {
 // production regexp.
 var anthropicToolNameRETest = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
 
-// TestRegisterMCPServerToolsNormalizesDotsAndOtherSeparators covers the T13
-// correctness fix: a real MCP tool name containing a dot (very common, e.g.
-// "github.create_issue") or a space must normalize to an all-underscores
-// name that satisfies Anthropic's ^[a-zA-Z0-9_-]{1,128}$ grammar and remain
-// callable under that name. Before this fix, normalizeMCPName replaced only
-// hyphens, so a dotted name produced an INVALID tool name that would 400
-// the entire tools array on the next turn.
+// TestRegisterMCPServerToolsNormalizesDotsAndOtherSeparators covers a real MCP
+// tool name containing a dot (very common, e.g. "github.create_issue") or a
+// space normalizing to an all-underscores name that satisfies Anthropic's
+// ^[a-zA-Z0-9_-]{1,128}$ grammar and remaining callable under that name.
 func TestRegisterMCPServerToolsNormalizesDotsAndOtherSeparators(t *testing.T) {
 	c := assert.NewAborting(t)
 	const oddName = "github.create issue"
@@ -384,7 +378,7 @@ func TestRegisterMCPServerToolsClipsOversizedOutput(t *testing.T) {
 }
 
 // TestMCPSessionRecoversAfterServerSideDeath covers the resilience contract
-// that motivated mcpServerSession: an MCP server MAY terminate a session at
+// that motivated the reconnecting MCP client: an MCP server MAY terminate a session at
 // any time (pod restart, rmcp session eviction after the SSE stream drops),
 // after which the go-sdk marks the client connection terminal and every
 // CallTool on it would fail forever. The next call after the server-side
@@ -395,31 +389,30 @@ func TestMCPSessionRecoversAfterServerSideDeath(t *testing.T) {
 	server := newTestMCPServer("test-server")
 	ctx := context.Background()
 
-	// Same dial shape as inMemoryRef, plus a record of the CURRENT
-	// connection's server-side session so the test can kill it — the
-	// in-process analogue of the server dropping the session.
 	var (
-		mu   sync.Mutex
-		last *mcp.ServerSession
+		mu    sync.Mutex
+		last  *mcp.ServerSession
+		dials int
 	)
-	ref := &mcpServerSession{name: "test-server"}
-	ref.dial = func(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		ssess, err := server.Connect(ctx, serverTransport, nil)
-		if err != nil {
-			return nil, nil, err
-		}
-		mu.Lock()
-		last = ssess
-		mu.Unlock()
-		client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
-		sess, err := client.Connect(ctx, clientTransport, nil)
-		return sess, nil, err
-	}
-	sess, _, err := ref.dial(ctx)
-	c.NoError(err, "initial dial")
-	ref.sess = sess
-	t.Cleanup(ref.close)
+	ref := NewMCPClient(MCPServer{
+		Name:   "test-server",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			mu.Lock()
+			dials++
+			mu.Unlock()
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			ssess, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			last = ssess
+			mu.Unlock()
+			return clientTransport, nil
+		},
+	}, nil)
+	t.Cleanup(ref.Close)
 
 	r := NewRegistry()
 	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
@@ -438,6 +431,10 @@ func TestMCPSessionRecoversAfterServerSideDeath(t *testing.T) {
 	out = outRes.Text
 	c.NoError(err, "post-kill call should recover via redial")
 	c.Eq("42", out, "post-kill call: expected")
+	mu.Lock()
+	got := dials
+	mu.Unlock()
+	c.Eq(2, got, "dial count")
 }
 
 // TestMCPSessionRedialFailureIsReported covers the failure side: when the
@@ -446,16 +443,47 @@ func TestMCPSessionRecoversAfterServerSideDeath(t *testing.T) {
 // cooldown window fails fast without re-attempting the dial.
 func TestMCPSessionRedialFailureIsReported(t *testing.T) {
 	c := assert.NewAborting(t)
-	session := inMemoryRef(t, newTestMCPServer("test-server"))
+	server := newTestMCPServer("test-server")
 	ctx := context.Background()
+
+	var (
+		mu    sync.Mutex
+		last  *mcp.ServerSession
+		fail  bool
+		dials int
+	)
+	session := NewMCPClient(MCPServer{
+		Name:   "test-server",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			mu.Lock()
+			dials++
+			failing := fail
+			mu.Unlock()
+			if failing {
+				return nil, errors.New("dial boom")
+			}
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			ssess, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			last = ssess
+			mu.Unlock()
+			return clientTransport, nil
+		},
+	}, nil)
+	t.Cleanup(session.Close)
 
 	r := NewRegistry()
 	c.NoError(registerMCPServerTools(ctx, r, "srv", session, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
-	session.dial = func(_ context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-		return nil, nil, errors.New("dial boom")
-	}
-	session.close() // drop the live session: the next call must redial
+	mu.Lock()
+	ss := last
+	fail = true
+	mu.Unlock()
+	c.NoError(ss.Close(), "server-side close")
 
 	_, err := r.Execute(ctx, "mcp__srv__add", json.RawMessage(`{"a":1,"b":2}`))
 	c.False(err == nil || !strings.Contains(err.Error(), "dial boom"), "expected the redial failure to surface, got %v", err)
@@ -535,7 +563,8 @@ func TestLoadMCPConfigAcceptsViaExecutor(t *testing.T) {
 func TestDialMCPServerWithoutADialerFailsClosed(t *testing.T) {
 	c := assert.NewCollecting(t)
 	sc := MCPServerConfig{ViaExecutor: &MCPViaExecutor{Selector: "name=x", Command: "hesabu"}}
-	_, _, err := dialMCPServer(context.Background(), "hesabu", sc, nil, nil, nil)
+	srv := NewMCPServer("hesabu", sc, nil, nil, nil)
+	_, err := srv.Dial(context.Background())
 	c.Require().Error(err, "a via_executor server dialled with no dialer")
 	c.StrContains(err.Error(), "via_executor requires the executor plane", "error")
 	c.StrContains(err.Error(), "RAFIKI_EXECUTORS_ENABLED=1", "error names the knob")
@@ -559,6 +588,14 @@ type fakeMCPHealth struct {
 }
 
 func (h *fakeMCPHealth) Exited() (string, string, bool) { return h.status, h.tail, h.exited }
+
+// healthTransport lets an in-memory transport carry a fake exit record.
+type healthTransport struct {
+	mcp.Transport
+	health MCPServerHealth
+}
+
+func (t *healthTransport) Exited() (string, string, bool) { return t.health.Exited() }
 
 // sequencedHealth answers "not exited" to the FIRST Exited() call and "exited"
 // to every one after it. call() reads the record once before the call and once
@@ -588,42 +625,37 @@ func TestMCPCallDoesNotRetryAnObservedExit(t *testing.T) {
 		mu    sync.Mutex
 		last  *mcp.ServerSession
 		dials int
-		// The exit appears only from the second Exited() read, i.e. while the
-		// call is in flight.
-		health = &sequencedHealth{}
-		ref    = &mcpServerSession{name: "test-server"}
 	)
-	ref.dial = func(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-		mu.Lock()
-		dials++
-		mu.Unlock()
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		ssess, err := server.Connect(ctx, serverTransport, nil)
-		if err != nil {
-			return nil, nil, err
-		}
-		mu.Lock()
-		last = ssess
-		mu.Unlock()
-		client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
-		sess, err := client.Connect(ctx, clientTransport, nil)
-		return sess, health, err
-	}
-	sess, h, err := ref.dial(ctx)
-	c.NoError(err, "initial dial")
-	ref.sess, ref.health = sess, h
-	t.Cleanup(ref.close)
+	health := &sequencedHealth{}
+	ref := NewMCPClient(MCPServer{
+		Name:   "test-server",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			mu.Lock()
+			dials++
+			mu.Unlock()
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			ssess, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			last = ssess
+			mu.Unlock()
+			return &healthTransport{Transport: clientTransport, health: health}, nil
+		},
+	}, nil)
+	t.Cleanup(ref.Close)
 
 	r := NewRegistry()
 	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
 	_ = last
-	// The client's session is finished, so the call fails the way a dead session
-	// does; health reports the observed exit only from the second read on, i.e.
-	// while that call is in flight.
+	sess := ref.currentSession()
+	c.NotNil(sess, "no live session")
 	c.NoError(sess.Close(), "client-side close")
 
-	_, err = r.Execute(ctx, "mcp__srv__add", json.RawMessage(`{"a":1,"b":2}`))
+	_, err := r.Execute(ctx, "mcp__srv__add", json.RawMessage(`{"a":1,"b":2}`))
 	c.Require().Error(err, "the call succeeded against a dead server")
 	c.StrContains(err.Error(), "not retried", "error")
 	c.StrContains(err.Error(), "exit code 1", "error carries the exit status")
@@ -646,28 +678,26 @@ func TestMCPCallRetriesAnAmbiguousDeath(t *testing.T) {
 		mu    sync.Mutex
 		last  *mcp.ServerSession
 		dials int
-		ref   = &mcpServerSession{name: "test-server"}
 	)
-	ref.dial = func(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-		mu.Lock()
-		dials++
-		mu.Unlock()
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		ssess, err := server.Connect(ctx, serverTransport, nil)
-		if err != nil {
-			return nil, nil, err
-		}
-		mu.Lock()
-		last = ssess
-		mu.Unlock()
-		client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
-		sess, err := client.Connect(ctx, clientTransport, nil)
-		return sess, &fakeMCPHealth{}, err
-	}
-	sess, h, err := ref.dial(ctx)
-	c.NoError(err, "initial dial")
-	ref.sess, ref.health = sess, h
-	t.Cleanup(ref.close)
+	ref := NewMCPClient(MCPServer{
+		Name:   "test-server",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			mu.Lock()
+			dials++
+			mu.Unlock()
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			ssess, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			mu.Lock()
+			last = ssess
+			mu.Unlock()
+			return &healthTransport{Transport: clientTransport, health: &fakeMCPHealth{}}, nil
+		},
+	}, nil)
+	t.Cleanup(ref.Close)
 
 	r := NewRegistry()
 	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
@@ -698,37 +728,33 @@ func TestMCPCallRetriesAfterAnIdleExit(t *testing.T) {
 	var (
 		mu    sync.Mutex
 		dials int
-		ref   = &mcpServerSession{name: "test-server"}
-		// The FIRST transport's record: the process died with no call in
-		// flight. The redial gets a fresh, healthy one.
-		health = &fakeMCPHealth{exited: true, status: "exit code 1", tail: "restarting"}
 	)
-	ref.dial = func(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
-		mu.Lock()
-		dials++
-		h := health
-		mu.Unlock()
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
-			return nil, nil, err
-		}
-		client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
-		sess, err := client.Connect(ctx, clientTransport, nil)
-		return sess, h, err
-	}
-	sess, h, err := ref.dial(ctx)
-	c.NoError(err, "initial dial")
-	ref.sess, ref.health = sess, h
-	t.Cleanup(ref.close)
+	health := &fakeMCPHealth{exited: true, status: "exit code 1", tail: "restarting"}
+	ref := NewMCPClient(MCPServer{
+		Name:   "test-server",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			mu.Lock()
+			dials++
+			h := health
+			mu.Unlock()
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+				return nil, err
+			}
+			return &healthTransport{Transport: clientTransport, health: h}, nil
+		},
+	}, nil)
+	t.Cleanup(ref.Close)
 
 	r := NewRegistry()
 	c.NoError(registerMCPServerTools(ctx, r, "srv", ref, OutputPolicy{}, make(map[string]string), nil), "registerMCPServerTools")
 
-	// The session is finished and the transport already records the exit: the
-	// idle death case.
+	sess := ref.currentSession()
+	c.NotNil(sess, "no live session")
 	c.NoError(sess.Close(), "client-side close")
 	mu.Lock()
-	health = &fakeMCPHealth{} // the redial's session is healthy
+	health = &fakeMCPHealth{}
 	mu.Unlock()
 
 	res, err := r.Execute(ctx, "mcp__srv__add", json.RawMessage(`{"a":1,"b":2}`))

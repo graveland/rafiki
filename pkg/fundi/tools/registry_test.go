@@ -270,3 +270,63 @@ func TestNoticeRegistryMaterializeOnlyScrubsBeforeClipping(t *testing.T) {
 	c.True(len(text) <= toolmeta.MaxToolResultSize)
 	finish(true)
 }
+
+func TestRegistrySwapReplacesToolsInOneLock(t *testing.T) {
+	c := assert.NewAborting(t)
+	r := NewRegistry()
+	r.Register(&testEchoTool{name: "old", desc: "old", schema: Schema{Type: "object"}, result: "old"})
+	r.Register(&testEchoTool{name: "keep", desc: "keep", schema: Schema{Type: "object"}, result: "keep"})
+	r.Swap([]string{"old", "missing"}, []Tool{
+		&testEchoTool{name: "keep", desc: "keep2", schema: Schema{Type: "object"}, result: "keep2"},
+		&testEchoTool{name: "new", desc: "new", schema: Schema{Type: "object"}, result: "new"},
+	})
+	defs := r.Definitions()
+	names := toolNames(defs)
+	c.EqDeep([]string{"keep", "new"}, names, "names after Swap")
+	res, err := r.Execute(context.Background(), "new", json.RawMessage(`{}`))
+	c.Require().NoError(err, "execute new")
+	c.Eq("new", res.Text, "new result")
+	_, err = r.Execute(context.Background(), "old", json.RawMessage(`{}`))
+	c.Error(err, "removed tool must be gone")
+}
+
+func TestRegistrySwapIsAtomicForConcurrentReaders(t *testing.T) {
+	r := NewRegistry()
+	r.Register(&testEchoTool{name: "a1", desc: "a1", schema: Schema{Type: "object"}, result: "a1"})
+	r.Register(&testEchoTool{name: "a2", desc: "a2", schema: Schema{Type: "object"}, result: "a2"})
+	setA := []Tool{
+		&testEchoTool{name: "a1", desc: "a1", schema: Schema{Type: "object"}, result: "a1"},
+		&testEchoTool{name: "a2", desc: "a2", schema: Schema{Type: "object"}, result: "a2"},
+	}
+	setB := []Tool{
+		&testEchoTool{name: "b1", desc: "b1", schema: Schema{Type: "object"}, result: "b1"},
+		&testEchoTool{name: "b2", desc: "b2", schema: Schema{Type: "object"}, result: "b2"},
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 100; i++ {
+			if i%2 == 0 {
+				r.Swap([]string{"a1", "a2"}, setB)
+			} else {
+				r.Swap([]string{"b1", "b2"}, setA)
+			}
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		names := toolNames(r.Definitions())
+		if len(names) != 2 {
+			t.Fatalf("reader saw %d tools during Swap: %v", len(names), names)
+		}
+		sameFamily := (strings.HasPrefix(names[0], "a") && strings.HasPrefix(names[1], "a")) ||
+			(strings.HasPrefix(names[0], "b") && strings.HasPrefix(names[1], "b"))
+		if !sameFamily {
+			t.Fatalf("reader saw half a set during Swap: %v", names)
+		}
+	}
+}

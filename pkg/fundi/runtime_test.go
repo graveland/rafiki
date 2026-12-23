@@ -10,10 +10,14 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"go.graveland.dev/rafiki/pkg/agentloop"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -1001,4 +1005,76 @@ func TestResolveFreshContentPrefersTheLiveSourceOverTheLocalWorkspace(t *testing
 	c.Require().NoError(err, "resolveFreshContent")
 	c.StrContains(got, "LIVE_EXECUTOR_MARKER", "the live project source must win")
 	c.NotStrContains(got, "LOCAL_CWD_MARKER", "a local cwd read must not be used when a live source answered")
+}
+
+// With MCPSource set, MCPConfig is ignored, the source runs at start and at
+// every rebuild (/clear, /compact and a conversation compaction), and warnings
+// reach MCPWarn.
+func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
+	c := assert.NewAborting(t)
+	silenceSlog(t)
+	var calls atomic.Int32
+	var mu sync.Mutex
+	var warnings []string
+	source := func(context.Context, []string) ([]tools.MCPServer, []string) {
+		calls.Add(1)
+		return []tools.MCPServer{{
+			Name:   "src",
+			Digest: "d",
+			Dial: func(context.Context) (mcp.Transport, error) {
+				return nil, errors.New("offline")
+			},
+			Load: func(context.Context) ([]tools.MCPTool, bool) {
+				return []tools.MCPTool{{
+					Name:        "ping",
+					Description: "src ping",
+					InputSchema: json.RawMessage(`{"type":"object"}`),
+				}}, true
+			},
+		}}, []string{"source warning"}
+	}
+	cwd := t.TempDir()
+	opts := fakeRuntimeOptions(t, cwd)
+	opts.FakeTurns = ""
+	opts.MCPConfig = filepath.Join(cwd, "missing-mcp.json")
+	opts.MCPSource = source
+	opts.MCPWarn = func(ws []string) {
+		mu.Lock()
+		warnings = append(warnings, ws...)
+		mu.Unlock()
+	}
+	opts.ProviderSenders = map[string]llm.Sender{"anthropic": scriptedSender(t, slashSummaryBody, slashSummaryBody)}
+
+	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
+	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
+	c.Require().NoError(err, "BuildRuntime must ignore MCPConfig when MCPSource is set")
+	defer shutdown()
+	c.Eq(int32(1), calls.Load(), "MCPSource calls at start")
+	var ts agentloop.ToolSet = eng.tools
+	if wrapped, ok := ts.(toolSetWithConvID); ok {
+		ts = wrapped.ToolSet
+	}
+	reg, ok := ts.(*tools.Registry)
+	c.Require().True(ok, "engine tools must wrap a Registry")
+	c.True(reg.Retains("mcp__src__ping"), "MCP tool from the source")
+
+	seedFourRows(t, eng)
+	eng.HandlePrompt("/compact")
+	eng.Wait()
+	c.Eq(int32(2), calls.Load(), "MCPSource calls after /compact")
+
+	eng.HandlePrompt("/clear")
+	eng.Wait()
+	c.Eq(int32(3), calls.Load(), "MCPSource calls after /clear")
+
+	seedFourRows(t, eng)
+	_, err = eng.conv.Compact(context.Background(), "")
+	c.Require().NoError(err, "conversation compaction")
+	c.Eq(int32(4), calls.Load(), "MCPSource calls after a conversation compaction")
+
+	mu.Lock()
+	got := append([]string(nil), warnings...)
+	mu.Unlock()
+	c.True(len(got) > 0, "MCPWarn received no source warnings")
+	c.Eq("source warning", got[0], "source warning passed to MCPWarn")
 }

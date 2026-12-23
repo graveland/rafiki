@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel/trace"
@@ -175,7 +176,18 @@ type RuntimeOptions struct {
 	// stdio, via_executor and explicitly authenticated entries never reach it.
 	// The concrete factory lives in pkg/mcpoauth (see
 	// docs/reference/mcp-oauth.md).
-	MCPHTTP        tools.MCPHTTPFactory
+	MCPHTTP tools.MCPHTTPFactory
+	// MCPSource resolves this agent's servers. It runs at start and at every
+	// rebuild. When nil, the servers come from MCPConfig as before. With a
+	// source set, MCPConfig, MCPServers, MCPDial and MCPHTTP are ignored.
+	//
+	// MCPSource has no error return: a source that cannot read its store must
+	// return the servers it returned last time, because an empty answer means
+	// "this agent has no servers" and removes their tools.
+	MCPSource func(ctx context.Context, env []string) (servers []tools.MCPServer, warnings []string)
+	// MCPWarn presents the warnings from MCPSource and each reload. nil logs
+	// them only.
+	MCPWarn        func(warnings []string)
 	LSPConfig      string // absolute path, or empty to skip LSP entirely
 	FakeTurns      string
 	Providers      *providers.Set
@@ -1041,8 +1053,37 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		}
 	}
 
+	var mcpSet *tools.MCPSet
 	mcpShutdown := func() {}
-	if opts.MCPConfig != "" && !opts.NoMCP {
+	emitMCPWarnings := func(warnings []string) {
+		if len(warnings) == 0 {
+			return
+		}
+		if opts.MCPWarn != nil {
+			opts.MCPWarn(warnings)
+			return
+		}
+		for _, w := range warnings {
+			slog.Warn("runtime: mcp", "warning", w)
+		}
+	}
+	reloadMCP := func(runCtx context.Context) {
+		if mcpSet == nil || opts.MCPSource == nil {
+			return
+		}
+		servers, sourceWarnings := opts.MCPSource(runCtx, mergedEnv)
+		reloadWarnings := mcpSet.Reload(runCtx, servers)
+		combined := append(append([]string(nil), sourceWarnings...), reloadWarnings...)
+		emitMCPWarnings(combined)
+	}
+	switch {
+	case opts.MCPSource != nil && !opts.NoMCP:
+		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
+		mcpShutdown = mcpSet.Close
+		srcCtx, srcCancel := context.WithTimeout(ctx, 6*time.Second)
+		reloadMCP(srcCtx)
+		srcCancel()
+	case opts.MCPConfig != "" && !opts.NoMCP:
 		if _, err := os.Stat(opts.MCPConfig); err != nil {
 			return nil, nil, fmt.Errorf("runtime: mcp config %s: %w", opts.MCPConfig, err)
 		}
@@ -1142,6 +1183,11 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 			Text: BuildSystemPrompt(fresh.systemPromptConfig()),
 			OnInstalled: func() {
 				refreshSkillTool(registry, toolOpts, opts, freshSkills)
+				if mcpSet != nil {
+					rctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+					reloadMCP(rctx)
+					cancel()
+				}
 				if generation != "" && opts.OnSystemInstalled != nil {
 					opts.OnSystemInstalled(generation)
 				}

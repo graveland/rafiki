@@ -1,0 +1,736 @@
+package tools
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"sync"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/auth"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const (
+	// mcpConnectAttemptTimeout bounds one connection attempt on its own context.
+	mcpConnectAttemptTimeout = 60 * time.Second
+	// mcpCallConnectWait is how long a tool call waits for a connection.
+	mcpCallConnectWait = 30 * time.Second
+	// mcpToolListLimit is the largest tool list a server may contribute.
+	mcpToolListLimit = 1000
+	// mcpCacheOpTimeout bounds Load and Save.
+	mcpCacheOpTimeout = 5 * time.Second
+)
+
+// mcpRedialCooldown throttles reconnection attempts after a FAILED dial: a
+// dead server would otherwise be re-dialed on every tool call the model
+// makes. Successful dials do not set it.
+const mcpRedialCooldown = 2 * time.Second
+
+// MCPTool is one tool an MCP server exposes, in the shape saved with the
+// server's tool cache.
+type MCPTool struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema"`
+}
+
+// MCPServer is one resolved server. Dial is called for the first connection and for
+// every reconnection.
+type MCPServer struct {
+	Name   string
+	Digest string // identifies the configuration; a different digest is a different server
+	Dial   func(ctx context.Context) (mcp.Transport, error)
+	Load   func(ctx context.Context) ([]MCPTool, bool) // saved list; nil = none
+	Save   func(ctx context.Context, tools []MCPTool)  // nil = do not save
+}
+
+// NewMCPServer resolves one config-file entry into an MCPServer. Dial builds a
+// fresh transport for the entry on every call, through the executor dialer for
+// a via_executor entry, a stdio command for a command entry, or the HTTP
+// transport for a URL entry.
+func NewMCPServer(name string, sc MCPServerConfig, env []string, dial MCPDialer, hf MCPHTTPFactory) MCPServer {
+	return MCPServer{
+		Name:   name,
+		Digest: mcpConfigDigest(sc),
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			return dialMCPTransport(ctx, name, sc, env, dial, hf)
+		},
+	}
+}
+
+// mcpConfigDigest identifies one server configuration. Maps marshal with
+// sorted keys, so equal configurations always produce the same digest.
+func mcpConfigDigest(sc MCPServerConfig) string {
+	b, err := json.Marshal(sc)
+	if err != nil {
+		b = []byte(fmt.Sprintf("%+v", sc))
+	}
+	sum := sha256.Sum256(b)
+	return fmt.Sprintf("%x", sum[:])
+}
+
+// dialMCPTransport builds the transport one MCPServer.Dial returns, choosing
+// the executor, stdio or HTTP transport from the entry's shape.
+func dialMCPTransport(ctx context.Context, name string, sc MCPServerConfig, env []string, dial MCPDialer, httpFactory MCPHTTPFactory) (mcp.Transport, error) {
+	switch {
+	case sc.ViaExecutor != nil:
+		if dial == nil {
+			return nil, fmt.Errorf("mcp: server %q: via_executor requires the executor plane (set RAFIKI_EXECUTORS_ENABLED=1 and RAFIKI_DB)", name)
+		}
+		tr, err := dial(ctx, name, sc)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: server %q: %w", name, err)
+		}
+		return tr, nil
+	case sc.Command != "":
+		cmd := exec.Command(sc.Command, sc.Args...)
+		cmd.Env = mcpServerEnv(env, sc.Env)
+		return &mcp.CommandTransport{Command: cmd}, nil
+	case sc.URL != "":
+		handler, httpClient, err := mcpHTTPClient(ctx, name, sc, httpFactory)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: server %q: %w", name, err)
+		}
+		tr, err := NewMCPHTTPTransport(sc.URL, sc.Headers, handler, httpClient)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: server %q: %w", name, err)
+		}
+		return tr, nil
+	default:
+		return nil, fmt.Errorf("mcp: server %q has neither command nor url configured", name)
+	}
+}
+
+// NormalizeMCPName folds every character outside [a-zA-Z0-9_] to an
+// underscore (see nonTokenChars).
+func NormalizeMCPName(s string) string {
+	return nonTokenChars.ReplaceAllString(s, "_")
+}
+
+// NewMCPHTTPTransport attaches headers to exactly endpoint, through client. A nil client
+// is an error, never http.DefaultClient: the caller's client enforces where it may connect.
+func NewMCPHTTPTransport(endpoint string, headers map[string]string, h auth.OAuthHandler, client *http.Client) (mcp.Transport, error) {
+	if client == nil {
+		return nil, fmt.Errorf("mcp: http transport requires a client")
+	}
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: invalid endpoint %q: %w", endpoint, err)
+	}
+	tr := &mcp.StreamableClientTransport{Endpoint: endpoint, OAuthHandler: h, HTTPClient: client}
+	if h == nil && len(headers) == 0 {
+		return tr, nil
+	}
+	base := client.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	wrapped := *client
+	wrapped.Transport = headerRoundTripper{endpoint: u, headers: headers, base: base}
+	tr.HTTPClient = &wrapped
+	return tr, nil
+}
+
+// unavailableError reports that a server could not be reached. The adapter
+// presents it as the tool error verbatim, scrubbed.
+type unavailableError struct {
+	name string
+	err  error
+}
+
+func (e *unavailableError) Error() string {
+	if e.err == nil {
+		return fmt.Sprintf("%s is unavailable", e.name)
+	}
+	return fmt.Sprintf("%s is unavailable: %v", e.name, e.err)
+}
+
+func (e *unavailableError) Unwrap() error { return e.err }
+
+// mcpConnectAttempt is one connection attempt on its own 60 s context.
+// completed and timedOut are guarded by the owning MCPClient's mutex; the
+// result fields are written before done is closed.
+type mcpConnectAttempt struct {
+	done   chan struct{}
+	ctx    context.Context
+	cancel context.CancelFunc
+	timer  *time.Timer
+
+	completed bool
+	timedOut  bool
+
+	sess   *mcp.ClientSession
+	health MCPServerHealth
+	tools  []MCPTool
+	err    error
+}
+
+// MCPClient owns one server's connection, reconnection and tool list. It
+// tolerates a server that is down at spawn: a call to an unreachable server
+// answers with an ordinary tool error, and a connection attempt that finishes
+// late is kept for the next prompt rebuild.
+type MCPClient struct {
+	mu     sync.Mutex
+	server MCPServer
+	scrub  func(string) string
+
+	closed bool
+	sess   *mcp.ClientSession
+	health MCPServerHealth
+	// sessCancel keeps the successful attempt's context alive. The context is
+	// NOT cancelled on success: a transport may tie the session's lifetime to it.
+	sessCancel context.CancelFunc
+	tools      []MCPTool
+	lastRedial time.Time
+	attempt    *mcpConnectAttempt
+}
+
+// NewMCPClient builds a client for one server. scrub hides the owner's secret
+// values in descriptions before they are saved or registered; nil is identity.
+func NewMCPClient(s MCPServer, scrub func(string) string) *MCPClient {
+	return &MCPClient{server: s, scrub: scrub}
+}
+
+func (c *MCPClient) serverSnapshot() MCPServer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.server
+}
+
+func (c *MCPClient) serverName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.server.Name
+}
+
+// updateServer replaces the server callbacks for a reused client whose
+// normalized name and digest are unchanged.
+func (c *MCPClient) updateServer(s MCPServer) {
+	c.mu.Lock()
+	if !c.closed {
+		c.server = s
+	}
+	c.mu.Unlock()
+}
+
+// Tools returns the server's tool list. It is live=true when the list came
+// from a connection and live=false when it came from Load. The connection
+// attempt and Load start together; the call waits for the connection until
+// ctx's deadline and then answers with the loaded list while the attempt
+// continues in the background.
+func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
+	c.mu.Lock()
+	if c.closed {
+		name := c.server.Name
+		c.mu.Unlock()
+		return nil, false, &unavailableError{name: name, err: errors.New("client is closed")}
+	}
+	if c.sess != nil && c.tools != nil {
+		tools := cloneMCPTools(c.tools)
+		c.mu.Unlock()
+		return tools, true, nil
+	}
+	c.mu.Unlock()
+
+	loadCh, cancelLoad := c.startLoad(ctx)
+	defer cancelLoad()
+
+	sess, _, a, err := c.connectOrSession()
+	if err != nil {
+		return c.loadedOrFailure(ctx, loadCh, err)
+	}
+	if sess != nil {
+		c.mu.Lock()
+		if c.sess != nil && c.tools != nil {
+			tools := cloneMCPTools(c.tools)
+			c.mu.Unlock()
+			return tools, true, nil
+		}
+		c.mu.Unlock()
+		return c.loadedOrFailure(ctx, loadCh, &unavailableError{name: c.serverName(), err: errors.New("connected without a tool list")})
+	}
+
+	select {
+	case <-a.done:
+		return c.toolsFromAttempt(ctx, loadCh, a)
+	case <-ctx.Done():
+		select {
+		case <-a.done:
+			return c.toolsFromAttempt(ctx, loadCh, a)
+		default:
+		}
+		if tools, ok := c.cachedLiveTools(); ok {
+			return tools, true, nil
+		}
+		return c.loadedOrFailure(ctx, loadCh, ctx.Err())
+	}
+}
+
+func (c *MCPClient) cachedLiveTools() ([]MCPTool, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sess == nil || c.tools == nil {
+		return nil, false
+	}
+	return cloneMCPTools(c.tools), true
+}
+
+func (c *MCPClient) toolsFromAttempt(ctx context.Context, loadCh <-chan mcpLoadResult, a *mcpConnectAttempt) ([]MCPTool, bool, error) {
+	if a.err == nil && a.sess != nil && a.tools != nil {
+		return cloneMCPTools(a.tools), true, nil
+	}
+	cause := a.err
+	if cause == nil {
+		cause = &unavailableError{name: c.serverName(), err: errors.New("connection attempt produced no tool list")}
+	}
+	return c.loadedOrFailure(ctx, loadCh, cause)
+}
+
+type mcpLoadResult struct {
+	tools []MCPTool
+	ok    bool
+}
+
+func (c *MCPClient) startLoad(ctx context.Context) (<-chan mcpLoadResult, func()) {
+	srv := c.serverSnapshot()
+	if srv.Load == nil {
+		return nil, func() {}
+	}
+	ch := make(chan mcpLoadResult, 1)
+	lctx, cancel := context.WithTimeout(ctx, mcpCacheOpTimeout)
+	go func() {
+		defer cancel()
+		tools, ok := srv.Load(lctx)
+		ch <- mcpLoadResult{tools: tools, ok: ok}
+	}()
+	return ch, cancel
+}
+
+func (c *MCPClient) loadedOrFailure(ctx context.Context, loadCh <-chan mcpLoadResult, cause error) ([]MCPTool, bool, error) {
+	if loadCh != nil {
+		select {
+		case res := <-loadCh:
+			if res.ok && res.tools != nil {
+				return cloneMCPTools(res.tools), false, nil
+			}
+		default:
+			select {
+			case res := <-loadCh:
+				if res.ok && res.tools != nil {
+					return cloneMCPTools(res.tools), false, nil
+				}
+			case <-ctx.Done():
+				select {
+				case res := <-loadCh:
+					if res.ok && res.tools != nil {
+						return cloneMCPTools(res.tools), false, nil
+					}
+				default:
+				}
+			}
+		}
+	}
+	if cause == nil {
+		return nil, false, nil
+	}
+	return nil, false, cause
+}
+
+// Call performs one CallTool against the live session, recovering once from a
+// dead session by redialing and retrying. It waits at most 30 s for a
+// connection. Every other error passes through untouched.
+func (c *MCPClient) Call(ctx context.Context, params *mcp.CallToolParams) (*mcp.CallToolResult, error) {
+	name := c.serverName()
+	sess, health, err := c.sessionForCall(ctx)
+	if err != nil {
+		return nil, c.scrubError(err)
+	}
+	_, _, exitedBefore := exitOf(health)
+	res, err := sess.CallTool(ctx, params)
+	if err == nil || !deadSession(err) {
+		return res, err
+	}
+	if status, tail, ok := exitOf(health); ok && !exitedBefore {
+		c.noteDead(sess)
+		if tail == "" {
+			return nil, fmt.Errorf("mcp: calling tool %q: server %q exited (%s); not retried", params.Name, name, status)
+		}
+		return nil, fmt.Errorf("mcp: calling tool %q: server %q exited (%s): %s; not retried", params.Name, name, status, tail)
+	}
+	c.noteDead(sess)
+	slog.Warn("agent/tools: mcp: session to server died; redialing", "server", name)
+	fresh, _, rerr := c.sessionForCall(ctx)
+	if rerr != nil {
+		return nil, c.scrubError(&unavailableError{name: name, err: fmt.Errorf("calling tool %q: %w (session to server %q was dead and redial failed: %v)", params.Name, err, name, rerr)})
+	}
+	return fresh.CallTool(ctx, params)
+}
+
+func (c *MCPClient) sessionForCall(ctx context.Context) (*mcp.ClientSession, MCPServerHealth, error) {
+	waitCtx := ctx
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > mcpCallConnectWait {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, mcpCallConnectWait)
+		defer cancel()
+	}
+	sess, health, a, err := c.connectOrSession()
+	if err != nil {
+		return nil, nil, err
+	}
+	if sess != nil {
+		return sess, health, nil
+	}
+	select {
+	case <-a.done:
+		return c.sessionFromAttempt(a)
+	default:
+	}
+	select {
+	case <-a.done:
+		return c.sessionFromAttempt(a)
+	case <-waitCtx.Done():
+		if sess, health := c.currentSessionHealth(); sess != nil {
+			return sess, health, nil
+		}
+		return nil, nil, &unavailableError{name: c.serverName(), err: fmt.Errorf("waiting for connection: %w", waitCtx.Err())}
+	}
+}
+
+func (c *MCPClient) currentSessionHealth() (*mcp.ClientSession, MCPServerHealth) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sess, c.health
+}
+
+func (c *MCPClient) sessionFromAttempt(a *mcpConnectAttempt) (*mcp.ClientSession, MCPServerHealth, error) {
+	if a.err != nil {
+		if _, ok := a.err.(*unavailableError); ok {
+			return nil, nil, a.err
+		}
+		return nil, nil, &unavailableError{name: c.serverName(), err: a.err}
+	}
+	if a.sess == nil {
+		return nil, nil, &unavailableError{name: c.serverName(), err: errors.New("connection attempt ended without a session")}
+	}
+	return a.sess, a.health, nil
+}
+
+// connectOrSession returns the live session, or the attempt other callers must
+// wait on. At most one attempt is in flight and Dial is never called while the
+// client's mutex is held.
+func (c *MCPClient) connectOrSession() (*mcp.ClientSession, MCPServerHealth, *mcpConnectAttempt, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, nil, nil, &unavailableError{name: c.server.Name, err: errors.New("client is closed")}
+	}
+	if c.sess != nil {
+		return c.sess, c.health, nil, nil
+	}
+	if c.attempt != nil {
+		return nil, nil, c.attempt, nil
+	}
+	if !c.lastRedial.IsZero() && time.Since(c.lastRedial) < mcpRedialCooldown {
+		return nil, nil, nil, &unavailableError{
+			name: c.server.Name,
+			err:  fmt.Errorf("server is unreachable (redial attempted %v ago)", time.Since(c.lastRedial).Round(time.Millisecond)),
+		}
+	}
+	a := &mcpConnectAttempt{done: make(chan struct{})}
+	a.ctx, a.cancel = context.WithCancel(context.Background())
+	a.timer = time.AfterFunc(mcpConnectAttemptTimeout, func() { c.attemptTimedOut(a) })
+	c.attempt = a
+	go c.runAttempt(a)
+	return nil, nil, a, nil
+}
+
+func (c *MCPClient) attemptTimedOut(a *mcpConnectAttempt) {
+	c.mu.Lock()
+	if a.completed || c.attempt != a {
+		c.mu.Unlock()
+		return
+	}
+	a.timedOut = true
+	c.mu.Unlock()
+	a.cancel()
+}
+
+func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
+	srv := c.serverSnapshot()
+	if srv.Dial == nil {
+		c.finishAttemptFailure(a, fmt.Errorf("mcp: server %q has no dial function", srv.Name))
+		return
+	}
+	transport, err := srv.Dial(a.ctx)
+	if err != nil {
+		c.finishAttemptFailure(a, err)
+		return
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: mcpClientName}, mcpClientOptions())
+	sess, err := client.Connect(a.ctx, transport, nil)
+	if err != nil {
+		c.finishAttemptFailure(a, fmt.Errorf("connecting to server %q: %w", srv.Name, err))
+		return
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
+		_ = sess.Close()
+		a.cancel()
+		c.finishAttemptFailure(a, errors.New("client is closed"))
+		return
+	}
+	health, _ := transport.(MCPServerHealth)
+	tools, err := c.fetchTools(a.ctx, sess)
+	if err != nil {
+		_ = sess.Close()
+		c.finishAttemptFailure(a, fmt.Errorf("listing tools for server %q: %w", srv.Name, err))
+		return
+	}
+
+	c.mu.Lock()
+	blocked := c.closed || a.timedOut
+	if !blocked {
+		a.completed = true
+		if c.attempt == a {
+			c.attempt = nil
+		}
+		c.sess = sess
+		c.health = health
+		c.sessCancel = a.cancel
+		c.tools = tools
+		a.sess = sess
+		a.health = health
+		a.tools = tools
+		a.err = nil
+	}
+	timedOut := a.timedOut
+	c.mu.Unlock()
+	if blocked {
+		_ = sess.Close()
+		a.cancel()
+		if timedOut {
+			c.finishAttemptFailure(a, fmt.Errorf("connect attempt timed out after %v", mcpConnectAttemptTimeout))
+		} else {
+			c.finishAttemptFailure(a, errors.New("client is closed"))
+		}
+		return
+	}
+	if a.timer != nil {
+		a.timer.Stop()
+	}
+	if srv.Save != nil {
+		sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
+		srv.Save(sctx, cloneMCPTools(tools))
+		cancel()
+	}
+	close(a.done)
+}
+
+func (c *MCPClient) fetchTools(ctx context.Context, sess *mcp.ClientSession) ([]MCPTool, error) {
+	out := make([]MCPTool, 0)
+	cursor := ""
+	for {
+		res, err := sess.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
+		if err != nil {
+			return nil, err
+		}
+		if res == nil {
+			return out, nil
+		}
+		for _, t := range res.Tools {
+			if len(out) >= mcpToolListLimit {
+				break
+			}
+			if t == nil {
+				continue
+			}
+			out = append(out, MCPTool{
+				Name:        t.Name,
+				Description: scrubDescription(c.scrub, t.Description),
+				InputSchema: rawSchemaJSON(t.InputSchema),
+			})
+		}
+		if len(out) >= mcpToolListLimit || res.NextCursor == "" {
+			break
+		}
+		cursor = res.NextCursor
+	}
+	return out, nil
+}
+
+func (c *MCPClient) finishAttemptFailure(a *mcpConnectAttempt, cause error) {
+	c.mu.Lock()
+	a.completed = true
+	if c.attempt == a {
+		c.attempt = nil
+	}
+	closed := c.closed
+	timedOut := a.timedOut
+	name := c.server.Name
+	if !closed && !timedOut {
+		c.lastRedial = time.Now()
+	}
+	err := cause
+	switch {
+	case closed:
+		err = &unavailableError{name: name, err: errors.New("client is closed")}
+	case timedOut:
+		err = fmt.Errorf("connect attempt for %q timed out after %v", name, mcpConnectAttemptTimeout)
+	}
+	err = c.scrubError(err)
+	a.err = err
+	shouldLog := !closed
+	c.mu.Unlock()
+	if a.timer != nil {
+		a.timer.Stop()
+	}
+	a.cancel()
+	if shouldLog {
+		slog.Error("agent/tools: mcp: failed to connect to server, skipping", "server", name, "error", err)
+	}
+	close(a.done)
+}
+
+// noteDead drops the stored session if it is still the one that failed.
+func (c *MCPClient) noteDead(sess *mcp.ClientSession) {
+	var cancel context.CancelFunc
+	c.mu.Lock()
+	if c.sess == sess {
+		cancel = c.sessCancel
+		c.sess = nil
+		c.health = nil
+		c.sessCancel = nil
+		c.tools = nil
+	}
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// dropSession drops the current session without marking the client closed.
+// It exists for tests that model a session dying while the server stays up.
+func (c *MCPClient) dropSession() {
+	c.mu.Lock()
+	sess := c.sess
+	cancel := c.sessCancel
+	c.sess = nil
+	c.health = nil
+	c.sessCancel = nil
+	c.tools = nil
+	c.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		_ = sess.Close()
+	}
+}
+
+func (c *MCPClient) currentSession() *mcp.ClientSession {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sess
+}
+
+// Close cancels an attempt in flight, and a session that arrives after Close
+// is closed at once. Safe to call repeatedly.
+func (c *MCPClient) Close() {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	a := c.attempt
+	sess := c.sess
+	cancelSess := c.sessCancel
+	name := c.server.Name
+	c.sess = nil
+	c.health = nil
+	c.sessCancel = nil
+	c.tools = nil
+	c.mu.Unlock()
+	if a != nil {
+		if a.timer != nil {
+			a.timer.Stop()
+		}
+		a.cancel()
+		select {
+		case <-a.done:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if sess != nil {
+		if err := sess.Close(); err != nil {
+			slog.Warn("agent/tools: mcp: error closing session", "server", name, "error", err)
+		}
+	}
+	if cancelSess != nil {
+		cancelSess()
+	}
+}
+
+// exitOf reports whether health's server process was seen to end, and how.
+// A nil health (a local subprocess, an HTTP endpoint) never reports an exit.
+func exitOf(health MCPServerHealth) (status, tail string, ok bool) {
+	if health == nil {
+		return "", "", false
+	}
+	return health.Exited()
+}
+
+// deadSession reports whether err means "this session is finished and no
+// amount of retrying it will help", the signal to redial. A live session
+// never legitimately ends a call with any of these; caller-side context
+// cancellation is excluded because the CALL gave up, not the session.
+func deadSession(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return errors.Is(err, mcp.ErrSessionMissing) ||
+		errors.Is(err, mcp.ErrConnectionClosed) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed)
+}
+
+func (c *MCPClient) scrubError(err error) error {
+	if err == nil || c.scrub == nil {
+		return err
+	}
+	text := err.Error()
+	if scrubbed := c.scrub(text); scrubbed != text {
+		return &scrubbedError{msg: scrubbed, err: err}
+	}
+	return err
+}
+
+func cloneMCPTools(tools []MCPTool) []MCPTool {
+	if tools == nil {
+		return nil
+	}
+	out := make([]MCPTool, len(tools))
+	for i, t := range tools {
+		out[i] = t
+		if t.InputSchema != nil {
+			out[i].InputSchema = append(json.RawMessage(nil), t.InputSchema...)
+		}
+	}
+	return out
+}
