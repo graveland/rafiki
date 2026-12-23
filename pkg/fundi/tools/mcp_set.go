@@ -39,6 +39,7 @@ type MCPSet struct {
 	scrub func(string) string
 
 	mu         sync.Mutex
+	closed     bool
 	clients    []*mcpSetClientEntry
 	registered []mcpSetServerRegistration
 }
@@ -49,15 +50,21 @@ func NewMCPSet(r *Registry, p OutputPolicy, scrub func(string) string) *MCPSet {
 	return &MCPSet{r: r, p: p, scrub: scrub}
 }
 
-// Close closes every client the set owns.
+// Close closes every client the set owns. A reload after Close does nothing.
 func (s *MCPSet) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, e := range s.clients {
-		e.client.Close()
+	if s.closed {
+		s.mu.Unlock()
+		return
 	}
+	s.closed = true
+	clients := s.clients
 	s.clients = nil
 	s.registered = nil
+	s.mu.Unlock()
+	for _, e := range clients {
+		go e.client.Close()
+	}
 }
 
 // Reload resolves servers against the set's current clients and replaces the
@@ -69,7 +76,10 @@ func (s *MCPSet) Close() {
 // warning, and the caller presents it on the agent.
 func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []string) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 
 	sorted := append([]MCPServer(nil), servers...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
@@ -184,12 +194,17 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 	if s.r != nil {
 		s.r.Swap(removeNames, add)
 	}
+	var closing []*MCPClient
 	for j, old := range prevClients {
 		if !usedClients[j] {
-			old.client.Close()
+			closing = append(closing, old.client)
 		}
 	}
 	s.clients = entries
 	s.registered = newRegs
+	s.mu.Unlock()
+	for _, client := range closing {
+		go client.Close()
+	}
 	return warnings
 }

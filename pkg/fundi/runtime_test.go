@@ -13,11 +13,13 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/agentloop"
+	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -1044,6 +1046,7 @@ func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
 		mu.Unlock()
 	}
 	opts.ProviderSenders = map[string]llm.Sender{"anthropic": scriptedSender(t, slashSummaryBody, slashSummaryBody)}
+	opts.CommitCompaction = func(context.Context, conv.TxExec, string, string) error { return nil }
 
 	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
 	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
@@ -1072,9 +1075,65 @@ func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
 	c.Require().NoError(err, "conversation compaction")
 	c.Eq(int32(4), calls.Load(), "MCPSource calls after a conversation compaction")
 
+	fe.in = strings.NewReader(`{"type":"compact","id":"frame-id","operation_id":"op-1","message":"handover text","handover_bytes":13,"handover_source":"text"}` + "\n")
+	c.Require().NoError(fe.Run(), "agent-written compaction frame")
+	eng.Wait()
+	c.Eq(int32(5), calls.Load(), "MCPSource calls after an agent-written compaction")
+
 	mu.Lock()
 	got := append([]string(nil), warnings...)
 	mu.Unlock()
 	c.True(len(got) > 0, "MCPWarn received no source warnings")
 	c.Eq("source warning", got[0], "source warning passed to MCPWarn")
+}
+
+// With the MCPConfig path, a server too slow to connect at start is retried on
+// the next prompt rebuild, so the warning about /clear and compaction is true.
+func TestBuildRuntimeMCPConfigReloadsOnRebuild(t *testing.T) {
+	c := assert.NewAborting(t)
+	silenceSlog(t)
+	mcpPath := filepath.Join(t.TempDir(), ".mcp.json")
+	c.NoError(os.WriteFile(mcpPath, []byte(`{"mcpServers":{"srv":{"via_executor":{"selector":"x","command":"cmd"}}}}`), 0o644), "write mcp config")
+
+	server := mcp.NewServer(&mcp.Implementation{Name: "cfg"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "cfg ping"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+		})
+	var online atomic.Bool
+	var dials atomic.Int32
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	opts.FakeTurns = ""
+	opts.MCPConfig = mcpPath
+	opts.MCPDial = func(ctx context.Context, _ string, _ tools.MCPServerConfig) (mcp.Transport, error) {
+		dials.Add(1)
+		if !online.Load() {
+			return nil, errors.New("offline")
+		}
+		serverTransport, clientTransport := mcp.NewInMemoryTransports()
+		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			return nil, err
+		}
+		return clientTransport, nil
+	}
+	opts.ProviderSenders = map[string]llm.Sender{"anthropic": scriptedSender(t, slashSummaryBody, slashSummaryBody)}
+
+	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
+	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
+	c.Require().NoError(err, "BuildRuntime")
+	defer shutdown()
+	var ts agentloop.ToolSet = eng.tools
+	if wrapped, ok := ts.(toolSetWithConvID); ok {
+		ts = wrapped.ToolSet
+	}
+	reg, ok := ts.(*tools.Registry)
+	c.Require().True(ok, "engine tools must wrap a Registry")
+	c.False(reg.Retains("mcp__srv__ping"), "an offline config server has no tool at start")
+
+	online.Store(true)
+	time.Sleep(2100 * time.Millisecond)
+	eng.HandlePrompt("/clear")
+	eng.Wait()
+	c.Eq(int32(2), dials.Load(), "the config server must be dialled again after a rebuild")
+	c.True(reg.Retains("mcp__srv__ping"), "a late config server appears on the next rebuild")
 }

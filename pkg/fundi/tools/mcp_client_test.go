@@ -2,9 +2,11 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -258,39 +260,196 @@ func TestMCPClientCloseDuringDialCancelsTheAttempt(t *testing.T) {
 	c.Nil(client.currentSession(), "a session must not survive Close")
 }
 
-// A session that connects after Close is closed at once, even when its dial
-// ignores cancellation.
+// A session that connects after Close is closed at once. The afterConnect
+// seam pauses the attempt between a completed handshake and the closed check,
+// so Close lands while a real session exists.
 func TestMCPClientSessionArrivingAfterCloseIsClosed(t *testing.T) {
 	c := assert.NewAborting(t)
 	server := newTestMCPServer("late")
-	release := make(chan struct{})
+	sessCh := make(chan *mcp.ServerSession, 1)
 	client := NewMCPClient(MCPServer{
 		Name:   "late",
 		Digest: "d",
 		Dial: func(ctx context.Context) (mcp.Transport, error) {
-			<-release
 			serverTransport, clientTransport := mcp.NewInMemoryTransports()
-			if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
+			ss, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
 				return nil, err
 			}
+			sessCh <- ss
 			return clientTransport, nil
 		},
 	}, nil)
+	connected := make(chan struct{})
+	proceed := make(chan struct{})
+	client.afterConnect = func() {
+		close(connected)
+		<-proceed
+	}
 	done := make(chan struct{})
 	go func() {
 		_, _, _ = client.Tools(context.Background())
 		close(done)
 	}()
-	time.Sleep(20 * time.Millisecond)
+	select {
+	case <-connected:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the attempt never connected")
+	}
+	ss := <-sessCh
+	serverEnded := make(chan struct{})
+	go func() {
+		_ = ss.Wait()
+		close(serverEnded)
+	}()
 	client.Close()
-	close(release)
+	close(proceed)
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("Tools did not return after the late session arrived")
 	}
-	// The arriving session was closed by the attempt; no live session remains.
+	select {
+	case <-serverEnded:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server side never saw the late session end")
+	}
 	c.Nil(client.currentSession(), "a session arriving after Close must not be kept")
+}
+
+// A call inside the 2 s dial cooldown still reports the last attempt's real
+// scrubbed reason rather than a generic message.
+func TestMCPClientCooldownKeepsTheScrubbedReason(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3t-value-123"
+	srv := MCPServer{
+		Name:   "linear-acme",
+		Digest: "d",
+		Dial: func(context.Context) (mcp.Transport, error) {
+			return nil, errors.New("token=" + secret + " rejected")
+		},
+	}
+	client := NewMCPClient(srv, func(s string) string {
+		return strings.ReplaceAll(s, secret, "[secret:linear-acme.token]")
+	})
+	t.Cleanup(client.Close)
+
+	_, err := client.Call(context.Background(), &mcp.CallToolParams{Name: "create_issue"})
+	c.Require().Error(err, "first call against an offline server")
+	_, err = client.Call(context.Background(), &mcp.CallToolParams{Name: "create_issue"})
+	c.Require().Error(err, "second call inside the cooldown")
+	c.StrContains(err.Error(), "linear-acme is unavailable:", "error names the server")
+	c.StrContains(err.Error(), "rejected", "the cooldown error keeps the real reason")
+	c.StrContains(err.Error(), "[secret:linear-acme.token]", "the reason is scrubbed")
+	c.False(strings.Contains(err.Error(), secret), "the error carries the secret: %v", err)
+}
+
+// Close during a dial leaves no goroutine behind.
+func TestMCPClientCloseDuringDialLeaksNoGoroutine(t *testing.T) {
+	c := assert.NewAborting(t)
+	dialStarted := make(chan struct{}, 1)
+	srv := MCPServer{
+		Name:   "slow",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dialStarted <- struct{}{}
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	before := runtime.NumGoroutine()
+	client := NewMCPClient(srv, nil)
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Call(context.Background(), &mcp.CallToolParams{Name: "ping"})
+		done <- err
+	}()
+	<-dialStarted
+	client.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting call did not return after Close")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	var after int
+	for {
+		after = runtime.NumGoroutine()
+		if after <= before || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.LessOrEqual(before, after, "Close during a dial leaked %d goroutine(s)", after-before)
+}
+
+// A live session re-lists on the caller's context, and a dead session reports
+// the loaded list as live=false.
+func TestMCPClientRelistsLiveSessionAndReportsDeadOneNotLive(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("svc")
+	mcp.AddTool(server, &mcp.Tool{Name: "extra", Description: "added later"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+	sessCh := make(chan *mcp.ServerSession, 1)
+	var dials atomic.Int32
+	saved := []MCPTool{{Name: "cached", Description: "from cache", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			serverTransport, clientTransport := mcp.NewInMemoryTransports()
+			ss, err := server.Connect(ctx, serverTransport, nil)
+			if err != nil {
+				return nil, err
+			}
+			sessCh <- ss
+			return clientTransport, nil
+		},
+		Load: func(context.Context) ([]MCPTool, bool) {
+			return cloneMCPTools(saved), true
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	tools1, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "first Tools")
+	c.True(live, "first Tools must be live")
+	c.Len(tools1, 4, "newTestMCPServer exposes three tools plus extra")
+
+	mcp.AddTool(server, &mcp.Tool{Name: "third_later", Description: "added after the first listing"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+	tools2, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "second Tools")
+	c.True(live, "second Tools must be live")
+	c.Len(tools2, 5, "a live session must re-list its tools")
+	c.Eq(int32(1), dials.Load(), "re-listing must not dial again")
+
+	ss := <-sessCh
+	c.NoError(ss.Close(), "close the server side of the session")
+	deadline := time.Now().Add(2 * time.Second)
+	var lastLive bool
+	var got []MCPTool
+	for {
+		got, lastLive, err = client.Tools(context.Background())
+		if err != nil || !lastLive {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Tools kept reporting a dead session as live")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.Require().NoError(err, "Tools after the server closed the session")
+	c.False(lastLive, "a dead session must fall back to the loaded list as live=false")
+	c.Require().Len(got, 1, "loaded tools")
+	c.Eq("cached", got[0].Name, "loaded tool name")
+	c.Eq(int32(1), dials.Load(), "the dead-session fallback must not dial")
 }
 
 func TestMCPClientSessionOutlivesAttemptContext(t *testing.T) {

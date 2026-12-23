@@ -1,10 +1,12 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,13 +19,64 @@ import (
 	"go.graveland.dev/rafiki/pkg/msg"
 )
 
+type pingArgs struct {
+	B string `json:"b,omitempty" jsonschema:"second"`
+	A string `json:"a,omitempty" jsonschema:"first"`
+}
+
 func mcpServerWithPing(name, description string) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: name}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: description},
-		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+		func(_ context.Context, _ *mcp.CallToolRequest, _ pingArgs) (*mcp.CallToolResult, any, error) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong:" + name}}}, nil, nil
 		})
 	return server
+}
+
+// reorderedSpacedJSON renders v the way jsonb returns it: reordered keys and
+// spaces after separators, not the compact sorted form json.Marshal produces.
+func reorderedSpacedJSON(raw json.RawMessage) json.RawMessage {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return raw
+	}
+	var buf bytes.Buffer
+	writeReorderedJSON(&buf, v)
+	return json.RawMessage(buf.Bytes())
+}
+
+func writeReorderedJSON(buf *bytes.Buffer, v any) {
+	switch val := v.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i := len(keys) - 1; i >= 0; i-- {
+			if i != len(keys)-1 {
+				buf.WriteString(", ")
+			}
+			kb, _ := json.Marshal(keys[i])
+			buf.Write(kb)
+			buf.WriteString(": ")
+			writeReorderedJSON(buf, val[keys[i]])
+		}
+		buf.WriteByte('}')
+	case []any:
+		buf.WriteByte('[')
+		for i, item := range val {
+			if i > 0 {
+				buf.WriteString(", ")
+			}
+			writeReorderedJSON(buf, item)
+		}
+		buf.WriteByte(']')
+	default:
+		b, _ := json.Marshal(val)
+		buf.Write(b)
+	}
 }
 
 func inMemoryDial(server *mcp.Server) func(context.Context) (mcp.Transport, error) {
@@ -74,8 +127,12 @@ func TestMCPSetOfflineWithSavedListThenOnline(t *testing.T) {
 				return cloneMCPTools(saved), true
 			},
 			Save: func(_ context.Context, tools []MCPTool) {
+				stored := cloneMCPTools(tools)
+				for i := range stored {
+					stored[i].InputSchema = reorderedSpacedJSON(stored[i].InputSchema)
+				}
 				mu.Lock()
-				saved = cloneMCPTools(tools)
+				saved = stored
 				mu.Unlock()
 				select {
 				case savedCh <- struct{}{}:
@@ -94,6 +151,12 @@ func TestMCPSetOfflineWithSavedListThenOnline(t *testing.T) {
 		t.Fatal("the live list was never saved")
 	}
 	defsOnline := r1.Definitions()
+	mu.Lock()
+	storedSchema := append(json.RawMessage(nil), saved[0].InputSchema...)
+	mu.Unlock()
+	c.Require().Len(defsOnline, 1, "live definitions")
+	c.False(bytes.Equal(storedSchema, defsOnline[0].InputSchema), "the fixture Load must return a reformatted schema, not the live bytes")
+	c.StrContains(string(storedSchema), ": ", "the stored schema must be reformatted")
 	set1.Close()
 
 	online.Store(false)
@@ -306,4 +369,182 @@ func TestMCPSetRegisteredListStableBetweenReloads(t *testing.T) {
 	after := r.Definitions()
 	c.Require().Len(after, 1, "registered after reload")
 	c.StrContains(after[0].Description, "from live", "the next reload registers the live list")
+}
+
+// A server with no saved list that connects LATE is not registered before the
+// next reload, and its tools appear on that reload.
+func TestMCPSetOmittedServerConnectsLateAndAppearsOnNextReload(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("late", "late ping")
+	release := make(chan struct{})
+	savedCh := make(chan struct{}, 1)
+	srv := MCPServer{
+		Name:   "late",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			<-release
+			return inMemoryDial(server)(ctx)
+		},
+		Save: func(context.Context, []MCPTool) {
+			select {
+			case savedCh <- struct{}{}:
+			default:
+			}
+		},
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+
+	short, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	warnings := set.Reload(short, []MCPServer{srv})
+	cancel()
+	c.Require().Len(warnings, 1, "an omitted server warns")
+	c.StrContains(warnings[0], "is not available and has no saved tool list", "warning text")
+	c.Empty(r.Definitions(), "nothing registered before the late connection")
+
+	close(release)
+	select {
+	case <-savedCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the late connection never saved its list")
+	}
+	c.Empty(r.Definitions(), "a late connection must not change the registered list by itself")
+	c.Empty(set.Reload(context.Background(), []MCPServer{srv}), "reload after the late connection")
+	names := toolNamesOf(r.Definitions())
+	c.Require().Len(names, 1, "the late server's tools appear on the next reload: %v", names)
+	c.Eq("mcp__late__ping", names[0], "registered tool name")
+}
+
+// A connected session is re-listed on Reload, so a changed tool list reaches
+// the registry and the cache without dialling again.
+func TestMCPSetReloadRelistsALiveSession(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "first ping")
+	var dials atomic.Int32
+	var savedMu sync.Mutex
+	var saved []MCPTool
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			return inMemoryDial(server)(ctx)
+		},
+		Save: func(_ context.Context, tools []MCPTool) {
+			savedMu.Lock()
+			saved = cloneMCPTools(tools)
+			savedMu.Unlock()
+		},
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{srv}), "first reload")
+	c.Eq(int32(1), dials.Load(), "first dial")
+	c.Require().Len(r.Definitions(), 1, "first registered list")
+
+	mcp.AddTool(server, &mcp.Tool{Name: "second_tool", Description: "added later"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+	c.Empty(set.Reload(context.Background(), []MCPServer{srv}), "second reload")
+	c.Eq(int32(1), dials.Load(), "the live session must not be dialled again")
+	names := toolNamesOf(r.Definitions())
+	c.Len(names, 2, "the second reload must pick up the new tool: %v", names)
+	savedMu.Lock()
+	savedCount := len(saved)
+	savedMu.Unlock()
+	c.Eq(2, savedCount, "the cache must be updated when the live list changed")
+}
+
+// Reload after Close dials nothing and registers nothing.
+func TestMCPSetReloadAfterCloseDoesNothing(t *testing.T) {
+	c := assert.NewAborting(t)
+	var dials atomic.Int32
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			return inMemoryDial(mcpServerWithPing("svc", "ping"))(ctx)
+		},
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	set.Close()
+	c.Empty(set.Reload(context.Background(), []MCPServer{srv}), "reload after close")
+	c.Eq(int32(0), dials.Load(), "Reload after Close must not dial")
+	c.Empty(r.Definitions(), "Reload after Close must not register")
+}
+
+// blockingCloseConn delays the connection's Close so a test can observe
+// whether Reload waits for a hung session shutdown.
+type blockingCloseConn struct {
+	mcp.Connection
+	closed  chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingCloseConn) Close() error {
+	select {
+	case <-c.closed:
+	default:
+		close(c.closed)
+	}
+	<-c.release
+	return c.Connection.Close()
+}
+
+type blockingCloseTransport struct {
+	inner   mcp.Transport
+	closed  chan struct{}
+	release chan struct{}
+}
+
+func (t *blockingCloseTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &blockingCloseConn{Connection: conn, closed: t.closed, release: t.release}, nil
+}
+
+// Reload does not wait for an evicted client's session shutdown; a hung
+// server cannot stall the reload.
+func TestMCPSetReloadDoesNotWaitForEvictedSessionClose(t *testing.T) {
+	c := assert.NewAborting(t)
+	closed := make(chan struct{})
+	release := make(chan struct{})
+	defer close(release)
+	srv := func(digest string) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: digest,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				serverTransport, clientTransport := mcp.NewInMemoryTransports()
+				if _, err := mcpServerWithPing("svc", "ping").Connect(ctx, serverTransport, nil); err != nil {
+					return nil, err
+				}
+				return &blockingCloseTransport{inner: clientTransport, closed: closed, release: release}, nil
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{srv("d1")}), "first reload")
+
+	done := make(chan []string, 1)
+	go func() { done <- set.Reload(context.Background(), []MCPServer{srv("d2")}) }()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Reload waited for the evicted client's blocked Close")
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the evicted client's session was never closed")
+	}
 }

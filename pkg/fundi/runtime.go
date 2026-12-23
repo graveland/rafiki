@@ -1054,6 +1054,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	}
 
 	var mcpSet *tools.MCPSet
+	var mcpServers func(ctx context.Context) ([]tools.MCPServer, []string)
 	mcpShutdown := func() {}
 	emitMCPWarnings := func(warnings []string) {
 		if len(warnings) == 0 {
@@ -1068,10 +1069,10 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		}
 	}
 	reloadMCP := func(runCtx context.Context) {
-		if mcpSet == nil || opts.MCPSource == nil {
+		if mcpSet == nil || mcpServers == nil {
 			return
 		}
-		servers, sourceWarnings := opts.MCPSource(runCtx, mergedEnv)
+		servers, sourceWarnings := mcpServers(runCtx)
 		reloadWarnings := mcpSet.Reload(runCtx, servers)
 		combined := append(append([]string(nil), sourceWarnings...), reloadWarnings...)
 		emitMCPWarnings(combined)
@@ -1080,6 +1081,9 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	case opts.MCPSource != nil && !opts.NoMCP:
 		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
 		mcpShutdown = mcpSet.Close
+		mcpServers = func(runCtx context.Context) ([]tools.MCPServer, []string) {
+			return opts.MCPSource(runCtx, mergedEnv)
+		}
 		srcCtx, srcCancel := context.WithTimeout(ctx, 6*time.Second)
 		reloadMCP(srcCtx)
 		srcCancel()
@@ -1091,14 +1095,19 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		if err != nil {
 			return nil, nil, fmt.Errorf("runtime: load mcp config %s: %w", opts.MCPConfig, err)
 		}
-		// Filter before ConnectMCP dials anything, so a restricted server is
-		// never even attempted, not merely hidden after connecting.
+		// Filter before connecting anything, so a restricted server is never
+		// even attempted, not merely hidden after connecting.
 		mcpCfg.MCPServers = filterMCPServers(mcpCfg.MCPServers, opts.MCPServers)
-		mcpShutdown, err = tools.ConnectMCP(ctx, registry, mcpCfg, outputPolicy, mergedEnv, opts.MCPDial, opts.MCPHTTP,
-			tools.MCPToolOptions{Scrub: opts.Scrub})
-		if err != nil {
-			return nil, nil, fmt.Errorf("runtime: connect mcp: %w", err)
+		servers := make([]tools.MCPServer, 0, len(mcpCfg.MCPServers))
+		for name, sc := range mcpCfg.MCPServers {
+			servers = append(servers, tools.NewMCPServer(name, sc, mergedEnv, opts.MCPDial, opts.MCPHTTP))
 		}
+		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
+		mcpShutdown = mcpSet.Close
+		mcpServers = func(context.Context) ([]tools.MCPServer, []string) { return servers, nil }
+		srcCtx, srcCancel := context.WithTimeout(ctx, 6*time.Second)
+		reloadMCP(srcCtx)
+		srcCancel()
 	}
 
 	// Only offer the legacy nudge to memory-capable children that can also search and expand hits.

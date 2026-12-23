@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -188,10 +189,15 @@ type MCPClient struct {
 	health MCPServerHealth
 	// sessCancel keeps the successful attempt's context alive. The context is
 	// NOT cancelled on success: a transport may tie the session's lifetime to it.
-	sessCancel context.CancelFunc
-	tools      []MCPTool
-	lastRedial time.Time
-	attempt    *mcpConnectAttempt
+	sessCancel  context.CancelFunc
+	tools       []MCPTool
+	lastRedial  time.Time
+	lastDialErr error
+	attempt     *mcpConnectAttempt
+
+	// afterConnect is a test seam invoked once a session has connected,
+	// before the client checks whether it was closed while connecting.
+	afterConnect func()
 }
 
 // NewMCPClient builds a client for one server. scrub hides the owner's secret
@@ -223,10 +229,12 @@ func (c *MCPClient) updateServer(s MCPServer) {
 }
 
 // Tools returns the server's tool list. It is live=true when the list came
-// from a connection and live=false when it came from Load. The connection
-// attempt and Load start together; the call waits for the connection until
-// ctx's deadline and then answers with the loaded list while the attempt
-// continues in the background.
+// from a connection and live=false when it came from Load. A live session is
+// re-listed on the caller's context so a rebuild can refresh the list and the
+// cache; the registered list changes only when the caller re-registers it.
+// The connection attempt and Load start together; the call waits for the
+// connection until ctx's deadline and then answers with the loaded list while
+// the attempt continues in the background.
 func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -234,12 +242,21 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 		c.mu.Unlock()
 		return nil, false, &unavailableError{name: name, err: errors.New("client is closed")}
 	}
-	if c.sess != nil && c.tools != nil {
-		tools := cloneMCPTools(c.tools)
-		c.mu.Unlock()
-		return tools, true, nil
-	}
+	sess := c.sess
 	c.mu.Unlock()
+	if sess != nil {
+		tools, err := c.fetchTools(ctx, sess)
+		if err == nil {
+			c.rememberLiveTools(sess, tools)
+			return cloneMCPTools(tools), true, nil
+		}
+		if deadSession(err) {
+			c.noteDead(sess)
+		}
+		loadCh, cancelLoad := c.startLoad(ctx)
+		defer cancelLoad()
+		return c.loadedOrFailure(ctx, loadCh, &unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)})
+	}
 
 	loadCh, cancelLoad := c.startLoad(ctx)
 	defer cancelLoad()
@@ -249,14 +266,15 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 		return c.loadedOrFailure(ctx, loadCh, err)
 	}
 	if sess != nil {
-		c.mu.Lock()
-		if c.sess != nil && c.tools != nil {
-			tools := cloneMCPTools(c.tools)
-			c.mu.Unlock()
-			return tools, true, nil
+		tools, err := c.fetchTools(ctx, sess)
+		if err == nil {
+			c.rememberLiveTools(sess, tools)
+			return cloneMCPTools(tools), true, nil
 		}
-		c.mu.Unlock()
-		return c.loadedOrFailure(ctx, loadCh, &unavailableError{name: c.serverName(), err: errors.New("connected without a tool list")})
+		if deadSession(err) {
+			c.noteDead(sess)
+		}
+		return c.loadedOrFailure(ctx, loadCh, &unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)})
 	}
 
 	select {
@@ -273,6 +291,39 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 		}
 		return c.loadedOrFailure(ctx, loadCh, ctx.Err())
 	}
+}
+
+// rememberLiveTools stores a live listing and saves it when it changed from
+// the list last kept for this session. It leaves a closed client alone.
+func (c *MCPClient) rememberLiveTools(sess *mcp.ClientSession, tools []MCPTool) {
+	c.mu.Lock()
+	if c.closed || c.sess != sess {
+		c.mu.Unlock()
+		return
+	}
+	changed := !mcpToolsEqual(c.tools, tools)
+	if changed {
+		c.tools = cloneMCPTools(tools)
+	}
+	srv := c.server
+	c.mu.Unlock()
+	if changed && srv.Save != nil {
+		sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
+		srv.Save(sctx, cloneMCPTools(tools))
+		cancel()
+	}
+}
+
+func mcpToolsEqual(a, b []MCPTool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Name != b[i].Name || a[i].Description != b[i].Description || !bytes.Equal(a[i].InputSchema, b[i].InputSchema) {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *MCPClient) cachedLiveTools() ([]MCPTool, bool) {
@@ -310,6 +361,9 @@ func (c *MCPClient) startLoad(ctx context.Context) (<-chan mcpLoadResult, func()
 	go func() {
 		defer cancel()
 		tools, ok := srv.Load(lctx)
+		if ok {
+			tools = canonicalizeLoadedTools(tools)
+		}
 		ch <- mcpLoadResult{tools: tools, ok: ok}
 	}()
 	return ch, cancel
@@ -343,6 +397,33 @@ func (c *MCPClient) loadedOrFailure(ctx context.Context, loadCh <-chan mcpLoadRe
 		return nil, false, nil
 	}
 	return nil, false, cause
+}
+
+// canonicalizeLoadedTools rewrites every loaded InputSchema through
+// unmarshal-then-marshal, the shape json.Marshal gives a map. A saved list read
+// back from jsonb carries a different key order and spacing, so without this
+// an offline list and a live list would produce different Definitions bytes.
+func canonicalizeLoadedTools(tools []MCPTool) []MCPTool {
+	out := cloneMCPTools(tools)
+	for i := range out {
+		out[i].InputSchema = canonicalSchemaJSON(out[i].InputSchema)
+	}
+	return out
+}
+
+func canonicalSchemaJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return raw
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return raw
+	}
+	return json.RawMessage(b)
 }
 
 // Call performs one CallTool against the live session, recovering once from a
@@ -440,9 +521,13 @@ func (c *MCPClient) connectOrSession() (*mcp.ClientSession, MCPServerHealth, *mc
 		return nil, nil, c.attempt, nil
 	}
 	if !c.lastRedial.IsZero() && time.Since(c.lastRedial) < mcpRedialCooldown {
+		cause := c.lastDialErr
+		if cause == nil {
+			cause = errors.New("server is unreachable")
+		}
 		return nil, nil, nil, &unavailableError{
 			name: c.server.Name,
-			err:  fmt.Errorf("server is unreachable (redial attempted %v ago)", time.Since(c.lastRedial).Round(time.Millisecond)),
+			err:  fmt.Errorf("server is unreachable: %v (redial attempted %v ago)", cause, time.Since(c.lastRedial).Round(time.Millisecond)),
 		}
 	}
 	a := &mcpConnectAttempt{done: make(chan struct{})}
@@ -481,6 +566,9 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 		c.finishAttemptFailure(a, fmt.Errorf("connecting to server %q: %w", srv.Name, err))
 		return
 	}
+	if hook := c.afterConnect; hook != nil {
+		hook()
+	}
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
@@ -509,6 +597,7 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 		c.health = health
 		c.sessCancel = a.cancel
 		c.tools = tools
+		c.lastDialErr = nil
 		a.sess = sess
 		a.health = health
 		a.tools = tools
@@ -578,8 +667,10 @@ func (c *MCPClient) finishAttemptFailure(a *mcpConnectAttempt, cause error) {
 	closed := c.closed
 	timedOut := a.timedOut
 	name := c.server.Name
+	cause = c.scrubError(cause)
 	if !closed && !timedOut {
 		c.lastRedial = time.Now()
+		c.lastDialErr = cause
 	}
 	err := cause
 	switch {
@@ -588,7 +679,6 @@ func (c *MCPClient) finishAttemptFailure(a *mcpConnectAttempt, cause error) {
 	case timedOut:
 		err = fmt.Errorf("connect attempt for %q timed out after %v", name, mcpConnectAttemptTimeout)
 	}
-	err = c.scrubError(err)
 	a.err = err
 	shouldLog := !closed
 	c.mu.Unlock()
