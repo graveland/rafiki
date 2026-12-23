@@ -139,6 +139,12 @@ message ClaudeParams {
   // child on an executor: "rafiki" disallows the local-effect built-ins and
   // disables deferred tool search. Empty or "native" leaves both alone.
   string workspace_tools = 12;
+  // mcp_servers names the user MCP servers the child's injected config also
+  // points at, each at <proxy_url>/mcp/s/<name>. Only the normalized names
+  // travel here: a URL, argv or header never rides this field. LAUNCH-ONLY,
+  // like proxy_url: daraja reads them once at startup to build the child's
+  // MCP config, and a Restart's ClaudeParams may leave them unset.
+  repeated string mcp_servers = 13;
 }
 
 // ScriptParams is the script variant of a ChildSpec: a saved pymodule run

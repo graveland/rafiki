@@ -412,6 +412,12 @@ func (a *AdminServer) Launch(
 		if w := c.GetWorkspaceTools(); w != "" {
 			argv = append(argv, "--workspace-tools", w)
 		}
+		// The user MCP server names the child's injected config points at. Only
+		// the normalized names cross this hop; nothing else about a server
+		// (URL, headers, argv) may, and names are not secrets, so argv is fine.
+		for _, name := range c.GetMcpServers() {
+			argv = append(argv, "--mcp-server", name)
+		}
 		if c.GetAppendSystemPrompt() != "" {
 			// The appendix must never ride THIS host process's argv, which ps on
 			// the executor machine exposes world-readable: stage it to a

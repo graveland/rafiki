@@ -396,8 +396,14 @@ type ClaudeParams struct {
 	// child on an executor: "rafiki" disallows the local-effect built-ins and
 	// disables deferred tool search. Empty or "native" leaves both alone.
 	WorkspaceTools string `protobuf:"bytes,12,opt,name=workspace_tools,json=workspaceTools,proto3" json:"workspace_tools,omitempty"`
-	unknownFields  protoimpl.UnknownFields
-	sizeCache      protoimpl.SizeCache
+	// mcp_servers names the user MCP servers the child's injected config also
+	// points at, each at <proxy_url>/mcp/s/<name>. Only the normalized names
+	// travel here: a URL, argv or header never rides this field. LAUNCH-ONLY,
+	// like proxy_url: daraja reads them once at startup to build the child's
+	// MCP config, and a Restart's ClaudeParams may leave them unset.
+	McpServers    []string `protobuf:"bytes,13,rep,name=mcp_servers,json=mcpServers,proto3" json:"mcp_servers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ClaudeParams) Reset() {
@@ -512,6 +518,13 @@ func (x *ClaudeParams) GetWorkspaceTools() string {
 		return x.WorkspaceTools
 	}
 	return ""
+}
+
+func (x *ClaudeParams) GetMcpServers() []string {
+	if x != nil {
+		return x.McpServers
+	}
+	return nil
 }
 
 // ScriptParams is the script variant of a ChildSpec: a saved pymodule run
@@ -1021,7 +1034,7 @@ const file_rafiki_daraja_v1_daraja_proto_rawDesc = "" +
 	"\x03pid\x18\x01 \x01(\x05R\x03pid\"D\n" +
 	"\rProcessExited\x12\x1b\n" +
 	"\texit_code\x18\x01 \x01(\x05R\bexitCode\x12\x16\n" +
-	"\x06signal\x18\x02 \x01(\tR\x06signal\"\xcd\x03\n" +
+	"\x06signal\x18\x02 \x01(\tR\x06signal\"\xee\x03\n" +
 	"\fClaudeParams\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12%\n" +
 	"\x0eresume_session\x18\x02 \x01(\tR\rresumeSession\x12'\n" +
@@ -1037,7 +1050,9 @@ const file_rafiki_daraja_v1_daraja_proto_rawDesc = "" +
 	"extra_args\x18\n" +
 	" \x03(\tR\textraArgs\x12\x1b\n" +
 	"\tmcp_token\x18\v \x01(\tR\bmcpToken\x12'\n" +
-	"\x0fworkspace_tools\x18\f \x01(\tR\x0eworkspaceTools\"\xfe\x01\n" +
+	"\x0fworkspace_tools\x18\f \x01(\tR\x0eworkspaceTools\x12\x1f\n" +
+	"\vmcp_servers\x18\r \x03(\tR\n" +
+	"mcpServers\"\xfe\x01\n" +
 	"\fScriptParams\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x16\n" +
 	"\x06script\x18\x02 \x01(\tR\x06script\x12\x18\n" +

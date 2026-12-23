@@ -500,3 +500,22 @@ func TestPresetStoreProviderKeysKeepsNilAndEmptyDistinct(t *testing.T) {
 		}
 	}
 }
+
+// TestPresetStoreClaudeMCPCheck pins the database CHECK after migration 0106:
+// a claude preset may name the MCP servers it connects, while a script preset
+// is still refused by presets_script_check. Raw INSERTs, because Validate is
+// not the gate under test here.
+func TestPresetStoreClaudeMCPCheck(t *testing.T) {
+	c := assert.NewAborting(t)
+	_, pool := testStore(t)
+	ctx := context.Background()
+
+	if _, err := pool.Exec(ctx,
+		`INSERT INTO conversations.presets (name, kind, mcp_servers) VALUES ('x-claude-mcp', 'claude', ARRAY['linear-acme'])`); err != nil {
+		t.Fatalf("raw INSERT of a claude preset with mcp_servers = %v, want the CHECK to accept it", err)
+	}
+	_, err := pool.Exec(ctx,
+		`INSERT INTO conversations.presets (name, kind, mcp_servers) VALUES ('x-script-mcp', 'script', ARRAY['linear-acme'])`)
+	c.Require().Error(err, "raw INSERT of a script preset with mcp_servers = nil error, want the CHECK to refuse it")
+	c.StrContains(err.Error(), "presets_script_check", "the refusal must come from the script arm's CHECK")
+}

@@ -238,3 +238,74 @@ socket = "/tmp/bare.sock"
 	bare, _ := s.Get("bare")
 	c.Nil(bare.Keys, "a profile with no keys table must leave Keys nil")
 }
+
+// TestProfileMCPServersKey pins the `mcp_servers` profile key: it parses, it
+// validates its patterns at load time, and an unset key stays empty.
+func TestProfileMCPServersKey(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s, err := Parse([]byte(`
+[profile.work]
+socket      = "/tmp/ctl.sock"
+mcp_servers = "linear-*,github"
+
+[profile.bare]
+socket = "/tmp/bare.sock"
+`))
+	c.Require().NoError(err, "Parse")
+	w, _ := s.Get("work")
+	c.Eq("linear-*,github", w.MCPServers, "MCPServers")
+
+	got, err := ParseMCPServers(w.MCPServers)
+	c.Require().NoError(err, "ParseMCPServers")
+	c.Require().NotNil(got, "parsed set")
+	c.EqDeep([]string{"linear-*", "github"}, *got, "parsed set")
+
+	bare, _ := s.Get("bare")
+	c.Eq("", bare.MCPServers, "an unset key must stay empty")
+
+	for _, bad := range []string{"a**b", "none,all", "github,,npm", "GitHub", "a b"} {
+		_, err := Parse([]byte("[profile.x]\nsocket = \"/tmp/x.sock\"\nmcp_servers = \"" + bad + "\"\n"))
+		c.Error(err, "Parse(mcp_servers=%q) = nil error", bad)
+	}
+}
+
+// TestMCPServersParsing pins the tri-state vocabulary: "" and "all" leave the
+// field absent (nil pointer), "none" is the explicit empty set (non-nil
+// pointer to an empty slice), and a list is those patterns.
+func TestMCPServersParsing(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	for _, tc := range []struct {
+		value   string
+		wantNil bool
+		want    []string
+	}{
+		{"", true, nil},
+		{"   ", true, nil},
+		{"all", true, nil},
+		{"none", false, []string{}},
+		{"github", false, []string{"github"}},
+		{"linear-*,github", false, []string{"linear-*", "github"}},
+		{" all , github ", false, []string{"all", "github"}},
+	} {
+		got, err := ParseMCPServers(tc.value)
+		c.Require().NoError(err, "ParseMCPServers(%q)", tc.value)
+		if tc.wantNil {
+			c.Nil(got, "ParseMCPServers(%q) = %v, want nil", tc.value, got)
+			continue
+		}
+		c.Require().NotNil(got, "ParseMCPServers(%q) = nil, want a set", tc.value)
+		c.EqDeep(tc.want, *got, "ParseMCPServers(%q)", tc.value)
+	}
+
+	none, err := ParseMCPServers("none")
+	c.Require().NoError(err, "ParseMCPServers(none)")
+	c.Require().NotNil(none, "none must parse to a non-nil pointer")
+	c.Require().NotNil(*none, "none must parse to a non-nil empty slice")
+	c.Empty(*none, "none is the empty set")
+
+	for _, bad := range []string{"a**b", "none,all", "github,,npm", "GitHub", "a b"} {
+		_, err := ParseMCPServers(bad)
+		c.Error(err, "ParseMCPServers(%q) = nil error", bad)
+	}
+}

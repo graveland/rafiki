@@ -403,3 +403,53 @@ func TestManagedClaudeDisablesAutoMemory(t *testing.T) {
 		ck.NotStrContains(strings.Join(interactive, "\n"), key)
 	}
 }
+
+// The MCP config document is byte-identical to what it was before named
+// servers existed when nothing valid is passed, so a child with no user MCP
+// servers sees exactly the old config.
+func TestClaudeEnv_MCPConfigByteIdenticalWhenNoNames(t *testing.T) {
+	c := assert.NewCollecting(t)
+	const want = `{"mcpServers":{"rafiki":{"type":"http","url":"http://localhost:8035/mcp","headers":{"Authorization":"Bearer ${RAFIKI_MCP_TOKEN}"}}}}`
+	for _, names := range [][]string{
+		nil,
+		{},
+		{"rafiki", "-bad", "has space", "", strings.Repeat("a", 65)},
+	} {
+		_, v := ClaudeEnv(nil, ClaudeOptions{URL: "http://localhost:8035", Token: "tok", MCPServers: names})
+		c.Eq(want, v.MCPConfig, "MCPConfig with MCPServers=%q", names)
+	}
+}
+
+// Each normalized name gets its own entry at <base>/mcp/s/<name>, with the
+// same bearer placeholder as rafiki, and keys are emitted sorted. A name
+// outside [a-zA-Z0-9_]{1,64} or equal to rafiki is skipped.
+func TestClaudeEnv_MCPConfigIncludesNamedServers(t *testing.T) {
+	c := assert.NewCollecting(t)
+	_, v := ClaudeEnv(nil, ClaudeOptions{
+		URL:        "http://localhost:8035",
+		Token:      "tok",
+		MCPServers: []string{"zeta", "linear_acme", "github", "linear_acme", "rafiki", "-bad", "a b", strings.Repeat("a", 65)},
+	})
+	var doc struct {
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	c.Require().NoError(json.Unmarshal([]byte(v.MCPConfig), &doc), "MCPConfig is not valid JSON: %s", v.MCPConfig)
+	c.Require().NotNil(doc.MCPServers, "mcpServers")
+	c.Eq(4, len(doc.MCPServers), "mcpServers = %v, want rafiki + 3 valid names", doc.MCPServers)
+	c.Eq("http://localhost:8035/mcp", doc.MCPServers["rafiki"].URL, "rafiki url")
+	for _, name := range []string{"github", "linear_acme", "zeta"} {
+		got, ok := doc.MCPServers[name]
+		c.Require().True(ok, "mcpServers missing %q: %v", name, doc.MCPServers)
+		c.Eq("http", got.Type, "%s type", name)
+		c.Eq("http://localhost:8035/mcp/s/"+name, got.URL, "%s url", name)
+		c.Eq("Bearer ${RAFIKI_MCP_TOKEN}", got.Headers["Authorization"], "%s Authorization header", name)
+	}
+	c.True(strings.Index(v.MCPConfig, `"github"`) < strings.Index(v.MCPConfig, `"linear_acme"`) &&
+		strings.Index(v.MCPConfig, `"linear_acme"`) < strings.Index(v.MCPConfig, `"rafiki"`) &&
+		strings.Index(v.MCPConfig, `"rafiki"`) < strings.Index(v.MCPConfig, `"zeta"`),
+		"mcpServers keys are not emitted sorted: %s", v.MCPConfig)
+}

@@ -402,13 +402,18 @@ type SpawnRequest struct {
 	// as one repeated flag per entry. NoMCP disables MCP entirely, even when
 	// MCPConfig is set. Both are agent-kind (fundi) only, same as MCPConfig
 	// itself.
-	MCPServers        []string `json:"mcpServers,omitempty"`
-	NoMCP             bool     `json:"noMcp,omitempty"`
-	PromptTemplates   []string `json:"promptTemplates,omitempty"`
-	NoPromptTemplates bool     `json:"noPromptTemplates,omitempty"`
-	Themes            []string `json:"themes,omitempty"`
-	NoThemes          bool     `json:"noThemes,omitempty"`
-	NoContextFiles    bool     `json:"noContextFiles,omitempty"`
+	MCPServers []string `json:"mcpServers,omitempty"`
+	NoMCP      bool     `json:"noMcp,omitempty"`
+	// MCPChain is the server sets of every ancestor and of this child, as
+	// patterns per set (see secrets.ChainAllows). Only the daemon sets it,
+	// when it rebuilds a request from a stored child row; a caller cannot send
+	// it.
+	MCPChain          [][]string `json:"-"`
+	PromptTemplates   []string   `json:"promptTemplates,omitempty"`
+	NoPromptTemplates bool       `json:"noPromptTemplates,omitempty"`
+	Themes            []string   `json:"themes,omitempty"`
+	NoThemes          bool       `json:"noThemes,omitempty"`
+	NoContextFiles    bool       `json:"noContextFiles,omitempty"`
 
 	// System prompt.
 	SystemPrompt       string `json:"systemPrompt,omitempty"`

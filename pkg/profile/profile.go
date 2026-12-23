@@ -57,8 +57,12 @@ type Profile struct {
 	// "none" for the empty set. Read through ParseSecretSet, the same parser
 	// the --secrets flag uses, so the two cannot disagree about what "none"
 	// means. It sits BELOW a preset's set and ABOVE the remembered one.
-	Secrets string            `toml:"secrets,omitempty"`
-	Labels  map[string]string `toml:"labels,omitempty"`
+	Secrets string `toml:"secrets,omitempty"`
+	// MCPServers is the default MCP server set `rafiki create` sends, as a
+	// comma list of names or globs, "all" or "none". Read through
+	// ParseMCPServers, the same parser a spawn flag uses.
+	MCPServers string            `toml:"mcp_servers,omitempty"`
+	Labels     map[string]string `toml:"labels,omitempty"`
 	// Keys is the profile's selection of user provider keys: provider name to
 	// key name, written as [profile.<name>.keys]. It is sent with a spawn
 	// that names no explicit key selection.
@@ -179,6 +183,9 @@ func Validate(p Profile) error {
 	if _, err := ParseSecretSet(p.Secrets); err != nil {
 		return fmt.Errorf("profiles: %q secrets: %w", p.Name, err)
 	}
+	if _, err := ParseMCPServers(p.MCPServers); err != nil {
+		return fmt.Errorf("profiles: %q mcp_servers: %w", p.Name, err)
+	}
 	for provider, name := range p.Keys {
 		if strings.TrimSpace(provider) == "" {
 			return fmt.Errorf("profiles: %q keys: a provider name must not be empty", p.Name)
@@ -229,6 +236,46 @@ func ParseSecretSet(value string) ([]string, error) {
 		return []string{}, nil
 	}
 	return out, nil
+}
+
+// ParseMCPServers parses a comma-separated MCP server set into the patterns a
+// spawn sends, returning a tri-state pointer: "" and "all" return nil (the
+// field stays absent so the daemon's default, all, applies), "none" returns a
+// pointer to a NON-NIL empty slice (the explicit empty set), and a list
+// returns a pointer to those patterns. Entries are names or globs; their
+// syntax is judged by secrets.ValidPattern, the same grammar the selection
+// path matches with.
+func ParseMCPServers(value string) (*[]string, error) {
+	if strings.TrimSpace(value) == "" {
+		return nil, nil
+	}
+	var out []string
+	none := false
+	for _, part := range strings.Split(value, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			return nil, fmt.Errorf("mcp_servers %q has an empty entry", value)
+		}
+		if p == "none" {
+			none = true
+			continue
+		}
+		if err := secrets.ValidPattern(p); err != nil {
+			return nil, fmt.Errorf("mcp_servers %q: %w", value, err)
+		}
+		out = append(out, p)
+	}
+	if none {
+		if len(out) > 0 {
+			return nil, fmt.Errorf("mcp_servers %q combines \"none\" with other entries; \"none\" is the whole set", value)
+		}
+		empty := []string{}
+		return &empty, nil
+	}
+	if len(out) == 1 && out[0] == secrets.LiteralPattern {
+		return nil, nil
+	}
+	return &out, nil
 }
 
 // Names returns every profile name, sorted, for stable output and errors.

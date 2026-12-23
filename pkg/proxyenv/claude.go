@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -100,6 +101,18 @@ const mcpServerName = "rafiki"
 // cmd/rafikid is a main package neither may import. Grep the other side
 // before changing either.
 const mcpPath = "/mcp"
+
+// mcpServerPath is the per-server MCP mount prefix rafikid serves for a
+// claude child: <base>/mcp/s/<name>, authenticated with the same per-child
+// token as /mcp.
+const mcpServerPath = "/mcp/s/"
+
+// mcpServerNameRe is the only shape an MCP config key may take. The key is
+// what Claude Code prefixes tool names with, so rafiki normalizes names to
+// this character class before handing them here; anything else (a dash, a
+// slash, an empty string) is skipped rather than written into Claude Code's
+// config.
+var mcpServerNameRe = regexp.MustCompile(`^[a-zA-Z0-9_]{1,64}$`)
 
 // AnthropicModel reports whether model is served by Anthropic, and so can use
 // the deferred tools Claude Code would otherwise send to a model that cannot
@@ -191,6 +204,12 @@ type ClaudeOptions struct {
 	// ENABLE_TOOL_SEARCH would otherwise silently undo the one guarantee this
 	// option buys.
 	EagerTools bool
+	// MCPServers names the servers the injected MCP config also points at,
+	// each at <base>/mcp/s/<name>. The caller passes NORMALIZED names: Claude
+	// Code keeps a dash in a tool name while rafiki's own runtime turns it into
+	// an underscore, and both must produce mcp__linear_acme__create_issue. A
+	// name outside [a-zA-Z0-9_]{1,64} or equal to "rafiki" is skipped.
+	MCPServers []string
 }
 
 // mcpServerConfig is one entry of a Claude Code --mcp-config document's
@@ -203,32 +222,48 @@ type mcpServerConfig struct {
 
 // mcpConfigJSON returns the bare inline MCP-server JSON document that wires
 // the rafiki agent-control MCP surface into a Claude Code session pointed at
-// baseURL. It is the shape claudeargv.Params.MCPConfig expects — Build itself
-// prepends the "--mcp-config=" prefix — so rendering the flag belongs to the
+// baseURL, plus one entry per name in servers at baseURL + "/mcp/s/<name>".
+// It is the shape claudeargv.Params.MCPConfig expects; Build itself
+// prepends the "--mcp-config=" prefix, so rendering the flag belongs to the
 // argv producers (claudeargv.Build for daemon-managed children, and the
 // caller-side render of Values for anything else), never to this value: a
 // caller that feeds the returned string to Params verbatim must get one
 // --mcp-config element, not a doubled one. The token travels as a placeholder
 // Claude Code expands from the RAFIKI_MCP_TOKEN environment variable at
-// connect time, never inline — argv is world-readable via ps on this machine.
-func mcpConfigJSON(baseURL string) string {
-	doc := struct {
-		MCPServers map[string]mcpServerConfig `json:"mcpServers"`
-	}{
-		MCPServers: map[string]mcpServerConfig{
-			mcpServerName: {
-				Type: "http",
-				URL:  baseURL + mcpPath,
-				Headers: map[string]string{
-					"Authorization": "Bearer ${" + mcpTokenEnv + "}",
-				},
+// connect time, never inline; argv is world-readable via ps on this machine.
+// Keys are emitted sorted (encoding/json orders map keys); an empty servers
+// list produces the same bytes as before the named servers existed.
+func mcpConfigJSON(baseURL string, servers []string) string {
+	entries := map[string]mcpServerConfig{
+		mcpServerName: {
+			Type: "http",
+			URL:  baseURL + mcpPath,
+			Headers: map[string]string{
+				"Authorization": "Bearer ${" + mcpTokenEnv + "}",
 			},
 		},
 	}
+	for _, name := range servers {
+		if name == mcpServerName || !mcpServerNameRe.MatchString(name) {
+			continue
+		}
+		entries[name] = mcpServerConfig{
+			Type: "http",
+			URL:  baseURL + mcpServerPath + name,
+			Headers: map[string]string{
+				"Authorization": "Bearer ${" + mcpTokenEnv + "}",
+			},
+		}
+	}
+	doc := struct {
+		MCPServers map[string]mcpServerConfig `json:"mcpServers"`
+	}{
+		MCPServers: entries,
+	}
 	b, err := json.Marshal(doc)
 	if err != nil {
-		// doc's only variable content is baseURL, an ordinary string;
-		// json.Marshal cannot fail on this shape.
+		// doc's only variable content is baseURL and the server names, both
+		// ordinary strings; json.Marshal cannot fail on this shape.
 		panic("proxyenv: marshaling mcp config: " + err.Error())
 	}
 	return string(b)
@@ -297,7 +332,7 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	}
 	env = append(env, mcpTokenEnv+"="+mcpToken)
 	var v Values
-	v.MCPConfig = mcpConfigJSON(o.URL)
+	v.MCPConfig = mcpConfigJSON(o.URL, o.MCPServers)
 	if !o.PassthroughAuth {
 		token := o.Token
 		if token == "" {

@@ -72,7 +72,6 @@ func TestPresetValidate(t *testing.T) {
 		{"claude kind with tools=[]", func() Record { r := claude(); r.Tools = []string{}; return r }(), "tools"},
 		{"claude kind with tools list", func() Record { r := claude(); r.Tools = []string{"bash"}; return r }(), "tools"},
 		{"claude kind with skills", func() Record { r := claude(); r.Skills = []string{}; return r }(), "skills"},
-		{"claude kind with mcp_servers", func() Record { r := claude(); r.MCPServers = []string{}; return r }(), "mcp_servers"},
 		{"claude kind with context_files", func() Record { r := claude(); r.ContextFiles = boolPtr(true); return r }(), "context_files"},
 		{"claude kind with system_prompt", func() Record { r := claude(); r.SystemPrompt = "be terse"; return r }(), "system_prompt"},
 		{"negative max_cost", func() Record { r := fundi(); r.MaxCost = floatPtr(-0.01); return r }(), "max_cost"},
@@ -144,12 +143,17 @@ func TestPresetValidate(t *testing.T) {
 	okScript.AppendSystemPrompt = "extra"
 	c.NoError(Validate(okScript), "Validate(clean script preset)")
 
-	// A claude preset may carry the knobs claude actually honours.
+	// A claude preset may carry the knobs claude actually honours, including
+	// mcp_servers (the tri-state empty list means none).
 	ok := claude()
 	ok.Model = "claude-x"
 	ok.AppendSystemPrompt = "extra"
 	ok.MaxCost = floatPtr(0)
-	c.NoError(Validate(ok), "Validate(claude with model/append_system_prompt/max_cost=0)")
+	ok.MCPServers = []string{"linear-acme", "github"}
+	c.NoError(Validate(ok), "Validate(claude with model/append_system_prompt/max_cost/mcp_servers)")
+	none := claude()
+	none.MCPServers = []string{}
+	c.NoError(Validate(none), "Validate(claude with mcp_servers=[])")
 
 	// The five thinking levels Validate accepts are exactly the runtime's
 	// (pkg/fundi's thinkingBudgets); a label key may use the full allowed

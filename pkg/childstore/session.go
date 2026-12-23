@@ -110,8 +110,13 @@ type Session struct {
 	// across resume for the same reason as MCPConfig: a child whose tool
 	// inventory was narrowed to fit a small context window must not come back
 	// with the full .mcp.json connected.
-	MCPServers         []string
-	NoMCP              bool
+	MCPServers []string
+	NoMCP      bool
+	// MCPChain is the server sets of every ancestor and of this child, as
+	// patterns per set. nil is a row from before the chain existed; an inner
+	// empty list means none and stays distinct from nil. Written once at spawn
+	// and never changes, so it needs no column.
+	MCPChain           [][]string
 	PromptTemplates    []string
 	NoPromptTemplates  bool
 	Themes             []string
@@ -279,15 +284,17 @@ type Snapshot struct {
 	NoTools        bool
 	NoBuiltinTools bool
 	// Routing mirrors Session.Routing — see its doc comment.
-	Routing            string
-	Extensions         []string
-	NoExtensions       bool
-	Skills             []string
-	NoSkills           bool
-	SkillsDirs         []string
-	MCPConfig          string
-	MCPServers         []string
-	NoMCP              bool
+	Routing      string
+	Extensions   []string
+	NoExtensions bool
+	Skills       []string
+	NoSkills     bool
+	SkillsDirs   []string
+	MCPConfig    string
+	MCPServers   []string
+	NoMCP        bool
+	// MCPChain mirrors Session.MCPChain; see its doc comment.
+	MCPChain           [][]string
 	PromptTemplates    []string
 	NoPromptTemplates  bool
 	Themes             []string
@@ -406,6 +413,7 @@ func (s *Session) Snapshot() Snapshot {
 		MCPConfig:         s.MCPConfig,
 		MCPServers:        copyStrings(s.MCPServers),
 		NoMCP:             s.NoMCP,
+		MCPChain:          copyChain(s.MCPChain),
 		PromptTemplates:   copyStrings(s.PromptTemplates),
 		NoPromptTemplates: s.NoPromptTemplates,
 		Themes:            copyStrings(s.Themes),
@@ -443,6 +451,38 @@ func (s *Session) Snapshot() Snapshot {
 		Result:           s.Result,
 		LastTurnError:    s.LastTurnError,
 	}
+}
+
+// EffectiveMCPChain is the server-pattern chain for this child: the stored
+// chain, or for a row from before the chain existed one set built from NoMCP
+// (empty), MCPServers (that list), or {"all"}. The legacy list used "*" for
+// all, which already matches as a glob. The result is a deep copy.
+func (s Snapshot) EffectiveMCPChain() [][]string {
+	if s.MCPChain != nil {
+		return copyChain(s.MCPChain)
+	}
+	if s.NoMCP {
+		return [][]string{{}}
+	}
+	if len(s.MCPServers) > 0 {
+		return [][]string{copyStrings(s.MCPServers)}
+	}
+	return [][]string{{"all"}}
+}
+
+// copyChain returns a fresh outer slice with a fresh inner slice per set,
+// keeping nil distinct from empty at the outer level and making every inner
+// list a non-nil slice so an empty set stays empty rather than becoming nil.
+func copyChain(chain [][]string) [][]string {
+	if chain == nil {
+		return nil
+	}
+	out := make([][]string, len(chain))
+	for i, set := range chain {
+		out[i] = make([]string, len(set))
+		copy(out[i], set)
+	}
+	return out
 }
 
 // copyLabels returns a defensive copy of a label map. Both nil and empty

@@ -134,22 +134,27 @@ type ChildConfig struct {
 	// Routing is the resolved routing spec (routing.Spec.String()). It rides
 	// the config JSONB like Tools, so adding it costs no migration, and is
 	// carried across resume verbatim — the spec resolves ONCE, at spawn.
-	Routing            string   `json:"routing,omitempty"`
-	Extensions         []string `json:"extensions,omitempty"`
-	NoExtensions       bool     `json:"noExtensions,omitempty"`
-	Skills             []string `json:"skills,omitempty"`
-	NoSkills           bool     `json:"noSkills,omitempty"`
-	SkillsDirs         []string `json:"skillsDirs,omitempty"`
-	MCPConfig          string   `json:"mcpConfig,omitempty"`
-	MCPServers         []string `json:"mcpServers,omitempty"`
-	NoMCP              bool     `json:"noMcp,omitempty"`
-	PromptTemplates    []string `json:"promptTemplates,omitempty"`
-	NoPromptTemplates  bool     `json:"noPromptTemplates,omitempty"`
-	Themes             []string `json:"themes,omitempty"`
-	NoThemes           bool     `json:"noThemes,omitempty"`
-	NoContextFiles     bool     `json:"noContextFiles,omitempty"`
-	SystemPrompt       string   `json:"systemPrompt,omitempty"`
-	AppendSystemPrompt string   `json:"appendSystemPrompt,omitempty"`
+	Routing      string   `json:"routing,omitempty"`
+	Extensions   []string `json:"extensions,omitempty"`
+	NoExtensions bool     `json:"noExtensions,omitempty"`
+	Skills       []string `json:"skills,omitempty"`
+	NoSkills     bool     `json:"noSkills,omitempty"`
+	SkillsDirs   []string `json:"skillsDirs,omitempty"`
+	MCPConfig    string   `json:"mcpConfig,omitempty"`
+	MCPServers   []string `json:"mcpServers,omitempty"`
+	// MCPChain is the ancestor-plus-own server pattern chain. nil is a row from
+	// before the chain existed and is omitted from the document (omitzero), so
+	// an old row's config bytes do not change; an empty outer or inner list is
+	// non-zero and survives the round trip instead of collapsing to nil.
+	MCPChain           [][]string `json:"mcpChain,omitzero"`
+	NoMCP              bool       `json:"noMcp,omitempty"`
+	PromptTemplates    []string   `json:"promptTemplates,omitempty"`
+	NoPromptTemplates  bool       `json:"noPromptTemplates,omitempty"`
+	Themes             []string   `json:"themes,omitempty"`
+	NoThemes           bool       `json:"noThemes,omitempty"`
+	NoContextFiles     bool       `json:"noContextFiles,omitempty"`
+	SystemPrompt       string     `json:"systemPrompt,omitempty"`
+	AppendSystemPrompt string     `json:"appendSystemPrompt,omitempty"`
 	// ForkFromNodeID is the node this child's conversation forked from,
 	// resolved once at spawn. It rides the config JSONB like Routing, so a
 	// resume replays the same edge and never re-resolves a tag.
@@ -308,6 +313,7 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 			SkillsDirs:         snap.SkillsDirs,
 			MCPConfig:          snap.MCPConfig,
 			MCPServers:         snap.MCPServers,
+			MCPChain:           copyChain(snap.MCPChain),
 			NoMCP:              snap.NoMCP,
 			PromptTemplates:    snap.PromptTemplates,
 			NoPromptTemplates:  snap.NoPromptTemplates,
@@ -389,6 +395,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		SkillsDirs:         rec.Config.SkillsDirs,
 		MCPConfig:          rec.Config.MCPConfig,
 		MCPServers:         rec.Config.MCPServers,
+		MCPChain:           copyChain(rec.Config.MCPChain),
 		NoMCP:              rec.Config.NoMCP,
 		PromptTemplates:    rec.Config.PromptTemplates,
 		NoPromptTemplates:  rec.Config.NoPromptTemplates,

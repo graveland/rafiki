@@ -261,6 +261,21 @@ func TestChildSummary_NullPID(t *testing.T) {
 	c.StrContains(raw, `"exitCode":null`, "expected exitCode:null in")
 }
 
+// TestSpawnRequestMCPChainIsNotOnTheWire pins that the chain is daemon-only
+// launch data: a caller cannot send one, and the field names no JSON key.
+func TestSpawnRequestMCPChainIsNotOnTheWire(t *testing.T) {
+	c := assert.NewCollecting(t)
+	req := protocol.SpawnRequest{Cwd: "/tmp", MCPChain: [][]string{{"all"}, {}, {"linear_acme"}}}
+	b, err := json.Marshal(req)
+	c.Require().NoError(err, "marshal")
+	c.NotStrContains(string(b), "mcpChain", "MCPChain must not reach the wire, got: %s", b)
+	c.NotStrContains(string(b), "linear_acme", "MCPChain contents must not reach the wire, got: %s", b)
+
+	var back protocol.SpawnRequest
+	c.Require().NoError(json.Unmarshal([]byte(`{"cwd":"/tmp","mcpChain":[["all"]]}`), &back), "unmarshal caller mcpChain")
+	c.Nil(back.MCPChain, "a caller-supplied mcpChain must be ignored")
+}
+
 // roundTrip marshals v and unmarshals it back into a fresh value, failing
 // when the data does not survive.
 func roundTrip[T any](t *testing.T, src T, dst *T) {

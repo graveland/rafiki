@@ -277,7 +277,7 @@ var thinkingLevels = map[string]bool{
 //   - r.Kind is KindFundi, KindClaude or KindScript
 //   - r.Thinking is "" or one of off|low|medium|high|xhigh
 //   - when r.Kind == KindClaude: Thinking == "", Tools == nil, Skills == nil,
-//     MCPServers == nil, ContextFiles == nil, SystemPrompt == "" -- the error
+//     ContextFiles == nil, SystemPrompt == "" -- the error
 //     names the first offending field: `field "tools" does not apply to kind "claude"`
 //   - when r.Kind == KindFundi: WorkspaceTools == nil. fundi ALWAYS uses rafiki's
 //     own workspace tools, so a mode pinned here describes a spawn the daemon
@@ -317,7 +317,6 @@ func Validate(r Record) error {
 			{"thinking", r.Thinking != ""},
 			{"tools", r.Tools != nil},
 			{"skills", r.Skills != nil},
-			{"mcp_servers", r.MCPServers != nil},
 			{"context_files", r.ContextFiles != nil},
 			{"system_prompt", r.SystemPrompt != ""},
 		} {

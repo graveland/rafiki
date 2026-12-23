@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.graveland.dev/rafiki/pkg/daraja"
+	"go.graveland.dev/rafiki/pkg/proxyenv"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -261,4 +263,171 @@ while read -r line; do :; done
 		t.Fatal("connect loop returned before host shutdown")
 	}
 	c.False(host.Running(), "terminal refusal did not stop Claude")
+}
+
+type mcpEntry struct {
+	Type    string            `json:"type"`
+	URL     string            `json:"url"`
+	Headers map[string]string `json:"headers"`
+}
+
+func decodeMCPConfig(c *assert.C, raw string) map[string]mcpEntry {
+	var doc struct {
+		MCPServers map[string]mcpEntry `json:"mcpServers"`
+	}
+	c.Require().NoError(json.Unmarshal([]byte(raw), &doc), "decode MCP config: %s", raw)
+	return doc.MCPServers
+}
+
+func stagedMCPPath(c *assert.C, argv string) string {
+	lines := strings.Split(argv, "\n")
+	for i, line := range lines {
+		if v, ok := strings.CutPrefix(line, "--mcp-config="); ok {
+			return v
+		}
+		if line == "--mcp-config" && i+1 < len(lines) {
+			return lines[i+1]
+		}
+	}
+	c.Require().Fail("no --mcp-config path in child argv: %q", argv)
+	return ""
+}
+
+func assertMCPConfigEntries(c *assert.C, doc map[string]mcpEntry, base string) {
+	c.Require().NotNil(doc["rafiki"], "mcpServers missing rafiki")
+	c.Eq(base+"/mcp", doc["rafiki"].URL, "rafiki url")
+	for _, name := range []string{"linear_acme", "github"} {
+		entry, ok := doc[name]
+		c.Require().True(ok, "mcpServers missing %q: %v", name, doc)
+		c.Eq("http", entry.Type, "%s type", name)
+		c.Eq(base+"/mcp/s/"+name, entry.URL, "%s url", name)
+		c.Eq("Bearer ${RAFIKI_MCP_TOKEN}", entry.Headers["Authorization"], "%s Authorization header", name)
+	}
+	for name, entry := range doc {
+		c.StrContains(entry.URL, base+"/", "server %q carries a URL outside the proxy: %s", name, entry.URL)
+	}
+}
+
+// --mcp-server names repeat into ClaudeOptions.MCPServers, so the injected
+// MCP config lists one entry per named server at the proxy's own URL path, and
+// the child's argv carries neither a server URL nor a token.
+func TestDarajaServeMCPServersReachTheChildConfig(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	t.Setenv("RAFIKI_DARAJA_TICKET", "test-ticket")
+	dir, err := os.MkdirTemp("/tmp", "rafiki-daraja-mcp-")
+	c.NoError(err)
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	argvPath := filepath.Join(dir, "argv.txt")
+	t.Setenv("DARAJA_TEST_ARGV", argvPath)
+	binary := filepath.Join(dir, "claude")
+	c.NoError(os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%s\n' "$@" > "$DARAJA_TEST_ARGV"
+echo __END__ >> "$DARAJA_TEST_ARGV"
+read -r line
+`), 0700))
+
+	socket := filepath.Join(dir, "daemon.sock")
+	ln, err := net.Listen("unix", socket)
+	c.NoError(err)
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			if b, err := os.ReadFile(argvPath); err == nil && strings.Contains(string(b), "__END__") {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	})}
+	t.Cleanup(func() { _ = srv.Close() })
+	go func() { _ = srv.Serve(ln) }()
+	// The child and daraja always launch in this order; the file the fake
+	// writes is the observation that the child actually got the flags.
+	cmd := newDarajaServeCmd()
+	cmd.SetArgs([]string{
+		"--connect-socket", socket,
+		"--child-id", "c_mcp_servers",
+		"--binary", binary,
+		"--proxy-url", "http://proxy.example.test",
+		"--mcp-server", "linear_acme",
+		"--mcp-server", "github",
+	})
+	c.NoError(cmd.Execute())
+
+	raw, err := os.ReadFile(argvPath)
+	c.Require().NoError(err, "read child argv")
+	argv := string(raw)
+	c.NotStrContains(argv, "/mcp/s/", "child argv leaked a per-server URL: %q", argv)
+	c.NotStrContains(argv, "http", "child argv leaked a URL: %q", argv)
+	c.NotStrContains(argv, "RAFIKI_MCP_TOKEN", "child argv carried the MCP token placeholder: %q", argv)
+
+	content, err := os.ReadFile(stagedMCPPath(c, argv))
+	c.Require().NoError(err, "read staged MCP config")
+	assertMCPConfigEntries(c, decodeMCPConfig(c, string(content)), "http://proxy.example.test")
+}
+
+// The named servers are launch-only config: a daraja Restart reuses the MCP
+// config built at launch, so the replacement child still gets the same entries.
+func TestMCPServerNamesSurviveDarajaRestart(t *testing.T) {
+	c := assert.NewAborting(t)
+	t.Setenv("XDG_STATE_HOME", t.TempDir())
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "fake-claude")
+	c.NoError(os.WriteFile(binary, []byte(`#!/bin/sh
+printf '%s\n' "$@"
+echo __END__
+while read -r line; do :; done
+`), 0700))
+
+	_, values := proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{
+		URL:        "http://proxy.example.test",
+		Token:      "tok",
+		MCPServers: []string{"linear_acme", "github"},
+	})
+	h := daraja.NewHost(daraja.HostOptions{
+		Binary:    binary,
+		Cwd:       dir,
+		Spec:      daraja.ChildSpec{Kind: daraja.KindClaude},
+		MCPConfig: values.MCPConfig,
+		ModelArgs: values.ModelArgs,
+	})
+	c.NoError(h.Start(), "Start")
+	defer func() { _, _, _ = h.Shutdown(time.Second) }()
+
+	first := collectDarajaStdout(t, h, "__END__", 5*time.Second)
+	content, err := os.ReadFile(stagedMCPPath(c, first))
+	c.Require().NoError(err, "read launch MCP config")
+	assertMCPConfigEntries(c, decodeMCPConfig(c, string(content)), "http://proxy.example.test")
+
+	_, err = h.Restart(daraja.ChildSpec{Kind: daraja.KindClaude, Model: "m2"}, time.Second)
+	c.Require().NoError(err, "Restart")
+	second := collectDarajaStdout(t, h, "__END__", 5*time.Second)
+	c.StrContains(second, "--model\nm2", "restart argv")
+	content, err = os.ReadFile(stagedMCPPath(c, second))
+	c.Require().NoError(err, "read restart MCP config")
+	assertMCPConfigEntries(c, decodeMCPConfig(c, string(content)), "http://proxy.example.test")
+}
+
+// collectDarajaStdout drains events until it sees want or the deadline passes.
+func collectDarajaStdout(t *testing.T, h *daraja.Host, want string, d time.Duration) string {
+	t.Helper()
+	deadline := time.After(d)
+	var sb strings.Builder
+	for {
+		select {
+		case ev, ok := <-h.Events():
+			if !ok {
+				t.Fatalf("event channel closed; got %q, want %q", sb.String(), want)
+			}
+			if len(ev.Stdout) > 0 {
+				sb.Write(ev.Stdout)
+				if strings.Contains(sb.String(), want) {
+					return sb.String()
+				}
+			}
+		case <-deadline:
+			t.Fatalf("timeout; got %q, want %q", sb.String(), want)
+		}
+	}
 }

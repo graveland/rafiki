@@ -113,6 +113,13 @@ pub struct ClaudeParams {
     /// disables deferred tool search. Empty or "native" leaves both alone.
     #[prost(string, tag = "12")]
     pub workspace_tools: ::prost::alloc::string::String,
+    /// mcp_servers names the user MCP servers the child's injected config also
+    /// points at, each at <proxy_url>/mcp/s/<name>. Only the normalized names
+    /// travel here: a URL, argv or header never rides this field. LAUNCH-ONLY,
+    /// like proxy_url: daraja reads them once at startup to build the child's
+    /// MCP config, and a Restart's ClaudeParams may leave them unset.
+    #[prost(string, repeated, tag = "13")]
+    pub mcp_servers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// ScriptParams is the script variant of a ChildSpec: a saved pymodule run
 /// hosted on the executor the way pymodule_run runs one.

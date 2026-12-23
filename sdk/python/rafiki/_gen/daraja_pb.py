@@ -130,6 +130,7 @@ class ClaudeParams:
     extra_args: list[str] = dataclasses.field(default_factory=list)
     mcp_token: str = ""
     workspace_tools: str = ""
+    mcp_servers: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -157,6 +158,8 @@ class ClaudeParams:
             out["mcpToken"] = self.mcp_token
         if self.workspace_tools != "":
             out["workspaceTools"] = self.workspace_tools
+        if self.mcp_servers:
+            out["mcpServers"] = [x for x in self.mcp_servers]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ClaudeParams":
@@ -197,6 +200,9 @@ class ClaudeParams:
         _v = _d.get("workspaceTools")
         if _v is not None:
             obj.workspace_tools = _v
+        _v = _d.get("mcpServers")
+        if _v is not None:
+            obj.mcp_servers = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

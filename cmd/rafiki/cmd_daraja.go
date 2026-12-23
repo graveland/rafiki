@@ -79,6 +79,7 @@ func newDarajaServeCmd() *cobra.Command {
 	cmd.Flags().Int("auto-compact-window", 0, "override Claude Code's assumed context window for a proxied model (0: leave its default)")
 	cmd.Flags().Bool("record-requests", false, "ask the proxy to record this conversation's raw HTTP traffic")
 	cmd.Flags().String("workspace-tools", "", "workspace tools mode: rafiki replaces Claude Code's built-in file and shell tools with rafiki's MCP ones (empty or native: leave them alone)")
+	cmd.Flags().StringArray("mcp-server", nil, "normalized MCP server name the proxy serves at /mcp/s/<name> (repeatable)")
 	cmd.Flags().String("pin-cert", "", "SHA-256 fingerprint of the daemon's leaf certificate (TLS target only)")
 	cmd.Flags().String("server-name", "", "TLS server name (SNI) when it differs from --connect's host")
 	return cmd
@@ -135,6 +136,7 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	mcpServers, _ := cmd.Flags().GetStringArray("mcp-server")
 
 	// The proxy token travels by environment, never argv, for the same
 	// reason RAFIKI_DARAJA_TICKET does: ps is world-readable on this machine.
@@ -180,6 +182,10 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 		// deferred tool search — its built-ins are disallowed and the MCP
 		// replacements must arrive eagerly (proxyenv.ClaudeOptions.EagerTools).
 		EagerTools: eagerTools,
+		// Normalized user MCP server names the injected config points at.
+		// Launch-only, like proxyURL: the config is built once for this
+		// daraja's lifetime and Restart reuses it.
+		MCPServers: mcpServers,
 	})
 	// values.MCPConfig and values.ModelArgs are already empty when proxyURL
 	// == "" (proxyenv.ClaudeEnv's own early return), so ChildSpec.argv()'s

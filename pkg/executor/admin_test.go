@@ -1358,3 +1358,52 @@ func TestReapLaunchRefusesToReapReplacement(t *testing.T) {
 	ck.True(status.Msg.GetRunning())
 	ck.True(reap("second-ticket"))
 }
+
+// MCP server names are not secret, so they cross to daraja serve on its argv,
+// one --mcp-server pair per name, and nothing else about a server travels: no
+// per-server URL, no header, no argv. The proxy URL remains the only URL on
+// the line, and the proxy token stays out of it.
+func TestLaunchCarriesMCPServerNamesAndNoServerURLs(t *testing.T) {
+	c := assert.NewCollecting(t)
+	token := "proxy-token-should-not-leak"
+	a := NewAdminServer(AdminOptions{
+		SelfBinary:  buildSelfStub(t),
+		ChildBinary: "/usr/bin/true",
+		LaunchKinds: []string{"claude"},
+		SocketDir:   t.TempDir(),
+	})
+	defer a.Close()
+
+	resp, err := a.Launch(context.Background(), connect.NewRequest(&adminpb.LaunchRequest{
+		ChildId:  "c-mcp-names",
+		Cwd:      t.TempDir(),
+		DialAddr: "127.0.0.1:9999",
+		Spec: &darajapb.ChildSpec{
+			Kind: darajapb.Kind_KIND_CLAUDE,
+			Claude: &darajapb.ClaudeParams{
+				ProxyUrl:   "https://proxy.example/v1",
+				ProxyToken: token,
+				McpServers: []string{"linear_acme", "github"},
+			},
+		},
+		Ticket: "tk-irrelevant-here",
+	}))
+	c.Require().NoError(err, "Launch")
+
+	pid := int(resp.Msg.GetPid())
+	out, err := exec.Command("ps", "-o", "command=", "-p", fmt.Sprint(pid)).CombinedOutput()
+	c.Require().NoError(err, "ps -p %d: %v (output: %s)", pid, err, out)
+	cmdline := string(out)
+
+	for _, want := range []string{
+		"--mcp-server linear_acme",
+		"--mcp-server github",
+		"--proxy-url https://proxy.example/v1",
+	} {
+		c.StrContains(cmdline, want, "cmdline %q", cmdline)
+	}
+	c.Eq(2, strings.Count(cmdline, "--mcp-server "), "cmdline %q", cmdline)
+	c.NotStrContains(cmdline, token, "proxy token")
+	c.NotStrContains(cmdline, "/mcp/s/", "a per-server URL reached the host argv")
+	c.Eq(1, strings.Count(cmdline, "http"), "argv holds a URL beyond the proxy's own: %q", cmdline)
+}
