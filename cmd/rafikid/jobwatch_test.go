@@ -673,6 +673,129 @@ func TestJobEventDuplicateExitCollapses(t *testing.T) {
 	assert.NewAborting(t).Len(acks.calls(), 2, "each exit is acked; got")
 }
 
+// A gone notice is the only copy of a fact that exists nowhere else — the
+// executor has just reported it does not know the handle, so replay can never
+// back the retry — and a job-waiting child's compensating settle hangs on it
+// (notifyTurnEnd). So it retries until accepted like an exit notice, and it is
+// NEVER acked: there is no executor record to protect.
+func TestJobEventGoneNoticeRetriesFailedAccept(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, clk, delivered, acks := jobEventFixture(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.baseCtx = ctx
+		const childID = "c_coord"
+		ck := assert.NewAborting(t)
+		order := &orderLog{}
+		acks.log = order
+		attempts := 0
+		allowAccept := make(chan struct{})
+		c.evbuf.SetAccepter(jobAcceptFunc(func(ctx context.Context, in inbox.Inbound) (string, error) {
+			attempts++
+			if attempts == 1 {
+				return "", errors.New("inbox unavailable")
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-allowAccept:
+			}
+			id, err := (notifyAccepter{c: c}).Accept(ctx, in)
+			if err == nil {
+				order.add("accepted:" + in.Key)
+			}
+			return id, err
+		}))
+
+		// First replay: h1 and h2 both running. Second reports only h1: h2 is
+		// gone, and its notice's first durable accept fails.
+		c.handleJobEvent(jobReplayStartEvent("exec-1"))
+		c.handleJobEvent(jobRunningEvent("exec-1", "h1", childID, "make check"))
+		c.handleJobEvent(jobRunningEvent("exec-1", "h2", childID, "npm test"))
+		c.handleJobEvent(replayCompleteEvent("exec-1"))
+		c.handleJobEvent(jobReplayStartEvent("exec-1"))
+		c.handleJobEvent(jobRunningEvent("exec-1", "h1", childID, "make check"))
+		c.handleJobEvent(replayCompleteEvent("exec-1"))
+		clk.Advance(6 * time.Second)
+
+		gone := c.jobGoneNotice(childID, "exec-1", "h2", "npm test")
+		ck.EqDeep([]capturedBatch{{childID, jobEventSource, []string{gone}}}, delivered.batches(),
+			"the live owner must receive the fallback before the durable retry succeeds")
+		time.Sleep(time.Second) // Virtual time: enter the first retry without unblocking its accept.
+		synctest.Wait()
+		ck.Eq(2, attempts, "the gone notice retries without waiting for a new subscription")
+		ck.Empty(acks.calls(), "a gone notice must remain unacked while acceptance is blocked")
+		close(allowAccept)
+		synctest.Wait()
+		ck.EqDeep([]string{"accepted:h2"}, order.all(),
+			"the retry lands the durable row and still never acks a gone notice")
+		rows, err := c.inboxStore.Pending(t.Context(), childID)
+		ck.NoError(err)
+		ck.Len(rows, 1)
+		ck.Eq("h2", rows[0].Key)
+		ck.Eq(jobEventSource, rows[0].Source)
+		ck.Empty(c.jobGones, "the flight must finish once accepted")
+	})
+}
+
+// A gone flight must not swallow a live exit for the same handle: they live in
+// separate maps, so an executor that reports a handle gone and then exits it
+// anyway gets the exit delivered and acked (the coalescer keeps the exit, the
+// newest row for the key, which is the right last word).
+func TestJobEventLiveExitAfterGoneStillDeliversAndAcks(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, clk, cap, acks := jobEventFixture(t)
+
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(jobRunningEvent("exec-1", "h1", "c_coord", "make check"))
+	c.handleJobEvent(replayCompleteEvent("exec-1"))
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(replayCompleteEvent("exec-1")) // h1 is reported gone
+	c.handleJobEvent(jobExitedEvent("exec-1", "h1", "c_coord", "make check", 0))
+	clk.Advance(6 * time.Second)
+
+	batches := cap.batches()
+	ck.Len(batches, 1, "the notices coalesce on the handle key; got %+v", batches)
+	frag := strings.Join(batches[0].fragments, "\n")
+	ck.StrContains(frag, "finished with exit code 0", "the exit must be the surviving fragment")
+	ck.NotStrContains(frag, "no longer on its executor", "the gone notice must not outshout the exit")
+	ck.EqDeep([]string{"exec-1|h1"}, acks.calls(), "the live exit is acked")
+	ck.Empty(c.jobGones, "the gone flight must finish on its own acceptance")
+}
+
+// The resume sweep claims failed gone flights alongside failed exit flights,
+// so a resumed child hears a pending gone notice immediately instead of
+// whenever the durable retry next lands.
+func TestJobNoticeFallbackSweepClaimsGoneAndExitFlights(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, _, _ := jobEventFixture(t)
+	goneFlight := &jobExitFlight{
+		key: jobExitKey{"exec-1", "h1"}, gone: true,
+		ev:     execpool.JobEvent{ExecutorID: "exec-1", Handle: "h1", Owner: "c_coord", Command: "npm test"},
+		failed: true, done: make(chan struct{}),
+	}
+	exitFlight := &jobExitFlight{
+		key:    jobExitKey{"exec-1", "h2"},
+		ev:     jobExitedEvent("exec-1", "h2", "c_coord", "make check", 0),
+		failed: true, done: make(chan struct{}),
+	}
+	foreign := &jobExitFlight{
+		key: jobExitKey{"exec-2", "h3"}, gone: true,
+		ev:     execpool.JobEvent{ExecutorID: "exec-2", Handle: "h3", Owner: "c_other", Command: "x"},
+		failed: true, done: make(chan struct{}),
+	}
+	c.jobExitMu.Lock()
+	c.jobGones = map[jobExitKey]*jobExitFlight{goneFlight.key: goneFlight, foreign.key: foreign}
+	c.jobExits = map[jobExitKey]*jobExitFlight{exitFlight.key: exitFlight}
+	claimed := c.claimJobNoticeFallbacksLocked("c_coord")
+	c.jobExitMu.Unlock()
+
+	ck.Len(claimed, 2, "a failed gone flight and a failed exit flight are both claimed; got %+v", claimed)
+	ck.True(goneFlight.orphaned, "the gone flight was claimed")
+	ck.True(exitFlight.orphaned, "the exit flight was claimed")
+	ck.False(foreign.orphaned, "another child's flight is never claimed")
+}
+
 // A child's binding must not outlive the child. Close already dropped it, but
 // Close is OPTIONAL — a child that exits and is never closed would otherwise
 // hold its boundExecutor, and the executor client it references, for the

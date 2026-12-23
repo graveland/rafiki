@@ -443,10 +443,15 @@ type Controller struct {
 	jobReplay    map[string]map[string]bool
 	jobReplaying map[string]bool
 
-	// jobExitMu guards the in-flight exits and serializes their recipient
-	// checks with resume replacing a child in the store.
+	// jobExitMu guards the in-flight notices and serializes their recipient
+	// checks with resume replacing a child in the store. jobExits holds exit
+	// notices; jobGones holds gone notices (deliverJobGone). A gone flight is
+	// never acked and cannot be recovered from the executor, so its retry
+	// window is this process's lifetime; the map exists so a resume can push
+	// the orphan fallback the moment the child can receive notices again.
 	jobExitMu sync.Mutex
 	jobExits  map[jobExitKey]*jobExitFlight
+	jobGones  map[jobExitKey]*jobExitFlight
 
 	// jobAcks delivers job-exit acknowledgements to executors (*execpool.Pool
 	// in production). Nil in hand-built Controllers, where acks are inert.
@@ -3730,12 +3735,7 @@ func (c *Controller) activateLiveChild(
 	c.st.Insert(sess)
 	c.cm.Add(childID, ch)
 	c.heldLeasesMu.Unlock()
-	var fallbacks []*jobExitFlight
-	for _, flight := range c.jobExits {
-		if flight.ev.Owner == childID && c.claimJobExitFallbackLocked(flight) {
-			fallbacks = append(fallbacks, flight)
-		}
-	}
+	fallbacks := c.claimJobNoticeFallbacksLocked(childID)
 	c.jobExitMu.Unlock()
 	// The replacement can receive job notices now. Do not wait for a durable
 	// retry (which may still be blocked in the store) or the resume's writes.

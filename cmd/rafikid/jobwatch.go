@@ -125,10 +125,6 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 		c.jobRunningMu.Lock()
 		running := c.jobRunning[ev.ExecutorID]
 		seen := c.jobReplay[ev.ExecutorID]
-		type goneJob struct {
-			handle string
-			ref    jobRef
-		}
 		var gone []goneJob
 		for handle, ref := range running {
 			if seen[handle] {
@@ -149,15 +145,21 @@ func (c *Controller) handleJobEvent(ev execpool.JobEvent) {
 			// Its last known job is gone, so the owner's Vault token may now be
 			// revoked; the running-job set is already updated.
 			c.endVaultAsync(g.ref.owner)
-			if !c.jobDeliverable(g.ref.owner) {
-				continue
-			}
-			c.evbuf.Push(g.ref.owner, jobEventSource, g.handle, c.jobGoneNotice(g.ref.owner, ev.ExecutorID, g.handle, g.ref.command))
+			c.deliverJobGone(ev.ExecutorID, g)
 		}
 	}
 }
 
 type jobExitKey struct{ executorID, handle string }
+
+// goneJob is a running handle the executor's ReplayComplete did not report:
+// the executor no longer knows it, and neither its output nor its exit
+// survived. handle is the lost job's handle; ref is what the daemon last
+// recorded about it.
+type goneJob struct {
+	handle string
+	ref    jobRef
+}
 
 type jobExitFlight struct {
 	key      jobExitKey
@@ -167,6 +169,13 @@ type jobExitFlight struct {
 	attempt  sync.Mutex // Serializes acceptance and ack, not the live fallback.
 	failed   bool       // Guarded by Controller.jobExitMu.
 	orphaned bool       // Guarded by Controller.jobExitMu.
+	// gone marks a flight carrying a GONE notice rather than an exit notice.
+	// The machinery is shared — retry until accepted, then the in-memory
+	// fallback — but a gone flight is never acked: the executor has just
+	// reported it does not know the handle, so there is no record to protect
+	// and no replay to back the retry. The flight holds the only copy of the
+	// fact, which is why the retry matters at all.
+	gone bool
 }
 
 // hasJobExitRecipientLocked tests inbox eligibility, not frame readiness.
@@ -258,26 +267,61 @@ func (c *Controller) attemptJobExit(ctx context.Context, flight *jobExitFlight) 
 			return err
 		}
 	}
-	c.ackJobExit(ctx, ev)
+	// A gone notice is never acked: the executor has just reported it does
+	// not know the handle, so there is no record to protect and an ack for an
+	// unknown handle is noise. Only a real exit is acked, and only after its
+	// acceptance.
+	if !flight.gone {
+		c.ackJobExit(ctx, ev)
+	}
 	c.finishJobExit(flight)
 	return nil
 }
 
+// finishJobExit removes the flight from the map it was registered in —
+// jobExits for an exit notice, jobGones for a gone notice — and closes done,
+// which ends any retry worker. A finished gone flight drops the last in-memory
+// copy of the fact with it: acceptance means the durable row holds it now.
 func (c *Controller) finishJobExit(flight *jobExitFlight) {
 	c.jobExitMu.Lock()
 	defer c.jobExitMu.Unlock()
-	if c.jobExits[flight.key] == flight {
-		delete(c.jobExits, flight.key)
+	flights := c.jobExits
+	if flight.gone {
+		flights = c.jobGones
+	}
+	if flights[flight.key] == flight {
+		delete(flights, flight.key)
 		close(flight.done)
 	}
 }
 
+// claimJobExitFallbackLocked arms the in-memory fallback for a flight whose
+// durable acceptance last failed, provided the owner can still be told. Caller
+// holds c.jobExitMu.
 func (c *Controller) claimJobExitFallbackLocked(flight *jobExitFlight) bool {
 	if !flight.failed || flight.orphaned || !c.jobDeliverable(flight.ev.Owner) {
 		return false
 	}
 	flight.orphaned = true
 	return true
+}
+
+// claimJobNoticeFallbacksLocked claims every in-flight notice for childID —
+// exit flights and gone flights alike — whose durable acceptance last failed,
+// so the caller can push the orphan fallback the moment the child can receive
+// notices again. A resume calls this as it replaces the row: the replacement
+// can receive job notices now, and neither a blocked retry nor the resume's
+// writes should delay the news. Caller holds c.jobExitMu.
+func (c *Controller) claimJobNoticeFallbacksLocked(childID string) []*jobExitFlight {
+	var fallbacks []*jobExitFlight
+	for _, flights := range []map[jobExitKey]*jobExitFlight{c.jobExits, c.jobGones} {
+		for _, flight := range flights {
+			if flight.ev.Owner == childID && c.claimJobExitFallbackLocked(flight) {
+				fallbacks = append(fallbacks, flight)
+			}
+		}
+	}
+	return fallbacks
 }
 
 func (c *Controller) pushJobExitFallback(flight *jobExitFlight) {
@@ -309,6 +353,59 @@ func (c *Controller) retryJobExit(ctx context.Context, flight *jobExitFlight) {
 		case <-timer.C:
 			c.tryJobExit(ctx, flight)
 		}
+	}
+}
+
+// deliverJobGone delivers a gone notice with the same retry-until-accepted
+// contract as an exit notice (deliverJobExit), minus the ack: the executor has
+// just reported that it does not know the handle, so there is no record to
+// protect, no replay to back the retry, and nothing to acknowledge. The flight
+// now holds the only copy of the fact — which is why the retry matters: a
+// job-waiting child's compensating settle (notifyTurnEnd) hangs on this notice
+// reaching the child, and unlike an exit there is no second layer to catch a
+// lost copy. The fact lives only in daemon memory, so the retry window is this
+// process's lifetime, bounded by the control context.
+func (c *Controller) deliverJobGone(executorID string, g goneJob) {
+	ctx := c.controlContext()
+	if ctx.Err() != nil {
+		return
+	}
+	if !c.jobDeliverable(g.ref.owner) {
+		// Also false when the event buffer is not configured: there is nothing
+		// to persist into and nothing to fall back to.
+		return
+	}
+	ev := execpool.JobEvent{ExecutorID: executorID, Handle: g.handle, Owner: g.ref.owner, Command: g.ref.command}
+	key := jobExitKey{executorID, g.handle}
+	c.jobExitMu.Lock()
+	flight := c.jobGones[key]
+	if flight != nil {
+		// A handle the executor no longer knows cannot be reported gone twice,
+		// so this only guards a re-entrant duplicate: nudge, never re-register.
+		c.jobExitMu.Unlock()
+		c.tryJobExit(ctx, flight)
+		return
+	}
+	flight = &jobExitFlight{key: key, gone: true, ev: ev, done: make(chan struct{})}
+	flight.attempt.Lock()
+	if c.jobGones == nil {
+		c.jobGones = make(map[jobExitKey]*jobExitFlight)
+	}
+	c.jobGones[key] = flight
+	c.jobExitMu.Unlock()
+
+	flight.fragment = c.jobGoneNotice(ev.Owner, ev.ExecutorID, ev.Handle, ev.Command)
+	if len(flight.fragment) > c.evbuf.MaxBytesPerFrag() {
+		// Omit a long command rather than losing the notice: PushDurable
+		// REFUSES an oversize fragment where the Push this replaces truncated.
+		flight.fragment = c.jobGoneNotice(ev.Owner, ev.ExecutorID, ev.Handle, "...")
+	}
+	err := c.attemptJobExit(ctx, flight)
+	flight.attempt.Unlock()
+	if err != nil {
+		slog.Warn("job gone notice not accepted; retrying",
+			"executor", ev.ExecutorID, "handle", ev.Handle, "childId", ev.Owner, "error", err)
+		go c.retryJobExit(ctx, flight)
 	}
 }
 
