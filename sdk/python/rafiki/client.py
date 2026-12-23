@@ -536,7 +536,10 @@ class Client:
         changed afterwards only by the operator's ``set_settings``; it is not
         inherited and a resume never re-resolves it. ``None`` leaves it unset,
         which the daemon reads as ``"all"``: every settle and heartbeat wakes
-        the spawner. ``"result"``
+        the spawner, except a turn that ends with a background job the child
+        started still running — the child is waiting, not settled, so that
+        wakes the spawner only for the reasons ``"result"`` lists below (the
+        job's exit message starts the child's next turn). ``"result"``
         wakes it only for a recorded result (``agent_result``), a pending
         question, a turn error, the child's own budget cap, or the child
         exiting or failing; plain turn ends and heartbeats are dropped. It

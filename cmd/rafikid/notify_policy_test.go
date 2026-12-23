@@ -17,6 +17,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/questions"
+	"go.graveland.dev/rafiki/pkg/schedules"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/tasks"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -444,4 +445,158 @@ func TestNotifyTurnEndQuietQuestionReplyWakesOnce(t *testing.T) {
 	c.notifyTurnEnd("c_quiet_top")
 	clk.Advance(6 * time.Second)
 	ck.Eq("", assertSilence(t, ss.got), "a withdrawal must not wake the spawner")
+}
+
+// jobWaitFixture is the settle fixture with a background job running for
+// childID, recorded the way the executor's JobRunning push records it.
+func jobWaitFixture(t *testing.T, childID string) (*Controller, *clock.FakeClock, *capturedFlush) {
+	t.Helper()
+	c, clk, cap := settleFixture(t)
+	c.handleJobEvent(jobRunningEvent("e1", "h1-"+childID, childID, "go test ./..."))
+	return c, clk, cap
+}
+
+// TestNotifyTurnEndWaitingOnJobDoesNotWakeSpawner: a default-policy child that
+// ended its turn with its own background job still running is waiting, not
+// settled — the job's exit notice starts its next turn, whose settle is what
+// the spawner needs. Notifying here would wake the spawner (steering it, if it
+// is mid-turn) just to watch the child wait.
+func TestNotifyTurnEndWaitingOnJobDoesNotWakeSpawner(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := jobWaitFixture(t, "c_w1")
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+
+	ck.Empty(coordBatches(cap), "a child waiting on its own job must not wake its spawner")
+}
+
+// TestNotifyTurnEndWaitingOnJobWakesOnActionableTurn: the suppression is only
+// for a turn that left nothing for the spawner. Every actionable settle still
+// wakes it under either policy.
+func TestNotifyTurnEndWaitingOnJobWakesOnActionableTurn(t *testing.T) {
+	cases := []struct {
+		name string
+		set  func(c *Controller)
+	}{
+		{"new question", func(c *Controller) { c.noteQuestionAsked("c_w1") }},
+		{"last turn error", func(c *Controller) {
+			if err := c.st.Update("c_w1", func(s *childstore.Session) { s.LastTurnError = "boom" }); err != nil {
+				panic(err)
+			}
+		}},
+		{"unclean outcome", func(c *Controller) {
+			c.turnOutcomes.set("c_w1", fundi.TurnOutcome{Err: errors.New("provider down")})
+		}},
+		{"own cap breach", func(c *Controller) { c.breaches.mark("c_w1") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			c, clk, cap := jobWaitFixture(t, "c_w1")
+			tc.set(c)
+
+			c.notifyTurnEnd("c_w1")
+			clk.Advance(6 * time.Second)
+
+			ck.Len(coordBatches(cap), 1, "an actionable settle must still wake a job-waiting child's spawner")
+		})
+	}
+}
+
+// TestNotifyTurnEndWaitingOnJobWakesOnResult: a result recorded in the turn
+// that promoted a job still reaches the spawner (with its payload).
+func TestNotifyTurnEndWaitingOnJobWakesOnResult(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := jobWaitFixture(t, "c_w1")
+	ck.Require().NoError(c.st.Update("c_w1", func(s *childstore.Session) { s.Result = `"done"` }))
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+
+	batches := coordBatches(cap)
+	ck.Require().Len(batches, 1, "a result recorded at turn end must still wake the spawner")
+	ck.StrContains(strings.Join(batches[0].fragments, "\n"), "final result of c_w1: done")
+}
+
+// TestNotifyTurnEndWaitingOnJobStillRunsResidueCheck: the dropped settle still
+// nudges the child about its own unresolved tasks, like the quiet drop.
+func TestNotifyTurnEndWaitingOnJobStillRunsResidueCheck(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := jobWaitFixture(t, "c_w1")
+	store := tasks.NewMemoryStore()
+	c.tasks = store
+	ctx := context.Background()
+	ck.Require().NoError(c.st.Update("c_w1", func(s *childstore.Session) { s.SessionID = "conv-w1" }))
+	_, err := store.Add(ctx, tasks.ChildLedger("", "c_w1"), "", []tasks.NewTask{{Content: "half-done thing"}})
+	ck.Require().NoError(err)
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+
+	var nudged bool
+	for _, b := range cap.batches() {
+		if b.childID == "c_w1" {
+			nudged = true
+		}
+	}
+	ck.True(nudged, "a dropped settle must still nudge the child about its own residue")
+	ck.Empty(coordBatches(cap), "the dropped settle must not wake the spawner")
+}
+
+// TestNotifyTurnEndWaitingOnJobSendsNoMCPFanout: the same rule covers the MCP
+// face, which is the spawner of a top-level child.
+func TestNotifyTurnEndWaitingOnJobSendsNoMCPFanout(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	prev := mcpSettlements
+	reg := newMCPSessions()
+	mcpSettlements = reg
+	t.Cleanup(func() { mcpSettlements = prev })
+	c, clk, cap := settleFixture(t)
+	ss := newSettleSession(t, "info")
+	reg.Add("u-job-top", ss.ss)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_top_job", Name: "top job", OwnerUserID: "u-job-top",
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+	})
+	c.handleJobEvent(jobRunningEvent("e1", "h-top", "c_top_job", "make build"))
+
+	c.notifyTurnEnd("c_top_job")
+	clk.Advance(6 * time.Second)
+
+	ck.Empty(coordBatches(cap), "a top-level job-waiting child has no parent push")
+	ck.Eq("", assertSilence(t, ss.got), "a job-waiting child must not fan out to MCP sessions")
+}
+
+// TestNotifyTurnEndOpenScheduleDoesNotSuppress: only a running JOB holds the
+// settle back; a child waiting on its own schedule still notifies its spawner.
+func TestNotifyTurnEndOpenScheduleDoesNotSuppress(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := settleFixture(t)
+	c.schedules = schedules.NewMemory()
+	b := newScheduleBinding(c, "c_w1")
+	_, err := b.ScheduleWakeup(context.Background(), 10*time.Minute, "wake me")
+	ck.Require().NoError(err, "open a wakeup schedule")
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+
+	ck.Len(coordBatches(cap), 1, "an open schedule must not silence a default child's settle")
+}
+
+// TestNotifyTurnEndAfterJobExitWakesSpawner: once the job is gone, the settle
+// reaches the spawner as before.
+func TestNotifyTurnEndAfterJobExitWakesSpawner(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := jobWaitFixture(t, "c_w1")
+	c.jobRunningMu.Lock()
+	for _, byHandle := range c.jobRunning {
+		delete(byHandle, "h1-c_w1")
+	}
+	c.jobRunningMu.Unlock()
+
+	c.notifyTurnEnd("c_w1")
+	clk.Advance(6 * time.Second)
+
+	ck.Len(coordBatches(cap), 1, "with no job running the settle must wake the spawner")
 }

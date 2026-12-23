@@ -615,16 +615,16 @@ type ControlClient interface {
 	// foreign id and a missing one get the same refusal, and each is classified
 	// in connectPolicyTable:
 	//
-	//   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
-	//   WithdrawQuestion, ReplyQuestion
-	//       a named user credential, or the per-child secret of an
-	//       asking-capable child: registered, not native, kind fundi or claude,
-	//       no parent, with an owner. CreateQuestion and UpdateQuestion are the
-	//       asking child's own verbs, so a named user has no asker and is
-	//       refused.
-	//   AnswerQuestion, AnswerGroup, WatchQuestions
-	//       a named user credential ONLY. A child credential can never answer
-	//       or watch.
+	//	ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+	//	WithdrawQuestion, ReplyQuestion
+	//	    a named user credential, or the per-child secret of an
+	//	    asking-capable child: registered, not native, kind fundi or claude,
+	//	    no parent, with an owner. CreateQuestion and UpdateQuestion are the
+	//	    asking child's own verbs, so a named user has no asker and is
+	//	    refused.
+	//	AnswerQuestion, AnswerGroup, WatchQuestions
+	//	    a named user credential ONLY. A child credential can never answer
+	//	    or watch.
 	//
 	// The anonymous local socket is refused on all nine: a question is addressed
 	// to a person, and the socket is nobody.
@@ -2744,16 +2744,16 @@ type ControlHandler interface {
 	// foreign id and a missing one get the same refusal, and each is classified
 	// in connectPolicyTable:
 	//
-	//   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
-	//   WithdrawQuestion, ReplyQuestion
-	//       a named user credential, or the per-child secret of an
-	//       asking-capable child: registered, not native, kind fundi or claude,
-	//       no parent, with an owner. CreateQuestion and UpdateQuestion are the
-	//       asking child's own verbs, so a named user has no asker and is
-	//       refused.
-	//   AnswerQuestion, AnswerGroup, WatchQuestions
-	//       a named user credential ONLY. A child credential can never answer
-	//       or watch.
+	//	ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+	//	WithdrawQuestion, ReplyQuestion
+	//	    a named user credential, or the per-child secret of an
+	//	    asking-capable child: registered, not native, kind fundi or claude,
+	//	    no parent, with an owner. CreateQuestion and UpdateQuestion are the
+	//	    asking child's own verbs, so a named user has no asker and is
+	//	    refused.
+	//	AnswerQuestion, AnswerGroup, WatchQuestions
+	//	    a named user credential ONLY. A child credential can never answer
+	//	    or watch.
 	//
 	// The anonymous local socket is refused on all nine: a question is addressed
 	// to a person, and the socket is nobody.

@@ -99,7 +99,13 @@ babysit, pass `notify: "result"` to `agent_spawn`.
 - Keep the default (`all`) for short workers whose settle you act on. A worker
   under a quiet coordinator also stays on `all`, so it can wake that
   coordinator.
-- A quiet agent that went idle with no result looks stalled. Check
+- A turn that ended with a background job the agent started still running
+  wakes you only when that turn left a result, a question, an error or a cap
+  breach — under either policy. The agent is waiting on the job, not settled:
+  the job's exit message starts its next turn, and that turn's settle is the
+  one you hear.
+- A quiet agent that went idle with no result looks stalled — unless it is
+  waiting on a job (`agent_list` shows it waiting on `job`). Check
   `agent_list` and `agent_view` before assuming it hung.
 
 The `notify` policy is fixed at spawn and not inherited.

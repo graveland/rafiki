@@ -298,12 +298,15 @@ woken only when something needs it:
 - the child's own budget cap is breached;
 - the child exited or failed, including after a daemon restart.
 
-A plain turn-end settle and the heartbeats are dropped. The coordinator must
-therefore end its work with `agent_result` (or ask the operator with
-`question_create`; a top-level `agent_report kind=question` is refused): an
-ending with neither wakes nobody, and a quiet agent that went idle without a
-result looks stalled, so check `agent_list` and `agent_view` before assuming it
-hung. The policy is set at spawn and not
+A plain turn-end settle and the heartbeats are dropped. Under EITHER policy, a
+turn that ends while a background job the child started is still running wakes
+the spawner only on the same conditions as `result`: the child is waiting on
+its job, not settled, and the job's exit message starts its next turn. The
+coordinator must therefore end its work with `agent_result` (or ask the
+operator with `question_create`; a top-level `agent_report kind=question` is
+refused): an ending with neither wakes nobody, and a quiet agent that went idle
+without a result looks stalled, so check `agent_list` and `agent_view` before
+assuming it hung. The policy is set at spawn and not
 inherited (changed afterwards only by the operator's `rafiki settings` /
 `SetSettings`): workers under a quiet coordinator stay on the default `all` so
 their settles still wake that coordinator. Budget, executor and job

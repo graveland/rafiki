@@ -2803,7 +2803,11 @@ type SpawnRequest struct {
 	// revised in that turn, or a turn error, when the child's own budget cap is
 	// breached, or when the child exits or fails; plain turn ends and heartbeats
 	// are dropped, and a question that was already open wakes the spawner once
-	// rather than on every later settle. Any other value is InvalidArgument.
+	// rather than on every later settle. Under EITHER policy a turn that ends
+	// while a background job the child started is still running wakes the
+	// spawner only on those same conditions: the child is waiting, not settled,
+	// and the job's exit message starts its next turn. Any other value is
+	// InvalidArgument.
 	// Child-allowed: it only reduces notifications.
 	Notify string `protobuf:"bytes,34,opt,name=notify,proto3" json:"notify,omitempty"`
 	// home_executor names (machine label or id) the executor where cwd applies
