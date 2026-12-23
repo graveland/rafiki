@@ -198,18 +198,3 @@ func scrubMCPTool(t MCPTool, scrub func(string) string) (MCPTool, bool) {
 func warnMCPToolSkipped(serverName string) {
 	slog.Warn("agent/tools: mcp: skipping a tool whose name or scrubbed schema is unusable", "server", serverName)
 }
-
-// scrubMCPTools applies scrubMCPTool to a list, dropping rejected tools with a
-// warning that names the server only.
-func scrubMCPTools(serverName string, list []MCPTool, scrub func(string) string) []MCPTool {
-	out := make([]MCPTool, 0, len(list))
-	for _, t := range list {
-		kept, ok := scrubMCPTool(t, scrub)
-		if !ok {
-			warnMCPToolSkipped(serverName)
-			continue
-		}
-		out = append(out, kept)
-	}
-	return out
-}
