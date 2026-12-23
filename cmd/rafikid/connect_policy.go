@@ -361,6 +361,17 @@ var controlPolicyTable = map[string]controlPolicy{
 	"BeginMcpLogin":       policyUserOnly,
 	"CompleteMcpLogin":    policyUserOnly,
 	"DeleteMcpCredential": policyUserOnly,
+	// Per-user MCP definitions are namedUser, not userOnly, for the same reason
+	// as secret definitions: the owner is the caller's own durable user id, so
+	// the unix socket's local trust has no owner to act as and is refused,
+	// alongside every child credential (a child that could write a definition
+	// could run argv with its owner's secrets). ownerIsolationTable records the
+	// other half: all four are ownerExempt because no request field names an
+	// owner.
+	"PutMcpDefinition":    policyNamedUser,
+	"ListMcpDefinitions":  policyNamedUser,
+	"DeleteMcpDefinition": policyNamedUser,
+	"TestMcpDefinition":   policyNamedUser,
 	"GetStreams":          policyUserOnly,
 	"SendFrame":           policyUserOnly,
 	// Secret definitions are namedUser, not userOnly: the owner is always the

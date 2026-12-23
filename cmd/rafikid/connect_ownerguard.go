@@ -309,6 +309,13 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"DeleteProviderKey":     ownerExempt,
 	"SetBackgroundSpend":    ownerExempt,
 
+	// MCP definitions: the owner is the caller's own user id, resolved from the
+	// connection, and no request field names one.
+	"PutMcpDefinition":    ownerExempt,
+	"ListMcpDefinitions":  ownerExempt,
+	"DeleteMcpDefinition": ownerExempt,
+	"TestMcpDefinition":   ownerExempt,
+
 	"Notify": ownerExempt,
 
 	// Operator questions: the store scopes every read and write to the owner the
@@ -413,6 +420,11 @@ var ownerExemptReasons = map[string]string{
 	"SetDefaultProviderKey": "owner is the caller's own user id; no request field names an owner",
 	"DeleteProviderKey":     "owner is the caller's own user id; no request field names an owner; in_use_by lists only that owner's agents",
 	"SetBackgroundSpend":    "owner is the caller's own user id; no request field names an owner",
+
+	"PutMcpDefinition":    "owner is the caller's own user id; no request field names an owner",
+	"ListMcpDefinitions":  "owner is the caller's own user id; no request field names an owner",
+	"DeleteMcpDefinition": "owner is the caller's own user id; no request field names an owner",
+	"TestMcpDefinition":   "owner is the caller's own user id; no request field names an owner",
 
 	"Untag":    "tags are keyed by the connection's owner in pkg/tagsdb; a foreign tag id is not found",
 	"ListTags": "tags are keyed by the connection's owner in pkg/tagsdb; a foreign tag id is not found",

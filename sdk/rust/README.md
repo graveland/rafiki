@@ -97,6 +97,8 @@ idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
 `delete_secret_definition`, `put_secret_value`, `import_secret_definitions`,
+`put_mcp_definition`, `list_mcp_definitions`, `delete_mcp_definition`,
+`test_mcp_definition`,
 `put_provider_key`, `list_provider_keys`, `set_default_provider_key`,
 `delete_provider_key`, `set_background_spend`,
 `list_questions`, `get_question`, `watch_questions(req, idle)`,
@@ -198,6 +200,12 @@ an empty `items` list means none; a non-empty one is that set. Stored as
 patterns and never expanded at spawn, and checked at use against the child's
 set AND every ancestor's, so a child can narrow what it was given but never
 widen it.
+
+`SpawnRequest.mcp_servers` is the child's MCP server set as patterns (`all`, a
+definition or central entry name, or a glob), TRI-STATE through the same
+`StringList` wrapper: `None` leaves the field unset (the preset, profile and
+inheritance apply), an empty `items` list means none, and a non-empty one is
+that set. Child-allowed: a child can only narrow what it inherited.
 
 `SpawnRequest.provider_keys` selects which stored key each provider uses as a
 `pb::ProviderKeys { keys: HashMap<String, String> }` mapping provider name to key
@@ -419,7 +427,8 @@ start, finish or delete one (`permission_denied`; `failed_precondition` for a
 connection with no user identity at all). `config_path` is an ABSOLUTE path ON
 THE DAEMON HOST: the daemon reads that exact file and that exact `mcpServers`
 entry, so a client on another machine cannot upload its project config here, and
-the SDK reads nothing client-side. A path the daemon cannot read, an entry it
+the SDK reads nothing client-side. An empty `config_path` with a `server` names
+the caller's own MCP definition instead. A path the daemon cannot read, an entry it
 does not declare, and an entry that cannot log in here (a stdio server, a
 `via_executor` server, an entry with its own `Authorization` header) are
 `invalid_argument`.
@@ -435,15 +444,31 @@ refused consent round and a mismatched `state`/`iss` are all `invalid_argument`
 ("start again"). A login id that is unknown, expired or was begun by another
 user is `not_found`.
 
-`delete_mcp_credential` takes two exclusive forms: `config_path` + `server`
+`delete_mcp_credential` takes three exclusive forms: `config_path` + `server`
 resolves the configured entry and invalidates its endpoint (fencing a first
-login still in flight), or `resource` names the canonical resource and touches
-no config at all, which is how a grant is removed after its project file is
-gone. Both or neither is `invalid_argument`; a grant the caller does not have is
+login still in flight); `server` alone (empty `config_path`) names the
+caller's own MCP definition; or `resource` names the canonical resource and
+touches no config at all, which is how a grant is removed after its project
+file is gone. Combining forms, or giving none, is `invalid_argument`; a grant
+the caller does not have is
 `not_found`. It returns the generated `pb::DeleteMcpCredentialResponse` (an
 empty message), matching `delete_provider_credential` rather than `()`. No token,
 client secret or callback code ever appears in a response — the daemon holds
 every credential.
+
+`put_mcp_definition` / `list_mcp_definitions` / `delete_mcp_definition` /
+`test_mcp_definition` manage the CALLING USER's own MCP server definitions.
+They need a user credential (`permission_denied` for the unix socket's local
+trust and for every child credential). A definition is an upsert by `name`:
+`method` is `http` or `stdio`, `executor` is a machine name or id when writing
+and the resolved machine name when reading, and header and env values may hold
+`{secret:<name>.<field>}` references, never a secret. `list_mcp_definitions`
+answers the caller's rows plus the daemon host's central mcp.json entries
+(name, method and whether the caller's definition replaces it), with
+`tool_count`, `tools_at` and `executor_connected` set only when known.
+`test_mcp_definition` treats a failed connection as an answer, not an RPC
+error: `ok` is false and `error` explains why without quoting a header or env
+value. A missing definition is `not_found`.
 
 `list_secret_definitions` / `put_secret_definition` / `delete_secret_definition`
 / `put_secret_value` manage the CALLING USER's own secret definitions: the

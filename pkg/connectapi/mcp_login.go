@@ -32,8 +32,9 @@ type McpLoginComplete struct {
 }
 
 // McpDeleteSelector names what a logout removes: a configured entry
-// (ConfigPath+Server) or a canonical resource. Exactly one form is set, and the
-// handler refuses a request that sets both or neither.
+// (ConfigPath+Server), the caller's own MCP definition (Server with an empty
+// ConfigPath) or a canonical resource. Exactly one form is set, and the handler
+// refuses a request that sets more than one or none.
 type McpDeleteSelector struct {
 	ConfigPath string
 	Server     string
@@ -48,7 +49,8 @@ type McpDeleteSelector struct {
 // The backend binds a login to the owner that began it. CompleteMcpLogin
 // answers NotFound for a login id that is unknown, expired, or was begun by a
 // DIFFERENT owner: one identical answer for all three, so a caller cannot learn
-// that another user's login exists. A config path the daemon cannot read, a
+// that another user's login exists. An empty configPath names the caller's own
+// MCP definition by serverName. A config path the daemon cannot read, a
 // server name the file does not declare, and an entry whose shape cannot log in
 // (a stdio server, a via_executor server, an entry with an explicit
 // Authorization header) are protocol.ErrInvalidArgs (InvalidArgument on the
@@ -151,14 +153,10 @@ func (s *Server) BeginMcpLogin(
 		return nil, err
 	}
 	configPath := req.Msg.GetConfigPath()
-	if configPath == "" {
-		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("config_path is required: the daemon reads an absolute path on its own host"))
-	}
 	serverName := req.Msg.GetServer()
 	if serverName == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("server is required: name the .mcp.json entry to log in to"))
+			errors.New("server is required: name the .mcp.json entry or your own definition to log in to"))
 	}
 	begin, err := b.BeginMcpLogin(ctx, owner, configPath, serverName, req.Msg.GetScopes())
 	if err != nil {
@@ -217,18 +215,18 @@ func (s *Server) DeleteMcpCredential(
 		Server:     req.Msg.GetServer(),
 		Resource:   req.Msg.GetResource(),
 	}
-	byEntry := sel.ConfigPath != "" || sel.Server != ""
+	byEntry := sel.Server != ""
 	byResource := sel.Resource != ""
 	switch {
 	case byEntry && byResource:
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("give either config_path and server, or resource, not both"))
-	case byEntry && (sel.ConfigPath == "" || sel.Server == ""):
+			errors.New("give either config_path and server, server, or resource, not both"))
+	case sel.ConfigPath != "" && sel.Server == "":
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("the entry form needs both config_path and server"))
+			errors.New("config_path needs a server: name the .mcp.json entry to delete"))
 	case !byEntry && !byResource:
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("give either config_path and server, or resource"))
+			errors.New("give either config_path and server, server, or resource"))
 	}
 	if err := b.DeleteMcpCredential(ctx, owner, sel); err != nil {
 		return nil, mcpLoginError(err)

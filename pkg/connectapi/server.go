@@ -99,6 +99,7 @@ type Server struct {
 	secretDefs      atomic.Pointer[SecretManager]
 	secretImports   atomic.Pointer[SecretImporter]
 	providerKeys    atomic.Pointer[ProviderKeyManager]
+	mcpDefs         atomic.Pointer[McpDefinitionManager]
 	questions       atomic.Pointer[QuestionManager]
 
 	taskLedgers atomic.Pointer[TaskLedgerSource]

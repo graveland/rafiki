@@ -306,6 +306,18 @@ const (
 	// ControlDeleteMcpCredentialProcedure is the fully-qualified name of the Control's
 	// DeleteMcpCredential RPC.
 	ControlDeleteMcpCredentialProcedure = "/rafiki.v1.Control/DeleteMcpCredential"
+	// ControlPutMcpDefinitionProcedure is the fully-qualified name of the Control's PutMcpDefinition
+	// RPC.
+	ControlPutMcpDefinitionProcedure = "/rafiki.v1.Control/PutMcpDefinition"
+	// ControlListMcpDefinitionsProcedure is the fully-qualified name of the Control's
+	// ListMcpDefinitions RPC.
+	ControlListMcpDefinitionsProcedure = "/rafiki.v1.Control/ListMcpDefinitions"
+	// ControlDeleteMcpDefinitionProcedure is the fully-qualified name of the Control's
+	// DeleteMcpDefinition RPC.
+	ControlDeleteMcpDefinitionProcedure = "/rafiki.v1.Control/DeleteMcpDefinition"
+	// ControlTestMcpDefinitionProcedure is the fully-qualified name of the Control's TestMcpDefinition
+	// RPC.
+	ControlTestMcpDefinitionProcedure = "/rafiki.v1.Control/TestMcpDefinition"
 	// ControlGetStreamsProcedure is the fully-qualified name of the Control's GetStreams RPC.
 	ControlGetStreamsProcedure = "/rafiki.v1.Control/GetStreams"
 	// ControlSendFrameProcedure is the fully-qualified name of the Control's SendFrame RPC.
@@ -536,6 +548,15 @@ type ControlClient interface {
 	BeginMcpLogin(context.Context, *connect.Request[v1.BeginMcpLoginRequest]) (*connect.Response[v1.BeginMcpLoginResponse], error)
 	CompleteMcpLogin(context.Context, *connect.Request[v1.CompleteMcpLoginRequest]) (*connect.Response[v1.CompleteMcpLoginResponse], error)
 	DeleteMcpCredential(context.Context, *connect.Request[v1.DeleteMcpCredentialRequest]) (*connect.Response[v1.DeleteMcpCredentialResponse], error)
+	// Per-user MCP server definitions. All four are namedUser and ownerExempt:
+	// the owner is the caller's own user id and no request field names one. A
+	// child credential is refused, because a definition a child could write
+	// could run argv with its owner's secrets. A failed connection in
+	// TestMcpDefinition is an answer, not an RPC error.
+	PutMcpDefinition(context.Context, *connect.Request[v1.PutMcpDefinitionRequest]) (*connect.Response[v1.PutMcpDefinitionResponse], error)
+	ListMcpDefinitions(context.Context, *connect.Request[v1.ListMcpDefinitionsRequest]) (*connect.Response[v1.ListMcpDefinitionsResponse], error)
+	DeleteMcpDefinition(context.Context, *connect.Request[v1.DeleteMcpDefinitionRequest]) (*connect.Response[v1.DeleteMcpDefinitionResponse], error)
+	TestMcpDefinition(context.Context, *connect.Request[v1.TestMcpDefinitionRequest]) (*connect.Response[v1.TestMcpDefinitionResponse], error)
 	GetStreams(context.Context, *connect.Request[v1.GetStreamsRequest]) (*connect.Response[v1.GetStreamsResponse], error)
 	// A raw child-protocol frame, for debugging/scripting. userOnly: children
 	// use Send.
@@ -1370,6 +1391,30 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("DeleteMcpCredential")),
 			connect.WithClientOptions(opts...),
 		),
+		putMcpDefinition: connect.NewClient[v1.PutMcpDefinitionRequest, v1.PutMcpDefinitionResponse](
+			httpClient,
+			baseURL+ControlPutMcpDefinitionProcedure,
+			connect.WithSchema(controlMethods.ByName("PutMcpDefinition")),
+			connect.WithClientOptions(opts...),
+		),
+		listMcpDefinitions: connect.NewClient[v1.ListMcpDefinitionsRequest, v1.ListMcpDefinitionsResponse](
+			httpClient,
+			baseURL+ControlListMcpDefinitionsProcedure,
+			connect.WithSchema(controlMethods.ByName("ListMcpDefinitions")),
+			connect.WithClientOptions(opts...),
+		),
+		deleteMcpDefinition: connect.NewClient[v1.DeleteMcpDefinitionRequest, v1.DeleteMcpDefinitionResponse](
+			httpClient,
+			baseURL+ControlDeleteMcpDefinitionProcedure,
+			connect.WithSchema(controlMethods.ByName("DeleteMcpDefinition")),
+			connect.WithClientOptions(opts...),
+		),
+		testMcpDefinition: connect.NewClient[v1.TestMcpDefinitionRequest, v1.TestMcpDefinitionResponse](
+			httpClient,
+			baseURL+ControlTestMcpDefinitionProcedure,
+			connect.WithSchema(controlMethods.ByName("TestMcpDefinition")),
+			connect.WithClientOptions(opts...),
+		),
 		getStreams: connect.NewClient[v1.GetStreamsRequest, v1.GetStreamsResponse](
 			httpClient,
 			baseURL+ControlGetStreamsProcedure,
@@ -1666,6 +1711,10 @@ type controlClient struct {
 	beginMcpLogin            *connect.Client[v1.BeginMcpLoginRequest, v1.BeginMcpLoginResponse]
 	completeMcpLogin         *connect.Client[v1.CompleteMcpLoginRequest, v1.CompleteMcpLoginResponse]
 	deleteMcpCredential      *connect.Client[v1.DeleteMcpCredentialRequest, v1.DeleteMcpCredentialResponse]
+	putMcpDefinition         *connect.Client[v1.PutMcpDefinitionRequest, v1.PutMcpDefinitionResponse]
+	listMcpDefinitions       *connect.Client[v1.ListMcpDefinitionsRequest, v1.ListMcpDefinitionsResponse]
+	deleteMcpDefinition      *connect.Client[v1.DeleteMcpDefinitionRequest, v1.DeleteMcpDefinitionResponse]
+	testMcpDefinition        *connect.Client[v1.TestMcpDefinitionRequest, v1.TestMcpDefinitionResponse]
 	getStreams               *connect.Client[v1.GetStreamsRequest, v1.GetStreamsResponse]
 	sendFrame                *connect.Client[v1.SendFrameRequest, v1.SendFrameResponse]
 	tag                      *connect.Client[v1.TagRequest, v1.TagResponse]
@@ -2311,6 +2360,26 @@ func (c *controlClient) DeleteMcpCredential(ctx context.Context, req *connect.Re
 	return c.deleteMcpCredential.CallUnary(ctx, req)
 }
 
+// PutMcpDefinition calls rafiki.v1.Control.PutMcpDefinition.
+func (c *controlClient) PutMcpDefinition(ctx context.Context, req *connect.Request[v1.PutMcpDefinitionRequest]) (*connect.Response[v1.PutMcpDefinitionResponse], error) {
+	return c.putMcpDefinition.CallUnary(ctx, req)
+}
+
+// ListMcpDefinitions calls rafiki.v1.Control.ListMcpDefinitions.
+func (c *controlClient) ListMcpDefinitions(ctx context.Context, req *connect.Request[v1.ListMcpDefinitionsRequest]) (*connect.Response[v1.ListMcpDefinitionsResponse], error) {
+	return c.listMcpDefinitions.CallUnary(ctx, req)
+}
+
+// DeleteMcpDefinition calls rafiki.v1.Control.DeleteMcpDefinition.
+func (c *controlClient) DeleteMcpDefinition(ctx context.Context, req *connect.Request[v1.DeleteMcpDefinitionRequest]) (*connect.Response[v1.DeleteMcpDefinitionResponse], error) {
+	return c.deleteMcpDefinition.CallUnary(ctx, req)
+}
+
+// TestMcpDefinition calls rafiki.v1.Control.TestMcpDefinition.
+func (c *controlClient) TestMcpDefinition(ctx context.Context, req *connect.Request[v1.TestMcpDefinitionRequest]) (*connect.Response[v1.TestMcpDefinitionResponse], error) {
+	return c.testMcpDefinition.CallUnary(ctx, req)
+}
+
 // GetStreams calls rafiki.v1.Control.GetStreams.
 func (c *controlClient) GetStreams(ctx context.Context, req *connect.Request[v1.GetStreamsRequest]) (*connect.Response[v1.GetStreamsResponse], error) {
 	return c.getStreams.CallUnary(ctx, req)
@@ -2608,6 +2677,15 @@ type ControlHandler interface {
 	BeginMcpLogin(context.Context, *connect.Request[v1.BeginMcpLoginRequest]) (*connect.Response[v1.BeginMcpLoginResponse], error)
 	CompleteMcpLogin(context.Context, *connect.Request[v1.CompleteMcpLoginRequest]) (*connect.Response[v1.CompleteMcpLoginResponse], error)
 	DeleteMcpCredential(context.Context, *connect.Request[v1.DeleteMcpCredentialRequest]) (*connect.Response[v1.DeleteMcpCredentialResponse], error)
+	// Per-user MCP server definitions. All four are namedUser and ownerExempt:
+	// the owner is the caller's own user id and no request field names one. A
+	// child credential is refused, because a definition a child could write
+	// could run argv with its owner's secrets. A failed connection in
+	// TestMcpDefinition is an answer, not an RPC error.
+	PutMcpDefinition(context.Context, *connect.Request[v1.PutMcpDefinitionRequest]) (*connect.Response[v1.PutMcpDefinitionResponse], error)
+	ListMcpDefinitions(context.Context, *connect.Request[v1.ListMcpDefinitionsRequest]) (*connect.Response[v1.ListMcpDefinitionsResponse], error)
+	DeleteMcpDefinition(context.Context, *connect.Request[v1.DeleteMcpDefinitionRequest]) (*connect.Response[v1.DeleteMcpDefinitionResponse], error)
+	TestMcpDefinition(context.Context, *connect.Request[v1.TestMcpDefinitionRequest]) (*connect.Response[v1.TestMcpDefinitionResponse], error)
 	GetStreams(context.Context, *connect.Request[v1.GetStreamsRequest]) (*connect.Response[v1.GetStreamsResponse], error)
 	// A raw child-protocol frame, for debugging/scripting. userOnly: children
 	// use Send.
@@ -3438,6 +3516,30 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("DeleteMcpCredential")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlPutMcpDefinitionHandler := connect.NewUnaryHandler(
+		ControlPutMcpDefinitionProcedure,
+		svc.PutMcpDefinition,
+		connect.WithSchema(controlMethods.ByName("PutMcpDefinition")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListMcpDefinitionsHandler := connect.NewUnaryHandler(
+		ControlListMcpDefinitionsProcedure,
+		svc.ListMcpDefinitions,
+		connect.WithSchema(controlMethods.ByName("ListMcpDefinitions")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDeleteMcpDefinitionHandler := connect.NewUnaryHandler(
+		ControlDeleteMcpDefinitionProcedure,
+		svc.DeleteMcpDefinition,
+		connect.WithSchema(controlMethods.ByName("DeleteMcpDefinition")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlTestMcpDefinitionHandler := connect.NewUnaryHandler(
+		ControlTestMcpDefinitionProcedure,
+		svc.TestMcpDefinition,
+		connect.WithSchema(controlMethods.ByName("TestMcpDefinition")),
+		connect.WithHandlerOptions(opts...),
+	)
 	controlGetStreamsHandler := connect.NewUnaryHandler(
 		ControlGetStreamsProcedure,
 		svc.GetStreams,
@@ -3854,6 +3956,14 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlCompleteMcpLoginHandler.ServeHTTP(w, r)
 		case ControlDeleteMcpCredentialProcedure:
 			controlDeleteMcpCredentialHandler.ServeHTTP(w, r)
+		case ControlPutMcpDefinitionProcedure:
+			controlPutMcpDefinitionHandler.ServeHTTP(w, r)
+		case ControlListMcpDefinitionsProcedure:
+			controlListMcpDefinitionsHandler.ServeHTTP(w, r)
+		case ControlDeleteMcpDefinitionProcedure:
+			controlDeleteMcpDefinitionHandler.ServeHTTP(w, r)
+		case ControlTestMcpDefinitionProcedure:
+			controlTestMcpDefinitionHandler.ServeHTTP(w, r)
 		case ControlGetStreamsProcedure:
 			controlGetStreamsHandler.ServeHTTP(w, r)
 		case ControlSendFrameProcedure:
@@ -4409,6 +4519,22 @@ func (UnimplementedControlHandler) CompleteMcpLogin(context.Context, *connect.Re
 
 func (UnimplementedControlHandler) DeleteMcpCredential(context.Context, *connect.Request[v1.DeleteMcpCredentialRequest]) (*connect.Response[v1.DeleteMcpCredentialResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteMcpCredential is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutMcpDefinition(context.Context, *connect.Request[v1.PutMcpDefinitionRequest]) (*connect.Response[v1.PutMcpDefinitionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutMcpDefinition is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListMcpDefinitions(context.Context, *connect.Request[v1.ListMcpDefinitionsRequest]) (*connect.Response[v1.ListMcpDefinitionsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListMcpDefinitions is not implemented"))
+}
+
+func (UnimplementedControlHandler) DeleteMcpDefinition(context.Context, *connect.Request[v1.DeleteMcpDefinitionRequest]) (*connect.Response[v1.DeleteMcpDefinitionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeleteMcpDefinition is not implemented"))
+}
+
+func (UnimplementedControlHandler) TestMcpDefinition(context.Context, *connect.Request[v1.TestMcpDefinitionRequest]) (*connect.Response[v1.TestMcpDefinitionResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.TestMcpDefinition is not implemented"))
 }
 
 func (UnimplementedControlHandler) GetStreams(context.Context, *connect.Request[v1.GetStreamsRequest]) (*connect.Response[v1.GetStreamsResponse], error) {

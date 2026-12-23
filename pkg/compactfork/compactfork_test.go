@@ -619,6 +619,7 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		HomeExecutor:       "home",
 		WorkspaceTools:     "rafiki",
 		Secrets:            &rafikiv1.StringList{Items: []string{"all", "aws-*"}},
+		McpServers:         &rafikiv1.StringList{Items: []string{"all", "linear-*"}},
 		ProviderKeys:       &rafikiv1.ProviderKeys{Keys: map[string]string{"openrouter": "acme"}},
 		Pins: []*rafikiv1.PinSpec{
 			{Text: "Use the private test database", Why: "isolation"},
@@ -647,6 +648,8 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c.True(proto.Equal(req, clone), "cloneRequest must copy every field")
 	c.Require().NotNil(clone.GetProviderKeys(), "cloneRequest must keep provider_keys")
 	c.EqDeep(req.GetProviderKeys().GetKeys(), clone.GetProviderKeys().GetKeys(), "cloneRequest provider_keys")
+	c.Require().NotNil(clone.GetMcpServers(), "cloneRequest must keep mcp_servers")
+	c.EqDeep(req.GetMcpServers().GetItems(), clone.GetMcpServers().GetItems(), "cloneRequest mcp_servers")
 	clone.Name = "changed"
 	c.Eq("name", req.GetName(), "the clone is not the caller's message")
 

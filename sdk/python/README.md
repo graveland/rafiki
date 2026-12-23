@@ -221,6 +221,25 @@ print(out.updated, [(m.key, m.reason) for m in out.missing])
 # narrow what it was given but never widen it.
 remote = c.spawn(preset="impl", secrets=["github", "aws-*"])
 
+# `mcp_servers` on a spawn is the child's MCP server set as patterns ("all", a
+# definition or central entry name, or a glob). None leaves it unset (the
+# preset, profile and inheritance apply), [] means none, and a list is that
+# set. A child can only narrow what it inherited.
+mcp_child = c.spawn(preset="impl", mcp_servers=["all", "linear-*"])
+
+# MCP definitions (user credentials only; the owner is always the caller).
+# Header and env values may hold {secret:name.field} references, never a
+# secret. A failed connection is an answer, not an error.
+row = c.put_mcp_definition({
+    "name": "linear-acme",
+    "method": "http",
+    "url": "https://mcp.linear.app/mcp",
+    "headers": {"Authorization": "Bearer {secret:linear-acme.token}"},
+})
+listing = c.list_mcp_definitions()          # listing.rows and listing.central
+outcome = c.test_mcp_definition("linear-acme")  # outcome.ok, .error, .tools, .took
+c.delete_mcp_definition("linear-acme")
+
 # Provider keys (per-user API keys; the owner is always the caller, and no RPC
 # returns a value: a row carries only its last four characters as `hint`).
 row = c.put_provider_key("openrouter", "acme", "sk-...", make_default=True)
@@ -365,7 +384,8 @@ done = c.complete_provider_login(begin.login_id, "code=...&state=...")
 c.delete_provider_credential("chatgpt")    # not_found when there is none
 
 # MCP OAuth (per-user credentials for remote MCP servers). An explicit login for
-# one direct-url entry of an MCP config file; the grant belongs to the CALLING
+# one direct-url entry of an MCP config file (or the caller's own definition: an
+# empty config_path with a server); the grant belongs to the CALLING
 # USER and is spendable only by that user's children. `config_path` is an
 # ABSOLUTE path ON THE DAEMON HOST (the daemon reads that exact file and entry;
 # nothing is uploaded and no project file is read client-side), and `scopes`
@@ -386,9 +406,11 @@ while round.continuation is not None:
     print(round.continuation.authorize_url)
     round = c.complete_mcp_login(round.continuation.login_id, "code=...&state=...")
 print(round.server, round.resource, round.tools)   # sorted tool NAMES
-# delete answers a grant the caller does not have with not_found; the two forms
-# are exclusive and the resource form needs no config file at all.
+# delete answers a grant the caller does not have with not_found; the forms
+# are exclusive (config_path+server, server alone for an own definition, or
+# resource) and the resource form needs no config file at all.
 c.delete_mcp_credential(config_path="/srv/app/.mcp.json", server="linear")
+c.delete_mcp_credential(server="linear-acme")     # the caller's own definition
 c.delete_mcp_credential(resource="https://mcp.example.net/mcp")
 
 # Script-child verbs (identity = the child; from a user credential they

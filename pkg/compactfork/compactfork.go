@@ -429,6 +429,9 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		// grant, and a destination preset or budget is no more allowed to lose it
 		// than any other field.
 		Secrets: req.Secrets,
+		// MCPServers rides both spawns as the caller sent it, tri-state intact:
+		// an absent set stays absent and a present set (even empty) stays.
+		McpServers: req.McpServers,
 		// ProviderKeys rides both spawns as the caller sent it. A compaction fork
 		// request carries only explicit --key entries, never the source child's or
 		// the profile's keys; an absent map stays absent, and the daemon's source

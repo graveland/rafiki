@@ -106,6 +106,19 @@ func TestProviderKeyRPCsOwnerIsolation(t *testing.T) {
 	}
 }
 
+// TestMcpDefinitionRPCsOwnerIsolation pins the owner-isolation class and reason
+// of the four MCP definition verbs: all four are ownerExempt because the owner
+// is the caller's own user id and no request field names one, while the policy
+// gate admits only a named user credential.
+func TestMcpDefinitionRPCsOwnerIsolation(t *testing.T) {
+	c := assert.NewCollecting(t)
+	const reason = "owner is the caller's own user id; no request field names an owner"
+	for _, name := range []string{"PutMcpDefinition", "ListMcpDefinitions", "DeleteMcpDefinition", "TestMcpDefinition"} {
+		c.Eq(ownerExempt, ownerIsolationTable[name], "ownerIsolationTable[%q]", name)
+		c.Eq(reason, ownerExemptReasons[name], "ownerExemptReasons[%q]", name)
+	}
+}
+
 // TestOwnerGuardForIdentityShapes pins the source's identity table: only a
 // non-admin user credential resolves a guard. Everything else — the unix
 // socket's local trust, an admin, a child credential (ChildScope governs), and

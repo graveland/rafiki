@@ -540,7 +540,7 @@ func (l connectLifecycle) Spawn(ctx context.Context, p connectapi.SpawnParams) (
 // EnvOverride is never set here: it has no Connect-plane field (see
 // connectapi.SpawnParams's doc comment) and stays false, its framed default.
 func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
-	return protocol.SpawnRequest{
+	req := protocol.SpawnRequest{
 		Cwd:                p.Cwd,
 		Name:               p.Name,
 		Model:              p.Model,
@@ -595,6 +595,17 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		RecordRequests:     p.RecordRequests,
 		PassthroughAuth:    p.PassthroughAuth,
 	}
+	// mcp_servers is TRI-STATE: absent leaves both protocol fields unset (the
+	// preset, profile and inheritance apply), present-empty is NoMCP, and a
+	// non-empty list is the allowlist.
+	if p.MCPServers != nil {
+		if len(*p.MCPServers) == 0 {
+			req.NoMCP = true
+		} else {
+			req.MCPServers = append([]string{}, (*p.MCPServers)...)
+		}
+	}
+	return req
 }
 
 func (l connectLifecycle) Kill(ctx context.Context, childID string, shutdownTimeout, killTimeout time.Duration) (connectapi.KillOutcome, error) {

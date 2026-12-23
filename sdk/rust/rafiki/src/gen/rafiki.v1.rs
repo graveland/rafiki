@@ -1319,6 +1319,14 @@ pub struct SpawnRequest {
     /// a present empty message is an explicit empty selection.
     #[prost(message, optional, tag = "43")]
     pub provider_keys: ::core::option::Option<ProviderKeys>,
+    /// mcp_servers is the child's MCP server set as patterns: "all", a
+    /// definition or central entry name, or a glob where '*' matches any run of
+    /// name characters and '?' exactly one. TRI-STATE: absent (no StringList) =
+    /// not stated (the preset, profile and inheritance apply), present-and-empty
+    /// = none, non-empty = that set.
+    /// Child-allowed: a child can only narrow what it inherited.
+    #[prost(message, optional, tag = "44")]
+    pub mcp_servers: ::core::option::Option<StringList>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -4880,9 +4888,10 @@ pub struct DeleteProviderCredentialResponse {}
 /// and never in an error.
 ///
 /// config_path is an ABSOLUTE path ON THE DAEMON HOST: the daemon reads that
-/// exact file and that exact server entry. A client on another machine cannot
-/// upload its project config through this RPC — it must name a path the daemon
-/// can already read.
+/// exact file and that exact server entry. An empty config_path with a server
+/// names the CALLER's own MCP definition instead; a client on another machine
+/// cannot upload its project config through this RPC — it must name a path the
+/// daemon can already read.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct BeginMcpLoginRequest {
     #[prost(string, tag = "1")]
@@ -4933,9 +4942,10 @@ pub struct CompleteMcpLoginResponse {
     #[prost(message, optional, tag = "5")]
     pub continuation: ::core::option::Option<BeginMcpLoginResponse>,
 }
-/// Accepts EITHER config_path+server (the configured entry, which fences even a
-/// pending first login) OR resource (the canonical resource, so a grant can be
-/// removed after its project config is gone). Never both.
+/// Accepts config_path+server (the configured entry, which fences even a
+/// pending first login), server alone (the caller's own MCP definition), or
+/// resource (the canonical resource, so a grant can be removed after its
+/// project config is gone). Exactly one form, never two.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct DeleteMcpCredentialRequest {
     #[prost(string, tag = "1")]
@@ -4947,6 +4957,104 @@ pub struct DeleteMcpCredentialRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct DeleteMcpCredentialResponse {}
+/// ─── Per-user MCP server definitions ─────────────────────────────────────
+///
+/// Header and env values may hold {secret:name.field} references, never a
+/// secret. owner is not a field: the daemon resolves it from the connection.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct McpDefinition {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// "http" or "stdio"
+    #[prost(string, tag = "2")]
+    pub method: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub url: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub argv: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// machine name or id when writing, machine name when reading
+    #[prost(string, tag = "5")]
+    pub executor: ::prost::alloc::string::String,
+    #[prost(map = "string, string", tag = "6")]
+    pub headers: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+    #[prost(map = "string, string", tag = "7")]
+    pub env: ::std::collections::HashMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::string::String,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct McpDefinitionRow {
+    #[prost(message, optional, tag = "1")]
+    pub definition: ::core::option::Option<McpDefinition>,
+    #[prost(int64, tag = "2")]
+    pub version: i64,
+    #[prost(message, optional, tag = "3")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// Unset when no connection has succeeded with the current configuration.
+    #[prost(int32, optional, tag = "4")]
+    pub tool_count: ::core::option::Option<i32>,
+    #[prost(message, optional, tag = "5")]
+    pub tools_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// Set only for a definition with an executor.
+    #[prost(bool, optional, tag = "6")]
+    pub executor_connected: ::core::option::Option<bool>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct McpCentralEntry {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub method: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub replaced: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutMcpDefinitionRequest {
+    #[prost(message, optional, tag = "1")]
+    pub definition: ::core::option::Option<McpDefinition>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutMcpDefinitionResponse {
+    #[prost(message, optional, tag = "1")]
+    pub row: ::core::option::Option<McpDefinitionRow>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListMcpDefinitionsRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListMcpDefinitionsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub rows: ::prost::alloc::vec::Vec<McpDefinitionRow>,
+    #[prost(message, repeated, tag = "2")]
+    pub central: ::prost::alloc::vec::Vec<McpCentralEntry>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeleteMcpDefinitionRequest {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeleteMcpDefinitionResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TestMcpDefinitionRequest {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+}
+/// A failed connection is an answer, not an RPC error.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TestMcpDefinitionResponse {
+    #[prost(bool, tag = "1")]
+    pub ok: bool,
+    #[prost(string, tag = "2")]
+    pub error: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub tools: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "4")]
+    pub took: ::core::option::Option<::prost_types::Duration>,
+}
 /// QuestionOption is one answer a question offers. An empty options list means
 /// the question wants free text.
 #[derive(Clone, PartialEq, ::prost::Message)]

@@ -204,11 +204,6 @@ func TestMcpOAuthBeginMapsTheBackendAnswer(t *testing.T) {
 	s.SetMcpLoginBackend(f)
 
 	_, err := s.BeginMcpLogin(mcpLoginUserCtx(),
-		connect.NewRequest(&rafikiv1.BeginMcpLoginRequest{Server: "linear"}))
-	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "empty config_path")
-	c.Eq(0, f.beginCalled, "an empty config_path must not reach the backend")
-
-	_, err = s.BeginMcpLogin(mcpLoginUserCtx(),
 		connect.NewRequest(&rafikiv1.BeginMcpLoginRequest{ConfigPath: "/srv/app/.mcp.json"}))
 	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "empty server")
 	c.Eq(0, f.beginCalled, "an empty server must not reach the backend")
@@ -229,6 +224,15 @@ func TestMcpOAuthBeginMapsTheBackendAnswer(t *testing.T) {
 	c.Eq(uint32(1456), resp.Msg.GetRedirectPort(), "redirect_port")
 	c.Eq("/mcp/oauth/callback", resp.Msg.GetCallbackPath(), "callback_path")
 	c.EqDeep([]string{"127.0.0.1"}, resp.Msg.GetRedirectHosts(), "redirect_hosts")
+
+	// An empty config_path with a server names the caller's own definition.
+	resp, err = s.BeginMcpLogin(mcpLoginUserCtx(),
+		connect.NewRequest(&rafikiv1.BeginMcpLoginRequest{Server: "linear-acme"}))
+	c.Require().NoError(err, "BeginMcpLogin for the caller's own definition")
+	c.Eq("", f.configPath, "an empty config_path passes through for an own definition")
+	c.Eq("linear-acme", f.server, "the definition name passes through as server")
+	c.Eq(2, f.beginCalled, "the own-definition form reaches the backend")
+	c.Eq("ml-1", resp.Msg.GetLoginId(), "login_id")
 }
 
 // TestMcpOAuthCompleteMapsFinalAndContinuation is the exactly-one-outcome rule.
@@ -301,8 +305,8 @@ func TestMcpOAuthCompleteMapsFinalAndContinuation(t *testing.T) {
 }
 
 // TestMcpOAuthDeleteSelectors pins selector exclusivity at the handler:
-// both forms, neither form, and a half-filled entry form are InvalidArgument
-// and never reach the backend. The two valid forms do.
+// both forms, neither form, and a config_path with no server are
+// InvalidArgument and never reach the backend. The three valid forms do.
 func TestMcpOAuthDeleteSelectors(t *testing.T) {
 	c := assert.NewCollecting(t)
 	f := &fakeMcpLogin{}
@@ -316,7 +320,6 @@ func TestMcpOAuthDeleteSelectors(t *testing.T) {
 		{"both forms", &rafikiv1.DeleteMcpCredentialRequest{ConfigPath: "/c.json", Server: "linear", Resource: "https://mcp.example.net/mcp"}},
 		{"neither form", &rafikiv1.DeleteMcpCredentialRequest{}},
 		{"config without server", &rafikiv1.DeleteMcpCredentialRequest{ConfigPath: "/c.json"}},
-		{"server without config", &rafikiv1.DeleteMcpCredentialRequest{Server: "linear"}},
 	} {
 		_, err := s.DeleteMcpCredential(mcpLoginUserCtx(), connect.NewRequest(tc.req))
 		c.Require().Error(err, "%s", tc.name)
@@ -332,11 +335,19 @@ func TestMcpOAuthDeleteSelectors(t *testing.T) {
 	c.Eq("linear", f.deletions[0].Server, "server")
 	c.Eq("", f.deletions[0].Resource, "no resource on the entry form")
 
+	// Server alone with an empty config_path names the caller's own definition.
+	_, err = s.DeleteMcpCredential(mcpLoginUserCtx(),
+		connect.NewRequest(&rafikiv1.DeleteMcpCredentialRequest{Server: "linear-acme"}))
+	c.Require().NoError(err, "own-definition form")
+	c.Eq("", f.deletions[1].ConfigPath, "no config path on the own-definition form")
+	c.Eq("linear-acme", f.deletions[1].Server, "the definition name")
+	c.Eq("", f.deletions[1].Resource, "no resource on the own-definition form")
+
 	_, err = s.DeleteMcpCredential(mcpLoginUserCtx(),
 		connect.NewRequest(&rafikiv1.DeleteMcpCredentialRequest{Resource: "https://mcp.example.net/mcp"}))
 	c.Require().NoError(err, "resource form")
-	c.Eq("https://mcp.example.net/mcp", f.deletions[1].Resource, "resource")
-	c.Eq("", f.deletions[1].ConfigPath, "no config path on the resource form")
+	c.Eq("https://mcp.example.net/mcp", f.deletions[2].Resource, "resource")
+	c.Eq("", f.deletions[2].ConfigPath, "no config path on the resource form")
 }
 
 // TestMcpOAuthErrorMapping pins the error paths a backend can take: a login id

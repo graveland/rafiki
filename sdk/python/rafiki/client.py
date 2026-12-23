@@ -473,6 +473,7 @@ class Client:
         executor_ref: "str | None" = None,
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
+        mcp_servers: "list[str] | None" = None,
         provider_keys: "dict | _gen.control_pb.ProviderKeys | None" = None,
         pins: "list[dict | _gen.control_pb.PinSpec] | None" = None,
         home_executor: "str | None" = None,
@@ -567,6 +568,12 @@ class Client:
         set AND every ancestor's, so a child can narrow but never widen. A
         bare string raises ``TypeError``.
 
+        ``mcp_servers`` is the child's MCP server set as patterns: ``"all"``,
+        a definition or central entry name, or a glob over names. TRI-STATE:
+        ``None`` leaves the field absent (the preset, profile and inheritance
+        apply); ``[]`` means none; a list is that set. A bare string raises
+        ``TypeError``.
+
         ``provider_keys`` selects which stored key each provider uses, as a
         dict mapping provider name to key name (or ``"central"`` for the
         daemon's own key), or a generated ``ProviderKeys``. ``None`` leaves the
@@ -601,6 +608,8 @@ class Client:
             # list("all") would silently become ["a", "l", "l"], three patterns
             # that match nothing a caller meant.
             raise TypeError("secrets must be a list of strings, not a single string")
+        if isinstance(mcp_servers, (str, bytes)):
+            raise TypeError("mcp_servers must be a list of strings, not a single string")
         req = _gen.control_pb.SpawnRequest(
             cwd=cwd if cwd else os.getcwd(),
             name=name or "",
@@ -648,6 +657,10 @@ class Client:
             # Tri-state: None stays absent (inherit), [] becomes an EMPTY
             # StringList (none), a list becomes those patterns.
             req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
+        if mcp_servers is not None:
+            # Tri-state: None stays absent (not stated), [] becomes an EMPTY
+            # StringList (none), a list becomes those patterns.
+            req.mcp_servers = _gen.control_pb.StringList(items=[str(s) for s in mcp_servers])
         if provider_keys is not None:
             # Tri-state: None stays absent, {} becomes a present empty message.
             req.provider_keys = _provider_keys(provider_keys)
@@ -1175,6 +1188,58 @@ class Client:
         ungranted name gets."""
         req = _gen.control_pb.DeleteSecretDefinitionRequest(name=name)
         self._call("DeleteSecretDefinition", req, _gen.control_pb.DeleteSecretDefinitionResponse)
+
+    # ── MCP definitions ─────────────────────────────────────────────────────
+
+    def list_mcp_definitions(self) -> _gen.control_pb.ListMcpDefinitionsResponse:
+        """The caller's own MCP server definitions plus the central entries of
+        the daemon host's mcp.json. Each row carries its definition, version,
+        updated_at and cached connection state (tool_count/tools_at/
+        executor_connected); a central entry records whether a definition of
+        that name replaces it. Needs a user credential: the unix socket's local
+        trust and every child credential are refused."""
+        req = _gen.control_pb.ListMcpDefinitionsRequest()
+        return self._call(
+            "ListMcpDefinitions", req, _gen.control_pb.ListMcpDefinitionsResponse
+        )
+
+    def put_mcp_definition(self, definition) -> _gen.control_pb.McpDefinitionRow:
+        """Create or update one of the caller's MCP server definitions (an
+        upsert by ``name``; the daemon assigns ``version`` and bumps it on every
+        edit).
+
+        ``definition`` is an McpDefinition or a dict with snake_case keys:
+        ``name``, ``method`` (``"http"`` or ``"stdio"``), ``url``, ``argv``,
+        ``executor`` (a machine name or id), ``headers`` and ``env``. Header and
+        env values may hold ``{secret:<name>.<field>}`` references, never a
+        secret. Returns the stored row, whose definition names the resolved
+        executor machine name."""
+        row = (
+            definition
+            if isinstance(definition, _gen.control_pb.McpDefinition)
+            else _mcp_definition_from_dict(definition)
+        )
+        req = _gen.control_pb.PutMcpDefinitionRequest(definition=row)
+        return self._call(
+            "PutMcpDefinition", req, _gen.control_pb.PutMcpDefinitionResponse
+        ).row
+
+    def delete_mcp_definition(self, name: str) -> None:
+        """Tombstone one of the caller's MCP definitions. An unknown name
+        raises ConnectError not_found."""
+        req = _gen.control_pb.DeleteMcpDefinitionRequest(name=name)
+        self._call("DeleteMcpDefinition", req, _gen.control_pb.DeleteMcpDefinitionResponse)
+
+    def test_mcp_definition(self, name: str) -> _gen.control_pb.TestMcpDefinitionResponse:
+        """Connect once to one of the caller's MCP definitions and return the
+        outcome. A failed connection is an answer: ``ok`` is false and
+        ``error`` says why (never quoting a header or env value). On a success
+        the sorted tool NAMES are in ``tools`` and the attempt's duration is in
+        ``took``."""
+        req = _gen.control_pb.TestMcpDefinitionRequest(name=name)
+        return self._call(
+            "TestMcpDefinition", req, _gen.control_pb.TestMcpDefinitionResponse
+        )
 
     def put_secret_value(self, name: str, field: str, value: "bytes | str") -> int:
         """Seal one field value of a ``rafiki``-source definition and return
@@ -2261,7 +2326,9 @@ class Client:
         """Start an OAuth login for one direct-url entry of an MCP config file.
         ``config_path`` is an ABSOLUTE path ON THE DAEMON HOST — the daemon
         reads that exact file and that exact ``mcpServers`` entry, so a client
-        on another machine cannot upload its project config here. ``scopes``
+        on another machine cannot upload its project config here. An empty
+        ``config_path`` with a ``server`` names the caller's own MCP definition
+        instead. ``scopes``
         overrides what discovery would request; empty (the default) asks for
         the challenged scopes, else the resource's advertised ones.
 
@@ -2313,13 +2380,14 @@ class Client:
     def delete_mcp_credential(
         self, config_path: str = "", server: str = "", resource: str = ""
     ) -> None:
-        """Delete one of the calling user's stored MCP grants. Two exclusive
+        """Delete one of the calling user's stored MCP grants. Three exclusive
         forms: ``config_path`` + ``server`` resolves the configured direct-url
         entry and invalidates its endpoint (which also fences a first login
-        still in flight), or ``resource`` names the canonical resource URL
-        directly and touches no config at all — that is how a grant is removed
-        once its project file is gone. Passing both, or neither, is
-        ``invalid_argument``.
+        still in flight); ``server`` alone (empty ``config_path``) names the
+        caller's own MCP definition; or ``resource`` names the canonical
+        resource URL directly and touches no config at all — that is how a
+        grant is removed once its project file is gone. Combining forms, or
+        giving none, is ``invalid_argument``.
 
         A grant the caller does not have is ``not_found``. The local
         invalidation is what logout means: an upstream revocation that fails
@@ -2617,6 +2685,21 @@ def _secret_definition_from_dict(d: dict) -> _gen.control_pb.SecretDefinition:
             for f in kw["fields"]
         ]
     return _gen.control_pb.SecretDefinition(**kw)
+
+
+def _mcp_definition_from_dict(d: dict) -> _gen.control_pb.McpDefinition:
+    fields = {f.name for f in dataclasses.fields(_gen.control_pb.McpDefinition)}
+    unknown = sorted(set(d) - fields)
+    if unknown:
+        raise ValueError("mcp definition: unknown field(s) %s" % ", ".join(unknown))
+    kw = dict(d)
+    if kw.get("argv") is not None:
+        kw["argv"] = [str(a) for a in kw["argv"]]
+    if kw.get("headers") is not None:
+        kw["headers"] = {str(k): str(v) for k, v in kw["headers"].items()}
+    if kw.get("env") is not None:
+        kw["env"] = {str(k): str(v) for k, v in kw["env"].items()}
+    return _gen.control_pb.McpDefinition(**kw)
 
 
 def _script_spec(spec) -> _gen.control_pb.SpawnRequest.ScriptSpec:

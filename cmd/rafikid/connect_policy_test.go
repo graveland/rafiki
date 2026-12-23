@@ -961,3 +961,165 @@ func TestServeConnectUDSRefusesSecretVerbsWithoutANamedUser(t *testing.T) {
 	}
 	c.Eq(5, len(invoke), "every secret-definition RPC must be exercised over the UDS mount")
 }
+
+// mcpDefinitionVerbCalls returns one invocation per per-user MCP definition RPC,
+// keyed by procedure name and taking the header setter so a caller can present
+// a credential. Shared by the proxy-face and unix-socket mount tests.
+func mcpDefinitionVerbCalls(client rafikiv1connect.ControlClient) map[string]func(ctx context.Context, set func(h http.Header)) error {
+	return map[string]func(ctx context.Context, set func(h http.Header)) error{
+		"PutMcpDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.PutMcpDefinitionRequest{
+				Definition: &rafikiv1.McpDefinition{
+					Name: "linear-acme", Method: "http", Url: "https://mcp.example.com/mcp",
+				},
+			})
+			set(req.Header())
+			_, err := client.PutMcpDefinition(ctx, req)
+			return err
+		},
+		"ListMcpDefinitions": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.ListMcpDefinitionsRequest{})
+			set(req.Header())
+			_, err := client.ListMcpDefinitions(ctx, req)
+			return err
+		},
+		"DeleteMcpDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.DeleteMcpDefinitionRequest{Name: "linear-acme"})
+			set(req.Header())
+			_, err := client.DeleteMcpDefinition(ctx, req)
+			return err
+		},
+		"TestMcpDefinition": func(ctx context.Context, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.TestMcpDefinitionRequest{Name: "linear-acme"})
+			set(req.Header())
+			_, err := client.TestMcpDefinition(ctx, req)
+			return err
+		},
+	}
+}
+
+// TestMcpDefinitionRPCsAreNamedUser pins the VALUE of all four per-user MCP
+// definition rows, table and mounted route alike: namedUser refuses the unix
+// socket's local trust and every child credential (a child that could write a
+// definition could run argv with its owner's secrets), and a real user token
+// reaches the unwired handler, which answers Unavailable.
+func TestMcpDefinitionRPCsAreNamedUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	names := []string{"PutMcpDefinition", "ListMcpDefinitions", "DeleteMcpDefinition", "TestMcpDefinition"}
+	for _, name := range names {
+		procedure := controlProcedurePrefix + name
+		c.Eq(policyNamedUser, policyFor(procedure), "policyFor(%s) = %v, want policyNamedUser", procedure, policyFor(procedure))
+
+		for _, id := range []*server.Identity{
+			{UserID: "u1", ChildID: "c_child", Via: server.ProvenanceChildToken},
+			{UserID: "u1", Via: server.ProvenanceChildAttributed},
+			{},
+			{UserID: "u1", TokenID: "tok-1", Via: server.ProvenanceNotify},
+		} {
+			ctx := server.WithIdentity(context.Background(), id)
+			err := authorizeControlProcedure(ctx, procedure)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s with a %s credential: %v, want", procedure, childCredentialKind(id), err)
+		}
+		err := authorizeControlProcedure(context.Background(), procedure)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+			"%s with the unix socket's nil identity: %v, want", procedure, err)
+
+		c.NoError(authorizeControlProcedure(server.WithIdentity(context.Background(),
+			&server.Identity{UserID: "u1", Username: "brent", Via: server.ProvenanceUser}), procedure),
+			"%s must admit a real user credential", procedure)
+	}
+
+	client := proxyFaceConnectRoute(t)
+	invoke := mcpDefinitionVerbCalls(client)
+	ctx := context.Background()
+	for _, name := range names {
+		call := invoke[name]
+		err := call(ctx, func(h http.Header) {})
+		switch connect.CodeOf(err) {
+		case connect.CodeUnauthenticated, connect.CodePermissionDenied:
+		default:
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s over the mounted route with no credential: %v, want a refusal", name, err)
+		}
+		for _, cred := range childCredentials() {
+			err := call(ctx, cred.set)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s over the mounted route with %s: %v, want", name, cred.name, err)
+		}
+		user := func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) }
+		err = call(ctx, user)
+		c.Eq(connect.CodeUnavailable, connect.CodeOf(err),
+			"%s over the mounted route with the user token: %v, want Unavailable from the unwired handler", name, err)
+	}
+}
+
+// TestServeConnectUDSRefusesMcpDefinitionVerbsWithoutANamedUser pins the LOCAL
+// SOCKET mount: namedUser refuses the socket's own trust model (no credential
+// resolves the nil identity, which has no user id to own a definition) alongside
+// every child credential, while a user token reaches the unwired handler.
+func TestServeConnectUDSRefusesMcpDefinitionVerbsWithoutANamedUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	auth := server.NewUserTokenAuth(stubUserStore{token: proxyUserToken, id: users.Identity{UserID: "u1", Username: "brent"}}, proxyBootToken, time.Minute)
+	auth.SetChildTokenLookup(func(token string) (childID, ownerUserID string, ok bool) {
+		if token == proxyChildToken {
+			return "c_child", "u1", true
+		}
+		return "", "", false
+	})
+	auth.SetChildOwnerLookup(func(childID string) (string, bool) {
+		if childID == "c_child" {
+			return "u1", true
+		}
+		return "", false
+	})
+
+	srv := connectapi.NewServer(nil)
+	sock := filepath.Join(shortTempDir(t), "s")
+	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock)
+	c.Require().NoError(err, "serveConnectUDS")
+	defer ln.Close()
+
+	client := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
+	invoke := mcpDefinitionVerbCalls(client)
+	noCredential := func(h http.Header) {}
+	user := func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) }
+	for name, call := range invoke {
+		err := call(ctx, noCredential)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+			"%s over UDS with no credential: %v, want PermissionDenied (namedUser refuses local trust)", name, err)
+		for _, cred := range childCredentials() {
+			err := call(ctx, cred.set)
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
+				"%s over UDS with %s: %v, want", name, cred.name, err)
+		}
+		err = call(ctx, user)
+		c.Eq(connect.CodeUnavailable, connect.CodeOf(err),
+			"%s over UDS with the user token: %v, want Unavailable from the unwired handler", name, err)
+	}
+	c.Eq(4, len(invoke), "every MCP definition RPC must be exercised over the UDS mount")
+}
+
+// TestMcpServersSpawnWireCarriesTheTriState pins the last hop of the
+// mcp_servers wire field: absent leaves both protocol fields unset, a present
+// empty set is NoMCP, and a non-empty list is the allowlist.
+func TestMcpServersSpawnWireCarriesTheTriState(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	absent := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp"})
+	c.Nil(absent.MCPServers, "an absent set must leave MCPServers nil, got %#v", absent.MCPServers)
+	c.False(absent.NoMCP, "an absent set must leave NoMCP false")
+
+	none := []string{}
+	empty := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", MCPServers: &none})
+	c.True(empty.NoMCP, "an explicit empty set must become NoMCP")
+	c.Nil(empty.MCPServers, "an explicit empty set must carry no allowlist")
+
+	some := []string{"all", "linear-*"}
+	got := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", MCPServers: &some})
+	c.False(got.NoMCP, "a list must not set NoMCP")
+	c.EqDeep(some, got.MCPServers, "the patterns must arrive in order")
+}

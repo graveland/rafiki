@@ -150,6 +150,10 @@ type SpawnParams struct {
 	// from "none" (non-nil empty). Never expanded here: the daemon stores the
 	// patterns and checks them at use.
 	Secrets *[]string
+	// MCPServers: see SpawnRequest.mcp_servers; child-allowed. TRI-STATE like
+	// Secrets: nil is "not stated" (the preset, profile and inheritance apply),
+	// a non-nil empty slice is none and a non-empty slice is that set.
+	MCPServers *[]string
 	// ProviderKeys: see SpawnRequest.provider_keys; operator-only. TRI-STATE,
 	// nil when the wire carried no ProviderKeys message and a non-nil map
 	// (even empty) when it did, so an explicit empty selection stays distinct

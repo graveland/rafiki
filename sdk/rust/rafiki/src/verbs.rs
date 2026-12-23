@@ -262,6 +262,11 @@ impl Client {
     /// that set. Stored as patterns and checked at use against the child's set
     /// and every ancestor's, so a child can narrow but never widen.
     ///
+    /// `mcp_servers` is the child's MCP server set as patterns (`all`, a
+    /// definition or central entry name, or a glob), TRI-STATE like `secrets`:
+    /// an absent `StringList` leaves the field unset (the preset, profile and
+    /// inheritance apply), an empty one means none, and a list is that set.
+    ///
     /// Set `req.pins` to a list of [`pb::PinSpec`] values to pass pinned
     /// instructions to the child. Each sets exactly one of `text` and
     /// `memory_path` and a nonempty `why`. Supply at most 32 entries. The new
@@ -529,9 +534,10 @@ impl Client {
     /// Start an OAuth login for one direct-url entry of an MCP config file.
     /// `config_path` is an ABSOLUTE path ON THE DAEMON HOST: the daemon reads
     /// that exact file and that exact `mcpServers` entry, so a client on
-    /// another machine cannot upload its project config here. `scopes`
-    /// overrides what discovery would request; empty asks for the challenged
-    /// scopes, else the resource's advertised ones.
+    /// another machine cannot upload its project config here. An empty
+    /// `config_path` with a `server` names the caller's own MCP definition
+    /// instead. `scopes` overrides what discovery would request; empty asks for
+    /// the challenged scopes, else the resource's advertised ones.
     ///
     /// The answer carries the `login_id` to complete with, the `authorize_url`
     /// to open, and where the server sends the browser back: listen on
@@ -578,13 +584,14 @@ impl Client {
         self.unary("CompleteMcpLogin", req).await
     }
 
-    /// Delete one of the calling user's stored MCP grants. Two exclusive
+    /// Delete one of the calling user's stored MCP grants. Three exclusive
     /// forms: `config_path` + `server` resolves the configured direct-url
     /// entry and invalidates its endpoint (which also fences a first login
-    /// still in flight), or `resource` names the canonical resource URL
-    /// directly and touches no config at all — that is how a grant is removed
-    /// once its project file is gone. Passing both, or neither, is
-    /// `invalid_argument`.
+    /// still in flight); `server` alone (empty `config_path`) names the
+    /// caller's own MCP definition; or `resource` names the canonical resource
+    /// URL directly and touches no config at all — that is how a grant is
+    /// removed once its project file is gone. Combining forms, or giving none,
+    /// is `invalid_argument`.
     ///
     /// A grant the caller does not have is `not_found`. The local invalidation
     /// is what logout means: an upstream revocation that fails does not
@@ -594,6 +601,52 @@ impl Client {
         req: &pb::DeleteMcpCredentialRequest,
     ) -> Result<pb::DeleteMcpCredentialResponse, Error> {
         self.unary("DeleteMcpCredential", req).await
+    }
+
+    // -- MCP definitions ------------------------------------------------------
+
+    /// Create or update one of the caller's MCP server definitions (an upsert
+    /// by `name`; the daemon assigns `version` and bumps it on every edit).
+    /// Header and env values may hold `{secret:<name>.<field>}` references,
+    /// never a secret. Returns the stored row; its definition names the
+    /// resolved executor machine name. Needs a user credential: the unix
+    /// socket's local trust and every child credential are `permission_denied`.
+    pub async fn put_mcp_definition(
+        &self,
+        req: &pb::PutMcpDefinitionRequest,
+    ) -> Result<pb::PutMcpDefinitionResponse, Error> {
+        self.unary("PutMcpDefinition", req).await
+    }
+
+    /// The caller's own MCP server definitions plus the central entries of the
+    /// daemon host's mcp.json. Each row carries its definition, version,
+    /// updated_at and cached connection state; a central entry records whether
+    /// a definition of that name replaces it. Needs a user credential.
+    pub async fn list_mcp_definitions(
+        &self,
+        req: &pb::ListMcpDefinitionsRequest,
+    ) -> Result<pb::ListMcpDefinitionsResponse, Error> {
+        self.unary("ListMcpDefinitions", req).await
+    }
+
+    /// Tombstone one of the caller's MCP definitions. An unknown name is
+    /// `not_found`. Needs a user credential.
+    pub async fn delete_mcp_definition(
+        &self,
+        req: &pb::DeleteMcpDefinitionRequest,
+    ) -> Result<pb::DeleteMcpDefinitionResponse, Error> {
+        self.unary("DeleteMcpDefinition", req).await
+    }
+
+    /// Connect once to one of the caller's MCP definitions and answer the
+    /// outcome. A failed connection is an answer, not an RPC error: `ok` is
+    /// false and `error` says why without quoting a header or env value. Needs
+    /// a user credential.
+    pub async fn test_mcp_definition(
+        &self,
+        req: &pb::TestMcpDefinitionRequest,
+    ) -> Result<pb::TestMcpDefinitionResponse, Error> {
+        self.unary("TestMcpDefinition", req).await
     }
 
     /// The caller's own secret definitions. Each row names its fields and the

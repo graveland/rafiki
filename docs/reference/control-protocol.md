@@ -1130,6 +1130,10 @@ call at all — and is described under "Owner isolation between users" below.
 | `SetDefaultProviderKey` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Make `name` the default key for `provider`; an unknown key is `CodeNotFound` |
 | `DeleteProviderKey` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner; in_use_by lists only that owner's agents | Delete one of the caller's keys. Without `force` a key a live agent is using is not deleted and `in_use_by` lists those agents; with `force` it is deleted anyway. An unknown key is `CodeNotFound` |
 | `SetBackgroundSpend` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Turn background work (summaries, reviews and embeddings) spending the caller's keys on or off via `enabled` |
+| `PutMcpDefinition` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Create or update one of the CALLER's MCP server definitions (an upsert by `name`; the daemon assigns `version` and bumps it on every edit). `method` is `http` or `stdio`; `url`, `argv`, `executor` (machine name or id when writing), `headers` and `env` carry the rest, with `{secret:<name>.<field>}` references allowed in header and env values only. Invalid input is `CodeInvalidArgument` before the store is touched, and no error quotes a header or env value. A child credential is refused. See §"Per-user MCP definitions" |
+| `ListMcpDefinitions` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | The caller's live definitions plus the daemon host's central mcp.json entries. Each row carries its definition (the executor is the resolved machine name when reading), `version`, `updated_at` and cached connection state (`tool_count` unset until a connection succeeded, `tools_at`, `executor_connected` set only with an executor); a central entry carries `name`, `method` and `replaced` |
+| `DeleteMcpDefinition` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Tombstone one of the caller's definitions by `name`; an unknown name is `CodeNotFound`. A child credential is refused |
+| `TestMcpDefinition` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Connect once to one of the caller's definitions and answer the outcome. A failed connection is an ANSWER, not an RPC error: `ok` is false and `error` says why without quoting a header or env value; a success carries the sorted tool NAMES in `tools` and the attempt's `took` duration. An unknown name is `CodeNotFound` |
 | `CreateSandbox` | unary · childScoped | exempt — sandboxCaller resolves the owner from the credential; the Controller enforces | Create a named sandbox — a container, created by a launcher executor's declared `docker` proxy, that runs `rafiki executor serve --launch script` and enrolls as an ordinary executor (it hosts fundi and script children, never claude). `spec` is a `SandboxSpec` (`name` required; `image` defaults to the daemon's `RAFIKI_SANDBOX_IMAGE`, else `ghcr.io/graveland/rafiki-sandbox:latest` and must be a plausible image reference; a `host_path` mount must sit under the launcher's `--sandbox-mount-root`; a child caller's memory/cpu/pids are bounded by `RAFIKI_SANDBOX_CHILD_MAX_*` — an omitted or 0 value takes the cap, an over-cap value is REFUSED). The owner is resolved from the credential — a per-child credential creates under its owner's NON-admin identity. Blocks until the sandbox's executor joins the pool (a 60 s budget) and returns the row; every failure rolls back. `CodeInvalidArgument` when no `docker` launcher is in scope, the owner's cap (`RAFIKI_SANDBOX_MAX_PER_OWNER`, which counts spawn blocks too) is reached, or the spec fails validation |
 | `ListSandboxes` | unary · ownerScoped | exempt — ownerScoped: answers the caller's owner's rows | The CALLER'S OWNER's live sandboxes — never an admin's whole fleet. The list is keyed on the owner's user id, so a local (unix-socket) caller, whose identity is empty, sees only the sandboxes owned by that local identity. `state` is one of `creating`/`ready`/`lost`/`removing`; a `ready` row whose executor is gone is reported `lost` when its launcher is live and confirms the container is missing (and that downgrade is persisted) |
 | `RemoveSandbox` | unary · childScoped | exempt — sandboxCaller resolves the owner from the credential; the Controller enforces | Remove one of the owner's live sandboxes by `ref` (name, then row id). An operator credential (`callerChild` empty) may remove any of the owner's rows; a per-child credential may remove only a row it created or one a descendant created (`CodePermissionDenied` otherwise, `childstore.IsDescendant`; once the creating descendant is gone from the in-memory store, only an operator or the TTL can remove it). Removal stops and removes the CONTAINER first (a deleted executor row would make the sandbox's `unless-stopped` policy restart it in a loop), then evicts and deletes the executor row, then tombstones the sandbox row; named volumes are never removed, and a launcher that is offline leaves the row `removing` until it returns — unless the launcher's executor ROW is gone too, in which case the row is tombstoned and the container is left to the orphan arm (see §Sandboxes) |
@@ -1882,7 +1886,7 @@ store and is refused.
 | Policy | Meaning | Procedures |
 |---|---|---|
 | `userOnly` (the default) | Requires a real user credential; or no identity at all (the unix socket's local trust). One departure: `Notify` ALSO admits a `{notify}` token (`ProvenanceNotify`), by a branch ahead of this table; see "The gate distinguishes four credential shapes" | `Rename`, `Notify`, `SetSettings`, `ListExecutors`, `ListSkills`, `GetSkill`, `DeleteSkill`, `SetSkillEnabled`, `AddRepo`, `ListRepos`, `RefreshRepo`, `SetRepo`, `RemoveRepo`, `RecallBackfill`, `RecallStatus`, `RenderMemory`, `ConversationReview`, `ConversationFindings`, `DarajaLaunch`, `DarajaSend`, `DarajaWatch`, `BanProvider`, `UnbanProvider`, `SetRoute`, `DeleteRoute`, `PutModelAlias`, `DeleteModelAlias`, `Resume`, `CloseAllExited`, `SetLabels`, `Status`, `Search`, `ShutdownDaemon`, `ModelInfo` (no; see `anyCaller`), `ConversationStats`, `EnrollExecutor`, `CreateExecutor`, `LabelExecutor`, `DisableExecutor`, `EnableExecutor`, `DeleteExecutor`, `ExecutorSession`, `CreateUser`, `ListUsers`, `RemoveUser`, `UpdateUser`, `MintToken`, `ListTokens`, `RevokeToken`, `BeginProviderLogin`, `CompleteProviderLogin`, `DeleteProviderCredential`, `GetStreams`, `SendFrame`, `AddTasks`, `UpdateTasks`, `DropTask`, `ClaimTask`, `ReleaseTask`, `SetTaskBlockedBy`, `SetTaskName`, `SetTaskContent`, `TaskFrontier`, `ListLedgers` |
-| `namedUser` | Requires a real user credential with a durable user ID, even on UDS. Admin authority never widens the owner scope. | `ListPendingMemories`, `ApproveMemory`, `RejectMemory`, `PutProjectIdentity`, `ListMemoryTrash`, `RestoreMemory`, `PutSecretDefinition`, `DeleteSecretDefinition`, `ListSecretDefinitions`, `PutSecretValue`, `ImportSecretDefinitions`, `PutProviderKey`, `ListProviderKeys`, `SetDefaultProviderKey`, `DeleteProviderKey`, `SetBackgroundSpend`, `AnswerQuestion`, `AnswerGroup`, `WatchQuestions` |
+| `namedUser` | Requires a real user credential with a durable user ID, even on UDS. Admin authority never widens the owner scope. | `ListPendingMemories`, `ApproveMemory`, `RejectMemory`, `PutProjectIdentity`, `ListMemoryTrash`, `RestoreMemory`, `PutSecretDefinition`, `DeleteSecretDefinition`, `ListSecretDefinitions`, `PutSecretValue`, `ImportSecretDefinitions`, `PutProviderKey`, `ListProviderKeys`, `SetDefaultProviderKey`, `DeleteProviderKey`, `SetBackgroundSpend`, `PutMcpDefinition`, `ListMcpDefinitions`, `DeleteMcpDefinition`, `TestMcpDefinition`, `AnswerQuestion`, `AnswerGroup`, `WatchQuestions` |
 | `namedUserOrChildToken` | A real user credential, OR a per-child credential the daemon's own asking-capable check admits: registered, non-native, kind `fundi` or `claude`, no `rafiki/parent` label, non-empty owner, all from ONE snapshot of the caller's child row per call (`askingCapable`, `cmd/rafikid/questions.go`). The anonymous socket, the per-boot secrets and a `{notify}` token are refused. The handler refuses a named user on the two asker-only verbs (only an agent asks), and the same check gates the MCP face's six question tools, so the two faces admit the same children | `ListQuestions`, `GetQuestion`, `CreateQuestion`, `UpdateQuestion`, `WithdrawQuestion`, `ReplyQuestion` |
 | `anyCaller` | Read-only, non-scoped; child credentials included | `ListModels`, `ListPresets`, `GetPreset`, `GetRateLimitStatus`, `ListProviderBans`, `ListRoutes`, `ListModelAliases` (the caller's OWNER's rows), `ModelInfo`, `ModelRoutes` |
 | `childScoped` | A per-child credential may call these on its own subtree (acts) or within its owner (reads): the gate admits `ProvenanceChildToken` only, and the handler bounds it; ACTS through `ChildScope.Authorize`'s strict stored parent chain via `childstore.IsDescendant` (`connectapi.Server.SetChildScopeSource`, implemented in `cmd/rafikid/connect_childscope.go`), the caller itself refused (a child is not a descendant of its own id), unknown ids refused with the same answer; READS through `AuthorizeRead` (`canReadChild`, `cmd/rafikid/owner_read.go`: the caller's subtree OR another agent of the same non-empty owner, one identical refusal for a foreign owner, an unknown id and an ownerless lineage, and an ownerless caller keeps subtree-only reads). `Send` goes through `ChildScope.AuthorizeSend`: a caller whose stored kind is `fundi` or `claude` follows the agent-message rules (any readable agent but itself, no `ABORT`, no `where=child` step; "Agent messages" below), a registered `script` child uses `Authorize`, and any other sender is refused. `Spawn` forces `ParentChildID` to the caller's own id; the child-spawn admission, whose depth/children/budget checks read the parent's grant through it; and a credential that names no child cannot spawn at all, since an empty forced parent would be the top-level spawn shape. `ListChildren` answers the subtree, or with `scope=OWNER` the caller's owner's readable agents too (`OwnedChildren`, each row's `in_subtree` set); `StreamEvents` refuses the `All` subject and any non-descendant subject; `ListTasks` admits `ledger` or `scope_under` in the caller's own owner namespace. A per-child secret without a user owner is refused by authentication. Legacy `conversation_id` and `owner_child_id` stay bounded to self or descendants; an unfiltered child request is refused. The source never resolves nil (the operator path) for a child-shaped credential; the empty-ChildID and vanished-row shapes resolve an always-refusing scope; and the daemon wiring is pinned end to end by `TestConnectChildScopedOnTheConnectPlane` (`test/integration`). The three script-hub verbs (`Report`/`Receive`/`SetResult`) resolve the caller's position from the credential rather than authorizing a target, and `Report`/`SetResult` admit ANY child credential; script or LLM, the LLM kinds reaching them through the `agent_report`/`agent_result` tools: `Report` acts outward on the caller's own parent (a top-level child appends to its own event log), `Receive` and `SetResult` are strictly self-only; `Receive`'s `child_id` is an identity self-check, not a subtree call, and both verbs refuse any caller that resolves to no child scope (a user credential has no position in the tree for a self-position verb to act on). `SetBudget` from a per-child credential is NOT operator authority: after the subtree check it applies `agent_set_budget`'s rule (`Controller.SetChildBudget`; direct parentage, bounded by the caller's own remaining grant). `SetRouting` from a per-child credential is bounded to `prefer`/`sort`/`quant`/`exclude`: `Controller.SetChildRouting` refuses `only=` from child provenance (it bypasses provider bans) and never clears an operator's `only`/`exclude`/`nodata`/`zdr`. The conversation reads `ConversationSearch`/`ConversationExport`/`ConversationQuery` answer a per-child credential from its OWNER's whole conversation corpus when its lineage has an owner (`insights.ScopeOwner`; a child of an admin reads that admin's own conversations, never the daemon's), and from its own subtree (`insights.ScopeSubtree`, the MCP face's `conversation_*` boundary) when it has no owner; a conversation outside it answers not-found. `ListPymodules`/`GetPymodule`/`PutPymodule`/`DeletePymodule` read and write the owner's corpus, exactly as the MCP face's pymodule tools do. `PutPreset`/`DeletePreset` admit only a TOP-LEVEL child (no parent; the operator's own session); a parented or unknown child is refused `CodePermissionDenied` by `connectPresets.authoringChild`. `CreateSandbox`/`RemoveSandbox` admit a per-child credential on its OWN containers: creates are clamped and bounded by the launcher's declared mount roots, and a remove is bounded to a row the caller or a descendant created (`childstore.IsDescendant`); the Controller enforces both, since the gate admits by credential kind alone and a sandbox ref carries no subtree to check. `SyncPath`/`SyncRepo` bound a per-child credential to the executors it can REACH: its effective executor set, plus the sandboxes it or a descendant created, one it owns, or a subtree-scoped one owned by an ancestor. A SANDBOX executor is reachable only through a permitted sandbox row; never by selection; and each named endpoint is resolved across every lookup pass (sandbox name/id, exact machine label, exact id, trailing id fragment), deduped by executor id and REFUSED as AMBIGUOUS when more than one distinct executor matches, so a sandbox named like a machine label makes that label ambiguous rather than letting it capture a request. `overwrite` is allowed only when the destination row says `isolation=container`. `InstallExecutor`/`UninstallExecutor` bound a per-child credential to what it can already reach: an install goes only through a LAUNCHER in the caller's effective executor set (the gate admits by credential kind; `Controller.resolveInstallLauncher` intersects the launcher with `binder.Reachable` and fails closed on an unreadable reach), and an uninstall only removes a recipe whose installer is the caller or an ANCESTOR of it (`installedByLineage`); a sibling's or a descendant's install is refused with the same text as a foreign row. `Tag`/`Untag`/`ListTags` bound a per-child credential through the Controller's tag authority, not the gate: it sees the tags `tags.InScope` admits (lineage tags whose scope root is the caller, one of its ancestors, or one of its descendants; its tree's tree-scope tags; its owner's owner-scope tags), may fork from those, and may move or untag only a tag it or an ancestor created; while the tag store is owner-keyed, so a foreign tag id is not found rather than forbidden | `GetHistory`, `StreamEvents`, `Send`, `ListChildren`, `GetChild`, `Spawn`, `Kill`, `Close`, `SetBudget`, `SetRouting`, `ListTasks`, `Report`, `Receive`, `SetResult`, `ConversationSearch`, `ConversationExport`, `ConversationQuery`, `ListPymodules`, `GetPymodule`, `PutPymodule`, `DeletePymodule`, `PutPreset`, `DeletePreset`, `CreateSandbox`, `RemoveSandbox`, `SyncPath`, `SyncRepo`, `InstallExecutor`, `UninstallExecutor`, `Tag`, `Untag`, `ListTags` |
@@ -2247,7 +2251,7 @@ winner, so rename that row by hand and boot again. Pinned by
 
 #### Spawn's operator-only fields (15–29, 41–43)
 
-`SpawnRequest` fields 1-14 and 30-40 are the child-ALLOWED set
+`SpawnRequest` fields 1-14, 30-40 and 44 are the child-ALLOWED set
 (`childAllowedSpawnFields`, `pkg/connectapi/verbs.go`): a caller with child
 provenance may set them, and `Spawn` forces `parent_child_id` to the caller's
 own id. Fields 15–29 (`config_dir`, `append_system_prompt`, `thinking`,
@@ -2282,6 +2286,17 @@ default and central keys still apply), and a present empty message is an
 explicit empty selection. An agent cannot choose, change, list or read keys;
 the daemon also withholds `provider_keys` from preset reads and child summaries
 returned to a child credential.
+
+Field 44 (`mcp_servers`, `StringList`) is child-ALLOWED: a child can only
+narrow what it inherited. It is the child's MCP server set as patterns (`all`,
+a definition or central entry name, or a glob), TRI-STATE through the wrapper:
+absent means the field is not stated (the preset, profile and inheritance
+apply), present-and-empty means none, and a non-empty list is that set. Every
+pattern is validated on the wire (`mcpdefs.ValidPattern`) and refused with
+`CodeInvalidArgument` before anything is stored. `buildProtocolSpawnRequest`
+(`cmd/rafikid/connect_adapters.go`) maps it onto the protocol request's
+`MCPServers` / `NoMCP` fields: absent leaves both unset, present-and-empty sets
+`NoMCP`, and a list sets `MCPServers`.
 
 Field 30 (`skip_derived_index`) is child-ALLOWED despite sitting above that
 operator-only range: it skips embedding and summarising this child's
@@ -4945,7 +4960,8 @@ source names one; nothing decodes an unverified token to invent one.
 **`config_path` is an absolute path ON THE DAEMON HOST.** The daemon reads that
 exact file and that exact `mcpServers` entry; a relative path is refused
 (`CodeInvalidArgument`) because the daemon's working directory is not the
-caller's. A client on another machine cannot upload its project config through
+caller's. An empty `config_path` with a `server` names the CALLER's own MCP
+definition instead. A client on another machine cannot upload its project config through
 this RPC — that file must already exist where the daemon runs. The CLI resolves
 the path (`--mcp-config` > `./.mcp.json` > `$RAFIKI_MCP_CONFIG` >
 `<config-dir>/mcp.json`) and neither reads nor parses the file; it stats
@@ -4992,8 +5008,8 @@ operator's `[mcp_oauth]` policy decides, and it is checked by the engine.
 | absent grant on `DeleteMcpCredential` | `CodeNotFound` |
 | a discovery, registration, token-exchange or transport failure nobody classified | `CodeInternal` with one AUTHORED sentence naming the operation; the cause is logged and never forwarded (`mcpAuthoredFailure`) |
 
-**`DeleteMcpCredential` selectors** are exclusive, and the handler refuses both
-or neither with `CodeInvalidArgument`:
+**`DeleteMcpCredential` selectors** are exclusive, and the handler refuses more
+than one form or none with `CodeInvalidArgument`:
 
 - `config_path` + `server` resolves the same direct-`url` endpoint a login
   would and invalidates that ENDPOINT — which advances its fence, so a first
@@ -5002,6 +5018,9 @@ or neither with `CodeInvalidArgument`:
   a header added after the login, a file that moved) is still
   `CodeInvalidArgument`, but its message names the `--resource` form, which
   needs no config file at all.
+- `server` alone (empty `config_path`) names the caller's own MCP definition;
+  it invalidates that definition's endpoint the same way and needs no config
+  file. A `config_path` without a `server` is `CodeInvalidArgument`.
 - `resource` names the canonical resource and touches NO config: that is how a
   grant is removed after its project file is gone.
 
@@ -5030,6 +5049,52 @@ flow and is spent only by that user's children (see `docs/guide/agents.md`).
 Rafiki's own MCP agent-control surface is NOT an OAuth protected resource: it
 never serves `/.well-known/oauth-protected-resource` and never answers with a
 `WWW-Authenticate` challenge naming one.
+
+### Per-user MCP definitions (`PutMcpDefinition`, `ListMcpDefinitions`, `DeleteMcpDefinition`, `TestMcpDefinition`)
+
+These four verbs manage one user's own MCP server definitions, stored by the
+daemon in `conversations.mcp_definition`. All four are `namedUser` at the
+policy gate and owner-exempt below it: the owner is the caller's own durable
+user id, resolved from the connection, and no request field names an owner.
+The unix socket's local trust and every child credential are refused — an
+agent that could write a definition could run argv with its owner's secrets.
+The handler repeats the identity check (`mcpDefinitionOwner`,
+`pkg/connectapi/mcpdefinitions.go`), and an unwired backend answers
+`CodeUnavailable`.
+
+**Messages** (field numbers are part of the contract):
+
+| message | fields |
+|---|---|
+| `McpDefinition` | `name = 1`, `method = 2`, `url = 3`, `repeated argv = 4`, `executor = 5`, `map headers = 6`, `map env = 7` |
+| `McpDefinitionRow` | `definition = 1`, `version = 2`, `updated_at = 3`, `optional tool_count = 4`, `tools_at = 5`, `optional executor_connected = 6` |
+| `McpCentralEntry` | `name = 1`, `method = 2`, `replaced = 3` |
+| `PutMcpDefinitionRequest` / `Response` | `definition = 1` / `row = 1` |
+| `ListMcpDefinitionsRequest` / `Response` | (empty) / `repeated rows = 1`, `repeated central = 2` |
+| `DeleteMcpDefinitionRequest` / `Response` | `name = 1` / (empty) |
+| `TestMcpDefinitionRequest` / `Response` | `name = 1` / `ok = 1`, `error = 2`, `repeated tools = 3`, `took = 4` |
+
+`method` is `http` or `stdio`. `executor` is a machine name or id when
+writing, and the resolved machine name when reading. Header and env values may
+hold `{secret:<name>.<field>}` references, never a secret; a `Definition` is
+validated before the store is touched (`mcpdefs.Definition.Validate`), and an
+invalid definition is `CodeInvalidArgument`. **No error quotes a header or env
+value**: the validation messages name the header or env at most, never its
+value.
+
+`McpDefinitionRow`'s optional fields carry presence: `tool_count` is unset
+until a connection has succeeded with the current configuration, `tools_at` is
+that connection's time, and `executor_connected` is set only for a definition
+with an executor. A central entry is an entry of the daemon host's `mcp.json`,
+reported by name and method only, with `replaced` saying whether the caller's
+own definition of that normalised name replaces it.
+
+`TestMcpDefinition` treats a failed connection as an ANSWER, not an RPC error:
+`ok` is false, `error` explains why without quoting a header or env value, and
+`tools` is empty. A success carries the sorted tool NAMES and the attempt's
+`took` duration. A missing definition is `CodeNotFound`; an uncoded manager
+failure is redacted to `CodeInternal`.
+
 
 ### The Login service (`rafiki.v1.Login`: `BeginLogin`, `CompleteLogin`)
 

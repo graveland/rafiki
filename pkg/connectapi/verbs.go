@@ -16,6 +16,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/imagefit"
 	"go.graveland.dev/rafiki/pkg/inbox"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -377,14 +378,14 @@ func (s *Server) GetChild(
 }
 
 // childAllowedSpawnFields is the set of SpawnRequest field numbers a caller
-// with child provenance may set (fields 1-14, 30-38: the child-reachable
-// shape of SpawnRequest that predates the Wave 1 OPERATOR-ONLY range). Any
-// other set field — including one added in the future — is refused to a child
-// credential by default: firstOperatorOnlySet fails CLOSED on everything not
-// in this set, rather than open on a literal operator-only list that a new
-// field could silently miss. See control.proto's comment on SpawnRequest and
-// TestSpawnRequestFieldsAreClassified, which fails the build the day a new
-// SpawnRequest field lands unclassified.
+// with child provenance may set (fields 1-14, 30-40 and 44: the
+// child-reachable shape of SpawnRequest that predates the Wave 1 OPERATOR-ONLY
+// range). Any other set field — including one added in the future — is refused
+// to a child credential by default: firstOperatorOnlySet fails CLOSED on
+// everything not in this set, rather than open on a literal operator-only list
+// that a new field could silently miss. See control.proto's comment on
+// SpawnRequest and TestSpawnRequestFieldsAreClassified, which fails the build
+// the day a new SpawnRequest field lands unclassified.
 var childAllowedSpawnFields = map[protoreflect.FieldNumber]bool{
 	1: true, 2: true, 3: true, 4: true, 5: true, 6: true, 7: true,
 	8: true, 9: true, 10: true, 11: true, 12: true, 13: true, 14: true,
@@ -422,6 +423,9 @@ var childAllowedSpawnFields = map[protoreflect.FieldNumber]bool{
 	// write for its worker. The wire classification does not grant memory
 	// access: spawn must validate memory pins against the worker's own access.
 	40: true,
+	// 44 (mcp_servers) is child-allowed: a child can only narrow what it
+	// inherited. The daemon's use-time ancestor chain bounds it.
+	44: true,
 }
 
 // firstOperatorOnlySet returns the wire name of the lowest-numbered field req
@@ -512,6 +516,11 @@ func (s *Server) Spawn(
 			return nil, connect.NewError(connect.CodeInvalidArgument, err)
 		}
 	}
+	for _, pattern := range req.Msg.GetMcpServers().GetItems() {
+		if err := mcpdefs.ValidPattern(pattern); err != nil {
+			return nil, connect.NewError(connect.CodeInvalidArgument, err)
+		}
+	}
 	sp := connectapiSpawnParams(req.Msg)
 	if err := presets.ValidatePinSpecs(sp.Pins); err != nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument, err)
@@ -599,6 +608,7 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		Executors:          m.GetExecutors(),
 		ProviderKeys:       providerKeysFromProto(m.GetProviderKeys()),
 		Secrets:            stringListPtr(m.GetSecrets()),
+		MCPServers:         stringListPtr(m.GetMcpServers()),
 		Pins:               presets.PinsFromProto(m.GetPins()),
 		SkipDerivedIndex:   m.GetSkipDerivedIndex(),
 		Notify:             m.GetNotify(),

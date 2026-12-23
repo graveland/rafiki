@@ -1077,6 +1077,7 @@ class SpawnRequest:
     carry_schedules_from: str = ""
     adopt_children_from: str = ""
     provider_keys: Optional[ProviderKeys] = None
+    mcp_servers: Optional[StringList] = None
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1163,6 +1164,8 @@ class SpawnRequest:
             out["adoptChildrenFrom"] = self.adopt_children_from
         if self.provider_keys is not None:
             out["providerKeys"] = self.provider_keys.to_dict()
+        if self.mcp_servers is not None:
+            out["mcpServers"] = self.mcp_servers.to_dict()
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1293,6 +1296,9 @@ class SpawnRequest:
         _v = _d.get("providerKeys")
         if _v is not None:
             obj.provider_keys = ProviderKeys.from_dict(_v)
+        _v = _d.get("mcpServers")
+        if _v is not None:
+            obj.mcp_servers = StringList.from_dict(_v)
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)
@@ -10279,6 +10285,285 @@ class DeleteMcpCredentialResponse:
     @classmethod
     def from_dict(cls, _d: dict) -> "DeleteMcpCredentialResponse":
         obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class McpDefinition:
+    name: str = ""
+    method: str = ""
+    url: str = ""
+    argv: list[str] = dataclasses.field(default_factory=list)
+    executor: str = ""
+    headers: dict[str, str] = dataclasses.field(default_factory=dict)
+    env: dict[str, str] = dataclasses.field(default_factory=dict)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.method != "":
+            out["method"] = self.method
+        if self.url != "":
+            out["url"] = self.url
+        if self.argv:
+            out["argv"] = [x for x in self.argv]
+        if self.executor != "":
+            out["executor"] = self.executor
+        if self.headers:
+            out["headers"] = dict((k, v) for k, v in self.headers.items())
+        if self.env:
+            out["env"] = dict((k, v) for k, v in self.env.items())
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "McpDefinition":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("method")
+        if _v is not None:
+            obj.method = _v
+        _v = _d.get("url")
+        if _v is not None:
+            obj.url = _v
+        _v = _d.get("argv")
+        if _v is not None:
+            obj.argv = [x for x in _v]
+        _v = _d.get("executor")
+        if _v is not None:
+            obj.executor = _v
+        _v = _d.get("headers")
+        if _v is not None:
+            obj.headers = {k: v for k, v in _v.items()}
+        _v = _d.get("env")
+        if _v is not None:
+            obj.env = {k: v for k, v in _v.items()}
+        return obj
+
+@dataclasses.dataclass
+class McpDefinitionRow:
+    definition: Optional[McpDefinition] = None
+    version: int = 0
+    updated_at: Optional[datetime.datetime] = None
+    tool_count: Optional[int] = None
+    tools_at: Optional[datetime.datetime] = None
+    executor_connected: Optional[bool] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.definition is not None:
+            out["definition"] = self.definition.to_dict()
+        if self.version != 0:
+            out["version"] = str(self.version)
+        if self.updated_at is not None:
+            out["updatedAt"] = _ts_out(self.updated_at)
+        if self.tool_count is not None:
+            out["toolCount"] = self.tool_count
+        if self.tools_at is not None:
+            out["toolsAt"] = _ts_out(self.tools_at)
+        if self.executor_connected is not None:
+            out["executorConnected"] = self.executor_connected
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "McpDefinitionRow":
+        obj = cls()
+        _v = _d.get("definition")
+        if _v is not None:
+            obj.definition = McpDefinition.from_dict(_v)
+        _v = _d.get("version")
+        if _v is not None:
+            obj.version = _int_in(_v)
+        _v = _d.get("updatedAt")
+        if _v is not None:
+            obj.updated_at = _ts_in(_v, "updatedAt")
+        _v = _d.get("toolCount")
+        if _v is not None:
+            obj.tool_count = _int_in(_v)
+        _v = _d.get("toolsAt")
+        if _v is not None:
+            obj.tools_at = _ts_in(_v, "toolsAt")
+        _v = _d.get("executorConnected")
+        if _v is not None:
+            obj.executor_connected = _v
+        return obj
+
+@dataclasses.dataclass
+class McpCentralEntry:
+    name: str = ""
+    method: str = ""
+    replaced: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.method != "":
+            out["method"] = self.method
+        if self.replaced != False:
+            out["replaced"] = self.replaced
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "McpCentralEntry":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("method")
+        if _v is not None:
+            obj.method = _v
+        _v = _d.get("replaced")
+        if _v is not None:
+            obj.replaced = _v
+        return obj
+
+@dataclasses.dataclass
+class PutMcpDefinitionRequest:
+    definition: Optional[McpDefinition] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.definition is not None:
+            out["definition"] = self.definition.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutMcpDefinitionRequest":
+        obj = cls()
+        _v = _d.get("definition")
+        if _v is not None:
+            obj.definition = McpDefinition.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class PutMcpDefinitionResponse:
+    row: Optional[McpDefinitionRow] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.row is not None:
+            out["row"] = self.row.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutMcpDefinitionResponse":
+        obj = cls()
+        _v = _d.get("row")
+        if _v is not None:
+            obj.row = McpDefinitionRow.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class ListMcpDefinitionsRequest:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListMcpDefinitionsRequest":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ListMcpDefinitionsResponse:
+    rows: list[McpDefinitionRow] = dataclasses.field(default_factory=list)
+    central: list[McpCentralEntry] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.rows:
+            out["rows"] = [x.to_dict() for x in self.rows]
+        if self.central:
+            out["central"] = [x.to_dict() for x in self.central]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListMcpDefinitionsResponse":
+        obj = cls()
+        _v = _d.get("rows")
+        if _v is not None:
+            obj.rows = [McpDefinitionRow.from_dict(x) for x in _v]
+        _v = _d.get("central")
+        if _v is not None:
+            obj.central = [McpCentralEntry.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class DeleteMcpDefinitionRequest:
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeleteMcpDefinitionRequest":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        return obj
+
+@dataclasses.dataclass
+class DeleteMcpDefinitionResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeleteMcpDefinitionResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class TestMcpDefinitionRequest:
+    name: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TestMcpDefinitionRequest":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        return obj
+
+@dataclasses.dataclass
+class TestMcpDefinitionResponse:
+    ok: bool = False
+    error: str = ""
+    tools: list[str] = dataclasses.field(default_factory=list)
+    took: Optional[datetime.timedelta] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ok != False:
+            out["ok"] = self.ok
+        if self.error != "":
+            out["error"] = self.error
+        if self.tools:
+            out["tools"] = [x for x in self.tools]
+        if self.took is not None:
+            out["took"] = _dur_out(self.took)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TestMcpDefinitionResponse":
+        obj = cls()
+        _v = _d.get("ok")
+        if _v is not None:
+            obj.ok = _v
+        _v = _d.get("error")
+        if _v is not None:
+            obj.error = _v
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = [x for x in _v]
+        _v = _d.get("took")
+        if _v is not None:
+            obj.took = _dur_in(_v, "took")
         return obj
 
 @dataclasses.dataclass
