@@ -2035,3 +2035,42 @@ func TestVaultRelaunchMarksAndClearsEveryRelaunch(t *testing.T) {
 	ck.False(f.c.vaultRelaunchActive(id2), "failed rollback clears the relaunch marker")
 	ck.False(f.c.vaultResolveAllowed(id2), "after a failed rollback an exited child is refused")
 }
+
+// A token minted during a failed relaunch that reopened nothing is still ended:
+// rollbackOnFailure queues the end-of-use evaluation, so the next pass revokes
+// the token and ends its leases.
+func TestVaultFailedRelaunchQueuesEndForTokenMintedWhileBooting(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusExited, nil) // no token row, nothing to reopen
+	snap, ok := f.c.st.Get(id)
+	ck.True(ok, "read child")
+	if !f.c.spawnClaims.tryClaimStopped(id) {
+		t.Fatal("could not take the stopped claim")
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			f.c.spawnClaims.release(id)
+		}
+	}
+	defer release()
+
+	tok, err := f.c.reopenVaultForRelaunch(t.Context(), snap)
+	ck.NoError(err, "reopen")
+	ck.Require().NotNil(tok, "handle")
+	_, err = f.rt.childToken(t.Context(), secrets.ChildIdentity{Owner: f.owner, ChildID: id})
+	ck.NoError(err, "a resolve during the boot window stores a token")
+	leaseRow := f.putLease(t, id, "lease-boot", f.now.Add(time.Hour))
+
+	launchErr := errors.New("launch failed")
+	tok.rollbackOnFailure(&launchErr)
+	ck.True(f.life.hasPendingEnd(id), "an unarmed rollback queues the end-of-use evaluation")
+	release()
+
+	f.life.retryPendingEnds(t.Context())
+	ck.True(f.revoked(t, id), "the token minted while booting is revoked by the pending pass")
+	ck.True(f.resolutionEnded(t, leaseRow), "the boot lease is ended by the pending pass")
+	ck.False(f.life.hasPendingEnd(id), "the finished end leaves the pending set")
+}

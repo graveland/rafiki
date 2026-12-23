@@ -1585,10 +1585,16 @@ func (r *vaultRelaunchToken) rollbackOnFailure(launchErr *error) {
 	}
 	if armed {
 		r.ctrl.restoreVaultRevocationAfterFailedRelaunch(r.childID)
+		return
 	}
 	if memo {
 		r.ctrl.markVaultUseEnded(r.childID)
 	}
+	// Nothing was reopened, so there is no row tombstone to put back, but a
+	// resolve during the boot window may have minted and stored a token. Queue
+	// the end-of-use evaluation so the next pass revokes it (a child with a
+	// running job is left alone by maybeEndVault).
+	r.ctrl.keepVaultEndPending(r.childID, nil)
 }
 
 // restoreVaultRevocationAfterFailedRelaunch puts the tombstone back after a
