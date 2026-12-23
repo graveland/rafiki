@@ -69,6 +69,8 @@ own**.
 | `url` with unrelated headers (`X-Api-Key`, `X-Mcp-Tenant`, …) | yes — those coexist with OAuth |
 | stdio (`command`) | never |
 | `via_executor` (command **or** proxy) | never |
+| user definition, direct `http`, no `Authorization` header | yes |
+| user definition with an executor | never: the executor relays to the target |
 
 Presence, not a non-empty value, is the switch: an explicit empty
 `Authorization` is still the operator's decision about that entry, and OAuth
@@ -81,6 +83,25 @@ built by the executor plane, on the machine that holds the argv and the
 environment. An owner-bound credential resolved on the daemon has no meaning
 there, and the executor path never reaches the factory — both the `command` and
 the `proxy` shape.
+
+## User definitions and Claude children
+
+A user's MCP definition (see [MCP servers](../guide/mcp.md)) is the same two
+shapes: a direct `http` URL, or a server reached through an executor. A direct
+http definition with no `Authorization` header of its own goes through the
+factory exactly like a central direct-`url` entry, so a stored grant is spent
+passively for it; an `Authorization` header written with a `{secret:...}`
+reference disables stored OAuth by the same presence rule. `rafiki mcp login
+<name>` accepts a definition name as well as a config-file entry, and logout
+forgets the grant the same way. A definition reached through an executor never
+consults the factory: its static headers (and `{secret:...}` references,
+resolved by the daemon) travel over the relay to the target.
+
+A claude child reaches your definitions and central entries through the
+daemon's `/mcp/s/<name>` gateway: the daemon is the client of each server, so a
+stored OAuth grant works for claude children too, and no token reaches the
+child's config or environment. A project's own `.mcp.json`, which Claude Code
+reads itself on the machine it runs on, remains outside rafiki.
 
 ## Precedence
 

@@ -67,9 +67,10 @@ that instead of starting its own, so an agent keeps working after you detach.
 `read`/`write`/`edit`/`Glob`/`Grep`/`ls`/`bash`/`lsp_*` simply aren't
 registered, never silently running against the daemon's own filesystem. What
 remains is the daemon tier: web fetch/search, the task ledger, skills, and the
-agent-control verbs. MCP servers are the exception that either tier can serve —
-they run on the daemon by default, and on an executor when `mcp.json` says so
-(see "MCP servers on an executor").
+agent-control verbs. MCP servers are the exception that either tier can serve: a central
+`mcp.json` entry runs on the daemon by default and on an executor when it says
+`via_executor`; a user definition with no executor connects from the daemon,
+and one naming an executor runs there (see "MCP servers on an executor").
 
 ```bash
 go build -o bin/rafiki ./cmd/rafiki
@@ -83,7 +84,9 @@ default cwd); `--concurrency` (default 6); `--proxy name=base_url`
 (repeatable — forward an HTTP endpoint only this machine can reach; an LLM
 endpoint for "The executor relay" below, or an MCP one, see "MCP servers on an
 executor"); `--mcp-command name=argv…` (repeatable — host an MCP server process
-by NAME, its argv never leaving this machine); `--launch kind` (repeatable — opt this machine into
+by NAME, its argv never leaving this machine); `--mcp-declared-only` (refuse
+user MCP definitions sent by the daemon, leaving only `--mcp-command` and
+`--proxy`); `--launch kind` (repeatable — opt this machine into
 hosting a launched child kind, e.g. `claude`); `--lsp-config` / `--no-lsp`
 (language servers auto-detect from `PATH` by default; a configured-but-absent
 server just drops its `lsp_*` tools rather than advertising broken ones).
@@ -479,22 +482,25 @@ so a keyed provider's credential transits whatever machine relays it — treat
 `via_executor` like any other tool call an executor already runs on your
 behalf.
 
-**Which executors may relay.** For a provider and for an MCP server alike, an
-agent uses only its owner's own executors and unowned ones, its owner's first and
-then by lowest id. An executor owned by another user is never used, even when it
-is the only match. An agent with no owner can use unowned executors only, so an
-older agent whose row records no owner cannot reach an MCP server on an owned
-executor. A sandbox never relays, because the agent that creates one chooses what
-it advertises.
+**Which executors may relay.** For a provider and for a central MCP entry
+alike, an agent uses only its owner's own executors and unowned ones, its
+owner's first and then by lowest id. A user's MCP definition is stricter: it
+runs only on an executor owned by that same user, never an unowned one. An
+executor owned by another user is never used, even when it is the only match.
+An agent with no owner can use unowned executors only, so an older agent whose
+row records no owner cannot reach an MCP server on an owned executor. A
+sandbox never relays, because the agent that creates one chooses what it
+advertises.
 
 To serve one local model or MCP server to every user, enroll that executor
 unowned: run `rafiki executor enroll` or `rafiki executor create` over the
 daemon's local socket with a profile that has no token. Its `owner` label still
 shows your OS username, but the executor belongs to no user and **every** user's
-agents may relay through it.
+agents may relay through it for central entries and providers; a user MCP
+definition still needs an executor that user owns.
 
 When nothing usable is found and a matching executor belongs to another user, the
-daemon log says so. The spawn error does not name it.
+daemon log says so. The warning the agent carries does not name it.
 
 ### MCP servers on an executor
 
@@ -503,8 +509,14 @@ other, and for the same reason: a stdio MCP server that reads
 `~/.config/hesabu/config.yaml` exists only on the operator's laptop, and the
 cluster's daemon has no route to it.
 
-The executor declares what it will host by NAME, and never accepts an argv from
-the daemon:
+There are two ways a server reaches an executor.
+
+**User definitions (the normal case).** A user writes a definition with
+`rafiki mcp add` naming their own executor and either a command (`argv`) or a
+complete URL; the daemon sends the argv or URL to that executor when the agent
+connects. An executor accepts that by default. `rafiki executor serve
+--mcp-declared-only` turns it off, leaving only the names its command line
+declares:
 
 ```bash
 rafiki executor serve --connect ... --root ... \
@@ -512,12 +524,16 @@ rafiki executor serve --connect ... --root ... \
 ```
 
 The value is whitespace-separated argv, with a backslash escaping a space, a
-backslash or a quote. **No shell is involved** — a glob or `$(…)` in an argument
+backslash or a quote. **No shell is involved**: a glob or `$(…)` in an argument
 is literal text, which is what makes a declaration an allowlist rather than a
-promise. The hosted process runs under the EXECUTOR's environment and working
-directory, so its credentials never travel to the daemon.
+promise. A definition's argv is executed the same way (never through a shell),
+under the executor's `--root` with the executor's environment minus rafiki-owned
+names (`RAFIKI_*`, `FUNDI_*`, `PI_CONTROLLER_*`, the provider keys and the
+database credentials), plus the definition's own `env`.
 
-The cluster's `mcp.json` then names the server and the machine:
+**Central `via_executor` entries.** The cluster's `mcp.json` can still name a
+server by a name the executor's operator declared, and the argv stays on the
+executor:
 
 ```json
 {
@@ -530,37 +546,57 @@ The cluster's `mcp.json` then names the server and the machine:
 
 `command` names a `--mcp-command` on the executor (stdio); `proxy` names a
 `--proxy` on it (an HTTP MCP endpoint) — exactly one of the two, and neither
-`command`/`args`/`env`/`url` at the entry's own level, because the argv and the
-environment live on the executor. A malformed entry is refused at LOAD time, by
-name.
+`command`/`args`/`env`/`url` at the entry's own level. A malformed entry is
+refused at LOAD time, by name; a malformed global file or one bad entry in it
+is a warning, not a refused spawn.
 
-**Resolution happens once, at spawn.** Every `via_executor` server is resolved
-while the child's runtime is built, against the executors that are live then; a
-child's MCP server cannot hop machines mid-life, and every failure is a SPAWN
-error naming the real problem rather than a silently toolless child:
+**Resolution and failures.** A central `via_executor` entry resolves its
+executor when the server dials, against the executors live then; a user
+definition names its executor at write time and is checked at dial time (live,
+owned by the child's owner, not a sandbox, advertising `mcp_definitions`). A
+child's MCP server cannot hop machines mid-life. An unreachable server never
+blocks a spawn:
 
 | Situation | What you get |
 |---|---|
-| Selector matches no live executor | spawn refused, naming the selector |
-| Executor live, name not declared | spawn refused, telling you to start it with `--mcp-command name=…` |
+| Selector matches no live executor | server left out with a spawn warning; tools appear after a rebuild once an executor matches |
+| Executor live, name not declared | same warning, telling you to start it with `--mcp-command name=…` |
 | Executor live, name declared, more than one matches | the owner's own executor wins over an unowned one, then the lowest executor ID, deterministically |
-| The only match belongs to another user | spawn refused as if no executor were live |
+| The only match belongs to another user | never used; the server is treated as having no executor |
+| A user definition's executor is offline, not owned by its owner, a sandbox, or does not accept definitions | the definition is unavailable; a call names the reason, and the spawn still starts |
 | The server dies mid-session | the CALL fails with its exit status and stderr tail, and is **not** retried; the next call redials |
 | The daemon disconnects, or the child is killed | the executor kills the process group (SIGTERM, then SIGKILL) |
 | The hosted process forks a helper and exits | the leftover group is swept too; nothing outlives the stream |
 
+A user definition runs only on an executor owned by the same user (never an
+unowned one); a central entry or provider relay may use the owner's own
+executors or an unowned one. An executor owned by another user is never used,
+and never a sandbox. To serve one central MCP server to every user, enroll that
+executor unowned.
+
 The hosted process runs in the executor's `--root` directory under the
-executor's own environment — never the daemon's — so a credentialed server reads
-its config on the machine that already holds it.
+executor's own environment — never the daemon's, plus a definition's own `env`
+when it has one.
 
 A crash-looping server (3 failures inside 60 s) is refused for a minute with its
-last stderr, so ten children retrying at once cannot spin a shared laptop. Kills
-the executor performed itself are not failures: ending a stream is how a child
-shuts down normally, and three of those in a minute must not quarantine a
-healthy server.
+last stderr, so ten children retrying at once cannot spin a shared laptop.
+Kills the executor performed itself are not failures: ending a stream is how a
+child shuts down normally, and three of those in a minute must not quarantine a
+healthy server. A user definition's crash-loop and concurrent-stream budget is
+counted per definition (64 streams), not per server name, so one bad definition
+cannot block another definition or another user of the same server. A declared
+name keeps 8 streams.
 
-`via_executor` requires the executor plane; a daemon without one (and
-`rafikid agent`) refuses to start a child whose `mcp.json` names such a server.
+An executor that does not advertise `mcp_definitions` (one started with
+`--mcp-declared-only`, or an older binary) is sent no definition: the daemon
+refuses with `executor <name> does not accept MCP definitions: upgrade it, or
+remove --mcp-declared-only`. Claude children can still use the daemon's
+`/mcp/s/<name>` gateway on such an executor, because the daemon, not the
+executor, connects to the server.
+
+`via_executor` requires the executor plane: a daemon without one (and
+`rafikid agent`) leaves the server out with that reason, never a silent direct
+dial.
 
 ### Container executors
 

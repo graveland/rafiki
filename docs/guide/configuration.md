@@ -127,9 +127,14 @@ serve` / `rafiki executor service install`.
 
 ## MCP servers
 
-`mcp.json` (the standard `.mcp.json` shape, read from `$RAFIKI_MCP_CONFIG`, then
-`<cwd>/.mcp.json`, then `<config dir>/mcp.json`) names the MCP servers a fundi
-child connects to. A server is either local to the daemon:
+MCP servers come from two layers: your **definitions** (stored by the daemon
+per user, written with `rafiki mcp add`, see [MCP servers](mcp.md)) and the
+daemon host's central `mcp.json` (the standard `.mcp.json` shape, read from
+`$RAFIKI_MCP_CONFIG`, then `<cwd>/.mcp.json`, then `<config dir>/mcp.json`),
+shared by every user. A definition replaces a central entry whose normalized
+name matches.
+
+A central entry is either local to the daemon:
 
 ```json
 { "mcpServers": { "local": { "command": "hesabu", "args": ["mcp"], "env": {"TOKEN": "..."} } } }
@@ -147,27 +152,42 @@ child connects to. A server is either local to the daemon:
 }
 ```
 
-A `via_executor` entry is validated when the file is LOADED, and refused by
-server name when it:
+A `via_executor` entry is validated when the file is LOADED; a malformed entry
+is skipped by name with a warning, and a malformed global file is likewise a
+warning, not a refused spawn:
 
-- also carries its own top-level `command`/`args`/`env`/`url` — the argv and the
-  environment live on the executor, which is the machine holding the
-  credentials;
-- sets both `command` and `proxy`, or neither;
-- has an empty `selector`.
+- it cannot also carry its own top-level `command`/`args`/`env`/`url`: the
+  argv and the environment live on the executor, which is the machine holding
+  the credentials;
+- it sets exactly one of `command` and `proxy`;
+- it has a non-empty `selector`.
 
-Each server is then resolved against the live executors ONCE, at spawn: a
-selector that matches nothing, or a machine that does not declare the name, is a
-spawn error rather than a child that quietly has no tools. A WELL-FORMED
-`via_executor` server a child's `--mcp-servers` allowlist excludes is skipped and
-never refuses its spawn — the load-time refusals above are a property of the
-file, not of this child, so a malformed entry refuses every child that reads it
-whatever their allowlist says.
+Each server is resolved when it dials, against the live executors at that
+moment. A selector that matches nothing, or a machine that does not declare the
+name, leaves the server out with a spawn warning; its tools appear after a
+rebuild (compaction, `/clear`, resume) once it is reachable. A malformed
+`via_executor` entry in an admin's explicit `mcp_config` file is still refused
+when that file is loaded.
+
+`mcp_config` and `<cwd>/.mcp.json` name files on the daemon host, which could
+declare a stdio server running as the daemon's user. For a non-admin user
+`mcp_config` (the field or `--mcp-config` in `extra_args`, in either spelling)
+is refused with a pointer to `rafiki mcp add`, and the `<cwd>/.mcp.json` lookup
+is skipped. Admins and local socket callers keep both; the global file applies
+to all.
+
+Which servers an agent gets is the child's MCP server set: `--mcp-servers` on
+`rafiki create` or a preset, or the profile's `mcp_servers` key, as names or
+globs (`all`, `none`, a comma-separated list), default all. Children inherit
+their ancestors' sets and can only narrow. See [MCP servers](mcp.md).
 
 ## MCP OAuth
 
 A remote MCP server that authenticates with OAuth 2.1 is logged into explicitly
-(`rafiki mcp login <server>`), and the daemon holds the resulting credential.
+(`rafiki mcp login <server>`, naming a central entry or one of your own
+definitions), and the daemon holds the resulting credential. A user's direct
+http definition uses the same destination policy and the same login; a
+definition reached through an executor does not (the executor connects).
 Nothing about it lives in `.mcp.json`: there is no `"oauth": true` switch, and
 no token is ever written into a project file. How the credential is bound,
 refreshed and revoked is [the MCP OAuth reference](../reference/mcp-oauth.md)'s
@@ -228,8 +248,9 @@ entry (a wildcard, a URL where a host belongs, a broken CIDR) fails daemon
 startup rather than becoming a permission that matches nothing.
 
 This is daemon configuration and only daemon configuration: a project
-`.mcp.json`, a flag passed to `rafiki mcp login` by an ordinary user, or an
-origin named by a server's own metadata cannot widen it. All three are data,
+`.mcp.json`, a user's MCP definition, a flag passed to `rafiki mcp login` by an
+ordinary user, or an origin named by a server's own metadata cannot widen it.
+Every direct http definition the daemon connects to is held to it. All of them are data,
 and the policy comes from `rafikid.toml` on the daemon host. A URL derived from
 remote metadata — an authorization endpoint, a token endpoint, a revocation
 endpoint — is checked against the same policy, DNS included, before it is used

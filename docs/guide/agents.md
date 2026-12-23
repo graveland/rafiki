@@ -427,11 +427,21 @@ built-ins on every daemon; the resolved mode is on the child
 
 ## MCP servers and OAuth
 
-A child's MCP servers come from an `.mcp.json` file (`--mcp-config`, else
-`./.mcp.json`, else `$RAFIKI_MCP_CONFIG`, else the config directory's
-`mcp.json`), and an entry is either a local process (`command`) or a direct
-`url`. A direct-URL server that requires OAuth is logged in **explicitly**, by
-the user, with `rafiki mcp login`:
+A child's MCP servers come from your per-user **definitions** (`rafiki mcp add`,
+see [MCP servers](mcp.md)) and the daemon host's central `.mcp.json`
+(`--mcp-config`, else `./.mcp.json`, else `$RAFIKI_MCP_CONFIG`, else the config
+directory's `mcp.json`); a definition replaces a central entry with the same
+normalized name. An entry is a local process (`command`), a direct `url`, or a
+`via_executor` declaration. An agent gets all servers by default and is
+narrowed by `--mcp-servers`, then a preset, then the profile; a child inherits
+its ancestors' sets and can only narrow. A literal name matching no server is
+refused at spawn; an unreachable server is not. `mcp_config` and
+`<cwd>/.mcp.json` are daemon-host files and are refused or skipped for a
+non-admin user.
+
+A direct-URL server that requires OAuth is logged in **explicitly**, by the
+user, with `rafiki mcp login` (a central entry name or one of your definition
+names):
 
 ```
 rafiki mcp login linear
@@ -474,6 +484,9 @@ What a login is **not**:
 - **Not usable across users.** A grant belongs to the user who made it. An
   admin gets only their own grants, and a child credential cannot start,
   finish or delete one.
+- **Not usable through an executor.** A definition with an executor sends its
+  configured headers over the relay; OAuth is for direct-URL connections the
+  daemon makes itself.
 
 The config path is the **daemon's**: the daemon reads the absolute path the CLI
 resolves, so with a remote profile that file must exist on the daemon host.
@@ -502,9 +515,12 @@ OAuth's reach is bounded by the daemon operator's `[mcp_oauth]` section in
 only unless the operator says otherwise. A project entry, a login flag or a
 discovery response cannot widen it.
 
-Two boundaries worth stating plainly: **Claude children do not get stored MCP
-OAuth credentials** — nothing is injected into a claude child's argv,
-environment or staged MCP config, so a claude child's direct-URL servers behave
-exactly as they did before (its own MCP client does whatever the entry says) —
-and **an executor never performs an OAuth login**, so a `via_executor` server
-gets its credentials from the executor's operator, not from rafiki.
+Two boundaries worth stating plainly: **a claude child reaches your definitions
+and central entries through the daemon's `/mcp/s/<name>` gateway**, so a stored
+grant is spent by the daemon on its behalf and no token, target URL or argv
+reaches the child's config or environment. A server a claude child reads
+from a project's own `.mcp.json` is Claude Code's own client, outside rafiki,
+and never gets a stored grant. And **an executor never performs an OAuth
+login**, so a `via_executor` server or a definition reached through an executor
+gets its credentials from the executor's operator or from the definition's
+static headers, not from rafiki.

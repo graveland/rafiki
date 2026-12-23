@@ -54,6 +54,11 @@ The long version is [Features](docs/guide/features.md).
 
 ## Remote MCP servers
 
+Per-user MCP servers are defined with `rafiki mcp add`: a direct URL, a
+command on your own executor, or an HTTP endpoint through that executor. The
+daemon's central `mcp.json` still serves every user. See
+[MCP servers](docs/guide/mcp.md).
+
 A remote MCP server that requires OAuth is a direct `url` entry — the config
 names the server and nothing about its authentication:
 
@@ -75,9 +80,11 @@ a prompt mid-spawn. `rafiki mcp logout linear` forgets it — and logging in
 re-routes nothing else: a server you have not logged into keeps its own
 transport and reach.
 
-Only direct-`url` entries of a daemon-side `mcp.json` are in scope; executor
-entries keep their own static headers, and Claude Code logs in for itself on
-its own host. The user-facing picture is [Agents and subagents](docs/guide/agents.md#mcp-servers-and-oauth);
+Only direct-`url` entries (of a daemon-side `mcp.json` or your own direct http
+definition) are in scope; executor entries keep their own static headers, and a
+server Claude Code reads from a project's own `.mcp.json` is its own client.
+Claude agents reach your definitions and central entries through the daemon,
+so a stored grant works for them too. The user-facing picture is [Agents and subagents](docs/guide/agents.md#mcp-servers-and-oauth);
 the runtime seam and its scope are [MCP OAuth](docs/reference/mcp-oauth.md).
 
 ## Naming
@@ -113,6 +120,7 @@ Three Swahili words, three roles:
 | [Agents and subagents](docs/guide/agents.md) | child kinds, script children, subagent trees, limits, presets |
 | [Agent secrets](docs/guide/secrets.md) | named credentials for agents: definitions, the `secrets` set, the Vault source and metadata import, scrubbing, the threat model |
 | [Per-user provider API keys](docs/guide/provider-keys.md) | named keys per user and provider, selection, the child-token proof, background spend |
+| [MCP servers](docs/guide/mcp.md) | per-user definitions, selection, offline servers, the claude gateway |
 | [Executors, daraja and sandboxes](docs/guide/executors.md) | where agents run and what they can touch |
 | [Repos, skills and the Python SDK](docs/guide/repos-and-skills.md) | shared code and skills; scripting rafiki |
 | [Recall and memory](docs/guide/recall.md) | searching past conversations, `rafiki memory render`, and the SessionStart hook |

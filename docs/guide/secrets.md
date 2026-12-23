@@ -271,6 +271,28 @@ this agent; the operator grants them with a preset or a spawn`. The tool is
 absent for a child with no secret resolver (no executor), because there is no
 call that could use a name.
 
+## MCP server definitions and secrets
+
+An MCP server definition (see [MCP servers](mcp.md)) holds no value either:
+its header and environment values are `{secret:<name>.<field>}` references,
+resolved by the daemon when it connects to that server, for that definition
+alone. The agent's own `secrets` set does not need to name them, `secret_list`
+does not show them, and `bash` cannot request them: writing the definition is
+the user's authorisation to use those fields. The value reaches the executor of
+that definition's owner as `MCPStdioStart.env` (stdio) or `ProxyStart.headers`
+(http through an executor), or the daemon sends it as a header on its own
+direct HTTPS request to the definition's URL. The executor scrubs those env
+values from the server's stderr, and the resolved values join the owner's scrub
+set before use. A changed secret applies on the next connection; a running
+stdio process keeps its old environment. A definition input that already
+carries a stored value is refused, like any other side-effecting write.
+
+An agent cannot write a definition: the four definition RPCs are `namedUser`,
+and a child credential is refused. The stdio limit is the same as everywhere
+else: a stdio server and the agent's `bash` can run as the same OS user on the
+same executor, who can read the process's environment, so use direct http or a
+different executor when that matters.
+
 ## Vault
 
 A `vault` definition names a path in HashiCorp Vault instead of sealed Postgres
@@ -670,8 +692,9 @@ Scrubbing is accident prevention, and this list is what it does not do:
 - an MCP server on a claude child's launch host that rafiki neither runs nor
   relays is outside every path above;
 - children of the same owner sharing an executor uid can read each other's
-  process environments and files, so the set is a mistake-prevention filter
-  within an owner, never an isolation boundary between its children;
+  process environments and files (an MCP stdio server's environment included),
+  so the set is a mistake-prevention filter within an owner, never an isolation
+  boundary between its children;
 - a rotated or deleted value leaves the scrub set at once, while a running job's
   output ring may still hold the old one until that job is read or released;
 - `encodeURIComponent` and JSON-escaped renderings of a value are not scrubbed;
@@ -692,8 +715,9 @@ or separate host), not code in rafikid, and this design adds no partial
 enforcement for it. In particular:
 
 - a claude child launched through daraja on an executor does not run on the
-  daemon host. A claude child launched locally, and a stdio MCP server without
-  `via_executor`, do.
+  daemon host. A claude child launched locally, and a central stdio MCP server
+  without `via_executor`, do. A user's stdio MCP definition always names an
+  executor and never runs on the daemon host.
 
 `RAFIKI_VAULT_JWT_KEY` is a second key in that file: a copy of `service.env`
 that can forge a login for any owner is every owner's Vault paths, so it is
