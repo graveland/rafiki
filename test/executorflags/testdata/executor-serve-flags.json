@@ -17,6 +17,7 @@
   {"name": "lock-fd", "shorthand": "", "type": "int", "noOptDefVal": ""},
   {"name": "lsp-config", "shorthand": "", "type": "string", "noOptDefVal": ""},
   {"name": "mcp-command", "shorthand": "", "type": "stringArray", "noOptDefVal": ""},
+  {"name": "mcp-declared-only", "shorthand": "", "type": "bool", "noOptDefVal": "true"},
   {"name": "no-lsp", "shorthand": "", "type": "bool", "noOptDefVal": "true"},
   {"name": "output", "shorthand": "o", "type": "string", "noOptDefVal": ""},
   {"name": "pin-cert", "shorthand": "", "type": "string", "noOptDefVal": ""},

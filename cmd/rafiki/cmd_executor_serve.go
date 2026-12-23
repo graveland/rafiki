@@ -760,6 +760,7 @@ func newExecutorServeCmd() *cobra.Command {
 		retiredGitSync     bool
 		proxyArgs          []string
 		mcpCommandArgs     []string
+		mcpDeclaredOnly    bool
 		launchKinds        []string
 		sandboxMountRoots  []string
 		relayDir           string
@@ -861,7 +862,16 @@ every existing install already has; any other name lives under profiles/<name>.`
 			// path: a launcher started this process over ssh, the daemon writes
 			// the one-shot ticket to stdin, and the protocol speaks on
 			// stdin/stdout. Branch before anything resolves a connect address.
+			//
+			// --mcp-declared-only is refused there rather than ignored: the
+			// --stdio path builds its own executor options and does not carry the
+			// flag, and silently accepting definitions on a machine whose operator
+			// asked for declared-only would be the false claim this flag exists
+			// to avoid.
 			if stdio {
+				if mcpDeclaredOnly {
+					return errors.New("--mcp-declared-only cannot be combined with --stdio")
+				}
 				return runStdioServeCommand(cmd, stdioServeConfig{
 					Root:            root,
 					Concurrency:     concurrency,
@@ -1026,6 +1036,7 @@ every existing install already has; any other name lives under profiles/<name>.`
 				RepoSync:            repoSyncEnabled(cmd, repoSync, launchKinds),
 				Proxies:             proxies,
 				MCPCommands:         mcpCommands,
+				MCPDeclaredOnly:     mcpDeclaredOnly,
 				LaunchKinds:         launchKinds,
 				SandboxMountRoots:   mountRoots,
 				SandboxRelayDir:     resolvedRelayDir,
@@ -1143,9 +1154,12 @@ every existing install already has; any other name lives under profiles/<name>.`
 	cmd.Flags().StringArrayVar(&mcpCommandArgs, "mcp-command", nil,
 		"MCP server process this executor will host for the daemon, name=argv (repeatable). "+
 			"Whitespace splits argv; a backslash escapes a space, a backslash or a quote, and no "+
-			"shell is involved. The daemon names the server, never its command line: this flag is "+
-			"the whole allowlist, and the process runs under THIS machine's environment and working "+
-			"directory")
+			"shell is involved. The process runs under THIS machine's environment and working "+
+			"directory. The daemon may also send the argv of a user definition unless "+
+			"--mcp-declared-only is set")
+	cmd.Flags().BoolVar(&mcpDeclaredOnly, "mcp-declared-only", false,
+		"refuse MCP server definitions sent by the daemon (argv and target URLs): this executor "+
+			"hosts only the MCP servers declared on its command line")
 	cmd.Flags().StringArrayVar(&launchKinds, "launch", nil,
 		"child protocol this executor will host for the daemon: claude or script (repeatable). "+
 			"Opt-in: with no --launch this executor hosts nothing. --launch claude also accepts the "+

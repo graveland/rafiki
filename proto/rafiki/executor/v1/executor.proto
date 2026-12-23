@@ -234,6 +234,15 @@ message DescribeResponse {
   // to self-report: a daemon refuses to send env to an executor that does
   // not report it, so a wrong value costs a refused call.
   bool call_env = 21;
+  // mcp_definitions reports that this executor accepts MCPStdioStart.argv and
+  // ProxyStart.target_url, the daemon's user-defined MCP servers. Safe to
+  // self-report for the same reason as proxies: it only ever NARROWS what this
+  // executor will run, and --mcp-declared-only turns it off.
+  bool mcp_definitions = 22;
+  // mcp_child_servers reports that a claude launch honours
+  // ClaudeParams.mcp_servers. Always true. Safe to self-report for the same
+  // reason as proxies: it only ever NARROWS what a launched child receives.
+  bool mcp_child_servers = 23;
 }
 
 message HealthRequest {}
@@ -502,6 +511,9 @@ message ProxyStart {
   // and must not escape the base after cleaning.
   string path       = 3;
   map<string, string> headers = 4;
+  // target_url is the complete URL of a user's own definition. When set,
+  // proxy_name and path are empty.
+  string target_url = 5;
 }
 
 message ProxyRequest {
@@ -534,7 +546,16 @@ message MCPStdioRequest {
   }
 }
 
-message MCPStdioStart { string name = 1; }
+message MCPStdioStart {
+  // name of a command declared with --mcp-command. Empty when argv is set.
+  string name = 1;
+  // argv of a user's own definition, executed directly and never through a shell.
+  repeated string argv = 2;
+  // env is added to the process environment. It may hold secrets: never log it.
+  map<string, string> env = 3;
+  // budget_key names the crash-loop and stream budget of an argv start.
+  string budget_key = 4;
+}
 
 message MCPStdioResponse {
   oneof msg {

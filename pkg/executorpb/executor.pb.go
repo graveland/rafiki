@@ -232,9 +232,18 @@ type DescribeResponse struct {
 	// call_env reports that this executor applies ExecuteRequest.env. Safe
 	// to self-report: a daemon refuses to send env to an executor that does
 	// not report it, so a wrong value costs a refused call.
-	CallEnv       bool `protobuf:"varint,21,opt,name=call_env,json=callEnv,proto3" json:"call_env,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	CallEnv bool `protobuf:"varint,21,opt,name=call_env,json=callEnv,proto3" json:"call_env,omitempty"`
+	// mcp_definitions reports that this executor accepts MCPStdioStart.argv and
+	// ProxyStart.target_url, the daemon's user-defined MCP servers. Safe to
+	// self-report for the same reason as proxies: it only ever NARROWS what this
+	// executor will run, and --mcp-declared-only turns it off.
+	McpDefinitions bool `protobuf:"varint,22,opt,name=mcp_definitions,json=mcpDefinitions,proto3" json:"mcp_definitions,omitempty"`
+	// mcp_child_servers reports that a claude launch honours
+	// ClaudeParams.mcp_servers. Always true. Safe to self-report for the same
+	// reason as proxies: it only ever NARROWS what a launched child receives.
+	McpChildServers bool `protobuf:"varint,23,opt,name=mcp_child_servers,json=mcpChildServers,proto3" json:"mcp_child_servers,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *DescribeResponse) Reset() {
@@ -403,6 +412,20 @@ func (x *DescribeResponse) GetMcpCommands() []string {
 func (x *DescribeResponse) GetCallEnv() bool {
 	if x != nil {
 		return x.CallEnv
+	}
+	return false
+}
+
+func (x *DescribeResponse) GetMcpDefinitions() bool {
+	if x != nil {
+		return x.McpDefinitions
+	}
+	return false
+}
+
+func (x *DescribeResponse) GetMcpChildServers() bool {
+	if x != nil {
+		return x.McpChildServers
 	}
 	return false
 }
@@ -2728,8 +2751,11 @@ type ProxyStart struct {
 	Method    string                 `protobuf:"bytes,2,opt,name=method,proto3" json:"method,omitempty"`
 	// path is path+query only, joined onto the declared base. It must be rooted
 	// and must not escape the base after cleaning.
-	Path          string            `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
-	Headers       map[string]string `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Path    string            `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	Headers map[string]string `protobuf:"bytes,4,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// target_url is the complete URL of a user's own definition. When set,
+	// proxy_name and path are empty.
+	TargetUrl     string `protobuf:"bytes,5,opt,name=target_url,json=targetUrl,proto3" json:"target_url,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -2790,6 +2816,13 @@ func (x *ProxyStart) GetHeaders() map[string]string {
 		return x.Headers
 	}
 	return nil
+}
+
+func (x *ProxyStart) GetTargetUrl() string {
+	if x != nil {
+		return x.TargetUrl
+	}
+	return ""
 }
 
 type ProxyRequest struct {
@@ -3095,8 +3128,15 @@ func (*MCPStdioRequest_Start) isMCPStdioRequest_Msg() {}
 func (*MCPStdioRequest_Stdin) isMCPStdioRequest_Msg() {}
 
 type MCPStdioStart struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// name of a command declared with --mcp-command. Empty when argv is set.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// argv of a user's own definition, executed directly and never through a shell.
+	Argv []string `protobuf:"bytes,2,rep,name=argv,proto3" json:"argv,omitempty"`
+	// env is added to the process environment. It may hold secrets: never log it.
+	Env map[string]string `protobuf:"bytes,3,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// budget_key names the crash-loop and stream budget of an argv start.
+	BudgetKey     string `protobuf:"bytes,4,opt,name=budget_key,json=budgetKey,proto3" json:"budget_key,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -3134,6 +3174,27 @@ func (*MCPStdioStart) Descriptor() ([]byte, []int) {
 func (x *MCPStdioStart) GetName() string {
 	if x != nil {
 		return x.Name
+	}
+	return ""
+}
+
+func (x *MCPStdioStart) GetArgv() []string {
+	if x != nil {
+		return x.Argv
+	}
+	return nil
+}
+
+func (x *MCPStdioStart) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *MCPStdioStart) GetBudgetKey() string {
+	if x != nil {
+		return x.BudgetKey
 	}
 	return ""
 }
@@ -6535,7 +6596,7 @@ var File_executor_proto protoreflect.FileDescriptor
 const file_executor_proto_rawDesc = "" +
 	"\n" +
 	"\x0eexecutor.proto\x12\x12rafiki.executor.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x11\n" +
-	"\x0fDescribeRequest\"\xc4\x06\n" +
+	"\x0fDescribeRequest\"\x99\a\n" +
 	"\x10DescribeResponse\x12\x1f\n" +
 	"\vexecutor_id\x18\x01 \x01(\tR\n" +
 	"executorId\x12\x1a\n" +
@@ -6559,7 +6620,9 @@ const file_executor_proto_rawDesc = "" +
 	"\x14sandbox_relay_volume\x18\x11 \x01(\tR\x12sandboxRelayVolume\x12\x1b\n" +
 	"\ttree_sync\x18\x12 \x01(\bR\btreeSync\x12!\n" +
 	"\fmcp_commands\x18\x13 \x03(\tR\vmcpCommands\x12\x19\n" +
-	"\bcall_env\x18\x15 \x01(\bR\acallEnv\x1aE\n" +
+	"\bcall_env\x18\x15 \x01(\bR\acallEnv\x12'\n" +
+	"\x0fmcp_definitions\x18\x16 \x01(\bR\x0emcpDefinitions\x12*\n" +
+	"\x11mcp_child_servers\x18\x17 \x01(\bR\x0fmcpChildServers\x1aE\n" +
 	"\x17SelfReportedLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x14\x10\x15\"\x0f\n" +
@@ -6732,14 +6795,16 @@ const file_executor_proto_rawDesc = "" +
 	"\x05total\x18\x02 \x01(\x03R\x05total\x12\x16\n" +
 	"\x06exited\x18\x03 \x01(\bR\x06exited\x12\x1b\n" +
 	"\texit_code\x18\x04 \x01(\x05R\bexitCode\x12\x14\n" +
-	"\x05found\x18\x05 \x01(\bR\x05found\"\xda\x01\n" +
+	"\x05found\x18\x05 \x01(\bR\x05found\"\xf9\x01\n" +
 	"\n" +
 	"ProxyStart\x12\x1d\n" +
 	"\n" +
 	"proxy_name\x18\x01 \x01(\tR\tproxyName\x12\x16\n" +
 	"\x06method\x18\x02 \x01(\tR\x06method\x12\x12\n" +
 	"\x04path\x18\x03 \x01(\tR\x04path\x12E\n" +
-	"\aheaders\x18\x04 \x03(\v2+.rafiki.executor.v1.ProxyStart.HeadersEntryR\aheaders\x1a:\n" +
+	"\aheaders\x18\x04 \x03(\v2+.rafiki.executor.v1.ProxyStart.HeadersEntryR\aheaders\x12\x1d\n" +
+	"\n" +
+	"target_url\x18\x05 \x01(\tR\ttargetUrl\x1a:\n" +
 	"\fHeadersEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"c\n" +
@@ -6760,9 +6825,16 @@ const file_executor_proto_rawDesc = "" +
 	"\x0fMCPStdioRequest\x129\n" +
 	"\x05start\x18\x01 \x01(\v2!.rafiki.executor.v1.MCPStdioStartH\x00R\x05start\x12\x16\n" +
 	"\x05stdin\x18\x02 \x01(\fH\x00R\x05stdinB\x05\n" +
-	"\x03msg\"#\n" +
+	"\x03msg\"\xcc\x01\n" +
 	"\rMCPStdioStart\x12\x12\n" +
-	"\x04name\x18\x01 \x01(\tR\x04name\"\x8e\x02\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x12\n" +
+	"\x04argv\x18\x02 \x03(\tR\x04argv\x12<\n" +
+	"\x03env\x18\x03 \x03(\v2*.rafiki.executor.v1.MCPStdioStart.EnvEntryR\x03env\x12\x1d\n" +
+	"\n" +
+	"budget_key\x18\x04 \x01(\tR\tbudgetKey\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\x8e\x02\n" +
 	"\x10MCPStdioResponse\x12?\n" +
 	"\astarted\x18\x01 \x01(\v2#.rafiki.executor.v1.MCPStdioStartedH\x00R\astarted\x12<\n" +
 	"\x06stdout\x18\x02 \x01(\v2\".rafiki.executor.v1.MCPStdioStdoutH\x00R\x06stdout\x12<\n" +
@@ -7036,7 +7108,7 @@ func file_executor_proto_rawDescGZIP() []byte {
 }
 
 var file_executor_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 106)
+var file_executor_proto_msgTypes = make([]protoimpl.MessageInfo, 107)
 var file_executor_proto_goTypes = []any{
 	(WorkdirNotice_State)(0),         // 0: rafiki.executor.v1.WorkdirNotice.State
 	(Failure_Code)(0),                // 1: rafiki.executor.v1.Failure.Code
@@ -7146,15 +7218,16 @@ var file_executor_proto_goTypes = []any{
 	nil,                              // 105: rafiki.executor.v1.ProvisionRequest.EnvEntry
 	nil,                              // 106: rafiki.executor.v1.ProxyStart.HeadersEntry
 	nil,                              // 107: rafiki.executor.v1.ProxyHead.HeadersEntry
-	(*durationpb.Duration)(nil),      // 108: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil),    // 109: google.protobuf.Timestamp
+	nil,                              // 108: rafiki.executor.v1.MCPStdioStart.EnvEntry
+	(*durationpb.Duration)(nil),      // 109: google.protobuf.Duration
+	(*timestamppb.Timestamp)(nil),    // 110: google.protobuf.Timestamp
 }
 var file_executor_proto_depIdxs = []int32{
 	101, // 0: rafiki.executor.v1.DescribeResponse.self_reported_labels:type_name -> rafiki.executor.v1.DescribeResponse.SelfReportedLabelsEntry
 	7,   // 1: rafiki.executor.v1.ContentBlock.image:type_name -> rafiki.executor.v1.ImageBlock
 	102, // 2: rafiki.executor.v1.ExecuteRequest.expect_mtime:type_name -> rafiki.executor.v1.ExecuteRequest.ExpectMtimeEntry
-	108, // 3: rafiki.executor.v1.ExecuteRequest.timeout:type_name -> google.protobuf.Duration
-	108, // 4: rafiki.executor.v1.ExecuteRequest.promote_after:type_name -> google.protobuf.Duration
+	109, // 3: rafiki.executor.v1.ExecuteRequest.timeout:type_name -> google.protobuf.Duration
+	109, // 4: rafiki.executor.v1.ExecuteRequest.promote_after:type_name -> google.protobuf.Duration
 	103, // 5: rafiki.executor.v1.ExecuteRequest.env:type_name -> rafiki.executor.v1.ExecuteRequest.EnvEntry
 	11,  // 6: rafiki.executor.v1.ExecuteResponse.output:type_name -> rafiki.executor.v1.OutputChunk
 	12,  // 7: rafiki.executor.v1.ExecuteResponse.result:type_name -> rafiki.executor.v1.Result
@@ -7167,7 +7240,7 @@ var file_executor_proto_depIdxs = []int32{
 	16,  // 14: rafiki.executor.v1.WatchJobsResponse.running:type_name -> rafiki.executor.v1.JobRunning
 	17,  // 15: rafiki.executor.v1.WatchJobsResponse.exited:type_name -> rafiki.executor.v1.JobExited
 	18,  // 16: rafiki.executor.v1.WatchJobsResponse.replay_complete:type_name -> rafiki.executor.v1.ReplayComplete
-	109, // 17: rafiki.executor.v1.JobExited.finished_at:type_name -> google.protobuf.Timestamp
+	110, // 17: rafiki.executor.v1.JobExited.finished_at:type_name -> google.protobuf.Timestamp
 	23,  // 18: rafiki.executor.v1.ProvisionRequest.mounts:type_name -> rafiki.executor.v1.Mount
 	105, // 19: rafiki.executor.v1.ProvisionRequest.env:type_name -> rafiki.executor.v1.ProvisionRequest.EnvEntry
 	31,  // 20: rafiki.executor.v1.ProjectFactsResponse.remotes:type_name -> rafiki.executor.v1.ProjectRemote
@@ -7178,101 +7251,102 @@ var file_executor_proto_depIdxs = []int32{
 	107, // 25: rafiki.executor.v1.ProxyHead.headers:type_name -> rafiki.executor.v1.ProxyHead.HeadersEntry
 	43,  // 26: rafiki.executor.v1.ProxyResponse.head:type_name -> rafiki.executor.v1.ProxyHead
 	46,  // 27: rafiki.executor.v1.MCPStdioRequest.start:type_name -> rafiki.executor.v1.MCPStdioStart
-	48,  // 28: rafiki.executor.v1.MCPStdioResponse.started:type_name -> rafiki.executor.v1.MCPStdioStarted
-	49,  // 29: rafiki.executor.v1.MCPStdioResponse.stdout:type_name -> rafiki.executor.v1.MCPStdioStdout
-	50,  // 30: rafiki.executor.v1.MCPStdioResponse.stderr:type_name -> rafiki.executor.v1.MCPStdioStderr
-	51,  // 31: rafiki.executor.v1.MCPStdioResponse.exit:type_name -> rafiki.executor.v1.MCPStdioExit
-	52,  // 32: rafiki.executor.v1.SyncSkill.files:type_name -> rafiki.executor.v1.SkillFile
-	53,  // 33: rafiki.executor.v1.SkillNamespace.skills:type_name -> rafiki.executor.v1.SyncSkill
-	54,  // 34: rafiki.executor.v1.SyncSkillsRequest.namespaces:type_name -> rafiki.executor.v1.SkillNamespace
-	52,  // 35: rafiki.executor.v1.MaterializeSkillRequest.files:type_name -> rafiki.executor.v1.SkillFile
-	59,  // 36: rafiki.executor.v1.SyncPyModulesRequest.modules:type_name -> rafiki.executor.v1.SyncPyModule
-	62,  // 37: rafiki.executor.v1.SyncPyModulesResponse.venv_results:type_name -> rafiki.executor.v1.PyModuleVenvResult
-	63,  // 38: rafiki.executor.v1.SyncRepoResponse.scripts:type_name -> rafiki.executor.v1.RepoScript
-	64,  // 39: rafiki.executor.v1.SyncRepoResponse.packages:type_name -> rafiki.executor.v1.RepoPackage
-	69,  // 40: rafiki.executor.v1.SyncRepoResponse.skills:type_name -> rafiki.executor.v1.RepoSkill
-	52,  // 41: rafiki.executor.v1.RepoSkill.files:type_name -> rafiki.executor.v1.SkillFile
-	72,  // 42: rafiki.executor.v1.ReadTreeResponse.header:type_name -> rafiki.executor.v1.TreeHeader
-	74,  // 43: rafiki.executor.v1.WriteTreeRequest.start:type_name -> rafiki.executor.v1.WriteTreeStart
-	76,  // 44: rafiki.executor.v1.GitRefsResponse.heads:type_name -> rafiki.executor.v1.GitRef
-	83,  // 45: rafiki.executor.v1.RemoteProbeRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
-	87,  // 46: rafiki.executor.v1.RemoteInstallRequest.header:type_name -> rafiki.executor.v1.RemoteInstallHeader
-	83,  // 47: rafiki.executor.v1.RemoteInstallHeader.target:type_name -> rafiki.executor.v1.RemoteTarget
-	90,  // 48: rafiki.executor.v1.RemoteServeRequest.start:type_name -> rafiki.executor.v1.RemoteServeStart
-	83,  // 49: rafiki.executor.v1.RemoteServeStart.target:type_name -> rafiki.executor.v1.RemoteTarget
-	92,  // 50: rafiki.executor.v1.RemoteServeResponse.started:type_name -> rafiki.executor.v1.RemoteServeStarted
-	95,  // 51: rafiki.executor.v1.RemoteServeResponse.exit:type_name -> rafiki.executor.v1.RemoteServeExit
-	83,  // 52: rafiki.executor.v1.RemoteCleanRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
-	97,  // 53: rafiki.executor.v1.RemoteLaunchRequest.start:type_name -> rafiki.executor.v1.RemoteLaunchStart
-	83,  // 54: rafiki.executor.v1.RemoteLaunchStart.target:type_name -> rafiki.executor.v1.RemoteTarget
-	83,  // 55: rafiki.executor.v1.RemoteLogTailRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
-	2,   // 56: rafiki.executor.v1.ExecutorService.Describe:input_type -> rafiki.executor.v1.DescribeRequest
-	4,   // 57: rafiki.executor.v1.ExecutorService.Health:input_type -> rafiki.executor.v1.HealthRequest
-	8,   // 58: rafiki.executor.v1.ExecutorService.Execute:input_type -> rafiki.executor.v1.ExecuteRequest
-	21,  // 59: rafiki.executor.v1.ExecutorService.Cancel:input_type -> rafiki.executor.v1.CancelRequest
-	14,  // 60: rafiki.executor.v1.ExecutorService.WatchJobs:input_type -> rafiki.executor.v1.WatchJobsRequest
-	19,  // 61: rafiki.executor.v1.ExecutorService.AckJobExits:input_type -> rafiki.executor.v1.AckJobExitsRequest
-	39,  // 62: rafiki.executor.v1.ExecutorService.JobOutput:input_type -> rafiki.executor.v1.JobOutputRequest
-	24,  // 63: rafiki.executor.v1.ExecutorService.Provision:input_type -> rafiki.executor.v1.ProvisionRequest
-	26,  // 64: rafiki.executor.v1.ExecutorService.Release:input_type -> rafiki.executor.v1.ReleaseRequest
-	28,  // 65: rafiki.executor.v1.ExecutorService.ProjectContext:input_type -> rafiki.executor.v1.ProjectContextRequest
-	30,  // 66: rafiki.executor.v1.ExecutorService.ProjectFacts:input_type -> rafiki.executor.v1.ProjectFactsRequest
-	34,  // 67: rafiki.executor.v1.ExecutorService.ProjectSkills:input_type -> rafiki.executor.v1.ProjectSkillsRequest
-	37,  // 68: rafiki.executor.v1.ExecutorService.SkillBody:input_type -> rafiki.executor.v1.SkillBodyRequest
-	55,  // 69: rafiki.executor.v1.ExecutorService.SyncSkills:input_type -> rafiki.executor.v1.SyncSkillsRequest
-	57,  // 70: rafiki.executor.v1.ExecutorService.MaterializeSkill:input_type -> rafiki.executor.v1.MaterializeSkillRequest
-	60,  // 71: rafiki.executor.v1.ExecutorService.SyncPyModules:input_type -> rafiki.executor.v1.SyncPyModulesRequest
-	65,  // 72: rafiki.executor.v1.ExecutorService.ResolveRepoRef:input_type -> rafiki.executor.v1.ResolveRepoRefRequest
-	67,  // 73: rafiki.executor.v1.ExecutorService.SyncRepo:input_type -> rafiki.executor.v1.SyncRepoRequest
-	70,  // 74: rafiki.executor.v1.ExecutorService.ReadTree:input_type -> rafiki.executor.v1.ReadTreeRequest
-	73,  // 75: rafiki.executor.v1.ExecutorService.WriteTree:input_type -> rafiki.executor.v1.WriteTreeRequest
-	77,  // 76: rafiki.executor.v1.ExecutorService.GitRefs:input_type -> rafiki.executor.v1.GitRefsRequest
-	79,  // 77: rafiki.executor.v1.ExecutorService.GitBundle:input_type -> rafiki.executor.v1.GitBundleRequest
-	81,  // 78: rafiki.executor.v1.ExecutorService.GitFetchBundle:input_type -> rafiki.executor.v1.GitFetchBundleRequest
-	42,  // 79: rafiki.executor.v1.ExecutorService.Proxy:input_type -> rafiki.executor.v1.ProxyRequest
-	45,  // 80: rafiki.executor.v1.ExecutorService.MCPStdio:input_type -> rafiki.executor.v1.MCPStdioRequest
-	84,  // 81: rafiki.executor.v1.ExecutorService.RemoteProbe:input_type -> rafiki.executor.v1.RemoteProbeRequest
-	86,  // 82: rafiki.executor.v1.ExecutorService.RemoteInstall:input_type -> rafiki.executor.v1.RemoteInstallRequest
-	89,  // 83: rafiki.executor.v1.ExecutorService.RemoteServe:input_type -> rafiki.executor.v1.RemoteServeRequest
-	93,  // 84: rafiki.executor.v1.ExecutorService.RemoteClean:input_type -> rafiki.executor.v1.RemoteCleanRequest
-	96,  // 85: rafiki.executor.v1.ExecutorService.RemoteLaunch:input_type -> rafiki.executor.v1.RemoteLaunchRequest
-	99,  // 86: rafiki.executor.v1.ExecutorService.RemoteLogTail:input_type -> rafiki.executor.v1.RemoteLogTailRequest
-	3,   // 87: rafiki.executor.v1.ExecutorService.Describe:output_type -> rafiki.executor.v1.DescribeResponse
-	5,   // 88: rafiki.executor.v1.ExecutorService.Health:output_type -> rafiki.executor.v1.HealthResponse
-	9,   // 89: rafiki.executor.v1.ExecutorService.Execute:output_type -> rafiki.executor.v1.ExecuteResponse
-	22,  // 90: rafiki.executor.v1.ExecutorService.Cancel:output_type -> rafiki.executor.v1.CancelResponse
-	15,  // 91: rafiki.executor.v1.ExecutorService.WatchJobs:output_type -> rafiki.executor.v1.WatchJobsResponse
-	20,  // 92: rafiki.executor.v1.ExecutorService.AckJobExits:output_type -> rafiki.executor.v1.AckJobExitsResponse
-	40,  // 93: rafiki.executor.v1.ExecutorService.JobOutput:output_type -> rafiki.executor.v1.JobOutputResponse
-	25,  // 94: rafiki.executor.v1.ExecutorService.Provision:output_type -> rafiki.executor.v1.ProvisionResponse
-	27,  // 95: rafiki.executor.v1.ExecutorService.Release:output_type -> rafiki.executor.v1.ReleaseResponse
-	29,  // 96: rafiki.executor.v1.ExecutorService.ProjectContext:output_type -> rafiki.executor.v1.ProjectContextResponse
-	33,  // 97: rafiki.executor.v1.ExecutorService.ProjectFacts:output_type -> rafiki.executor.v1.ProjectFactsResponse
-	36,  // 98: rafiki.executor.v1.ExecutorService.ProjectSkills:output_type -> rafiki.executor.v1.ProjectSkillsResponse
-	38,  // 99: rafiki.executor.v1.ExecutorService.SkillBody:output_type -> rafiki.executor.v1.SkillBodyResponse
-	56,  // 100: rafiki.executor.v1.ExecutorService.SyncSkills:output_type -> rafiki.executor.v1.SyncSkillsResponse
-	58,  // 101: rafiki.executor.v1.ExecutorService.MaterializeSkill:output_type -> rafiki.executor.v1.MaterializeSkillResponse
-	61,  // 102: rafiki.executor.v1.ExecutorService.SyncPyModules:output_type -> rafiki.executor.v1.SyncPyModulesResponse
-	66,  // 103: rafiki.executor.v1.ExecutorService.ResolveRepoRef:output_type -> rafiki.executor.v1.ResolveRepoRefResponse
-	68,  // 104: rafiki.executor.v1.ExecutorService.SyncRepo:output_type -> rafiki.executor.v1.SyncRepoResponse
-	71,  // 105: rafiki.executor.v1.ExecutorService.ReadTree:output_type -> rafiki.executor.v1.ReadTreeResponse
-	75,  // 106: rafiki.executor.v1.ExecutorService.WriteTree:output_type -> rafiki.executor.v1.WriteTreeResponse
-	78,  // 107: rafiki.executor.v1.ExecutorService.GitRefs:output_type -> rafiki.executor.v1.GitRefsResponse
-	80,  // 108: rafiki.executor.v1.ExecutorService.GitBundle:output_type -> rafiki.executor.v1.GitBundleResponse
-	82,  // 109: rafiki.executor.v1.ExecutorService.GitFetchBundle:output_type -> rafiki.executor.v1.GitFetchBundleResponse
-	44,  // 110: rafiki.executor.v1.ExecutorService.Proxy:output_type -> rafiki.executor.v1.ProxyResponse
-	47,  // 111: rafiki.executor.v1.ExecutorService.MCPStdio:output_type -> rafiki.executor.v1.MCPStdioResponse
-	85,  // 112: rafiki.executor.v1.ExecutorService.RemoteProbe:output_type -> rafiki.executor.v1.RemoteProbeResponse
-	88,  // 113: rafiki.executor.v1.ExecutorService.RemoteInstall:output_type -> rafiki.executor.v1.RemoteInstallResponse
-	91,  // 114: rafiki.executor.v1.ExecutorService.RemoteServe:output_type -> rafiki.executor.v1.RemoteServeResponse
-	94,  // 115: rafiki.executor.v1.ExecutorService.RemoteClean:output_type -> rafiki.executor.v1.RemoteCleanResponse
-	98,  // 116: rafiki.executor.v1.ExecutorService.RemoteLaunch:output_type -> rafiki.executor.v1.RemoteLaunchResponse
-	100, // 117: rafiki.executor.v1.ExecutorService.RemoteLogTail:output_type -> rafiki.executor.v1.RemoteLogTailResponse
-	87,  // [87:118] is the sub-list for method output_type
-	56,  // [56:87] is the sub-list for method input_type
-	56,  // [56:56] is the sub-list for extension type_name
-	56,  // [56:56] is the sub-list for extension extendee
-	0,   // [0:56] is the sub-list for field type_name
+	108, // 28: rafiki.executor.v1.MCPStdioStart.env:type_name -> rafiki.executor.v1.MCPStdioStart.EnvEntry
+	48,  // 29: rafiki.executor.v1.MCPStdioResponse.started:type_name -> rafiki.executor.v1.MCPStdioStarted
+	49,  // 30: rafiki.executor.v1.MCPStdioResponse.stdout:type_name -> rafiki.executor.v1.MCPStdioStdout
+	50,  // 31: rafiki.executor.v1.MCPStdioResponse.stderr:type_name -> rafiki.executor.v1.MCPStdioStderr
+	51,  // 32: rafiki.executor.v1.MCPStdioResponse.exit:type_name -> rafiki.executor.v1.MCPStdioExit
+	52,  // 33: rafiki.executor.v1.SyncSkill.files:type_name -> rafiki.executor.v1.SkillFile
+	53,  // 34: rafiki.executor.v1.SkillNamespace.skills:type_name -> rafiki.executor.v1.SyncSkill
+	54,  // 35: rafiki.executor.v1.SyncSkillsRequest.namespaces:type_name -> rafiki.executor.v1.SkillNamespace
+	52,  // 36: rafiki.executor.v1.MaterializeSkillRequest.files:type_name -> rafiki.executor.v1.SkillFile
+	59,  // 37: rafiki.executor.v1.SyncPyModulesRequest.modules:type_name -> rafiki.executor.v1.SyncPyModule
+	62,  // 38: rafiki.executor.v1.SyncPyModulesResponse.venv_results:type_name -> rafiki.executor.v1.PyModuleVenvResult
+	63,  // 39: rafiki.executor.v1.SyncRepoResponse.scripts:type_name -> rafiki.executor.v1.RepoScript
+	64,  // 40: rafiki.executor.v1.SyncRepoResponse.packages:type_name -> rafiki.executor.v1.RepoPackage
+	69,  // 41: rafiki.executor.v1.SyncRepoResponse.skills:type_name -> rafiki.executor.v1.RepoSkill
+	52,  // 42: rafiki.executor.v1.RepoSkill.files:type_name -> rafiki.executor.v1.SkillFile
+	72,  // 43: rafiki.executor.v1.ReadTreeResponse.header:type_name -> rafiki.executor.v1.TreeHeader
+	74,  // 44: rafiki.executor.v1.WriteTreeRequest.start:type_name -> rafiki.executor.v1.WriteTreeStart
+	76,  // 45: rafiki.executor.v1.GitRefsResponse.heads:type_name -> rafiki.executor.v1.GitRef
+	83,  // 46: rafiki.executor.v1.RemoteProbeRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
+	87,  // 47: rafiki.executor.v1.RemoteInstallRequest.header:type_name -> rafiki.executor.v1.RemoteInstallHeader
+	83,  // 48: rafiki.executor.v1.RemoteInstallHeader.target:type_name -> rafiki.executor.v1.RemoteTarget
+	90,  // 49: rafiki.executor.v1.RemoteServeRequest.start:type_name -> rafiki.executor.v1.RemoteServeStart
+	83,  // 50: rafiki.executor.v1.RemoteServeStart.target:type_name -> rafiki.executor.v1.RemoteTarget
+	92,  // 51: rafiki.executor.v1.RemoteServeResponse.started:type_name -> rafiki.executor.v1.RemoteServeStarted
+	95,  // 52: rafiki.executor.v1.RemoteServeResponse.exit:type_name -> rafiki.executor.v1.RemoteServeExit
+	83,  // 53: rafiki.executor.v1.RemoteCleanRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
+	97,  // 54: rafiki.executor.v1.RemoteLaunchRequest.start:type_name -> rafiki.executor.v1.RemoteLaunchStart
+	83,  // 55: rafiki.executor.v1.RemoteLaunchStart.target:type_name -> rafiki.executor.v1.RemoteTarget
+	83,  // 56: rafiki.executor.v1.RemoteLogTailRequest.target:type_name -> rafiki.executor.v1.RemoteTarget
+	2,   // 57: rafiki.executor.v1.ExecutorService.Describe:input_type -> rafiki.executor.v1.DescribeRequest
+	4,   // 58: rafiki.executor.v1.ExecutorService.Health:input_type -> rafiki.executor.v1.HealthRequest
+	8,   // 59: rafiki.executor.v1.ExecutorService.Execute:input_type -> rafiki.executor.v1.ExecuteRequest
+	21,  // 60: rafiki.executor.v1.ExecutorService.Cancel:input_type -> rafiki.executor.v1.CancelRequest
+	14,  // 61: rafiki.executor.v1.ExecutorService.WatchJobs:input_type -> rafiki.executor.v1.WatchJobsRequest
+	19,  // 62: rafiki.executor.v1.ExecutorService.AckJobExits:input_type -> rafiki.executor.v1.AckJobExitsRequest
+	39,  // 63: rafiki.executor.v1.ExecutorService.JobOutput:input_type -> rafiki.executor.v1.JobOutputRequest
+	24,  // 64: rafiki.executor.v1.ExecutorService.Provision:input_type -> rafiki.executor.v1.ProvisionRequest
+	26,  // 65: rafiki.executor.v1.ExecutorService.Release:input_type -> rafiki.executor.v1.ReleaseRequest
+	28,  // 66: rafiki.executor.v1.ExecutorService.ProjectContext:input_type -> rafiki.executor.v1.ProjectContextRequest
+	30,  // 67: rafiki.executor.v1.ExecutorService.ProjectFacts:input_type -> rafiki.executor.v1.ProjectFactsRequest
+	34,  // 68: rafiki.executor.v1.ExecutorService.ProjectSkills:input_type -> rafiki.executor.v1.ProjectSkillsRequest
+	37,  // 69: rafiki.executor.v1.ExecutorService.SkillBody:input_type -> rafiki.executor.v1.SkillBodyRequest
+	55,  // 70: rafiki.executor.v1.ExecutorService.SyncSkills:input_type -> rafiki.executor.v1.SyncSkillsRequest
+	57,  // 71: rafiki.executor.v1.ExecutorService.MaterializeSkill:input_type -> rafiki.executor.v1.MaterializeSkillRequest
+	60,  // 72: rafiki.executor.v1.ExecutorService.SyncPyModules:input_type -> rafiki.executor.v1.SyncPyModulesRequest
+	65,  // 73: rafiki.executor.v1.ExecutorService.ResolveRepoRef:input_type -> rafiki.executor.v1.ResolveRepoRefRequest
+	67,  // 74: rafiki.executor.v1.ExecutorService.SyncRepo:input_type -> rafiki.executor.v1.SyncRepoRequest
+	70,  // 75: rafiki.executor.v1.ExecutorService.ReadTree:input_type -> rafiki.executor.v1.ReadTreeRequest
+	73,  // 76: rafiki.executor.v1.ExecutorService.WriteTree:input_type -> rafiki.executor.v1.WriteTreeRequest
+	77,  // 77: rafiki.executor.v1.ExecutorService.GitRefs:input_type -> rafiki.executor.v1.GitRefsRequest
+	79,  // 78: rafiki.executor.v1.ExecutorService.GitBundle:input_type -> rafiki.executor.v1.GitBundleRequest
+	81,  // 79: rafiki.executor.v1.ExecutorService.GitFetchBundle:input_type -> rafiki.executor.v1.GitFetchBundleRequest
+	42,  // 80: rafiki.executor.v1.ExecutorService.Proxy:input_type -> rafiki.executor.v1.ProxyRequest
+	45,  // 81: rafiki.executor.v1.ExecutorService.MCPStdio:input_type -> rafiki.executor.v1.MCPStdioRequest
+	84,  // 82: rafiki.executor.v1.ExecutorService.RemoteProbe:input_type -> rafiki.executor.v1.RemoteProbeRequest
+	86,  // 83: rafiki.executor.v1.ExecutorService.RemoteInstall:input_type -> rafiki.executor.v1.RemoteInstallRequest
+	89,  // 84: rafiki.executor.v1.ExecutorService.RemoteServe:input_type -> rafiki.executor.v1.RemoteServeRequest
+	93,  // 85: rafiki.executor.v1.ExecutorService.RemoteClean:input_type -> rafiki.executor.v1.RemoteCleanRequest
+	96,  // 86: rafiki.executor.v1.ExecutorService.RemoteLaunch:input_type -> rafiki.executor.v1.RemoteLaunchRequest
+	99,  // 87: rafiki.executor.v1.ExecutorService.RemoteLogTail:input_type -> rafiki.executor.v1.RemoteLogTailRequest
+	3,   // 88: rafiki.executor.v1.ExecutorService.Describe:output_type -> rafiki.executor.v1.DescribeResponse
+	5,   // 89: rafiki.executor.v1.ExecutorService.Health:output_type -> rafiki.executor.v1.HealthResponse
+	9,   // 90: rafiki.executor.v1.ExecutorService.Execute:output_type -> rafiki.executor.v1.ExecuteResponse
+	22,  // 91: rafiki.executor.v1.ExecutorService.Cancel:output_type -> rafiki.executor.v1.CancelResponse
+	15,  // 92: rafiki.executor.v1.ExecutorService.WatchJobs:output_type -> rafiki.executor.v1.WatchJobsResponse
+	20,  // 93: rafiki.executor.v1.ExecutorService.AckJobExits:output_type -> rafiki.executor.v1.AckJobExitsResponse
+	40,  // 94: rafiki.executor.v1.ExecutorService.JobOutput:output_type -> rafiki.executor.v1.JobOutputResponse
+	25,  // 95: rafiki.executor.v1.ExecutorService.Provision:output_type -> rafiki.executor.v1.ProvisionResponse
+	27,  // 96: rafiki.executor.v1.ExecutorService.Release:output_type -> rafiki.executor.v1.ReleaseResponse
+	29,  // 97: rafiki.executor.v1.ExecutorService.ProjectContext:output_type -> rafiki.executor.v1.ProjectContextResponse
+	33,  // 98: rafiki.executor.v1.ExecutorService.ProjectFacts:output_type -> rafiki.executor.v1.ProjectFactsResponse
+	36,  // 99: rafiki.executor.v1.ExecutorService.ProjectSkills:output_type -> rafiki.executor.v1.ProjectSkillsResponse
+	38,  // 100: rafiki.executor.v1.ExecutorService.SkillBody:output_type -> rafiki.executor.v1.SkillBodyResponse
+	56,  // 101: rafiki.executor.v1.ExecutorService.SyncSkills:output_type -> rafiki.executor.v1.SyncSkillsResponse
+	58,  // 102: rafiki.executor.v1.ExecutorService.MaterializeSkill:output_type -> rafiki.executor.v1.MaterializeSkillResponse
+	61,  // 103: rafiki.executor.v1.ExecutorService.SyncPyModules:output_type -> rafiki.executor.v1.SyncPyModulesResponse
+	66,  // 104: rafiki.executor.v1.ExecutorService.ResolveRepoRef:output_type -> rafiki.executor.v1.ResolveRepoRefResponse
+	68,  // 105: rafiki.executor.v1.ExecutorService.SyncRepo:output_type -> rafiki.executor.v1.SyncRepoResponse
+	71,  // 106: rafiki.executor.v1.ExecutorService.ReadTree:output_type -> rafiki.executor.v1.ReadTreeResponse
+	75,  // 107: rafiki.executor.v1.ExecutorService.WriteTree:output_type -> rafiki.executor.v1.WriteTreeResponse
+	78,  // 108: rafiki.executor.v1.ExecutorService.GitRefs:output_type -> rafiki.executor.v1.GitRefsResponse
+	80,  // 109: rafiki.executor.v1.ExecutorService.GitBundle:output_type -> rafiki.executor.v1.GitBundleResponse
+	82,  // 110: rafiki.executor.v1.ExecutorService.GitFetchBundle:output_type -> rafiki.executor.v1.GitFetchBundleResponse
+	44,  // 111: rafiki.executor.v1.ExecutorService.Proxy:output_type -> rafiki.executor.v1.ProxyResponse
+	47,  // 112: rafiki.executor.v1.ExecutorService.MCPStdio:output_type -> rafiki.executor.v1.MCPStdioResponse
+	85,  // 113: rafiki.executor.v1.ExecutorService.RemoteProbe:output_type -> rafiki.executor.v1.RemoteProbeResponse
+	88,  // 114: rafiki.executor.v1.ExecutorService.RemoteInstall:output_type -> rafiki.executor.v1.RemoteInstallResponse
+	91,  // 115: rafiki.executor.v1.ExecutorService.RemoteServe:output_type -> rafiki.executor.v1.RemoteServeResponse
+	94,  // 116: rafiki.executor.v1.ExecutorService.RemoteClean:output_type -> rafiki.executor.v1.RemoteCleanResponse
+	98,  // 117: rafiki.executor.v1.ExecutorService.RemoteLaunch:output_type -> rafiki.executor.v1.RemoteLaunchResponse
+	100, // 118: rafiki.executor.v1.ExecutorService.RemoteLogTail:output_type -> rafiki.executor.v1.RemoteLogTailResponse
+	88,  // [88:119] is the sub-list for method output_type
+	57,  // [57:88] is the sub-list for method input_type
+	57,  // [57:57] is the sub-list for extension type_name
+	57,  // [57:57] is the sub-list for extension extendee
+	0,   // [0:57] is the sub-list for field type_name
 }
 
 func init() { file_executor_proto_init() }
@@ -7347,7 +7421,7 @@ func file_executor_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_executor_proto_rawDesc), len(file_executor_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   106,
+			NumMessages:   107,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

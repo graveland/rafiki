@@ -21,13 +21,14 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/paths"
+	"go.graveland.dev/rafiki/pkg/secrets"
 )
 
 // ParseMCPCommandFlags parses repeated --mcp-command name=argv... declarations
-// into the argv allowlist. This is the whole of what an executor will host as
-// an MCP server process: the operator running this process decides what their
-// own machine is willing to run, and nothing the daemon sends can widen it —
-// a request carries a NAME, never an argv.
+// into the declared argv allowlist. The operator running this process decides
+// what their own machine will run by NAME; a user definition's argv is a
+// separate form, refused when Options.MCPDeclaredOnly is set.
 //
 // The value grammar is whitespace-separated words with a backslash escaping a
 // space, a backslash or a quote. No shell is involved, so a glob or $(…) in an
@@ -124,6 +125,15 @@ const (
 	mcpCrashLoopCoolOff = 60 * time.Second
 	// mcpMaxStreamsPerName bounds concurrent streams for one declared name.
 	mcpMaxStreamsPerName = 8
+	// mcpMaxStreamsPerDefinition bounds concurrent streams for one
+	// definition: a declared name's cap of 8 would stop the ninth agent of
+	// one user sharing a definition.
+	mcpMaxStreamsPerDefinition = 64
+	// mcpBudgetKeyNamePrefix and mcpBudgetKeyDefPrefix keep the two forms in
+	// separate budget namespaces, so a definition and a declared name never
+	// share one crash-loop or stream budget.
+	mcpBudgetKeyNamePrefix = "name:"
+	mcpBudgetKeyDefPrefix  = "def:"
 	// mcpStdoutChunk matches Proxy's relay chunk.
 	mcpStdoutChunk = 32 << 10
 	// mcpStderrRingMax is the same cap and intent as stderrTailMax in
@@ -136,9 +146,9 @@ const (
 	mcpDrainGrace = 500 * time.Millisecond
 )
 
-// mcpBudget is one declared name's spawn budget: the crash-loop record and
-// the concurrent-stream count, shared by every stream hosting that name on
-// this machine.
+// mcpBudget is one budget key's spawn record: the crash-loop record and the
+// concurrent-stream count, shared by every stream using that key on this
+// machine. A declared name and a definition have separate keys.
 type mcpBudget struct {
 	mu     sync.Mutex
 	failAt []time.Time // spawn/quick-death failures, oldest first
@@ -150,37 +160,97 @@ type mcpBudget struct {
 	tripped int
 	lastErr string // the last failure's stderr tail, for the refusal
 	active  int
+	// maxStreams bounds concurrent streams; zero means mcpMaxStreamsPerName,
+	// so a zero-valued mcpBudget keeps the declared-name cap.
+	maxStreams int
 }
 
-// mcpBudget returns the budget record for one declared name, creating it on
-// first use. Safe on a Server whose budget map was never initialized.
-func (s *Server) mcpBudget(name string) *mcpBudget {
+// limit is the concurrent-stream cap this budget enforces.
+func (b *mcpBudget) limit() int {
+	if b.maxStreams > 0 {
+		return b.maxStreams
+	}
+	return mcpMaxStreamsPerName
+}
+
+// acquireMCPStream reserves one concurrent stream under key, creating the
+// budget record on first use and returning it for the caller's failure and
+// exit notes. Safe on a Server whose budget map was never initialized.
+//
+// The lookup, creation, pruning and the reserve happen under one lock so a
+// definition budget cannot be pruned between lookup and acquire.
+func (s *Server) acquireMCPStream(key, display string) (*mcpBudget, func(), error) {
 	s.mcpBudgetsMu.Lock()
 	defer s.mcpBudgetsMu.Unlock()
 	if s.mcpBudgets == nil {
 		s.mcpBudgets = make(map[string]*mcpBudget)
 	}
-	b, ok := s.mcpBudgets[name]
+	b, ok := s.mcpBudgets[key]
 	if !ok {
+		s.pruneDefinitionBudgetsLocked(time.Now())
 		b = &mcpBudget{}
-		s.mcpBudgets[name] = b
+		if strings.HasPrefix(key, mcpBudgetKeyDefPrefix) {
+			b.maxStreams = mcpMaxStreamsPerDefinition
+		}
+		s.mcpBudgets[key] = b
 	}
-	return b
+	release, err := b.acquireWith(display)
+	if err != nil {
+		return nil, nil, err
+	}
+	return b, release, nil
 }
 
-// acquire reserves one concurrent stream for name, or refuses with the reason.
-// The caller must call the returned release exactly once.
-func (b *mcpBudget) acquire(name string) (func(), error) {
+// pruneDefinitionBudgetsLocked drops definition budgets with no active
+// stream, no cool-off and no failure inside the window, so a daemon creating
+// definitions cannot grow this map without limit. The map lock is held; each
+// candidate's lock is taken in the same order acquireMCPStream uses.
+func (s *Server) pruneDefinitionBudgetsLocked(now time.Time) {
+	for key, b := range s.mcpBudgets {
+		if !strings.HasPrefix(key, mcpBudgetKeyDefPrefix) {
+			continue
+		}
+		if b.idleAndClear(now) {
+			delete(s.mcpBudgets, key)
+		}
+	}
+}
+
+// idleAndClear reports whether the budget carries nothing worth keeping: no
+// active stream, no cool-off in force and no failure inside the window.
+func (b *mcpBudget) idleAndClear(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.active != 0 || now.Before(b.refuse) {
+		return false
+	}
+	for _, t := range b.failAt {
+		if now.Sub(t) <= mcpCrashLoopWindow {
+			return false
+		}
+	}
+	return true
+}
+
+// acquire reserves one concurrent stream for display, or refuses with the
+// reason. The caller must call the returned release exactly once.
+func (b *mcpBudget) acquire(display string) (func(), error) {
+	return b.acquireWith(display)
+}
+
+// acquireWith is acquire's implementation, separate so acquireMCPStream can
+// call it while holding the map lock.
+func (b *mcpBudget) acquireWith(display string) (func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
 	if now.Before(b.refuse) {
 		return nil, fmt.Errorf("mcp server %q is refusing new spawns for another %v after %d failures: %s",
-			name, b.refuse.Sub(now).Round(time.Second), b.tripped, b.lastErr)
+			display, b.refuse.Sub(now).Round(time.Second), b.tripped, b.lastErr)
 	}
-	if b.active >= mcpMaxStreamsPerName {
+	if limit := b.limit(); b.active >= limit {
 		return nil, fmt.Errorf("mcp server %q already has %d live streams on this executor (limit %d)",
-			name, b.active, mcpMaxStreamsPerName)
+			display, b.active, limit)
 	}
 	b.active++
 	return func() {
@@ -275,6 +345,113 @@ type mcpStdioStream interface {
 	Send(*executorpb.MCPStdioResponse) error
 }
 
+// mcpStartPlan is one MCPStdio start resolved to what the shared spawn code
+// needs: the argv to run, the environment to run it under, a display name for
+// messages and the budget namespace it draws from.
+type mcpStartPlan struct {
+	argv         []string
+	env          []string
+	display      string
+	budgetKey    string
+	declaredName string
+}
+
+// resolveMCPStart validates one MCPStdioStart and resolves it to a plan. It
+// accepts exactly one form: a declared name, or an argv from a user's own
+// definition. MCPDeclaredOnly refuses the second form before anything else.
+func (s *Server) resolveMCPStart(start *executorpb.MCPStdioStart) (mcpStartPlan, error) {
+	name := start.GetName()
+	argvs := start.GetArgv()
+	hasName := name != ""
+	hasArgv := len(argvs) > 0
+
+	if s.opts.MCPDeclaredOnly && (hasArgv || !hasName) {
+		return mcpStartPlan{}, connect.NewError(connect.CodePermissionDenied,
+			errors.New("this executor runs only MCP servers declared on its command line"))
+	}
+	if hasName == hasArgv {
+		return mcpStartPlan{}, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("mcp stdio: exactly one of name and argv is required"))
+	}
+	if hasName {
+		argv, ok := s.opts.MCPCommands[name]
+		if !ok {
+			return mcpStartPlan{}, connect.NewError(connect.CodePermissionDenied,
+				fmt.Errorf("mcp stdio: undeclared mcp command %q (this executor declares: %s)",
+					name, strings.Join(s.MCPCommandNames(), ", ")))
+		}
+		env := s.opts.Env
+		if env == nil {
+			env = os.Environ()
+		}
+		return mcpStartPlan{
+			argv:         append([]string(nil), argv...),
+			env:          env,
+			display:      name,
+			budgetKey:    mcpBudgetKeyNamePrefix + name,
+			declaredName: name,
+		}, nil
+	}
+
+	if argvs[0] == "" {
+		return mcpStartPlan{}, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("mcp stdio: argv[0] must not be empty"))
+	}
+	budgetKey := start.GetBudgetKey()
+	if budgetKey == "" {
+		return mcpStartPlan{}, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("mcp stdio: argv requires a budget_key"))
+	}
+	env := start.GetEnv()
+	for k := range env {
+		if err := secrets.ValidEnvName(k); err != nil {
+			return mcpStartPlan{}, connect.NewError(connect.CodeInvalidArgument,
+				fmt.Errorf("mcp stdio: env: %w", err))
+		}
+	}
+	return mcpStartPlan{
+		argv:      append([]string(nil), argvs...),
+		env:       s.definitionEnv(env),
+		display:   budgetKey,
+		budgetKey: mcpBudgetKeyDefPrefix + budgetKey,
+	}, nil
+}
+
+// definitionEnv is the environment an argv start runs under: the executor's
+// own minus every reserved rafiki variable, then the definition's env added.
+// A key the definition supplies replaces the executor's value rather than
+// leaving two entries, because a duplicate would leave the process reading
+// whichever the OS returns first.
+func (s *Server) definitionEnv(extra map[string]string) []string {
+	base := s.opts.Env
+	if base == nil {
+		base = os.Environ()
+	}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok {
+			continue
+		}
+		if paths.IsReservedEnvKey(k) {
+			continue
+		}
+		if _, overridden := extra[k]; overridden {
+			continue
+		}
+		out = append(out, kv)
+	}
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		out = append(out, k+"="+extra[k])
+	}
+	return out
+}
+
 // mcpSink serializes sends on one stream. Connect's server-side BidiStream is
 // not documented as safe for concurrent Send, and the stdout pump, the stderr
 // pump and the exit frame all send.
@@ -302,13 +479,14 @@ func (s *mcpSink) trySend(msg *executorpb.MCPStdioResponse) bool {
 	return s.stream.Send(msg) == nil
 }
 
-// MCPStdio hosts one declared MCP server process for one client session and
-// relays its stdio.
+// MCPStdio hosts one MCP server process for one client session and relays its
+// stdio.
 //
 // The executor relays BYTES and never parses MCP: stdout is opaque and the
-// caller frames it. The request carries only a name — the argv, env and cwd
-// belong to this machine's operator (D1/D2) — and the name is checked before
-// anything is spawned or even stat'd.
+// caller frames it. A start carries either a declared name, whose argv is the
+// operator's, or an argv env and budget key from a user definition. The start
+// is validated before anything is spawned or even stat'd, and MCPDeclaredOnly
+// refuses the definition form.
 //
 // One process exists for the life of its stream. Stream end (the caller going
 // away, the child being killed, a pod rolling) kills the process group, so no
@@ -334,28 +512,23 @@ func (s *Server) mcpStdio(
 	if start == nil {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("mcp stdio: first message must be a start"))
 	}
-	name := start.GetName()
-	argv, ok := s.opts.MCPCommands[name]
-	if !ok {
-		return connect.NewError(connect.CodePermissionDenied,
-			fmt.Errorf("mcp stdio: undeclared mcp command %q (this executor declares: %s)",
-				name, strings.Join(s.MCPCommandNames(), ", ")))
+	plan, err := s.resolveMCPStart(start)
+	if err != nil {
+		return err
 	}
+	argv := plan.argv
+	display := plan.display
 
-	budget := s.mcpBudget(name)
-	release, err := budget.acquire(name)
+	budget, release, err := s.acquireMCPStream(plan.budgetKey, display)
 	if err != nil {
 		return connect.NewError(connect.CodeResourceExhausted, fmt.Errorf("mcp stdio: %w", err))
 	}
 	defer release()
 
-	// argv is copied: the declared slice is the operator's, and this process
-	// must not be able to change what a later spawn runs.
+	// argv is copied: a declared slice is the operator's, and an argv from the
+	// daemon must not be observable after it is sent either.
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = s.opts.Env
-	if cmd.Env == nil {
-		cmd.Env = os.Environ()
-	}
+	cmd.Env = plan.env
 	cmd.Dir = s.opts.Root
 	// A server that forks (npx, a shell wrapper) dies whole only if it leads
 	// its own process group: without Setpgid the group kill below would either
@@ -370,14 +543,14 @@ func (s *Server) mcpStdio(
 	stdinR, stdinW, err := openPipe()
 	if err != nil {
 		budget.noteFailure(err.Error())
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdin pipe: %w", name, err))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdin pipe: %w", display, err))
 	}
 	stdoutR, stdoutW, err := openPipe()
 	if err != nil {
 		stdinR.Close()
 		stdinW.Close()
 		budget.noteFailure(err.Error())
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdout pipe: %w", name, err))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdout pipe: %w", display, err))
 	}
 	stderrR, stderrW, err := openPipe()
 	if err != nil {
@@ -386,7 +559,7 @@ func (s *Server) mcpStdio(
 		stdoutR.Close()
 		stdoutW.Close()
 		budget.noteFailure(err.Error())
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stderr pipe: %w", name, err))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stderr pipe: %w", display, err))
 	}
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
@@ -399,6 +572,10 @@ func (s *Server) mcpStdio(
 	if err := cmd.Start(); err != nil {
 		closeAll()
 		budget.noteFailure(err.Error())
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+			return connect.NewError(connect.CodeInvalidArgument,
+				fmt.Errorf("%q was not found on this machine; use an absolute path", argv[0]))
+		}
 		return connect.NewError(connect.CodeUnavailable,
 			fmt.Errorf("mcp stdio: spawning %q: %w", argv[0], err))
 	}
@@ -409,7 +586,11 @@ func (s *Server) mcpStdio(
 	stderrW.Close()
 	startedAt := time.Now()
 	pid := cmd.Process.Pid
-	slog.Debug("executor: mcp server started", "name", name, "program", argv[0], "pid", pid)
+	if plan.declaredName != "" {
+		slog.Debug("executor: mcp server started", "name", display, "program", argv[0], "pid", pid)
+	} else {
+		slog.Debug("executor: mcp server started", "name", display, "pid", pid)
+	}
 
 	// The process is this process's direct child, so Wait reaps it; it must be
 	// reaped exactly once, hence the single goroutine.
@@ -553,7 +734,7 @@ func (s *Server) mcpStdio(
 					stdinDone <- nil
 				} else {
 					stdinDone <- nil
-					slog.Debug("executor: mcp stdio stream ended", "name", name, "error", rerr)
+					slog.Debug("executor: mcp stdio stream ended", "name", display, "error", rerr)
 				}
 				return
 			}
@@ -561,14 +742,14 @@ func (s *Server) mcpStdio(
 				// The daemon is the only caller, so a second start is a bug
 				// loud enough to name rather than a condition to tolerate.
 				stdinDone <- connect.NewError(connect.CodeInvalidArgument,
-					fmt.Errorf("mcp stdio: %q: start sent more than once", name))
+					fmt.Errorf("mcp stdio: %q: start sent more than once", display))
 				return
 			}
 			if data := msg.GetStdin(); len(data) > 0 {
 				if _, werr := stdinW.Write(data); werr != nil {
 					// A write to a dead process's stdin is the process being
 					// gone, which the exit frame reports properly.
-					slog.Debug("executor: mcp stdio stdin write failed", "name", name, "error", werr)
+					slog.Debug("executor: mcp stdio stdin write failed", "name", display, "error", werr)
 					stdinDone <- nil
 					return
 				}
@@ -641,7 +822,7 @@ func (s *Server) mcpStdio(
 	tail := ring.tail()
 	budget.noteExit(killedByUs.Load(), time.Since(startedAt),
 		fmt.Sprintf("(%s): %s", mcpExitStatus(code, signal), tail))
-	slog.Info("executor: mcp server exited", "name", name, "pid", pid, "exitCode", code, "signal", signal, "error", waitErr)
+	slog.Info("executor: mcp server exited", "name", display, "pid", pid, "exitCode", code, "signal", signal, "error", waitErr)
 
 	if pumpErr != nil {
 		return pumpErr

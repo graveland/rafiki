@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"strings"
@@ -249,4 +250,46 @@ func TestExecutorServiceAppendSandboxMountRootArgsAppendsEachAsARepeatedFlag(t *
 func TestExecutorServiceAppendSandboxMountRootArgsRejectsRelativeBeforeInstalling(t *testing.T) {
 	_, err := appendSandboxMountRootArgs([]string{"executor", "serve"}, []string{"relative/root"})
 	assert.NewAborting(t).Error(err, "expected an error for a relative --sandbox-mount-root")
+}
+
+// serviceArgRecorder captures the spec installExecutorService writes so a test
+// can assert which flags reach the unit's argv.
+type serviceArgRecorder struct {
+	fakeExecutorBackend
+	spec serviceSpec
+}
+
+func (r *serviceArgRecorder) Install(spec serviceSpec) error {
+	r.spec = spec
+	r.installed = true
+	return nil
+}
+
+// --mcp-declared-only is passed through to the installed `executor serve` unit.
+func TestExecutorServicePassesMCPDeclaredOnly(t *testing.T) {
+	for _, declaredOnly := range []bool{false, true} {
+		t.Run(map[bool]string{false: "off", true: "on"}[declaredOnly], func(t *testing.T) {
+			c := assert.NewAborting(t)
+			isolateSetup(t)
+			rec := &serviceArgRecorder{}
+			orig := executorServiceBackendFor
+			executorServiceBackendFor = func() serviceBackend { return rec }
+			t.Cleanup(func() { executorServiceBackendFor = orig })
+
+			var buf strings.Builder
+			err := installExecutorService(executorInstallOptions{
+				ConnectSocket:   filepath.Join(t.TempDir(), "executor.sock"),
+				Credential:      "durable-credential",
+				Root:            t.TempDir(),
+				MCPDeclaredOnly: declaredOnly,
+			}, &buf)
+			c.Require().NoError(err, "installExecutorService")
+			c.True(rec.installed, "the backend was asked to install")
+			if declaredOnly {
+				c.True(slices.Contains(rec.spec.Args, "--mcp-declared-only"), "the unit argv omits --mcp-declared-only: %v", rec.spec.Args)
+			} else {
+				c.False(slices.Contains(rec.spec.Args, "--mcp-declared-only"), "the unit argv carries --mcp-declared-only when off: %v", rec.spec.Args)
+			}
+		})
+	}
 }

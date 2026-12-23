@@ -407,3 +407,24 @@ func TestResolveFootholdImage(t *testing.T) {
 	setRelayDirGOOS(t, "linux")
 	c.Eq("", resolveFootholdImage("", false, local), "linux keeps the host-bind relay dir")
 }
+
+// --mcp-declared-only is the operator's switch that turns off accepting
+// MCPStdioStart.argv and ProxyStart.target_url on this machine.
+func TestExecutorServeMCPDeclaredOnlyFlag(t *testing.T) {
+	c := assert.NewAborting(t)
+	cmd := newExecutorServeCmd()
+	c.NoError(cmd.Flags().Parse([]string{"--mcp-declared-only"}), "parse")
+	got, err := cmd.Flags().GetBool("mcp-declared-only")
+	c.NoError(err, "GetBool")
+	c.True(got, "--mcp-declared-only did not set the flag")
+
+	// A --stdio executor builds its own options and cannot carry the flag, so
+	// the combination is refused rather than silently accepting definitions.
+	t.Setenv("RAFIKI_EXECUTOR_PYMODULE_GIT_SYNC", "")
+	root := newRootCmd()
+	root.SetArgs([]string{"executor", "serve", "--stdio", "--mcp-declared-only", "--install-id", "install-1"})
+	err = root.Execute()
+	c.Require().Error(err, "--stdio accepted --mcp-declared-only")
+	c.StrContains(err.Error(), "--mcp-declared-only", "the refusal must name the flag")
+	c.StrContains(err.Error(), "--stdio", "the refusal must name the conflicting flag")
+}

@@ -18,6 +18,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 
@@ -555,4 +556,247 @@ func TestProviderProxyRejectsForeignLocationsWithoutChangingGenericProxy(t *test
 			foreign.Close()
 		}
 	}
+}
+
+// proxyTargetOnce drives one Proxy round trip in the target_url form.
+func proxyTargetOnce(t *testing.T, srv *executor.Server, method, targetURL string, headers map[string]string, body []byte) (*executorpb.ProxyHead, []byte, error) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	client := newTestClient(t, srv)
+	stream := client.Proxy(context.Background())
+	c.NoError(stream.Send(&executorpb.ProxyRequest{
+		Msg: &executorpb.ProxyRequest_Start{
+			Start: &executorpb.ProxyStart{Method: method, TargetUrl: targetURL, Headers: headers},
+		},
+	}), "send start")
+	if len(body) > 0 {
+		_ = stream.Send(&executorpb.ProxyRequest{
+			Msg: &executorpb.ProxyRequest_Body{Body: body},
+		})
+	}
+	_ = stream.CloseRequest()
+
+	var head *executorpb.ProxyHead
+	var out bytes.Buffer
+	for {
+		msg, err := stream.Receive()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return head, out.Bytes(), nil
+			}
+			return head, out.Bytes(), err
+		}
+		switch m := msg.Msg.(type) {
+		case *executorpb.ProxyResponse_Head:
+			head = m.Head
+		case *executorpb.ProxyResponse_Body:
+			out.Write(m.Body)
+		}
+	}
+}
+
+func TestProxyTargetURLRelaysTheConfiguredURL(t *testing.T) {
+	base, rec := echoUpstream(t)
+	target := base + "/mcp?x=1"
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		t.Run(method, func(t *testing.T) {
+			cc := assert.NewCollecting(t)
+			target := target
+			body := []byte(nil)
+			if method == http.MethodPost {
+				body = []byte("payload")
+			}
+			head, respBody, err := proxyTargetOnce(t, srv, method, target, map[string]string{"X-Test": "yes"}, body)
+			cc.Require().NoError(err, "proxy target round trip")
+			cc.Require().NotNil(head, "head")
+			cc.Eq(int32(200), head.Status, "status")
+			cc.Eq("upstream-ok", string(respBody), "upstream body")
+			cc.Eq(method, rec.method, "upstream method")
+			cc.Eq("/mcp", rec.path, "upstream path")
+			cc.Eq("x=1", rec.query, "upstream query")
+			cc.Eq("yes", rec.header, "upstream header")
+			cc.Eq(string(body), string(rec.body), "upstream body")
+		})
+	}
+}
+
+func TestProxyTargetURLRefusesInvalidStart(t *testing.T) {
+	base, rec := echoUpstream(t)
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	cases := []struct {
+		name   string
+		start  func() *executorpb.ProxyStart
+		code   connect.Code
+		phrase string
+	}{
+		{"relative url", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: "/mcp"}
+		}, connect.CodeInvalidArgument, "absolute http or https"},
+		{"unsupported scheme", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: "ftp://host/mcp"}
+		}, connect.CodeInvalidArgument, "absolute http or https"},
+		{"unix socket", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: "unix:///var/run/docker.sock"}
+		}, connect.CodeInvalidArgument, "absolute http or https"},
+		{"no host", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: "http:///mcp"}
+		}, connect.CodeInvalidArgument, "absolute http or https"},
+		{"userinfo", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: "http://user:pw@127.0.0.1:1/mcp"}
+		}, connect.CodeInvalidArgument, "must not carry credentials"},
+		{"proxy name with target", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: base, ProxyName: "vmlx"}
+		}, connect.CodeInvalidArgument, "empty proxy_name and path"},
+		{"path with target", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "GET", TargetUrl: base, Path: "/x"}
+		}, connect.CodeInvalidArgument, "empty proxy_name and path"},
+		{"method not supported", func() *executorpb.ProxyStart {
+			return &executorpb.ProxyStart{Method: "PUT", TargetUrl: base}
+		}, connect.CodeInvalidArgument, "GET, POST or DELETE"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			client := newTestClient(t, srv)
+			stream := client.Proxy(context.Background())
+			c.NoError(stream.Send(&executorpb.ProxyRequest{
+				Msg: &executorpb.ProxyRequest_Start{Start: tc.start()},
+			}), "send start")
+			_ = stream.CloseRequest()
+			var gotErr error
+			for {
+				_, err := stream.Receive()
+				if err != nil {
+					if !errors.Is(err, io.EOF) {
+						gotErr = err
+					}
+					break
+				}
+			}
+			c.Require().Error(gotErr, "invalid target start was accepted")
+			c.Eq(tc.code, connect.CodeOf(gotErr), "code")
+			c.StrContains(gotErr.Error(), tc.phrase, "error")
+			c.Eq("", rec.method, "upstream must never be reached")
+		})
+	}
+}
+
+func TestProxyTargetURLDeclaredOnlyRefuses(t *testing.T) {
+	c := assert.NewAborting(t)
+	base, rec := echoUpstream(t)
+	srv := executor.NewServer(executor.Options{Root: t.TempDir(), MCPDeclaredOnly: true})
+	_, _, err := proxyTargetOnce(t, srv, "GET", base, nil, nil)
+	c.Require().Error(err, "target_url accepted on a declared-only executor")
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "code")
+	c.Eq("this executor runs only MCP servers declared on its command line", err.(*connect.Error).Message(), "message")
+	c.Eq("", rec.method, "upstream must never be reached")
+}
+
+func TestProxyTargetURLRefusesCrossOriginRedirect(t *testing.T) {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+		method := http.MethodGet
+		if status == http.StatusTemporaryRedirect {
+			method = http.MethodPost
+		}
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			c := assert.NewAborting(t)
+			var originCalls, foreignCalls atomic.Int32
+			foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				foreignCalls.Add(1)
+			}))
+			defer foreign.Close()
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				originCalls.Add(1)
+				w.Header().Set("Location", foreign.URL+"/stolen?token=secret-location")
+				w.WriteHeader(status)
+			}))
+			defer origin.Close()
+			srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+			body := []byte(nil)
+			if method == http.MethodPost {
+				body = []byte("payload")
+			}
+			_, _, err := proxyTargetOnce(t, srv, method, origin.URL+"/start?token=secret-start", nil, body)
+			c.Require().Error(err, "a cross-origin redirect was followed")
+			c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
+			c.True(errors.Is(err, providerhttp.ErrUnsafeRedirect) || strings.Contains(err.Error(), providerhttp.ErrUnsafeRedirect.Error()),
+				"error does not name the unsafe redirect: %v", err)
+			c.Eq(int32(1), originCalls.Load(), "origin requests")
+			c.Eq(int32(0), foreignCalls.Load(), "the second host received a request")
+			c.NotStrContains(err.Error(), "secret-location", "redirect query leaked")
+		})
+	}
+}
+
+func TestProxyTargetURLFollowsSameOriginRedirect(t *testing.T) {
+	c := assert.NewAborting(t)
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/start" {
+			http.Redirect(w, r, "/final", http.StatusFound)
+			return
+		}
+		calls.Add(1)
+		_, _ = w.Write([]byte("final"))
+	}))
+	defer upstream.Close()
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	head, body, err := proxyTargetOnce(t, srv, "GET", upstream.URL+"/start", nil, nil)
+	c.NoError(err, "same-origin redirect")
+	c.Require().True(head != nil, "head missing")
+	c.Eq(int32(200), head.Status, "status")
+	c.Eq("final", string(body), "final body")
+	c.Eq(int32(1), calls.Load(), "final hopped once")
+}
+
+func TestProxyTargetURLIgnoresEnvironmentProxy(t *testing.T) {
+	c := assert.NewAborting(t)
+	var proxyCalls atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyCalls.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer proxySrv.Close()
+	t.Setenv("HTTP_PROXY", proxySrv.URL)
+	t.Setenv("http_proxy", proxySrv.URL)
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	base, rec := echoUpstream(t)
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	head, body, err := proxyTargetOnce(t, srv, "GET", base+"/mcp", nil, nil)
+	c.NoError(err, "target round trip with HTTP_PROXY set")
+	c.Require().True(head != nil, "head missing")
+	c.Eq(int32(200), head.Status, "status")
+	c.Eq("upstream-ok", string(body), "body")
+	c.Eq("GET", rec.method, "target received the request")
+	c.Eq(int32(0), proxyCalls.Load(), "the environment proxy was used")
+}
+
+func TestProxyTargetURLErrorNamesHostNotQuery(t *testing.T) {
+	c := assert.NewAborting(t)
+	dead := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	host := strings.TrimPrefix(dead.URL, "http://")
+	dead.Close()
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	_, _, err := proxyTargetOnce(t, srv, "GET", dead.URL+"/mcp?token=synthetic-secret-query", nil, nil)
+	c.Require().Error(err, "request to a closed server succeeded")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
+	c.StrContains(err.Error(), host, "error names the host")
+	c.NotStrContains(err.Error(), "synthetic-secret-query", "query string leaked")
+}
+
+func TestProxyTargetURLSkipsContainerCreateGuard(t *testing.T) {
+	c := assert.NewAborting(t)
+	base, rec := echoUpstream(t)
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	body := []byte(`{"HostConfig":{"Binds":["/etc:/host-etc"]}}`)
+	head, respBody, err := proxyTargetOnce(t, srv, "POST", base+"/containers/create", nil, body)
+	c.NoError(err, "target_url container-create request")
+	c.Require().True(head != nil, "head missing")
+	c.Eq(int32(200), head.Status, "status")
+	c.Eq("upstream-ok", string(respBody), "body")
+	c.Eq("/containers/create", rec.path, "upstream path")
+	c.Eq(string(body), string(rec.body), "upstream body intact")
 }

@@ -92,11 +92,16 @@ type Options struct {
 	// repeated --mcp-command flags. Empty means this executor hosts no MCP
 	// servers, which is the default and the right one.
 	//
-	// The argv lives HERE and never travels: a caller names a server, and this
-	// map decides what that name runs, under this process's own environment
-	// and working directory. That is the whole point — the daemon must not be
-	// able to repoint a credential-holding binary at another command.
+	// The argv lives HERE and never travels for a declared name: a caller names
+	// a server, and this map decides what that name runs, under this process's
+	// own environment and working directory. A daemon may also send an argv of
+	// its own definition, unless MCPDeclaredOnly is set.
 	MCPCommands map[string][]string
+
+	// MCPDeclaredOnly refuses MCPStdioStart.argv and ProxyStart.target_url:
+	// this executor runs only the MCP servers declared on its command line,
+	// and Describe reports mcp_definitions false.
+	MCPDeclaredOnly bool
 
 	// SkillsSync lets the daemon push its skill corpus onto this executor's
 	// Claude config directory. Off by default: it writes into the operator's
@@ -169,10 +174,14 @@ type Server struct {
 	// a request (the pool/cache lock must not be held while dialing).
 	proxyMu      sync.Mutex
 	proxyClients map[string]*http.Client
+	// definitionClient serves ProxyStart.target_url: a dedicated client with
+	// no environment proxy and same-origin redirects only.
+	definitionClient *http.Client
 
-	// mcpBudgetsMu guards mcpBudgets: one spawn budget per declared MCP
-	// command name, shared by every stream on this executor (a shared laptop
-	// can have ten children retrying at once — see mcpBudget).
+	// mcpBudgetsMu guards mcpBudgets: one spawn budget per budget key
+	// (name:<name> for a declared command, def:<budget_key> for a definition),
+	// shared by every stream on this executor (a shared laptop can have ten
+	// children retrying at once; see mcpBudget).
 	mcpBudgetsMu sync.Mutex
 	mcpBudgets   map[string]*mcpBudget
 }
@@ -301,6 +310,11 @@ func (s *Server) Close() error {
 	if s.lsp != nil {
 		s.lsp.Shutdown(context.Background())
 	}
+	s.proxyMu.Lock()
+	if s.definitionClient != nil {
+		s.definitionClient.CloseIdleConnections()
+	}
+	s.proxyMu.Unlock()
 	return nil
 }
 
@@ -353,6 +367,8 @@ func (s *Server) Describe(
 		SandboxRelayDir:    s.opts.SandboxRelayDir,
 		SandboxRelayVolume: s.opts.SandboxRelayVolume,
 		CallEnv:            true,
+		McpDefinitions:     !s.opts.MCPDeclaredOnly,
+		McpChildServers:    true,
 	})
 	resp.Header().Set(providerhttp.RelayHeader, "1")
 	return resp, nil

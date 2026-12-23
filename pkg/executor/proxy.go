@@ -23,9 +23,10 @@ import (
 )
 
 // ParseProxyFlags parses repeated --proxy name=base_url pairs into the
-// allowlist. This is the whole of what an executor will forward to: the
-// operator running this process decides what their own localhost is willing to
-// serve, and nothing the daemon sends can widen it.
+// allowlist. This is what an executor forwards to by NAME: the operator running
+// this process decides what their own localhost is willing to serve. A daemon
+// may also send a target_url of its own MCP definition, unless
+// MCPDeclaredOnly is set.
 func ParseProxyFlags(args []string) (map[string]string, error) {
 	out := make(map[string]string, len(args))
 	for _, a := range args {
@@ -95,23 +96,58 @@ func (s *Server) Proxy(
 	if start == nil {
 		return connect.NewError(connect.CodeInvalidArgument, errors.New("proxy: first message must be a start"))
 	}
-	base, ok := s.opts.Proxies[start.GetProxyName()]
-	if !ok {
+
+	// A target_url is a user's own MCP definition: a complete URL this daemon
+	// sent, reached with a dedicated client that ignores the environment proxy
+	// and follows same-origin redirects only. A proxy_name is the operator's
+	// declared base, forwarded as before.
+	targetURL := start.GetTargetUrl()
+	definition := targetURL != ""
+	var (
+		target     string
+		dialUnix   string
+		targetHost string
+	)
+	if s.opts.MCPDeclaredOnly && definition {
 		return connect.NewError(connect.CodePermissionDenied,
-			fmt.Errorf("proxy: undeclared proxy name %q", start.GetProxyName()))
+			errors.New("this executor runs only MCP servers declared on its command line"))
 	}
-	// A unix base names a socket, not an origin: the target is still built as
-	// an http:// URL — joinProxyPath keeps validating the path — and the dialer
-	// is what carries the socket. http/https bases join as before.
-	dialUnix := ""
-	httpBase := base
-	if strings.HasPrefix(base, "unix://") {
-		dialUnix = strings.TrimPrefix(base, "unix://")
-		httpBase = "http://docker"
-	}
-	target, err := joinProxyPath(httpBase, start.GetPath())
-	if err != nil {
-		return connect.NewError(connect.CodeInvalidArgument, err)
+	if definition {
+		if start.GetProxyName() != "" || start.GetPath() != "" {
+			return connect.NewError(connect.CodeInvalidArgument,
+				errors.New("proxy: target_url requires an empty proxy_name and path"))
+		}
+		u, uerr := validateTargetURL(targetURL)
+		if uerr != nil {
+			return connect.NewError(connect.CodeInvalidArgument, uerr)
+		}
+		targetHost = u.Host
+		switch start.GetMethod() {
+		case http.MethodGet, http.MethodPost, http.MethodDelete:
+		default:
+			return connect.NewError(connect.CodeInvalidArgument,
+				fmt.Errorf("proxy: method %q is not supported for a target_url (use GET, POST or DELETE)", start.GetMethod()))
+		}
+		target = targetURL
+	} else {
+		base, ok := s.opts.Proxies[start.GetProxyName()]
+		if !ok {
+			return connect.NewError(connect.CodePermissionDenied,
+				fmt.Errorf("proxy: undeclared proxy name %q", start.GetProxyName()))
+		}
+		// A unix base names a socket, not an origin: the target is still built
+		// as an http:// URL (joinProxyPath keeps validating the path) and the
+		// dialer is what carries the socket. http/https bases join as before.
+		httpBase := base
+		if strings.HasPrefix(base, "unix://") {
+			dialUnix = strings.TrimPrefix(base, "unix://")
+			httpBase = "http://docker"
+		}
+		var jerr error
+		target, jerr = joinProxyPath(httpBase, start.GetPath())
+		if jerr != nil {
+			return connect.NewError(connect.CodeInvalidArgument, jerr)
+		}
 	}
 
 	// A pipe body has no known length, so Go would send EVERY request chunked,
@@ -177,24 +213,38 @@ func (s *Server) Proxy(
 		}
 	}
 
-	client := http.DefaultClient
-	if dialUnix != "" {
-		client = s.unixProxyClient(start.GetProxyName(), dialUnix)
-	}
-
 	providerRelay := stream.RequestHeader().Get(providerhttp.RelayHeader) == "1"
-	if providerRelay {
-		client = providerhttp.Guarded(client)
+	var (
+		client *http.Client
+		resp   *http.Response
+	)
+	if definition {
+		client = s.definitionProxyClient()
+		resp, err = providerhttp.Do(client, req)
+	} else {
+		client = http.DefaultClient
+		if dialUnix != "" {
+			client = s.unixProxyClient(start.GetProxyName(), dialUnix)
+		}
+		if providerRelay {
+			client = providerhttp.Guarded(client)
+		}
+		resp, err = client.Do(req)
 	}
-	resp, err := client.Do(req)
-	if providerRelay && errors.Is(err, providerhttp.ErrUnsafeRedirect) {
+	if errors.Is(err, providerhttp.ErrUnsafeRedirect) && (providerRelay || definition) {
 		return connect.NewError(connect.CodeFailedPrecondition, providerhttp.ErrUnsafeRedirect)
 	}
 	if err != nil {
+		if definition {
+			// The host is the address the caller named; the query string may
+			// carry a credential and must not reach an error message.
+			return connect.NewError(connect.CodeUnavailable,
+				fmt.Errorf("proxy: %s: %w", targetHost, stripURLError(err)))
+		}
 		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("proxy: %s: %w", start.GetProxyName(), err))
 	}
 	defer resp.Body.Close()
-	if location := resp.Header.Get("Location"); providerRelay && location != "" && resp.StatusCode >= 300 && resp.StatusCode < 400 {
+	if location := resp.Header.Get("Location"); (providerRelay || definition) && location != "" && resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		current := req.URL
 		if resp.Request != nil {
 			current = resp.Request.URL
@@ -305,4 +355,44 @@ func (s *Server) unixProxyClient(name, socket string) *http.Client {
 	}
 	s.proxyClients[name] = c
 	return c
+}
+
+// validateTargetURL checks a user definition's complete URL: absolute http or
+// https with a host and no embedded credentials. The error never quotes the
+// raw URL because its query may carry a secret.
+func validateTargetURL(raw string) (*url.URL, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil, errors.New("proxy: target_url is not a valid URL")
+	}
+	if !u.IsAbs() || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("proxy: target_url must be an absolute http or https URL with a host")
+	}
+	if u.User != nil {
+		return nil, errors.New("proxy: target_url must not carry credentials")
+	}
+	return u, nil
+}
+
+// definitionProxyClient returns the shared client for ProxyStart.target_url:
+// no environment proxy, and same-origin redirects only.
+func (s *Server) definitionProxyClient() *http.Client {
+	s.proxyMu.Lock()
+	defer s.proxyMu.Unlock()
+	if s.definitionClient == nil {
+		s.definitionClient = providerhttp.Guarded(&http.Client{
+			Transport: &http.Transport{Proxy: nil},
+		})
+	}
+	return s.definitionClient
+}
+
+// stripURLError drops net/http's *url.Error wrapper, which quotes the whole
+// request URL including its query string.
+func stripURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
 }

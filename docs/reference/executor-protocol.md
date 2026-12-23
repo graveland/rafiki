@@ -421,7 +421,7 @@ Describe() → { executorId, platform, roots[], concurrency, isolation,
                workspaceMode, tools[], version, selfReportedLabels,
                proxies[], launchKinds[], skillsSync, pymodulesSync,
                sandboxMountRoots[], sandboxRelayDir, sandboxRelayVolume,
-               mcpCommands[], callEnv }
+               mcpCommands[], callEnv, mcpDefinitions, mcpChildServers }
 ```
 
 Unary. Called at startup and periodically to discover the executor's
@@ -449,9 +449,24 @@ operator declared with `--launch` that the daemon may host here via
 `AdminService.Launch`; the daemon still requires the child's ordinary executor
 selector to match, so a wrong entry costs a failed launch rather than admitting
 anyone. `mcpCommands[]` names the MCP server processes its operator declared
-with `--mcp-command` — the NAMES only; the argv lives on this machine and never
-travels (see "MCPStdio"). All of them default to EMPTY: with no flag the
-executor forwards nothing, hosts nothing and serves no MCP server. A machine volunteering to host other people's children because
+with `--mcp-command`, the NAMES only; a declared name's argv lives on this
+machine and never travels (see "MCPStdio"). All of them default to EMPTY: with
+no flag the executor forwards nothing, hosts nothing and serves no declared MCP
+server.
+
+`mcpDefinitions` (`DescribeResponse.mcp_definitions`, field 22) reports that
+this executor accepts `MCPStdioStart.argv` and `ProxyStart.target_url`, the
+daemon's user-defined MCP servers. It is true by default and false on an
+executor started with `--mcp-declared-only`, which refuses both forms with
+`PermissionDenied` and the message `this executor runs only MCP servers declared
+on its command line`. The daemon checks the bit on the SAME live connection
+before opening a stream and refuses to send a definition to an executor that
+does not report it: `executor <name> does not accept MCP definitions: upgrade
+it, or remove --mcp-declared-only` (the executor is named by its machine label,
+or its id when it has none). `mcpChildServers`
+(`DescribeResponse.mcp_child_servers`, field 23) is always true: a claude launch
+honours `ClaudeParams.mcp_servers` even on a `--mcp-declared-only` executor, so
+one bit cannot say both. A machine volunteering to host other people's children because
 someone forgot a flag is the self-report-gates-placement shape the isolation and
 workspace_mode rules exist to forbid — unlike those two fields, which the
 executor does not report at all. `skillsSync` and `pymodulesSync` self-report
@@ -1666,13 +1681,13 @@ A 1a client speaking raw argv is incompatible with a 1b daraja.
 ## MCPStdio
 
 ```
-MCPStdio() ⇄ stream { start{name} | stdin(bytes) }
+MCPStdio() ⇄ stream { start{name, argv[], env{}, budgetKey} | stdin(bytes) }
                  → stream { started{pid, program} | stdout(bytes)
                           | stderr(bytes) | exit{code, signal, stderr_tail} }
 ```
 
-Bidirectional streaming. Hosts ONE declared MCP server process for ONE client
-session and relays its stdio. This is how an MCP server that only exists on a
+Bidirectional streaming. Hosts ONE MCP server process for ONE client session
+and relays its stdio. This is how an MCP server that only exists on a
 workstation reaches a child of a cluster daemon: no TCP listener, no new
 credential, no new allowlist on the network — just the connection the executor
 already holds.
@@ -1682,15 +1697,38 @@ caller frames it; stderr is opaque and is never parsed as protocol. Same
 principle as the HTTP relay: rafiki does not care what protocol an endpoint
 speaks, only that it can reach it.
 
-**The argv lives on the executor.** The request carries a NAME, and the name is
-checked against `Options.MCPCommands` — the operator's `--mcp-command
-name=argv…` declarations — BEFORE anything is spawned or even stat'd. The
-matched process runs under the executor's own environment and `--root`
-working directory (which IS the executor's process working directory unless the
-operator passed `--root`), never the daemon's: credentials live on the machine that holds them, and nothing
-secret travels to the daemon. A compromised daemon gains the ability to name a
-declared command, and nothing more — no argv, no env, no cwd, and no way to run
-an undeclared binary.
+**Two forms, exactly one per start.** `start` carries either a `name` or an
+`argv`; both or neither is `InvalidArgument`.
+
+**The declared form.** The request carries a NAME, and the name is checked
+against `Options.MCPCommands`, the operator's `--mcp-command name=argv…`
+declarations, BEFORE anything is spawned or even stat'd. The matched process
+runs under the executor's own environment and `--root` working directory (which
+IS the executor's process working directory unless the operator passed
+`--root`), never the daemon's: credentials live on the machine that holds them,
+and nothing secret travels to the daemon.
+
+**The definition form.** `argv` runs directly, never through a shell, so an
+argument containing spaces, quotes or `$(…)` arrives literally. It requires a
+`budget_key` and is refused `InvalidArgument` without one. `budget_key` names
+its crash-loop and stream budget: budget keys are `name:<name>` for a declared
+command and `def:<budget_key>` for a definition, so the two forms never share
+one. A definition allows 64 concurrent streams and a declared name keeps 8. The
+environment is the executor's own minus every variable `paths.IsReservedEnvKey`
+reports (which includes the executor's own credential, `RAFIKI_*`, and the
+provider keys), then the definition's `env` added; env names pass
+`secrets.ValidEnvName`, and an error names the variable, never its value. A
+definition budget with no active stream, no cool-off and no failure in the
+window is dropped when a new budget is created, so the budget map cannot grow
+without limit. A program that cannot be found answers `"<program>" was not found
+on this machine; use an absolute path`.
+
+**The definition form is opt-in per machine.** `rafiki executor serve
+--mcp-declared-only` (passed through by `executor service install`) sets
+`Options.MCPDeclaredOnly`: `Describe` reports `mcp_definitions` false and both
+`argv` and `target_url` are refused with `PermissionDenied` and the message
+`this executor runs only MCP servers declared on its command line`. A `--stdio`
+executor cannot carry the flag and refuses the combination.
 
 The declared grammar is whitespace-separated words with a backslash escaping a
 space, a backslash or a quote. **No shell is involved**, so a glob or `$(…)` in
@@ -1736,8 +1774,9 @@ kill therefore happens either before `Wait` returns or immediately after it, and
 the stream-end watcher is stopped the instant the wait completes rather than
 being left able to fire during the exit drain.
 
-**Spawn budget (crash-loop guard), per declared NAME across the whole machine** —
-a shared laptop can have ten children retrying at once:
+**Spawn budget (crash-loop guard), per budget key across the whole machine:**
+`name:<name>` for a declared command, `def:<budget_key>` for a definition; a
+shared laptop can have ten children retrying at once:
 
 - a spawn that fails to start, or whose process dies within 5 s, counts as a
   failure;
@@ -1745,7 +1784,7 @@ a shared laptop can have ten children retrying at once:
   hourly crash is not a crash loop);
 - 3 failures within 60 s refuse new spawns for 60 s, answering with the last
   stderr tail;
-- at most 8 concurrent streams per name;
+- at most 8 concurrent streams per declared name (a definition allows 64);
 - **a kill this executor performed is neither a failure nor a success** — it
   leaves the record exactly as it was. Otherwise three ordinary child shutdowns
   inside a minute would quarantine a perfectly healthy server for the whole
@@ -1754,11 +1793,21 @@ a shared laptop can have ten children retrying at once:
 This is the half of supervision the daemon cannot do: it sees one child's
 dials, the executor sees the machine's.
 
-**A `url` server needs no new machinery.** It is dialled through the executor's
-existing HTTP relay (`--proxy`), whose meaning is deliberately protocol-agnostic:
-"an HTTP endpoint this executor will forward to". A request for `/` is served by
-the base URL as declared, path and all, so `--proxy codescan=http://host:8080/mcp`
-reaches `/mcp` rather than `/mcp/`.
+**A URL server has two forms.** A declared one is dialled through the executor's
+`--proxy` allowlist, whose meaning is deliberately protocol-agnostic: "an HTTP
+endpoint this executor will forward to". A request for `/` is served by the base
+URL as declared, path and all, so `--proxy codescan=http://host:8080/mcp`
+reaches `/mcp` rather than `/mcp/`. A user definition's `ProxyStart.target_url`
+is a complete URL the daemon sends instead of a declared name: it must be
+absolute `http` or `https` with a host and no userinfo, must carry an empty
+`proxy_name` and `path`, and accepts only GET, POST and DELETE. It uses a
+dedicated client with NO environment proxy and same-origin redirects only
+(`providerhttp.Guarded`); the docker container-create guard and unix-socket
+proxies do not apply to it. A cross-origin redirect is a `FailedPrecondition`
+with `providerhttp.ErrUnsafeRedirect`, and the second host receives nothing.
+Errors name the host, never the query string, which may carry a secret. On a
+`--mcp-declared-only` executor `target_url` is refused with the same
+`PermissionDenied` message as the argv form.
 
 **Credentials.** A stdio MCP server takes its credential from its process
 environment, and here that environment is the executor's own — readable at

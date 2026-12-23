@@ -760,6 +760,32 @@ func (p *Pool) SupportsCallEnv(executorID string) bool {
 	return lc.describe.GetCallEnv()
 }
 
+// SupportsMCPDefinitions reports whether executorID's live connection
+// advertised mcp_definitions in its Describe. An executor with no live
+// connection answers false: there is nothing to send a definition to.
+func (p *Pool) SupportsMCPDefinitions(executorID string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc, ok := p.live[executorID]
+	if !ok {
+		return false
+	}
+	return lc.describe.GetMcpDefinitions()
+}
+
+// SupportsMCPChildServers reports whether executorID's live connection
+// advertised mcp_child_servers in its Describe. An executor with no live
+// connection answers false.
+func (p *Pool) SupportsMCPChildServers(executorID string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc, ok := p.live[executorID]
+	if !ok {
+		return false
+	}
+	return lc.describe.GetMcpChildServers()
+}
+
 // OwnerOf returns the user id executorID serves, or "" when it has no live
 // connection or is unowned. It is the secrets path's re-check of what
 // selection already decided: values go only to an executor of the child's own
@@ -860,6 +886,46 @@ func (p *Pool) connectClientForProxy(executorID string, provider bool) (executor
 	}
 	if provider && !lc.providerRelay {
 		return nil, fmt.Errorf("executor %s: %w", executorID, providerhttp.ErrRelayUpgradeRequired)
+	}
+	return lc.client.inner, nil
+}
+
+// executorLabel is the name an operator knows an executor by: its machine
+// label when it has one, else its id.
+func executorLabel(e executors.Executor) string {
+	if name := e.Labels["machine"]; name != "" {
+		return name
+	}
+	return e.ID
+}
+
+// mcpDefinitionsUnsupportedError is the refusal a peer that does not report
+// mcp_definitions gets before any stream opens.
+type mcpDefinitionsUnsupportedError struct{ executor string }
+
+func (e *mcpDefinitionsUnsupportedError) Error() string {
+	return fmt.Sprintf("executor %s does not accept MCP definitions: upgrade it, or remove --mcp-declared-only", e.executor)
+}
+
+// connectClientForMCPDefinitions returns the raw generated Connect client for
+// executorID on the same connection that will carry the request, refusing an
+// executor whose Describe does not report mcp_definitions. The check runs
+// before anything is sent, so an old executor receives no definition.
+func (p *Pool) connectClientForMCPDefinitions(executorID string) (executorpbconnect.ExecutorServiceClient, error) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc, ok := p.live[executorID]
+	if !ok {
+		if _, parked := p.parked[executorID]; parked {
+			return nil, fmt.Errorf("executor %s: %w", executorID, ErrParked)
+		}
+		return nil, fmt.Errorf("executor %s: %w", executorID, ErrExecutorLost)
+	}
+	if lc.draining {
+		return nil, fmt.Errorf("executor %s: %w", executorID, ErrDraining)
+	}
+	if !lc.describe.GetMcpDefinitions() {
+		return nil, &mcpDefinitionsUnsupportedError{executor: executorLabel(lc.executor)}
 	}
 	return lc.client.inner, nil
 }

@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 
 	"connectrpc.com/connect"
 
 	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 )
 
 // proxyTransport is an http.RoundTripper that carries a request over an
@@ -24,6 +26,12 @@ type proxyTransport struct {
 	executorID string
 	proxyName  string
 	provider   bool
+	// targetURL carries a user MCP definition's complete URL; when set,
+	// proxyName is empty and this transport rides ProxyStart.target_url.
+	targetURL string
+	// targetHost is the host of targetURL for messages: never the whole URL,
+	// whose query may carry a secret.
+	targetHost string
 }
 
 // NewProxyTransport builds the relay transport for one provider on one
@@ -38,10 +46,52 @@ func NewProviderProxyTransport(p *Pool, executorID, proxyName string) http.Round
 	return &proxyTransport{pool: p, executorID: executorID, proxyName: proxyName, provider: true}
 }
 
+// NewMCPTargetTransport builds a relay transport for one user MCP definition's
+// complete URL on one executor. It checks the executor's mcp_definitions
+// capability at CONNECT time, before opening the stream, and refuses any
+// request whose URL is not exactly targetURL.
+func NewMCPTargetTransport(p *Pool, executorID, targetURL string) http.RoundTripper {
+	host := targetURL
+	if u, err := url.Parse(targetURL); err == nil && u.Host != "" {
+		host = u.Host
+	}
+	return &proxyTransport{pool: p, executorID: executorID, targetURL: targetURL, targetHost: host}
+}
+
+// isTarget reports whether this transport rides ProxyStart.target_url.
+func (t *proxyTransport) isTarget() bool { return t.targetURL != "" }
+
+// wrap prefixes an error with this transport's subject. A target is named by
+// host only; a declared proxy keeps its name.
+func (t *proxyTransport) wrap(err error) error {
+	if t.isTarget() {
+		return fmt.Errorf("execpool: mcp target %s: %w", t.targetHost, err)
+	}
+	return fmt.Errorf("execpool: proxy %q: %w", t.proxyName, err)
+}
+
 func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	client, err := t.pool.connectClientForProxy(t.executorID, t.provider)
-	if err != nil {
-		return nil, fmt.Errorf("execpool: proxy %q: %w", t.proxyName, err)
+	var (
+		client executorpbconnect.ExecutorServiceClient
+		err    error
+	)
+	if t.isTarget() {
+		if req.URL == nil || req.URL.String() != t.targetURL {
+			return nil, t.wrap(errors.New("request URL is not the configured target"))
+		}
+		client, err = t.pool.connectClientForMCPDefinitions(t.executorID)
+		if err != nil {
+			var unsupported *mcpDefinitionsUnsupportedError
+			if errors.As(err, &unsupported) {
+				return nil, err
+			}
+			return nil, t.wrap(err)
+		}
+	} else {
+		client, err = t.pool.connectClientForProxy(t.executorID, t.provider)
+		if err != nil {
+			return nil, t.wrap(err)
+		}
 	}
 	stream := client.Proxy(req.Context())
 	if t.provider {
@@ -52,15 +102,20 @@ func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	for k := range req.Header {
 		headers[k] = req.Header.Get(k)
 	}
+	start := &executorpb.ProxyStart{
+		Method:  req.Method,
+		Headers: headers,
+	}
+	if t.isTarget() {
+		start.TargetUrl = t.targetURL
+	} else {
+		start.ProxyName = t.proxyName
+		start.Path = req.URL.RequestURI()
+	}
 	if err := stream.Send(&executorpb.ProxyRequest{
-		Msg: &executorpb.ProxyRequest_Start{Start: &executorpb.ProxyStart{
-			ProxyName: t.proxyName,
-			Method:    req.Method,
-			Path:      req.URL.RequestURI(),
-			Headers:   headers,
-		}},
+		Msg: &executorpb.ProxyRequest_Start{Start: start},
 	}); err != nil {
-		return nil, fmt.Errorf("execpool: proxy %q: send start: %w", t.proxyName, err)
+		return nil, t.wrap(fmt.Errorf("send start: %w", err))
 	}
 
 	if req.Body != nil {
@@ -71,14 +126,14 @@ func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 				if err := stream.Send(&executorpb.ProxyRequest{
 					Msg: &executorpb.ProxyRequest_Body{Body: append([]byte(nil), buf[:n]...)},
 				}); err != nil {
-					return nil, fmt.Errorf("execpool: proxy %q: send body: %w", t.proxyName, err)
+					return nil, t.wrap(fmt.Errorf("send body: %w", err))
 				}
 			}
 			if rerr == io.EOF {
 				break
 			}
 			if rerr != nil {
-				return nil, fmt.Errorf("execpool: proxy %q: read request body: %w", t.proxyName, rerr)
+				return nil, t.wrap(fmt.Errorf("read request body: %w", rerr))
 			}
 		}
 	}
@@ -86,20 +141,20 @@ func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	// complete. Without it the executor's io.Pipe never reaches EOF and the
 	// upstream request never completes.
 	if err := stream.CloseRequest(); err != nil {
-		return nil, fmt.Errorf("execpool: proxy %q: close request: %w", t.proxyName, err)
+		return nil, t.wrap(fmt.Errorf("close request: %w", err))
 	}
 
 	first, err := stream.Receive()
 	if err != nil {
 		var refusal *connect.Error
-		if t.provider && errors.As(err, &refusal) && refusal.Code() == connect.CodeFailedPrecondition && refusal.Message() == providerhttp.ErrUnsafeRedirect.Error() {
+		if (t.provider || t.isTarget()) && errors.As(err, &refusal) && refusal.Code() == connect.CodeFailedPrecondition && refusal.Message() == providerhttp.ErrUnsafeRedirect.Error() {
 			return nil, providerhttp.ErrUnsafeRedirect
 		}
-		return nil, fmt.Errorf("execpool: proxy %q: %w", t.proxyName, err)
+		return nil, t.wrap(err)
 	}
 	head := first.GetHead()
 	if head == nil {
-		return nil, fmt.Errorf("execpool: proxy %q: first response message was not a head", t.proxyName)
+		return nil, t.wrap(errors.New("first response message was not a head"))
 	}
 	resp := &http.Response{
 		Status:     http.StatusText(int(head.GetStatus())),

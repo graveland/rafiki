@@ -79,6 +79,29 @@ func TestDescribeSandboxFields(t *testing.T) {
 	c.Eq("/srv/relay", resp.Msg.SandboxRelayDir, "SandboxRelayDir")
 }
 
+func TestDescribeMCPDefinitionCapabilities(t *testing.T) {
+	for _, declaredOnly := range []bool{false, true} {
+		name := "definitions accepted"
+		if declaredOnly {
+			name = "declared only"
+		}
+		t.Run(name, func(t *testing.T) {
+			cc := assert.NewCollecting(t)
+			srv := executor.NewServer(executor.Options{
+				Root:            t.TempDir(),
+				Concurrency:     6,
+				Version:         "test",
+				MCPDeclaredOnly: declaredOnly,
+			})
+			client := newTestClient(t, srv)
+			resp, err := client.Describe(context.Background(), connect.NewRequest(&executorpb.DescribeRequest{}))
+			cc.Require().NoError(err, "Describe")
+			cc.Eq(!declaredOnly, resp.Msg.McpDefinitions, "McpDefinitions")
+			cc.True(resp.Msg.McpChildServers, "McpChildServers is always true")
+		})
+	}
+}
+
 func TestHealthReportsNoRunningHandles(t *testing.T) {
 	c := assert.NewCollecting(t)
 	srv := executor.NewServer(executor.Options{Root: t.TempDir(), Concurrency: 6, Version: "test"})

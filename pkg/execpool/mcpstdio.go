@@ -15,6 +15,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 )
 
 // mcpStdioStartTimeout bounds how long a dial waits for the executor to report
@@ -22,8 +23,21 @@ import (
 // hang the child's first tool call.
 const mcpStdioStartTimeout = 10 * time.Second
 
-// MCPStdioTransport is an mcp.Transport that hosts one declared MCP server
-// process on an executor and relays its stdio.
+// MCPProcess is one process an executor starts from a user's own definition:
+// the argv to execute directly, the env added to the process environment, and
+// the budget key its crash-loop and stream budget is counted under. Label is
+// only for messages; argv and env are never logged.
+type MCPProcess struct {
+	Label     string
+	Argv      []string
+	Env       map[string]string
+	BudgetKey string
+}
+
+// MCPStdioTransport is an mcp.Transport that hosts one MCP server process on
+// an executor and relays its stdio. The process is either a command the
+// executor's operator declared by name, or an MCPProcess from a user's own
+// definition.
 //
 // It is the SDK's stdio seam and nothing more: the executor relays bytes, the
 // daemon frames newline-delimited JSON-RPC, and neither side parses the other's
@@ -34,6 +48,7 @@ type MCPStdioTransport struct {
 	pool       *Pool
 	executorID string
 	name       string
+	process    *MCPProcess
 
 	mu     sync.Mutex
 	exited bool
@@ -46,6 +61,38 @@ type MCPStdioTransport struct {
 // cannot hop machines mid-life.
 func NewMCPStdioTransport(p *Pool, executorID, name string) *MCPStdioTransport {
 	return &MCPStdioTransport{pool: p, executorID: executorID, name: name}
+}
+
+// NewMCPProcessTransport builds the transport for one process from a user's
+// own definition on one executor. It checks the executor's mcp_definitions
+// capability at CONNECT time, before opening the stream, so an executor that
+// does not accept definitions receives nothing.
+func NewMCPProcessTransport(p *Pool, executorID string, proc MCPProcess) *MCPStdioTransport {
+	copied := proc
+	copied.Argv = append([]string(nil), proc.Argv...)
+	if proc.Env != nil {
+		copied.Env = make(map[string]string, len(proc.Env))
+		for k, v := range proc.Env {
+			copied.Env[k] = v
+		}
+	}
+	return &MCPStdioTransport{pool: p, executorID: executorID, process: &copied}
+}
+
+// display is the name this transport's messages and logs use. It is never the
+// argv: a definition is known by its label, or by its budget key when the
+// caller supplied no label.
+func (t *MCPStdioTransport) display() string {
+	if t.process == nil {
+		return t.name
+	}
+	if t.process.Label != "" {
+		return t.process.Label
+	}
+	if t.process.BudgetKey != "" {
+		return t.process.BudgetKey
+	}
+	return "mcp definition"
 }
 
 // Exited reports whether the executor OBSERVED the server process end, and how.
@@ -74,11 +121,26 @@ func (t *MCPStdioTransport) Connect(ctx context.Context) (mcp.Connection, error)
 // beforeHandoff is a test seam for the race between Started and cancellation.
 func (t *MCPStdioTransport) connect(ctx context.Context, beforeHandoff func(context.Context)) (mcp.Connection, error) {
 	if t.pool == nil {
-		return nil, fmt.Errorf("execpool: mcp server %q: no executor pool", t.name)
+		return nil, fmt.Errorf("execpool: mcp server %q: no executor pool", t.display())
 	}
-	client, err := t.pool.connectClientFor(t.executorID)
-	if err != nil {
-		return nil, fmt.Errorf("execpool: mcp server %q: %w", t.name, err)
+	var (
+		client executorpbconnect.ExecutorServiceClient
+		err    error
+	)
+	if t.process != nil {
+		client, err = t.pool.connectClientForMCPDefinitions(t.executorID)
+		if err != nil {
+			var unsupported *mcpDefinitionsUnsupportedError
+			if errors.As(err, &unsupported) {
+				return nil, err
+			}
+			return nil, fmt.Errorf("execpool: mcp server %q: %w", t.display(), err)
+		}
+	} else {
+		client, err = t.pool.connectClientFor(t.executorID)
+		if err != nil {
+			return nil, fmt.Errorf("execpool: mcp server %q: %w", t.display(), err)
+		}
 	}
 	// NOT the caller's context: the session outlives the CONNECT (and a redial
 	// happens on a tool call's context, which is cancelled the moment that call
@@ -110,10 +172,15 @@ func (t *MCPStdioTransport) connect(ctx context.Context, beforeHandoff func(cont
 	}
 	if first.GetStarted() == nil {
 		abort()
-		return nil, fmt.Errorf("execpool: mcp server %q: first response message was not started", t.name)
+		return nil, fmt.Errorf("execpool: mcp server %q: first response message was not started", t.display())
 	}
-	slog.Debug("execpool: mcp server started", "server", t.name, "executor", t.executorID,
-		"pid", first.GetStarted().GetPid(), "program", first.GetStarted().GetProgram())
+	if t.process == nil {
+		slog.Debug("execpool: mcp server started", "server", t.display(), "executor", t.executorID,
+			"pid", first.GetStarted().GetPid(), "program", first.GetStarted().GetProgram())
+	} else {
+		slog.Debug("execpool: mcp server started", "server", t.display(), "executor", t.executorID,
+			"pid", first.GetStarted().GetPid())
+	}
 
 	pr, pw := io.Pipe()
 	conn := &mcpStdioConn{
@@ -129,7 +196,7 @@ func (t *MCPStdioTransport) connect(ctx context.Context, beforeHandoff func(cont
 	inner, err := (&mcp.IOTransport{Reader: conn, Writer: conn}).Connect(ctx)
 	if err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("execpool: mcp server %q: %w", t.name, err)
+		return nil, fmt.Errorf("execpool: mcp server %q: %w", t.display(), err)
 	}
 	return inner, nil
 }
@@ -142,9 +209,9 @@ func (t *MCPStdioTransport) connect(ctx context.Context, beforeHandoff func(cont
 func (t *MCPStdioTransport) dialError(err error) error {
 	if connect.CodeOf(err) == connect.CodeUnimplemented {
 		return fmt.Errorf("execpool: mcp server %q: executor %s does not implement MCPStdio — it is older than this daemon, so update the executor: %w",
-			t.name, t.executorID, err)
+			t.display(), t.executorID, err)
 	}
-	return fmt.Errorf("execpool: mcp server %q: %w", t.name, err)
+	return fmt.Errorf("execpool: mcp server %q: %w", t.display(), err)
 }
 
 // pump relay frames until the stream ends: stdout into the pipe the SDK reads,
@@ -158,7 +225,7 @@ func (t *MCPStdioTransport) pump(conn *mcpStdioConn, pw *io.PipeWriter) {
 			// process end — a disconnect, a rolling pod, a closed session. That
 			// is an ambiguous death, which the caller may retry (unlike an
 			// observed exit, which noteExited records).
-			pw.CloseWithError(fmt.Errorf("mcp server %q: stream ended: %w", t.name, err))
+			pw.CloseWithError(fmt.Errorf("mcp server %q: stream ended: %w", t.display(), err))
 			return
 		}
 		switch {
@@ -170,7 +237,7 @@ func (t *MCPStdioTransport) pump(conn *mcpStdioConn, pw *io.PipeWriter) {
 			}
 		case msg.GetStderr() != nil:
 			chunk := msg.GetStderr().GetData()
-			slog.Debug("execpool: mcp server stderr", "server", t.name, "executor", t.executorID,
+			slog.Debug("execpool: mcp server stderr", "server", t.display(), "executor", t.executorID,
 				"data", string(chunk))
 			tail = append(tail, chunk...)
 			if len(tail) > mcpStdioStderrMax {
@@ -184,7 +251,7 @@ func (t *MCPStdioTransport) pump(conn *mcpStdioConn, pw *io.PipeWriter) {
 				text = string(tail)
 			}
 			t.noteExited(status, text)
-			pw.CloseWithError(fmt.Errorf("mcp server %q exited (%s): %s", t.name, status, text))
+			pw.CloseWithError(fmt.Errorf("mcp server %q exited (%s): %s", t.display(), status, text))
 			return
 		}
 	}
@@ -211,8 +278,20 @@ func (t *MCPStdioTransport) start(ctx context.Context, stream mcpStdioStarter, t
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	start := &executorpb.MCPStdioStart{Name: t.name}
+	if t.process != nil {
+		env := make(map[string]string, len(t.process.Env))
+		for k, v := range t.process.Env {
+			env[k] = v
+		}
+		start = &executorpb.MCPStdioStart{
+			Argv:      append([]string(nil), t.process.Argv...),
+			Env:       env,
+			BudgetKey: t.process.BudgetKey,
+		}
+	}
 	sendErr := stream.Send(&executorpb.MCPStdioRequest{
-		Msg: &executorpb.MCPStdioRequest_Start{Start: &executorpb.MCPStdioStart{Name: t.name}},
+		Msg: &executorpb.MCPStdioRequest_Start{Start: start},
 	})
 	if sendErr != nil && !errors.Is(sendErr, io.EOF) {
 		return nil, sendErr

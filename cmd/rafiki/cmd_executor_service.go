@@ -99,6 +99,8 @@ func newExecutorServiceInstallCmd() *cobra.Command {
 	cmd.Flags().String("spill-dir", "", "where oversized results and background job output are written")
 	cmd.Flags().Int64("job-output-budget-mb", 0, "megabytes of background-job output retained per workspace")
 	cmd.Flags().StringArray("proxy", nil, "LLM endpoint this executor will forward to, name=base_url (repeatable) — the main reason to run an executor as a service")
+	cmd.Flags().Bool("mcp-declared-only", false, "refuse MCP server definitions sent by the daemon: this executor "+
+		"hosts only the MCP servers declared on its command line")
 	cmd.Flags().StringArray("mcp-command", nil, "MCP server process this executor will host for the daemon, "+
 		"name=argv (repeatable). The daemon names the server; the argv never leaves this machine")
 	cmd.Flags().StringArray("launch", nil, "child protocol this executor will host for the daemon, e.g. --launch claude "+
@@ -124,6 +126,7 @@ type executorInstallOptions struct {
 	Concurrency                                                            int
 	JobOutputBudgetMB                                                      int64
 	Proxy, MCPCommand, Launch, SandboxMountRoots                           []string
+	MCPDeclaredOnly                                                        bool
 	// Context carries the command's (or wizard's) cancellable context so the
 	// one-time enrollment exchange is interrupted by SIGINT exactly as it was
 	// before the refactor. A nil Context falls back to context.Background()
@@ -163,6 +166,7 @@ func runExecutorServiceInstall(cmd *cobra.Command, _ []string) error {
 	jobOutputBudgetMB, _ := cmd.Flags().GetInt64("job-output-budget-mb")
 	proxy, _ := cmd.Flags().GetStringArray("proxy")
 	mcpCommand, _ := cmd.Flags().GetStringArray("mcp-command")
+	mcpDeclaredOnly, _ := cmd.Flags().GetBool("mcp-declared-only")
 	launch, _ := cmd.Flags().GetStringArray("launch")
 	sandboxMountRoots, _ := cmd.Flags().GetStringArray("sandbox-mount-root")
 
@@ -185,6 +189,7 @@ func runExecutorServiceInstall(cmd *cobra.Command, _ []string) error {
 		JobOutputBudgetMB:  jobOutputBudgetMB,
 		Proxy:              proxy,
 		MCPCommand:         mcpCommand,
+		MCPDeclaredOnly:    mcpDeclaredOnly,
 		Launch:             launch,
 		SandboxMountRoots:  sandboxMountRoots,
 		Context:            cmd.Context(),
@@ -279,6 +284,9 @@ func installExecutorService(opts executorInstallOptions, out io.Writer) error {
 	args, err = appendMCPCommandArgs(args, opts.MCPCommand)
 	if err != nil {
 		return err
+	}
+	if opts.MCPDeclaredOnly {
+		args = append(args, "--mcp-declared-only")
 	}
 	if len(opts.Launch) > 0 {
 		// Same check `serve` makes at construction time (cmd_executor_serve.go) —
