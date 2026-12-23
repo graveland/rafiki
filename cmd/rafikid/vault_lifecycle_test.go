@@ -1275,7 +1275,9 @@ func TestVaultLifecycleResumeReopensARevokedToken(t *testing.T) {
 	ck.True(reopened, "the revoked row is reopened")
 	env, _ = f.resolve(t, t.Context(), "app")
 	ck.Eq("pg-secret-value", env["PGPASSWORD"], "a resumed child resolves again")
-	ck.Eq(3, f.fv.loginCount(), "the resumed child logged in with a fresh token")
+	// The late resolve on the exited child was refused before any Vault login,
+	// so only the first resolve and the resumed one logged in.
+	ck.Eq(2, f.fv.loginCount(), "only the live and resumed resolves logged in")
 }
 
 // TestVaultLifecycleResumePathReopensARevokedToken pins the CALL SITE: an explicit
@@ -1962,7 +1964,6 @@ func TestMaybeEndVaultDoesNotMarkUnderLifecycleClaim(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newVaultLifecycleFixture(t)
 	id := f.child(t, protocol.StatusExited, nil)
-	f.c.noteVaultUse(id)
 	if !f.c.spawnClaims.tryClaimStopped(id) {
 		t.Fatal("could not take the lifecycle claim")
 	}

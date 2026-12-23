@@ -1354,13 +1354,25 @@ func TestLateVaultResolveAfterUseEndedIsRefused(t *testing.T) {
 		ChildID: exitedID, Kind: protocol.KindFundi, Status: protocol.StatusExited,
 		OwnerUserID: f.owner, StartedAt: time.Now(),
 	})
-	f.c.noteVaultUse(exitedID)
 	f.c.maybeEndVault(exitedID)
 	_, err = rt.resolve(ctx, secrets.ChildIdentity{ChildID: exitedID, Owner: f.owner}, def)
 	ck.Require().Error(err, "a late resolve after exit minted a token")
 	ck.StrContains(err.Error(), "revoked", "late exit resolve refusal")
 	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_token WHERE child_id = $1`, exitedID).Scan(&n), "count tokens")
 	ck.Eq(0, n, "no Vault token row may exist after an exited child's end of use")
+
+	// A child that exits before its first resolve starts is refused by its
+	// exited state even when no end-of-use mark ever ran.
+	neverID := "c_exit_before_use_" + uniqueTestName()
+	f.c.st.Insert(&childstore.Session{
+		ChildID: neverID, Kind: protocol.KindFundi, Status: protocol.StatusExited,
+		OwnerUserID: f.owner, StartedAt: time.Now(),
+	})
+	_, err = rt.resolve(ctx, secrets.ChildIdentity{ChildID: neverID, Owner: f.owner}, def)
+	ck.Require().Error(err, "a resolve for an exited child that never resolved before must be refused")
+	ck.StrContains(err.Error(), "revoked", "exited-child refusal")
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_token WHERE child_id = $1`, neverID).Scan(&n), "count tokens")
+	ck.Eq(0, n, "no Vault token row may exist for an exited child")
 }
 
 // A definition pointing at a private hostname is refused by the same guarded

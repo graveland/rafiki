@@ -44,9 +44,9 @@ type vaultRuntime struct {
 	// aborted spawn). SetVault installs it: a late background resolve must not
 	// mint or store a credential after that point.
 	tokenEnded func(childID string) bool
-	// noteUse records that a child attempted a Vault resolve, so its exit knows
-	// it may have a resolve in flight. SetVault installs it.
-	noteUse func(childID string)
+	// resolveAllowed reports whether a Vault resolve for a child is allowed now
+	// (not an exited child with no relaunch). SetVault installs it.
+	resolveAllowed func(childID string) bool
 
 	// putToken is *vaultdb.Store's PutToken in production; a test substitutes it
 	// to exercise a store write that fails after Vault has already issued a
@@ -97,6 +97,18 @@ func newVaultRuntime(client *vault.Client, signer *vault.Signer, store *vaultdb.
 	}, nil
 }
 
+// authDenied reports whether the child's Vault use is over or its state refuses
+// a resolve right now.
+func (v *vaultRuntime) authDenied(childID string) bool {
+	if v.tokenEnded != nil && v.tokenEnded(childID) {
+		return true
+	}
+	if v.resolveAllowed != nil && !v.resolveAllowed(childID) {
+		return true
+	}
+	return false
+}
+
 // childToken returns the child's live Vault token, logging in and sealing a new
 // one when the row is absent or expired. A REVOKED row is final: the login's
 // token is refused rather than stored, so a late resolve cannot turn an ended
@@ -111,7 +123,7 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	if id.ChildID == "" || id.Owner == "" {
 		return "", errors.New("vault: a child token needs a child id and an owner")
 	}
-	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+	if v.authDenied(id.ChildID) {
 		return "", errors.New("the child's Vault token is revoked")
 	}
 	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
@@ -125,11 +137,8 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		return "", fmt.Errorf("vault: waiting for this child's Vault login ended: %w", ctx.Err())
 	}
 	defer unlock()
-	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+	if v.authDenied(id.ChildID) {
 		return "", errors.New("the child's Vault token is revoked")
-	}
-	if v.noteUse != nil {
-		v.noteUse(id.ChildID)
 	}
 	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err
@@ -167,7 +176,7 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		return "", errors.New("vault: login returned a token with no accessor")
 	}
-	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+	if v.authDenied(id.ChildID) {
 		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		return "", errors.New("the child's Vault token is revoked")
 	}
@@ -184,7 +193,7 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	}
 	// A use end that raced the store write is final: revoke the token just
 	// stored and tombstone the row so nothing later reuses it.
-	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+	if v.authDenied(id.ChildID) {
 		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		_ = v.store.MarkTokenRevoked(context.WithoutCancel(ctx), id.ChildID)
 		return "", errors.New("the child's Vault token is revoked")
@@ -298,7 +307,7 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 	if err != nil {
 		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 	}
-	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+	if v.authDenied(id.ChildID) {
 		return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
 	}
 	sec, err := v.client.Read(ctx, token, def.Path, def.KVVersion)
@@ -316,7 +325,7 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 		return nil, err
 	}
 
-	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+	if v.authDenied(id.ChildID) {
 		v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
 		return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
 	}
@@ -334,7 +343,7 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 			v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
 			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 		}
-		if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		if v.authDenied(id.ChildID) {
 			// The use ended while this resolution was being stored: end the row
 			// and revoke the lease rather than leave a live credential behind.
 			if endErr := v.store.EndResolution(context.WithoutCancel(ctx), rowID); endErr != nil {
@@ -348,7 +357,7 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 		// renewal at two thirds of the lease instead of waiting out the tick.
 		v.wakeRenewer()
 	} else {
-		if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		if v.authDenied(id.ChildID) {
 			return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
 		}
 		if err := v.store.PutStatic(ctx, id.Owner, def.ID, def.Version, values, scrubbed); err != nil {

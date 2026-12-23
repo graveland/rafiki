@@ -724,11 +724,11 @@ type Controller struct {
 	// relaunch reopens the child. Guarded by vaultEndedMu.
 	vaultEndedMu sync.Mutex
 	vaultEnded   map[string]struct{}
-	// vaultUsed remembers children that attempted a Vault resolve, so an exit
-	// can tell a child that may still have a resolve in flight from one that
-	// never used Vault.
-	vaultUsedMu sync.Mutex
-	vaultUsed   map[string]struct{}
+	// vaultRelaunching holds children whose relaunch has reopened the Vault
+	// transition and not yet committed or rolled back, so a resolve during that
+	// window is allowed even before the child goes live.
+	vaultRelaunchMu  sync.Mutex
+	vaultRelaunching map[string]struct{}
 	// warningsMu serializes appends to a spawn/resume warning slice and the
 	// copies read back from it: a startup-probe timeout can let the runtime
 	// build keep appending after Spawn reads the slice.
