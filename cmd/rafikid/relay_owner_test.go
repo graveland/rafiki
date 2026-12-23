@@ -42,7 +42,6 @@ func relaySandbox(id, owner string) fakeMCPExec {
 // Every executor here matches on labels and name, so ownership and order are
 // the only things that can decide.
 func TestRelayOwnershipDecidesTheExecutor(t *testing.T) {
-	const cfg = `{"mcpServers":{"hesabu":{"via_executor":{"selector":"role=workstation","command":"hesabu"}}}}`
 	provider := providers.Provider{
 		Name: "vmlx",
 		Kind: providers.KindAnthropic,

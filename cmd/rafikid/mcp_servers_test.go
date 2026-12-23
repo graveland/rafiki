@@ -1129,7 +1129,7 @@ type exitOnCallConn struct {
 func (c *exitOnCallConn) Write(ctx context.Context, msg jsonrpc.Message) error {
 	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "tools/call" {
 		c.exited.Store(true)
-		_ = c.Connection.Close()
+		_ = c.Close()
 		return net.ErrClosed
 	}
 	return c.Connection.Write(ctx, msg)
