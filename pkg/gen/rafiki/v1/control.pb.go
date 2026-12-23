@@ -2805,7 +2805,7 @@ type SpawnRequest struct {
 	// are dropped, and a question that was already open wakes the spawner once
 	// rather than on every later settle. Under EITHER policy a turn that ends
 	// while the child waits on a background job it started, or on a child of its
-	// own that is going to wake it, wakes the spawner only on those same
+	// own that still has work, wakes the spawner only on those same
 	// conditions: the child is waiting, not settled. Any other value is
 	// InvalidArgument.
 	// Child-allowed: it only reduces notifications.

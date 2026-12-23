@@ -422,6 +422,10 @@ type Controller struct {
 	// hand-built Controller needs no constructor work.
 	questionAskedMu  sync.Mutex
 	askedSinceSettle map[string]bool
+	// withheldSettles, also under questionAskedMu, holds the children whose
+	// turn-end settle was dropped only because their own children still had
+	// work (releaseWithheld sends it).
+	withheldSettles map[string]bool
 
 	// evbuf coalesces externally-injected agent events (subagent settles,
 	// budget warnings, executor loss) into debounced frames so N events

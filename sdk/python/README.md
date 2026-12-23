@@ -83,7 +83,7 @@ quiet = c.spawn("audit this", kind="fundi", skip_derived_index=True)
 # the child asked or revised since its last settle, a turn error, the child's
 # own budget cap, or exit/failure; the default (unset, i.e. "all") wakes it on
 # every settle and heartbeat, except a turn that ends while the child waits on a
-# background job or on a child of its own that is going to wake it, which uses
+# background job or on a child of its own that still has work, which uses
 # the "result" list under either policy (the child is waiting, not settled). Set at spawn and not inherited;
 # only an operator's set_settings changes it later. Anything else raises
 # ValueError.

@@ -152,7 +152,7 @@ client.delete_model_alias(&pb::DeleteModelAliasRequest { name: "ds".into() }).aw
 result, a question the child asked or revised since its last settle, a turn
 error, the child's own budget cap, or exit/failure. Under either policy a turn
 that ends while the child waits on a background job or on a child of its own
-that is going to wake it uses the `"result"` list (the child is waiting, not
+that still has work uses the `"result"` list (the child is waiting, not
 settled). Anything else is refused
 `invalid_argument`. Set `notify` on the
 generated `SpawnRequest` (`notify: "result".into()`); no wrapper is added.

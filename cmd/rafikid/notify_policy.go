@@ -80,15 +80,12 @@ func (s *turnOutcomeStore) uncleanPending(childID string) bool {
 // terminates.
 const maxWakeChain = 64
 
-// awaitsChildWake reports whether a direct child of childID is certain to start
-// another turn of childID. It must not count a child that can stop silently: the
-// caller withholds childID's settle on the strength of this answer, and nobody
-// would ever wake either of them.
-//
-// A script's exit always wakes its parent. A fundi or claude child wakes it on
-// turn end only under the default notify policy, and will reach a turn end if it
-// is working, or is idle and itself waiting on a job or a child. A native
-// subagent has no settle of its own, and a budget-halted child runs no turn.
+// awaitsChildWake reports whether a direct child of childID still has work that
+// can start another turn of childID: it is working, or is idle and itself
+// waiting on a job or a child. The notify policy does not enter into it. A quiet
+// child counts although it can stop without waking anyone, so every dropped
+// settle runs releaseWithheld over its ancestors. A native subagent has no settle
+// of its own, and a budget-halted child runs no turn.
 func (c *Controller) awaitsChildWake(childID string, depth int) bool {
 	if depth == 0 {
 		return false
@@ -105,12 +102,6 @@ func (c *Controller) awaitsChildWake(childID string, depth int) bool {
 				continue
 			}
 		}
-		if kid.Kind == protocol.KindScript {
-			return true
-		}
-		if kid.NotifyPolicy == protocol.NotifyResult {
-			continue
-		}
 		if _, halted := c.budgetHalted(kid.ChildID); halted {
 			continue
 		}
@@ -122,16 +113,64 @@ func (c *Controller) awaitsChildWake(childID string, depth int) bool {
 	return false
 }
 
+// setWithheld records whether childID's last turn-end settle is owed to its
+// spawner: dropped only because one of its children still had work.
+func (c *Controller) setWithheld(childID string, withheld bool) {
+	c.questionAskedMu.Lock()
+	defer c.questionAskedMu.Unlock()
+	if !withheld {
+		delete(c.withheldSettles, childID)
+		return
+	}
+	if c.withheldSettles == nil {
+		c.withheldSettles = make(map[string]bool)
+	}
+	c.withheldSettles[childID] = true
+}
+
+// takeWithheld consumes childID's owed settle, so concurrent releases send it
+// once.
+func (c *Controller) takeWithheld(childID string) bool {
+	c.questionAskedMu.Lock()
+	defer c.questionAskedMu.Unlock()
+	owed := c.withheldSettles[childID]
+	delete(c.withheldSettles, childID)
+	return owed
+}
+
+// releaseWithheld sends the settle each ancestor of childID is still owed once
+// nothing beneath it can wake it any more. Without it, a quiet child that stops
+// with no result would leave its parent asleep and its grandparent never told.
+func (c *Controller) releaseWithheld(childID string) {
+	id := childID
+	for range maxWakeChain {
+		parent, ok := c.st.ParentOf(id)
+		if !ok || parent == "" {
+			return
+		}
+		id = parent
+		snap, ok := c.st.Get(id)
+		if !ok || snap.Status != protocol.StatusIdle ||
+			c.runningJobsFor(id) > 0 || c.awaitsChildWake(id, maxWakeChain) {
+			continue
+		}
+		if c.takeWithheld(id) {
+			c.notifySubagentSettled(id, c.settleReason(id), "", "")
+		}
+	}
+}
+
 // notifyTurnEnd is the turn-end settle: the same fan-out as notifySubagentSettled,
 // dropped for a quiet child that left nothing for its spawner, AND for any
 // child (either policy) that ended its turn while a background job it started
-// is still running or one of its children is going to wake it. That child is
+// is still running or one of its children still has work. That child is
 // waiting, not settled: the job's exit notice or the child's settle starts its
 // next turn, and THAT turn's settle is the one the spawner needs — notifying
 // here wakes the spawner (steering it, if it is mid-turn) just to watch the
 // child wait. A waiting child that left something actionable (actionableSettle)
 // still wakes its spawner under either policy. An open schedule or queued
-// events do not count.
+// events do not count. A settle dropped only for a child's sake is owed to the
+// spawner until a later turn end or releaseWithheld.
 //
 // checkTaskResidue still runs on a dropped settle (it nudges the child itself).
 func (c *Controller) notifyTurnEnd(childID string) {
@@ -140,6 +179,8 @@ func (c *Controller) notifyTurnEnd(childID string) {
 	// (wakesSpawner returns true on newQuestion), so the wake it was recorded
 	// for is the wake it gets.
 	newQuestion := c.takeQuestionAsked(childID)
+	// This turn end replaces whatever an earlier one still owed.
+	c.setWithheld(childID, false)
 	snap, ok := c.st.Get(childID)
 	if ok {
 		unclean := c.turnOutcomes.uncleanPending(childID)
@@ -150,6 +191,7 @@ func (c *Controller) notifyTurnEnd(childID string) {
 		// doc comment): treat it like a quiet turn end under either policy.
 		waitingOnJob := c.runningJobsFor(childID) > 0
 		waitingOnChildren := c.awaitsChildWake(childID, maxWakeChain)
+		owed := wake && waitingOnChildren && !waitingOnJob && !actionable
 		if (waitingOnJob || waitingOnChildren) && !actionable {
 			wake = false
 		}
@@ -162,6 +204,8 @@ func (c *Controller) notifyTurnEnd(childID string) {
 				"waitingOnJob", waitingOnJob, "waitingOnChildren", waitingOnChildren)
 			c.turnOutcomes.take(childID)
 			c.checkTaskResidue(childID)
+			c.setWithheld(childID, owed)
+			c.releaseWithheld(childID)
 			return
 		}
 	}

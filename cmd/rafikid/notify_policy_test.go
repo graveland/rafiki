@@ -602,9 +602,7 @@ func TestNotifyTurnEndAfterJobExitWakesSpawner(t *testing.T) {
 }
 
 // TestNotifyTurnEndWaitingOnChildren: a child that ended its turn while one of
-// its own children is going to wake it is waiting, not settled. A child that
-// can finish silently must not count, or neither it nor its spawner is ever
-// woken.
+// its own children still has work is waiting, not settled.
 func TestNotifyTurnEndWaitingOnChildren(t *testing.T) {
 	type sub struct {
 		id, parent, kind, notify string
@@ -628,11 +626,11 @@ func TestNotifyTurnEndWaitingOnChildren(t *testing.T) {
 		{name: "quiet script", subs: []sub{{id: "c_g1", kind: protocol.KindScript, notify: protocol.NotifyResult, status: streaming}}},
 		{name: "idle child", subs: []sub{{id: "c_g1", status: idle}}, notified: true},
 		{name: "exited child", subs: []sub{{id: "c_g1", status: protocol.StatusExited}}, notified: true},
-		{name: "quiet working child", subs: []sub{{id: "c_g1", notify: protocol.NotifyResult, status: streaming}}, notified: true},
+		{name: "quiet working child", subs: []sub{{id: "c_g1", notify: protocol.NotifyResult, status: streaming}}},
 		{name: "grandchild behind a quiet child", subs: []sub{
 			{id: "c_g1", notify: protocol.NotifyResult, status: idle},
 			{id: "c_gg1", parent: "c_g1", status: streaming},
-		}, notified: true},
+		}},
 		{name: "native child", subs: []sub{{id: "c_g1", native: true, status: streaming}}, notified: true},
 		{name: "budget halted child", subs: []sub{{id: "c_g1", status: idle, job: true}},
 			set: func(c *Controller) { c.breaches.mark("c_g1") }, notified: true},
@@ -674,4 +672,37 @@ func TestNotifyTurnEndWaitingOnChildren(t *testing.T) {
 			ck.Len(coordBatches(cap), want, "spawner batches")
 		})
 	}
+}
+
+// TestNotifyTurnEndWithheldSettleIsSentWhenTheLastChildStopsSilently: a quiet
+// child that stops with no result wakes nobody, so the settle its parent was
+// owed goes out then, and only then, and only once.
+func TestNotifyTurnEndWithheldSettleIsSentWhenTheLastChildStopsSilently(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c, clk, cap := settleFixture(t)
+	for _, id := range []string{"c_g1", "c_g2"} {
+		c.st.Insert(&childstore.Session{
+			ChildID: id, NotifyPolicy: protocol.NotifyResult,
+			Status: protocol.StatusStreaming, StartedAt: time.Now(),
+			Labels: map[string]string{childstore.LabelParent: "c_w1", childstore.LabelRoot: "c_coord"},
+		})
+	}
+	ck.Require().NoError(c.st.Update("c_w1", func(s *childstore.Session) { s.Status = protocol.StatusIdle }))
+	stop := func(id string) {
+		ck.Require().NoError(c.st.Update(id, func(s *childstore.Session) { s.Status = protocol.StatusIdle }))
+		c.notifyTurnEnd(id)
+		clk.Advance(6 * time.Second)
+	}
+
+	c.notifyTurnEnd("c_w1")
+	stop("c_g1")
+	ck.Empty(coordBatches(cap), "one child is still working")
+
+	stop("c_g2")
+	ck.Require().Len(coordBatches(cap), 1, "the owed settle must be sent")
+	ck.StrContains(strings.Join(coordBatches(cap)[0].fragments, "\n"), "c_w1")
+
+	c.notifyTurnEnd("c_g2")
+	clk.Advance(6 * time.Second)
+	ck.Len(coordBatches(cap), 1, "an owed settle is sent once")
 }

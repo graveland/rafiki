@@ -193,7 +193,7 @@ func (AgentSpawnBlueprint) InputSchema() Schema {
 				},
 				Required: []string{"scope"}},
 			{Name: "notify", Type: "string", Enum: []string{"all", "result"},
-				Description: "When this agent's progress wakes you. \"all\" (default): every time it finishes a turn, plus a periodic heartbeat while it works, except a turn that ends while the agent waits on a background job it started or on an agent of its own that will wake it — that wakes you only for the reasons listed under \"result\". \"result\": only when a turn ends with a result recorded (agent_result), a question the agent asked or revised in that turn, or an error, when its own budget cap is hit, or when it exits or fails; a question that stays open wakes you once, not on every later turn. Use \"result\" for a coordinator or any long-running agent you will not babysit, and tell it in its prompt to end with agent_result."},
+				Description: "When this agent's progress wakes you. \"all\" (default): every time it finishes a turn, plus a periodic heartbeat while it works, except a turn that ends while the agent waits on a background job it started or on an agent of its own that still has work — that wakes you only for the reasons listed under \"result\". \"result\": only when a turn ends with a result recorded (agent_result), a question the agent asked or revised in that turn, or an error, when its own budget cap is hit, or when it exits or fails; a question that stays open wakes you once, not on every later turn. Use \"result\" for a coordinator or any long-running agent you will not babysit, and tell it in its prompt to end with agent_result."},
 		},
 		Required: []string{"prompt"},
 	}

@@ -300,12 +300,12 @@ woken only when something needs it:
 
 A plain turn-end settle and the heartbeats are dropped. Under EITHER policy, a
 turn that ends while the child is waiting on a background job it started, or on
-a child of its own that is going to wake it, wakes the spawner only on the same
+a child of its own that still has work, wakes the spawner only on the same
 conditions as `result`: it is waiting, not settled, and the job's exit message
-or the child's settle starts its next turn. A child of its own counts if it is a
-script still running, or a `notify: all` agent that is working or itself waiting
-this way; a `result` or budget-halted child can stop silently, so it does not
-count. The
+or the child's settle starts its next turn. A child of its own counts, under
+either policy, while it is working or itself waiting this way, unless it is
+budget-halted. If the last such child stops without waking it, the notice that
+was held back is sent then. The
 coordinator must therefore end its work with `agent_result` (or ask the
 operator with `question_create`; a top-level `agent_report kind=question` is
 refused): an ending with neither wakes nobody, and a quiet agent that went idle

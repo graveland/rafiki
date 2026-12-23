@@ -537,7 +537,7 @@ class Client:
         inherited and a resume never re-resolves it. ``None`` leaves it unset,
         which the daemon reads as ``"all"``: every settle and heartbeat wakes
         the spawner, except a turn that ends while the child waits on a
-        background job or on a child of its own that is going to wake it — it
+        background job or on a child of its own that still has work — it
         is waiting, not settled, so that wakes the spawner only for the reasons
         ``"result"`` lists below. ``"result"``
         wakes it only for a recorded result (``agent_result``), a pending
