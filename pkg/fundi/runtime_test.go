@@ -18,7 +18,6 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"go.graveland.dev/rafiki/pkg/agentloop"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
@@ -1053,7 +1052,7 @@ func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
 	c.Require().NoError(err, "BuildRuntime must ignore MCPConfig when MCPSource is set")
 	defer shutdown()
 	c.Eq(int32(1), calls.Load(), "MCPSource calls at start")
-	var ts agentloop.ToolSet = eng.tools
+	ts := eng.tools
 	if wrapped, ok := ts.(toolSetWithConvID); ok {
 		ts = wrapped.ToolSet
 	}
@@ -1122,7 +1121,7 @@ func TestBuildRuntimeMCPConfigReloadsOnRebuild(t *testing.T) {
 	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
 	c.Require().NoError(err, "BuildRuntime")
 	defer shutdown()
-	var ts agentloop.ToolSet = eng.tools
+	ts := eng.tools
 	if wrapped, ok := ts.(toolSetWithConvID); ok {
 		ts = wrapped.ToolSet
 	}

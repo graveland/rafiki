@@ -559,7 +559,8 @@ func TestMCPClientCloseDuringDialLeaksNoGoroutine(t *testing.T) {
 	<-dialStarted
 	client.Close()
 	select {
-	case <-done:
+	case err := <-done:
+		c.Error(err, "a call waiting on a closed client must fail")
 	case <-time.After(2 * time.Second):
 		t.Fatal("the waiting call did not return after Close")
 	}

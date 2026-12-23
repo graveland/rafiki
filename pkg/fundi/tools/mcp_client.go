@@ -737,25 +737,6 @@ func (c *MCPClient) noteDead(sess *mcp.ClientSession) {
 	}
 }
 
-// dropSession drops the current session without marking the client closed.
-// It exists for tests that model a session dying while the server stays up.
-func (c *MCPClient) dropSession() {
-	c.mu.Lock()
-	sess := c.sess
-	cancel := c.sessCancel
-	c.sess = nil
-	c.health = nil
-	c.sessCancel = nil
-	c.tools = nil
-	c.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if sess != nil {
-		_ = sess.Close()
-	}
-}
-
 func (c *MCPClient) currentSession() *mcp.ClientSession {
 	c.mu.Lock()
 	defer c.mu.Unlock()
