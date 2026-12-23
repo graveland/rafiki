@@ -10,7 +10,7 @@ version = "0.2.0"
 description = "rafiki's Python SDK: a Connect client for the rafiki control plane"
 readme = "README.md"
 license = { text = "Apache-2.0" }
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["httpx>=0.24"]
 keywords = ["rafiki", "agents", "connect"]
 classifiers = [
@@ -23,5 +23,5 @@ include = ["rafiki", "rafiki.*"]
 
 [dependency-groups]
 dev = [
-    "pytest>=8.4.2",
+    "pytest>=9.0.3",
 ]
