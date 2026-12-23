@@ -417,9 +417,14 @@ func embedSelectionContext(ctx context.Context, provider, owner, keyName string)
 // embedPass embeds pending rows in EmbedBatchSize chunks, at most
 // embedBatchesPerTick chunks per pass so extraction and summaries are not
 // starved. A fetched batch is grouped by (owner, key name) and each group is
-// one request carrying its selection. A group whose key is unavailable is
-// blocked for one hour and the pass CONTINUES with the other groups; any other
-// error stops the pass for this tick.
+// one request carrying its selection. With a provider configured, a group
+// whose request fails is deferred out of the pending query (not dropped or
+// marked done) and the pass CONTINUES with the other groups, so one owner's
+// failing key can never starve another owner's work: a key failure
+// (401/402/403 or key unavailable) blocks that key for one hour, any other
+// group error defers it for embedGroupDefer. Without a provider every group
+// spends the same endpoint credential, so a failure stops the pass for this
+// tick.
 func (ix *Indexer) embedPass(ctx context.Context) error {
 	model := ix.embedder.Model()
 	provider := embedProvider(ix.embedder)
@@ -447,22 +452,30 @@ func (ix *Indexer) embedPass(ctx context.Context) error {
 			gctx := embedSelectionContext(ctx, provider, g.owner, g.keyName)
 			vecs, err := ix.embedder.Embed(gctx, g.texts)
 			if err != nil {
+				if ctx.Err() != nil {
+					return err
+				}
 				ix.stats.countEmbedError(err)
-				if provider != "" && IsKeyFailure(err) {
+				if provider != "" {
+					keyFailure := IsKeyFailure(err)
+					ttl := embedGroupDefer
+					if keyFailure {
+						ttl = time.Hour
+					}
 					if g.owner == "" {
 						// Ownerless rows use central and cannot have a block row.
-						// Keep a one-hour in-memory deadline so the pending query
-						// stops returning them and other users' rows are served.
-						ix.markOwnerlessUnusable(time.Now().Add(time.Hour))
-						ix.logger.Debug("recall embeddings: ownerless central key unavailable; skipping ownerless work",
-							"provider", provider, "key", keyFailureName(err, g.keyName))
+						// Keep an in-memory deadline so the pending query stops
+						// returning them and other users' rows are served.
+						ix.markOwnerlessUnusable(time.Now().Add(ttl))
+						ix.logger.Debug("recall embeddings: ownerless central key request failed; skipping ownerless work",
+							"provider", provider, "key", keyFailureName(err, g.keyName), "key_failure", keyFailure)
 						continue
 					}
-					if berr := ix.blockEmbedKey(ctx, provider, g, err); berr != nil {
+					if berr := ix.blockEmbedKey(ctx, provider, g, err, time.Now().Add(ttl)); berr != nil {
 						ix.logger.Warn("recall embeddings: recording key block failed", "provider", provider, "error", berr)
 					}
-					ix.logger.Debug("recall embeddings: provider key unavailable; skipped the group",
-						"provider", provider, "key", keyFailureName(err, g.keyName))
+					ix.logger.Debug("recall embeddings: group request failed; deferred the group",
+						"provider", provider, "key", keyFailureName(err, g.keyName), "key_failure", keyFailure)
 					continue
 				}
 				return err
@@ -476,14 +489,36 @@ func (ix *Indexer) embedPass(ctx context.Context) error {
 	return nil
 }
 
-// blockEmbedKey records the failed effective key for one hour. Ownerless rows
-// have no block row (they resolve to central).
-func (ix *Indexer) blockEmbedKey(ctx context.Context, provider string, g embedGroup, cause error) error {
+// embedGroupDefer is how long a group whose embedding request failed with a
+// non-key error (429, 5xx, transport) is left out of the pending query before
+// it is retried. A key failure uses one hour instead.
+const embedGroupDefer = 5 * time.Minute
+
+// blockEmbedKey records the failed effective key until until: one hour for a
+// key failure, embedGroupDefer for any other group error. Ownerless rows have
+// no block row (they resolve to central).
+func (ix *Indexer) blockEmbedKey(ctx context.Context, provider string, g embedGroup, cause error, until time.Time) error {
 	if g.owner == "" {
 		return nil
 	}
 	return ix.store.BlockProviderKey(ctx, g.owner, provider, keyFailureName(cause, g.keyName),
-		keyFailureReason(cause), time.Now().Add(time.Hour))
+		embedFailureReason(cause), until)
+}
+
+// embedFailureReason is the value-free reason stored on a block row for an
+// embedding group failure: a key failure uses keyFailureReason; anything else
+// names only the HTTP status when it has one.
+func embedFailureReason(err error) string {
+	if IsKeyFailure(err) {
+		return keyFailureReason(err)
+	}
+	var statusErr httpStatusError
+	if errors.As(err, &statusErr) {
+		if status, _ := statusErr.HTTPStatus(); status != 0 {
+			return fmt.Sprintf("upstream refused with HTTP %d", status)
+		}
+	}
+	return "upstream error; deferred"
 }
 
 // keyFailureName is the effective key name a failure is attributed to: the

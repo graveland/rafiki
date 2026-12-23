@@ -833,19 +833,68 @@ func TestIndexerOwnerlessKeyFailureExcludesOwnerlessAndServesOtherUsers(t *testi
 	c.Empty(store.blocked, "ownerless key failure writes no block row")
 }
 
-func TestIndexerEmbedNonKeyErrorStopsPassWithoutBlocking(t *testing.T) {
+func TestIndexerEmbedUpstreamErrorDefersGroupAndServesOthers(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &indexerFakeStore{pending: []EmbedItem{
+		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
+		{Source: SourceWindow, ID: "b1", Text: "b1", OwnerUserID: "ownerB", KeyName: ""},
+	}}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": stubHTTPStatusError{status: 429},
+	}}
+	before := time.Now()
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "one group's transient error must not fail the pass")
+	c.Require().Len(store.blocked, 1, "the failing group's key is deferred")
+	b := store.blocked[0]
+	c.Eq("ownerA", b.owner, "deferred owner")
+	c.Eq("openrouter", b.provider, "deferred provider")
+	c.Eq("acme", b.name, "the group's key name is deferred")
+	c.Eq("upstream refused with HTTP 429", b.reason, "value-free reason")
+	c.True(b.until.After(before.Add(embedGroupDefer-time.Minute)), "deferral is embedGroupDefer, not the one-hour key block")
+	c.True(b.until.Before(before.Add(time.Hour)), "a transient error is not blocked for an hour")
+	c.Require().Eq(1, store.setEmbedCalls, "the other owner's row was embedded in the same pass")
+	c.Require().Len(store.setEmbedItems[0], 1, "one embedded item")
+	c.Eq("b1", store.setEmbedItems[0][0].ID, "the healthy owner's row")
+	c.Require().Len(store.pending, 1, "the failing owner's row is deferred, never dropped")
+	c.Eq("a1", store.pending[0].ID, "the deferred row")
+}
+
+func TestIndexerEmbedUpstreamErrorStarvationServesOtherUsers(t *testing.T) {
+	c := assert.NewAborting(t)
+	items := make([]EmbedItem, 0, EmbedBatchSize+2)
+	for i := 0; i < EmbedBatchSize+1; i++ {
+		items = append(items, EmbedItem{
+			Source: SourceWindow, ID: fmt.Sprintf("a-%d", i), Text: "a",
+			OwnerUserID: "ownerA", KeyName: "acme",
+		})
+	}
+	items = append(items, EmbedItem{Source: SourceWindow, ID: "b-1", Text: "b", OwnerUserID: "ownerB"})
+	store := &indexerFakeStore{pending: items}
+	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+		"ownerA": stubHTTPStatusError{status: 500},
+	}}
+	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+	c.Require().NoError(ix.Tick(context.Background()), "A's error must not fail the pass")
+	c.Require().Eq(1, store.setEmbedCalls, "B's row was embedded once, past more than a LIMIT of A's rows")
+	c.Len(store.setEmbedItems[0], 1, "only B's row")
+	c.Eq("b-1", store.setEmbedItems[0][0].ID, "B's row")
+	c.Len(store.pending, EmbedBatchSize+1, "every one of A's rows is still pending")
+}
+
+func TestIndexerEmbedNonKeyErrorWithoutProviderStopsPass(t *testing.T) {
 	c := assert.NewAborting(t)
 	store := &indexerFakeStore{pending: []EmbedItem{
 		{Source: SourceWindow, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: "acme"},
 	}}
-	emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{
+	emb := &groupingEmbedder{model: "em", failOwner: map[string]error{
 		"ownerA": errors.New("database blip"),
 	}}
 	ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
 	err := ix.Tick(context.Background())
-	c.Require().Error(err, "a non-key error stops the pass")
+	c.Require().Error(err, "with no user-key provider every group shares the endpoint credential, so an error stops the pass")
 	c.StrContains(err.Error(), "database blip", "the error surfaces")
-	c.Empty(store.blocked, "a non-key error records no key block")
+	c.Empty(store.blocked, "no per-key deferral is recorded")
 	c.Eq(0, store.setEmbedCalls, "nothing was stored")
 }
 
