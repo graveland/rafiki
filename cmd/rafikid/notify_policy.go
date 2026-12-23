@@ -23,7 +23,8 @@ import (
 //
 // This function is the POLICY half only: notifyTurnEnd adds one more reason to
 // drop a settle under either policy — a child waiting on its own background job
-// has not settled — and reads the job fact there, not through this signature.
+// or children has not settled — and reads those facts there, not through this
+// signature.
 func wakesSpawner(snap childstore.Snapshot, turnFailed, ownCapBreached, newQuestion bool) bool {
 	if snap.NotifyPolicy != protocol.NotifyResult {
 		return true
@@ -34,7 +35,7 @@ func wakesSpawner(snap childstore.Snapshot, turnFailed, ownCapBreached, newQuest
 // actionableSettle reports whether a turn left something its spawner must act
 // on: a recorded result, a new or revised question, a turn error, an unclean
 // turn outcome, or a breach of the child's own budget cap. It is the one place
-// that set is defined; wakesSpawner and notifyTurnEnd's waiting-on-job rule
+// that set is defined; wakesSpawner and notifyTurnEnd's waiting rule
 // both read it, so they cannot drift.
 func actionableSettle(snap childstore.Snapshot, turnFailed, ownCapBreached, newQuestion bool) bool {
 	return snap.Result != "" || newQuestion || snap.LastTurnError != "" || turnFailed || ownCapBreached
@@ -75,15 +76,62 @@ func (s *turnOutcomeStore) uncleanPending(childID string) bool {
 	return ok && !o.Clean
 }
 
+// maxWakeChain bounds awaitsChildWake's descent, so a cycle in parent labels
+// terminates.
+const maxWakeChain = 64
+
+// awaitsChildWake reports whether a direct child of childID is certain to start
+// another turn of childID. It must not count a child that can stop silently: the
+// caller withholds childID's settle on the strength of this answer, and nobody
+// would ever wake either of them.
+//
+// A script's exit always wakes its parent. A fundi or claude child wakes it on
+// turn end only under the default notify policy, and will reach a turn end if it
+// is working, or is idle and itself waiting on a job or a child. A native
+// subagent has no settle of its own, and a budget-halted child runs no turn.
+func (c *Controller) awaitsChildWake(childID string, depth int) bool {
+	if depth == 0 {
+		return false
+	}
+	for _, kid := range c.st.List() {
+		if parent, _ := c.st.ParentOf(kid.ChildID); parent != childID {
+			continue
+		}
+		if kid.Native || kid.Status == protocol.StatusExited {
+			continue
+		}
+		if childstore.IsDaraja(kid.Labels) {
+			if _, ok := c.lifecycleParent(kid); !ok {
+				continue
+			}
+		}
+		if kid.Kind == protocol.KindScript {
+			return true
+		}
+		if kid.NotifyPolicy == protocol.NotifyResult {
+			continue
+		}
+		if _, halted := c.budgetHalted(kid.ChildID); halted {
+			continue
+		}
+		if kid.Status != protocol.StatusIdle || c.runningJobsFor(kid.ChildID) > 0 ||
+			c.awaitsChildWake(kid.ChildID, depth-1) {
+			return true
+		}
+	}
+	return false
+}
+
 // notifyTurnEnd is the turn-end settle: the same fan-out as notifySubagentSettled,
 // dropped for a quiet child that left nothing for its spawner, AND for any
 // child (either policy) that ended its turn while a background job it started
-// is still running. That child is waiting, not settled: the job's exit notice
-// starts its next turn, and THAT turn's settle is the one the spawner needs —
-// notifying here wakes the spawner (steering it, if it is mid-turn) just to
-// watch the child wait. A job-waiting child that left something actionable
-// (actionableSettle) still wakes its spawner under either policy. Only running
-// jobs count: an open schedule or queued events are not this rule.
+// is still running or one of its children is going to wake it. That child is
+// waiting, not settled: the job's exit notice or the child's settle starts its
+// next turn, and THAT turn's settle is the one the spawner needs — notifying
+// here wakes the spawner (steering it, if it is mid-turn) just to watch the
+// child wait. A waiting child that left something actionable (actionableSettle)
+// still wakes its spawner under either policy. An open schedule or queued
+// events do not count.
 //
 // checkTaskResidue still runs on a dropped settle (it nudges the child itself).
 func (c *Controller) notifyTurnEnd(childID string) {
@@ -98,10 +146,11 @@ func (c *Controller) notifyTurnEnd(childID string) {
 		capped := c.breaches.has(childID)
 		actionable := actionableSettle(snap, unclean, capped, newQuestion)
 		wake := wakesSpawner(snap, unclean, capped, newQuestion)
-		// Waiting on its own background job is not settled (see the doc
-		// comment): treat it like a quiet turn end under either policy.
+		// Waiting on its own background job or children is not settled (see the
+		// doc comment): treat it like a quiet turn end under either policy.
 		waitingOnJob := c.runningJobsFor(childID) > 0
-		if waitingOnJob && !actionable {
+		waitingOnChildren := c.awaitsChildWake(childID, maxWakeChain)
+		if (waitingOnJob || waitingOnChildren) && !actionable {
 			wake = false
 		}
 		if !wake {
@@ -109,7 +158,8 @@ func (c *Controller) notifyTurnEnd(childID string) {
 			// operator that looks exactly like work still in progress. Name the child
 			// in the log so the silence has somewhere to show up.
 			slog.Info("agent turn ended without a result; the spawner is not woken",
-				"childId", childID, "name", snap.Name, "waitingOnJob", waitingOnJob)
+				"childId", childID, "name", snap.Name,
+				"waitingOnJob", waitingOnJob, "waitingOnChildren", waitingOnChildren)
 			c.turnOutcomes.take(childID)
 			c.checkTaskResidue(childID)
 			return

@@ -299,9 +299,13 @@ woken only when something needs it:
 - the child exited or failed, including after a daemon restart.
 
 A plain turn-end settle and the heartbeats are dropped. Under EITHER policy, a
-turn that ends while a background job the child started is still running wakes
-the spawner only on the same conditions as `result`: the child is waiting on
-its job, not settled, and the job's exit message starts its next turn. The
+turn that ends while the child is waiting on a background job it started, or on
+a child of its own that is going to wake it, wakes the spawner only on the same
+conditions as `result`: it is waiting, not settled, and the job's exit message
+or the child's settle starts its next turn. A child of its own counts if it is a
+script still running, or a `notify: all` agent that is working or itself waiting
+this way; a `result` or budget-halted child can stop silently, so it does not
+count. The
 coordinator must therefore end its work with `agent_result` (or ask the
 operator with `question_create`; a top-level `agent_report kind=question` is
 refused): an ending with neither wakes nobody, and a quiet agent that went idle

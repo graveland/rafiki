@@ -151,9 +151,9 @@ client.delete_model_alias(&pb::DeleteModelAliasRequest { name: "ds".into() }).aw
 `"all"` wakes it on every settle and heartbeat, `"result"` only for a recorded
 result, a question the child asked or revised since its last settle, a turn
 error, the child's own budget cap, or exit/failure. Under either policy a turn
-that ends with a background job the child started still running uses the
-`"result"` list (the child is waiting, not settled; the job's exit message
-starts its next turn). Anything else is refused
+that ends while the child waits on a background job or on a child of its own
+that is going to wake it uses the `"result"` list (the child is waiting, not
+settled). Anything else is refused
 `invalid_argument`. Set `notify` on the
 generated `SpawnRequest` (`notify: "result".into()`); no wrapper is added.
 

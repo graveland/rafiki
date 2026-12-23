@@ -82,9 +82,9 @@ quiet = c.spawn("audit this", kind="fundi", skip_derived_index=True)
 # `notify="result"` wakes the spawner only for a recorded result, a question
 # the child asked or revised since its last settle, a turn error, the child's
 # own budget cap, or exit/failure; the default (unset, i.e. "all") wakes it on
-# every settle and heartbeat, except a turn that ends with a background job the
-# child started still running, which uses the "result" list under either
-# policy (the child is waiting, not settled). Set at spawn and not inherited;
+# every settle and heartbeat, except a turn that ends while the child waits on a
+# background job or on a child of its own that is going to wake it, which uses
+# the "result" list under either policy (the child is waiting, not settled). Set at spawn and not inherited;
 # only an operator's set_settings changes it later. Anything else raises
 # ValueError.
 coordinator = c.spawn("run the plan", kind="fundi", notify="result")

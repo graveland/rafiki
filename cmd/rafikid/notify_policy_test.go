@@ -600,3 +600,78 @@ func TestNotifyTurnEndAfterJobExitWakesSpawner(t *testing.T) {
 
 	ck.Len(coordBatches(cap), 1, "with no job running the settle must wake the spawner")
 }
+
+// TestNotifyTurnEndWaitingOnChildren: a child that ended its turn while one of
+// its own children is going to wake it is waiting, not settled. A child that
+// can finish silently must not count, or neither it nor its spawner is ever
+// woken.
+func TestNotifyTurnEndWaitingOnChildren(t *testing.T) {
+	type sub struct {
+		id, parent, kind, notify string
+		status                   protocol.Status
+		job                      bool
+		native                   bool
+	}
+	streaming, idle := protocol.StatusStreaming, protocol.StatusIdle
+	cases := []struct {
+		name     string
+		subs     []sub
+		set      func(c *Controller)
+		notified bool
+	}{
+		{name: "working child", subs: []sub{{id: "c_g1", status: streaming}}},
+		{name: "idle child waiting on its job", subs: []sub{{id: "c_g1", status: idle, job: true}}},
+		{name: "idle child waiting on its own child", subs: []sub{
+			{id: "c_g1", status: idle},
+			{id: "c_gg1", parent: "c_g1", status: streaming},
+		}},
+		{name: "quiet script", subs: []sub{{id: "c_g1", kind: protocol.KindScript, notify: protocol.NotifyResult, status: streaming}}},
+		{name: "idle child", subs: []sub{{id: "c_g1", status: idle}}, notified: true},
+		{name: "exited child", subs: []sub{{id: "c_g1", status: protocol.StatusExited}}, notified: true},
+		{name: "quiet working child", subs: []sub{{id: "c_g1", notify: protocol.NotifyResult, status: streaming}}, notified: true},
+		{name: "grandchild behind a quiet child", subs: []sub{
+			{id: "c_g1", notify: protocol.NotifyResult, status: idle},
+			{id: "c_gg1", parent: "c_g1", status: streaming},
+		}, notified: true},
+		{name: "native child", subs: []sub{{id: "c_g1", native: true, status: streaming}}, notified: true},
+		{name: "budget halted child", subs: []sub{{id: "c_g1", status: idle, job: true}},
+			set: func(c *Controller) { c.breaches.mark("c_g1") }, notified: true},
+		{name: "actionable turn", subs: []sub{{id: "c_g1", status: streaming}},
+			set: func(c *Controller) { c.noteQuestionAsked("c_w1") }, notified: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			c, clk, cap := settleFixture(t)
+			for _, s := range tc.subs {
+				parent := s.parent
+				if parent == "" {
+					parent = "c_w1"
+				}
+				c.st.Insert(&childstore.Session{
+					ChildID: s.id, Kind: s.kind, NotifyPolicy: s.notify, Native: s.native,
+					Status: s.status, StartedAt: time.Now(),
+					Labels: map[string]string{
+						childstore.LabelParent: parent,
+						childstore.LabelRoot:   "c_coord",
+					},
+				})
+				if s.job {
+					c.handleJobEvent(jobRunningEvent("e1", "h-"+s.id, s.id, "make"))
+				}
+			}
+			if tc.set != nil {
+				tc.set(c)
+			}
+
+			c.notifyTurnEnd("c_w1")
+			clk.Advance(6 * time.Second)
+
+			want := 0
+			if tc.notified {
+				want = 1
+			}
+			ck.Len(coordBatches(cap), want, "spawner batches")
+		})
+	}
+}
