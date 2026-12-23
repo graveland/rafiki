@@ -117,9 +117,12 @@ tools from the old configuration are never offered.
   as well.
 - A paginated `tools/list` reads at most 100 pages; exceeding it fails that
   server's listing.
-- At most 8 MCP connection attempts run at once in the daemon. Further attempts
-  wait for a free slot on their own 60-second attempt timeout, while a spawn
-  (5 seconds) or a tool call (30 seconds) stops waiting at its own deadline.
+- At most 8 MCP connection attempts run at once in the daemon, and one owner
+  may hold at most 4 of them, so one owner's hanging servers cannot occupy the
+  whole pool. Further attempts wait for a free slot on their own 60-second
+  attempt timeout, while a spawn (5 seconds) or a tool call (30 seconds) stops
+  waiting at its own deadline. A timed-out attempt enters the same redial
+  cooldown as a failed one, so the next call does not dial again at once.
 
 ## When an edit reaches a running agent
 

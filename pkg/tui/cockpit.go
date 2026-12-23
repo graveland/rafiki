@@ -612,6 +612,10 @@ type Cockpit struct {
 	// lastSecrets is Options.LastSecrets, stored so seedRemembered can read the
 	// remembered set without the form holding the accessor itself.
 	lastSecrets func() ([]string, bool)
+	// declaredMCPServers is Options.CreateDefaults.MCPServers: the profile's or
+	// preset's declared server set, carried unchanged by every spawn form the
+	// cockpit opens (not only the one the constructor prefills).
+	declaredMCPServers *[]string
 	// picker is the full model browser opened from the form's model row, nil
 	// when none. It stacks ON TOP of the form -- esc returns to the form
 	// rather than dismissing both, because the other fields are still half
@@ -753,6 +757,7 @@ func NewCockpit(opts Options) *Cockpit {
 		profileName:              opts.ProfileName,
 		showProfileBadge:         opts.ShowProfileBadge,
 		lastSecrets:              opts.LastSecrets,
+		declaredMCPServers:       opts.CreateDefaults.MCPServers,
 		historyInFlight:          make(map[string]bool),
 		questionView:             newQuestionsView(),
 		searchHistInFlight:       make(map[string]bool),
@@ -762,7 +767,7 @@ func NewCockpit(opts Options) *Cockpit {
 		osc7501:                  newOSC7501Emitter(os.Getenv),
 	}
 	if opts.OpenCreate {
-		c.form = newSpawnForm()
+		c.form = c.newSpawnForm()
 		c.form.prefill(opts.CreateDefaults, c.currency)
 		c.seedRemembered()
 		c.form.refreshSuggestions(nil, c.modelView)
@@ -965,7 +970,7 @@ func (c *Cockpit) seedCmdFor(membershipOnly bool) tea.Cmd {
 // pressed against an empty rail -- all three are "nothing to view", and the
 // form is the one thing there is to do about that.
 func (c *Cockpit) openSpawnForm() tea.Cmd {
-	c.form = newSpawnForm()
+	c.form = c.newSpawnForm()
 	c.seedRemembered()
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
 	// The definitions arrive for the secrets row's completion; a listing that
@@ -984,7 +989,7 @@ func (c *Cockpit) forkSelected() tea.Cmd {
 	if id == "" {
 		return nil
 	}
-	c.form = newSpawnForm()
+	c.form = c.newSpawnForm()
 	c.form.setForkFrom(id)
 	if n, ok := c.rail.Get(id); ok {
 		c.form.inputs[fieldModel].SetValue(n.Model)
@@ -1013,7 +1018,7 @@ func (c *Cockpit) switchModelOf(id, model string) tea.Cmd {
 	if id == "" {
 		return nil
 	}
-	c.form = newSpawnForm()
+	c.form = c.newSpawnForm()
 	c.form.setForkFrom(id)
 	c.form.switchSource = id
 	if n, ok := c.rail.Get(id); ok {
@@ -3107,7 +3112,7 @@ func (c *Cockpit) searchFork() tea.Cmd {
 	// that hop reads viewing(), which answers "none" while search is up. The
 	// results are kept, so reopening search shows them again.
 	closed := c.closeSearchTo(c.searchFrom)
-	c.form = newSpawnForm()
+	c.form = c.newSpawnForm()
 	c.form.setForkFrom(l.GetChildId())
 	c.form.inputs[fieldModel].SetValue(l.GetModel())
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)

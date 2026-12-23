@@ -31,31 +31,93 @@ const (
 	// time; attempts past the limit wait for a free slot on their own attempt
 	// context while their callers keep waiting only up to their own deadline.
 	mcpConnectLimit = 8
+	// mcpConnectOwnerLimit bounds how many of the global slots one owner may
+	// hold at once, so one owner's hanging servers cannot occupy the whole pool
+	// and starve another owner's healthy servers.
+	mcpConnectOwnerLimit = 4
 	// mcpToolListLimit is the largest tool list a server may contribute.
 	mcpToolListLimit = 1000
 	// mcpCacheOpTimeout bounds Load and Save.
 	mcpCacheOpTimeout = 5 * time.Second
 )
 
-// mcpConnectSlots is the process-wide connection-attempt semaphore: a token is
-// taken for the whole of one attempt (dial, connect and the first listing) and
-// returned when it finishes.
-var mcpConnectSlots = make(chan struct{}, mcpConnectLimit)
+// mcpConnectSlots is the process-wide connection-attempt pool: a slot is held
+// for the whole of one attempt (dial, connect and the first listing) and
+// returned when it finishes. An owner may hold at most mcpConnectOwnerLimit of
+// the global mcpConnectLimit slots; an attempt with no owner is bounded by the
+// global limit only.
+var mcpConnectSlots = newMCPConnectPool(mcpConnectLimit, mcpConnectOwnerLimit)
 
-// acquireMCPConnectSlot waits for a connection slot or ctx's end.
-func acquireMCPConnectSlot(ctx context.Context) error {
-	select {
-	case mcpConnectSlots <- struct{}{}:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
+type mcpConnectPool struct {
+	limit      int
+	ownerLimit int
+
+	mu      sync.Mutex
+	active  int
+	byOwner map[string]int
+	changed chan struct{}
+}
+
+func newMCPConnectPool(limit, ownerLimit int) *mcpConnectPool {
+	return &mcpConnectPool{
+		limit:      limit,
+		ownerLimit: ownerLimit,
+		byOwner:    make(map[string]int),
+		changed:    make(chan struct{}),
 	}
 }
 
-func releaseMCPConnectSlot() { <-mcpConnectSlots }
+// acquire waits for a slot for owner or for ctx's end. An owner at its share
+// waits while another owner with fewer slots held can take a global slot.
+func (p *mcpConnectPool) acquire(ctx context.Context, owner string) (*mcpConnectSlot, error) {
+	for {
+		p.mu.Lock()
+		if p.active < p.limit && (owner == "" || p.byOwner[owner] < p.ownerLimit) {
+			p.active++
+			if owner != "" {
+				p.byOwner[owner]++
+			}
+			p.mu.Unlock()
+			return &mcpConnectSlot{pool: p, owner: owner}, nil
+		}
+		wait := p.changed
+		p.mu.Unlock()
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
 
-// mcpRedialCooldown throttles reconnection attempts after a FAILED dial: a
-// dead server would otherwise be re-dialed on every tool call the model
+func (p *mcpConnectPool) release(owner string) {
+	p.mu.Lock()
+	p.active--
+	if owner != "" {
+		p.byOwner[owner]--
+		if p.byOwner[owner] <= 0 {
+			delete(p.byOwner, owner)
+		}
+	}
+	close(p.changed)
+	p.changed = make(chan struct{})
+	p.mu.Unlock()
+}
+
+// mcpConnectSlot is one held slot. release is idempotent, so an attempt whose
+// context ends while its dial ignores that context still returns the slot.
+type mcpConnectSlot struct {
+	pool  *mcpConnectPool
+	owner string
+	once  sync.Once
+}
+
+func (s *mcpConnectSlot) release() {
+	s.once.Do(func() { s.pool.release(s.owner) })
+}
+
+// mcpRedialCooldown throttles reconnection attempts after a FAILED or timed-out
+// dial: a dead server would otherwise be re-dialed on every tool call the model
 // makes. Successful dials do not set it.
 const mcpRedialCooldown = 2 * time.Second
 
@@ -72,9 +134,12 @@ type MCPTool struct {
 type MCPServer struct {
 	Name   string
 	Digest string // identifies the configuration; a different digest is a different server
-	Dial   func(ctx context.Context) (mcp.Transport, error)
-	Load   func(ctx context.Context) ([]MCPTool, bool) // saved list; nil = none
-	Save   func(ctx context.Context, tools []MCPTool)  // nil = do not save
+	// Owner is the key of the per-owner connect share; empty means the server is
+	// bounded by the global connection limit only.
+	Owner string
+	Dial  func(ctx context.Context) (mcp.Transport, error)
+	Load  func(ctx context.Context) ([]MCPTool, bool) // saved list; nil = none
+	Save  func(ctx context.Context, tools []MCPTool)  // nil = do not save
 	// OnConnect is called once with the session after it is installed, while
 	// the client's mutex is held; OnClose is called once when that session is
 	// dropped (dead, closed or a new client closed). Both are optional. A
@@ -243,6 +308,17 @@ type MCPClient struct {
 	// afterConnect is a test seam invoked once a session has connected,
 	// before the client checks whether it was closed while connecting.
 	afterConnect func()
+	// attemptTimeout is how long one connection attempt may run; zero means
+	// mcpConnectAttemptTimeout. Tests shorten it.
+	attemptTimeout time.Duration
+}
+
+// connectTimeout is the timeout one connection attempt runs under.
+func (c *MCPClient) connectTimeout() time.Duration {
+	if c.attemptTimeout > 0 {
+		return c.attemptTimeout
+	}
+	return mcpConnectAttemptTimeout
 }
 
 // NewMCPClient builds a client for one server. scrub hides the owner's secret
@@ -507,8 +583,12 @@ func canonicalizeLoadedTools(list []MCPTool, scrub func(string) string, serverNa
 }
 
 // canonicalSchemaJSON rewrites raw through unmarshal-then-marshal, the shape
-// json.Marshal gives a map. UseNumber preserves exact digits past 2^53 so a
-// numeric schema value reaches the scrubber as written.
+// json.Marshal gives a map. json.Number is handled when present, so a
+// json.RawMessage loaded from the cache or built by a caller keeps exact
+// digits past 2^53. A live tool schema comes from the SDK, which decodes
+// Tool.InputSchema into any as float64 before this runs: a number past 2^53
+// is already rounded by then and does not match a numeric secret exactly;
+// in-range numbers and every string and key form are scrubbed.
 func canonicalSchemaJSON(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
@@ -632,7 +712,7 @@ func (c *MCPClient) connectOrSession() (*mcp.ClientSession, MCPServerHealth, *mc
 	}
 	a := &mcpConnectAttempt{done: make(chan struct{})}
 	a.ctx, a.cancel = context.WithCancel(context.Background())
-	a.timer = time.AfterFunc(mcpConnectAttemptTimeout, func() { c.attemptTimedOut(a) })
+	a.timer = time.AfterFunc(c.connectTimeout(), func() { c.attemptTimedOut(a) })
 	c.attempt = a
 	go c.runAttempt(a)
 	return nil, nil, a, nil
@@ -650,16 +730,24 @@ func (c *MCPClient) attemptTimedOut(a *mcpConnectAttempt) {
 }
 
 func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
-	if err := acquireMCPConnectSlot(a.ctx); err != nil {
-		c.finishAttemptFailure(a, err)
-		return
-	}
-	defer releaseMCPConnectSlot()
 	srv := c.serverSnapshot()
 	if srv.Dial == nil {
 		c.finishAttemptFailure(a, fmt.Errorf("mcp: server %q has no dial function", srv.Name))
 		return
 	}
+	slot, err := mcpConnectSlots.acquire(a.ctx, srv.Owner)
+	if err != nil {
+		c.finishAttemptFailure(a, err)
+		return
+	}
+	// A dial that ignores its context would otherwise hold the slot past the
+	// attempt's life; the attempt's context cancelling releases it, and the
+	// deferred release is then a no-op.
+	stop := context.AfterFunc(a.ctx, slot.release)
+	defer func() {
+		stop()
+		slot.release()
+	}()
 	transport, err := srv.Dial(a.ctx)
 	if err != nil {
 		c.finishAttemptFailure(a, err)
@@ -720,7 +808,7 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 		_ = sess.Close()
 		a.cancel()
 		if timedOut {
-			c.finishAttemptFailure(a, fmt.Errorf("connect attempt timed out after %v", mcpConnectAttemptTimeout))
+			c.finishAttemptFailure(a, fmt.Errorf("connect attempt timed out after %v", c.connectTimeout()))
 		} else {
 			c.finishAttemptFailure(a, errors.New("client is closed"))
 		}
@@ -803,16 +891,18 @@ func (c *MCPClient) finishAttemptFailure(a *mcpConnectAttempt, cause error) {
 	timedOut := a.timedOut
 	name := c.server.Name
 	cause = c.scrubError(cause)
-	if !closed && !timedOut {
-		c.lastRedial = time.Now()
-		c.lastDialErr = cause
-	}
 	err := cause
 	switch {
 	case closed:
 		err = &unavailableError{name: name, err: errors.New("client is closed")}
 	case timedOut:
-		err = fmt.Errorf("connect attempt for %q timed out after %v", name, mcpConnectAttemptTimeout)
+		err = fmt.Errorf("connect attempt for %q timed out after %v", name, c.connectTimeout())
+	}
+	// A timed-out attempt enters the cooldown too, so the next caller does not
+	// dial the hanging server again at once.
+	if !closed {
+		c.lastRedial = time.Now()
+		c.lastDialErr = err
 	}
 	a.err = err
 	shouldLog := !closed

@@ -1183,6 +1183,51 @@ func TestSpawnFormCarriesTheDeclaredMCPServersSet(t *testing.T) {
 	ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "an absent declaration stays absent")
 }
 
+// The form has no MCP server row, so EVERY way the cockpit opens one -- the
+// `n` key, a fork and a model switch -- must carry the declared set; only the
+// create path is covered by prefill.
+func TestSpawnFormsAllCarryTheDeclaredMCPServersSet(t *testing.T) {
+	check := func(t *testing.T, c *Cockpit) {
+		t.Helper()
+		ck := assert.NewCollecting(t)
+		ck.Require().NotNil(c.form, "the form must be open")
+		p, problem := c.form.params(nil)
+		ck.Require().Eq("", problem, "form params")
+		wire := c.buildSpawnRequest(p).GetMcpServers()
+		ck.Require().NotNil(wire, "a declared none must ride the form spawn as a present empty list")
+		ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+	}
+	none := []string{}
+
+	t.Run("n", func(t *testing.T) {
+		c := profiledCockpit("mcp-forms-n", Options{CreateDefaults: SpawnDefaults{MCPServers: &none}})
+		c.openSpawnForm()
+		check(t, c)
+	})
+
+	t.Run("fork", func(t *testing.T) {
+		c := profiledCockpit("mcp-forms-fork", Options{CreateDefaults: SpawnDefaults{MCPServers: &none}})
+		sum := summaryFor("c_src", "source", 0)
+		sum.Kind = protocol.KindFundi
+		sum.Model = "fakeor/mini"
+		c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+		c.selected = "c_src"
+		c.forkSelected()
+		check(t, c)
+	})
+
+	t.Run("switch", func(t *testing.T) {
+		c := profiledCockpit("mcp-forms-switch", Options{CreateDefaults: SpawnDefaults{MCPServers: &none}})
+		sum := summaryFor("c_src", "source", 0)
+		sum.Kind = protocol.KindClaude
+		sum.Model = "claude-sonnet-4-5"
+		c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+		c.selected = "c_src"
+		c.switchModelOf("c_src", "claude-opus-4-1")
+		check(t, c)
+	})
+}
+
 // A remembered choice never outranks a declared one: what the caller passed is
 // a decision and the profile's memory is an inference.
 func TestSpawnFormDeclaredSecretsOutrankTheRememberedOnes(t *testing.T) {

@@ -1860,3 +1860,31 @@ func TestClaudeLocalSpawnReportsNoProxyWarning(t *testing.T) {
 	}
 	ck.True(found, "SpawnResponse.Warnings = %v, want the no-proxy warning", res.Warnings)
 }
+
+// Every resolved server carries its owner so the connect pool's per-owner
+// share keys on it: central entries, user definitions and the servers the
+// claude gateway resolves must all set Owner from the credential owner.
+func TestMCPServerOwnerIsSetOnEveryResolutionPath(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	central := writeMCPConfig(t, `{"mcpServers":{"central":{"command":"echo"}}}`)
+	f.putDefinition(t, mcpdefs.Definition{Name: "defone", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example.invalid/mcp"})
+	scope := allScope(central, f.owner)
+	servers, _ := f.c.mcpServersFor(context.Background(), scope, nil)
+	ck.Len(servers, 2, "resolved servers")
+	for _, s := range servers {
+		ck.Require().NotEq("", s.Owner, "server %q must carry an owner", s.Name)
+		ck.Eq(f.owner, s.Owner, "server %q owner", s.Name)
+	}
+
+	// The claude gateway installs the servers it resolved; each one must carry
+	// the child's owner too.
+	gf := newGatewayFixture(t)
+	snap, ok := gf.ctrl.st.Get("c_a")
+	ck.Require().True(ok, "gateway child row")
+	child, err := gf.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.Require().NoError(err, "gatewayChildFor")
+	srv, ok := child.server("a")
+	ck.Require().True(ok, "gateway server a")
+	ck.Eq("u_owner", srv.server.Owner, "claude gateway server owner")
+}

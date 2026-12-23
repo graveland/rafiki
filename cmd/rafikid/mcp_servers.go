@@ -463,6 +463,7 @@ func (c *Controller) centralMCPServer(identity secrets.ChildIdentity, name strin
 	}
 	srv := tools.NewMCPServer(name, sc, env, dial, httpFactory)
 	srv.Digest = centralMCPDigest(sc)
+	srv.Owner = owner
 	srv.Load, srv.Save = c.mcpCacheCallbacks(owner, name, srv.Digest)
 	return srv
 }
@@ -497,6 +498,7 @@ func (c *Controller) definitionMCPServer(identity secrets.ChildIdentity, def mcp
 	srv := tools.MCPServer{
 		Name:   def.Name,
 		Digest: def.Digest(),
+		Owner:  identity.Owner,
 		Dial: func(ctx context.Context) (mcp.Transport, error) {
 			return c.dialMCPDefinition(ctx, identity, def)
 		},

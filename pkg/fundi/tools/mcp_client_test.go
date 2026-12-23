@@ -1178,3 +1178,269 @@ func TestMCPClientScrubsSavedToolListOnLoad(t *testing.T) {
 	c.StrContains(string(got[0].InputSchema), `"`+marker+`"`, "loaded schema key scrubbed")
 	c.StrContains(string(got[0].InputSchema), `"default":"`+marker+`"`, "loaded schema value scrubbed")
 }
+
+// One owner may hold at most its share of the global connection slots, so that
+// owner's hanging servers leave global slots free for another owner's healthy
+// server.
+func TestMCPConnectPoolPerOwnerSharePreventsStarvation(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := newMCPConnectPool(mcpConnectLimit, mcpConnectOwnerLimit)
+
+	held := make([]*mcpConnectSlot, 0, mcpConnectOwnerLimit)
+	for i := 0; i < mcpConnectOwnerLimit; i++ {
+		slot, err := pool.acquire(context.Background(), "alice")
+		c.Require().NoError(err, "alice slot %d", i)
+		held = append(held, slot)
+	}
+	t.Cleanup(func() {
+		for _, s := range held {
+			s.release()
+		}
+	})
+
+	// The owner's next attempt waits even though global slots remain.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	_, err := pool.acquire(ctx, "alice")
+	c.Require().Error(err, "an owner past its share must wait")
+	c.True(errors.Is(err, context.DeadlineExceeded), "alice's share error: %v", err)
+
+	// Another owner takes a global slot at once.
+	bobCtx, bobCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer bobCancel()
+	bob, err := pool.acquire(bobCtx, "bob")
+	c.Require().NoError(err, "another owner must not be starved by alice's share")
+	bob.release()
+}
+
+// A Dial that ignores its context still returns its slot: the slot is released
+// when the attempt's own context ends, not when Dial returns.
+func TestMCPConnectSlotReleasedWhenDialIgnoresItsContext(t *testing.T) {
+	const owner = "owner-dial-ignores-context"
+	dialStarted := make(chan struct{})
+	releaseDial := make(chan struct{})
+	dialDone := make(chan struct{})
+	client := NewMCPClient(MCPServer{
+		Name: "hangs", Digest: "d", Owner: owner,
+		Dial: func(context.Context) (mcp.Transport, error) {
+			close(dialStarted)
+			<-releaseDial
+			close(dialDone)
+			return nil, errors.New("released")
+		},
+	}, nil)
+	client.attemptTimeout = 100 * time.Millisecond
+	t.Cleanup(func() {
+		close(releaseDial)
+		<-dialDone
+		client.Close()
+	})
+	toolsCtx, toolsCancel := context.WithCancel(context.Background())
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, _, _ = client.Tools(toolsCtx)
+	}()
+	select {
+	case <-dialStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dial never started")
+	}
+
+	// The attempt's context ends at attemptTimeout even though Dial is still
+	// blocked, and that cancellation returns the slot to the pool.
+	waitFor := time.Now().Add(3 * time.Second)
+	for {
+		mcpConnectSlots.mu.Lock()
+		heldOwner := mcpConnectSlots.byOwner[owner]
+		heldGlobal := mcpConnectSlots.active
+		mcpConnectSlots.mu.Unlock()
+		if heldOwner == 0 && heldGlobal == 0 {
+			break
+		}
+		if time.Now().After(waitFor) {
+			t.Fatalf("the slot was not returned while Dial is still blocked (owner=%d global=%d)", heldOwner, heldGlobal)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-dialDone:
+		t.Fatal("Dial returned before the slot was returned: the test needs Dial still blocked")
+	default:
+	}
+
+	toolsCancel()
+	<-callDone
+}
+
+// A timed-out attempt enters the redial cooldown, so the next caller does not
+// dial the hanging server again at once.
+func TestMCPClientTimedOutAttemptEntersRedialCooldown(t *testing.T) {
+	c := assert.NewAborting(t)
+	var dials atomic.Int32
+	client := NewMCPClient(MCPServer{
+		Name: "hanging", Digest: "d", Owner: "owner-redial-cooldown",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}, nil)
+	client.attemptTimeout = 100 * time.Millisecond
+	t.Cleanup(client.Close)
+
+	_, _, err := client.Tools(context.Background())
+	c.Require().Error(err, "a hanging dial must time out")
+	c.StrContains(err.Error(), "timed out", "the first error names the timeout")
+	c.Eq(int32(1), dials.Load(), "dials after the timed-out attempt")
+
+	begin := time.Now()
+	_, _, err = client.Tools(context.Background())
+	c.Require().Error(err, "the cooldown must refuse an immediate redial")
+	c.StrContains(err.Error(), "unreachable", "the cooldown error names the cooldown")
+	c.True(time.Since(begin) < time.Second, "the cooldown must answer without dialing")
+	c.Eq(int32(1), dials.Load(), "a timed-out attempt must enter the redial cooldown")
+}
+
+// Close while an attempt is waiting for a slot returns at once and never dials.
+func TestMCPClientCloseWhileWaitingForSlotReturnsAtOnce(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := mcpConnectSlots
+	holders := []string{"slot-holder-a", "slot-holder-b"}
+	held := make([]*mcpConnectSlot, 0, mcpConnectLimit)
+	for i := 0; i < mcpConnectLimit; i++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		slot, err := pool.acquire(ctx, holders[i%len(holders)])
+		cancel()
+		c.Require().NoError(err, "hold global slot %d", i)
+		held = append(held, slot)
+	}
+	t.Cleanup(func() {
+		for _, s := range held {
+			s.release()
+		}
+	})
+
+	var dials atomic.Int32
+	client := NewMCPClient(MCPServer{
+		Name: "waiting", Digest: "d", Owner: "slot-waiter",
+		Dial: func(context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			return nil, errors.New("should not dial")
+		},
+	}, nil)
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, _, _ = client.Tools(context.Background())
+	}()
+	waitFor := time.Now().Add(2 * time.Second)
+	for {
+		client.mu.Lock()
+		a := client.attempt
+		client.mu.Unlock()
+		if a != nil {
+			break
+		}
+		if time.Now().After(waitFor) {
+			t.Fatal("the client never started an attempt")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	begin := time.Now()
+	client.Close()
+	elapsed := time.Since(begin)
+	c.True(elapsed < 500*time.Millisecond, "Close waited %v for a queued slot attempt", elapsed)
+	select {
+	case <-callDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the waiting Tools call did not return after Close")
+	}
+	c.Eq(int32(0), dials.Load(), "a waiting attempt must not dial")
+}
+
+// No slot is lost or double-released over mixed successful, failing, timed-out
+// and cancelled attempts, including an attempt whose dial ignores its context.
+func TestMCPConnectPoolNoSlotLostOverMixedAttempts(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := newMCPConnectPool(mcpConnectLimit, mcpConnectOwnerLimit)
+	owners := []string{"mix-a", "mix-b", "mix-c", ""}
+	var wg sync.WaitGroup
+	var unexpected atomic.Int32
+	for w := 0; w < 20; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				n := w*50 + i
+				owner := owners[n%len(owners)]
+				switch n % 5 {
+				case 0, 1: // success and failure: acquire and release
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					slot, err := pool.acquire(ctx, owner)
+					cancel()
+					if err != nil {
+						unexpected.Add(1)
+						continue
+					}
+					slot.release()
+				case 2: // timeout while waiting
+					ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond)
+					slot, err := pool.acquire(ctx, owner)
+					cancel()
+					switch {
+					case err == nil:
+						slot.release()
+					case !errors.Is(err, context.DeadlineExceeded):
+						unexpected.Add(1)
+					}
+				case 3: // cancelled while waiting
+					ctx, cancel := context.WithCancel(context.Background())
+					cancel()
+					slot, err := pool.acquire(ctx, owner)
+					switch {
+					case err == nil:
+						slot.release()
+					case !errors.Is(err, context.Canceled):
+						unexpected.Add(1)
+					}
+				case 4: // an attempt whose context ends before its dial returns
+					ctx, cancel := context.WithCancel(context.Background())
+					slot, err := pool.acquire(ctx, owner)
+					if err != nil {
+						cancel()
+						unexpected.Add(1)
+						continue
+					}
+					stop := context.AfterFunc(ctx, slot.release)
+					cancel()
+					stop()
+					slot.release()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	c.Eq(int32(0), unexpected.Load(), "unexpected acquire errors over mixed attempts")
+
+	pool.mu.Lock()
+	active := pool.active
+	ownersHeld := len(pool.byOwner)
+	pool.mu.Unlock()
+	c.Eq(0, active, "slots left held after mixed attempts")
+	c.Eq(0, ownersHeld, "owner counters left after mixed attempts")
+
+	// Every global slot is usable again.
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer probeCancel()
+	held := make([]*mcpConnectSlot, 0, mcpConnectLimit)
+	for i := 0; i < mcpConnectLimit; i++ {
+		slot, err := pool.acquire(probeCtx, owners[i%len(owners)])
+		c.Require().NoError(err, "slot %d is lost", i)
+		held = append(held, slot)
+	}
+	for _, s := range held {
+		s.release()
+	}
+}

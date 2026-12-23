@@ -588,6 +588,19 @@ func (f *spawnForm) cycleWorkspaceTools(delta int) {
 	f.workspaceIx = (f.workspaceIx + delta + len(workspaceModes)) % len(workspaceModes)
 }
 
+// newSpawnForm builds a fresh spawn form carrying the declared MCP server set.
+// The form has no row for that set, so every spawn form the cockpit opens
+// (create, fork, switch and search fork) must carry it or the daemon applies
+// its own default (all servers) instead of the declared "none".
+func (c *Cockpit) newSpawnForm() *spawnForm {
+	f := newSpawnForm()
+	if c.declaredMCPServers != nil {
+		set := append([]string{}, (*c.declaredMCPServers)...)
+		f.mcpServers = &set
+	}
+	return f
+}
+
 // prefill seeds the form from the caller's defaults, leaving anything empty at
 // the form's own default. cur is the profile's display currency: a declared
 // budget arrives in USD and the field shows what a person would type back in.
