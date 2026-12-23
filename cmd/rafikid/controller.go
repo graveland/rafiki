@@ -5493,7 +5493,7 @@ UPDATE conversations.conversation c SET closed_at = now()
  WHERE c.closed_at IS NULL
    AND (c.id = (SELECT conversation_id FROM conversations.child WHERE child_id = $1)
         OR c.external_ref = $1
-        OR c.external_ref LIKE replace(replace($1,'_','\_'),'%','\%') || ':%' ESCAPE '\')`
+        OR (c.external_ref COLLATE "C" >= $1 || ':' AND c.external_ref COLLATE "C" < $1 || ';'))`
 	if _, err := c.pool.Exec(ctx, q, childID); err != nil {
 		return fmt.Errorf("stamp conversations closed %s: %w", childID, err)
 	}

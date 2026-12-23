@@ -10,10 +10,11 @@ import (
 // stampConversationKeysSQL copies a child row's provider-key selection onto the
 // conversations linked to it: its own conversation (child.conversation_id), a
 // claude root thread (external_ref = child_id), and a claude subagent thread
-// (external_ref starting with child_id + ":"). The '_' and '%' in the LIKE
-// pattern are escaped because child ids contain '_'.
+// (external_ref starting with child_id + ":"). The prefix is a byte-order range
+// (';' follows ':'), which conversation_external_ref_c_idx serves; a LIKE built
+// from a parameter cannot use an index.
 //
-// The child_id:% arm skips a conversation that is another child's own
+// The child_id: arm skips a conversation that is another child's own
 // conversation: a native Task subagent's branch conversation is stamped from
 // its own native child row when it has one, and the parent's stamp must not
 // overwrite it.
@@ -32,7 +33,7 @@ UPDATE conversations.conversation c
   FROM me
  WHERE (c.id = me.conv_id
         OR c.external_ref = $1
-        OR (c.external_ref LIKE replace(replace($1,'_','\_'),'%','\%') || ':%' ESCAPE '\'
+        OR ((c.external_ref COLLATE "C" >= $1 || ':' AND c.external_ref COLLATE "C" < $1 || ';')
             AND NOT EXISTS (SELECT 1 FROM conversations.child own
                              WHERE own.conversation_id = c.id
                                AND own.child_id <> $1)))

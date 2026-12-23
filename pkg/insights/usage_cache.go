@@ -6,9 +6,9 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +21,17 @@ import (
 // outside this daemon. Without an expiry either one would leave a total, and
 // the budget it feeds, wrong for the life of the daemon.
 const usageCacheTTL = 5 * time.Minute
+
+const usageMembersByIDSQL = `SELECT c.id::text, coalesce(c.external_ref,'') FROM conversations.conversation c WHERE c.id = ANY($1::uuid[])`
+
+// usageMembersByRefSQL makes one index probe per arm and per prefix range: an
+// OR across them scans the table. UNION removes the rows more than one arm
+// matches.
+const usageMembersByRefSQL = usageMembersByIDSQL + `
+ UNION SELECT c.id::text, c.external_ref FROM conversations.conversation c WHERE c.external_ref = ANY($2::text[])
+ UNION SELECT c.id::text, c.external_ref FROM unnest($3::text[], $4::text[]) AS p(lo, hi)
+   CROSS JOIN LATERAL (SELECT id, external_ref FROM conversations.conversation
+                        WHERE external_ref COLLATE "C" >= p.lo AND external_ref COLLATE "C" < p.hi) c`
 
 // UsageCache stores unpriced per-conversation totals. It belongs to one daemon;
 // writes bracketed through BeginWrite invalidate at once, and anything else is
@@ -156,28 +167,12 @@ func (i *Insights) cachedUsage(ctx context.Context, sel SubtreeSelector) (_ []Co
 			err = rbErr
 		}
 	}()
-	query := `SELECT c.id::text, coalesce(c.external_ref,'') FROM conversations.conversation c`
+	query := usageMembersByIDSQL
 	args := []any{uuidsOnly(sel.ConversationIDs)}
-	if len(sel.ExternalRefs) == 0 && len(sel.ExternalRefPrefixes) == 0 {
-		// Exact-ID pages can use the primary key even with a generic plan.
-		// Keep the live membership read on cache hits as well as misses.
-		query += ` WHERE c.id = ANY($1::uuid[])`
-	} else {
-		// Compare childID + ":" prefixes by first-component hash membership.
-		// Arbitrary prefixes retain exact starts_with semantics.
-		var roots, other []string
-		for _, p := range sel.ExternalRefPrefixes {
-			if root, ok := strings.CutSuffix(p, ":"); ok && !strings.Contains(root, ":") {
-				roots = append(roots, root)
-			} else {
-				other = append(other, p)
-			}
-		}
-		query += `
- WHERE c.id IN (SELECT unnest($1::uuid[])) OR c.external_ref IN (SELECT unnest($2::text[]))
- OR (strpos(c.external_ref, ':')>0 AND split_part(c.external_ref, ':', 1) IN (SELECT unnest($3::text[])))
- OR (cardinality($4::text[])>0 AND EXISTS (SELECT FROM unnest($4::text[]) p WHERE starts_with(c.external_ref,p)))`
-		args = append(args, sel.ExternalRefs, roots, other)
+	if len(sel.ExternalRefs) > 0 || len(sel.ExternalRefPrefixes) > 0 {
+		lo, hi := prefixRanges(sel.ExternalRefPrefixes)
+		query = usageMembersByRefSQL
+		args = append(args, sel.ExternalRefs, lo, hi)
 	}
 	rows, err := tx.Query(ctx, query, args...)
 	if err != nil {
@@ -227,4 +222,28 @@ func (i *Insights) cachedUsage(ctx context.Context, sel SubtreeSelector) (_ []Co
 	}
 	c.publish(r, miss, fresh)
 	return out, nil
+}
+
+// prefixRanges turns each prefix into the half-open byte-order range [lo, hi)
+// of the strings that start with it. UTF-8 byte order is codepoint order, so hi
+// is the prefix with its last codepoint incremented. A prefix with no codepoint
+// left to increment (the empty one) is bounded by the two highest codepoints.
+func prefixRanges(prefixes []string) (lo, hi []string) {
+	for _, p := range prefixes {
+		r := []rune(p)
+		for len(r) > 0 && r[len(r)-1] == utf8.MaxRune {
+			r = r[:len(r)-1]
+		}
+		upper := string([]rune{utf8.MaxRune, utf8.MaxRune})
+		if len(r) > 0 {
+			r[len(r)-1]++
+			if r[len(r)-1] == 0xD800 { // surrogates are not encodable
+				r[len(r)-1] = 0xE000
+			}
+			upper = string(r)
+		}
+		lo = append(lo, p)
+		hi = append(hi, upper)
+	}
+	return lo, hi
 }

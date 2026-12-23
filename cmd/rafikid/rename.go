@@ -88,7 +88,7 @@ UPDATE conversations.conversation c SET name = $2, updated_at = now()
  WHERE c.name IS DISTINCT FROM $2
    AND (c.id = (SELECT conversation_id FROM conversations.child WHERE child_id = $1)
         OR c.external_ref = $1
-        OR c.external_ref LIKE replace(replace($1,'_','\_'),'%','\%') || ':%' ESCAPE '\')`
+        OR (c.external_ref COLLATE "C" >= $1 || ':' AND c.external_ref COLLATE "C" < $1 || ';'))`
 	if _, err := c.pool.Exec(ctx, q, childID, name); err != nil {
 		return fmt.Errorf("rename conversations %s: %w", childID, err)
 	}

@@ -268,21 +268,19 @@ func (s *CaptureStore) ThreadOfPredecessorInSession(ctx context.Context, session
 	if prevMessageID == "" || session == "" {
 		return "", nil
 	}
-	// The LIKE arm must match the session verbatim, so % and _ have to lose
-	// their wildcard meaning: a session id is client-supplied (claude.go takes
-	// an arbitrary X-Rafiki-Session). escapeLikePattern and the ESCAPE clause
-	// are a pair; one backslash in the raw-string SQL literal is load-bearing.
-	like := escapeLikePattern(session)
+	// The thread arm is a byte-order range (';' follows ':'), so a client-supplied
+	// session id is matched verbatim: it has no wildcards to escape.
 	var threadID string
 	err := s.pool.QueryRow(ctx,
 		`SELECT coalesce(t.thread_id::text, '')
 		   FROM conversations.conversation_turn t
 		   JOIN conversations.conversation c ON c.id = t.conversation_id
 		  WHERE c.driven_by = 'client'
-		    AND (c.external_ref = $1 OR c.external_ref LIKE $2 || ':%' ESCAPE '\')
-		    AND t.response_message_id = $3
+		    AND (c.external_ref = $1
+		         OR (c.external_ref COLLATE "C" >= $1 || ':' AND c.external_ref COLLATE "C" < $1 || ';'))
+		    AND t.response_message_id = $2
 		  ORDER BY t.created_at DESC LIMIT 1`,
-		session, like, prevMessageID).Scan(&threadID)
+		session, prevMessageID).Scan(&threadID)
 	if errors.Is(err, pgx.ErrNoRows) {
 		s.memo.putThread(session, prevMessageID, "", false)
 		return "", nil
@@ -1380,20 +1378,12 @@ func (s *CaptureStore) predecessorThreadID(ctx context.Context, session, convID,
 		   FROM conversations.conversation_turn t
 		   JOIN conversations.conversation c ON c.id = t.conversation_id
 		  WHERE c.driven_by = 'client'
-		    AND (c.external_ref = $1 OR c.external_ref LIKE $2 || ':%' ESCAPE '\')
-		    AND t.response_message_id = $3
+		    AND (c.external_ref = $1
+		         OR (c.external_ref COLLATE "C" >= $1 || ':' AND c.external_ref COLLATE "C" < $1 || ';'))
+		    AND t.response_message_id = $2
 		  ORDER BY t.created_at DESC LIMIT 1`,
-		session, escapeLikePattern(session), prevMessageID).Scan(&prevThread)
+		session, prevMessageID).Scan(&prevThread)
 	return prevThread, err
-}
-
-// escapeLikePattern escapes the SQL LIKE wildcards in a client-supplied
-// session id so the LIKE arm matches it verbatim. The query's ESCAPE '\'
-// clause must agree: one backslash, since in a Go raw string the SQL literal
-// is what you see and PostgreSQL rejects any other escape length
-// (SQLSTATE 22025).
-func escapeLikePattern(s string) string {
-	return strings.NewReplacer("\\", "\\\\", "%", "\\%", "_", "\\_").Replace(s)
 }
 
 // MessageIDFromCanonical reads the assistant message id out of a canonical
