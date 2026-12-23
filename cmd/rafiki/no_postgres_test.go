@@ -19,10 +19,10 @@ import (
 // Two bans, because one does not imply the other. pgx/libpq, because rafiki is a
 // socket client and must never open a database. And the daemon-only packages
 // below, because a pgx-only ban cannot catch them: pkg/embedpg imports no pgx
-// (it shells out to the postgres binaries it downloads), and pkg/secretsdb is
-// a store the client must reach over the Control plane rather than by opening
-// its own pool. setup reaches the database only by exec'ing rafikid with
-// RAFIKI_DB in the subprocess environment.
+// (it shells out to the postgres binaries it downloads), and pkg/secretsdb
+// and pkg/mcpdefsdb are stores the client must reach over the Control plane
+// rather than by opening its own pool. setup reaches the database only by
+// exec'ing rafikid with RAFIKI_DB in the subprocess environment.
 //
 // These are linker-level assertions, which are the only kind that cannot be
 // satisfied by a convention nobody re-reads. They shell out to `go list` rather
@@ -58,6 +58,7 @@ func TestClientDoesNotLinkPostgres(t *testing.T) {
 // the violation the test exists to catch.
 const (
 	embedpgImportPath   = "go.graveland.dev/rafiki/pkg/embedpg"
+	mcpdefsdbImportPath = "go.graveland.dev/rafiki/pkg/mcpdefsdb"
 	secretsdbImportPath = "go.graveland.dev/rafiki/pkg/secretsdb"
 	vaultdbImportPath   = "go.graveland.dev/rafiki/pkg/vaultdb"
 )
@@ -66,6 +67,8 @@ var daemonOnlyImports = []struct{ path, reason string }{
 	{embedpgImportPath, "pkg/embedpg runs the daemon's private PostgreSQL and is " +
 		"daemon-only: setup reaches the database by exec'ing rafikid with RAFIKI_DB in its " +
 		"environment, never by importing the server"},
+	{mcpdefsdbImportPath, "pkg/mcpdefsdb owns the MCP definition store and its pool; the " +
+		"client reads and writes definitions over Control RPCs and never opens the store"},
 	{secretsdbImportPath, "pkg/secretsdb owns the secrets pool and seals values with " +
 		"RAFIKI_SECRETS_KEY; the client lists and writes definitions over Control RPCs and " +
 		"never opens the store"},
