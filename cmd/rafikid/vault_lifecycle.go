@@ -1535,11 +1535,14 @@ type vaultRelaunchToken struct {
 // is called immediately before the launch, and the returned handle's rollback
 // must be deferred for the whole launch.
 //
-// The rollback is armed ONLY when a revoked row was actually reopened. A child
-// that is exited but still holds a LIVE token (a kill with a running background
-// job keeps renewing it) has nothing to put back, so a failed launch must not
-// tombstone that job's credential. A queued token cleanup from an earlier failed
-// relaunch is dropped either way: a relaunch supersedes it.
+// A handle is always returned when Vault is configured, so the in-memory
+// relaunch marker is marked for every relaunch and cleared on commit or
+// rollback. The row rollback is armed ONLY when a revoked row was actually
+// reopened. A child that is exited but still holds a LIVE token (a kill with a
+// running background job keeps renewing it) has nothing to put back, so a
+// failed launch must not tombstone that job's credential. A queued token cleanup
+// from an earlier failed relaunch is dropped either way: a relaunch supersedes
+// it.
 func (c *Controller) reopenVaultForRelaunch(ctx context.Context, snap childstore.Snapshot) (*vaultRelaunchToken, error) {
 	if c.secrets.vault == nil {
 		return nil, nil
@@ -1550,10 +1553,10 @@ func (c *Controller) reopenVaultForRelaunch(ctx context.Context, snap childstore
 	}
 	wasEnded := c.clearVaultUseEnded(snap.ChildID)
 	c.dropVaultRevokeRetry("token:" + snap.ChildID)
-	if !reopened && !wasEnded {
-		c.clearVaultRelaunching(snap.ChildID)
-		return nil, nil
-	}
+	// Every relaunch marks the child relaunching, even when no row was reopened:
+	// a resolve while the runtime boots (row still exited, child not yet live,
+	// no marker) must be allowed. The handle is therefore always returned when
+	// Vault is configured, and commit/rollback clears the marker.
 	c.markVaultRelaunching(snap.ChildID)
 	return &vaultRelaunchToken{ctrl: c, childID: snap.ChildID, armed: reopened, memo: wasEnded}, nil
 }
@@ -1571,7 +1574,7 @@ func (r *vaultRelaunchToken) commit() {
 // error before activation. launchErr is the caller's named return, so a single
 // deferred call covers every error path.
 func (r *vaultRelaunchToken) rollbackOnFailure(launchErr *error) {
-	if r == nil || (!r.armed && !r.memo) {
+	if r == nil {
 		return
 	}
 	armed, memo := r.armed, r.memo

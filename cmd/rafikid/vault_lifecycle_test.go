@@ -1985,3 +1985,53 @@ func (l *vaultLifecycle) hasPendingEnd(childID string) bool {
 	}
 	return false
 }
+
+// A stopped-claim relaunch with no revoked row or memo still marks the child
+// relaunching, so Vault resolves are allowed while the runtime boots; commit
+// and a failed rollback both clear the marker.
+func TestVaultRelaunchMarksAndClearsEveryRelaunch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+
+	id := f.child(t, protocol.StatusExited, nil) // no token row, no use-ended memo
+	snap, ok := f.c.st.Get(id)
+	ck.True(ok, "read child")
+	if !f.c.spawnClaims.tryClaimStopped(id) {
+		t.Fatal("could not take the stopped claim")
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			f.c.spawnClaims.release(id)
+		}
+	}
+	defer release()
+
+	tok, err := f.c.reopenVaultForRelaunch(t.Context(), snap)
+	ck.NoError(err, "reopen")
+	ck.Require().NotNil(tok, "a relaunch with nothing to reopen still returns a marker handle")
+	ck.True(f.c.vaultRelaunchActive(id), "the relaunch marker is set")
+	// The row is still exited and the child is not live; the resolve is allowed
+	// by the relaunch marker.
+	_, err = f.rt.childToken(t.Context(), secrets.ChildIdentity{Owner: f.owner, ChildID: id})
+	ck.NoError(err, "a Vault resolve must be allowed while the relaunched runtime boots")
+
+	tok.commit()
+	ck.False(f.c.vaultRelaunchActive(id), "commit clears the relaunch marker")
+	release()
+	ck.False(f.c.vaultResolveAllowed(id), "after commit and claim release an exited child is refused again")
+
+	// A failed rollback clears the marker too.
+	id2 := f.child(t, protocol.StatusExited, nil)
+	snap2, ok := f.c.st.Get(id2)
+	ck.True(ok, "read second child")
+	tok2, err := f.c.reopenVaultForRelaunch(t.Context(), snap2)
+	ck.NoError(err, "reopen second")
+	ck.Require().NotNil(tok2, "second handle")
+	ck.True(f.c.vaultRelaunchActive(id2), "second marker set")
+	launchErr := errors.New("launch failed")
+	tok2.rollbackOnFailure(&launchErr)
+	ck.False(f.c.vaultRelaunchActive(id2), "failed rollback clears the relaunch marker")
+	ck.False(f.c.vaultResolveAllowed(id2), "after a failed rollback an exited child is refused")
+}
