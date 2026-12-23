@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
@@ -294,6 +295,25 @@ func TestTermCapsSettled(t *testing.T) {
 	ck.True(c.settled(), "the DA1 sentinel settles it")
 }
 
+// lockedBuffer is a log sink for the process-wide default logger, which any
+// goroutine in the test binary may write to while a test reads it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // TestCockpitLogsSettledPlaceholderVerdict pins the startup log line on the
 // path no mode change announces: auto detection that settles on the
 // placeholder must still log, naming the input that refused it, exactly once.
@@ -301,7 +321,7 @@ func TestCockpitLogsSettledPlaceholderVerdict(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	t.Setenv("TMUX", "")
 	t.Setenv("TERM_PROGRAM", "")
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(prev) })
