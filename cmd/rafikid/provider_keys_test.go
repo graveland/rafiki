@@ -1414,3 +1414,54 @@ func TestProviderKeyFromTagResolvedOnceThroughSpawn(t *testing.T) {
 	ck.Eq("acme", providerKeysOf(t, ctrl, res.ChildID)["anthropic"], "selection inherited from the first resolution")
 	ck.Eq(1, ts.calls, "tag resolved once through Spawn")
 }
+
+// genBumpingStore bumps the cache generation from another owner's write while
+// Open is in flight, reproducing the state where a global generation changed
+// between Value's snapshot and its error handling.
+type genBumpingStore struct {
+	*fakeProviderKeyStore
+	onOpen func()
+}
+
+func (s *genBumpingStore) Open(ctx context.Context, ref providerkeys.Ref) (string, int64, error) {
+	if s.onOpen != nil {
+		s.onOpen()
+	}
+	return s.fakeProviderKeyStore.Open(ctx, ref)
+}
+
+// TestProviderKeyDefinitiveErrorEvictsDespiteUnrelatedWrite pins that a
+// definitive key error evicts the cached value even when another owner's write
+// bumped the global cache generation in between; otherwise a later store outage
+// could serve the deleted key within the stale window.
+func TestProviderKeyDefinitiveErrorEvictsDespiteUnrelatedWrite(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakeProviderKeyStore()
+	store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+	ctrl, _ := newProviderKeyFixture(t, store)
+	now := time.Now()
+	ctrl.keys.now = func() time.Time { return now }
+	ref := providerkeys.Ref{Owner: "owner-a", Provider: "anthropic", Name: "acme"}
+
+	value, err := ctrl.keys.Value(context.Background(), ref)
+	ck.Require().NoError(err, "first Value")
+	ck.Eq("sk-acme-123456", value, "cached value")
+
+	// Past the TTL, a definitive missing answer arrives while an unrelated
+	// owner's write bumps the cache generation.
+	now = now.Add(40 * time.Second)
+	bumping := &genBumpingStore{fakeProviderKeyStore: store, onOpen: func() { ctrl.keys.dropCache("owner-b") }}
+	ctrl.keys.store = bumping
+	store.openErr = &providerkeys.MissingError{Provider: "anthropic", Name: "acme"}
+	_, err = ctrl.keys.Value(context.Background(), ref)
+	ck.Error(err, "missing key must not use the stale cache")
+
+	// A later store outage within the stale window must not serve the deleted
+	// key: the definitive answer evicted it despite the generation bump.
+	bumping.onOpen = nil
+	store.openErr = errors.New("connection refused")
+	now = now.Add(10 * time.Second)
+	_, err = ctrl.keys.Value(context.Background(), ref)
+	ck.Error(err, "a deleted key must not be served during a later outage")
+	ck.NotStrContains(err.Error(), "sk-acme-123456", "the deleted key value is not returned")
+}

@@ -559,10 +559,13 @@ func (k *providerKeys) Value(ctx context.Context, ref providerkeys.Ref) (string,
 	value, _, err := k.store.Open(ctx, ref)
 	if err != nil {
 		if providerKeyErrorIsDefinitive(err) {
+			// Evict unconditionally: a definitive answer means the cached value
+			// is dead, and k.gen is global, so an unrelated owner's write bumping
+			// it must not leave a deleted or undecryptable key's value behind to
+			// be served during a later store outage. A concurrent read that
+			// cached a newer value only loses one cache hit.
 			k.mu.Lock()
-			if k.gen == gen {
-				delete(k.cache, ck)
-			}
+			delete(k.cache, ck)
 			k.mu.Unlock()
 			return "", err
 		}
