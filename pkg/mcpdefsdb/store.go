@@ -213,7 +213,7 @@ func (s *Store) putOnce(ctx context.Context, owner string, d mcpdefs.Definition,
 			return mcpdefs.Definition{}, fmt.Errorf("mcpdefsdb: count definitions: %w", err)
 		}
 		if liveCount >= maxLiveDefinitions {
-			return mcpdefs.Definition{}, ErrTooMany
+			return mcpdefs.Definition{}, fmt.Errorf("%w: an owner may have at most %d live definitions", ErrTooMany, maxLiveDefinitions)
 		}
 		id = uuid.NewString()
 		stored, err := scanDefinition(tx.QueryRow(ctx, `
@@ -254,6 +254,9 @@ func (s *Store) putOnce(ctx context.Context, owner string, d mcpdefs.Definition,
 // missing live definition is ErrNotFound. Re-adding the name later allocates a
 // new id.
 func (s *Store) Delete(ctx context.Context, owner, name string) error {
+	if owner == "" {
+		return ErrNotFound
+	}
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE conversations.mcp_definition
 		SET deleted_at = now(), updated_at = now()
@@ -299,6 +302,9 @@ func (s *Store) DeleteOwner(ctx context.Context, owner string) error {
 // List returns the owner's live definitions, ordered by name. It never returns
 // a nil slice.
 func (s *Store) List(ctx context.Context, owner string) ([]mcpdefs.Definition, error) {
+	if owner == "" {
+		return []mcpdefs.Definition{}, nil
+	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+definitionCols+`
 		FROM conversations.mcp_definition
@@ -326,6 +332,9 @@ func (s *Store) List(ctx context.Context, owner string) ([]mcpdefs.Definition, e
 // Get returns the owner's live definition with that exact name, or
 // ErrNotFound. Another owner's name is ErrNotFound.
 func (s *Store) Get(ctx context.Context, owner, name string) (mcpdefs.Definition, error) {
+	if owner == "" {
+		return mcpdefs.Definition{}, ErrNotFound
+	}
 	d, err := scanDefinition(s.pool.QueryRow(ctx, `
 		SELECT `+definitionCols+`
 		FROM conversations.mcp_definition
@@ -377,15 +386,21 @@ func (s *Store) SaveTools(ctx context.Context, ownerKey, server, digest string, 
 		return errors.New("mcpdefsdb: digest is required")
 	}
 	if len(tools) > maxToolsBytes {
-		return fmt.Errorf("%w: cached tool list is %d bytes; the limit is %d", ErrTooMany, len(tools), maxToolsBytes)
+		return fmt.Errorf("%w: cached tool list is %d bytes; the limit is %d bytes (1 MiB)", ErrTooMany, len(tools), maxToolsBytes)
 	}
 	raw := []byte(tools)
 	if len(raw) == 0 {
 		raw = []byte("null")
 	}
+	// The guard keeps a cache write from recreating a removed user's row: an
+	// empty ownerKey is the ownerless key, and any other ownerKey must name a
+	// live user. The ON CONFLICT branch only runs for a row the SELECT produced.
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO conversations.mcp_tool_cache (owner_key, server, digest, tools, fetched_at)
-		VALUES ($1, $2, $3, $4::jsonb, now())
+		SELECT $1::text, $2::text, $3::text, $4::jsonb, now()
+		WHERE $1::text = '' OR EXISTS (
+			SELECT 1 FROM conversations.users u
+			WHERE u.id::text = $1::text AND u.deleted_at IS NULL)
 		ON CONFLICT (owner_key, server)
 		DO UPDATE SET digest = EXCLUDED.digest, tools = EXCLUDED.tools, fetched_at = now()`,
 		ownerKey, server, digest, raw)

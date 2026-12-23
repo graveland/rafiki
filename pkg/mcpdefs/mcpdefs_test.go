@@ -59,6 +59,8 @@ func TestValidateName(t *testing.T) {
 	bad := validHTTP("Linear")
 	c.Error(bad.Validate(), "an invalid name is refused")
 	c.ErrorContains(bad.Validate(), "Linear", "the invalid name is named")
+	c.StrContains(bad.Validate().Error(), "mcp definition", "the refusal names the mcp definition")
+	c.NotStrContains(bad.Validate().Error(), "secret name", "the refusal does not say secret name")
 
 	c.ErrorContains(validHTTP("all").Validate(), "settings literal",
 		"a settings literal from secrets.ValidName is refused")
@@ -183,6 +185,16 @@ func TestValidateHTTPRules(t *testing.T) {
 	localhost.URL = "http://localhost:9000/mcp"
 	localhost.ExecutorID = "greyshift"
 	c.NoError(localhost.Validate(), "http on localhost through an executor is allowed")
+
+	portNoHostname := validHTTP("h12")
+	portNoHostname.URL = "https://:443/mcp"
+	portNoHostname.ExecutorID = "greyshift"
+	c.ErrorContains(portNoHostname.Validate(), "must have a host", "a port with no hostname is refused")
+
+	colonHost := validHTTP("h13")
+	colonHost.URL = "http://:/x"
+	colonHost.ExecutorID = "greyshift"
+	c.ErrorContains(colonHost.Validate(), "must have a host", "a colon host with no hostname is refused")
 }
 
 func TestValidateHeaderRules(t *testing.T) {
@@ -216,6 +228,12 @@ func TestValidateHeaderRules(t *testing.T) {
 		c.ErrorContains(d.Validate(), "not a valid HTTP token", "header name %q is refused", name)
 	}
 
+	pasted := validHTTP("hdr-pasted")
+	pasted.Headers = map[string]string{"Authorization: Bearer sk-SECRET": "value"}
+	err := pasted.Validate()
+	c.ErrorContains(err, "not a valid HTTP token", "a pasted header line is refused")
+	c.NotStrContains(err.Error(), "sk-SECRET", "the refusal does not echo the pasted token")
+
 	duplicate := validHTTP("hdr-dup")
 	duplicate.Headers = map[string]string{"X-Api": "value", "x-api": "value"}
 	c.ErrorContains(duplicate.Validate(), "differ only in case", "headers differing only in case")
@@ -238,7 +256,7 @@ func TestValidateHeaderRules(t *testing.T) {
 
 	literalAuth := validHTTP("hdr-auth")
 	literalAuth.Headers = map[string]string{"Authorization": "Bearer abc123token"}
-	err := literalAuth.Validate()
+	err = literalAuth.Validate()
 	c.ErrorContains(err, "put the token in a secret and write: Authorization=Bearer {secret:<name>.<field>}",
 		"a literal Authorization header is refused with the advice")
 	c.NotStrContains(err.Error(), "abc123token", "the refusal does not quote the header value")
@@ -289,6 +307,12 @@ func TestValidateEnvRules(t *testing.T) {
 		d.Env = map[string]string{name: "value"}
 		c.ErrorContains(d.Validate(), "invalid env name", "env name %q is refused", name)
 	}
+
+	pastedEnv := validStdio("env-pasted")
+	pastedEnv.Env = map[string]string{"sk-SECRET": "value"}
+	err := pastedEnv.Validate()
+	c.ErrorContains(err, "invalid env name", "a token-shaped env name is refused")
+	c.NotStrContains(err.Error(), "sk-SECRET", "the refusal does not echo the pasted token")
 	for _, name := range []string{"PATH", "RAFIKI_X", "LD_PRELOAD", "ANTHROPIC_KEY"} {
 		d := validStdio("env-reserved")
 		d.Env = map[string]string{name: "value"}
@@ -364,6 +388,22 @@ func TestSecretRefs(t *testing.T) {
 		{Name: "zeta", Field: "one"},
 	}
 	c.EqDeep(want, refs, "references are split at the last dot, sorted and unique")
+
+	tie := Definition{
+		Name:   "tie-order",
+		Method: MethodHTTP,
+		URL:    "https://example.com/mcp",
+		Headers: map[string]string{
+			"X-One": "{secret:linear.zeta}",
+			"X-Two": "{secret:linear.alpha}",
+		},
+	}
+	tieRefs, err := tie.SecretRefs()
+	c.Require().NoError(err, "SecretRefs tiebreak")
+	c.EqDeep([]SecretRef{
+		{Name: "linear", Field: "alpha"},
+		{Name: "linear", Field: "zeta"},
+	}, tieRefs, "two fields under one secret name are sorted by field")
 
 	plain := validHTTP("none")
 	plain.Headers = nil
@@ -540,6 +580,155 @@ func TestNormalizeName(t *testing.T) {
 	for in, want := range cases {
 		c.Eq(want, NormalizeName(in), "NormalizeName(%q)", in)
 	}
+}
+
+// TestValidateErrorsNameTheDefinition pins that every rule's refusal names the
+// definition, so a user with several servers can tell which one is wrong.
+func TestValidateErrorsNameTheDefinition(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	const defName = "def-name"
+
+	tooManyHeaders := validHTTP(defName)
+	tooManyHeaders.Headers = map[string]string{}
+	for i := 0; i < 33; i++ {
+		tooManyHeaders.Headers[headerName(i)] = "value"
+	}
+	tooManyArgv := validStdio(defName)
+	tooManyArgv.Argv = make([]string, 65)
+	for i := range tooManyArgv.Argv {
+		tooManyArgv.Argv[i] = "a"
+	}
+	tooManyEnv := validStdio(defName)
+	tooManyEnv.Env = map[string]string{}
+	for i := 0; i < 65; i++ {
+		tooManyEnv.Env[envName(i)] = "value"
+	}
+
+	cases := []struct {
+		label  string
+		mutate func(*Definition)
+		base   func() Definition
+	}{
+		{"bad method", func(d *Definition) { d.Method = "grpc" }, func() Definition { return validHTTP(defName) }},
+		{"argv secret", func(d *Definition) {
+			d.Argv = []string{"x={secret:a.b}"}
+			d.Method = MethodStdio
+			d.ExecutorID = "e"
+			d.URL = ""
+			d.Headers = nil
+		}, func() Definition { return validStdio(defName) }},
+		{"url secret", func(d *Definition) { d.URL = "https://example.com/{secret:a.b}" }, func() Definition { return validHTTP(defName) }},
+		{"http argv", func(d *Definition) { d.Argv = []string{"cmd"} }, func() Definition { return validHTTP(defName) }},
+		{"http env", func(d *Definition) { d.Env = map[string]string{"TOKEN": "v"} }, func() Definition { return validHTTP(defName) }},
+		{"headers over limit", func(d *Definition) { d.Headers = tooManyHeaders.Headers }, func() Definition { return validHTTP(defName) }},
+		{"header bad token", func(d *Definition) { d.Headers = map[string]string{"Bad Header": "v"} }, func() Definition { return validHTTP(defName) }},
+		{"header duplicate", func(d *Definition) { d.Headers = map[string]string{"X-Api": "v", "x-api": "v"} }, func() Definition { return validHTTP(defName) }},
+		{"header reserved", func(d *Definition) { d.Headers = map[string]string{"Host": "v"} }, func() Definition { return validHTTP(defName) }},
+		{"header value control", func(d *Definition) { d.Headers = map[string]string{"X-Api": "v\n"} }, func() Definition { return validHTTP(defName) }},
+		{"header value too long", func(d *Definition) { d.Headers = map[string]string{"X-Api": strings.Repeat("v", 8193)} }, func() Definition { return validHTTP(defName) }},
+		{"header value bad ref", func(d *Definition) { d.Headers = map[string]string{"X-Api": "{secret:nodot}"} }, func() Definition { return validHTTP(defName) }},
+		{"header authorization literal", func(d *Definition) { d.Headers = map[string]string{"Authorization": "Bearer abc"} }, func() Definition { return validHTTP(defName) }},
+		{"url empty", func(d *Definition) { d.URL = "" }, func() Definition { return validHTTP(defName) }},
+		{"url not utf8", func(d *Definition) { d.URL = "https://example.com/\xff" }, func() Definition { return validHTTP(defName) }},
+		{"url control", func(d *Definition) { d.URL = "https://example.com/a\rb" }, func() Definition { return validHTTP(defName) }},
+		{"url too long", func(d *Definition) { d.URL = "https://h/" + strings.Repeat("a", 2048) }, func() Definition { return validHTTP(defName) }},
+		{"url bad parse", func(d *Definition) { d.URL = "https://example.com/%zz" }, func() Definition { return validHTTP(defName) }},
+		{"url relative", func(d *Definition) { d.URL = "/mcp" }, func() Definition { return validHTTP(defName) }},
+		{"url no host", func(d *Definition) { d.URL = "https:///mcp" }, func() Definition { return validHTTP(defName) }},
+		{"url userinfo", func(d *Definition) { d.URL = "https://u:p@example.com/mcp" }, func() Definition { return validHTTP(defName) }},
+		{"url fragment", func(d *Definition) { d.URL = "https://example.com/mcp#x" }, func() Definition { return validHTTP(defName) }},
+		{"url scheme with executor", func(d *Definition) { d.URL = "ftp://example.com/mcp"; d.ExecutorID = "e" }, func() Definition { return validHTTP(defName) }},
+		{"stdio url", func(d *Definition) { d.URL = "https://example.com/mcp" }, func() Definition { return validStdio(defName) }},
+		{"stdio headers", func(d *Definition) { d.Headers = map[string]string{"X-Api": "v"} }, func() Definition { return validStdio(defName) }},
+		{"stdio no executor", func(d *Definition) { d.ExecutorID = "" }, func() Definition { return validStdio(defName) }},
+		{"stdio no command", func(d *Definition) { d.Argv = nil }, func() Definition { return validStdio(defName) }},
+		{"stdio argv over limit", func(d *Definition) { d.Argv = tooManyArgv.Argv }, func() Definition { return validStdio(defName) }},
+		{"stdio empty command name", func(d *Definition) { d.Argv = []string{"", "x"} }, func() Definition { return validStdio(defName) }},
+		{"stdio nul", func(d *Definition) { d.Argv = []string{"cmd", "a\x00b"} }, func() Definition { return validStdio(defName) }},
+		{"stdio argv utf8", func(d *Definition) { d.Argv = []string{"cmd", "a\xffb"} }, func() Definition { return validStdio(defName) }},
+		{"stdio argv too long", func(d *Definition) { d.Argv = []string{strings.Repeat("a", 8193)} }, func() Definition { return validStdio(defName) }},
+		{"env over limit", func(d *Definition) { d.Env = tooManyEnv.Env }, func() Definition { return validStdio(defName) }},
+		{"env bad name", func(d *Definition) { d.Env = map[string]string{"lower": "v"} }, func() Definition { return validStdio(defName) }},
+		{"env reserved", func(d *Definition) { d.Env = map[string]string{"PATH": "v"} }, func() Definition { return validStdio(defName) }},
+		{"env value control", func(d *Definition) { d.Env = map[string]string{"TOKEN": "a\nb"} }, func() Definition { return validStdio(defName) }},
+		{"env value utf8", func(d *Definition) { d.Env = map[string]string{"TOKEN": "a\xffb"} }, func() Definition { return validStdio(defName) }},
+		{"env value too long", func(d *Definition) { d.Env = map[string]string{"TOKEN": strings.Repeat("v", 8193)} }, func() Definition { return validStdio(defName) }},
+		{"env value bad ref", func(d *Definition) { d.Env = map[string]string{"TOKEN": "{secret:nodot}"} }, func() Definition { return validStdio(defName) }},
+	}
+	for _, tc := range cases {
+		d := tc.base()
+		tc.mutate(&d)
+		err := d.Validate()
+		c.Error(err, "%s is refused", tc.label)
+		if err != nil {
+			c.StrContains(err.Error(), defName, "%s names the definition", tc.label)
+		}
+	}
+}
+
+func TestValidateRefusesInvalidUTF8(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	badName := validHTTP("a\xffb")
+	c.ErrorContains(badName.Validate(), "not valid UTF-8", "an invalid UTF-8 name is refused")
+
+	badURL := validHTTP("utf8-url")
+	badURL.URL = "https://example.com/\xff"
+	c.ErrorContains(badURL.Validate(), "not valid UTF-8", "an invalid UTF-8 url is refused")
+
+	badArgv := validStdio("utf8-argv")
+	badArgv.Argv = []string{"cmd", "a\xffb"}
+	c.ErrorContains(badArgv.Validate(), "not valid UTF-8", "an invalid UTF-8 argv entry is refused")
+
+	badHeaderValue := validHTTP("utf8-header")
+	badHeaderValue.Headers = map[string]string{"X-Api": "a\xffb"}
+	c.ErrorContains(badHeaderValue.Validate(), "not valid UTF-8", "an invalid UTF-8 header value is refused")
+
+	badHeaderName := validHTTP("utf8-header-name")
+	badHeaderName.Headers = map[string]string{"X-\xff": "value"}
+	c.ErrorContains(badHeaderName.Validate(), "not a valid HTTP token", "an invalid UTF-8 header name is refused")
+
+	badEnvValue := validStdio("utf8-env")
+	badEnvValue.Env = map[string]string{"TOKEN": "a\xffb"}
+	c.ErrorContains(badEnvValue.Validate(), "not valid UTF-8", "an invalid UTF-8 env value is refused")
+
+	badEnvName := validStdio("utf8-env-name")
+	badEnvName.Env = map[string]string{"TOKEN\xff": "value"}
+	c.ErrorContains(badEnvName.Validate(), "invalid env name", "an invalid UTF-8 env name is refused")
+}
+
+func TestValidateSecretReferenceName(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	for _, value := range []string{
+		"Bearer {secret:Bad/Name!.tok}",
+		"Bearer {secret:all.token}",
+		"Bearer {secret:UPPER.token}",
+	} {
+		d := validHTTP("ref-name")
+		d.Headers = map[string]string{"X-Api": value}
+		err := d.Validate()
+		c.ErrorContains(err, "invalid secret reference", "secret name in %q is refused", value)
+		if err != nil {
+			c.NotStrContains(err.Error(), "Bad/Name!", "the refusal does not quote the reference name")
+			c.NotStrContains(err.Error(), "UPPER", "the refusal does not quote the reference name")
+		}
+	}
+
+	// The field part keeps the looser rule: any non-empty part without
+	// whitespace or a control character.
+	ok := validHTTP("ref-field")
+	ok.Headers = map[string]string{"X-Api": "{secret:linear.field-1}"}
+	c.NoError(ok.Validate(), "a field with punctuation is accepted")
+
+	emptyField := validHTTP("ref-field-empty")
+	emptyField.Headers = map[string]string{"X-Api": "{secret:linear.}"}
+	c.ErrorContains(emptyField.Validate(), "invalid secret reference", "an empty field is refused")
+
+	spaceField := validHTTP("ref-field-space")
+	spaceField.Headers = map[string]string{"X-Api": "{secret:linear.two words}"}
+	c.ErrorContains(spaceField.Validate(), "invalid secret reference", "a field with whitespace is refused")
 }
 
 // TestMcpdefsDoesNotLinkPostgresOrFundi pins the package's import boundary:

@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"go.graveland.dev/rafiki/pkg/secrets"
 )
@@ -95,7 +96,10 @@ func NormalizeName(name string) string {
 // never quotes a header or env value.
 func (d Definition) Validate() error {
 	if err := secrets.ValidName(d.Name); err != nil {
-		return fmt.Errorf("mcp definition %q: %w", d.Name, err)
+		if !utf8.ValidString(d.Name) {
+			return fmt.Errorf("mcp definition %q: the name is not valid UTF-8", d.Name)
+		}
+		return fmt.Errorf("mcp definition %q: the name must match ^[a-z0-9][a-z0-9._-]{0,63}$ and must not be a settings literal", d.Name)
 	}
 	if NormalizeName(d.Name) == reservedNormalizedName {
 		return fmt.Errorf("mcp definition %q: the normalized name %q is reserved", d.Name, reservedNormalizedName)
@@ -142,6 +146,9 @@ func (d Definition) validateURL() error {
 	if d.URL == "" {
 		return fmt.Errorf("mcp definition %q: an http server needs a url", d.Name)
 	}
+	if !utf8.ValidString(d.URL) {
+		return fmt.Errorf("mcp definition %q: url is not valid UTF-8", d.Name)
+	}
 	if len(d.URL) > maxURLBytes {
 		return fmt.Errorf("mcp definition %q: url is %d bytes; the limit is %d", d.Name, len(d.URL), maxURLBytes)
 	}
@@ -158,7 +165,7 @@ func (d Definition) validateURL() error {
 	if !u.IsAbs() {
 		return fmt.Errorf("mcp definition %q: url must be absolute", d.Name)
 	}
-	if u.Host == "" {
+	if u.Hostname() == "" {
 		return fmt.Errorf("mcp definition %q: url must have a host", d.Name)
 	}
 	if u.User != nil {
@@ -200,6 +207,9 @@ func (d Definition) validateStdio() error {
 	}
 	total := 0
 	for i, arg := range d.Argv {
+		if !utf8.ValidString(arg) {
+			return fmt.Errorf("mcp definition %q: argument %d is not valid UTF-8", d.Name, i)
+		}
 		if strings.ContainsRune(arg, '\x00') {
 			return fmt.Errorf("mcp definition %q: argument %d contains a NUL character", d.Name, i)
 		}
@@ -225,7 +235,10 @@ func (d Definition) validateHeaders() error {
 	seen := make(map[string]string, len(names))
 	for _, name := range names {
 		if !isHeaderToken(name) {
-			return fmt.Errorf("mcp definition %q: header name %q is not a valid HTTP token", d.Name, name)
+			if tokenNameSafe(name) {
+				return fmt.Errorf("mcp definition %q: header name %q is not a valid HTTP token", d.Name, name)
+			}
+			return fmt.Errorf("mcp definition %q: header name is not a valid HTTP token", d.Name)
 		}
 		lower := strings.ToLower(name)
 		if prev, ok := seen[lower]; ok {
@@ -254,6 +267,9 @@ func (d Definition) validateEnv() error {
 	}
 	sort.Strings(names)
 	for _, name := range names {
+		if !envNameCharset(name) {
+			return fmt.Errorf("mcp definition %q: invalid env name: must match ^[A-Z_][A-Z0-9_]*$", d.Name)
+		}
 		if err := secrets.ValidEnvName(name); err != nil {
 			return fmt.Errorf("mcp definition %q: %w", d.Name, err)
 		}
@@ -268,6 +284,9 @@ func (d Definition) validateEnv() error {
 // CR, LF or NUL, parseable secret references, and the Authorization advice.
 // Errors name the header or env but never quote its value.
 func (d Definition) validateValue(kind, name, value string) error {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("mcp definition %q: %s %q is not valid UTF-8", d.Name, kind, name)
+	}
 	if len(value) > maxValueBytes {
 		return fmt.Errorf("mcp definition %q: %s %q is %d bytes; the limit is %d", d.Name, kind, name, len(value), maxValueBytes)
 	}
@@ -298,6 +317,37 @@ func isHeaderToken(s string) bool {
 			continue
 		}
 		if strings.IndexByte(headerTokenChars, c) >= 0 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// tokenNameSafe reports whether every byte of s is in the RFC 7230 token set,
+// the empty string included. A name outside the set is refused without quoting
+// it, because the text could be a pasted credential.
+func tokenNameSafe(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		if strings.IndexByte(headerTokenChars, c) >= 0 {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// envNameCharset reports whether every byte of s is in [A-Z0-9_], the
+// characters a valid env name may hold. A name outside it is refused without
+// quoting it, because the text could be a pasted token.
+func envNameCharset(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' {
 			continue
 		}
 		return false
@@ -453,14 +503,20 @@ func splitRef(body string) (SecretRef, bool) {
 		return SecretRef{}, false
 	}
 	name, field := body[:last], body[last+1:]
-	if !validRefPart(name) || !validRefPart(field) {
+	if !validRefPart(field) {
+		return SecretRef{}, false
+	}
+	// A secret name is validated by the same rule secret definitions use; an
+	// invalid name is refused without quoting it, since it sits inside a value.
+	if err := secrets.ValidName(name); err != nil {
 		return SecretRef{}, false
 	}
 	return SecretRef{Name: name, Field: field}, true
 }
 
 // validRefPart refuses an empty part and one carrying whitespace or a control
-// character.
+// character. It validates a reference's field part; the name part uses
+// secrets.ValidName.
 func validRefPart(s string) bool {
 	if s == "" {
 		return false

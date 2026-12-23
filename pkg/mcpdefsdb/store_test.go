@@ -5,11 +5,13 @@ package mcpdefsdb
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -294,6 +296,7 @@ func TestMcpdefsDBMaxLiveDefinitions(t *testing.T) {
 	}
 	_, err := st.Put(ctx, owner, httpDef("srv100"))
 	c.ErrorIs(err, ErrTooMany, "the 101st live definition is refused")
+	c.StrContains(err.Error(), "100", "the cap refusal states the limit")
 
 	// Editing an existing definition stays allowed at the cap.
 	edit := httpDef("srv000")
@@ -522,8 +525,227 @@ func TestMcpdefsDBToolsCacheSizeLimit(t *testing.T) {
 	overLimit := json.RawMessage(`"` + strings.Repeat("a", (1<<20)-1) + `"`)
 	err := st.SaveTools(ctx, owner, "over", "d1", overLimit)
 	c.ErrorIs(err, ErrTooMany, "more than 1 MiB is refused")
+	c.StrContains(err.Error(), "1 MiB", "the cache refusal states the limit")
 
 	_, ok, err := st.LoadTools(ctx, owner, "over", "d1")
 	c.Require().NoError(err, "LoadTools over")
 	c.False(ok, "the refused list was not stored")
+}
+
+// waitForOwnerLockWaiter blocks until some session is waiting on a lock held by
+// another session on the users relation, which is the Put this test started.
+func waitForOwnerLockWaiter(ctx context.Context, pool *pgxpool.Pool) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting bool
+		err := pool.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM pg_stat_activity
+				WHERE wait_event_type = 'Lock'
+					AND query LIKE '%FOR NO KEY UPDATE%')`).Scan(&waiting)
+		if err != nil {
+			return err
+		}
+		if waiting {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return errors.New("no Put waited on the owner row lock")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestMcpdefsDBConcurrentCapIsExact pins the owner-row lock: with a gate
+// transaction holding the users row, every racer blocks; once released, the
+// owner-row lock serializes them at the cap. Without the lock they would all
+// pass the count first and insert past 100.
+func TestMcpdefsDBConcurrentCapIsExact(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool)
+	owner := uniqueOwner(t, pool)
+
+	for i := 0; i < 99; i++ {
+		_, err := st.Put(ctx, owner, httpDef(fmt.Sprintf("srv%03d", i)))
+		c.Require().NoError(err, "seed srv%03d", i)
+	}
+
+	// FOR UPDATE conflicts with both the Put's FOR NO KEY UPDATE and the
+	// INSERT's foreign-key FOR KEY SHARE, so every racer parks here.
+	gate, err := pool.Begin(ctx)
+	c.Require().NoError(err, "begin the gate transaction")
+	defer func() { _ = gate.Rollback(ctx) }()
+	var lockedID string
+	c.Require().NoError(gate.QueryRow(ctx,
+		`SELECT id::text FROM conversations.users WHERE id = $1::uuid FOR UPDATE`, owner).Scan(&lockedID),
+		"lock the owner row")
+
+	const racers = 6
+	results := make(chan error, racers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < racers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			_, err := st.Put(ctx, owner, httpDef(fmt.Sprintf("race%03d", i)))
+			results <- err
+		}(i)
+	}
+	close(start)
+	c.Require().NoError(waitForOwnerLockWaiters(ctx, pool, racers), "every racer waits on the owner row")
+	c.Require().NoError(gate.Rollback(ctx), "release the gate")
+	wg.Wait()
+	close(results)
+
+	ok, tooMany := 0, 0
+	for err := range results {
+		if err == nil {
+			ok++
+			continue
+		}
+		c.ErrorIs(err, ErrTooMany, "a racer past the cap is ErrTooMany")
+		tooMany++
+	}
+	c.Eq(1, ok, "exactly one racer takes the last slot")
+	c.Eq(racers-1, tooMany, "every other racer is refused")
+
+	count, err := liveCount(ctx, pool, owner)
+	c.Require().NoError(err, "count live rows")
+	c.Eq(100, count, "the owner holds exactly 100 live definitions")
+}
+
+// waitForOwnerLockWaiters blocks until at least n sessions are waiting on a
+// lock while running a statements touching the owner row or the definitions.
+func waitForOwnerLockWaiters(ctx context.Context, pool *pgxpool.Pool, n int) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database()
+				AND wait_event_type = 'Lock'
+				AND (query LIKE '%conversations.users%' OR query LIKE '%mcp_definition%')`).Scan(&waiting)
+		if err != nil {
+			return err
+		}
+		if waiting >= n {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("only %d of %d racers waited on the owner row", waiting, n)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestMcpdefsDBPutRacingUncommittedTombstoneIsRefused pins that a Put started
+// while an uncommitted tombstone holds the users row waits, then sees the
+// tombstone after commit and inserts nothing.
+func TestMcpdefsDBPutRacingUncommittedTombstoneIsRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool)
+	owner := uniqueOwner(t, pool)
+
+	tx, err := pool.Begin(ctx)
+	c.Require().NoError(err, "begin tombstone transaction")
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx,
+		`UPDATE conversations.users SET deleted_at = now() WHERE id = $1::uuid`, owner)
+	c.Require().NoError(err, "uncommitted tombstone")
+
+	putErr := make(chan error, 1)
+	go func() {
+		_, err := st.Put(ctx, owner, httpDef("late"))
+		putErr <- err
+	}()
+
+	c.Require().NoError(waitForOwnerLockWaiter(ctx, pool), "the Put waits on the owner row lock")
+	c.Require().NoError(tx.Commit(ctx), "commit the tombstone")
+
+	err = <-putErr
+	c.Error(err, "a Put that waited on the tombstone is refused")
+	c.StrContains(err.Error(), "deleted", "the refusal says the owner is deleted")
+	c.NotStrContains(err.Error(), "internal", "the refusal is not internal")
+
+	count, err := liveCount(ctx, pool, owner)
+	c.Require().NoError(err, "count live rows")
+	c.Eq(0, count, "no row was inserted")
+}
+
+// TestMcpdefsDBSaveToolsAfterUserRemoval pins the live-user guard on the cache
+// write: a slow fetch finishing after removal must not recreate the row.
+func TestMcpdefsDBSaveToolsAfterUserRemoval(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool)
+	owner := uniqueOwner(t, pool)
+
+	tools := json.RawMessage(`[{"name":"create_issue"}]`)
+	c.Require().NoError(st.SaveTools(ctx, owner, "linear", "d1", tools), "SaveTools before removal")
+
+	tombstoneOwner(t, pool, owner)
+	c.Require().NoError(st.DeleteOwner(ctx, owner), "DeleteOwner on removal")
+
+	c.Require().NoError(st.SaveTools(ctx, owner, "linear", "d2", tools), "SaveTools after removal answers nil")
+
+	_, ok, err := st.LoadTools(ctx, owner, "linear", "d2")
+	c.Require().NoError(err, "LoadTools after removal")
+	c.False(ok, "the removed owner has no cache row")
+
+	listed, err := st.ListTools(ctx, owner)
+	c.Require().NoError(err, "ListTools after removal")
+	c.Len(listed, 0, "the removed owner has no cache rows")
+}
+
+func TestMcpdefsDBEmptyOwner(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool)
+
+	list, err := st.List(ctx, "")
+	c.Require().NoError(err, "List with an empty owner")
+	c.Len(list, 0, "an empty owner has no definitions")
+	c.False(list == nil, "List returns a non-nil slice for an empty owner")
+
+	_, err = st.Get(ctx, "", "linear-acme")
+	c.ErrorIs(err, ErrNotFound, "Get with an empty owner is ErrNotFound")
+
+	c.ErrorIs(st.Delete(ctx, "", "linear-acme"), ErrNotFound, "Delete with an empty owner is ErrNotFound")
+
+	c.Error(st.DeleteOwner(ctx, ""), "DeleteOwner with an empty owner is refused")
+}
+
+func TestMcpdefsDBToolsCacheOwnerlessKey(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx := context.Background()
+	pool := testPool(t)
+	st := New(pool)
+	server := "ownerless_" + uuid.NewString()[:8]
+	tools := json.RawMessage(`[{"name":"ownerless_tool"}]`)
+
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(),
+			`DELETE FROM conversations.mcp_tool_cache WHERE owner_key = '' AND server = $1`, server)
+	})
+
+	c.Require().NoError(st.SaveTools(ctx, "", server, "d1", tools), "SaveTools with an empty ownerKey")
+
+	raw, ok, err := st.LoadTools(ctx, "", server, "d1")
+	c.Require().NoError(err, "LoadTools with an empty ownerKey")
+	c.True(ok, "the ownerless cache row is found")
+	jsonEq(c, tools, raw, "the ownerless tools round-trip")
+
+	listed, err := st.ListTools(ctx, "")
+	c.Require().NoError(err, "ListTools with an empty ownerKey")
+	cached, ok := listed[server]
+	c.Require().True(ok, "ListTools includes the ownerless server")
+	c.Eq("d1", cached.Digest, "the ownerless digest is listed")
 }
