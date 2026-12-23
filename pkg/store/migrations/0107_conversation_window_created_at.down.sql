@@ -1,0 +1,1 @@
+DROP INDEX IF EXISTS conversations.conversation_window_created_at_idx;

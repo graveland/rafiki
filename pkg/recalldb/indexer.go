@@ -277,11 +277,7 @@ LEFT JOIN LATERAL (
         SELECT ch.provider_keys, 2, ch.closed_at, ch.spawned_at, ch.child_id
           FROM conversations.child ch
          WHERE c.external_ref IS NOT NULL
-           AND ch.child_id = ANY (ARRAY(
-                 SELECT left(c.external_ref, pos - 1)
-                   FROM generate_series(1, length(c.external_ref)) AS pos
-                  WHERE substr(c.external_ref, pos, 1) = ':'))
-           AND c.external_ref LIKE replace(replace(ch.child_id,'_','\_'),'%','\%') || ':%' ESCAPE '\'
+           AND ch.child_id = ANY (` + threadOwnerIDsSQL + `)
            AND NOT EXISTS (SELECT 1 FROM conversations.child own
                             WHERE own.conversation_id = c.id AND own.child_id <> ch.child_id)
       ) x
@@ -338,7 +334,7 @@ func backgroundOwnerFilterSQL(b *sqlb, provider, ownerCol, keyNameExpr string) s
 // endpoint uses only its own key); when set, rows using a currently blocked
 // key are excluded. Rows of owners who turned background work off are always
 // excluded. Each source gets an even share of limit, so one table cannot
-// starve the others; sources order their rows oldest first.
+// starve the others; sources take their newest rows first.
 func (s *Store) PendingEmbeds(ctx context.Context, model string, limit int, providers ...string) ([]recall.EmbedItem, error) {
 	provider := ""
 	if len(providers) > 0 {
@@ -387,7 +383,7 @@ func (s *Store) pendingMemoryEmbeds(ctx context.Context, model, provider string,
 	if excludeOwnerless {
 		b.WriteString(" AND m.owner_user_id IS NOT NULL")
 	}
-	b.WriteString(` ORDER BY m.updated_at LIMIT ` + strconv.Itoa(per))
+	b.WriteString(` ORDER BY m.updated_at DESC LIMIT ` + strconv.Itoa(per))
 	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
 		return nil, err
@@ -433,7 +429,7 @@ func (s *Store) pendingSummaryEmbeds(ctx context.Context, model, provider string
 	if excludeOwnerless {
 		b.WriteString(" AND c.owner_user_id IS NOT NULL")
 	}
-	b.WriteString(` ORDER BY s.created_at LIMIT ` + strconv.Itoa(per))
+	b.WriteString(` ORDER BY s.created_at DESC LIMIT ` + strconv.Itoa(per))
 	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
 		return nil, err
@@ -458,7 +454,7 @@ func (s *Store) pendingSummaryEmbeds(ctx context.Context, model, provider string
 	return out, rows.Err()
 }
 
-func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string, excludeOwnerless bool, per int) ([]recall.EmbedItem, error) {
+func pendingWindowEmbedsSQL(model, provider string, excludeOwnerless bool, per int) (string, []any) {
 	var b sqlb
 	modelArg := b.arg(model)
 	excludedSQL := b.arg(excludedArg(recall.ExcludedEntrypoints))
@@ -485,8 +481,13 @@ func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string,
 	if excludeOwnerless {
 		b.WriteString(" AND c.owner_user_id IS NOT NULL")
 	}
-	b.WriteString(` ORDER BY w.created_at LIMIT ` + strconv.Itoa(per))
-	rows, err := s.pool.Query(ctx, b.String(), b.args...)
+	b.WriteString(` ORDER BY w.created_at DESC LIMIT ` + strconv.Itoa(per))
+	return b.String(), b.args
+}
+
+func (s *Store) pendingWindowEmbeds(ctx context.Context, model, provider string, excludeOwnerless bool, per int) ([]recall.EmbedItem, error) {
+	sql, args := pendingWindowEmbedsSQL(model, provider, excludeOwnerless, per)
+	rows, err := s.pool.Query(ctx, sql, args...)
 	if err != nil {
 		return nil, err
 	}

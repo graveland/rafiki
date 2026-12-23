@@ -130,11 +130,21 @@ func kindOf(originEntrypoint string) string {
 // table must be aliased c.
 const repoBaseSQL = "coalesce(regexp_replace(c.repo_root, '^.*/', ''), '')"
 
-// linkageSQL matches child rows linked to conversation c (Global Constraints,
-// with the _/% escapes so c_1:sub cannot match cX1:sub).
+// threadOwnerIDsSQL is the array of child ids that conversation c's
+// external_ref can name as a thread: every prefix that ends before a ':'
+// (child ids may themselves contain ':'). Comparing child_id against it uses
+// the child primary key, which a LIKE built from child_id cannot.
+const threadOwnerIDsSQL = `ARRAY(
+  SELECT left(c.external_ref, pos - 1)
+    FROM generate_series(1, length(c.external_ref)) AS pos
+   WHERE substr(c.external_ref, pos, 1) = ':')`
+
+// linkageSQL matches child rows linked to conversation c: by conversation_id,
+// by external_ref = child_id, or by external_ref = child_id:<thread>. Every
+// arm is indexable on child, so the OR does not scan the table.
 const linkageSQL = `ch.conversation_id = c.id
  OR ch.child_id = c.external_ref
- OR c.external_ref LIKE replace(replace(ch.child_id,'_','\_'),'%','\%') || ':%' ESCAPE '\'`
+ OR ch.child_id = ANY (` + threadOwnerIDsSQL + `)`
 
 // lastActivitySQL is the newest conversation_message.created_at for c.
 const lastActivitySQL = `(SELECT max(m.created_at) FROM conversations.conversation_message m
