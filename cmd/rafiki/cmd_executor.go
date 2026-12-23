@@ -193,7 +193,7 @@ an ambiguous one names the rows it matches instead of picking one.`,
 		RunE: runExecutorList,
 	}
 	cmd.Flags().String("selector", "", "Label selector to filter by")
-	cmd.Flags().IntP("limit", "l", 50, "Maximum number of executors to return")
+	cmd.Flags().IntP("limit", "l", maxExecutorList, "Maximum number of executors to return (the daemon caps it at 500)")
 	return cmd
 }
 
@@ -212,10 +212,13 @@ func runExecutorList(cmd *cobra.Command, _ []string) error {
 	selector, _ := cmd.Flags().GetString("selector")
 	limit, _ := cmd.Flags().GetInt("limit")
 
-	rows, err := fetchExecutorRows(cmdCtx(cmd), ep.control(), selector, limit, ep.describe)
+	rows, total, err := fetchExecutorRows(cmdCtx(cmd), ep.control(), selector, limit, ep.describe)
 	if err != nil {
 		return err
 	}
+	// stderr, after the rows, so it is the last line on a terminal and stays
+	// out of piped JSON.
+	defer warnExecutorsCutOff(cmd.ErrOrStderr(), len(rows), total)
 
 	if mode == outputTable {
 		return renderExecutorTable(os.Stdout, rows, useColor)
@@ -233,15 +236,25 @@ func runExecutorList(cmd *cobra.Command, _ []string) error {
 // eligibility question instead. The limit rides the request as given; the
 // daemon applies the same default-50/clamp-500 contract its framed
 // dispatcher carried.
-func fetchExecutorRows(ctx context.Context, ctl rafikiv1connect.ControlClient, selector string, limit int, describe string) ([]*rafikiv1.ExecutorRow, error) {
+func fetchExecutorRows(ctx context.Context, ctl rafikiv1connect.ControlClient, selector string, limit int, describe string) ([]*rafikiv1.ExecutorRow, int, error) {
 	resp, err := ctl.ListExecutors(ctx, connect.NewRequest(&rafikiv1.ListExecutorsRequest{
 		Selector: selector,
 		Limit:    int32(limit),
 	}))
 	if err != nil {
-		return nil, connectVerbErr(err, describe)
+		return nil, 0, connectVerbErr(err, describe)
 	}
-	return resp.Msg.GetRows(), nil
+	return resp.Msg.GetRows(), int(resp.Msg.GetTotal()), nil
+}
+
+// maxExecutorList is the daemon's ceiling on one ListExecutors response.
+const maxExecutorList = 500
+
+// warnExecutorsCutOff says so when a listing holds fewer rows than matched.
+func warnExecutorsCutOff(w io.Writer, shown, total int) {
+	if total > shown {
+		fmt.Fprintf(w, "Showing %d of %d executors; narrow with --selector or raise --limit (max %d).\n", shown, total, maxExecutorList)
+	}
 }
 
 // Column indexes into an executor table row; StyleFunc styles by column.
@@ -661,9 +674,12 @@ func runExecutorDelete(cmd *cobra.Command, args []string) error {
 	// 500 is the ceiling the executor-admin listing enforces (the same
 	// default-50/clamp-500 contract the framed dispatcher carried); there is
 	// no "no limit".
-	all, err := fetchExecutorRows(ctx, ctl, "", 500, ep.describe)
+	all, total, err := fetchExecutorRows(ctx, ctl, "", maxExecutorList, ep.describe)
 	if err != nil {
 		return err
+	}
+	if total > len(all) {
+		fmt.Fprintf(os.Stderr, "Only %d of %d executors were considered; run again after this to delete the rest.\n", len(all), total)
 	}
 	matches := filterExecutorsForDelete(all, allDisabled, allOffline)
 	if len(matches) == 0 {

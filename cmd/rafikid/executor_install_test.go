@@ -1629,7 +1629,7 @@ func TestExecutorRowShowsInstall(t *testing.T) {
 	f.execs.execs[installTestLauncher] = installLauncherLive(
 		installTestLauncher, installTestLauncherN, "work", "pinned").Executor
 
-	rows, err := connectExecutorAdmin{c: f.ctrl}.List(context.Background(), "", 0)
+	rows, _, err := connectExecutorAdmin{c: f.ctrl}.List(context.Background(), "", 0)
 	c.Require().NoError(err, "list")
 
 	byID := map[string]connectapi.ExecutorRow{}

@@ -8395,8 +8395,11 @@ func (x *ListExecutorsRequest) GetLimit() int32 {
 }
 
 type ListExecutorsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Rows          []*ExecutorRow         `protobuf:"bytes,1,rep,name=rows,proto3" json:"rows,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Rows  []*ExecutorRow         `protobuf:"bytes,1,rep,name=rows,proto3" json:"rows,omitempty"`
+	// total is how many executors matched the request before limit was applied;
+	// total > len(rows) means the listing was cut off.
+	Total         int32 `protobuf:"varint,2,opt,name=total,proto3" json:"total,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -8436,6 +8439,13 @@ func (x *ListExecutorsResponse) GetRows() []*ExecutorRow {
 		return x.Rows
 	}
 	return nil
+}
+
+func (x *ListExecutorsResponse) GetTotal() int32 {
+	if x != nil {
+		return x.Total
+	}
+	return 0
 }
 
 // DarajaLaunch selects an executor that admits the request's label selector
@@ -27592,9 +27602,10 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x14ListExecutorsRequest\x12\x12\n" +
 	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x1a\n" +
 	"\bselector\x18\x02 \x01(\tR\bselector\x12\x14\n" +
-	"\x05limit\x18\x03 \x01(\x05R\x05limit\"C\n" +
+	"\x05limit\x18\x03 \x01(\x05R\x05limit\"Y\n" +
 	"\x15ListExecutorsResponse\x12*\n" +
-	"\x04rows\x18\x01 \x03(\v2\x16.rafiki.v1.ExecutorRowR\x04rows\"\xc4\x01\n" +
+	"\x04rows\x18\x01 \x03(\v2\x16.rafiki.v1.ExecutorRowR\x04rows\x12\x14\n" +
+	"\x05total\x18\x02 \x01(\x05R\x05total\"\xc4\x01\n" +
 	"\x13DarajaLaunchRequest\x12+\n" +
 	"\x11executor_selector\x18\x01 \x01(\tR\x10executorSelector\x12\x10\n" +
 	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x12/\n" +

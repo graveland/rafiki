@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os/user"
 	"testing"
 	"time"
@@ -139,7 +140,7 @@ func TestExecutorAdminListCarriesTheFramedLimitSemantics(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewCollecting(t)
 			a := connectExecutorAdmin{c: &Controller{execStore: adminListStore(tc.rows)}}
-			rows, err := a.List(context.Background(), "", tc.limit)
+			rows, _, err := a.List(context.Background(), "", tc.limit)
 			ck.Require().NoError(err)
 			ck.Len(rows, tc.want, "limit %d over %d rows: got %d rows, want", tc.limit, tc.rows, len(rows))
 		})
@@ -156,13 +157,13 @@ func TestExecutorAdminListHonoursTheSelector(t *testing.T) {
 	// path does not disturb the limit contract).
 	a := connectExecutorAdmin{c: &Controller{execStore: adminListStore(60)}}
 
-	rows, err := a.List(context.Background(), "env=work", 0)
+	rows, _, err := a.List(context.Background(), "env=work", 0)
 	ck.Require().NoError(err)
 	ck.Len(rows, executorListDefaultLimit, "selector matching every row: got %d rows, want the 50-row default", len(rows))
 
 	// "os in linux" is a broken compound (set membership without parentheses),
 	// which ParseSelector refuses.
-	_, err = a.List(context.Background(), "os in linux", 0)
+	_, _, err = a.List(context.Background(), "os in linux", 0)
 	var ce *connectapi.ControllerError
 	if !errors.As(err, &ce) || ce.Code != protocol.ErrInvalidArgs {
 		t.Errorf("got %v, want a ControllerError with code %s", err, protocol.ErrInvalidArgs)
@@ -183,7 +184,7 @@ func TestExecutorAdminListLeavesEligibilityUnevaluated(t *testing.T) {
 	}
 	a := connectExecutorAdmin{c: &Controller{execStore: s}}
 
-	rows, err := a.List(context.Background(), "", 0)
+	rows, _, err := a.List(context.Background(), "", 0)
 	ck.Require().NoError(err)
 	ck.Require().Len(rows, 1, "got %d rows, want 1", len(rows))
 	r := rows[0]
@@ -209,7 +210,7 @@ func TestExecutorAdminListMarksConnectedFromTheLivePool(t *testing.T) {
 		execPool:  &fakePool{live: []execpool.LiveExecutor{live}},
 	}}
 
-	rows, err := a.List(context.Background(), "", 0)
+	rows, _, err := a.List(context.Background(), "", 0)
 	ck.Require().NoError(err)
 	byID := map[string]connectapi.ExecutorRow{}
 	for _, r := range rows {
@@ -241,7 +242,7 @@ func TestExecutorAdminListCarriesConnectionTimestamps(t *testing.T) {
 		execPool:  &fakePool{live: []execpool.LiveExecutor{live}},
 	}}
 
-	rows, err := a.List(context.Background(), "", 0)
+	rows, _, err := a.List(context.Background(), "", 0)
 	ck.Require().NoError(err)
 	byID := map[string]connectapi.ExecutorRow{}
 	for _, r := range rows {
@@ -270,7 +271,7 @@ func TestExecutorAdminListCarriesInstallModeAndLastLaunch(t *testing.T) {
 	f.setInstallMode("inst-kid", executorinstall.ModeDirect)
 	f.state.setOutcome("exec-kid-install", "ok: direct launch started in 1.2s")
 
-	rows, err := connectExecutorAdmin{c: f.ctrl}.List(context.Background(), "", 0)
+	rows, _, err := connectExecutorAdmin{c: f.ctrl}.List(context.Background(), "", 0)
 	ck.Require().NoError(err, "List over the install fixture")
 
 	byID := map[string]connectapi.ExecutorRow{}
@@ -400,7 +401,7 @@ func TestExecutorListScopedToOwner(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	a, _ := ownedFixture()
 
-	rows, err := a.List(userCtx("u_me"), "", 0)
+	rows, _, err := a.List(userCtx("u_me"), "", 0)
 	ck.Require().NoError(err)
 	ids := map[string]bool{}
 	for _, r := range rows {
@@ -419,7 +420,7 @@ func TestExecutorListAdminSeesAll(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	a, _ := ownedFixture()
 
-	rows, err := a.List(adminCtxExec(), "", 0)
+	rows, _, err := a.List(adminCtxExec(), "", 0)
 	ck.Require().NoError(err)
 	ids := map[string]bool{}
 	for _, r := range rows {
@@ -505,4 +506,27 @@ func TestExecutorMutateNilIdentityAllowed(t *testing.T) {
 	ck.NoError(a.Delete(context.Background(), "exec-mine"))
 	_, ok := s.execs["exec-mine"]
 	ck.False(ok, "delete did not reach the store")
+}
+
+// The limit counts the caller's own rows: another user's rows ahead of them
+// must neither consume it nor show up in total.
+func TestExecutorAdminListLimitsAfterTheOwnerFilter(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	s := newFakeExecStore()
+	for i := range 6 {
+		owner := "u_other"
+		if i%2 == 0 {
+			owner = "u_me"
+		}
+		id := fmt.Sprintf("exec-%d", i)
+		s.execs[id] = executors.Executor{ID: id, OwnerUserID: owner, Enabled: true}
+	}
+	a := connectExecutorAdmin{c: &Controller{execStore: s}}
+
+	for range 20 { // the fake store lists in map order
+		rows, total, err := a.List(userCtx("u_me"), "", 2)
+		ck.Require().NoError(err)
+		ck.Require().Len(rows, 2, "a cut-off listing is full up to the limit")
+		ck.Require().Eq(3, total, "total counts the caller's rows only")
+	}
 }

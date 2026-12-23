@@ -80,11 +80,11 @@ func (f *fakeExecutorAdmin) Delete(_ context.Context, executorID string) error {
 	return f.deleteErr
 }
 
-func (f *fakeExecutorAdmin) List(_ context.Context, selector string, limit int32) ([]ExecutorRow, error) {
+func (f *fakeExecutorAdmin) List(_ context.Context, selector string, limit int32) ([]ExecutorRow, int, error) {
 	f.calls++
 	f.sawSelector = selector
 	f.sawLimit = limit
-	return f.listRows, f.listErr
+	return f.listRows, len(f.listRows), f.listErr
 }
 
 // TestExecutorAdminUnwiredIsUnavailable pins the seam's Unavailable path: with

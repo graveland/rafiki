@@ -90,7 +90,7 @@ func (s *Server) ListExecutors(
 			return nil, connect.NewError(connect.CodeUnavailable,
 				errors.New("executor admin not yet wired"))
 		}
-		rows, err := (*p).List(ctx, req.Msg.GetSelector(), req.Msg.GetLimit())
+		rows, total, err := (*p).List(ctx, req.Msg.GetSelector(), req.Msg.GetLimit())
 		if err != nil {
 			return nil, executorAdminErr("list_executors", err)
 		}
@@ -98,7 +98,7 @@ func (s *Server) ListExecutors(
 		for _, r := range rows {
 			out = append(out, toProtoExecutor(r))
 		}
-		return connect.NewResponse(&rafikiv1.ListExecutorsResponse{Rows: out}), nil
+		return connect.NewResponse(&rafikiv1.ListExecutorsResponse{Rows: out, Total: int32(total)}), nil
 	}
 	p := s.execLister.Load()
 	if p == nil {
@@ -113,7 +113,7 @@ func (s *Server) ListExecutors(
 	for _, r := range rows {
 		out = append(out, toProtoExecutor(r))
 	}
-	return connect.NewResponse(&rafikiv1.ListExecutorsResponse{Rows: out}), nil
+	return connect.NewResponse(&rafikiv1.ListExecutorsResponse{Rows: out, Total: int32(len(out))}), nil
 }
 
 func toProtoExecutor(r ExecutorRow) *rafikiv1.ExecutorRow {

@@ -1509,6 +1509,9 @@ message ListExecutorsRequest {
 
 message ListExecutorsResponse {
   repeated ExecutorRow rows = 1;
+  // total is how many executors matched the request before limit was applied;
+  // total > len(rows) means the listing was cut off.
+  int32 total = 2;
 }
 
 // ─── Daraja RPCs ─────────────────────────────────────────────────────────────

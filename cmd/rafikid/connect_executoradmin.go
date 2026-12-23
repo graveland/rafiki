@@ -175,19 +175,18 @@ func (a connectExecutorAdmin) Delete(ctx context.Context, executorID string) err
 // caller sees everything (operator socket, admin) or only rows it owns, and
 // the filter runs over the merged row set — durable rows and the live pool's
 // transient session executors alike — so a user's listing is exactly their
-// fleet. The limit is applied by Controller.ExecutorList to the UNFILTERED
-// set, so a scoped caller may see fewer rows than the limit asked for; a
-// filter may only shrink what a caller sees, never the frame's ceiling.
-func (a connectExecutorAdmin) List(ctx context.Context, selector string, limit int32) ([]connectapi.ExecutorRow, error) {
+// fleet. The limit is applied AFTER that filter, so total counts only rows the
+// caller may see and a cut-off listing is full up to the limit.
+func (a connectExecutorAdmin) List(ctx context.Context, selector string, limit int32) ([]connectapi.ExecutorRow, int, error) {
 	switch {
 	case limit <= 0:
 		limit = executorListDefaultLimit
 	case limit > executorListMaxLimit:
 		limit = executorListMaxLimit
 	}
-	execs, err := a.c.ExecutorList(protocol.ExecutorListRequest{Selector: selector, Limit: int(limit)})
+	execs, err := a.c.ExecutorList(protocol.ExecutorListRequest{Selector: selector})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	all, userID := executorAuthority(ctx)
 	out := make([]connectapi.ExecutorRow, 0, len(execs))
@@ -197,6 +196,8 @@ func (a connectExecutorAdmin) List(ctx context.Context, selector string, limit i
 		}
 		out = append(out, executorRowFrom(e))
 	}
+	total := len(out)
+	out = out[:min(total, int(limit))]
 	// An executor installed over ssh carries the launch recipe the listing must
 	// show: the launcher machine, the ssh destination, the transport the recipe
 	// was created with, and the daemon's outcome for its most recent launch.
@@ -217,7 +218,7 @@ func (a connectExecutorAdmin) List(ctx context.Context, selector string, limit i
 			out[i].InstallMode, out[i].LastLaunch = v.Mode, v.LastLaunch
 		}
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // executorRowFrom maps an executor store row onto the connectapi face's row.

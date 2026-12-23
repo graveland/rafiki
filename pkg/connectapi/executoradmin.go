@@ -23,8 +23,9 @@ type ExecutorAdmin interface {
 	Disable(ctx context.Context, executorID string) error
 	Enable(ctx context.Context, executorID string) error
 	Delete(ctx context.Context, executorID string) error
-	// List is the plain listing behind ListExecutors with an empty kind.
-	List(ctx context.Context, selector string, limit int32) ([]ExecutorRow, error)
+	// List is the plain listing behind ListExecutors with an empty kind. total
+	// counts the matching rows before limit was applied.
+	List(ctx context.Context, selector string, limit int32) (rows []ExecutorRow, total int, err error)
 }
 
 // SetExecutorAdmin attaches the executor-admin backend. Post-construction

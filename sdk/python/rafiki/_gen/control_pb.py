@@ -3904,11 +3904,14 @@ class ListExecutorsRequest:
 @dataclasses.dataclass
 class ListExecutorsResponse:
     rows: list[ExecutorRow] = dataclasses.field(default_factory=list)
+    total: int = 0
 
     def to_dict(self) -> dict:
         out = {}
         if self.rows:
             out["rows"] = [x.to_dict() for x in self.rows]
+        if self.total != 0:
+            out["total"] = self.total
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ListExecutorsResponse":
@@ -3916,6 +3919,9 @@ class ListExecutorsResponse:
         _v = _d.get("rows")
         if _v is not None:
             obj.rows = [ExecutorRow.from_dict(x) for x in _v]
+        _v = _d.get("total")
+        if _v is not None:
+            obj.total = _int_in(_v)
         return obj
 
 @dataclasses.dataclass

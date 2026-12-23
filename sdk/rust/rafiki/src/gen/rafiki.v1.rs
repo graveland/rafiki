@@ -2504,6 +2504,10 @@ pub struct ListExecutorsRequest {
 pub struct ListExecutorsResponse {
     #[prost(message, repeated, tag = "1")]
     pub rows: ::prost::alloc::vec::Vec<ExecutorRow>,
+    /// total is how many executors matched the request before limit was applied;
+    /// total > len(rows) means the listing was cut off.
+    #[prost(int32, tag = "2")]
+    pub total: i32,
 }
 /// DarajaLaunch selects an executor that admits the request's label selector
 /// AND declares "claude" among its LaunchKinds, launches a daraja there, and
