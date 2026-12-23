@@ -7570,7 +7570,7 @@ func (c *Controller) proxyChildEnvWithWarnings(req protocol.SpawnRequest, childI
 		names, warnings := c.claudeMCPServerNames(req, childID, credentialOwner)
 		// The daraja path reports these warnings from darajaClaudeParams; a
 		// local launch reports them here.
-		if warnOut != nil && !(req.Kind == protocol.KindClaude && c.claudeExecutorRouted()) {
+		if warnOut != nil && (req.Kind != protocol.KindClaude || !c.claudeExecutorRouted()) {
 			c.warnAppend(warnOut, warnings...)
 		}
 		env, vals = proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{

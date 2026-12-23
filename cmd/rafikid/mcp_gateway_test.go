@@ -113,15 +113,14 @@ func newGatewayUpstream(t *testing.T) *gatewayUpstream {
 }
 
 type gatewayFixture struct {
-	t       *testing.T
-	face    *mcpFace
-	ctrl    *Controller
-	mux     *http.ServeMux
-	ts      *httptest.Server
-	tokens  map[string]string
-	up      *gatewayUpstream
-	config  string
-	created []string
+	t      *testing.T
+	face   *mcpFace
+	ctrl   *Controller
+	mux    *http.ServeMux
+	ts     *httptest.Server
+	tokens map[string]string
+	up     *gatewayUpstream
+	config string
 }
 
 func newGatewayFixture(t *testing.T) *gatewayFixture {

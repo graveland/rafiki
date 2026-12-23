@@ -627,7 +627,9 @@ func (f *mcpFace) newGatewayServer(ctrl *Controller, p principal, gs *mcpGateway
 		Name:    "rafiki",
 		Title:   "rafiki MCP server " + serverName,
 		Version: f.version,
-	}, &mcp.ServerOptions{HasTools: true})
+	}, &mcp.ServerOptions{Capabilities: &mcp.ServerCapabilities{
+		Tools: &mcp.ToolCapabilities{ListChanged: true},
+	}})
 
 	var (
 		regMu      sync.Mutex
