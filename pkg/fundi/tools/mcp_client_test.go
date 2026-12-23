@@ -319,6 +319,32 @@ func TestMCPClientLiveListSavesKeepTheNewestList(t *testing.T) {
 	c.Contains(names, "extra_two", "the newest saved list replaced the older one")
 }
 
+// A save whose generation is older than the list already recorded is skipped,
+// so an older snapshot can never overwrite a newer cached list.
+func TestMCPClientSaveToolsSkipsStaleGeneration(t *testing.T) {
+	c := assert.NewAborting(t)
+	var calls atomic.Int32
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Save: func(context.Context, []MCPTool) {
+			calls.Add(1)
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	client.mu.Lock()
+	client.saveGen = 2
+	client.mu.Unlock()
+
+	client.saveTools(srv, []MCPTool{{Name: "older"}}, 1)
+	c.Eq(int32(0), calls.Load(), "a stale generation save must be skipped")
+
+	client.saveTools(srv, []MCPTool{{Name: "newer"}}, 2)
+	c.Eq(int32(1), calls.Load(), "the current generation save must run")
+}
+
 func TestMCPClientListPaginationCapsAndScrubsBeforeSave(t *testing.T) {
 	c := assert.NewAborting(t)
 	const secret = "s3cr3t-value-123"
