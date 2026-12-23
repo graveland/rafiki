@@ -71,7 +71,17 @@ type mcpScope struct {
 func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 	ctx, cancel := context.WithTimeout(c.controlContext(), mcpLookupTimeout)
 	defer cancel()
-	path, ignored := c.centralMCPConfigPath(ctx, snap.Cwd, snap.MCPConfig, snap.OwnerUserID)
+	scan := scanMCPFlags(mcpFlagInput{
+		config:    snap.MCPConfig,
+		servers:   snap.MCPServers,
+		noMCP:     snap.NoMCP,
+		extraArgs: snap.ExtraArgs,
+	})
+	explicit := snap.MCPConfig
+	if snap.Kind != protocol.KindClaude && scan.configTouched {
+		explicit = scan.configPath
+	}
+	path, ignored := c.centralMCPConfigPath(ctx, snap.Cwd, explicit, snap.OwnerUserID)
 	id := secrets.ChildIdentity{
 		ChildID: snap.ChildID,
 		Owner:   snap.OwnerUserID,
@@ -80,9 +90,17 @@ func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 	if c.st != nil {
 		id.RootID = c.st.RootOf(snap.ChildID)
 	}
+	chain := snap.EffectiveMCPChain()
+	if snap.MCPChain == nil {
+		// A legacy row stores no chain; its own set comes from the stored fields
+		// and any flags carried only in ExtraArgs (last flag wins, as agentFlags).
+		if own, err := scan.ownSet(); err == nil {
+			chain = [][]string{own}
+		}
+	}
 	return mcpScope{
 		Identity:      id,
-		Chain:         snap.EffectiveMCPChain(),
+		Chain:         chain,
 		ConfigPath:    path,
 		ignoredConfig: ignored,
 	}
@@ -93,7 +111,11 @@ func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, credentialOwner string) mcpScope {
 	ctx, cancel := context.WithTimeout(c.controlContext(), mcpLookupTimeout)
 	defer cancel()
-	explicit := spawnMCPConfigPath(req)
+	scan := scanSpawnMCPFlags(req)
+	explicit := req.MCPConfig
+	if req.Kind != protocol.KindClaude {
+		explicit = scan.configPath
+	}
 	path, ignored := c.centralMCPConfigPath(ctx, req.Cwd, explicit, credentialOwner)
 	id := secrets.ChildIdentity{
 		ChildID: childID,
@@ -108,14 +130,14 @@ func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, creden
 	}
 	chain := req.MCPChain
 	if chain == nil {
-		switch {
-		case req.NoMCP:
-			chain = [][]string{{}}
-		case len(req.MCPServers) > 0:
-			chain = [][]string{append([]string{}, req.MCPServers...)}
-		default:
-			chain = [][]string{{secrets.LiteralPattern}}
+		own, err := scan.ownSet()
+		if err != nil {
+			own = []string{secrets.LiteralPattern}
+			if req.NoMCP || scan.noMCP {
+				own = []string{}
+			}
 		}
+		chain = [][]string{own}
 	}
 	return mcpScope{
 		Identity:      id,
@@ -145,7 +167,7 @@ func (c *Controller) mcpServersFor(ctx context.Context, sc mcpScope, env []strin
 	}
 	var entries []candidate
 	if sc.ConfigPath != "" {
-		cfg, ws := loadCentralMCPConfigLenient(sc.ConfigPath)
+		cfg, ws, _ := loadCentralMCPConfigLenient(sc.ConfigPath)
 		warnings = append(warnings, ws...)
 		names := make([]string, 0, len(cfg.MCPServers))
 		for name := range cfg.MCPServers {
@@ -222,20 +244,20 @@ func (c *Controller) mcpServersFor(ctx context.Context, sc mcpScope, env []strin
 // loadCentralMCPConfigLenient reads a central mcp.json and keeps the entries
 // that parse and validate: a malformed file or one bad entry is a warning, not
 // a refusal. A missing global file is normal; a missing explicit file warns.
-func loadCentralMCPConfigLenient(path string) (tools.MCPConfig, []string) {
+func loadCentralMCPConfigLenient(path string) (tools.MCPConfig, []string, bool) {
 	cfg := tools.MCPConfig{MCPServers: map[string]tools.MCPServerConfig{}}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) && path == paths.GlobalMCPConfig() {
-			return cfg, nil
+			return cfg, nil, true
 		}
-		return cfg, []string{fmt.Sprintf("MCP config %s could not be read: %v", path, err)}
+		return cfg, []string{fmt.Sprintf("MCP config %s could not be read: %v", path, err)}, false
 	}
 	var raw struct {
 		MCPServers map[string]json.RawMessage `json:"mcpServers"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
-		return cfg, []string{fmt.Sprintf("MCP config %s could not be parsed: %v", path, err)}
+		return cfg, []string{fmt.Sprintf("MCP config %s could not be parsed: %v", path, err)}, false
 	}
 	names := make([]string, 0, len(raw.MCPServers))
 	for name := range raw.MCPServers {
@@ -255,7 +277,7 @@ func loadCentralMCPConfigLenient(path string) (tools.MCPConfig, []string) {
 		}
 		cfg.MCPServers[name] = sc
 	}
-	return cfg, warnings
+	return cfg, warnings, true
 }
 
 // validateCentralMCPEntry applies the entry shape rules the lenient loader
@@ -355,6 +377,12 @@ func (c *Controller) definitionMCPServer(identity secrets.ChildIdentity, def mcp
 		Dial: func(ctx context.Context) (mcp.Transport, error) {
 			return c.dialMCPDefinition(ctx, identity, def)
 		},
+		OnConnect: func(sess *mcp.ClientSession) {
+			c.trackMCPSession(identity.Owner, sess)
+		},
+		OnClose: func(sess *mcp.ClientSession) {
+			c.untrackMCPSession(identity.Owner, sess)
+		},
 	}
 	if withCache {
 		srv.Load, srv.Save = c.mcpCacheCallbacks(identity.Owner, def.Name, srv.Digest)
@@ -449,8 +477,7 @@ func (c *Controller) dialMCPDefinition(ctx context.Context, identity secrets.Chi
 			Env:       envValues,
 			BudgetKey: fmt.Sprintf("%s/%d", def.ID, def.Version),
 		}
-		tr := execpool.NewMCPProcessTransport(c.execPoolConn, def.ExecutorID, proc)
-		return c.wrapMCPOwnerTransport(identity.Owner, tr), nil
+		return execpool.NewMCPProcessTransport(c.execPoolConn, def.ExecutorID, proc), nil
 	case mcpdefs.MethodHTTP:
 		var (
 			client  *http.Client
@@ -474,7 +501,7 @@ func (c *Controller) dialMCPDefinition(ctx context.Context, identity secrets.Chi
 		if err != nil {
 			return nil, fmt.Errorf("mcp server %q: %w", def.Name, err)
 		}
-		return c.wrapMCPOwnerTransport(identity.Owner, tr), nil
+		return tr, nil
 	default:
 		return nil, fmt.Errorf("mcp server %q: unknown method %q", def.Name, def.Method)
 	}
@@ -528,91 +555,73 @@ func (c *Controller) mcpExecutorDisplayName(executorID string) string {
 	return executorID
 }
 
-// mcpOwnedTransport tracks every connection a definition's transport opens so
-// a user removal can close them, and keeps the MCPServerHealth view the client
-// uses to tell an observed process exit from a lost connection.
-type mcpOwnedTransport struct {
-	c     *Controller
-	owner string
-	inner mcp.Transport
-}
-
-func (t *mcpOwnedTransport) Connect(ctx context.Context) (mcp.Connection, error) {
-	conn, err := t.inner.Connect(ctx)
-	if err != nil {
-		return nil, err
+// trackMCPSession records one open definition session under owner. A session
+// that arrives for an owner already removed is closed at once, so a dial in
+// flight when UserRm runs cannot leave a live session behind.
+func (c *Controller) trackMCPSession(owner string, sess *mcp.ClientSession) {
+	if owner == "" || sess == nil {
+		return
 	}
-	oc := &mcpOwnedConn{Connection: conn, c: t.c, owner: t.owner}
-	t.c.trackMCPConn(t.owner, oc)
-	return oc, nil
-}
-
-// Exited delegates to the wrapped transport when it reports observed exits.
-// Returning ok=false for a transport that cannot observe one is the contract
-// tools.MCPServerHealth documents.
-func (t *mcpOwnedTransport) Exited() (status, tail string, ok bool) {
-	if h, isHealth := t.inner.(tools.MCPServerHealth); isHealth {
-		return h.Exited()
+	c.mcpSessionsMu.Lock()
+	if _, removed := c.mcpRemovedOwners[owner]; removed {
+		c.mcpSessionsMu.Unlock()
+		_ = sess.Close()
+		return
 	}
-	return "", "", false
-}
-
-// mcpOwnedConn is one tracked definition connection. Close untracks itself
-// once and closes the underlying connection.
-type mcpOwnedConn struct {
-	mcp.Connection
-	c     *Controller
-	owner string
-	once  sync.Once
-}
-
-func (c *mcpOwnedConn) Close() error {
-	err := c.Connection.Close()
-	c.once.Do(func() { c.c.untrackMCPConn(c.owner, c) })
-	return err
-}
-
-// wrapMCPOwnerTransport wraps a definition transport for owner tracking.
-func (c *Controller) wrapMCPOwnerTransport(owner string, inner mcp.Transport) mcp.Transport {
-	return &mcpOwnedTransport{c: c, owner: owner, inner: inner}
-}
-
-// trackMCPConn records one open definition connection under owner.
-func (c *Controller) trackMCPConn(owner string, conn *mcpOwnedConn) {
-	c.mcpConnsMu.Lock()
-	defer c.mcpConnsMu.Unlock()
-	if c.mcpConns == nil {
-		c.mcpConns = make(map[string]map[*mcpOwnedConn]struct{})
+	if c.mcpSessions == nil {
+		c.mcpSessions = make(map[string]map[*mcp.ClientSession]struct{})
 	}
-	if c.mcpConns[owner] == nil {
-		c.mcpConns[owner] = make(map[*mcpOwnedConn]struct{})
+	if c.mcpSessions[owner] == nil {
+		c.mcpSessions[owner] = make(map[*mcp.ClientSession]struct{})
 	}
-	c.mcpConns[owner][conn] = struct{}{}
+	c.mcpSessions[owner][sess] = struct{}{}
+	c.mcpSessionsMu.Unlock()
 }
 
-// untrackMCPConn drops a closed connection from its owner's set.
-func (c *Controller) untrackMCPConn(owner string, conn *mcpOwnedConn) {
-	c.mcpConnsMu.Lock()
-	defer c.mcpConnsMu.Unlock()
-	if set := c.mcpConns[owner]; set != nil {
-		delete(set, conn)
+// untrackMCPSession drops a closed session from its owner's set.
+func (c *Controller) untrackMCPSession(owner string, sess *mcp.ClientSession) {
+	if owner == "" || sess == nil {
+		return
+	}
+	c.mcpSessionsMu.Lock()
+	defer c.mcpSessionsMu.Unlock()
+	if set := c.mcpSessions[owner]; set != nil {
+		delete(set, sess)
 		if len(set) == 0 {
-			delete(c.mcpConns, owner)
+			delete(c.mcpSessions, owner)
 		}
 	}
 }
 
-// closeMCPDefinitionConns closes every open definition connection for owner.
-// Called when the user is removed.
-func (c *Controller) closeMCPDefinitionConns(owner string) int {
-	c.mcpConnsMu.Lock()
-	set := c.mcpConns[owner]
-	delete(c.mcpConns, owner)
-	c.mcpConnsMu.Unlock()
-	for conn := range set {
-		_ = conn.Close()
+// closeMCPDefinitionSessions marks owner removed and closes every open
+// definition session for them. Called when the user is removed.
+func (c *Controller) closeMCPDefinitionSessions(owner string) int {
+	if owner == "" {
+		return 0
+	}
+	c.mcpSessionsMu.Lock()
+	if c.mcpRemovedOwners == nil {
+		c.mcpRemovedOwners = make(map[string]struct{})
+	}
+	c.mcpRemovedOwners[owner] = struct{}{}
+	set := c.mcpSessions[owner]
+	delete(c.mcpSessions, owner)
+	c.mcpSessionsMu.Unlock()
+	for sess := range set {
+		_ = sess.Close()
 	}
 	return len(set)
+}
+
+// forgetMCPServers drops a child's cached resolution when the child closes or
+// exits.
+func (c *Controller) forgetMCPServers(childID string) {
+	if childID == "" {
+		return
+	}
+	c.mcpLastMu.Lock()
+	delete(c.mcpLastResolved, childID)
+	c.mcpLastMu.Unlock()
 }
 
 // rememberMCPServers caches the last resolution for a child, so a definitions
@@ -689,50 +698,126 @@ func (c *Controller) centralMCPConfigPath(ctx context.Context, cwd, explicit, ow
 	return paths.GlobalMCPConfig(), ignored
 }
 
-// extraArgsMCPConfig parses --mcp-config out of ExtraArgs, accepting both
-// "--mcp-config x" and "--mcp-config=x" (and the single-dash spellings the
-// agent flag set normalizes). Unknown flags are ignored.
-func extraArgsMCPConfig(extra []string) string {
-	if len(extra) == 0 {
-		return ""
+// mcpFlagInput is the request fields a flag scan starts from, plus extra_args
+// (which are appended last, so their flags win as agentFlags parses them).
+type mcpFlagInput struct {
+	config    string
+	servers   []string
+	noMCP     bool
+	extraArgs []string
+}
+
+// mcpFlagScan is the effective value of the three MCP agent flags after
+// extra_args are applied.
+type mcpFlagScan struct {
+	servers       string
+	noMCP         bool
+	configPath    string
+	configTouched bool
+}
+
+// scanMCPFlags parses --mcp-config, --mcp-servers and --no-mcp with the agent
+// flag set's single-dash normalization and last-flag-wins semantics. Unknown
+// flags are ignored. configTouched is true when mcp_config was set on the
+// request OR any --mcp-config occurrence appears in extra_args, even with an
+// empty value.
+func scanMCPFlags(in mcpFlagInput) mcpFlagScan {
+	if in.config == "" && len(in.servers) == 0 && !in.noMCP && len(in.extraArgs) == 0 {
+		return mcpFlagScan{}
 	}
-	var mcpConfig string
-	fs := pflag.NewFlagSet("mcp-config-scan", pflag.ContinueOnError)
+	var out mcpFlagScan
+	fs := pflag.NewFlagSet("mcp-flags-scan", pflag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.SetNormalizeFunc(normalizeSingleDash)
 	fs.ParseErrorsAllowlist.UnknownFlags = true
-	fs.StringVar(&mcpConfig, "mcp-config", "", "")
-	_ = fs.Parse(extra)
-	return mcpConfig
+	fs.StringVar(&out.servers, "mcp-servers", "", "")
+	fs.BoolVar(&out.noMCP, "no-mcp", false, "")
+	fs.StringVar(&out.configPath, "mcp-config", "", "")
+	args := make([]string, 0, len(in.extraArgs)+5)
+	if in.config != "" {
+		args = append(args, "--mcp-config", in.config)
+	}
+	if len(in.servers) > 0 {
+		args = append(args, "--mcp-servers", strings.Join(in.servers, ","))
+	}
+	if in.noMCP {
+		args = append(args, "--no-mcp")
+	}
+	args = append(args, in.extraArgs...)
+	_ = fs.Parse(args)
+	out.configTouched = in.config != "" || fs.Changed("mcp-config")
+	return out
 }
 
-// spawnMCPConfigPath is the explicit config path a spawn request names, either
-// in mcp_config or through ExtraArgs (which is appended last and wins).
-func spawnMCPConfigPath(req protocol.SpawnRequest) string {
-	path := req.MCPConfig
-	if v := extraArgsMCPConfig(req.ExtraArgs); v != "" {
-		path = v
+func scanSpawnMCPFlags(req protocol.SpawnRequest) mcpFlagScan {
+	return scanMCPFlags(mcpFlagInput{
+		config:    req.MCPConfig,
+		servers:   req.MCPServers,
+		noMCP:     req.NoMCP,
+		extraArgs: req.ExtraArgs,
+	})
+}
+
+// requestSet is the request's own server set after flags: none when --no-mcp
+// is true, the comma-separated list when --mcp-servers names one, otherwise
+// not stated.
+func (s mcpFlagScan) requestSet() ([]string, bool, error) {
+	if s.noMCP {
+		return []string{}, true, nil
 	}
-	return path
+	trimmed := strings.TrimSpace(s.servers)
+	if trimmed == "" {
+		return nil, false, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		p := strings.TrimSpace(part)
+		if err := mcpdefs.ValidPattern(p); err != nil {
+			return nil, false, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+		}
+		out = append(out, p)
+	}
+	return out, true, nil
+}
+
+// ownSet is the child's own set from the scanned flags: the empty set for
+// --no-mcp, the list for --mcp-servers, or {"all"} when nothing was stated.
+func (s mcpFlagScan) ownSet() ([]string, error) {
+	set, stated, err := s.requestSet()
+	if err != nil {
+		return nil, err
+	}
+	if stated {
+		return set, nil
+	}
+	return []string{secrets.LiteralPattern}, nil
 }
 
 // resolveSpawnMCPChain validates the request's own and its preset's server sets
 // and builds the child's chain: the parent's chain, then the preset's set if it
 // has one, then the request's if it has one. Neither stated means {"all"}.
 func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.SpawnRequest, preset *presets.Record, owner users.Identity) ([][]string, error) {
-	explicit := spawnMCPConfigPath(req)
-	if explicit != "" {
-		if owner.UserID == "" || c.liveAdminUser(ctx, owner.UserID) {
+	scan := scanSpawnMCPFlags(req)
+	admin := owner.UserID == "" || c.liveAdminUser(ctx, owner.UserID)
+	claude := req.Kind == protocol.KindClaude
+	if scan.configTouched && !admin {
+		return nil, &connectapi.ControllerError{
+			Code:    protocol.ErrPermissionDenied,
+			Message: "mcp_config names a file on the daemon host and needs an admin; use: rafiki mcp add",
+		}
+	}
+	// A claude child's --mcp-config is Claude Code's own flag; pass it through
+	// unchanged for an admin and never load it on the daemon.
+	explicit := ""
+	if !claude {
+		explicit = scan.configPath
+		if admin && explicit != "" {
 			if _, err := tools.LoadMCPConfig(explicit); err != nil {
 				return nil, &connectapi.ControllerError{
 					Code:    protocol.ErrInvalidArgs,
 					Message: fmt.Sprintf("mcp_config %s: %v", explicit, err),
 				}
-			}
-		} else {
-			return nil, &connectapi.ControllerError{
-				Code:    protocol.ErrPermissionDenied,
-				Message: "mcp_config names a file on the daemon host and needs an admin; use: rafiki mcp add",
 			}
 		}
 	}
@@ -743,21 +828,11 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 		presetStated = true
 		presetSet = append([]string{}, preset.MCPServers...)
 	}
-	reqSet := []string(nil)
-	reqStated := false
-	if req.NoMCP {
-		reqStated = true
-		reqSet = []string{}
-	} else if len(req.MCPServers) > 0 {
-		reqStated = true
-		reqSet = append([]string{}, req.MCPServers...)
+	reqSet, reqStated, err := scan.requestSet()
+	if err != nil {
+		return nil, err
 	}
 	for _, p := range presetSet {
-		if err := mcpdefs.ValidPattern(p); err != nil {
-			return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
-		}
-	}
-	for _, p := range reqSet {
 		if err := mcpdefs.ValidPattern(p); err != nil {
 			return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
 		}
@@ -826,7 +901,13 @@ func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, exp
 	names := map[string]bool{}
 	path, _ := c.centralMCPConfigPath(ctx, cwd, explicit, ownerUserID)
 	if path != "" {
-		cfg, _ := loadCentralMCPConfigLenient(path)
+		cfg, centralWarnings, _ := loadCentralMCPConfigLenient(path)
+		if len(centralWarnings) > 0 {
+			// A malformed global file or a bad entry is a warning, never a
+			// refused spawn (design ruling 6): the name may live in the part
+			// that did not parse.
+			return nil
+		}
 		for name := range cfg.MCPServers {
 			names[name] = true
 		}

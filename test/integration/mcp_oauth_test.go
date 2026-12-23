@@ -38,6 +38,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -1608,4 +1609,36 @@ func TestMcpOAuthRefusesDamagedDiscoveryAndRedirects(t *testing.T) {
 		_, lookupErr := h.lookup(fx.endpoint())
 		c.True(errors.Is(lookupErr, mcpoauth.ErrMissing), "a refused consent left a binding: %v", lookupErr)
 	})
+}
+
+// A hanging MCP server never blocks a spawn: the reload deadline caps the
+// startup wait, the spawn completes within the deadline and carries a warning.
+func TestMcpOAuth_HangingMCPServerDoesNotBlockSpawn(t *testing.T) {
+	c := assert.NewAborting(t)
+	d := bootMCPOAuthDaemon(t)
+	release := make(chan struct{})
+	hanging := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() {
+		close(release)
+		hanging.Close()
+	})
+	cfg := writeMCPJSON(t, map[string]any{"slow": map[string]any{"url": hanging.URL + "/mcp"}})
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	started := time.Now()
+	resp, err := d.control(t).Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd:       t.TempDir(),
+		Kind:      protocol.KindFundi,
+		Model:     "anthropic/sonnet-latest",
+		McpConfig: cfg,
+	}))
+	c.Require().NoError(err, "spawn with a hanging MCP server\nstderr: %s", d.stderr.tail(4000))
+	c.True(time.Since(started) < 7*time.Second, "spawn took %v with a hanging server", time.Since(started))
+	c.True(len(resp.Msg.GetWarnings()) > 0, "a hanging server must warn on the spawn response")
+	c.StrContains(strings.Join(resp.Msg.GetWarnings(), "\n"), "slow", "warning names the server")
 }

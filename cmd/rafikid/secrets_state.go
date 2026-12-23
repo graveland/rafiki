@@ -92,6 +92,7 @@ func (c *Controller) SetVault(v *vaultRuntime) {
 	c.secrets.vault = v
 	v.invalidate = c.invalidateOwnerScrubber
 	v.ownsChild = c.vaultOwnsChildRow
+	v.tokenEnded = c.vaultUseEnded
 	for _, src := range c.secrets.scrubSources {
 		if src == v.store {
 			return

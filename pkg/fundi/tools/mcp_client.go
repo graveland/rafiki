@@ -52,6 +52,12 @@ type MCPServer struct {
 	Dial   func(ctx context.Context) (mcp.Transport, error)
 	Load   func(ctx context.Context) ([]MCPTool, bool) // saved list; nil = none
 	Save   func(ctx context.Context, tools []MCPTool)  // nil = do not save
+	// OnConnect is called once with the session after it is installed, while
+	// the client's mutex is held; OnClose is called once when that session is
+	// dropped (dead, closed or a new client closed). Both are optional. A
+	// callback must not call back into this client.
+	OnConnect func(*mcp.ClientSession)
+	OnClose   func(*mcp.ClientSession)
 }
 
 // NewMCPServer resolves one config-file entry into an MCPServer. Dial builds a
@@ -630,6 +636,9 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 		a.health = health
 		a.tools = tools
 		a.err = nil
+		if srv.OnConnect != nil {
+			srv.OnConnect(sess)
+		}
 	}
 	timedOut := a.timedOut
 	c.mu.Unlock()
@@ -722,7 +731,10 @@ func (c *MCPClient) finishAttemptFailure(a *mcpConnectAttempt, cause error) {
 
 // noteDead drops the stored session if it is still the one that failed.
 func (c *MCPClient) noteDead(sess *mcp.ClientSession) {
-	var cancel context.CancelFunc
+	var (
+		cancel  context.CancelFunc
+		onClose func(*mcp.ClientSession)
+	)
 	c.mu.Lock()
 	if c.sess == sess {
 		cancel = c.sessCancel
@@ -730,10 +742,14 @@ func (c *MCPClient) noteDead(sess *mcp.ClientSession) {
 		c.health = nil
 		c.sessCancel = nil
 		c.tools = nil
+		onClose = c.server.OnClose
 	}
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if onClose != nil {
+		onClose(sess)
 	}
 }
 
@@ -757,6 +773,7 @@ func (c *MCPClient) Close() {
 	sess := c.sess
 	cancelSess := c.sessCancel
 	name := c.server.Name
+	onClose := c.server.OnClose
 	c.sess = nil
 	c.health = nil
 	c.sessCancel = nil
@@ -775,6 +792,9 @@ func (c *MCPClient) Close() {
 	if sess != nil {
 		if err := sess.Close(); err != nil {
 			slog.Warn("agent/tools: mcp: error closing session", "server", name, "error", err)
+		}
+		if onClose != nil {
+			onClose(sess)
 		}
 	}
 	if cancelSess != nil {

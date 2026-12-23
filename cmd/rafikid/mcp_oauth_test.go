@@ -30,6 +30,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rafikidconfig"
@@ -689,33 +690,36 @@ func (r *recordingRevocationEndpoint) tokens() []string {
 // TestMcpRuntimeSourceUsesTheCredentialOwner pins the E-minor gap: the MCP
 // runtime source and its scope resolve against the CREDENTIAL owner, the stored
 // snapshot column on a resume and the authenticated identity at spawn, never
-// the attribution owner. The daemon always sets MCPSource and MCPWarn.
+// the attribution owner. Definitions under both owners are resolved; only the
+// credential owner's appear.
 func TestMcpRuntimeSourceUsesTheCredentialOwner(t *testing.T) {
 	c := assert.NewAborting(t)
-	ctrl := newTestController(t)
-	ctrl.mcpOAuth = newTestBroker(t, &fakeMcpStore{})
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	if _, err := f.defs.store.Put(ctx, f.owner, mcpdefs.Definition{
+		Name: "cred-only", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example/cred",
+	}); err != nil {
+		t.Fatalf("put credential owner definition: %v", err)
+	}
+	if _, err := f.defs.store.Put(ctx, f.other, mcpdefs.Definition{
+		Name: "attr-only", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example/attr",
+	}); err != nil {
+		t.Fatalf("put attribution owner definition: %v", err)
+	}
 
 	req := protocol.SpawnRequest{
 		Kind:  protocol.KindFundi,
 		Cwd:   t.TempDir(),
 		Model: "anthropic/claude-sonnet-4-5",
 	}
-
-	scope := ctrl.mcpScopeForSpawn(req, "c_mcp_scope", "owner-credential")
-	c.Eq("owner-credential", scope.Identity.Owner, "scope owner is the credential owner")
-	empty := ctrl.mcpScopeForSpawn(req, "c_mcp_scope0", "")
-	c.Eq("", empty.Identity.Owner, "an ownerless child has no scope owner")
-
-	ro, err := ctrl.agentRuntimeOptionsFor(req, "c_mcp_seam", false,
-		"brent", "owner-attribution", "owner-credential", "")
+	ro, err := f.c.agentRuntimeOptionsFor(req, "c_mcp_seam", false, "", f.other, f.owner, "")
 	c.Require().NoError(err, "agentRuntimeOptionsFor")
-	c.True(ro.MCPSource != nil, "a credential owner must get the MCP source")
-	c.True(ro.MCPWarn != nil, "a credential owner must get MCPWarn")
-
-	ro, err = ctrl.agentRuntimeOptionsFor(req, "c_mcp_seam2", false,
-		"brent", "owner-attribution", "", "")
-	c.Require().NoError(err, "agentRuntimeOptionsFor (no credential owner)")
-	c.True(ro.MCPSource != nil, "an ownerless child still gets a source that resolves its central servers")
+	c.Require().True(ro.MCPSource != nil, "no MCP source")
+	servers, _ := ro.MCPSource(ctx, nil)
+	names := mcpNames(servers)
+	c.EqDiff([]string{"cred-only"}, names, "only the credential owner's definitions are resolved")
+	c.NotContains(names, "attr-only", "the attribution owner's definitions must not appear")
+	c.Require().True(ro.MCPWarn != nil, "no MCPWarn")
 }
 
 // recordingMcpLoginBackend answers the three verbs and records who asked, so a

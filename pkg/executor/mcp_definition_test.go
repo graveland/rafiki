@@ -394,3 +394,56 @@ func TestMCPDefinitionStderrAndCoolOffScrubEnvValues(t *testing.T) {
 	c.StrContains(err.Error(), "[redacted]", "the cool-off detail was scrubbed")
 	c.NotStrContains(logBuf.String(), secretValue, "an executor log line leaked the env value")
 }
+
+// A secret split across two stderr reads is redacted as one occurrence before
+// any byte of it is emitted or cut by the 4 KiB ring.
+func TestMCPDefinitionStderrScrubsSplitSecret(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secretValue = "SUPER-SECRET-TOKEN-VALUE"
+	srv := NewServer(Options{Root: t.TempDir()})
+	script := `printf "SUPER-SEC" >&2; sleep 0.05; printf "RET-TOKEN-VALUE\n" >&2; exit 1`
+	stream := mcpStartStream(&executorpb.MCPStdioStart{
+		Argv:      []string{"/bin/sh", "-c", script},
+		Env:       map[string]string{"TOKEN": secretValue},
+		BudgetKey: "split-def/1",
+	})
+	err := srv.mcpStdio(context.Background(), stream, os.Pipe, (*exec.Cmd).Wait)
+	c.NoError(err, "mcpStdio")
+
+	var frames strings.Builder
+	var exitTail string
+	stream.mu.Lock()
+	for _, msg := range stream.sent {
+		if stderr := msg.GetStderr(); stderr != nil {
+			frames.Write(stderr.GetData())
+		}
+		if exit := msg.GetExit(); exit != nil {
+			exitTail = exit.GetStderrTail()
+		}
+	}
+	stream.mu.Unlock()
+	c.NotStrContains(frames.String(), secretValue, "split stderr frames leaked the secret")
+	c.StrContains(frames.String(), "[redacted]", "the split secret was redacted")
+	c.NotStrContains(exitTail, secretValue, "exit tail leaked the split secret")
+	c.StrContains(exitTail, "[redacted]", "exit tail was redacted")
+
+	// The 4 KiB ring cut cannot expose a suffix either: bytes are redacted
+	// before they reach the ring.
+	cutStream := mcpStartStream(&executorpb.MCPStdioStart{
+		Argv:      []string{"/bin/sh", "-c", `dd if=/dev/zero bs=4096 count=1 2>/dev/null | tr '\0' x >&2; printf "%s" "$TOKEN" >&2; exit 1`},
+		Env:       map[string]string{"TOKEN": secretValue},
+		BudgetKey: "cut-def/1",
+	})
+	err = srv.mcpStdio(context.Background(), cutStream, os.Pipe, (*exec.Cmd).Wait)
+	c.NoError(err, "mcpStdio ring cut")
+	var cutTail string
+	cutStream.mu.Lock()
+	for _, msg := range cutStream.sent {
+		if exit := msg.GetExit(); exit != nil {
+			cutTail = exit.GetStderrTail()
+		}
+	}
+	cutStream.mu.Unlock()
+	c.NotStrContains(cutTail, secretValue, "the ring cut leaked the secret suffix")
+	c.StrContains(cutTail, "[redacted]", "the ring cut tail was redacted")
+}

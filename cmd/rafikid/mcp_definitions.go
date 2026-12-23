@@ -201,7 +201,7 @@ func (m *mcpDefinitions) List(ctx context.Context, owner string) ([]mcpdefs.Defi
 
 // Central lists the entries of the global mcp.json by name and method only.
 func (m *mcpDefinitions) Central(ctx context.Context) ([]centralEntry, error) {
-	cfg, _ := loadCentralMCPConfigLenient(paths.GlobalMCPConfig())
+	cfg, _, _ := loadCentralMCPConfigLenient(paths.GlobalMCPConfig())
 	out := make([]centralEntry, 0, len(cfg.MCPServers))
 	for name, sc := range cfg.MCPServers {
 		out = append(out, centralEntry{Name: name, Method: centralEntryMethod(sc)})
@@ -256,7 +256,7 @@ func (m *mcpDefinitions) Test(ctx context.Context, owner, name string) ([]tools.
 	srv := m.c.definitionMCPServer(identity, def, false)
 	_, save := m.c.mcpCacheCallbacks(owner, def.Name, srv.Digest)
 	srv.Save = save
-	client := tools.NewMCPClient(srv, m.c.scrubOwner(owner))
+	client := tools.NewMCPClient(srv, m.c.scrubOwnerFunc(owner))
 	defer client.Close()
 	tctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

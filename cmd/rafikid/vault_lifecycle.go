@@ -1060,6 +1060,70 @@ func (c *Controller) vaultOwnsToken(childID string) bool {
 	return c.vaultClosedChild(childID)
 }
 
+// markVaultUseEnded records that childID's Vault use has ended. A late
+// background resolve checks this before it mints or stores a credential.
+func (c *Controller) markVaultUseEnded(childID string) {
+	if childID == "" {
+		return
+	}
+	c.vaultEndedMu.Lock()
+	if c.vaultEnded == nil {
+		c.vaultEnded = make(map[string]struct{})
+	}
+	c.vaultEnded[childID] = struct{}{}
+	c.vaultEndedMu.Unlock()
+}
+
+// clearVaultUseEnded removes the denial for a relaunch and reports whether one
+// was present.
+func (c *Controller) clearVaultUseEnded(childID string) bool {
+	if childID == "" {
+		return false
+	}
+	c.vaultEndedMu.Lock()
+	defer c.vaultEndedMu.Unlock()
+	_, ok := c.vaultEnded[childID]
+	delete(c.vaultEnded, childID)
+	return ok
+}
+
+// vaultUseEnded reports whether childID's Vault use has ended.
+func (c *Controller) vaultUseEnded(childID string) bool {
+	if childID == "" {
+		return false
+	}
+	c.vaultEndedMu.Lock()
+	defer c.vaultEndedMu.Unlock()
+	_, ok := c.vaultEnded[childID]
+	return ok
+}
+
+// markVaultEndedIfUnused records the denial for an ended child without a token
+// row, so a background resolve that has not stored a token yet cannot do so
+// after the exit. It applies the same ownership, liveness and job guards as
+// endVaultUse.
+func (c *Controller) markVaultEndedIfUnused(childID string) {
+	if c.secrets.vault == nil || c.st == nil || c.stopping.Load() || childID == "" {
+		return
+	}
+	if snap, ok := c.st.Get(childID); ok {
+		if snap.Status != protocol.StatusExited || !c.ownsChildRow(snap) {
+			return
+		}
+	} else if !c.vaultClosedChild(childID) {
+		return
+	}
+	if c.cm != nil {
+		if _, live := c.cm.Get(childID); live {
+			return
+		}
+	}
+	if c.runningJobsFor(childID) != 0 {
+		return
+	}
+	c.markVaultUseEnded(childID)
+}
+
 // maybeEndVault revokes a child's Vault token once its use has ended: the child
 // has exited, no job it started is still known to be running, and this daemon
 // owns its row.
@@ -1094,6 +1158,7 @@ func (c *Controller) maybeEndVault(childID string) {
 		return
 	}
 	if !owed {
+		c.markVaultEndedIfUnused(childID)
 		c.clearVaultEndPending(childID)
 		return
 	}
@@ -1186,6 +1251,7 @@ func (c *Controller) endVaultUse(childID string) error {
 	if c.runningJobsFor(childID) != 0 {
 		return nil
 	}
+	c.markVaultUseEnded(childID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), vaultCallTimeout)
 	defer cancel()
@@ -1225,6 +1291,7 @@ func (c *Controller) endVaultForAbortedSpawn(childID string) {
 	if c.secrets.vault == nil || childID == "" {
 		return
 	}
+	c.markVaultUseEnded(childID)
 	c.rememberVaultClosedChild(childID)
 	if err := c.endVaultUse(childID); err != nil {
 		c.keepVaultEndPending(childID, err)
@@ -1339,6 +1406,7 @@ type vaultRelaunchToken struct {
 	ctrl    *Controller
 	childID string
 	armed   bool
+	memo    bool
 }
 
 // reopenVaultForRelaunch is the ONE transition that reopens a revoked token row
@@ -1359,17 +1427,19 @@ func (c *Controller) reopenVaultForRelaunch(ctx context.Context, snap childstore
 	if err != nil {
 		return nil, err
 	}
+	wasEnded := c.clearVaultUseEnded(snap.ChildID)
 	c.dropVaultRevokeRetry("token:" + snap.ChildID)
-	if !reopened {
+	if !reopened && !wasEnded {
 		return nil, nil
 	}
-	return &vaultRelaunchToken{ctrl: c, childID: snap.ChildID, armed: true}, nil
+	return &vaultRelaunchToken{ctrl: c, childID: snap.ChildID, armed: reopened, memo: wasEnded}, nil
 }
 
 // commit disarms the rollback once the relaunched child is live.
 func (r *vaultRelaunchToken) commit() {
 	if r != nil {
 		r.armed = false
+		r.memo = false
 	}
 }
 
@@ -1377,14 +1447,20 @@ func (r *vaultRelaunchToken) commit() {
 // error before activation. launchErr is the caller's named return, so a single
 // deferred call covers every error path.
 func (r *vaultRelaunchToken) rollbackOnFailure(launchErr *error) {
-	if r == nil || !r.armed {
+	if r == nil || (!r.armed && !r.memo) {
 		return
 	}
-	r.armed = false
+	armed, memo := r.armed, r.memo
+	r.armed, r.memo = false, false
 	if launchErr == nil || *launchErr == nil {
 		return
 	}
-	r.ctrl.restoreVaultRevocationAfterFailedRelaunch(r.childID)
+	if armed {
+		r.ctrl.restoreVaultRevocationAfterFailedRelaunch(r.childID)
+	}
+	if memo {
+		r.ctrl.markVaultUseEnded(r.childID)
+	}
 }
 
 // restoreVaultRevocationAfterFailedRelaunch puts the tombstone back after a
@@ -1412,11 +1488,13 @@ func (c *Controller) restoreVaultRevocationAfterFailedRelaunch(childID string) {
 			message += "; retrying on a later pass"
 		}
 		slog.Warn(message, "child", childID, "status", "failed", "error", err)
+		c.markVaultUseEnded(childID)
 		return
 	}
 	if owner != "" {
 		c.invalidateOwnerScrubber(owner)
 	}
+	c.markVaultUseEnded(childID)
 }
 
 // restoreVaultRevocation is the write behind a failed relaunch's rollback. It

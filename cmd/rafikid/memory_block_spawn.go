@@ -284,8 +284,8 @@ func (c *Controller) relaunchMemory(childID string, artifact *recall.MemoryBlock
 		return "", true
 	}
 	warning := "memory block omitted on relaunch: " + missing
-	if len(warnOut) != 0 && warnOut[0] != nil {
-		*warnOut[0] = append(*warnOut[0], warning)
+	if len(warnOut) != 0 {
+		c.warnAppend(warnOut[0], warning)
 	} else {
 		slog.Warn("resume warning", "childId", childID, "warning", warning)
 	}

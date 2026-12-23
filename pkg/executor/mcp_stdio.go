@@ -3,6 +3,7 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -352,6 +353,9 @@ type mcpStartPlan struct {
 	// for a declared name, whose operator-supplied env is not a secret carrier
 	// from the daemon.
 	scrub func(string) string
+	// values are the same env values, longest first, for the streaming stderr
+	// redactor that must carry a partial match across read boundaries.
+	values []string
 }
 
 // redact hides the definition's env values in text before it leaves the
@@ -435,6 +439,7 @@ func (s *Server) resolveMCPStart(start *executorpb.MCPStdioStart) (mcpStartPlan,
 		display:   budgetKey,
 		budgetKey: mcpBudgetKeyDefPrefix + budgetKey,
 		scrub:     mcpEnvScrubber(env),
+		values:    mcpEnvValues(env),
 	}, nil
 }
 
@@ -473,21 +478,15 @@ func (s *Server) definitionEnv(extra map[string]string) []string {
 	return out
 }
 
-// mcpEnvScrubber builds a text redactor for one definition's env values. Every
-// non-empty value is replaced, longest first, so a value that contains another
-// is not left half-redacted.
-func mcpEnvScrubber(env map[string]string) func(string) string {
-	if len(env) == 0 {
-		return nil
-	}
+// mcpEnvValues returns the definition's non-empty env values, longest first.
+// Every non-empty value is kept, including very short ones: over-redaction
+// (for example DEBUG=1) is the safe direction.
+func mcpEnvValues(env map[string]string) []string {
 	values := make([]string, 0, len(env))
 	for _, v := range env {
 		if v != "" {
 			values = append(values, v)
 		}
-	}
-	if len(values) == 0 {
-		return nil
 	}
 	sort.Slice(values, func(i, j int) bool {
 		if len(values[i]) != len(values[j]) {
@@ -495,12 +494,95 @@ func mcpEnvScrubber(env map[string]string) func(string) string {
 		}
 		return values[i] < values[j]
 	})
+	return values
+}
+
+// mcpEnvScrubber builds a text redactor for one definition's env values. Every
+// non-empty value is replaced, longest first, so a value that contains another
+// is not left half-redacted.
+func mcpEnvScrubber(env map[string]string) func(string) string {
+	values := mcpEnvValues(env)
+	if len(values) == 0 {
+		return nil
+	}
 	return func(text string) string {
 		for _, v := range values {
 			text = strings.ReplaceAll(text, v, "[redacted]")
 		}
 		return text
 	}
+}
+
+// scrubMCPStream redacts values from one chunk of a byte stream, returning the
+// bytes safe to emit now and the trailing suffix to carry into the next chunk
+// (a proper prefix of some value, which might complete the secret). A value
+// split across reads is therefore redacted as one occurrence before any byte
+// of it leaves the handler.
+func scrubMCPStream(pending []byte, values []string) (out []byte, rest []byte) {
+	if len(values) == 0 {
+		return append([]byte(nil), pending...), nil
+	}
+	bs := make([][]byte, len(values))
+	for i, v := range values {
+		bs[i] = []byte(v)
+	}
+	var b strings.Builder
+	i := 0
+	for i < len(pending) {
+		matched := 0
+		for _, v := range bs {
+			if len(pending)-i >= len(v) && bytes.HasPrefix(pending[i:], v) {
+				matched = len(v)
+				break
+			}
+		}
+		if matched > 0 {
+			b.WriteString("[redacted]")
+			i += matched
+			continue
+		}
+		rem := pending[i:]
+		partial := false
+		for _, v := range bs {
+			if len(rem) < len(v) && bytes.HasPrefix(v, rem) {
+				partial = true
+				break
+			}
+		}
+		if partial {
+			return []byte(b.String()), append([]byte(nil), rem...)
+		}
+		b.WriteByte(pending[i])
+		i++
+	}
+	return []byte(b.String()), nil
+}
+
+// mcpStderrStream carries a partial secret prefix across stderr reads so the
+// ring buffer and every emitted stderr frame only ever hold redacted bytes.
+type mcpStderrStream struct {
+	mu      sync.Mutex
+	values  []string
+	pending []byte
+}
+
+func (s *mcpStderrStream) feed(chunk []byte) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending = append(s.pending, chunk...)
+	out, rest := scrubMCPStream(s.pending, s.values)
+	s.pending = rest
+	return out
+}
+
+// flush releases whatever partial prefix remained when the stream ended: a
+// prefix of a value is not a secret, and no complete value remains in pending.
+func (s *mcpStderrStream) flush() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := append([]byte(nil), s.pending...)
+	s.pending = nil
+	return out
 }
 
 // mcpSink serializes sends on one stream. Connect's server-side BidiStream is
@@ -729,6 +811,7 @@ func (s *Server) mcpStdio(
 	}
 
 	ring := &mcpStderrRing{}
+	stderrStream := &mcpStderrStream{values: plan.values}
 	var pumps sync.WaitGroup
 	pumps.Add(2)
 	go func() {
@@ -759,13 +842,17 @@ func (s *Server) mcpStdio(
 		for {
 			n, rerr := stderrR.Read(buf)
 			if n > 0 {
-				chunk := []byte(plan.redact(string(buf[:n])))
-				ring.append(chunk)
-				sink.trySend(&executorpb.MCPStdioResponse{
-					Msg: &executorpb.MCPStdioResponse_Stderr{Stderr: &executorpb.MCPStdioStderr{Data: chunk}},
-				})
+				if chunk := stderrStream.feed(buf[:n]); len(chunk) > 0 {
+					ring.append(chunk)
+					sink.trySend(&executorpb.MCPStdioResponse{
+						Msg: &executorpb.MCPStdioResponse_Stderr{Stderr: &executorpb.MCPStdioStderr{Data: chunk}},
+					})
+				}
 			}
 			if rerr != nil {
+				if rest := stderrStream.flush(); len(rest) > 0 {
+					ring.append(rest)
+				}
 				return
 			}
 		}
@@ -873,6 +960,9 @@ func (s *Server) mcpStdio(
 		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			signal = ws.Signal().String()
 		}
+	}
+	if rest := stderrStream.flush(); len(rest) > 0 {
+		ring.append(rest)
 	}
 	tail := plan.redact(ring.tail())
 	budget.noteExit(killedByUs.Load(), time.Since(startedAt),

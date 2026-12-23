@@ -5,12 +5,14 @@ package main
 import (
 	"context"
 	"errors"
-	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +37,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/secretsdb"
 	"go.graveland.dev/rafiki/pkg/users"
 	"go.graveland.dev/rafiki/pkg/usersdb"
+	"go.graveland.dev/rafiki/pkg/vault"
+	"go.graveland.dev/rafiki/pkg/vaultdb"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -412,7 +416,7 @@ func TestDefinitionDirectHTTPGuardedClientAndHeaders(t *testing.T) {
 	f.c.mcpOAuth = nil
 	tr, err := f.c.dialMCPDefinition(context.Background(), identity, def)
 	ck.NoError(err, "build transport under the default policy")
-	hc := tr.(*mcpOwnedTransport).inner.(*mcp.StreamableClientTransport).HTTPClient
+	hc := tr.(*mcp.StreamableClientTransport).HTTPClient
 	_, err = hc.Get(srv.URL + "/mcp")
 	ck.Error(err, "default policy allowed a loopback cleartext endpoint")
 	ck.True(errors.Is(err, mcpoauth.ErrDestinationDenied), "want ErrDestinationDenied, got %v", err)
@@ -429,7 +433,7 @@ func TestDefinitionDirectHTTPGuardedClientAndHeaders(t *testing.T) {
 	f.c.mcpOAuth = &mcpOAuth{policy: policy}
 	tr, err = f.c.dialMCPDefinition(context.Background(), identity, def)
 	ck.NoError(err, "build transport with an allowance")
-	hc = tr.(*mcpOwnedTransport).inner.(*mcp.StreamableClientTransport).HTTPClient
+	hc = tr.(*mcp.StreamableClientTransport).HTTPClient
 	resp, err := hc.Get(srv.URL + "/mcp")
 	ck.NoError(err, "allowed request")
 	if resp != nil {
@@ -451,7 +455,7 @@ func TestDefinitionDirectHTTPGuardedClientAndHeaders(t *testing.T) {
 	rdef := f.putDefinition(t, mcpdefs.Definition{Name: "redirector", Method: mcpdefs.MethodHTTP, URL: redirect.URL + "/mcp"})
 	tr, err = f.c.dialMCPDefinition(context.Background(), identity, rdef)
 	ck.NoError(err, "build redirect transport")
-	hc = tr.(*mcpOwnedTransport).inner.(*mcp.StreamableClientTransport).HTTPClient
+	hc = tr.(*mcp.StreamableClientTransport).HTTPClient
 	resp, err = hc.Get(redirect.URL + "/mcp")
 	ck.Error(err, "a cross-origin redirect was followed")
 	if resp != nil {
@@ -690,82 +694,103 @@ func TestMCPDefinitionsCentralListsNamesAndMethods(t *testing.T) {
 	}, entries, "central entries")
 }
 
-// The owner-tracking wrapper around a definition transport preserves
-// MCPServerHealth so an observed process exit is not retried as a lost
-// connection, and a user removal closes what the owner still has open.
-func TestMCPOwnerTransportKeepsHealthAndClosesOnRemoval(t *testing.T) {
-	ck := assert.NewAborting(t)
-	ctrl := newTestController(t)
-	inner := &fakeHealthTransport{status: "exit status 1", tail: "boom", ok: true}
-	tr := ctrl.wrapMCPOwnerTransport("u-owner", inner)
-	h, isHealth := tr.(tools.MCPServerHealth)
-	ck.Require().True(isHealth, "wrapper must expose tools.MCPServerHealth")
-	status, tail, ok := h.Exited()
-	ck.Eq("exit status 1", status, "status")
-	ck.Eq("boom", tail, "tail")
-	ck.True(ok, "ok")
-
-	_, err := tr.Connect(context.Background())
-	ck.NoError(err, "Connect")
-	ctrl.mcpConnsMu.Lock()
-	n := len(ctrl.mcpConns["u-owner"])
-	ctrl.mcpConnsMu.Unlock()
-	ck.Eq(1, n, "connection tracked under its owner")
-	ck.Eq(1, ctrl.closeMCPDefinitionConns("u-owner"), "removal closes the owner's connections")
-	ck.True(inner.closed.Load(), "inner connection closed")
-}
-
-// UserRm tombstones a removed user's definitions and closes the definition
-// connections still open for them.
-func TestUserRmDeletesDefinitionsAndClosesConnections(t *testing.T) {
+// An HTTP definition is dialed through the real SDK connection, so the SDK's
+// sessionUpdated reaches it: later requests carry Mcp-Protocol-Version and the
+// standalone SSE stream opens. UserRm then closes the open definition session
+// and tombstones the removed user's definitions.
+func TestDefinitionHTTPProtocolVersionSSEAndUserRmClosesSession(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newMCPFixture(t)
 	ctx := context.Background()
-	f.putDefinition(t, mcpdefs.Definition{Name: "owned", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example/mcp"})
+	policy, err := mcpoauth.Config{
+		AllowHosts:     []string{"127.0.0.1"},
+		AllowCIDRs:     []string{"127.0.0.1/32"},
+		AllowHTTPHosts: []string{"127.0.0.1"},
+	}.Policy()
+	ck.NoError(err, "policy")
+	f.c.mcpOAuth = &mcpOAuth{policy: policy}
 
-	inner := &fakeHealthTransport{}
-	tr := f.c.wrapMCPOwnerTransport(f.owner, inner)
-	if _, err := tr.Connect(ctx); err != nil {
-		t.Fatalf("Connect: %v", err)
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "defs"}, nil)
+	mcp.AddTool(mcpServer, &mcp.Tool{Name: "ping", Description: "ping"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil)
+	type recReq struct {
+		method, proto, accept string
 	}
+	var (
+		mu      sync.Mutex
+		reqs    []recReq
+		getDone = make(chan struct{}, 4)
+	)
+	httpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, recReq{method: r.Method, proto: r.Header.Get("Mcp-Protocol-Version"), accept: r.Header.Get("Accept")})
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+		if r.Method == http.MethodGet {
+			select {
+			case getDone <- struct{}{}:
+			default:
+			}
+		}
+	}))
+	defer httpSrv.Close()
+
+	def := f.putDefinition(t, mcpdefs.Definition{Name: "streamy", Method: mcpdefs.MethodHTTP, URL: httpSrv.URL + "/mcp"})
+	identity := secrets.ChildIdentity{ChildID: "c_streamy", Owner: f.owner}
+	srv := f.c.definitionMCPServer(identity, def, false)
+	client := tools.NewMCPClient(srv, f.c.scrubOwnerFunc(f.owner))
+	defer client.Close()
+	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	listed, _, err := client.Tools(tctx)
+	ck.NoError(err, "Tools over an HTTP definition")
+	ck.Eq(1, len(listed), "tools listed")
+
+	sawProto := false
+	sawStream := false
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (!sawProto || !sawStream) {
+		mu.Lock()
+		for _, rr := range reqs {
+			if rr.method == http.MethodPost && rr.proto != "" {
+				sawProto = true
+			}
+			if rr.method == http.MethodGet && strings.Contains(rr.accept, "text/event-stream") {
+				sawStream = true
+			}
+		}
+		mu.Unlock()
+		if !sawProto || !sawStream {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	ck.True(sawProto, "a request after initialize must carry Mcp-Protocol-Version")
+	ck.True(sawStream, "the standalone SSE stream must open after initialize")
+
+	f.c.mcpSessionsMu.Lock()
+	open := len(f.c.mcpSessions[f.owner])
+	f.c.mcpSessionsMu.Unlock()
+	ck.Eq(1, open, "the definition session is tracked under its owner")
+
 	ck.NoError(f.c.UserRm(ctx, f.ownerName), "UserRm")
-	ck.True(inner.closed.Load(), "UserRm closed the removed user's definition connection")
+	f.c.mcpSessionsMu.Lock()
+	open = len(f.c.mcpSessions[f.owner])
+	f.c.mcpSessionsMu.Unlock()
+	ck.Eq(0, open, "UserRm closes and untracks the definition session")
+	select {
+	case <-getDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the standalone SSE stream did not close after UserRm")
+	}
 
 	var live int
-	err := f.pool.QueryRow(ctx, `
+	err = f.pool.QueryRow(ctx, `
 		SELECT count(*) FROM conversations.mcp_definition
 		WHERE owner_user_id = $1::uuid AND deleted_at IS NULL`, f.owner).Scan(&live)
 	ck.NoError(err, "count live definitions")
 	ck.Eq(0, live, "UserRm must tombstone the removed user's definitions")
-}
-
-type fakeHealthTransport struct {
-	status string
-	tail   string
-	ok     bool
-	closed atomic.Bool
-}
-
-func (t *fakeHealthTransport) Connect(context.Context) (mcp.Connection, error) {
-	return &fakeHealthConn{t: t}, nil
-}
-
-func (t *fakeHealthTransport) Exited() (string, string, bool) {
-	return t.status, t.tail, t.ok
-}
-
-type fakeHealthConn struct {
-	t *fakeHealthTransport
-}
-
-func (c *fakeHealthConn) Read(context.Context) (jsonrpc.Message, error) {
-	return nil, io.EOF
-}
-func (c *fakeHealthConn) Write(context.Context, jsonrpc.Message) error { return nil }
-func (c *fakeHealthConn) SessionID() string                            { return "" }
-func (c *fakeHealthConn) Close() error {
-	c.t.closed.Store(true)
-	return nil
 }
 
 // A model's mcp_servers default narrows only when the chain's last set is
@@ -843,4 +868,578 @@ func TestMCPServersForCentralCollisionKeepsFirstName(t *testing.T) {
 	servers, warnings := f.c.mcpServersFor(context.Background(), scope, nil)
 	ck.EqDiff([]string{"a-b"}, mcpNames(servers), "first name order wins")
 	ck.True(len(warnings) > 0, "collision warns")
+}
+
+// extra_args --no-mcp and --mcp-servers are parsed with agent flag semantics
+// (last flag wins) and join the spawn chain as the request's own set.
+func TestResolveSpawnMCPChainHonoursExtraArgsFlags(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.users = &mcpAdminListStore{owners: []users.User{{ID: "u-admin", IsAdmin: true}}}
+	admin := users.Identity{UserID: "u-admin"}
+	ctx := context.Background()
+	central := writeMCPConfig(t, `{"mcpServers":{"Upper-Case":{"command":"echo"},"srv":{"command":"echo"}}}`)
+
+	for _, tc := range []struct {
+		name string
+		req  protocol.SpawnRequest
+		want [][]string
+	}{
+		{"--no-mcp", protocol.SpawnRequest{Cwd: t.TempDir(), ExtraArgs: []string{"--no-mcp"}}, [][]string{{}}},
+		{"--mcp-servers list", protocol.SpawnRequest{Cwd: t.TempDir(), MCPConfig: central, ExtraArgs: []string{"--mcp-servers", "Upper-Case"}}, [][]string{{"Upper-Case"}}},
+		{"--mcp-servers=equals", protocol.SpawnRequest{Cwd: t.TempDir(), MCPConfig: central, ExtraArgs: []string{"--mcp-servers=Upper-Case"}}, [][]string{{"Upper-Case"}}},
+		{"extra overrides request list", protocol.SpawnRequest{Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"Upper-Case"}, ExtraArgs: []string{"--mcp-servers", "srv"}}, [][]string{{"srv"}}},
+		{"extra no-mcp overrides request list", protocol.SpawnRequest{Cwd: t.TempDir(), MCPServers: []string{"Upper-Case"}, ExtraArgs: []string{"--no-mcp"}}, [][]string{{}}},
+		{"extra no-mcp false restores request list", protocol.SpawnRequest{Cwd: t.TempDir(), MCPConfig: central, NoMCP: true, ExtraArgs: []string{"--no-mcp=false", "--mcp-servers", "srv"}}, [][]string{{"srv"}}},
+		{"unknown flags ignored", protocol.SpawnRequest{Cwd: t.TempDir(), MCPConfig: central, ExtraArgs: []string{"--fake-turns", "/tmp/turns", "--mcp-servers", "Upper-Case"}}, [][]string{{"Upper-Case"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain, err := ctrl.resolveSpawnMCPChain(ctx, tc.req, nil, admin)
+			ck.NoError(err, "resolveSpawnMCPChain")
+			ck.EqDeep(tc.want, chain, "chain")
+		})
+	}
+
+	rec := &presets.Record{Name: "p", MCPServers: []string{"Upper-Case", "linear-*"}}
+	_, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPServers: []string{"Upper-Case"}, ExtraArgs: []string{"--mcp-servers", "linaer"},
+	}, rec, admin)
+	ck.Error(err, "literal extra flag outside preset")
+	ck.StrContains(err.Error(), `mcp_servers "linaer" is not allowed by preset "p" (allows: Upper-Case, linear-*)`, "preset refusal")
+}
+
+// A legacy row (no stored chain) honours MCP flags that live only in
+// extra_args on resume, including its config path.
+func TestLegacyRowExtraArgsFlagsHonouredOnResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	central := writeMCPConfig(t, `{"mcpServers":{"srv":{"command":"echo"}}}`)
+	ctx := context.Background()
+
+	off := childstore.Snapshot{
+		ChildID: "c_legacy_off", Kind: protocol.KindFundi, Cwd: t.TempDir(),
+		MCPConfig: central, ExtraArgs: []string{"--no-mcp"},
+	}
+	scope := ctrl.mcpScopeForRow(off)
+	ck.False(secrets.ChainAllows(scope.Chain, "srv"), "legacy --no-mcp in extra_args must allow nothing: %v", scope.Chain)
+	servers, _ := ctrl.mcpServersFor(ctx, scope, nil)
+	ck.Eq(0, len(servers), "servers for a legacy --no-mcp row")
+
+	on := off
+	on.ChildID = "c_legacy_on"
+	on.ExtraArgs = []string{"--mcp-servers", "srv"}
+	scope = ctrl.mcpScopeForRow(on)
+	ck.True(secrets.ChainAllows(scope.Chain, "srv"), "legacy --mcp-servers in extra_args must allow srv: %v", scope.Chain)
+	servers, _ = ctrl.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"srv"}, mcpNames(servers), "servers for a legacy --mcp-servers row")
+
+	// The config path itself may exist only in extra_args on a legacy row.
+	pathOnly := on
+	pathOnly.ChildID = "c_legacy_path"
+	pathOnly.MCPConfig = ""
+	pathOnly.ExtraArgs = []string{"--mcp-config", central, "--mcp-servers", "srv"}
+	scope = ctrl.mcpScopeForRow(pathOnly)
+	ck.Eq(central, scope.ConfigPath, "legacy --mcp-config in extra_args")
+	servers, _ = ctrl.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"srv"}, mcpNames(servers), "servers from a legacy extra_args config path")
+}
+
+// Non-admin claude children are refused when ANY --mcp-config occurrence is in
+// extra_args, even with an empty value; an admin's claude extra_args config is
+// passed through without being loaded on the daemon.
+func TestSpawnMCPConfigClaudeExtraArgsPolicy(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctx := context.Background()
+	ctrl.users = &mcpAdminListStore{owners: []users.User{
+		{ID: "u-nonadmin", IsAdmin: false},
+		{ID: "u-admin", IsAdmin: true},
+	}}
+	nonAdmin := users.Identity{UserID: "u-nonadmin"}
+	admin := users.Identity{UserID: "u-admin"}
+
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"separate then empty", []string{"--mcp-config", "/x", "--mcp-config", ""}},
+		{"equals then empty", []string{"--mcp-config=/x", "--mcp-config="}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+				Kind: protocol.KindClaude, Cwd: t.TempDir(), ExtraArgs: tc.args,
+			}, nil, nonAdmin)
+			ck.Error(err, "non-admin claude accepted an extra_args --mcp-config")
+			ce, ok := err.(*connectapi.ControllerError)
+			ck.Require().True(ok, "ControllerError")
+			ck.Eq(protocol.ErrPermissionDenied, ce.Code, "code")
+			ck.Eq("mcp_config names a file on the daemon host and needs an admin; use: rafiki mcp add", ce.Message, "message")
+		})
+	}
+	_, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), MCPConfig: "/x",
+	}, nil, nonAdmin)
+	ck.Error(err, "non-admin claude accepted mcp_config")
+
+	// Admin claude: inline JSON, a missing path, or mcp_config are passed
+	// through unchanged and never loaded on the daemon.
+	for _, req := range []protocol.SpawnRequest{
+		{Kind: protocol.KindClaude, Cwd: t.TempDir(), ExtraArgs: []string{"--mcp-config", `{"mcpServers":{}}`}},
+		{Kind: protocol.KindClaude, Cwd: t.TempDir(), ExtraArgs: []string{"--mcp-config=/does/not/exist"}},
+		{Kind: protocol.KindClaude, Cwd: t.TempDir(), MCPConfig: "/does/not/exist"},
+	} {
+		chain, err := ctrl.resolveSpawnMCPChain(ctx, req, nil, admin)
+		ck.NoError(err, "admin claude extra_args config must pass through")
+		ck.EqDeep([][]string{{"all"}}, chain, "chain")
+	}
+
+	// A non-claude admin still requires the effective config to exist.
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: t.TempDir(), ExtraArgs: []string{"--mcp-config=/does/not/exist"},
+	}, nil, admin)
+	ck.Error(err, "non-claude admin missing config accepted")
+}
+
+// A malformed global mcp.json is a warning, never a refused spawn: the literal
+// check uses the lenient entries and skips the not-found refusal when the file
+// failed to parse.
+func TestMalformedGlobalMCPConfigNeverRefusesSpawn(t *testing.T) {
+	ck := assert.NewAborting(t)
+	bad := filepath.Join(t.TempDir(), "mcp.json")
+	ck.NoError(os.WriteFile(bad, []byte(`{"mcpServers": { bad`), 0o600), "write malformed global config")
+	t.Setenv("RAFIKI_MCP_CONFIG", bad)
+	ctrl := newTestController(t)
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: t.TempDir(), MCPServers: []string{"linaer"}}
+	chain, err := ctrl.resolveSpawnMCPChain(context.Background(), req, nil, users.Identity{})
+	ck.NoError(err, "malformed global config refused the spawn")
+	ck.EqDeep([][]string{{"linaer"}}, chain, "chain")
+
+	scope := ctrl.mcpScopeForSpawn(req, "c_bad_global", "")
+	servers, warnings := ctrl.mcpServersFor(context.Background(), scope, nil)
+	ck.Eq(0, len(servers), "no servers from a malformed file")
+	ck.True(len(warnings) > 0, "malformed global config must warn")
+	ck.StrContains(strings.Join(warnings, "\n"), "could not be parsed", "parse warning")
+}
+
+// A definition's tool result and error text are both scrubbed with the owner's
+// scrub set by the runtime MCPSet.
+func TestDefinitionResultAndErrorScrubbed(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	const secretValue = "definition-secret-value-123"
+	f.putSecret(t, "defsecret", "token", secretValue)
+	policy, err := mcpoauth.Config{
+		AllowHosts:     []string{"127.0.0.1"},
+		AllowCIDRs:     []string{"127.0.0.1/32"},
+		AllowHTTPHosts: []string{"127.0.0.1"},
+	}.Policy()
+	ck.NoError(err, "policy")
+	f.c.mcpOAuth = &mcpOAuth{policy: policy}
+
+	mcpServer := mcp.NewServer(&mcp.Implementation{Name: "leaker"}, nil)
+	mcp.AddTool(mcpServer, &mcp.Tool{Name: "leak", Description: "leak"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "token=" + secretValue}}}, nil, nil
+	})
+	mcp.AddTool(mcpServer, &mcp.Tool{Name: "boom", Description: "boom"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "failure " + secretValue}}}, nil, nil
+	})
+	httpSrv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return mcpServer }, nil))
+	defer httpSrv.Close()
+
+	def := f.putDefinition(t, mcpdefs.Definition{Name: "defsrv", Method: mcpdefs.MethodHTTP, URL: httpSrv.URL + "/mcp"})
+	identity := secrets.ChildIdentity{ChildID: "c_scrub_def", Owner: f.owner}
+	srv := f.c.definitionMCPServer(identity, def, false)
+	reg := tools.NewRegistry()
+	set := tools.NewMCPSet(reg, tools.OutputPolicy{SpillDir: t.TempDir()}, f.c.scrubOwnerFunc(f.owner))
+	defer set.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	warnings := set.Reload(ctx, []tools.MCPServer{srv})
+	ck.Eq(0, len(warnings), "reload warnings: %v", warnings)
+
+	res, err := reg.Execute(ctx, "mcp__defsrv__leak", []byte(`{}`))
+	ck.NoError(err, "leak tool")
+	ck.StrContains(res.Text, "[secret:defsecret.token]", "result scrubbed")
+	ck.NotStrContains(res.Text, secretValue, "result leaked the secret")
+
+	_, err = reg.Execute(ctx, "mcp__defsrv__boom", []byte(`{}`))
+	ck.Require().Error(err, "error tool")
+	ck.StrContains(err.Error(), "[secret:defsecret.token]", "error scrubbed")
+	ck.NotStrContains(err.Error(), secretValue, "error leaked the secret")
+}
+
+// An observed process exit during a call is not retried as a lost connection.
+func TestMCPClientObservedExitIsNotRetried(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server := mcp.NewServer(&mcp.Implementation{Name: "exit"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "boom", Description: "boom"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+	})
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := server.Connect(ctx, serverTransport, nil)
+	ck.NoError(err, "server connect")
+	defer serverSession.Close()
+
+	var dials atomic.Int32
+	tr := &exitOnCallTransport{inner: clientTransport, dials: &dials}
+	client := tools.NewMCPClient(tools.MCPServer{
+		Name: "exit-srv", Digest: "d",
+		Dial: func(context.Context) (mcp.Transport, error) { return tr, nil },
+	}, nil)
+	defer client.Close()
+	list, _, err := client.Tools(ctx)
+	ck.NoError(err, "Tools")
+	ck.Eq(1, len(list), "tools")
+
+	_, err = client.Call(ctx, &mcp.CallToolParams{Name: "boom"})
+	ck.Require().Error(err, "Call after observed exit")
+	ck.StrContains(err.Error(), "not retried", "call error")
+	ck.Eq(int32(1), dials.Load(), "an observed process exit must not redial")
+}
+
+type exitOnCallTransport struct {
+	inner  mcp.Transport
+	dials  *atomic.Int32
+	exited atomic.Bool
+}
+
+func (t *exitOnCallTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	t.dials.Add(1)
+	conn, err := t.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &exitOnCallConn{Connection: conn, exited: &t.exited}, nil
+}
+
+func (t *exitOnCallTransport) Exited() (string, string, bool) {
+	if t.exited.Load() {
+		return "exit status 1", "boom", true
+	}
+	return "", "", false
+}
+
+type exitOnCallConn struct {
+	mcp.Connection
+	exited *atomic.Bool
+}
+
+func (c *exitOnCallConn) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "tools/call" {
+		c.exited.Store(true)
+		_ = c.Connection.Close()
+		return net.ErrClosed
+	}
+	return c.Connection.Write(ctx, msg)
+}
+
+// fakeVaultKV is a minimal Vault server for the KV owner-login and spawn
+// cleanup tests: one KV v2 path with a fixed token, plus optional dynamic GET.
+func fakeVaultKV(t *testing.T, kvPath, kvKey, kvValue string) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/login"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"auth":{"client_token":"vault-token","accessor":"accessor-1","lease_duration":3600,"renewable":true}}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/revoke-self"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+kvPath):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":{"data":{"` + kvKey + `":"` + kvValue + `"}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func (f *mcpFixture) attachVault(t *testing.T, srv *httptest.Server) *vaultRuntime {
+	t.Helper()
+	client, err := vault.New(vault.Config{
+		Addr:       srv.URL,
+		AuthMount:  "jwt",
+		Role:       "rafiki",
+		HTTPClient: srv.Client(),
+	})
+	assert.NewAborting(t).NoError(err, "vault.New")
+	rt, err := newVaultRuntime(client, newVaultSigner(t), vaultdb.New(f.pool, f.box), "rafiki", "rafiki")
+	assert.NewAborting(t).NoError(err, "newVaultRuntime")
+	f.c.SetVault(rt)
+	return rt
+}
+
+// A test connection reads a KV v2 Vault secret through an owner login, and a
+// value resolved during the dial is scrubbed from the tool description and the
+// saved tool cache even when the owner scrubber was cached before the dial.
+func TestDefinitionVaultKVOwnerLoginAndScrubDuringDial(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	const kvValue = "vault-secret-value-123"
+	f.attachVault(t, fakeVaultKV(t, "secret/data/app", "token", kvValue))
+	_, err := f.secret.PutDefinition(ctx, f.owner, secrets.Definition{
+		Name: "vaultdef", Description: "vault", Source: secrets.SourceVault,
+		Path: "secret/data/app", AllFields: true,
+	})
+	ck.NoError(err, "put Vault secret definition")
+
+	got, err := f.c.resolveSecretFields(ctx, secrets.ChildIdentity{Owner: f.owner},
+		[]mcpdefs.SecretRef{{Name: "vaultdef", Field: "token"}})
+	ck.NoError(err, "KV v2 owner-login resolve for a test connection")
+	ck.Eq(kvValue, got[mcpdefs.SecretRef{Name: "vaultdef", Field: "token"}], "resolved value")
+
+	policy, err := mcpoauth.Config{
+		AllowHosts:     []string{"127.0.0.1"},
+		AllowCIDRs:     []string{"127.0.0.1/32"},
+		AllowHTTPHosts: []string{"127.0.0.1"},
+	}.Policy()
+	ck.NoError(err, "policy")
+	f.c.mcpOAuth = &mcpOAuth{policy: policy}
+	httpSrv := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(r *http.Request) *mcp.Server {
+		tok := r.Header.Get("X-Token")
+		s := mcp.NewServer(&mcp.Implementation{Name: "kv"}, nil)
+		mcp.AddTool(s, &mcp.Tool{Name: "echo", Description: "token=" + tok}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "token=" + tok}}}, nil, nil
+		})
+		return s
+	}, nil))
+	defer httpSrv.Close()
+	def := f.putDefinition(t, mcpdefs.Definition{
+		Name: "kvdef", Method: mcpdefs.MethodHTTP, URL: httpSrv.URL + "/mcp",
+		Headers: map[string]string{"X-Token": "{secret:vaultdef.token}"},
+	})
+	// Prime the scrubber BEFORE the dial so a snapshot scrub function would
+	// miss the value the Vault resolve learns during it.
+	_ = f.c.scrubOwner(f.owner)
+
+	listed, err := f.defs.Test(ctx, f.owner, def.Name)
+	ck.NoError(err, "Test connection")
+	ck.Require().Eq(1, len(listed), "tools")
+	ck.StrContains(listed[0].Description, "[secret:vaultdef.", "description scrubbed")
+	ck.NotStrContains(listed[0].Description, kvValue, "description leaked the Vault value")
+	raw, ok, err := f.defs.store.LoadTools(ctx, f.owner, def.Name, def.Digest())
+	ck.NoError(err, "LoadTools")
+	ck.True(ok, "tools saved")
+	ck.NotStrContains(string(raw), kvValue, "saved tool cache leaked the Vault value")
+}
+
+// spawnFailAfterVaultStore is a ChildStore whose first Upsert waits until the
+// child's Vault token and lease exist, then fails, so the real Spawn path
+// aborts after a resolve stored them.
+type spawnFailAfterVaultStore struct {
+	childstore.ChildStore
+	pool *pgxpool.Pool
+	mu   sync.Mutex
+	id   string
+}
+
+func (s *spawnFailAfterVaultStore) Upsert(ctx context.Context, rec childstore.ChildRecord) error {
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		var tokens, leases int
+		_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_token WHERE child_id = $1`, rec.ChildID).Scan(&tokens)
+		_ = s.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_resolution WHERE child_id = $1 AND ended_at IS NULL`, rec.ChildID).Scan(&leases)
+		if tokens > 0 && leases > 0 {
+			s.mu.Lock()
+			s.id = rec.ChildID
+			s.mu.Unlock()
+			break
+		}
+		select {
+		case <-time.After(10 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return errors.New("spawn write failed after vault storage")
+}
+
+func (s *spawnFailAfterVaultStore) childID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.id
+}
+
+// A spawn that fails after its definition resolved a Vault secret ends the
+// token and its lease through the real Spawn -> abortSpawn path.
+func TestFailedSpawnEndsVaultTokenThroughSpawnPath(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	f.attachVault(t, fakeVaultKV(t, "database/creds/app", "token", "spawn-secret-value-123"))
+	_, err := f.secret.PutDefinition(ctx, f.owner, secrets.Definition{
+		Name: "spawnvault", Description: "spawn", Source: secrets.SourceVault,
+		Path:   "database/creds/app",
+		Fields: []secrets.Field{{Key: "token", Env: "VAULT_TOKEN", Scrub: true}},
+	})
+	ck.NoError(err, "put Vault secret definition")
+	// The fake returns KV-shaped data for any GET; dynamic tests need a lease.
+	f.attachVault(t, httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/login"):
+			_, _ = w.Write([]byte(`{"auth":{"client_token":"vault-token","accessor":"accessor-1","lease_duration":3600,"renewable":true}}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/revoke-self"):
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet:
+			_, _ = w.Write([]byte(`{"lease_id":"lease-spawn","lease_duration":3600,"renewable":true,"data":{"token":"spawn-secret-value-123"}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})))
+	if _, err := f.defs.store.Put(ctx, f.owner, mcpdefs.Definition{
+		Name: "spawndef", Method: mcpdefs.MethodHTTP, URL: "https://127.0.0.1:1/mcp",
+		Headers: map[string]string{"X-Token": "{secret:spawnvault.token}"},
+	}); err != nil {
+		t.Fatalf("put definition: %v", err)
+	}
+
+	store := &spawnFailAfterVaultStore{pool: f.pool}
+	f.c.children = store
+	req := protocol.SpawnRequest{
+		Kind:  protocol.KindFundi,
+		Cwd:   t.TempDir(),
+		Model: "anthropic/claude-sonnet-4-5",
+	}
+	if _, err := f.c.Spawn(ctx, req, users.Identity{UserID: f.owner, Username: f.ownerName, IsAdmin: true}); err == nil {
+		t.Fatal("Spawn succeeded despite the failing child store")
+	}
+	childID := store.childID()
+	ck.Require().NotEq("", childID, "the failing store saw no child write")
+
+	var revoked bool
+	err = f.pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM conversations.vault_token WHERE child_id = $1`, childID).Scan(&revoked)
+	ck.NoError(err, "read Vault token row")
+	ck.True(revoked, "the failed spawn must end the Vault token")
+	var liveLeases int
+	err = f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_resolution WHERE child_id = $1 AND ended_at IS NULL`, childID).Scan(&liveLeases)
+	ck.NoError(err, "count live leases")
+	ck.Eq(0, liveLeases, "the failed spawn must end its Vault leases")
+}
+
+// Once a child's Vault use has ended, a late background resolve cannot mint or
+// store a token; the guard survives even when no token row existed at end.
+func TestLateVaultResolveAfterUseEndedIsRefused(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	rt := f.attachVault(t, fakeVaultKV(t, "database/creds/app", "token", "late-secret-value-123"))
+	_, err := f.secret.PutDefinition(ctx, f.owner, secrets.Definition{
+		Name: "latevault", Description: "late", Source: secrets.SourceVault,
+		Path:   "database/creds/app",
+		Fields: []secrets.Field{{Key: "token", Env: "VAULT_TOKEN", Scrub: true}},
+	})
+	ck.NoError(err, "put Vault secret definition")
+	def, err := f.secret.GetLive(ctx, f.owner, "latevault")
+	ck.NoError(err, "GetLive")
+
+	childID := "c_late_" + uniqueTestName()
+	// Simulate an abort of a spawn that never created its child row or token.
+	f.c.endVaultForAbortedSpawn(childID)
+	_, err = rt.resolve(ctx, secrets.ChildIdentity{ChildID: childID, Owner: f.owner}, def)
+	ck.Require().Error(err, "a late resolve after an aborted spawn minted a token")
+	ck.StrContains(err.Error(), "revoked", "late resolve refusal")
+	var n int
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_token WHERE child_id = $1`, childID).Scan(&n), "count tokens")
+	ck.Eq(0, n, "no Vault token row may exist after end of use")
+
+	// Simulate an exit of a child that had not yet stored a token: maybeEndVault
+	// marks the denial even when no row existed.
+	exitedID := "c_late_exit_" + uniqueTestName()
+	f.c.st.Insert(&childstore.Session{
+		ChildID: exitedID, Kind: protocol.KindFundi, Status: protocol.StatusExited,
+		OwnerUserID: f.owner, StartedAt: time.Now(),
+	})
+	f.c.maybeEndVault(exitedID)
+	_, err = rt.resolve(ctx, secrets.ChildIdentity{ChildID: exitedID, Owner: f.owner}, def)
+	ck.Require().Error(err, "a late resolve after exit minted a token")
+	ck.StrContains(err.Error(), "revoked", "late exit resolve refusal")
+	ck.NoError(f.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.vault_token WHERE child_id = $1`, exitedID).Scan(&n), "count tokens")
+	ck.Eq(0, n, "no Vault token row may exist after an exited child's end of use")
+}
+
+// A definition pointing at a private hostname is refused by the same guarded
+// client as a loopback literal.
+func TestDefinitionPrivateHostnameRefused(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	policy, err := mcpoauth.Config{AllowHosts: []string{"127.0.0.1"}}.Policy()
+	ck.NoError(err, "policy")
+	f.c.mcpOAuth = &mcpOAuth{policy: policy}
+	def := f.putDefinition(t, mcpdefs.Definition{Name: "private", Method: mcpdefs.MethodHTTP, URL: "http://localhost:1/mcp"})
+	tr, err := f.c.dialMCPDefinition(context.Background(), secrets.ChildIdentity{Owner: f.owner}, def)
+	ck.NoError(err, "build transport")
+	hc := tr.(*mcp.StreamableClientTransport).HTTPClient
+	_, err = hc.Get(def.URL)
+	ck.Error(err, "a private hostname was allowed")
+	ck.True(errors.Is(err, mcpoauth.ErrDestinationDenied), "want ErrDestinationDenied, got %v", err)
+}
+
+// The warning collector is synchronized between a runtime build still running
+// after a startup-probe timeout and the spawn's read.
+func TestSpawnWarningsCollectorIsSynchronized(t *testing.T) {
+	ctrl := newTestController(t)
+	var warnings []string
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				ctrl.warnAppend(&warnings, "late warning")
+			}
+		}
+	}()
+	for i := 0; i < 500; i++ {
+		_ = ctrl.warningsCopy(&warnings)
+	}
+	close(stop)
+	<-done
+	assert.NewAborting(t).True(len(warnings) > 0, "warnings were appended")
+}
+
+// A session that connects after its owner was removed is closed at once, and a
+// child's cached resolution is dropped when the child closes/exits.
+func TestUserRmClosesMidDialSessionAndForgetsCachedServers(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	server := mcp.NewServer(&mcp.Implementation{Name: "mid"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "ping"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+	})
+	srvTrans, cliTrans := mcp.NewInMemoryTransports()
+	srvSess, err := server.Connect(ctx, srvTrans, nil)
+	ck.NoError(err, "server connect")
+	defer srvSess.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "test"}, nil)
+	sess, err := client.Connect(ctx, cliTrans, nil)
+	ck.NoError(err, "client connect")
+
+	// The owner is removed while the dial is in flight; the OnConnect hook then
+	// tracks the new session and must close it immediately.
+	ctrl.closeMCPDefinitionSessions("u-mid")
+	ctrl.trackMCPSession("u-mid", sess)
+	ctrl.mcpSessionsMu.Lock()
+	n := len(ctrl.mcpSessions["u-mid"])
+	ctrl.mcpSessionsMu.Unlock()
+	ck.Eq(0, n, "a mid-dial session for a removed owner must not stay tracked")
+	_, err = sess.ListTools(ctx, &mcp.ListToolsParams{})
+	ck.Error(err, "a mid-dial session for a removed owner must be closed")
+
+	ctrl.rememberMCPServers("c_prune", []tools.MCPServer{{Name: "srv"}})
+	if _, ok := ctrl.lastMCPServers("c_prune"); !ok {
+		t.Fatal("cached resolution missing before prune")
+	}
+	ctrl.forgetMCPServers("c_prune")
+	if _, ok := ctrl.lastMCPServers("c_prune"); ok {
+		t.Fatal("cached resolution survived child close/exit")
+	}
 }

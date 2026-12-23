@@ -28,11 +28,13 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"go.graveland.dev/rafiki/pkg/agentcli"
 	"go.graveland.dev/rafiki/pkg/agentcli/local"
 	"go.graveland.dev/rafiki/pkg/batch"
 	"go.graveland.dev/rafiki/pkg/capture"
 	"go.graveland.dev/rafiki/pkg/child"
+
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/claudeargv"
@@ -710,10 +712,22 @@ type Controller struct {
 	// definitions-store outage. Guarded by mcpLastMu.
 	mcpLastMu       sync.Mutex
 	mcpLastResolved map[string][]tools.MCPServer
-	// mcpConns tracks open definition connections per owner so a user removal
-	// can close them. Guarded by mcpConnsMu.
-	mcpConnsMu sync.Mutex
-	mcpConns   map[string]map[*mcpOwnedConn]struct{}
+	// mcpSessions tracks open definition client sessions per owner so a user
+	// removal can close them. mcpRemovedOwners remembers owners already removed
+	// so a session that connects mid-dial is closed at once. Guarded by
+	// mcpSessionsMu.
+	mcpSessionsMu    sync.Mutex
+	mcpSessions      map[string]map[*mcp.ClientSession]struct{}
+	mcpRemovedOwners map[string]struct{}
+	// vaultEndedMu guards vaultEnded: child ids whose Vault use has ended. The
+	// guard refuses a late background resolve after abort/exit, until a
+	// relaunch reopens the child. Guarded by vaultEndedMu.
+	vaultEndedMu sync.Mutex
+	vaultEnded   map[string]struct{}
+	// warningsMu serializes appends to a spawn/resume warning slice and the
+	// copies read back from it: a startup-probe timeout can let the runtime
+	// build keep appending after Spawn reads the slice.
+	warningsMu sync.Mutex
 
 	// display-state refresh worker (see display_state_service.go). displayWake
 	// is nil on a hand-built Controller that never ran NewController, which is
@@ -1668,6 +1682,7 @@ func (c *Controller) forgetMCPToken(childID string) {
 		delete(c.mcpTokens, tok)
 	}
 	c.mcpTokensMu.Unlock()
+	c.forgetMCPServers(childID)
 	if closer := c.mcpSessionCloser.Load(); closer != nil {
 		(*closer)(childID)
 	}
@@ -2684,8 +2699,8 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 			return protocol.SpawnResponseData{}, err
 		}
 		req.MCPChain = chain
-		if explicit := spawnMCPConfigPath(req); explicit != "" {
-			req.MCPConfig = explicit
+		if req.Kind != protocol.KindClaude {
+			req.MCPConfig = scanSpawnMCPFlags(req).configPath
 		}
 	}
 
@@ -3373,6 +3388,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// daemon's log. Logged HERE rather than where each is produced so a
 	// parented spawn (whose tool result carries no warnings) still leaves a
 	// WARN naming the child behind it.
+	spawnWarnings = c.warningsCopy(&spawnWarnings)
 	res.Warnings = append(res.Warnings, spawnWarnings...)
 	for _, w := range spawnWarnings {
 		slog.Warn("spawn warning", "child", childID, "warning", w)
@@ -4380,6 +4396,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		cut.run.claude.replacement = ch
 		c.compactMu.Unlock()
 	}
+	resumeWarnings = c.warningsCopy(&resumeWarnings)
 	res.Warnings = append(res.Warnings, resumeWarnings...)
 	c.publishRelaunchWarnings(childID, resumeWarnings)
 	return res, nil
@@ -4609,6 +4626,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	}
 	// The child is live: disarm the rollback before anything else can fail.
 	relaunch.commit()
+	respawnWarnings = c.warningsCopy(&respawnWarnings)
 	res.Warnings = append(res.Warnings, respawnWarnings...)
 	c.publishRelaunchWarnings(childID, respawnWarnings)
 	return res, nil
@@ -5172,6 +5190,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	// from handleChildExit — which never runs for a refused spawn, so the
 	// credential would stay live until a later mint triggered sweepMCPTokens.
 	c.forgetMCPToken(childID)
+	c.forgetMCPServers(childID)
 	// An MCP definition's secret resolution during the failed build may have
 	// stored a Vault token for this child that will never exist.
 	c.endVaultForAbortedSpawn(childID)
@@ -8292,14 +8311,16 @@ func (c *Controller) UserRm(ctx context.Context, username string) error {
 			slog.Warn("user removed: delete provider keys failed", "username", username, "error", err)
 		}
 	}
-	// MCP definitions belong to the user too: tombstone them with their cached
-	// tool lists and close every definition connection still open for them.
+	// MCP definitions belong to the user too: mark the owner removed and close
+	// every definition session still open for them (a session that connects
+	// mid-dial is closed when it arrives), then tombstone the definitions and
+	// their cached tool lists.
+	c.closeMCPDefinitionSessions(userID)
 	if c.mcpDefs != nil {
 		if err := c.mcpDefs.DeleteOwner(ctx, userID); err != nil {
 			slog.Warn("user removed: delete MCP definitions failed", "username", username, "error", err)
 		}
 	}
-	c.closeMCPDefinitionConns(userID)
 	// The MCP grants go the same way, with the order the design fixes: local
 	// invalidation FIRST (cancel this daemon's pending logins, then advance
 	// every grant/binding/endpoint fence), and only a bounded best-effort

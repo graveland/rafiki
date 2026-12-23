@@ -40,6 +40,10 @@ type vaultRuntime struct {
 	// destructive Vault transition must never act on a row this daemon cannot
 	// prove it owns.
 	ownsChild func(childID string) bool
+	// tokenEnded reports whether the child's Vault use has ended (exited, or an
+	// aborted spawn). SetVault installs it: a late background resolve must not
+	// mint or store a credential after that point.
+	tokenEnded func(childID string) bool
 
 	// putToken is *vaultdb.Store's PutToken in production; a test substitutes it
 	// to exercise a store write that fails after Vault has already issued a
@@ -104,6 +108,9 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	if id.ChildID == "" || id.Owner == "" {
 		return "", errors.New("vault: a child token needs a child id and an owner")
 	}
+	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		return "", errors.New("the child's Vault token is revoked")
+	}
 	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err
 	} else if ok {
@@ -115,6 +122,9 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		return "", fmt.Errorf("vault: waiting for this child's Vault login ended: %w", ctx.Err())
 	}
 	defer unlock()
+	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		return "", errors.New("the child's Vault token is revoked")
+	}
 	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err
 	} else if ok {
@@ -151,6 +161,10 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 		v.revokeUnstoredLogin(tok.Value, id.ChildID)
 		return "", errors.New("vault: login returned a token with no accessor")
 	}
+	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		v.revokeUnstoredLogin(tok.Value, id.ChildID)
+		return "", errors.New("the child's Vault token is revoked")
+	}
 	if err := v.putToken(ctx, id.Owner, id.ChildID, tok.Accessor, tok.Value, time.Now().Add(tok.TTL)); err != nil {
 		// Whatever the store's reason, the freshly minted token has no row that
 		// can ever renew or revoke it. A database outage after issuance would
@@ -161,6 +175,13 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 			return "", errors.New("the child's Vault token is revoked")
 		}
 		return "", err
+	}
+	// A use end that raced the store write is final: revoke the token just
+	// stored and tombstone the row so nothing later reuses it.
+	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		v.revokeUnstoredLogin(tok.Value, id.ChildID)
+		_ = v.store.MarkTokenRevoked(context.WithoutCancel(ctx), id.ChildID)
+		return "", errors.New("the child's Vault token is revoked")
 	}
 	// A new row is only renewable if the loop knows about it, and the loop is
 	// usually asleep on its tick right now. The wake makes the next pass read
@@ -271,6 +292,9 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 	if err != nil {
 		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 	}
+	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
+	}
 	sec, err := v.client.Read(ctx, token, def.Path, def.KVVersion)
 	if err != nil {
 		if vault.IsForbidden(err) {
@@ -286,25 +310,44 @@ func (v *vaultRuntime) resolve(ctx context.Context, id secrets.ChildIdentity, de
 		return nil, err
 	}
 
+	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+		v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
+		return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
+	}
 	if sec.LeaseID != "" {
 		v.endOlderLeases(ctx, token, id, def)
 		var leaseExpires time.Time
 		if sec.LeaseDuration > 0 {
 			leaseExpires = time.Now().Add(sec.LeaseDuration)
 		}
-		if _, err := v.store.PutDynamic(ctx, id.Owner, id.ChildID, def.ID, def.Version, sec.LeaseID, leaseExpires, values, scrubbed); err != nil {
+		rowID, err := v.store.PutDynamic(ctx, id.Owner, id.ChildID, def.ID, def.Version, sec.LeaseID, leaseExpires, values, scrubbed)
+		if err != nil {
 			// A database outage here would otherwise mint one lease per retry,
 			// each tracked by no row and renewed by no loop, so the lease is
 			// revoked now. The child-token revoke at end of use is the backstop.
 			v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
 			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
 		}
+		if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+			// The use ended while this resolution was being stored: end the row
+			// and revoke the lease rather than leave a live credential behind.
+			if endErr := v.store.EndResolution(context.WithoutCancel(ctx), rowID); endErr != nil {
+				slog.Warn("vault: ending a resolution whose use ended was refused", "child", id.ChildID, "secret", def.Name, "error", endErr)
+			}
+			v.revokeUnstoredLease(token, id.ChildID, def.Name, sec.LeaseID)
+			return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
+		}
 		// A lease row the loop has not read is not renewed, so it would lapse
 		// with whatever it holds. The wake makes the next pass schedule the
 		// renewal at two thirds of the lease instead of waiting out the tick.
 		v.wakeRenewer()
-	} else if err := v.store.PutStatic(ctx, id.Owner, def.ID, def.Version, values, scrubbed); err != nil {
-		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+	} else {
+		if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
+			return nil, fmt.Errorf("secret %q: the child's Vault token is revoked", def.Name)
+		}
+		if err := v.store.PutStatic(ctx, id.Owner, def.ID, def.Version, values, scrubbed); err != nil {
+			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+		}
 	}
 
 	// The row is committed, so the scrubber can learn the values before the

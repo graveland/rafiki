@@ -609,6 +609,28 @@ func credentialOwnerUserID(ownerUserID string, snap *childstore.Snapshot) string
 	return ownerUserID
 }
 
+// warnAppend appends to an optional warning collector under the controller's
+// warning mutex, so a runtime build still appending after a startup-probe
+// timeout cannot race the spawn's read.
+func (c *Controller) warnAppend(out *[]string, ws ...string) {
+	if out == nil || len(ws) == 0 {
+		return
+	}
+	c.warningsMu.Lock()
+	*out = append(*out, ws...)
+	c.warningsMu.Unlock()
+}
+
+// warningsCopy returns a snapshot of a warning slice under the same mutex.
+func (c *Controller) warningsCopy(out *[]string) []string {
+	if out == nil {
+		return nil
+	}
+	c.warningsMu.Lock()
+	defer c.warningsMu.Unlock()
+	return append([]string(nil), (*out)...)
+}
+
 // mcpChainWithModelDefault appends a model declaration's mcp_servers default
 // as one more narrowing set when the chain's last set is exactly {"all"}. A
 // default that does not parse is ignored: nothing about MCP refuses a spawn.
@@ -817,8 +839,8 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		// the spawn/resume response. Every later pass is a rebuild, with no
 		// response to carry them, so they become relaunch warnings on the bus.
 		if mcpBuilds.Load() <= 1 {
-			if len(warnOut) > 0 && warnOut[0] != nil {
-				*warnOut[0] = append(*warnOut[0], ws...)
+			if len(warnOut) > 0 {
+				c.warnAppend(warnOut[0], ws...)
 			}
 			return
 		}
@@ -1321,8 +1343,8 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// Hand the spawn-time warnings to the caller that asked for them. Only a
 	// successful build returns them: a refusal carries its own error text, and
 	// a warning about a child that never started is noise.
-	if len(warnOut) > 0 && warnOut[0] != nil {
-		*warnOut[0] = append(*warnOut[0], serviceW...)
+	if len(warnOut) > 0 {
+		c.warnAppend(warnOut[0], serviceW...)
 	}
 	return ro, nil
 }
