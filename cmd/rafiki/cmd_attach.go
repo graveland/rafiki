@@ -213,12 +213,6 @@ func finishCockpit(m *tui.Cockpit, runErr error) error {
 	return out
 }
 
-// runTUIForChild runs the bubbletea program for one child.
-//
-// The capability pre-flight already ran in resolveChildConnect, BEFORE the alt
-// screen is entered. That ordering is the point: a daemon that cannot serve
-// the TUI must produce a line on stderr, not a working-looking UI that answers
-// nothing. The predecessor logged a warning and continued.
 // attachCockpitOptions builds the cockpit options for `rafiki attach` (and a
 // bare `rafiki`), which is no create request: the forms the cockpit opens on
 // its own (`n`, fork, switch, search fork) carry the PROFILE's declared MCP
@@ -250,6 +244,12 @@ func attachCockpitOptions(cmd *cobra.Command, ep connectEndpoint, childID string
 	}, nil
 }
 
+// runTUIForChild runs the bubbletea program for one child.
+//
+// The capability pre-flight already ran in resolveChildConnect, BEFORE the alt
+// screen is entered. That ordering is the point: a daemon that cannot serve
+// the TUI must produce a line on stderr, not a working-looking UI that answers
+// nothing. The predecessor logged a warning and continued.
 func runTUIForChild(cmd *cobra.Command, ep connectEndpoint, childID string) error {
 	opts, err := attachCockpitOptions(cmd, ep, childID)
 	if err != nil {
