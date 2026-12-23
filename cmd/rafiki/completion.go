@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"sort"
 	"strings"
 	"time"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 )
 
 // completionDeadline bounds a completion RPC. A shell is blocked while this
@@ -302,4 +304,52 @@ func completeTagNames(cmd *cobra.Command, _ []string, toComplete string) ([]stri
 		}
 	}
 	return out, cobra.ShellCompDirectiveNoFileComp
+}
+
+// completeProviderKeyRefs offers "<provider>/<name>" refs from the owner's
+// provider keys through newConnectEndpoint, within completionDeadline, and
+// yields no candidates on any failure. includeCentral adds
+// "<provider>/central" for the providers the daemon holds a central key for.
+func completeProviderKeyRefs(cmd *cobra.Command, toComplete string, includeCentral bool) []string {
+	ep, err := newConnectEndpoint(cmd)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), completionDeadline)
+	defer cancel()
+	resp, err := ep.control().ListProviderKeys(ctx, connect.NewRequest(&rafikiv1.ListProviderKeysRequest{}))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, row := range resp.Msg.GetRows() {
+		ref := row.GetProvider() + "/" + row.GetName()
+		if strings.HasPrefix(ref, toComplete) {
+			out = append(out, ref)
+		}
+	}
+	if includeCentral {
+		for _, provider := range resp.Msg.GetCentralProviders() {
+			ref := provider + "/" + providerkeys.Central
+			if strings.HasPrefix(ref, toComplete) {
+				out = append(out, ref)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// completeKeyFlag completes a --key flag's ref, including central.
+func completeKeyFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	return completeProviderKeyRefs(cmd, toComplete, true), cobra.ShellCompDirectiveNoFileComp
+}
+
+// completeStoredProviderKeyRefs completes a stored key ref for the key verbs'
+// positionals; central is not a stored key.
+func completeStoredProviderKeyRefs(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return completeProviderKeyRefs(cmd, toComplete, false), cobra.ShellCompDirectiveNoFileComp
 }

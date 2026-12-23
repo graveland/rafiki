@@ -53,6 +53,19 @@ const forceShutdown = time.Millisecond
 // and does not otherwise depend on the daemon's types.
 const statusShuttingDown = "shutting_down"
 
+// providerKeysMapFromProto maps a wire ProviderKeys message onto the tri-state
+// map: an absent message is nil, a present one is non-nil even when empty.
+func providerKeysMapFromProto(m *rafikiv1.ProviderKeys) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m.GetKeys()))
+	for provider, name := range m.GetKeys() {
+		out[provider] = name
+	}
+	return out
+}
+
 type spawnedMsg struct {
 	childID string
 	err     error
@@ -192,9 +205,10 @@ type compactAsk struct {
 }
 
 type settingsOpenMsg struct {
-	childID string
-	names   map[string]string
-	err     error
+	childID      string
+	names        map[string]string
+	providerKeys map[string]string
+	err          error
 }
 
 // openSettingsCmd fetches the executor id-to-machine-name map the settings
@@ -208,10 +222,15 @@ func (c *Cockpit) openSettingsCmd(childID string) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
+		var providerKeys map[string]string
+		if got, gerr := c.client.GetChild(ctx,
+			connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: childID})); gerr == nil {
+			providerKeys = providerKeysMapFromProto(got.Msg.GetChild().GetProviderKeys())
+		}
 		resp, err := c.client.ListExecutors(ctx,
 			connect.NewRequest(&rafikiv1.ListExecutorsRequest{Kind: kind}))
 		if err != nil {
-			return settingsOpenMsg{childID: childID, err: err}
+			return settingsOpenMsg{childID: childID, providerKeys: providerKeys, err: err}
 		}
 		names := make(map[string]string, len(resp.Msg.GetRows()))
 		for _, r := range resp.Msg.GetRows() {
@@ -221,7 +240,7 @@ func (c *Cockpit) openSettingsCmd(childID string) tea.Cmd {
 			}
 			names[r.GetId()] = name
 		}
-		return settingsOpenMsg{childID: childID, names: names}
+		return settingsOpenMsg{childID: childID, names: names, providerKeys: providerKeys}
 	}
 }
 
@@ -243,7 +262,7 @@ func (c *Cockpit) applySettingsOpen(m settingsOpenMsg) tea.Cmd {
 	if name == "" {
 		name = m.childID
 	}
-	c.settingsForm = newSettingsForm(m.childID, name, node, m.names)
+	c.settingsForm = newSettingsForm(m.childID, name, node, m.names, m.providerKeys)
 	return textinput.Blink
 }
 
@@ -267,7 +286,7 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
-		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil {
+		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil || change.providerKeys != nil {
 			req := &rafikiv1.SetSettingsRequest{ChildId: childID}
 			if change.executors != nil {
 				req.Executors = &rafikiv1.StringList{Items: append([]string{}, (*change.executors)...)}
@@ -282,6 +301,13 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 			if change.contextWarning != nil {
 				cw := *change.contextWarning
 				req.ContextWarning = &cw
+			}
+			if change.providerKeys != nil {
+				keys := make(map[string]string, len(*change.providerKeys))
+				for provider, name := range *change.providerKeys {
+					keys[provider] = name
+				}
+				req.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
 			}
 			resp, err := c.client.SetSettings(ctx, connect.NewRequest(req))
 			if err != nil {
@@ -304,6 +330,10 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 					cw := sr.GetContextWarning()
 					msg.result.ContextWarning = &cw
 				}
+				if sr.ProviderKeys != nil {
+					keys := providerKeysMapFromProto(sr.GetProviderKeys())
+					msg.result.ProviderKeys = &keys
+				}
 			}
 		}
 
@@ -324,7 +354,7 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 // the form on full success, and on either failure keeps the form open with the
 // landed rows adopted so a retry sends only what did not land.
 func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
-	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil
+	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil || m.change.providerKeys != nil
 	routingSent := m.change.routing != ""
 
 	if settingsSent && m.settingsErr == nil {
@@ -354,12 +384,12 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 	var parts []string
 	if settingsSent {
 		if m.settingsErr != nil {
-			parts = append(parts, "executors/secrets/notify/context warning failed: "+trimRPCError(m.settingsErr))
+			parts = append(parts, "executors/secrets/notify/context warning/provider keys failed: "+trimRPCError(m.settingsErr))
 			if routingSent {
 				parts = append(parts, "routing skipped")
 			}
 		} else {
-			parts = append(parts, "executors/secrets/notify/context warning applied")
+			parts = append(parts, "executors/secrets/notify/context warning/provider keys applied")
 		}
 	}
 	if routingSent && m.settingsErr == nil && m.routingErr != nil {
@@ -474,6 +504,17 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 		// Secrets is TRI-STATE and the wrapper is what carries it: nil is
 		// absent (inherit), a present empty list is none. See secretList.
 		Secrets: secretList(p.secrets),
+	}
+	// ProviderKeys rides only when the form's key row named one: nil stays
+	// absent, so the daemon's parent, source, preset, default and central
+	// rules apply. A fork or switch carries the same explicit row entry and
+	// never a profile or preset selection merged in from outside the form.
+	if p.providerKeys != nil {
+		keys := make(map[string]string, len(p.providerKeys))
+		for provider, name := range p.providerKeys {
+			keys[provider] = name
+		}
+		req.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
 	}
 	if p.forkFrom != nil {
 		req.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{

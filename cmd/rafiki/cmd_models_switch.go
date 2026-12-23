@@ -92,6 +92,9 @@ Re-running the whole switch would spawn a SECOND fork.
 			"the daemon cannot resolve — including a source with no completed turn — never refuses")
 	cmd.Flags().Bool("descendants", false, "Also close the source's subagents (default: leave them running)")
 	cmd.Flags().Duration("kill-timeout", 0, "Override kill timeout when the source must be stopped first (default 2.5s)")
+	cmd.Flags().StringArray("key", nil,
+		"provider key selection for the switched conversation as <provider>/<name>, or <provider>/central (repeatable; default: the source's selection)")
+	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
 	return cmd
 }
 
@@ -108,6 +111,20 @@ func completeSwitchArgs(cmd *cobra.Command, args []string, toComplete string) ([
 		return filterByPrefix(modelIDs(cmd, protocol.KindFundi), toComplete), cobra.ShellCompDirectiveNoFileComp
 	}
 	return nil, cobra.ShellCompDirectiveNoFileComp
+}
+
+// switchProviderKeys turns explicit --key entries into the wire ProviderKeys
+// message. A switch sends none unless the caller passed --key: the daemon's
+// source rule ranks the source's selection above preset, default and central.
+func switchProviderKeys(explicit map[string]string) *rafikiv1.ProviderKeys {
+	if len(explicit) == 0 {
+		return nil
+	}
+	keys := make(map[string]string, len(explicit))
+	for provider, name := range explicit {
+		keys[provider] = name
+	}
+	return &rafikiv1.ProviderKeys{Keys: keys}
 }
 
 // switchSpawnRequest shapes the fork a switch spawns: the source's cwd,
@@ -180,6 +197,11 @@ func switchSpawnRequest(src *rafikiv1.ChildSummary, sourceChildID, model string)
 }
 
 func runModelsSwitch(cmd *cobra.Command, args []string) error {
+	keyFlags, _ := cmd.Flags().GetStringArray("key")
+	explicitKeys, err := parseProviderKeyFlags(keyFlags)
+	if err != nil {
+		return err
+	}
 	ep, err := newConnectEndpoint(cmd)
 	if err != nil {
 		return err
@@ -236,6 +258,10 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 	}
 
 	req := switchSpawnRequest(src, childID, model)
+	// A switch carries only explicit --key entries; the daemon ranks the
+	// source's selection above preset, default and central, so no profile or
+	// preset keys may be merged into the request.
+	req.ProviderKeys = switchProviderKeys(explicitKeys)
 	if cmd.Flags().Changed("max-cost") {
 		v, _ := cmd.Flags().GetFloat64("max-cost")
 		if v < 0 {

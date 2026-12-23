@@ -284,3 +284,70 @@ func runProfileShowViaRoot(t *testing.T, args ...string) (string, error) {
 	err := root.Execute()
 	return buf.String(), err
 }
+
+// profile add --key stores the profile's default provider key selection, and
+// show reports it in both the human and JSON renderings. A repeated provider
+// is refused before the manifest is written.
+func TestProfileAddKeys(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+
+	out, err := runProfileCmd(t, "add", "work", "--socket", "/tmp/work.sock",
+		"--key", "openrouter/acme", "--key", "anthropic/central")
+	c.Require().NoError(err, "profile add --key")
+	c.StrContains(out, `added profile "work"`, "added line")
+
+	set, err := profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	p, ok := set.Get("work")
+	c.Require().True(ok, "work profile")
+	c.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "central"}, p.Keys, "profile keys")
+
+	show, err := runProfileCmd(t, "show", "work")
+	c.Require().NoError(err, "profile show")
+	c.StrContains(show, "keys:", "human show names keys")
+	c.StrContains(show, "anthropic/central, openrouter/acme", "human show lists keys")
+
+	c.Error(func() error {
+		_, err := runProfileCmd(t, "add", "dup", "--socket", "/tmp/dup.sock",
+			"--key", "openrouter/acme", "--key", "openrouter/personal")
+		return err
+	}(), "duplicate provider")
+	set, err = profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	_, ok = set.Get("dup")
+	c.False(ok, "a refused add must not write the profile")
+}
+
+// profile set edits an existing profile's provider key selection, defaulting to
+// the selected profile, and a profile with no key flag is refused.
+func TestProfileSetKeys(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+
+	_, err := runProfileCmd(t, "add", "work", "--socket", "/tmp/work.sock")
+	c.Require().NoError(err, "profile add")
+	c.Require().NoError(profile.SavePointer("work"), "SavePointer")
+
+	out, err := runProfileCmd(t, "set", "--key", "openrouter/acme")
+	c.Require().NoError(err, "profile set --key")
+	c.StrContains(out, "updated profile \"work\" keys: openrouter/acme", "set line")
+	set, err := profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	p, ok := set.Get("work")
+	c.Require().True(ok, "work profile")
+	c.EqDiff(map[string]string{"openrouter": "acme"}, p.Keys, "profile keys")
+
+	_, err = runProfileCmd(t, "set", "work", "--key", "openrouter/personal", "--key", "anthropic/central")
+	c.Require().NoError(err, "profile set named --key")
+	set, _ = profile.Load()
+	p, _ = set.Get("work")
+	c.EqDiff(map[string]string{"openrouter": "personal", "anthropic": "central"}, p.Keys, "replaced keys")
+
+	_, err = runProfileCmd(t, "set", "work")
+	c.Error(err, "profile set with no flags")
+	c.StrContains(err.Error(), "pass --key", "error names the flag")
+
+	_, err = runProfileCmd(t, "set", "work", "--key", "openrouter/acme", "--key", "openrouter/personal")
+	c.Error(err, "duplicate provider")
+}

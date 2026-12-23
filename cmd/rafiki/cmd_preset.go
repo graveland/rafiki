@@ -179,6 +179,9 @@ func presetSpecCells(view presetView) [][2]string {
 	if s.Description != "" {
 		cells = append(cells, [2]string{"description", s.Description})
 	}
+	if s.ProviderKeys != nil {
+		cells = append(cells, [2]string{"provider_keys", formatProviderKeySelection(s.ProviderKeys)})
+	}
 	cells = append(cells,
 		[2]string{"tools", formatSpecList(s.Tools)},
 		[2]string{"skills", formatSpecList(s.Skills)},

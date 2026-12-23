@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/routing"
 	"go.graveland.dev/rafiki/pkg/tui/rail"
 )
@@ -30,6 +31,7 @@ type settingsChange struct {
 	secrets        *[]string
 	notify         *string
 	contextWarning *string
+	providerKeys   *map[string]string
 	routing        string
 }
 
@@ -39,6 +41,7 @@ const (
 	settingsFieldNotify
 	settingsFieldContextWarning
 	settingsFieldRouting
+	settingsFieldProviderKeys
 	settingsFieldCount
 )
 
@@ -54,14 +57,16 @@ type settingsForm struct {
 	notify         textinput.Model
 	contextWarning textinput.Model
 	routing        textinput.Model
-	// origExecutors, origExecutorsKnown, origSecrets, origNotify and
-	// origContextWarning are the stored values the form opened with, so params
-	// sends only what changed.
+	providerKeys   textinput.Model
+	// origExecutors, origExecutorsKnown, origSecrets, origNotify,
+	// origContextWarning and origProviderKeys are the stored values the form
+	// opened with, so params sends only what changed.
 	origExecutors      []string
 	origExecutorsKnown bool
 	origSecrets        []string
 	origNotify         string
 	origContextWarning string
+	origProviderKeys   map[string]string
 	// currentRouting is the stored routing spec shown as the read-only hint
 	// above the routing delta row.
 	currentRouting string
@@ -77,8 +82,10 @@ type settingsForm struct {
 
 // newSettingsForm opens the modal for one child, prefilling each row from the
 // rail node's stored settings. names is the id-to-machine-name map from
-// ListExecutors; a missing or empty name falls back to the id.
-func newSettingsForm(childID, childName string, node rail.Node, names map[string]string) *settingsForm {
+// ListExecutors; a missing or empty name falls back to the id. providerKeys is
+// the child's stored provider key selection, fetched separately because the
+// rail row does not carry it.
+func newSettingsForm(childID, childName string, node rail.Node, names map[string]string, providerKeys map[string]string) *settingsForm {
 	initialContextWarning := node.ContextWarning
 	if initialContextWarning == "" {
 		initialContextWarning = protocol.ContextWarningDefault
@@ -91,6 +98,7 @@ func newSettingsForm(childID, childName string, node rail.Node, names map[string
 		origSecrets:        append([]string(nil), node.SecretSet...),
 		origNotify:         node.Notify,
 		origContextWarning: initialContextWarning,
+		origProviderKeys:   copyProviderKeyMap(providerKeys),
 		currentRouting:     node.Routing,
 		names:              names,
 		reverse:            map[string]string{},
@@ -129,11 +137,16 @@ func newSettingsForm(childID, childName string, node rail.Node, names map[string
 	routingInput := newSettingsInput()
 	routingInput.Placeholder = "(adds or overrides: e.g. prefer=fireworks)"
 
+	providerKeysInput := newSettingsInput()
+	providerKeysInput.Placeholder = "(your default)"
+	providerKeysInput.SetValue(providerKeyFieldValue(f.origProviderKeys))
+
 	f.executors = executors
 	f.secrets = secrets
 	f.notify = notify
 	f.contextWarning = contextWarning
 	f.routing = routingInput
+	f.providerKeys = providerKeysInput
 	f.executors.Focus()
 	return f
 }
@@ -223,6 +236,56 @@ func splitSettingList(raw string) []string {
 	return out
 }
 
+// copyProviderKeyMap copies a provider key selection, preserving nil.
+func copyProviderKeyMap(keys map[string]string) map[string]string {
+	if keys == nil {
+		return nil
+	}
+	out := make(map[string]string, len(keys))
+	for provider, name := range keys {
+		out[provider] = name
+	}
+	return out
+}
+
+// providerKeyFieldValue renders a selection as a sorted comma list of
+// provider/name refs. An empty selection is the blank row.
+func providerKeyFieldValue(keys map[string]string) string {
+	if len(keys) == 0 {
+		return ""
+	}
+	providers := make([]string, 0, len(keys))
+	for provider := range keys {
+		providers = append(providers, provider)
+	}
+	slices.Sort(providers)
+	parts := make([]string, 0, len(providers))
+	for _, provider := range providers {
+		parts = append(parts, provider+"/"+keys[provider])
+	}
+	return strings.Join(parts, ", ")
+}
+
+// parseProviderKeyField reads the provider keys row into a selection. A
+// duplicate provider is refused; the same parser rules as the --key flag.
+func parseProviderKeyField(raw string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, part := range splitSettingList(raw) {
+		provider, name, err := providerkeys.ParseRef(part)
+		if err != nil {
+			return nil, fmt.Errorf("provider key %q: %w", part, err)
+		}
+		if provider == "" {
+			return nil, fmt.Errorf("provider key %q: a provider name is required", part)
+		}
+		if _, dup := out[provider]; dup {
+			return nil, fmt.Errorf("provider key: provider %q is listed twice", provider)
+		}
+		out[provider] = name
+	}
+	return out, nil
+}
+
 // params validates the five rows and returns only the fields the operator
 // changed, or an error message. A blank executors or secrets row is unchanged;
 // secrets "none" is a present empty set; "all" must stand alone for executors.
@@ -293,6 +356,26 @@ func (f *settingsForm) params() (change settingsChange, problem string) {
 		change.contextWarning = &contextWarning
 	}
 
+	// Provider keys. A blank row is unchanged; changing or adding a ref sends
+	// only the providers whose selection differs from what the form opened
+	// with, because SetSettings merges the listed providers and keeps the rest.
+	if raw := strings.TrimSpace(f.providerKeys.Value()); raw != "" {
+		parsed, err := parseProviderKeyField(raw)
+		if err != nil {
+			return settingsChange{}, err.Error()
+		}
+		changed := map[string]string{}
+		for provider, name := range parsed {
+			if f.origProviderKeys == nil || f.origProviderKeys[provider] != name {
+				changed[provider] = name
+			}
+		}
+		if len(changed) > 0 {
+			set := changed
+			change.providerKeys = &set
+		}
+	}
+
 	// Routing.
 	if raw := strings.TrimSpace(f.routing.Value()); raw != "" {
 		if _, err := routing.ParseSpec(raw); err != nil {
@@ -320,6 +403,9 @@ func (f *settingsForm) adoptSettingsResult(result protocol.SettingsResult) {
 	if result.ContextWarning != nil {
 		f.origContextWarning = *result.ContextWarning
 	}
+	if result.ProviderKeys != nil {
+		f.origProviderKeys = copyProviderKeyMap(*result.ProviderKeys)
+	}
 }
 
 func (f *settingsForm) view(width, height int) string {
@@ -329,6 +415,7 @@ func (f *settingsForm) view(width, height int) string {
 	f.notify.SetWidth(inputW)
 	f.contextWarning.SetWidth(inputW)
 	f.routing.SetWidth(inputW)
+	f.providerKeys.SetWidth(inputW)
 
 	title := "Settings for " + f.childName
 	body := styleMeta.Render("executors") + "\n" + f.executors.View()
@@ -345,7 +432,7 @@ func (f *settingsForm) view(width, height int) string {
 	if f.err != "" {
 		body += "\n" + styleMeta.Render(f.err)
 	}
-	body += "\n" + styleMeta.Render("↑/↓ field · ⇥ complete · ⏎ save · esc cancel · secrets: blank = unchanged, none = clear · context warning: default = adaptive")
+	body += "\n" + styleMeta.Render("↑/↓ field · ⇥ complete · ⏎ save · esc cancel · secrets: blank = unchanged, none = clear · provider keys: provider/name, blank = unchanged · context warning: default = adaptive")
 	return title + "\n\n" + body
 }
 
@@ -383,7 +470,7 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 			f.err = problem
 			return c, nil
 		}
-		if change.executors == nil && change.secrets == nil && change.notify == nil && change.contextWarning == nil && change.routing == "" {
+		if change.executors == nil && change.secrets == nil && change.notify == nil && change.contextWarning == nil && change.providerKeys == nil && change.routing == "" {
 			c.settingsForm = nil
 			c.setNotice("no settings change for " + f.childName)
 			return c, nil

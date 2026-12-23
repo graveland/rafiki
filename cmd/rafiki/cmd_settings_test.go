@@ -59,6 +59,7 @@ func (s *settingsStubControl) SetSettings(
 		Secrets:        req.Msg.Secrets,
 		Notify:         req.Msg.Notify,
 		ContextWarning: req.Msg.ContextWarning,
+		ProviderKeys:   req.Msg.ProviderKeys,
 	}), nil
 }
 
@@ -171,7 +172,7 @@ func TestSettingsRequiresAFlag(t *testing.T) {
 
 	err := runSettingsCmd(t, "c_kid")
 	c.Error(err, "settings with no flags")
-	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --notify, --context-warning", "error")
+	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --key, --notify, --context-warning", "error")
 	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
 }
 
@@ -265,4 +266,26 @@ func TestSettingsPlainOutputLines(t *testing.T) {
 	c.Eq("c_kid: secrets set to none", lines[1], "secrets line")
 	c.Eq("c_kid: notify set to result", lines[2], "notify line")
 	c.Eq("c_kid: context warning set to 0.6", lines[3], "context warning line")
+}
+
+// --key sets one provider's selection, accepts <provider>/central, and refuses
+// a repeated provider before any request.
+func TestSettingsKeyFlag(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--key", "openrouter/acme", "--key", "anthropic/central"),
+		"settings --key")
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 1, "SetSettings requests")
+	c.Require().NotNil(reqs[0].ProviderKeys, "provider keys")
+	c.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "central"}, reqs[0].GetProviderKeys().GetKeys(), "provider keys")
+	c.Nil(reqs[0].Executors, "executors")
+	c.Nil(reqs[0].Secrets, "secrets")
+	c.Nil(reqs[0].Notify, "notify")
+
+	err := runSettingsCmd(t, "c_kid", "--key", "openrouter/acme", "--key", "openrouter/personal")
+	c.Error(err, "duplicate provider")
+	c.StrContains(err.Error(), "provider \"openrouter\" is listed twice", "duplicate error")
+	c.Len(stub.setSettingsRequests(), 1, "a refused value must not reach the daemon")
 }

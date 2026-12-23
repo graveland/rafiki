@@ -85,6 +85,17 @@ The child may use a definition only if it matches its own set AND every
 ancestor's. Define secrets with 'rafiki secret put' and seal values with
 'rafiki secret set' (see 'rafiki secret --help').
 
+Provider key precedence, strongest first:
+  --key <provider>/<name> (repeatable; <provider>/central names the daemon's key)
+  the named preset's provider_keys
+  the resolved profile's "keys" table
+  the daemon's default key, then its central key
+
+A fork or model switch (a spawn carrying --fork-from, --from-tag or a
+source-carrying field) sends only explicit --key entries: the daemon ranks the
+source's key above the preset, the default and central, and a profile's keys
+must never be merged into that request.
+
 The form also reopens on the kind, model, executor and max-cost last spawned
 from this profile, each below anything the caller declared.
 
@@ -212,6 +223,9 @@ func addSpawnFlags(cmd *cobra.Command) {
 	cmd.MarkFlagsMutuallyExclusive("executors", "executor-selector")
 	cmd.Flags().String("secrets", "",
 		"named secrets this agent may use: comma-separated names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `secrets`, else the set last spawned from this profile)")
+	cmd.Flags().StringArray("key", nil,
+		"provider key selection as <provider>/<name>, or <provider>/central (repeatable; default: the preset's provider_keys, else the profile's keys)")
+	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
 	_ = cmd.RegisterFlagCompletionFunc("secrets", func(c *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		// A comma list completes its last element and keeps the typed prefix,
 		// the same shape --executors uses.
@@ -430,6 +444,52 @@ func resolveSecrets(flagSet *[]string, presetSet *[]string, profileSet []string,
 		return &remembered
 	}
 	return nil
+}
+
+// spawnCarriesSource reports whether a spawn is a fork or model switch: the
+// four fields whose daemon-side source rule outranks the preset, default and
+// central keys. A client with a profile must not merge its keys into one.
+func spawnCarriesSource(req protocol.SpawnRequest) bool {
+	return req.ForkFrom != nil || req.FromTag != "" ||
+		req.CarrySchedulesFrom != "" || req.AdoptChildrenFrom != ""
+}
+
+// resolveCreateProviderKeys merges a create's explicit --key entries, the
+// preset's selection and the profile's keys. Explicit wins over the preset,
+// and the preset wins over the profile; a preset's provider is never
+// overwritten by a profile key. A fork or switch keeps only explicit entries.
+// An empty result is nil so the wire field stays absent.
+func resolveCreateProviderKeys(req protocol.SpawnRequest, presetKeys, profileKeys map[string]string) map[string]string {
+	explicit := req.ProviderKeys
+	if spawnCarriesSource(req) {
+		if len(explicit) == 0 {
+			return nil
+		}
+		out := make(map[string]string, len(explicit))
+		for provider, name := range explicit {
+			out[provider] = name
+		}
+		return out
+	}
+	out := make(map[string]string, len(explicit)+len(profileKeys))
+	for provider, name := range explicit {
+		out[provider] = name
+	}
+	for provider, name := range profileKeys {
+		if _, set := out[provider]; set {
+			continue
+		}
+		if presetKeys != nil {
+			if _, set := presetKeys[provider]; set {
+				continue
+			}
+		}
+		out[provider] = name
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // Both repeatable flags share one accumulator so interleaved text and memory
@@ -706,6 +766,11 @@ func buildSpawnRequest(cmd *cobra.Command, args []string) (protocol.SpawnRequest
 	if err != nil {
 		return protocol.SpawnRequest{}, err
 	}
+	keyFlags, _ := cmd.Flags().GetStringArray("key")
+	providerKeys, err := parseProviderKeyFlags(keyFlags)
+	if err != nil {
+		return protocol.SpawnRequest{}, err
+	}
 	req := protocol.SpawnRequest{
 		Pins:               pins,
 		Name:               name,
@@ -732,6 +797,7 @@ func buildSpawnRequest(cmd *cobra.Command, args []string) (protocol.SpawnRequest
 		SkipDerivedIndex:   skipDerivedIndex,
 		Notify:             notify,
 		WorkspaceTools:     workspaceTools,
+		ProviderKeys:       providerKeys,
 		ForkFrom:           forkFrom,
 		FromTag:            fromTagFlag,
 		// EnvOverride=false: daemon's env (launchd-set HOME/PATH) is the base;
@@ -852,6 +918,13 @@ func connectSpawnRequest(req protocol.SpawnRequest) *rafikiv1.SpawnRequest {
 		SkipDerivedIndex:   req.SkipDerivedIndex,
 		Notify:             req.Notify,
 		WorkspaceTools:     req.WorkspaceTools,
+	}
+	if req.ProviderKeys != nil {
+		keys := make(map[string]string, len(req.ProviderKeys))
+		for provider, name := range req.ProviderKeys {
+			keys[provider] = name
+		}
+		out.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
 	}
 	if req.MaxDepth != nil {
 		depth := int32(*req.MaxDepth)
@@ -1445,7 +1518,10 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	// presetSecrets is the preset's own set, or nil when it does not set one.
 	// It takes part in the chain here rather than in the daemon because a
 	// remembered `all` would otherwise outrank a preset's `[]`.
+	// presetProviderKeys is the preset's provider key selection, or nil when it
+	// does not choose any; it decides which profile keys may ride the spawn.
 	var presetSecrets *[]string
+	var presetProviderKeys map[string]string
 	if presetName != "" {
 		resp, err := ctrl.GetPreset(cmdCtx(cmd),
 			connect.NewRequest(&rafikiv1.GetPresetRequest{Name: presetName}))
@@ -1467,6 +1543,13 @@ func runCreate(cmd *cobra.Command, args []string) error {
 			set := rec.Secrets
 			presetSecrets = &set
 		}
+		if rec.ProviderKeys != nil {
+			keys := make(map[string]string, len(rec.ProviderKeys))
+			for provider, name := range rec.ProviderKeys {
+				keys[provider] = name
+			}
+			presetProviderKeys = keys
+		}
 		modelFlag, _ := cmd.Flags().GetString("model")
 		kindFlag, _ := cmd.Flags().GetString("kind")
 		if err := applyCreatePreset(&req, presetName, rec, kindFlag, cmd.Flags().Changed("kind"), modelFlag); err != nil {
@@ -1484,6 +1567,12 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	}
 	rememberedSecrets, rememberedOK := clientstate.LastSecretsFor(p.Name)
 	req.Secrets = resolveSecrets(flagSecrets, presetSecrets, profileSecrets, rememberedSecrets, rememberedOK)
+
+	// Provider keys: --key beats the preset, which beats the profile. A fork
+	// or switch sends ONLY the explicit --key entries: the daemon ranks the
+	// source's selection above preset, default and central, and a profile's
+	// keys must never be merged into that spawn.
+	req.ProviderKeys = resolveCreateProviderKeys(req, presetProviderKeys, p.Keys)
 
 	// The declared workspace-tools mode is judged against the FINAL kind, which
 	// the preset branch above may just have supplied — see workspaceToolsRefusal.

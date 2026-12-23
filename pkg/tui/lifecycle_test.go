@@ -1244,3 +1244,59 @@ func TestSetBudgetCmdSendsOnlyChangedFields(t *testing.T) {
 		})
 	}
 }
+
+// A spawn form's key row is the only source of ProviderKeys from the form: nil
+// stays absent on the wire, an explicit selection becomes a present message.
+func TestBuildSpawnRequestCarriesExplicitProviderKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := &Cockpit{}
+
+	req := c.buildSpawnRequest(spawnParams{kind: protocol.KindFundi, cwd: "/tmp"})
+	ck.Nil(req.GetProviderKeys(), "no key row sends no ProviderKeys")
+
+	req = c.buildSpawnRequest(spawnParams{
+		kind:         protocol.KindFundi,
+		cwd:          "/tmp",
+		providerKeys: map[string]string{"openrouter": "acme", "anthropic": "central"},
+	})
+	ck.Require().NotNil(req.GetProviderKeys(), "explicit key row is present")
+	ck.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "central"}, req.GetProviderKeys().GetKeys(), "keys")
+}
+
+// A fork or switch spawns only explicit entries: with no key row it sends no
+// ProviderKeys at all, never a profile or preset selection merged in.
+func TestForkAndSwitchSpawnRequestsCarryOnlyExplicitProviderKeys(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := &Cockpit{}
+	fork := c.buildSpawnRequest(spawnParams{
+		kind:     protocol.KindFundi,
+		cwd:      "/tmp",
+		forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
+	})
+	ck.Nil(fork.GetProviderKeys(), "a fork with no explicit key sends none")
+
+	forkKey := c.buildSpawnRequest(spawnParams{
+		kind:         protocol.KindFundi,
+		cwd:          "/tmp",
+		forkFrom:     &protocol.ForkFrom{ChildID: "c_src"},
+		providerKeys: map[string]string{"openrouter": "acme"},
+	})
+	ck.EqDiff(map[string]string{"openrouter": "acme"}, forkKey.GetProviderKeys().GetKeys(), "explicit key rides the fork")
+
+	client := newSwitchClient()
+	c.client = client
+	p := spawnParams{
+		kind:         protocol.KindFundi,
+		model:        "openrouter/z-ai/glm-5.3-flash",
+		switchSource: "c_src",
+		forkFrom:     &protocol.ForkFrom{ChildID: "c_src"},
+	}
+	req, _, err := c.switchRequest(context.Background(), p)
+	ck.Require().NoError(err, "switchRequest")
+	ck.Nil(req.GetProviderKeys(), "a switch with no explicit key sends none")
+
+	p.providerKeys = map[string]string{"openrouter": "personal"}
+	req, _, err = c.switchRequest(context.Background(), p)
+	ck.Require().NoError(err, "switchRequest with explicit key")
+	ck.EqDiff(map[string]string{"openrouter": "personal"}, req.GetProviderKeys().GetKeys(), "explicit key rides the switch")
+}

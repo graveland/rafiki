@@ -19,23 +19,26 @@ const settingsExecutorSetAll = "all"
 func newSettingsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "settings <id|name>",
-		Short: "Change a child's executor set, secret set, notify policy and context warning level",
-		Long: "Change a child's executor set, secret set, notify policy and context warning\n" +
-			"level with OPERATOR authority: unlike the agent-facing tools, this may target\n" +
-			"any child at any depth. Every field you omit is left unchanged;\n" +
-			"the write is atomic across the fields you pass.\n\n" +
+		Short: "Change a child's executor set, secret set, provider keys, notify policy and context warning level",
+		Long: "Change a child's executor set, secret set, provider keys, notify policy and\n" +
+			"context warning level with OPERATOR authority: unlike the agent-facing tools,\n" +
+			"this may target any child at any depth. Every field you omit is left\n" +
+			"unchanged; the write is atomic across the fields you pass.\n\n" +
 			"--executors is a comma-separated list of machine names or ids, or\n" +
 			"the single entry \"all\". --secrets is a comma-separated list of\n" +
 			"secret patterns, or the literal \"none\" for the empty set.\n" +
-			"--notify is \"all\" or \"result\". --context-warning is \"default\"\n" +
-			"for the adaptive default, or a fraction of the model window from\n" +
-			"0.3 to 0.9 at which the agent is warned that its context is\n" +
-			"nearly full.",
+			"--key <provider>/<name> sets the provider's key selection (repeatable;\n" +
+			"<provider>/central is accepted); providers not named keep their\n" +
+			"current selection. --notify is \"all\" or \"result\".\n" +
+			"--context-warning is \"default\" for the adaptive default, or a\n" +
+			"fraction of the model window from 0.3 to 0.9 at which the agent is\n" +
+			"warned that its context is nearly full.",
 		Args: cobra.ExactArgs(1),
 		RunE: runSettings,
 	}
 	cmd.Flags().String("executors", "", "executors this child may address: machine names, ids, or \"all\" (comma-separated)")
 	cmd.Flags().String("secrets", "", "secret patterns this child may use (comma-separated), or \"none\" for none")
+	cmd.Flags().StringArray("key", nil, "provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	cmd.Flags().String("notify", "", "when this child's progress wakes its spawner: all or result")
 	cmd.Flags().String("context-warning", "", "warning level for the context-full notice: \"default\", or a fraction of the window from 0.3 to 0.9")
 
@@ -45,6 +48,7 @@ func newSettingsCmd() *cobra.Command {
 		}
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
+	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
 	_ = cmd.RegisterFlagCompletionFunc("notify", cobra.FixedCompletions(
 		[]string{protocol.NotifyAll, protocol.NotifyResult}, cobra.ShellCompDirectiveNoFileComp))
 	_ = cmd.RegisterFlagCompletionFunc("context-warning", cobra.FixedCompletions(
@@ -103,11 +107,12 @@ func settingsSecretNameCompletions(cmd *cobra.Command, toComplete string) []stri
 func runSettings(cmd *cobra.Command, args []string) error {
 	executorsChanged := cmd.Flags().Changed("executors")
 	secretsChanged := cmd.Flags().Changed("secrets")
+	keyChanged := cmd.Flags().Changed("key")
 	notifyChanged := cmd.Flags().Changed("notify")
 	contextWarningChanged := cmd.Flags().Changed("context-warning")
 
-	if !executorsChanged && !secretsChanged && !notifyChanged && !contextWarningChanged {
-		return fmt.Errorf("pass at least one of --executors, --secrets, --notify, --context-warning")
+	if !executorsChanged && !secretsChanged && !keyChanged && !notifyChanged && !contextWarningChanged {
+		return fmt.Errorf("pass at least one of --executors, --secrets, --key, --notify, --context-warning")
 	}
 
 	req := &rafikiv1.SetSettingsRequest{}
@@ -126,6 +131,17 @@ func runSettings(cmd *cobra.Command, args []string) error {
 			return err
 		}
 		req.Secrets = &rafikiv1.StringList{Items: entries}
+	}
+	if keyChanged {
+		raw, _ := cmd.Flags().GetStringArray("key")
+		keys, err := parseProviderKeyFlags(raw)
+		if err != nil {
+			return err
+		}
+		if len(keys) == 0 {
+			return fmt.Errorf("--key needs a <provider>/<name> value")
+		}
+		req.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
 	}
 	if notifyChanged {
 		raw, _ := cmd.Flags().GetString("notify")
@@ -182,6 +198,9 @@ func runSettings(cmd *cobra.Command, args []string) error {
 			rendered = strings.Join(items, ", ")
 		}
 		fmt.Fprintf(w, "%s: secrets set to %s\n", childID, rendered)
+	}
+	if resp.Msg.ProviderKeys != nil {
+		fmt.Fprintf(w, "%s: provider keys set to %s\n", childID, formatProviderKeySelection(resp.Msg.GetProviderKeys().GetKeys()))
 	}
 	if resp.Msg.Notify != nil {
 		fmt.Fprintf(w, "%s: notify set to %s\n", childID, resp.Msg.GetNotify())

@@ -64,3 +64,19 @@ func TestSwitchSpawnRequestCarriesThePresetWithKindOverride(t *testing.T) {
 	none := switchSpawnRequest(&rafikiv1.ChildSummary{Kind: protocol.KindClaude, Labels: map[string]string{}}, "c_01SRC", "fakeor/mini")
 	c.False(none.GetPresetKindOverride(), "no preset, no override")
 }
+
+// A switch sends no provider keys unless the caller passed --key: the daemon
+// ranks the source's selection above preset, default and central, so a
+// profile's keys must never be merged into a switch's spawn.
+func TestSwitchSendsOnlyExplicitProviderKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	src := &rafikiv1.ChildSummary{ChildId: "c_01SRC", Labels: map[string]string{}}
+
+	req := switchSpawnRequest(src, "c_01SRC", "fakeor/mini")
+	c.Nil(req.GetProviderKeys(), "a switch without --key sends no provider keys")
+
+	c.Nil(switchProviderKeys(nil), "no explicit keys stay absent")
+	got := switchProviderKeys(map[string]string{"openrouter": "acme", "anthropic": "central"})
+	c.Require().NotNil(got, "explicit keys are present")
+	c.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "central"}, got.GetKeys(), "explicit keys")
+}

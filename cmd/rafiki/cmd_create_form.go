@@ -23,7 +23,7 @@ import (
 var shapingFlags = []string{
 	"model", "kind", "cwd", "preset", "detached",
 	"executor", "executor-selector", "executors", "home", "session", "fork", "fork-from", "from-tag", "append-system-prompt", "thinking",
-	"prefill-files", "pymodule", "compact",
+	"prefill-files", "pymodule", "compact", "key",
 }
 
 // wantsCreateForm decides whether `rafiki create` should ask.
@@ -140,6 +140,12 @@ func runCreateForm(cmd *cobra.Command, req protocol.SpawnRequest, noLocalExecuto
 		// injected because client state belongs to the caller.
 		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
 	})
+	// The form's key row shows the provider key selection the request already
+	// resolved (explicit --key, else profile keys), and a fork/switch request
+	// carries only its explicit entries. The rest of the selection still rides
+	// the spawn.
+	m.SeedCreateProviderKeys(req.ProviderKeys)
+
 	_, runErr := tea.NewProgram(m).Run()
 	if runErr != nil {
 		ring.Dump()

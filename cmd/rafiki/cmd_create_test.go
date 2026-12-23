@@ -1970,3 +1970,132 @@ func TestCreateAndPresetPutSharePinFlagSyntax(t *testing.T) {
 	c.NoError(err)
 	c.EqDeep([]protocol.PinSpec{{Text: "from file", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}, {Text: "x=y", Why: "third"}}, presets.FromProto(req.GetPreset()).Pins)
 }
+
+// create registers --key: a flag nothing declares cannot be reached.
+func TestCreateRegistersTheKeyFlag(t *testing.T) {
+	c := assert.NewAborting(t)
+	cmd := newTestCreateCmd()
+	c.Require().NotNil(cmd.Flags().Lookup("key"), "create has no --key flag")
+}
+
+// buildSpawnRequest parses repeatable --key entries and refuses a duplicate
+// provider before any spawn.
+func TestBuildSpawnRequestKeyFlag(t *testing.T) {
+	c := assert.NewCollecting(t)
+	cmd := newTestCreateCmd()
+	cmd.Flags().Set("cwd", "/tmp")
+	cmd.Flags().Set("key", "openrouter/acme")
+	cmd.Flags().Set("key", "anthropic/central")
+	req, err := buildSpawnRequest(cmd, nil)
+	c.Require().NoError(err, "buildSpawnRequest")
+	c.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "central"}, req.ProviderKeys, "explicit provider keys")
+
+	dup := newTestCreateCmd()
+	dup.Flags().Set("cwd", "/tmp")
+	dup.Flags().Set("key", "openrouter/acme")
+	dup.Flags().Set("key", "openrouter/personal")
+	_, err = buildSpawnRequest(dup, nil)
+	c.Error(err, "duplicate provider")
+	c.StrContains(err.Error(), `provider "openrouter" is listed twice`, "duplicate error")
+}
+
+// create's key precedence: --key beats the preset, which beats the profile.
+// A profile's key is sent only for a provider the preset does not set.
+func TestResolveCreateProviderKeysPrecedence(t *testing.T) {
+	c := assert.NewAborting(t)
+	profileKeys := map[string]string{"openrouter": "profile", "anthropic": "work", "openai": "mine"}
+
+	got := resolveCreateProviderKeys(protocol.SpawnRequest{}, nil, profileKeys)
+	c.EqDeep(profileKeys, got, "profile keys with no preset")
+
+	got = resolveCreateProviderKeys(protocol.SpawnRequest{ProviderKeys: map[string]string{"openrouter": "explicit"}},
+		map[string]string{"openrouter": "preset", "anthropic": "preset-work"}, profileKeys)
+	c.EqDeep(map[string]string{
+		"openrouter": "explicit",
+		"openai":     "mine",
+	}, got, "explicit beats preset; preset's provider blocks the profile (the daemon applies the preset); profile fills the rest")
+
+	got = resolveCreateProviderKeys(protocol.SpawnRequest{ProviderKeys: map[string]string{"openrouter": "explicit"}},
+		map[string]string{"openrouter": "preset"}, nil)
+	c.EqDeep(map[string]string{"openrouter": "explicit"}, got, "explicit beats preset with no profile")
+
+	got = resolveCreateProviderKeys(protocol.SpawnRequest{}, nil, nil)
+	c.Nil(got, "no keys stays absent")
+
+	// An explicit preset empty map sets no provider, so profile keys still ride.
+	got = resolveCreateProviderKeys(protocol.SpawnRequest{}, map[string]string{}, profileKeys)
+	c.EqDeep(profileKeys, got, "an explicit preset empty selection sets no provider")
+}
+
+// A fork or switch (a spawn carrying fork_from, from_tag, carry_schedules_from
+// or adopt_children_from) sends only explicit --key entries: the daemon's
+// source rule ranks the source above preset, default and central, and a
+// profile's keys must never be merged in.
+func TestResolveCreateProviderKeysSourceSpawnsSendOnlyExplicit(t *testing.T) {
+	c := assert.NewAborting(t)
+	profileKeys := map[string]string{"openrouter": "profile", "anthropic": "work"}
+	presetKeys := map[string]string{"openai": "preset"}
+
+	cases := []protocol.SpawnRequest{
+		{ForkFrom: &protocol.ForkFrom{ChildID: "c_src"}},
+		{FromTag: "checkpoint"},
+		{CarrySchedulesFrom: "c_src"},
+		{AdoptChildrenFrom: "c_src"},
+	}
+	for i, req := range cases {
+		got := resolveCreateProviderKeys(req, presetKeys, profileKeys)
+		c.Nil(got, "case %d: profile and preset keys must not ride a source spawn", i)
+
+		req.ProviderKeys = map[string]string{"openrouter": "explicit"}
+		got = resolveCreateProviderKeys(req, presetKeys, profileKeys)
+		c.EqDeep(map[string]string{"openrouter": "explicit"}, got, "case %d: explicit --key is kept", i)
+	}
+}
+
+// A fork spawn built from a profile that has keys sends none of them through
+// buildSpawnRequest + the merge, unless --key was passed explicitly.
+func TestForkSpawnOmitsProfileKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+	c.NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"work": {Name: "work", Socket: "/tmp/work.sock", Keys: map[string]string{"openrouter": "acme"}},
+	}}), "Save")
+	c.NoError(profile.SavePointer("work"), "SavePointer")
+
+	plain := newTestCreateCmd()
+	plain.Flags().Set("cwd", "/tmp")
+	req, err := buildSpawnRequest(plain, nil)
+	c.NoError(err, "plain build")
+	p, err := profile.Resolve(profile.Selection{})
+	c.Require().NoError(err, "resolve profile")
+	c.EqDeep(map[string]string{"openrouter": "acme"}, resolveCreateProviderKeys(req, nil, p.Keys),
+		"an ordinary create sends the profile's keys")
+
+	fork := newTestCreateCmd()
+	fork.Flags().Set("cwd", "/tmp")
+	fork.Flags().Set("fork-from", "c_src")
+	req, err = buildSpawnRequest(fork, nil)
+	c.Require().NoError(err, "fork build")
+	c.Nil(resolveCreateProviderKeys(req, nil, p.Keys), "a fork sends no profile keys")
+
+	forkKey := newTestCreateCmd()
+	forkKey.Flags().Set("cwd", "/tmp")
+	forkKey.Flags().Set("fork-from", "c_src")
+	forkKey.Flags().Set("key", "openrouter/personal")
+	req, err = buildSpawnRequest(forkKey, nil)
+	c.Require().NoError(err, "fork build with --key")
+	c.EqDeep(map[string]string{"openrouter": "personal"}, resolveCreateProviderKeys(req, nil, p.Keys),
+		"a fork's explicit --key is sent instead of the profile's")
+}
+
+// connectSpawnRequest preserves the tri-state ProviderKeys: nil stays absent,
+// a non-nil map is a present message.
+func TestConnectSpawnRequestCarriesProviderKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	absent := connectSpawnRequest(protocol.SpawnRequest{})
+	c.Nil(absent.GetProviderKeys(), "nil stays absent")
+	present := connectSpawnRequest(protocol.SpawnRequest{ProviderKeys: map[string]string{"openrouter": "acme"}})
+	c.Require().NotNil(present.GetProviderKeys(), "non-nil is present")
+	c.EqDiff(map[string]string{"openrouter": "acme"}, present.GetProviderKeys().GetKeys(), "keys")
+}

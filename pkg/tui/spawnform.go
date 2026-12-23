@@ -18,6 +18,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/modelquery"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 )
 
@@ -71,6 +72,9 @@ const (
 	// about what the child can reach, and the secret set is the one that
 	// decides which credentials it may use.
 	fieldSecrets
+	// fieldKey selects the provider key for the model's provider, when that
+	// provider takes one.
+	fieldKey
 	fieldCwd
 	fieldMaxCost
 	fieldModel
@@ -89,6 +93,8 @@ func (f spawnField) label() string {
 		return "executor"
 	case fieldSecrets:
 		return "secrets"
+	case fieldKey:
+		return "key"
 	case fieldCwd:
 		return "cwd"
 	case fieldMaxCost:
@@ -123,6 +129,10 @@ type spawnParams struct {
 	// was typed. Collapsing absent and empty would turn "inherit" into "no
 	// secrets" for every child spawned by a child.
 	secrets *[]string
+	// providerKeys is the explicit provider key selection from the key row:
+	// provider name to key name, nil when the row is blank (absent, so the
+	// daemon's parent, source, preset, default and central rules apply).
+	providerKeys map[string]string
 	// preset is not a form field: it arrives via SpawnDefaults and rides every
 	// spawn this form issues, resolved daemon-side via Controller.Spawn.
 	preset string
@@ -246,6 +256,22 @@ type spawnForm struct {
 	// panel shows a window onto it, so a filter matching 200 models is
 	// navigable rather than truncated at whatever happened to fit.
 	suggestOff int
+	// keyProvider is the model's provider, empty when the model names none or
+	// the provider takes no key. It decides whether the key row is shown and
+	// which provider the row's selection applies to. keyProviderResolved is set
+	// once the model catalog answered, so a hidden row is not reopened by the
+	// slash-prefix fallback.
+	keyProvider         string
+	keyProviderResolved bool
+	// providerKeyBase is the resolved provider key selection the form opened
+	// with: a declared --key, or the profile/preset-merged map. The key row
+	// edits the entry for the model's current provider; the other entries ride
+	// the spawn unchanged.
+	providerKeyBase map[string]string
+	// keyRowProvider names the provider the key row's text currently belongs
+	// to, so changing the model to another provider moves the row's value with
+	// it.
+	keyRowProvider string
 }
 
 // fieldLabelWidth is the column the row labels occupy. Wide enough for
@@ -262,10 +288,16 @@ func (f *spawnForm) formChrome() int {
 	if !f.showsWorkspaceTools() {
 		fields--
 	}
+	if !f.showsKeyRow() {
+		fields--
+	}
 	chrome := 4 + fields + detailHeight
-	// The secrets row names the set it will send on a line of its own, and a
-	// list window that ignored it would overflow by exactly that row.
+	// The secrets and key rows name what they will send on a line of their own,
+	// and a list window that ignored them would overflow by exactly those rows.
 	if f.secretsWireNote() != "" {
+		chrome++
+	}
+	if f.keyWireNote() != "" {
 		chrome++
 	}
 	return chrome
@@ -326,6 +358,9 @@ func newSpawnForm() *spawnForm {
 	// force: a top-level spawn gets no secrets and a child's spawn inherits its
 	// spawner's set.
 	f.inputs[fieldSecrets].Placeholder = "(daemon default)"
+	// A blank key row sends no selection, so the daemon's parent, source,
+	// preset, default and central rules stand: (your default).
+	f.inputs[fieldKey].Placeholder = "(your default)"
 	if wd, err := os.Getwd(); err == nil {
 		f.inputs[fieldCwd].SetValue(wd)
 	}
@@ -373,6 +408,9 @@ func (f *spawnForm) branches() bool {
 func (f *spawnForm) refreshSuggestions(all []*rafikiv1.ModelRow, v modelView) {
 	f.suggest = selectModels(all, f.inputs[fieldModel].Value(), v)
 	f.hidden = len(selectModels(all, f.inputs[fieldModel].Value(), modelView{})) - len(f.suggest)
+	f.keyProvider = keyProviderForModel(all, strings.TrimSpace(f.inputs[fieldModel].Value()))
+	f.keyProviderResolved = true
+	f.syncKeyRow()
 	if f.suggestCur >= len(f.suggest) {
 		f.suggestCur = len(f.suggest) - 1
 	}
@@ -404,6 +442,136 @@ func (f *spawnForm) kind() string { return spawnKinds[f.kindIx] }
 // showsWorkspaceTools reports whether the workspace tools row is on screen:
 // only a claude child has built-in file and shell tools for rafiki to replace.
 func (f *spawnForm) showsWorkspaceTools() bool { return f.kind() == protocol.KindClaude }
+
+// showsKeyRow reports whether the key row is on screen. A provider that takes
+// no key has nothing to select, so the row is hidden for it, like the
+// workspace-tools row is hidden for a kind that has no built-in tools.
+func (f *spawnForm) showsKeyRow() bool { return f.currentKeyProvider() != "" }
+
+// currentKeyProvider is the key row's provider: the catalog-resolved answer
+// once one arrived, else the prefix before the first slash of the typed model.
+func (f *spawnForm) currentKeyProvider() string {
+	if f.keyProviderResolved {
+		return f.keyProvider
+	}
+	return keyProviderForModel(nil, strings.TrimSpace(f.inputs[fieldModel].Value()))
+}
+
+// keyProviderForModel finds the provider a model row belongs to and the row's
+// source. A locally served provider and a ChatGPT-login provider take no key,
+// so those rows hide the key row. A typed model with no row still yields the
+// provider prefix before the first slash.
+func keyProviderForModel(rows []*rafikiv1.ModelRow, model string) string {
+	if model == "" {
+		return ""
+	}
+	for _, row := range rows {
+		if row.GetId() != model {
+			continue
+		}
+		if row.GetSource() == "local" || row.GetSource() == "login" {
+			return ""
+		}
+		return row.GetProvider()
+	}
+	if i := strings.IndexByte(model, '/'); i > 0 {
+		return model[:i]
+	}
+	return ""
+}
+
+// keyWireNote names the selection the row sends, or "" when the row is blank.
+func (f *spawnForm) keyWireNote() string {
+	if !f.showsKeyRow() {
+		return ""
+	}
+	raw := strings.TrimSpace(f.inputs[fieldKey].Value())
+	if raw == "" {
+		return ""
+	}
+	name := raw
+	if i := strings.IndexByte(raw, '/'); i >= 0 {
+		name = raw[i+1:]
+	}
+	return "sends: " + f.currentKeyProvider() + "/" + name
+}
+
+// SeedCreateProviderKeys hands the open create form the provider key selection
+// the caller's spawn request already resolved (--key, profile keys and the
+// preset's exclusions). The key row shows the current model provider's entry
+// and the rest of the selection rides the spawn unchanged. It does nothing
+// when no create form is open.
+func (c *Cockpit) SeedCreateProviderKeys(keys map[string]string) {
+	if c == nil || c.form == nil || len(keys) == 0 {
+		return
+	}
+	base := make(map[string]string, len(keys))
+	for provider, name := range keys {
+		base[provider] = name
+	}
+	c.form.providerKeyBase = base
+	c.form.keyRowProvider = ""
+	c.form.syncKeyRow()
+}
+
+// syncKeyRow moves the key row's text to the entry for the model's current
+// provider, committing the previous provider's row first.
+func (f *spawnForm) syncKeyRow() {
+	provider := f.currentKeyProvider()
+	if provider == f.keyRowProvider {
+		return
+	}
+	f.commitKeyRow()
+	f.keyRowProvider = provider
+	if provider == "" {
+		f.inputs[fieldKey].SetValue("")
+		return
+	}
+	f.inputs[fieldKey].SetValue(f.providerKeyBase[provider])
+}
+
+// commitKeyRow writes the row's text back to the entry for the provider it
+// belongs to. A blank row removes that provider's entry; a malformed ref is
+// left to params, which reports it.
+func (f *spawnForm) commitKeyRow() {
+	if f.keyRowProvider == "" {
+		return
+	}
+	raw := strings.TrimSpace(f.inputs[fieldKey].Value())
+	if raw == "" {
+		delete(f.providerKeyBase, f.keyRowProvider)
+		return
+	}
+	_, name, err := parseKeyRowForProvider(f.keyRowProvider, raw)
+	if err != nil {
+		return
+	}
+	if f.providerKeyBase == nil {
+		f.providerKeyBase = map[string]string{}
+	}
+	f.providerKeyBase[f.keyRowProvider] = name
+}
+
+// parseKeyRowForProvider reads a key row value as either a bare key name or a
+// <provider>/<name> ref naming that provider.
+func parseKeyRowForProvider(provider, raw string) (string, string, error) {
+	if strings.Contains(raw, "/") {
+		got, name, err := providerkeys.ParseRef(raw)
+		if err != nil {
+			return "", "", fmt.Errorf("key: %w", err)
+		}
+		if got != provider {
+			return "", "", fmt.Errorf("key %q is for provider %q; this model uses %q", raw, got, provider)
+		}
+		return got, name, nil
+	}
+	if raw != providerkeys.Central {
+		if err := providerkeys.ValidName(raw); err != nil {
+			return "", "", fmt.Errorf("key: %w", err)
+		}
+	}
+	return provider, raw, nil
+}
 
 // workspaceTools is the row's current value.
 func (f *spawnForm) workspaceTools() string { return workspaceModes[f.workspaceIx].value }
@@ -599,7 +767,34 @@ func (f *spawnForm) params(cur *clientstate.Currency) (spawnParams, string) {
 	if set, ok := secretSet(f.inputs[fieldSecrets].Value()); ok {
 		p.secrets = &set
 	}
+	if f.showsKeyRow() {
+		raw := strings.TrimSpace(f.inputs[fieldKey].Value())
+		if raw != "" {
+			provider, name, err := f.parseKeyRow(raw)
+			if err != nil {
+				return spawnParams{}, err.Error()
+			}
+			if f.providerKeyBase == nil {
+				f.providerKeyBase = map[string]string{}
+			}
+			f.providerKeyBase[provider] = name
+		} else if f.keyRowProvider != "" {
+			delete(f.providerKeyBase, f.keyRowProvider)
+		}
+	}
+	if len(f.providerKeyBase) > 0 {
+		keys := make(map[string]string, len(f.providerKeyBase))
+		for provider, name := range f.providerKeyBase {
+			keys[provider] = name
+		}
+		p.providerKeys = keys
+	}
 	return p, ""
+}
+
+// parseKeyRow reads the key row for the model's current provider.
+func (f *spawnForm) parseKeyRow(raw string) (provider, name string, err error) {
+	return parseKeyRowForProvider(f.currentKeyProvider(), raw)
 }
 
 // compactAskFor decides whether this submit is a fork whose borrowed history
@@ -708,7 +903,10 @@ func (f *spawnForm) skipped(row spawnField) bool {
 	if row == fieldKind {
 		return f.kindLocked()
 	}
-	return row == fieldWorkspaceTools && !f.showsWorkspaceTools()
+	if row == fieldWorkspaceTools {
+		return !f.showsWorkspaceTools()
+	}
+	return row == fieldKey && !f.showsKeyRow()
 }
 
 func (f *spawnForm) setKind(kind string) {
@@ -801,12 +999,18 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 		if i == fieldWorkspaceTools && !f.showsWorkspaceTools() {
 			continue
 		}
+		if i == fieldKey && !f.showsKeyRow() {
+			continue
+		}
 		marker := "  "
 		if i == f.focus {
 			marker = styleFocusEdge.Render("▌ ")
 		}
 		b.WriteString(marker)
 		label := i.label()
+		if i == fieldKey {
+			label = "key (" + f.currentKeyProvider() + ")"
+		}
 		if i == fieldMaxCost {
 			if cur != nil && cur.Rate > 0 && cur.Code != "" {
 				label = "max-cost (" + cur.Code + ")"
@@ -841,6 +1045,13 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 		// and appending that beside the input put it past the panel's width.
 		if i == fieldSecrets {
 			if note := f.secretsWireNote(); note != "" {
+				b.WriteString(strings.Repeat(" ", fieldLabelWidth+2))
+				b.WriteString(styleMeta.Render(note))
+				b.WriteString("\n")
+			}
+		}
+		if i == fieldKey {
+			if note := f.keyWireNote(); note != "" {
 				b.WriteString(strings.Repeat(" ", fieldLabelWidth+2))
 				b.WriteString(styleMeta.Render(note))
 				b.WriteString("\n")

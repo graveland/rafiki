@@ -1264,3 +1264,126 @@ func TestSpawnFormDeclaredSecretsStillRideUnderAPreset(t *testing.T) {
 	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
 	ck.Eq("github", c.form.inputs[fieldSecrets].Value(), "secrets row")
 }
+
+// The key row is for the model's provider: it opens blank with "(your
+// default)", shows what it will send when filled, and sends ProviderKeys only
+// for a non-blank row.
+func TestSpawnFormKeyRowShowsWhatItWillSend(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+	c.form.inputs[fieldCwd].SetValue("/tmp")
+	c.form.inputs[fieldModel].SetValue("openrouter/anthropic/claude-sonnet-5")
+	c.form.refreshSuggestions(nil, c.modelView)
+	ck.True(c.form.showsKeyRow(), "key row shown for openrouter")
+	ck.Eq("openrouter", c.form.currentKeyProvider(), "provider from the model prefix")
+	view := ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
+	ck.StrContains(view, "key (openrouter)", "row label names the provider")
+	ck.StrContains(view, "(your default)", "blank row shows the default placeholder")
+
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "blank key params")
+	ck.Nil(p.providerKeys, "blank row is absent")
+	ck.Nil((&Cockpit{}).buildSpawnRequest(p).GetProviderKeys(), "blank row sends no ProviderKeys")
+
+	c.form.inputs[fieldKey].SetValue("acme")
+	view = ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
+	ck.StrContains(view, "sends: openrouter/acme", "the row names the selection it sends")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "named key params")
+	ck.EqDiff(map[string]string{"openrouter": "acme"}, p.providerKeys, "provider keys")
+	wire := (&Cockpit{}).buildSpawnRequest(p).GetProviderKeys()
+	ck.Require().NotNil(wire, "wire ProviderKeys")
+	ck.EqDiff(map[string]string{"openrouter": "acme"}, wire.GetKeys(), "wire keys")
+
+	// A full ref naming the same provider is accepted, and one for another
+	// provider is refused.
+	c.form.inputs[fieldKey].SetValue("openrouter/personal")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "full ref")
+	ck.EqDiff(map[string]string{"openrouter": "personal"}, p.providerKeys, "full ref keys")
+
+	c.form.inputs[fieldKey].SetValue("anthropic/personal")
+	_, problem = c.form.params(nil)
+	ck.StrContains(problem, "this model uses \"openrouter\"", "wrong provider refused")
+
+	c.form.inputs[fieldKey].SetValue("ACME")
+	_, problem = c.form.params(nil)
+	ck.StrContains(problem, "key:", "invalid name refused")
+
+	c.form.inputs[fieldKey].SetValue("central")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "central accepted")
+	ck.EqDiff(map[string]string{"openrouter": "central"}, p.providerKeys, "central selection")
+}
+
+// The key row is hidden for a provider that takes no key (a locally served or
+// ChatGPT-login provider), and the tab ring skips it.
+func TestSpawnFormKeyRowHiddenForKeylessProvider(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := formCockpit(t)
+	c.form.inputs[fieldModel].SetValue("ollama/llama3")
+	c.form.refreshSuggestions([]*rafikiv1.ModelRow{
+		{Id: "ollama/llama3", Provider: "ollama", Source: "local"},
+	}, c.modelView)
+	ck.False(c.form.showsKeyRow(), "local provider takes no key")
+	view := ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
+	ck.NotStrContains(view, "key (ollama)", "hidden key row")
+
+	c.form.inputs[fieldModel].SetValue("chatgpt/gpt-5")
+	c.form.refreshSuggestions([]*rafikiv1.ModelRow{
+		{Id: "chatgpt/gpt-5", Provider: "chatgpt", Source: "login"},
+	}, c.modelView)
+	ck.False(c.form.showsKeyRow(), "ChatGPT login provider takes no key")
+
+	c.form.inputs[fieldModel].SetValue("openrouter/anthropic/claude-sonnet-5")
+	c.form.refreshSuggestions([]*rafikiv1.ModelRow{
+		{Id: "openrouter/anthropic/claude-sonnet-5", Provider: "openrouter", Source: "builtin"},
+	}, c.modelView)
+	ck.True(c.form.showsKeyRow(), "builtin provider takes a key")
+	ck.Eq("openrouter", c.form.currentKeyProvider(), "provider from the model row")
+}
+
+// The create form seeds its key row from the request's resolved selection
+// (explicit --key, else profile keys): the current model provider's entry is
+// shown, the other providers still ride the spawn, and changing the model to
+// another provider moves the row to that provider's entry.
+func TestSpawnFormSeedsResolvedProviderKeys(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		CreateDefaults: SpawnDefaults{Model: "openrouter/anthropic/claude-sonnet-5"},
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	c.form.inputs[fieldCwd].SetValue("/tmp")
+	c.SeedCreateProviderKeys(map[string]string{"openrouter": "acme", "anthropic": "work"})
+	ck.Eq("acme", c.form.inputs[fieldKey].Value(), "the model provider's entry is shown")
+
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	ck.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "work"}, p.providerKeys,
+		"all resolved providers ride the spawn")
+
+	// Changing the model to another provider shows that provider's entry.
+	c.form.inputs[fieldModel].SetValue("anthropic/claude-sonnet-5")
+	c.form.refreshSuggestions(nil, c.modelView)
+	ck.Eq("anthropic", c.form.currentKeyProvider(), "provider for anthropic model")
+	ck.Eq("work", c.form.inputs[fieldKey].Value(), "row moved to anthropic's entry")
+
+	// Editing the row changes only that provider.
+	c.form.inputs[fieldKey].SetValue("personal")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "params after edit")
+	ck.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "personal"}, p.providerKeys,
+		"other providers keep their entries")
+
+	// A fork request seeds only its explicit entries.
+	fork := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		CreateDefaults: SpawnDefaults{Model: "openrouter/anthropic/claude-sonnet-5"},
+	})
+	fork.SeedCreateProviderKeys(nil)
+	fork.form.inputs[fieldCwd].SetValue("/tmp")
+	p, problem = fork.form.params(nil)
+	ck.Require().Eq("", problem, "fork params")
+	ck.Nil(p.providerKeys, "no profile keys seeded into a form with none")
+}

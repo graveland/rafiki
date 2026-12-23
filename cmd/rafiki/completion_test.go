@@ -3,12 +3,18 @@
 package main
 
 import (
+	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
 
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	rafikiv1connect "go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/insightstypes"
 	"go.graveland.dev/rafiki/pkg/profile"
 
@@ -359,4 +365,67 @@ func containsCandidate(candidates []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// completionKeyControl answers ListProviderKeys for the provider-key
+// completion tests on a real profile socket, the endpoint resolver every
+// completion helper goes through.
+type completionKeyControl struct {
+	rafikiv1connect.UnimplementedControlHandler
+	res *rafikiv1.ListProviderKeysResponse
+}
+
+func (f *completionKeyControl) ListProviderKeys(context.Context, *connect.Request[rafikiv1.ListProviderKeysRequest]) (*connect.Response[rafikiv1.ListProviderKeysResponse], error) {
+	return connect.NewResponse(f.res), nil
+}
+
+func seedProviderKeyCompletion(t *testing.T, res *rafikiv1.ListProviderKeysResponse) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+	dir, err := os.MkdirTemp("", "cmpk")
+	c.NoError(err, "MkdirTemp")
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "controller.sock")
+	routePath, handler := rafikiv1connect.NewControlHandler(&completionKeyControl{res: res})
+	serveConnectOnUnixSocket(t, sock, routePath, handler)
+	c.NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"scratch": {Name: "scratch", Socket: sock},
+	}}), "Save")
+	c.NoError(profile.SavePointer("scratch"), "SavePointer")
+}
+
+// Provider key completion offers <provider>/<name> refs through
+// newConnectEndpoint, and --key also offers <provider>/central for the
+// providers with a central key. A prefix filters; a failure yields nothing.
+func TestCompleteProviderKeyRefs(t *testing.T) {
+	c := assert.NewCollecting(t)
+	seedProviderKeyCompletion(t, &rafikiv1.ListProviderKeysResponse{
+		Rows: []*rafikiv1.ProviderKeyRow{
+			{Provider: "openrouter", Name: "acme"},
+			{Provider: "anthropic", Name: "work"},
+		},
+		CentralProviders: []string{"openrouter"},
+	})
+
+	cmd := &cobra.Command{}
+	got := completeProviderKeyRefs(cmd, "", false)
+	c.EqDeep([]string{"anthropic/work", "openrouter/acme"}, got, "stored refs")
+
+	got = completeProviderKeyRefs(cmd, "", true)
+	c.EqDeep([]string{"anthropic/work", "openrouter/acme", "openrouter/central"}, got, "with central")
+
+	got = completeProviderKeyRefs(cmd, "openr", true)
+	c.EqDeep([]string{"openrouter/acme", "openrouter/central"}, got, "prefix filter")
+
+	flagCands, directive := completeKeyFlag(cmd, nil, "")
+	c.Eq(cobra.ShellCompDirectiveNoFileComp, directive, "flag directive")
+	c.EqDeep([]string{"anthropic/work", "openrouter/acme", "openrouter/central"}, flagCands, "flag candidates")
+
+	posCands, directive := completeStoredProviderKeyRefs(cmd, nil, "")
+	c.Eq(cobra.ShellCompDirectiveNoFileComp, directive, "positional directive")
+	c.EqDeep([]string{"anthropic/work", "openrouter/acme"}, posCands, "positional candidates exclude central")
+	none, _ := completeStoredProviderKeyRefs(cmd, []string{"openrouter/acme"}, "")
+	c.Eq(0, len(none), "past the first arg there is nothing to offer")
 }

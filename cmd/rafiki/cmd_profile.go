@@ -33,6 +33,7 @@ file; -P overrides it for one command and $RAFIKI_PROFILE for one shell.`,
 		newProfileCurrentCmd(),
 		newProfileUseCmd(),
 		newProfileAddCmd(),
+		newProfileSetCmd(),
 		newProfileRemoveCmd(),
 	)
 	return cmd
@@ -139,6 +140,10 @@ and exactly one of socket/connect_socket and url is set.`,
 				if labels == nil {
 					labels = map[string]string{}
 				}
+				keys := p.Keys
+				if keys == nil {
+					keys = map[string]string{}
+				}
 				rec := map[string]any{
 					"name":   p.Name,
 					"socket": p.Socket,
@@ -153,6 +158,7 @@ and exactly one of socket/connect_socket and url is set.`,
 					"preset":         p.Preset,
 					"secrets":        p.Secrets,
 					"labels":         labels,
+					"keys":           keys,
 				}
 				if mode == outputJSONL {
 					return writeJSONL(w, []any{rec})
@@ -184,6 +190,11 @@ and exactly one of socket/connect_socket and url is set.`,
 			fmt.Fprintf(w, "preset:   %s\n", defaultDash(p.Preset))
 			fmt.Fprintf(w, "secrets:  %s\n", defaultDash(p.Secrets))
 			fmt.Fprintf(w, "labels:   %s\n", defaultDash(formatProfileLabels(p.Labels)))
+			keysText := "-"
+			if len(p.Keys) > 0 {
+				keysText = formatProviderKeySelection(p.Keys)
+			}
+			fmt.Fprintf(w, "keys:     %s\n", keysText)
 			return nil
 		},
 	}
@@ -251,7 +262,9 @@ func newProfileAddCmd() *cobra.Command {
 	cmd.Flags().String("model", "", "default model for `rafiki create`")
 	cmd.Flags().String("preset", "", "default preset for `rafiki create` (a name from `rafiki preset list`)")
 	cmd.Flags().String("secrets", "", "default secret set for `rafiki create`: a comma list of names and globs, \"all\", or \"none\" (see `rafiki secret --help`)")
+	cmd.Flags().StringArray("key", nil, "default provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	cmd.Flags().StringArray("label", nil, "default label k=v (repeatable)")
+	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
@@ -271,6 +284,7 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	model, _ := cmd.Flags().GetString("model")
 	preset, _ := cmd.Flags().GetString("preset")
 	secrets, _ := cmd.Flags().GetString("secrets")
+	keyFlags, _ := cmd.Flags().GetStringArray("key")
 	labelPairs, _ := cmd.Flags().GetStringArray("label")
 
 	switch {
@@ -290,6 +304,10 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("--label: %w", err)
 	}
+	profileKeys, err := parseProviderKeyFlags(keyFlags)
+	if err != nil {
+		return err
+	}
 
 	set, err := loadForEdit()
 	if err != nil {
@@ -301,6 +319,7 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	newProfile := profile.Profile{
 		Name: name, URL: url, Socket: socket, Proxy: proxy,
 		Kind: kind, Model: model, Preset: preset, Secrets: secrets, Labels: labels,
+		Keys: profileKeys,
 	}
 	// Validate BEFORE writing anything: a bad profile written to disk corrupts
 	// the manifest for every subsequent `rafiki profile *` command until it is
@@ -326,6 +345,58 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "added profile %q\n", name)
 	return nil
+}
+
+// newProfileSetCmd changes an existing profile's provider key selection. The
+// profile is named or defaults to the selected one; --key is repeatable and
+// replaces the profile's keys selection with the entries given.
+func newProfileSetCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "set [name]",
+		Short: "Change a profile's default provider key selection",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !cmd.Flags().Changed("key") {
+				return errors.New("pass --key <provider>/<name> (repeatable)")
+			}
+			name := profile.LoadPointer()
+			if len(args) == 1 {
+				name = args[0]
+			}
+			if name == "" {
+				return errors.New("no profile selected and none named; try `rafiki profile list`")
+			}
+			raw, _ := cmd.Flags().GetStringArray("key")
+			keys, err := parseProviderKeyFlags(raw)
+			if err != nil {
+				return err
+			}
+			set, err := loadForEdit()
+			if err != nil {
+				return err
+			}
+			p, ok := set.Get(name)
+			if !ok {
+				return fmt.Errorf("unknown profile %q (known: %s)", name, strings.Join(set.Names(), ", "))
+			}
+			p.Keys = keys
+			if err := profile.Validate(p); err != nil {
+				return err
+			}
+			set.Profiles[name] = p
+			if err := profile.Save(set); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "updated profile %q keys: %s\n", name, formatProviderKeySelection(keys))
+			return nil
+		},
+	}
+	cmd.Flags().StringArray("key", nil, "default provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
+	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
+	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completeProfileNames(toComplete), cobra.ShellCompDirectiveNoFileComp
+	}
+	return cmd
 }
 
 func newProfileRemoveCmd() *cobra.Command {

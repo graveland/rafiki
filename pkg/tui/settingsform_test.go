@@ -25,16 +25,36 @@ import (
 type settingsClient struct {
 	rafikiv1connect.ControlClient
 
-	mu          sync.Mutex
-	calls       []string
-	listKinds   []string
-	listRows    []*rafikiv1.ExecutorRow
-	listErr     error
-	settingsReq []*rafikiv1.SetSettingsRequest
-	settingsRes *rafikiv1.SetSettingsResponse
-	settingsErr error
-	routing     []string
-	routingErr  error
+	mu           sync.Mutex
+	calls        []string
+	listKinds    []string
+	listRows     []*rafikiv1.ExecutorRow
+	listErr      error
+	settingsReq  []*rafikiv1.SetSettingsRequest
+	settingsRes  *rafikiv1.SetSettingsResponse
+	settingsErr  error
+	routing      []string
+	routingErr   error
+	providerKeys map[string]string
+	lastResponse *rafikiv1.SetSettingsResponse
+}
+
+// GetChild answers the provider-key selection the settings form opens with.
+// It is not recorded in calls, so the existing RPC-order assertions still name
+// only the executor listing and the write.
+func (f *settingsClient) GetChild(_ context.Context, req *connect.Request[rafikiv1.GetChildRequest]) (*connect.Response[rafikiv1.GetChildResponse], error) {
+	f.mu.Lock()
+	keys := f.providerKeys
+	f.mu.Unlock()
+	sum := &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId(), Labels: map[string]string{}}
+	if keys != nil {
+		out := make(map[string]string, len(keys))
+		for provider, name := range keys {
+			out[provider] = name
+		}
+		sum.ProviderKeys = &rafikiv1.ProviderKeys{Keys: out}
+	}
+	return connect.NewResponse(&rafikiv1.GetChildResponse{Child: sum}), nil
 }
 
 func (f *settingsClient) record(ev string) {
@@ -67,6 +87,9 @@ func (f *settingsClient) SetSettings(_ context.Context, req *connect.Request[raf
 		return nil, err
 	}
 	if res != nil {
+		f.mu.Lock()
+		f.lastResponse = res
+		f.mu.Unlock()
 		return connect.NewResponse(res), nil
 	}
 	out := &rafikiv1.SetSettingsResponse{ChildId: req.Msg.GetChildId()}
@@ -84,6 +107,16 @@ func (f *settingsClient) SetSettings(_ context.Context, req *connect.Request[raf
 		cw := req.Msg.GetContextWarning()
 		out.ContextWarning = &cw
 	}
+	if req.Msg.ProviderKeys != nil {
+		keys := make(map[string]string, len(req.Msg.ProviderKeys.GetKeys()))
+		for provider, name := range req.Msg.ProviderKeys.GetKeys() {
+			keys[provider] = name
+		}
+		out.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
+	}
+	f.mu.Lock()
+	f.lastResponse = out
+	f.mu.Unlock()
 	return connect.NewResponse(out), nil
 }
 
@@ -147,6 +180,13 @@ func settingsCockpit(t *testing.T, client *settingsClient, s *rafikiv1.ChildSumm
 	c.focus = focusRail
 	c.selected = s.ChildId
 	c.client = client
+	if client != nil && client.providerKeys == nil && s.ProviderKeys != nil {
+		keys := make(map[string]string, len(s.ProviderKeys.GetKeys()))
+		for provider, name := range s.ProviderKeys.GetKeys() {
+			keys[provider] = name
+		}
+		client.providerKeys = keys
+	}
 	return c
 }
 
@@ -167,7 +207,11 @@ func settingsSummary(executors []string, known bool, secrets []string, notify, r
 }
 
 func settingsFormFor(node rail.Node, names map[string]string) *settingsForm {
-	return newSettingsForm("c_1", "alpha", node, names)
+	return newSettingsForm("c_1", "alpha", node, names, nil)
+}
+
+func settingsFormForWithKeys(node rail.Node, names map[string]string, keys map[string]string) *settingsForm {
+	return newSettingsForm("c_1", "alpha", node, names, keys)
 }
 
 // A real `e` key press on the rail yields the open form once the
@@ -527,7 +571,7 @@ func TestSettingsPartialFailureKeepsFormAndReportsBoth(t *testing.T) {
 	ck.EqDeep([]string{"ex_2"}, node.ExecutorSet, "rail must take the response's stored executors")
 	ck.True(c.noticeAlert, "a partial failure is an alert")
 	ck.StrContains(c.notice, "settings for alpha", "alert names the agent")
-	ck.StrContains(c.notice, "executors/secrets/notify/context warning applied", "alert names what landed")
+	ck.StrContains(c.notice, "executors/secrets/notify/context warning/provider keys applied", "alert names what landed")
 	ck.StrContains(c.notice, "routing failed", "alert names what failed")
 	ck.StrContains(c.notice, "bad routing", "alert carries the failure text")
 	ck.EqDeep([]string{"settings", "routing"}, client.callList(), "first submit calls")
@@ -568,7 +612,7 @@ func TestSettingsFailureSkipsRouting(t *testing.T) {
 	ck.Eq(f, c.settingsForm, "form must stay open")
 	ck.False(f.busy, "busy must clear")
 	ck.StrContains(f.err, "bad executors", "form error")
-	ck.StrContains(c.notice, "executors/secrets/notify/context warning failed", "alert names the failing RPC")
+	ck.StrContains(c.notice, "executors/secrets/notify/context warning/provider keys failed", "alert names the failing RPC")
 	ck.StrContains(c.notice, "routing skipped", "alert says routing was skipped")
 	node, _ := c.rail.Get("c_1")
 	ck.EqDeep([]string{"ex_1"}, node.ExecutorSet, "rail must not be patched after a failed write")
@@ -750,4 +794,70 @@ func TestSettingsFormLeavesCtrlAAndCtrlEToTheInput(t *testing.T) {
 	c.handleKey(tea.KeyPressMsg{Code: 'e', Mod: tea.ModCtrl})
 	c.handleKey(keyMsg("!"))
 	ck.Eq("Xabc!", f.executors.Value(), "ctrl+e must reach line-end")
+}
+
+// The provider keys row preopens with the stored selection, sends only the
+// providers whose value changed, and keeps a blank row unchanged.
+func TestSettingsFormProviderKeysRow(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	node := rail.Node{ExecutorSetKnown: true, Notify: "all"}
+	f := settingsFormForWithKeys(node, nil, map[string]string{"openrouter": "acme", "anthropic": "work"})
+	ck.Eq("anthropic/work, openrouter/acme", f.providerKeys.Value(), "provider keys prefill")
+	ck.StrContains(ansi.Strip(f.view(100, 30)), "provider keys", "row label")
+
+	// Unchanged row: no provider keys change.
+	change, problem := f.params()
+	ck.Eq("", problem, "problem")
+	ck.Nil(change.providerKeys, "an unchanged row must not send provider keys")
+
+	// Changing one provider sends only that provider: SetSettings merges.
+	f.providerKeys.SetValue("anthropic/work, openrouter/personal")
+	change, problem = f.params()
+	ck.Eq("", problem, "problem")
+	ck.Require().NotNil(change.providerKeys, "changed provider keys")
+	ck.EqDiff(map[string]string{"openrouter": "personal"}, *change.providerKeys, "changed providers")
+
+	// Adding a provider sends the new entry.
+	f.providerKeys.SetValue("openrouter/acme, anthropic/work, openai/central")
+	change, problem = f.params()
+	ck.Eq("", problem, "problem")
+	ck.Require().NotNil(change.providerKeys, "added provider key")
+	ck.EqDiff(map[string]string{"openai": "central"}, *change.providerKeys, "added provider")
+
+	// Bad refs and duplicates are refused in the form.
+	f.providerKeys.SetValue("openrouter")
+	_, problem = f.params()
+	ck.StrContains(problem, "expected <provider>/<name>", "bare ref refused")
+	f.providerKeys.SetValue("openrouter/acme, openrouter/work")
+	_, problem = f.params()
+	ck.StrContains(problem, "listed twice", "duplicate provider refused")
+}
+
+// A provider keys change rides SetSettings and its response updates the
+// form's original selection so a retry does not resend it.
+func TestSettingsProviderKeysReachTheRequestAndResult(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &settingsClient{
+		listRows:     []*rafikiv1.ExecutorRow{{Id: "ex_1", Machine: "box-a"}},
+		providerKeys: map[string]string{"openrouter": "acme"},
+	}
+	c := settingsCockpit(t, client, settingsSummary([]string{"ex_1"}, true, nil, "all", ""))
+	_, cmd := c.handleKey(keyMsg("e"))
+	ck.Require().NotNil(cmd, "e command")
+	c.Update(cmd())
+	ck.Require().NotNil(c.settingsForm, "form")
+	ck.Eq("openrouter/acme", c.settingsForm.providerKeys.Value(), "prefilled from the child summary")
+	c.settingsForm.providerKeys.SetValue("openrouter/personal")
+
+	_, cmd = c.handleKey(keyMsg("enter"))
+	ck.Require().NotNil(cmd, "enter command")
+	c.Update(cmd())
+
+	reqs := client.settingsRequests()
+	ck.Require().Len(reqs, 1, "SetSettings request")
+	ck.Require().NotNil(reqs[0].ProviderKeys, "provider keys on the request")
+	ck.EqDiff(map[string]string{"openrouter": "personal"}, reqs[0].ProviderKeys.GetKeys(), "provider keys")
+	ck.Nil(c.settingsForm, "form closed")
+	ck.Require().NotNil(client.lastResponse, "response")
+	ck.EqDiff(map[string]string{"openrouter": "personal"}, client.lastResponse.GetProviderKeys().GetKeys(), "response echoed provider keys")
 }
