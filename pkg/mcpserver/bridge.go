@@ -79,7 +79,7 @@ func New(opts Options) *mcp.Server {
 		if o, ok := opts.Descriptions[tool.Name()]; ok {
 			desc = o
 		}
-		srv.AddTool(&mcp.Tool{
+		addToolSafely(srv, &mcp.Tool{
 			Name:        tool.Name(),
 			Description: desc,
 			InputSchema: schema,
@@ -90,20 +90,36 @@ func New(opts Options) *mcp.Server {
 
 // acceptableSchema marshals a tool's input schema and reports whether the
 // SDK's AddTool can accept it: nil/empty bytes, undecodable JSON, or a schema
-// whose "type" is not exactly "object" would panic there. The guard sits
+// whose "type" key is not exactly "object" would panic there. The check decodes
+// into a map so the key matches exactly as the SDK's own remarshal does; a
+// struct would match {\"Type\":\"object\"} case-insensitively. The guard sits
 // ahead of the AddTool call, whose shape is mandated by the bridge contract.
 func acceptableSchema(t tools.Tool) (json.RawMessage, bool) {
 	raw := json.RawMessage(t.InputSchema().JSON())
 	if len(raw) == 0 {
 		return nil, false
 	}
-	var shape struct {
-		Type string `json:"type"`
+	var shape map[string]any
+	if err := json.Unmarshal(raw, &shape); err != nil || shape == nil {
+		return nil, false
 	}
-	if err := json.Unmarshal(raw, &shape); err != nil || shape.Type != "object" {
+	if typ, ok := shape["type"].(string); !ok || typ != "object" {
 		return nil, false
 	}
 	return raw, true
+}
+
+// addToolSafely registers one tool, recovering a panic so an SDK rejection of
+// an unexpected schema skips that tool instead of killing the daemon.
+func addToolSafely(srv *mcp.Server, tool *mcp.Tool, h mcp.ToolHandler) (added bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("mcpserver: skipping tool the SDK refused", "tool", tool.Name, "panic", r)
+			added = false
+		}
+	}()
+	srv.AddTool(tool, h)
+	return true
 }
 
 // handlerFor wraps one rafiki tool as an MCP tool handler. A tool failure is

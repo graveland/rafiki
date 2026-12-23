@@ -24,6 +24,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -389,4 +390,76 @@ func TestMCPTargetTransportErrorNamesAFixedPlaceholderNotTheURL(t *testing.T) {
 	c.Require().Error(err, "an unparseable target was accepted")
 	c.StrContains(err.Error(), invalidTargetHost, "error names the placeholder")
 	c.NotStrContains(err.Error(), "synthetic-target-secret", "target query leaked")
+}
+
+// A JSON-RPC frame larger than the SDK's 16 MiB stdio line cap fails the
+// connection, for a declared command and for a definition process alike.
+func TestMCPStdioRejectsAFrameBeyondSixteenMiB(t *testing.T) {
+	c := assert.NewAborting(t)
+	p, executorID := mcpDefinitionPoolFixture(t, executor.Options{
+		MCPCommands: map[string][]string{"huge": mcpFixtureArgv("-mcpstdio-huge")},
+	})
+	cases := map[string]mcp.Transport{
+		"declared": NewMCPStdioTransport(p, executorID, "huge"),
+		"definition": NewMCPProcessTransport(p, executorID, MCPProcess{
+			Label: "huge-definition", Argv: mcpFixtureArgv("-mcpstdio-huge"), BudgetKey: "huge-v1",
+		}),
+	}
+	for name, tr := range cases {
+		client := mcp.NewClient(&mcp.Implementation{Name: "test-client"}, nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_, err := client.Connect(ctx, tr, nil)
+		cancel()
+		c.Require().Error(err, "%s: an oversized stdio line must fail", name)
+		c.StrContains(err.Error(), "maximum line length", "%s: error names the line limit", name)
+	}
+}
+
+// HTTP through the executor relay keeps the same 16 MiB per-message bound as a
+// direct HTTP server.
+func TestMCPTargetTransportBoundsResponseThroughExecutor(t *testing.T) {
+	c := assert.NewAborting(t)
+	p, executorID := mcpDefinitionPoolFixture(t, executor.Options{})
+	var written atomic.Int64
+	handlerDone := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		w.Header().Set("Content-Type", "application/json")
+		chunk := make([]byte, 64<<10)
+		for i := range chunk {
+			chunk[i] = 'a'
+		}
+		for written.Load() < 64<<20 {
+			n, err := w.Write(chunk)
+			written.Add(int64(n))
+			if err != nil || r.Context().Err() != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	client := &http.Client{Transport: NewMCPTargetTransport(p, executorID, upstream.URL+"/mcp")}
+	mcpTr, err := tools.NewMCPHTTPTransport(upstream.URL+"/mcp", nil, nil, client)
+	c.Require().NoError(err, "NewMCPHTTPTransport")
+	srv := tools.MCPServer{
+		Name: "via-exec", Digest: "d",
+		Dial: func(context.Context) (mcp.Transport, error) { return mcpTr, nil },
+	}
+	mc := tools.NewMCPClient(srv, nil)
+	t.Cleanup(mc.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _, err = mc.Tools(ctx)
+	c.Require().Error(err, "an endless relayed response must fail")
+	c.StrContains(err.Error(), "16777216", "error names the byte limit")
+	mc.Close()
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the upstream did not stop after the client bounded it")
+	}
+	got := written.Load()
+	c.Greater(int64(tools.MaxMCPMessageBytes-1<<20), got, "upstream must have written a full message")
+	c.LessOrEqual(int64(tools.MaxMCPMessageBytes+12<<20), got, "upstream wrote %d bytes, want bounded near one 16 MiB message", got)
 }

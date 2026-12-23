@@ -632,8 +632,15 @@ func TestGatewayToolFilters(t *testing.T) {
 	ck.True(ok, "object schema accepted")
 	_, ok = gatewayAcceptableSchema(json.RawMessage(`{"type":"string"}`))
 	ck.False(ok, "non-object schema skipped")
+	_, ok = gatewayAcceptableSchema(json.RawMessage(`{"Type":"object"}`))
+	ck.False(ok, "capitalized Type key must not match")
 	_, ok = gatewayAcceptableSchema(json.RawMessage(`not json`))
 	ck.False(ok, "undecodable schema skipped")
+	// A panic from the SDK's AddTool is contained so one bad tool cannot kill
+	// the process.
+	srv := mcp.NewServer(&mcp.Implementation{Name: "panic-test", Version: "0"}, nil)
+	ck.False(gatewayAddTool(srv, &mcp.Tool{Name: "bad", InputSchema: json.RawMessage(`{"type":"string"}`)}, nil), "a panicking AddTool is contained")
+	ck.True(gatewayAddTool(srv, &mcp.Tool{Name: "good", InputSchema: json.RawMessage(`{"type":"object"}`)}, nil), "a valid AddTool succeeds")
 }
 
 // gatewayOAuthStore is a fake MCP OAuth store with one stored binding and a
@@ -1152,4 +1159,106 @@ func TestGatewayAllowsExitedChildDuringRelaunchClaim(t *testing.T) {
 	ck.NoError(err, "an exited child with an active relaunch claim is served")
 	_, ok = ch.server("a")
 	ck.True(ok, "server present during relaunch")
+}
+
+// rawGatewayMCPUpstream is a sessionless streamable-HTTP MCP server whose
+// tools/list returns toolsJSON and whose tools/call answers ok:<name>. refuse
+// makes initialize fail, forcing the saved list path.
+func rawGatewayMCPUpstream(toolsJSON string, refuse *atomic.Bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			http.Error(w, "no standalone sse", http.StatusMethodNotAllowed)
+			return
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		_ = json.Unmarshal(body, &req)
+		if refuse != nil && refuse.Load() && req.Method == "initialize" {
+			http.Error(w, "upstream down", http.StatusInternalServerError)
+			return
+		}
+		if len(req.ID) == 0 || string(req.ID) == "null" {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		var result string
+		switch req.Method {
+		case "initialize":
+			result = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"raw","version":"1"}}`
+		case "tools/list":
+			result = `{"tools":` + toolsJSON + `}`
+		case "tools/call":
+			result = `{"content":[{"type":"text","text":"ok:` + req.Params.Name + `"}]}`
+		default:
+			result = `{}`
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, result)
+	}
+}
+
+// A tool whose inputSchema carries {"Type":"object"} (wrong case) must be
+// skipped through the mounted gateway, live and from a saved list that already
+// holds it, without panicking the process; other tools of the server still work.
+func TestGatewaySkipsWrongCaseSchemaLiveAndFromSavedList(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	var refuse atomic.Bool
+	toolsJSON := `[{"name":"good","description":"good tool","inputSchema":{"type":"object"}},` +
+		`{"name":"bad_case","description":"bad","inputSchema":{"Type":"object"}}]`
+	upstream := httptest.NewServer(rawGatewayMCPUpstream(toolsJSON, &refuse))
+	t.Cleanup(upstream.Close)
+	path := writeMCPConfig(t, fmt.Sprintf(`{"mcpServers":{"raw":{"url":%q}}}`, upstream.URL+"/mcp"))
+	t.Setenv("RAFIKI_MCP_CONFIG", path)
+
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_raw", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := f.c.mintMCPToken("c_raw")
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	ts := mountGatewayFace(t, face, f.c)
+
+	// Live: the bad tool is skipped and the good one is listed and callable.
+	cs := connectGatewayPath(t, ts, "/mcp/s/raw", tok)
+	ck.EqDiff([]string{"good"}, gatewayToolNames(t, cs), "live listing")
+	res, err := cs.CallTool(ctx, &mcp.CallToolParams{Name: "good"})
+	ck.NoError(err, "call good")
+	ck.False(res.IsError, "call good isError")
+	ck.Eq("ok:good", gatewayText(res), "call good result")
+
+	// The saved list kept the bad schema, so the restart path exercises it.
+	cached, err := f.defs.store.ListTools(ctx, f.owner)
+	ck.NoError(err, "ListTools cache")
+	entry, ok := cached["raw"]
+	ck.Require().True(ok, "raw server was saved to mcp_tool_cache")
+	ck.StrContains(string(entry.Tools), `"Type": "object"`, "saved list holds the wrong-case schema")
+
+	// Restart: the upstream fails to initialize, so the gateway serves the
+	// saved list; the bad tool must still be skipped, never panic.
+	refuse.Store(true)
+	f.c.closeMCPGateway("c_raw")
+	cs2 := connectGatewayPath(t, ts, "/mcp/s/raw", tok)
+	ck.EqDiff([]string{"good"}, gatewayToolNames(t, cs2), "saved-list listing")
+
+	// The remaining tool still works once the upstream comes back.
+	refuse.Store(false)
+	time.Sleep(2200 * time.Millisecond) // past the failed-dial redial cooldown
+	res, err = cs2.CallTool(ctx, &mcp.CallToolParams{Name: "good"})
+	ck.NoError(err, "call good after restart")
+	ck.False(res.IsError, "call good after restart isError: %s", gatewayText(res))
+	ck.Eq("ok:good", gatewayText(res), "call good after restart result")
 }

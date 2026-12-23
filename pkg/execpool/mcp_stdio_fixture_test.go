@@ -3,6 +3,7 @@
 package execpool
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -17,6 +18,7 @@ import (
 //
 //	-mcpstdio        a server exposing an "echo" tool
 //	-mcpstdio-crash  a server that dies on startup, with a diagnostic on stderr
+//	-mcpstdio-huge   a server that writes one JSON line larger than 16 MiB
 func TestMain(m *testing.M) {
 	for _, arg := range os.Args[1:] {
 		switch arg {
@@ -26,6 +28,9 @@ func TestMain(m *testing.M) {
 		case "-mcpstdio-crash":
 			fmt.Fprintln(os.Stderr, "fatal: credentials expired")
 			os.Exit(3)
+		case "-mcpstdio-huge":
+			runMCPStdioHugeFixture()
+			os.Exit(0)
 		}
 	}
 	os.Exit(m.Run())
@@ -49,5 +54,17 @@ func runMCPStdioFixture() {
 		})
 	if err := server.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
 		fmt.Fprintln(os.Stderr, "fixture server:", err)
+	}
+}
+
+// runMCPStdioHugeFixture writes a single unterminated JSON line past the SDK's
+// 16 MiB stdio line cap, so the relay is shown to inherit that bound.
+func runMCPStdioHugeFixture() {
+	chunk := bytes.Repeat([]byte("a"), 64<<10)
+	_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","id":1,"result":"`)
+	for i := 0; i < 300; i++ {
+		if _, err := os.Stdout.Write(chunk); err != nil {
+			return
+		}
 	}
 }

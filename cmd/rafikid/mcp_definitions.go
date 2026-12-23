@@ -107,10 +107,13 @@ func (m *mcpDefinitions) Put(ctx context.Context, owner string, d mcpdefs.Defini
 	return m.store.Put(ctx, owner, d)
 }
 
-// definitionInputStrings is every header, env and argv string a definition
-// writes down, checked against the owner's secret values before storage.
+// definitionInputStrings is every URL, header, env and argv string a definition
+// writes down, checked against the owner's secret values before storage. The
+// URL is included because the scrubber matches its percent-encoded forms too,
+// and the refusal names only the secret, never the URL.
 func definitionInputStrings(d mcpdefs.Definition) []string {
 	out := append([]string{}, d.Argv...)
+	out = append(out, d.URL)
 	for k, v := range d.Headers {
 		out = append(out, k, v)
 	}

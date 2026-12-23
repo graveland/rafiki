@@ -601,18 +601,35 @@ func gatewayLimitText(s string) string {
 }
 
 // gatewayAcceptableSchema mirrors pkg/mcpserver's acceptableSchema: the SDK's
-// AddTool panics on a non-object input schema.
+// AddTool panics on a non-object input schema. The check decodes into a map so
+// the "type" key matches exactly as the SDK's own remarshal does; a struct would
+// match {"Type":"object"} case-insensitively and let AddTool panic.
 func gatewayAcceptableSchema(raw json.RawMessage) (json.RawMessage, bool) {
 	if len(raw) == 0 {
 		return nil, false
 	}
-	var shape struct {
-		Type string `json:"type"`
+	var shape map[string]any
+	if err := json.Unmarshal(raw, &shape); err != nil || shape == nil {
+		return nil, false
 	}
-	if err := json.Unmarshal(raw, &shape); err != nil || shape.Type != "object" {
+	if typ, ok := shape["type"].(string); !ok || typ != "object" {
 		return nil, false
 	}
 	return raw, true
+}
+
+// gatewayAddTool registers one tool, recovering a panic so an SDK rejection of
+// an unexpected schema skips that tool instead of killing the process. It
+// reports whether the tool was registered.
+func gatewayAddTool(srv *mcp.Server, tool *mcp.Tool, h mcp.ToolHandler) (added bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("mcp gateway: skipping tool the SDK refused", "tool", tool.Name, "panic", r)
+			added = false
+		}
+	}()
+	srv.AddTool(tool, h)
+	return true
 }
 
 // gatewayToolNameAllowed reports whether the tool's final Claude Code name
@@ -685,7 +702,7 @@ func (f *mcpFace) newGatewayServer(ctrl *Controller, p principal, gs *mcpGateway
 			}
 			toolName := t.Name
 			registered[toolName] = true
-			srv.AddTool(&mcp.Tool{
+			gatewayAddTool(srv, &mcp.Tool{
 				Name:        toolName,
 				Description: scrubText(scrub, t.Description),
 				InputSchema: schema,

@@ -532,6 +532,8 @@ func TestMCPDefinitionsPutValidation(t *testing.T) {
 		{ID: "exec-s", OwnerUserID: f.owner, Labels: map[string]string{"machine": "sb", sandbox.RowLabelSandbox: "1"}},
 	}}
 	f.putSecret(t, "linear-secret", "token", "super-secret-value-123")
+	const urlSecret = "url-secret/with+enc&oded"
+	f.putSecret(t, "url-secret", "token", urlSecret)
 
 	stored, err := f.defs.Put(ctx, f.owner, mcpdefs.Definition{
 		Name: "by-name", Method: mcpdefs.MethodStdio, Argv: []string{"echo"}, ExecutorID: "greyshift",
@@ -583,6 +585,19 @@ func TestMCPDefinitionsPutValidation(t *testing.T) {
 	ck.Error(err, "pasted secret accepted")
 	ck.StrContains(err.Error(), "contains the value of secret", "refusal text")
 	ck.NotStrContains(err.Error(), "super-secret-value-123", "refusal quotes the value")
+
+	// A URL carrying a pasted secret value is refused too, raw or percent-encoded,
+	// and the error never repeats the URL.
+	for _, form := range []string{urlSecret, "url-secret%2Fwith%2Benc%26oded"} {
+		badURL := "https://mcp.example/mcp?token=" + form
+		_, err = f.defs.Put(ctx, f.owner, mcpdefs.Definition{
+			Name: "pasted-url", Method: mcpdefs.MethodHTTP, URL: badURL,
+		})
+		ck.Error(err, "URL carrying a secret was accepted")
+		ck.StrContains(err.Error(), "contains the value of secret", "URL refusal text")
+		ck.NotStrContains(err.Error(), urlSecret, "URL refusal quotes the value")
+		ck.NotStrContains(err.Error(), badURL, "URL refusal quotes the URL")
+	}
 
 	// A referenced secret renders and stores; List reports both definitions and
 	// their cached tool lists (empty here).

@@ -131,8 +131,11 @@ func TestBridgeSkipsAToolWhoseSchemaIsNotAnObject(t *testing.T) {
 	// warn, never panic New — the daemon builds one server per request.
 	noType := &fakeTool{name: "no_type", desc: "missing type", schema: `{"properties":{"k":{"type":"string"}}}`}
 	empty := &fakeTool{name: "empty_type", desc: "zero-value schema", schema: ""}
+	// The SDK matches the "type" key case-sensitively by decoding to a map;
+	// a struct decode would accept this and then panic inside AddTool.
+	wrongCase := &fakeTool{name: "wrong_case", desc: "capitalized type key", schema: `{"Type":"object"}`}
 	good := &fakeTool{name: "good", desc: "an object", schema: objSchema}
-	cs := bridgeSession(t, Options{Tools: []tools.Tool{noType, empty, good}, Version: "test"})
+	cs := bridgeSession(t, Options{Tools: []tools.Tool{noType, empty, wrongCase, good}, Version: "test"})
 
 	res, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
 	c.NoError(err, "ListTools")
@@ -144,11 +147,22 @@ func TestBridgeSkipsAToolWhoseSchemaIsNotAnObject(t *testing.T) {
 
 	// The skipped names must be genuinely absent from the server, not merely
 	// unlisted: calling one is an MCP error response, not a panic.
-	for _, name := range []string{"no_type", "empty_type"} {
+	for _, name := range []string{"no_type", "empty_type", "wrong_case"} {
 		if _, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: name}); err == nil {
 			t.Errorf("call to skipped tool %q returned no error", name)
 		}
 	}
+}
+
+// A panic from the SDK's AddTool is contained per tool: the bad tool is
+// skipped and the server is still returned.
+func TestBridgeContainsAnAddToolPanic(t *testing.T) {
+	c := assert.NewAborting(t)
+	srv := mcp.NewServer(&mcp.Implementation{Name: "panic-test", Version: "0"}, nil)
+	added := addToolSafely(srv, &mcp.Tool{Name: "bad", InputSchema: json.RawMessage(`{"type":"string"}`)}, nil)
+	c.False(added, "a panicking AddTool must report false")
+	added = addToolSafely(srv, &mcp.Tool{Name: "good", InputSchema: json.RawMessage(`{"type":"object"}`)}, nil)
+	c.True(added, "a valid AddTool must report true")
 }
 
 func TestBridgeDescriptionOverrideWins(t *testing.T) {

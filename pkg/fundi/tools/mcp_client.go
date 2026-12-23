@@ -125,6 +125,9 @@ func NormalizeMCPName(s string) string {
 
 // NewMCPHTTPTransport attaches headers to exactly endpoint, through client. A nil client
 // is an error, never http.DefaultClient: the caller's client enforces where it may connect.
+// The response body is bounded per JSON message/SSE event by NewMCPResponseLimitTransport,
+// and the SDK's own SSE event limit is set to the same 16 MiB so an oversized event
+// fails the session with an error naming the limit.
 func NewMCPHTTPTransport(endpoint string, headers map[string]string, h auth.OAuthHandler, client *http.Client) (mcp.Transport, error) {
 	if client == nil {
 		return nil, fmt.Errorf("mcp: http transport requires a client")
@@ -133,18 +136,21 @@ func NewMCPHTTPTransport(endpoint string, headers map[string]string, h auth.OAut
 	if err != nil {
 		return nil, fmt.Errorf("mcp: invalid endpoint %q: %w", endpoint, err)
 	}
-	tr := &mcp.StreamableClientTransport{Endpoint: endpoint, OAuthHandler: h, HTTPClient: client}
-	if h == nil && len(headers) == 0 {
-		return tr, nil
-	}
-	base := client.Transport
+	wrapped := *client
+	base := wrapped.Transport
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	wrapped := *client
-	wrapped.Transport = headerRoundTripper{endpoint: u, headers: headers, base: base}
-	tr.HTTPClient = &wrapped
-	return tr, nil
+	if h != nil || len(headers) > 0 {
+		base = headerRoundTripper{endpoint: u, headers: headers, base: base}
+	}
+	wrapped.Transport = NewMCPResponseLimitTransport(base)
+	return &mcp.StreamableClientTransport{
+		Endpoint:     endpoint,
+		OAuthHandler: h,
+		HTTPClient:   &wrapped,
+		MaxEventSize: MaxMCPMessageBytes,
+	}, nil
 }
 
 // unavailableError reports that a server could not be reached. The adapter
@@ -312,7 +318,7 @@ func (c *MCPClient) relistTools(ctx context.Context, sess *mcp.ClientSession, lo
 	if dead {
 		c.noteDead(sess)
 	}
-	cause := &unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)}
+	cause := c.scrubError(&unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)})
 	tools, live, gerr := c.loadedOrFailure(ctx, loadCh, cause)
 	if gerr == nil || dead {
 		return tools, live, gerr
@@ -420,7 +426,7 @@ func (c *MCPClient) startLoad(ctx context.Context) (<-chan mcpLoadResult, func()
 		defer cancel()
 		tools, ok := srv.Load(lctx)
 		if ok {
-			tools = canonicalizeLoadedTools(tools)
+			tools = canonicalizeLoadedTools(tools, c.scrub, srv.Name)
 		}
 		ch <- mcpLoadResult{tools: tools, ok: ok}
 	}()
@@ -457,14 +463,22 @@ func (c *MCPClient) loadedOrFailure(ctx context.Context, loadCh <-chan mcpLoadRe
 	return nil, false, cause
 }
 
-// canonicalizeLoadedTools rewrites every loaded InputSchema through
-// unmarshal-then-marshal, the shape json.Marshal gives a map. A saved list read
-// back from jsonb carries a different key order and spacing, so without this
-// an offline list and a live list would produce different Definitions bytes.
-func canonicalizeLoadedTools(tools []MCPTool) []MCPTool {
-	out := cloneMCPTools(tools)
-	for i := range out {
-		out[i].InputSchema = canonicalSchemaJSON(out[i].InputSchema)
+// canonicalizeLoadedTools scrubs every loaded tool and rewrites every
+// InputSchema through unmarshal-then-marshal, the shape json.Marshal gives a
+// map. A saved list read back from jsonb carries a different key order and
+// spacing, so without this an offline list and a live list would produce
+// different Definitions bytes. A saved list is derived data and may predate
+// scrubbing, so it is scrubbed on load too; a tool whose name carries a secret
+// or whose scrubbed schema is unusable is dropped.
+func canonicalizeLoadedTools(list []MCPTool, scrub func(string) string, serverName string) []MCPTool {
+	out := make([]MCPTool, 0, len(list))
+	for _, t := range list {
+		kept, ok := scrubMCPTool(t, scrub)
+		if !ok {
+			warnMCPToolSkipped(serverName)
+			continue
+		}
+		out = append(out, kept)
 	}
 	return out
 }
@@ -691,10 +705,12 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 func (c *MCPClient) fetchTools(ctx context.Context, sess *mcp.ClientSession) ([]MCPTool, error) {
 	out := make([]MCPTool, 0)
 	cursor := ""
-	for {
+	serverName := c.serverName()
+	totalBytes := 2 // the enclosing "[" and "]"
+	for page := 1; ; page++ {
 		res, err := sess.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
-			return nil, err
+			return nil, c.scrubError(err)
 		}
 		if res == nil {
 			return out, nil
@@ -706,14 +722,34 @@ func (c *MCPClient) fetchTools(ctx context.Context, sess *mcp.ClientSession) ([]
 			if t == nil {
 				continue
 			}
-			out = append(out, MCPTool{
+			candidate := MCPTool{
 				Name:        t.Name,
-				Description: scrubDescription(c.scrub, t.Description),
+				Description: t.Description,
 				InputSchema: rawSchemaJSON(t.InputSchema),
-			})
+			}
+			kept, ok := scrubMCPTool(candidate, c.scrub)
+			if !ok {
+				warnMCPToolSkipped(serverName)
+				continue
+			}
+			b, err := json.Marshal(kept)
+			if err == nil {
+				add := len(b)
+				if len(out) > 0 {
+					add++ // separator comma
+				}
+				if totalBytes+add > maxMCPToolListBytes {
+					return nil, fmt.Errorf("mcp: server %q tool list exceeds 1 MiB (%d bytes)", serverName, totalBytes+add)
+				}
+				totalBytes += add
+			}
+			out = append(out, kept)
 		}
 		if len(out) >= mcpToolListLimit || res.NextCursor == "" {
 			break
+		}
+		if page >= maxMCPToolListPages {
+			return nil, fmt.Errorf("mcp: server %q tool list exceeded %d pages", serverName, maxMCPToolListPages)
 		}
 		cursor = res.NextCursor
 	}

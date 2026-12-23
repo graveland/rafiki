@@ -70,10 +70,11 @@ func mcpViaExecutorTransport(name string, ve tools.MCPViaExecutor, headers map[s
 		// travels from the daemon.
 		return &mcp.StreamableClientTransport{
 			Endpoint: "http://" + ve.Proxy,
-			HTTPClient: &http.Client{Transport: &mcpHeaderRoundTripper{
+			HTTPClient: &http.Client{Transport: tools.NewMCPResponseLimitTransport(&mcpHeaderRoundTripper{
 				headers: headers,
 				next:    execpool.NewProxyTransport(pool, executorID, ve.Proxy),
-			}},
+			})},
+			MaxEventSize: tools.MaxMCPMessageBytes,
 		}, nil
 	case ve.Command != "":
 		return execpool.NewMCPStdioTransport(pool, executorID, ve.Command), nil

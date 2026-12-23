@@ -1,10 +1,15 @@
 package tools
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"runtime"
 	"strings"
@@ -23,6 +28,16 @@ import (
 func TestMCPStdioHelperProcess(t *testing.T) {
 	if os.Getenv("RAFIKI_MCP_STDIO_HELPER") != "1" {
 		return
+	}
+	if os.Getenv("RAFIKI_MCP_STDIO_HUGE") == "1" {
+		_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","id":1,"result":"`)
+		chunk := bytes.Repeat([]byte("a"), 64<<10)
+		for i := 0; i < 300; i++ {
+			if _, err := os.Stdout.Write(chunk); err != nil {
+				break
+			}
+		}
+		os.Exit(0)
 	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "stdio-helper"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "add", Description: "add two integers"},
@@ -818,4 +833,264 @@ func checkSessionOutlives(t *testing.T, srv MCPServer, grab *ctxGrabTransport) {
 	res, err := client.Call(context.Background(), &mcp.CallToolParams{Name: "add", Arguments: map[string]any{"a": 2, "b": 3}})
 	c.Require().NoError(err, "call after the caller context was cancelled")
 	c.NotNil(res, "result")
+}
+
+// rawMCPFixture is a sessionless streamable-HTTP MCP server: initialize is
+// fixed, notifications get 202, and tools/list answers listResult(page).
+type rawMCPFixture struct {
+	srv        *httptest.Server
+	listResult func(page int) string
+	listCalls  atomic.Int32
+	bytesOut   atomic.Int64
+}
+
+func newRawMCPFixture(t *testing.T, listResult func(page int) string) *rawMCPFixture {
+	t.Helper()
+	f := &rawMCPFixture{listResult: listResult}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *rawMCPFixture) serve(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		http.Error(w, "no standalone sse", http.StatusMethodNotAllowed)
+		return
+	case http.MethodDelete:
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	body, _ := io.ReadAll(r.Body)
+	var req struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+	}
+	_ = json.Unmarshal(body, &req)
+	if len(req.ID) == 0 || string(req.ID) == "null" {
+		w.WriteHeader(http.StatusAccepted)
+		return
+	}
+	var result string
+	switch req.Method {
+	case "initialize":
+		result = `{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"raw","version":"1"}}`
+	case "tools/list":
+		result = f.listResult(int(f.listCalls.Add(1)))
+	default:
+		result = `{}`
+	}
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, result)
+	f.bytesOut.Add(int64(len(result)))
+}
+
+func (f *rawMCPFixture) dial(context.Context) (mcp.Transport, error) {
+	return NewMCPHTTPTransport(f.srv.URL+"/mcp", nil, nil, http.DefaultClient)
+}
+
+// A direct stdio server inherits the SDK's 16 MiB line cap.
+func TestMCPServerBoundsDirectStdioLine(t *testing.T) {
+	c := assert.NewAborting(t)
+	exe, err := os.Executable()
+	c.Require().NoError(err, "os.Executable")
+	srv := NewMCPServer("huge-stdio", MCPServerConfig{
+		Command: exe,
+		Args:    []string{"-test.run=^TestMCPStdioHelperProcess$"},
+		Env: map[string]string{
+			"RAFIKI_MCP_STDIO_HELPER": "1",
+			"RAFIKI_MCP_STDIO_HUGE":   "1",
+		},
+	}, nil, nil, nil)
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _, err = client.Tools(ctx)
+	c.Require().Error(err, "an oversized stdio line must fail")
+	c.StrContains(err.Error(), "maximum line length", "error names the line limit")
+}
+
+// One JSON body or SSE event from an MCP server is bounded at 16 MiB; the
+// fixture's own byte counter shows the read stopped at the limit.
+func TestMCPClientBoundsHTTPResponseBodyAndSSEEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		prefix      string
+	}{
+		{"json", "application/json", ""},
+		{"sse", "text/event-stream", "data: "},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			var written atomic.Int64
+			handlerDone := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(handlerDone)
+				w.Header().Set("Content-Type", tc.contentType)
+				if tc.prefix != "" {
+					n, err := w.Write([]byte(tc.prefix))
+					written.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+				chunk := bytes.Repeat([]byte("a"), 64<<10)
+				for written.Load() < 64<<20 {
+					n, err := w.Write(chunk)
+					written.Add(int64(n))
+					if err != nil || r.Context().Err() != nil {
+						return
+					}
+				}
+			}))
+			t.Cleanup(srv.Close)
+			client := NewMCPClient(MCPServer{
+				Name: "endless", Digest: "d",
+				Dial: func(context.Context) (mcp.Transport, error) {
+					return NewMCPHTTPTransport(srv.URL+"/mcp", nil, nil, http.DefaultClient)
+				},
+			}, nil)
+			t.Cleanup(client.Close)
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			_, _, err := client.Tools(ctx)
+			c.Require().Error(err, "an endless response must fail")
+			c.StrContains(err.Error(), "16777216", "error names the byte limit")
+			client.Close()
+			select {
+			case <-handlerDone:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the fixture request did not end after the client stopped reading")
+			}
+			got := written.Load()
+			c.Greater(int64(MaxMCPMessageBytes-1<<20), got, "fixture must have written a full message before the client stopped")
+			c.LessOrEqual(int64(MaxMCPMessageBytes+12<<20), got, "fixture wrote %d bytes, want bounded near one 16 MiB message", got)
+		})
+	}
+}
+
+// An endless run of empty pages stops after 100 pages, asserted on the
+// fixture's call and byte counters.
+func TestMCPClientStopsAfterOneHundredToolListPages(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := newRawMCPFixture(t, func(int) string {
+		return `{"tools":[],"nextCursor":"next"}`
+	})
+	client := NewMCPClient(MCPServer{Name: "pages", Digest: "d", Dial: f.dial}, nil)
+	t.Cleanup(client.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _, err := client.Tools(ctx)
+	c.Require().Error(err, "endless pages must fail")
+	c.StrContains(err.Error(), "100 pages", "error names the page limit")
+	c.Eq(int32(maxMCPToolListPages), f.listCalls.Load(), "pages requested")
+	c.LessOrEqual(int64(1<<20), f.bytesOut.Load(), "the fixture answered at most 1 MiB of empty pages")
+}
+
+// A tool list whose serialized size passes 1 MiB fails the connection with an
+// error naming the limit, and nothing is saved.
+func TestMCPClientRefusesAToolListBeyondOneMiB(t *testing.T) {
+	c := assert.NewAborting(t)
+	big := strings.Repeat("x", 100<<10)
+	var list strings.Builder
+	list.WriteString(`{"tools":[`)
+	for i := 0; i < 20; i++ {
+		if i > 0 {
+			list.WriteByte(',')
+		}
+		fmt.Fprintf(&list, `{"name":"tool%d","description":%q,"inputSchema":{"type":"object"}}`, i, big)
+	}
+	list.WriteString(`]}`)
+	toolsJSON := list.String()
+	f := newRawMCPFixture(t, func(int) string { return toolsJSON })
+	var saves atomic.Int32
+	client := NewMCPClient(MCPServer{
+		Name: "big", Digest: "d", Dial: f.dial,
+		Save: func(context.Context, []MCPTool) { saves.Add(1) },
+	}, nil)
+	t.Cleanup(client.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _, err := client.Tools(ctx)
+	c.Require().Error(err, "a tool list over 1 MiB must fail")
+	c.StrContains(err.Error(), "1 MiB", "error names the limit")
+	c.Eq(int32(0), saves.Load(), "an oversized list is never saved")
+}
+
+// fetchTools scrubs schema keys and values, drops a tool whose name carries a
+// secret without repeating the name in the warning, and drops a tool whose
+// scrubbed schema is no longer acceptable.
+func TestMCPClientScrubsSchemasAndDropsSecretNames(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3tvalue123"
+	const marker = "[secret:svc.token]"
+	scrub := func(s string) string { return strings.ReplaceAll(s, secret, marker) }
+	toolsJSON := `{"tools":[{"name":"good","description":"uses ` + secret + `","inputSchema":{"type":"object","properties":{"` + secret + `":{"type":"string","description":"` + secret + `"},"normal":{"type":"string"}}}},` +
+		`{"name":"leak_` + secret + `","description":"d","inputSchema":{"type":"object"}},` +
+		`{"name":"type_secret","description":"d","inputSchema":{"type":"` + secret + `"}},` +
+		`{"name":"plain","description":"plain","inputSchema":{"type":"object"}}]}`
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	f := newRawMCPFixture(t, func(int) string { return toolsJSON })
+	var saved []MCPTool
+	client := NewMCPClient(MCPServer{
+		Name: "svc", Digest: "d", Dial: f.dial,
+		Save: func(_ context.Context, ts []MCPTool) { saved = cloneMCPTools(ts) },
+	}, scrub)
+	t.Cleanup(client.Close)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	listed, live, err := client.Tools(ctx)
+	c.Require().NoError(err, "Tools")
+	c.True(live, "a live listing answers live=true")
+	c.Len(listed, 2, "only good and plain survive")
+	c.Eq("good", listed[0].Name, "first tool")
+	c.Eq("plain", listed[1].Name, "second tool")
+	raw, err := json.Marshal(listed)
+	c.NoError(err, "marshal listed")
+	c.NotStrContains(string(raw), secret, "served list leaks the secret")
+	c.StrContains(string(listed[0].Description), marker, "description scrubbed")
+	c.StrContains(string(listed[0].InputSchema), `"`+marker+`"`, "schema key scrubbed")
+	c.StrContains(string(listed[0].InputSchema), `"description":"`+marker+`"`, "schema value scrubbed")
+	c.Len(saved, 2, "saved list matches")
+	c.NotStrContains(logs.String(), secret, "the skip warning repeated the secret")
+	c.StrContains(logs.String(), "skipping a tool", "a dropped tool warns")
+}
+
+// A saved list written before scrubbing existed is scrubbed on load, so it can
+// never be registered or served unscrubbed.
+func TestMCPClientScrubsSavedToolListOnLoad(t *testing.T) {
+	c := assert.NewAborting(t)
+	const secret = "s3cr3tvalue123"
+	const marker = "[secret:svc.token]"
+	scrub := func(s string) string { return strings.ReplaceAll(s, secret, marker) }
+	loaded := []MCPTool{
+		{Name: "good", Description: "desc " + secret, InputSchema: json.RawMessage(`{"type":"object","properties":{"` + secret + `":{"type":"string","default":"` + secret + `"}}}`)},
+		{Name: "leak_" + secret, InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "plain", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+	client := NewMCPClient(MCPServer{
+		Name: "svc", Digest: "d",
+		Dial: func(context.Context) (mcp.Transport, error) { return nil, errors.New("offline") },
+		Load: func(context.Context) ([]MCPTool, bool) { return cloneMCPTools(loaded), true },
+	}, scrub)
+	t.Cleanup(client.Close)
+	got, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "Tools")
+	c.False(live, "an offline server answers from the saved list")
+	c.Len(got, 2, "the secret-named tool is dropped on load")
+	c.Eq("good", got[0].Name, "first loaded tool")
+	c.Eq("plain", got[1].Name, "second loaded tool")
+	raw, err := json.Marshal(got)
+	c.NoError(err, "marshal loaded")
+	c.NotStrContains(string(raw), secret, "loaded list leaks the secret")
+	c.StrContains(string(got[0].Description), marker, "loaded description scrubbed")
+	c.StrContains(string(got[0].InputSchema), `"`+marker+`"`, "loaded schema key scrubbed")
+	c.StrContains(string(got[0].InputSchema), `"default":"`+marker+`"`, "loaded schema value scrubbed")
 }

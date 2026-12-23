@@ -1289,7 +1289,33 @@ func TestMCPDefinitionsSurviveRestart(t *testing.T) {
 	after := defsRequestTools(t, reqs[2])
 	c.True(defsToolsInclude(t, after, allowedTool), "resumed request tools missing %s", allowedTool)
 	c.False(defsToolsInclude(t, after, otherTool), "resumed request tools included the excluded server %s", otherTool)
-	c.True(bytes.Equal(first, after), "the resumed agent's tools array changed")
+	// The MCP tools must be byte-identical across the restart; other tools
+	// (lsp_* from an online executor) may legitimately differ while the
+	// executor is offline.
+	c.True(bytes.Equal(defsMCPTools(t, first), defsMCPTools(t, after)), "the resumed agent's MCP tool definitions changed")
+}
+
+// defsMCPTools returns the tools array narrowed to the mcp__ entries, encoded
+// byte-for-byte as the recorded request carried them.
+func defsMCPTools(t *testing.T, toolsRaw json.RawMessage) []byte {
+	t.Helper()
+	var entries []json.RawMessage
+	assert.NewAborting(t).NoError(json.Unmarshal(toolsRaw, &entries), "decode recorded tools")
+	out := []byte{'['}
+	for _, entry := range entries {
+		var named struct {
+			Name string `json:"name"`
+		}
+		assert.NewAborting(t).NoError(json.Unmarshal(entry, &named), "decode recorded tool")
+		if !strings.HasPrefix(named.Name, "mcp__") {
+			continue
+		}
+		if len(out) > 1 {
+			out = append(out, ',')
+		}
+		out = append(out, entry...)
+	}
+	return append(out, ']')
 }
 
 // fileExists reports whether path exists.
