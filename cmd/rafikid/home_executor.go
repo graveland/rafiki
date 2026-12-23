@@ -431,6 +431,45 @@ func (c *Controller) noteHomeExecutor(childID, execID string) {
 	c.wsLabels[childID] = wl
 }
 
+// homeServedTools returns the tool set homeID serves, or nil when unknown.
+//
+// A connected home answers for itself and its answer is remembered for the
+// child's row. An offline home is answered from the stored set, because nil
+// means "do not filter": the child would be offered workspace tools its home
+// does not serve, and the changed tools[] would discard its prompt cache. A set
+// stored for another executor says nothing about this one.
+func (c *Controller) homeServedTools(be *boundExecutor, homeID string) []string {
+	if homeID == "" {
+		return nil
+	}
+	live := c.executorToolsFor(homeID)
+	be.mu.Lock()
+	defer be.mu.Unlock()
+	if live != nil {
+		be.homeTools = (&childstore.HomeExecutorTools{Executor: homeID, Tools: live}).Copy()
+		return live
+	}
+	if be.homeTools != nil && be.homeTools.Executor == homeID {
+		return be.homeTools.Tools
+	}
+	return nil
+}
+
+// launchedHomeTools is the served set to persist with childID's row, or stored
+// when this launch made no binding.
+func (c *Controller) launchedHomeTools(childID string, stored *childstore.HomeExecutorTools) *childstore.HomeExecutorTools {
+	be := c.boundExecutorFor(childID)
+	if be == nil {
+		return stored
+	}
+	be.mu.Lock()
+	defer be.mu.Unlock()
+	if be.homeTools == nil {
+		return stored
+	}
+	return be.homeTools.Copy()
+}
+
 // homeInfo reads project context from the verified source, which may differ
 // from the home that owns workspace labels and tool capabilities.
 func (c *Controller) homeInfo(ctx context.Context, req protocol.SpawnRequest, owner executorOwner, be *boundExecutor, homeID string, homeBound bool, bindErr error, reach []executors.Executor) spawnHomeInfo {
@@ -442,9 +481,14 @@ func (c *Controller) homeInfo(ctx context.Context, req protocol.SpawnRequest, ow
 			w += fmt.Sprintf(" (bind error: %v)", bindErr)
 		}
 		info.Warnings = append(info.Warnings, w)
-	case homeID != "":
-		info.ExecutorTools = c.executorToolsFor(homeID)
 	}
+	// The resolver names no home when the persisted one is offline; the request
+	// still carries it.
+	toolsHome := homeID
+	if toolsHome == "" {
+		toolsHome = req.HomeExecutor
+	}
+	info.ExecutorTools = c.homeServedTools(be, toolsHome)
 	if be.projectSource() == "" && homeBound {
 		be.preferProjectSource(homeID, "")
 	}

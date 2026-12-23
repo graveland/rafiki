@@ -1289,33 +1289,23 @@ func TestMCPDefinitionsSurviveRestart(t *testing.T) {
 	after := defsRequestTools(t, reqs[2])
 	c.True(defsToolsInclude(t, after, allowedTool), "resumed request tools missing %s", allowedTool)
 	c.False(defsToolsInclude(t, after, otherTool), "resumed request tools included the excluded server %s", otherTool)
-	// The MCP tools must be byte-identical across the restart; other tools
-	// (lsp_* from an online executor) may legitimately differ while the
-	// executor is offline.
-	c.True(bytes.Equal(defsMCPTools(t, first), defsMCPTools(t, after)), "the resumed agent's MCP tool definitions changed")
+	// The whole array is a prompt-cache prefix. The home executor was offline
+	// at the resume, so its workspace tools come from the set stored on the row.
+	c.True(bytes.Equal(first, after), "the resumed agent's tool definitions changed:\nbefore %s\nafter  %s", defsToolNames(t, first), defsToolNames(t, after))
 }
 
-// defsMCPTools returns the tools array narrowed to the mcp__ entries, encoded
-// byte-for-byte as the recorded request carried them.
-func defsMCPTools(t *testing.T, toolsRaw json.RawMessage) []byte {
+// defsToolNames lists the names in a recorded tools array, in order.
+func defsToolNames(t *testing.T, toolsRaw json.RawMessage) []string {
 	t.Helper()
-	var entries []json.RawMessage
-	assert.NewAborting(t).NoError(json.Unmarshal(toolsRaw, &entries), "decode recorded tools")
-	out := []byte{'['}
-	for _, entry := range entries {
-		var named struct {
-			Name string `json:"name"`
-		}
-		assert.NewAborting(t).NoError(json.Unmarshal(entry, &named), "decode recorded tool")
-		if !strings.HasPrefix(named.Name, "mcp__") {
-			continue
-		}
-		if len(out) > 1 {
-			out = append(out, ',')
-		}
-		out = append(out, entry...)
+	var entries []struct {
+		Name string `json:"name"`
 	}
-	return append(out, ']')
+	assert.NewAborting(t).NoError(json.Unmarshal(toolsRaw, &entries), "decode recorded tools")
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name)
+	}
+	return names
 }
 
 // fileExists reports whether path exists.

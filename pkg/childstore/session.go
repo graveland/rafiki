@@ -20,6 +20,23 @@ type WorkspaceProjectContext struct {
 	Text     string `json:"text"`
 }
 
+// HomeExecutorTools is the tool set a child's home executor served when the
+// child was last launched with that executor connected. Tools is non-nil: an
+// executor that serves nothing is an empty list, and an unknown set is a nil
+// *HomeExecutorTools.
+type HomeExecutorTools struct {
+	Executor string   `json:"executor"`
+	Tools    []string `json:"tools"`
+}
+
+// Copy returns a deep copy; nil stays nil.
+func (h *HomeExecutorTools) Copy() *HomeExecutorTools {
+	if h == nil {
+		return nil
+	}
+	return &HomeExecutorTools{Executor: h.Executor, Tools: append([]string{}, h.Tools...)}
+}
+
 type Session struct {
 	// mu guards every exported field below. All field reads should go through
 	// Snapshot() (which takes the lock). Writes within the store package must
@@ -112,6 +129,9 @@ type Session struct {
 	// with the full .mcp.json connected.
 	MCPServers []string
 	NoMCP      bool
+	// HomeTools lets a relaunch with the home executor offline offer the model
+	// the same tools as before. nil means the served set was never known.
+	HomeTools *HomeExecutorTools
 	// MCPChain is the server sets of every ancestor and of this child, as
 	// patterns per set. nil is a row from before the chain existed; an inner
 	// empty list means none and stays distinct from nil. Written once at spawn
@@ -293,6 +313,8 @@ type Snapshot struct {
 	MCPConfig    string
 	MCPServers   []string
 	NoMCP        bool
+	// HomeTools mirrors Session.HomeTools; see its doc comment.
+	HomeTools *HomeExecutorTools
 	// MCPChain mirrors Session.MCPChain; see its doc comment.
 	MCPChain           [][]string
 	PromptTemplates    []string
@@ -413,6 +435,7 @@ func (s *Session) Snapshot() Snapshot {
 		MCPConfig:         s.MCPConfig,
 		MCPServers:        copyStrings(s.MCPServers),
 		NoMCP:             s.NoMCP,
+		HomeTools:         s.HomeTools.Copy(),
 		MCPChain:          copyChain(s.MCPChain),
 		PromptTemplates:   copyStrings(s.PromptTemplates),
 		NoPromptTemplates: s.NoPromptTemplates,

@@ -142,6 +142,8 @@ type ChildConfig struct {
 	SkillsDirs   []string `json:"skillsDirs,omitempty"`
 	MCPConfig    string   `json:"mcpConfig,omitempty"`
 	MCPServers   []string `json:"mcpServers,omitempty"`
+	// HomeTools is the home executor's served tool set; see Session.HomeTools.
+	HomeTools *HomeExecutorTools `json:"homeTools,omitzero"`
 	// MCPChain is the ancestor-plus-own server pattern chain. nil is a row from
 	// before the chain existed and is omitted from the document (omitzero), so
 	// an old row's config bytes do not change; an empty outer or inner list is
@@ -313,6 +315,7 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 			SkillsDirs:         snap.SkillsDirs,
 			MCPConfig:          snap.MCPConfig,
 			MCPServers:         snap.MCPServers,
+			HomeTools:          snap.HomeTools.Copy(),
 			MCPChain:           copyChain(snap.MCPChain),
 			NoMCP:              snap.NoMCP,
 			PromptTemplates:    snap.PromptTemplates,
@@ -395,6 +398,7 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		SkillsDirs:         rec.Config.SkillsDirs,
 		MCPConfig:          rec.Config.MCPConfig,
 		MCPServers:         rec.Config.MCPServers,
+		HomeTools:          rec.Config.HomeTools.Copy(),
 		MCPChain:           copyChain(rec.Config.MCPChain),
 		NoMCP:              rec.Config.NoMCP,
 		PromptTemplates:    rec.Config.PromptTemplates,

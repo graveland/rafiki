@@ -11,6 +11,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -712,4 +713,63 @@ func TestHomeInfoCandidateReadsTheLegacyRow(t *testing.T) {
 
 func (f *probeBinder) ProbeOn(ctx context.Context, id string) (string, string, tools.ExecutorClient, error) {
 	return f.ProvisionOn(ctx, id, true)
+}
+
+// TestHomeServedToolsOfflineHome pins what a relaunch offers while the child's
+// home is offline: the set stored for that home, never one stored for another
+// executor, and no filter when nothing was stored.
+func TestHomeServedToolsOfflineHome(t *testing.T) {
+	served := func(executor string, names ...string) *childstore.HomeExecutorTools {
+		return &childstore.HomeExecutorTools{Executor: executor, Tools: append([]string{}, names...)}
+	}
+	for name, tc := range map[string]struct {
+		stored *childstore.HomeExecutorTools
+		want   []string
+	}{
+		"stored for the home":        {served("a", "bash", "read"), []string{"bash", "read"}},
+		"home served nothing":        {served("a"), []string{}},
+		"stored for another machine": {served("b", "bash"), nil},
+		"nothing stored":             {nil, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c, fb, be, _ := homeFixture(t, "a", "b")
+			fb.reachableTo("b")
+			reach, err := fb.Reachable("c1")
+			ck.NoError(err, "Reachable")
+			c.st.Insert(&childstore.Session{ChildID: "c1", Status: protocol.StatusExited, Labels: map[string]string{homeExecutorLabel: "a"}})
+			c.execPool = &fakePool{live: []execpool.LiveExecutor{{
+				Executor: executors.Executor{ID: "b", Enabled: true},
+				Describe: &executorpb.DescribeResponse{Tools: []string{"write"}},
+			}}}
+			be.homeTools = tc.stored
+
+			req := protocol.SpawnRequest{HomeExecutor: "a"}
+			home, _, err := c.resolveHomeExecutor(t.Context(), req, be, reach)
+			ck.NoError(err, "resolveHomeExecutor")
+			info := c.homeInfo(t.Context(), req, executorOwner{}, be, home, false, nil, reach)
+			ck.EqDeep(tc.want, info.ExecutorTools, "executor tools")
+
+			c.noteBoundExecutor("c1", be)
+			ck.EqDeep(tc.stored, c.launchedHomeTools("c1", tc.stored), "an offline home must not change the stored set")
+		})
+	}
+}
+
+// TestHomeServedToolsLiveHomeReplacesTheStoredSet pins that a connected home
+// answers for itself and that its answer is what the row keeps.
+func TestHomeServedToolsLiveHomeReplacesTheStoredSet(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, be, _ := homeFixture(t, "a")
+	c.execPool = &fakePool{live: []execpool.LiveExecutor{{
+		Executor: executors.Executor{ID: "a", Enabled: true},
+		Describe: &executorpb.DescribeResponse{Tools: []string{"bash", "read"}},
+	}}}
+	stale := &childstore.HomeExecutorTools{Executor: "a", Tools: []string{"bash"}}
+	be.homeTools = stale
+	ck.EqDeep([]string{"bash", "read"}, c.homeServedTools(be, "a"), "served tools")
+
+	c.noteBoundExecutor("c1", be)
+	ck.EqDeep(&childstore.HomeExecutorTools{Executor: "a", Tools: []string{"bash", "read"}}, c.launchedHomeTools("c1", stale), "stored set")
+	ck.EqDeep(stale, c.launchedHomeTools("c_other", stale), "a launch with no binding keeps the stored set")
 }

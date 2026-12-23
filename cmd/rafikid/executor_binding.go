@@ -168,6 +168,10 @@ type boundExecutor struct {
 	workdirs map[string]bool     // executor id → fallback not yet observed to end
 	home     string              // executor id of the binding that owns the labels; "" none
 
+	// homeTools is the home's served tool set as of this launch, or the stored
+	// one from an earlier launch while the home is offline.
+	homeTools *childstore.HomeExecutorTools
+
 	// homeSeeded records that b.home has been read from the child's label
 	// once. Without it a Forget of the home binding would be undone by the
 	// label read on the very next call.

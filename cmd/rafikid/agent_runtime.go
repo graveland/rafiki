@@ -1177,6 +1177,9 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 		}
 		be := newBoundExecutor(childID, binder)
 		snap, rowExists := c.st.Get(childID)
+		if rowExists {
+			be.homeTools = snap.HomeTools
+		}
 		if rowExists && snap.WorkspaceProject != nil {
 			be.projectExecutor = snap.WorkspaceProject.Executor
 			be.projectText = snap.WorkspaceProject.Text
