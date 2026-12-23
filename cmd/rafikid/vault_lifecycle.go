@@ -1217,6 +1217,23 @@ func (c *Controller) endVaultUse(childID string) error {
 	return nil
 }
 
+// endVaultForAbortedSpawn ends a Vault token and its leases that a spawn may
+// have stored for a child that was then never created, through the existing
+// end-of-use path. The child has no row and no live entry, so the closed-child
+// memo is what lets endVaultUse treat it as this daemon's own.
+func (c *Controller) endVaultForAbortedSpawn(childID string) {
+	if c.secrets.vault == nil || childID == "" {
+		return
+	}
+	c.rememberVaultClosedChild(childID)
+	if err := c.endVaultUse(childID); err != nil {
+		c.keepVaultEndPending(childID, err)
+		c.endVaultAsync(childID)
+		return
+	}
+	c.clearVaultEndPending(childID)
+}
+
 // keepVaultEndPending records that a child's end of use is still owed, so the
 // next sweep retries it. err is the transient failure, if any; the first one is
 // logged at WARN and the retries stay quiet, so a broken store costs one line

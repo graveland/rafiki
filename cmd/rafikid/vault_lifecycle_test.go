@@ -338,6 +338,28 @@ func (f *vaultLifecycleFixture) putLease(t *testing.T, childID, leaseID string, 
 	return id
 }
 
+// TestAbortedSpawnEndsTheVaultTokenAndLeases pins that a spawn which stored a
+// Vault token during its MCP definition resolution but never created its child
+// leaves no live token or lease behind.
+func TestAbortedSpawnEndsTheVaultTokenAndLeases(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	childID := "c_aborted_spawn_" + uuid.NewString()
+	f.putToken(t, childID, time.Now().Add(time.Hour))
+	f.putLease(t, childID, "lease-aborted-"+uuid.NewString(), time.Now().Add(time.Hour))
+
+	f.c.abortSpawn(childID, nil)
+
+	ck.True(f.revoked(t, childID), "the aborted spawn's Vault token must be tombstoned")
+	_, _, revokes := f.fv.counts()
+	ck.True(revokes > 0, "the aborted spawn's Vault token must be revoked at Vault")
+	rows, err := f.rt.store.LiveLeases(t.Context())
+	ck.NoError(err, "LiveLeases")
+	for _, row := range rows {
+		ck.NotEq(childID, row.ChildID, "the aborted spawn's lease must be ended")
+	}
+}
+
 // tokenExpiry reads the stored expiry, and whether the row is revoked.
 func (f *vaultLifecycleFixture) tokenExpiry(t *testing.T, childID string) (time.Time, bool) {
 	t.Helper()

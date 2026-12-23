@@ -130,55 +130,91 @@ func TestIntegration_MCPViaExecutor_ChildCallsAHostedTool(t *testing.T) {
 	es.waitEvent(t, userTextContains(childID, "echo: hello"), 30*time.Second)
 }
 
-// A via_executor entry whose selector matches no live executor REFUSES the
-// spawn, by name, instead of quietly leaving the child toolless.
-func TestIntegration_MCPViaExecutor_SpawnRefusedWhenNoExecutorMatches(t *testing.T) {
+// A via_executor entry whose selector matches no live executor does NOT refuse
+// the spawn: it starts with a warning, and once an executor matching the
+// selector connects, a /clear rebuild registers the tool and a call succeeds.
+func TestIntegration_MCPViaExecutor_SpawnSucceedsAndConnectsAfterExecutorAppears(t *testing.T) {
 	c := assert.NewAborting(t)
 	g := bootGrantDaemon(t, requireExecutorDB(t))
 
+	fixture := buildMCPFixture(t)
 	g.enrollExecutorExtra(t, map[string]string{"env": "home"},
-		"--mcp-command", "fixture="+buildMCPFixture(t))
+		"--mcp-command", "fixture="+fixture)
 	g.waitForLiveExecutors(t, 1)
 
-	mcpPath := writeViaExecutorMCPConfig(t, "env=nowhere", "fixture")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	suffix := uniqueSuffix()
+	mcpPath := writeViaExecutorMCPConfig(t, "late="+suffix, "fixture")
+	script := fakeTurnsMCPCall(t, "mcp__fixture__echo", map[string]any{"message": "hello"})
+	client := g.control(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	_, err := g.control(t).Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
+	started := time.Now()
+	resp, err := client.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
 		Cwd:              t.TempDir(),
 		Kind:             protocol.KindFundi,
 		Model:            "anthropic/claude-x",
 		ExecutorSelector: "env=home",
 		McpConfig:        mcpPath,
+		ExtraArgs:        []string{"--fake-turns", script},
 	}))
-	c.Require().Error(err, "spawn succeeded with an unresolvable via_executor server")
-	c.StrContains(err.Error(), "mcp server", "error")
-	c.StrContains(err.Error(), "env=nowhere", "error names the selector")
+	c.Require().NoError(err, "spawn with an unreachable via_executor server")
+	c.True(time.Since(started) < 7*time.Second, "spawn with an unreachable server took %v, want under 7s", time.Since(started))
+	childID := resp.Msg.GetChildId()
+	c.NotEq("", childID, "spawn returned no child id")
+	c.True(len(resp.Msg.GetWarnings()) > 0, "an unreachable server must warn on the spawn response")
+
+	// The selector's machine connects later; a rebuild re-resolves and dials.
+	g.enrollExecutorExtra(t, map[string]string{"env": "home", "late": suffix},
+		"--mcp-command", "fixture="+fixture)
+	g.waitForLiveExecutors(t, 2)
+
+	es := openChildEventsAll(t, g, childID)
+	time.Sleep(2100 * time.Millisecond) // past the failed-dial redial cooldown
+	sendPrompt(t, client, childID, "/clear")
+	sendPrompt(t, client, childID, "go")
+	es.waitEvent(t, userTextContains(childID, "echo: hello"), 60*time.Second)
 }
 
-// An executor that is live and matches the selector but declares no such MCP
-// command says so — the laptop has not been updated, and that is the message
-// the operator needs.
-func TestIntegration_MCPViaExecutor_SpawnRefusedWhenNameUndeclared(t *testing.T) {
+// An executor that is live and matches the selector but declares the wrong MCP
+// command does NOT refuse the spawn; a second executor declaring it lets the
+// next rebuild connect, and a call succeeds.
+func TestIntegration_MCPViaExecutor_SpawnSucceedsAndConnectsAfterCommandAppears(t *testing.T) {
 	c := assert.NewAborting(t)
 	g := bootGrantDaemon(t, requireExecutorDB(t))
 
+	fixture := buildMCPFixture(t)
 	g.enrollExecutorExtra(t, map[string]string{"env": "home"},
-		"--mcp-command", "other="+buildMCPFixture(t))
+		"--mcp-command", "other="+fixture)
 	g.waitForLiveExecutors(t, 1)
 
-	mcpPath := writeViaExecutorMCPConfig(t, "env=home", "fixture")
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	suffix := uniqueSuffix()
+	mcpPath := writeViaExecutorMCPConfig(t, "cmdkey="+suffix, "fixture")
+	script := fakeTurnsMCPCall(t, "mcp__fixture__echo", map[string]any{"message": "hello"})
+	client := g.control(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	_, err := g.control(t).Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
+	resp, err := client.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
 		Cwd:              t.TempDir(),
 		Kind:             protocol.KindFundi,
 		Model:            "anthropic/claude-x",
 		ExecutorSelector: "env=home",
 		McpConfig:        mcpPath,
+		ExtraArgs:        []string{"--fake-turns", script},
 	}))
-	c.Require().Error(err, "spawn succeeded with an undeclared MCP command")
-	c.StrContains(err.Error(), "declares MCP command", "error")
-	c.StrContains(err.Error(), "--mcp-command fixture=", "error names the flag")
+	c.Require().NoError(err, "spawn with a via_executor command no executor declares yet")
+	childID := resp.Msg.GetChildId()
+	c.NotEq("", childID, "spawn returned no child id")
+	c.True(len(resp.Msg.GetWarnings()) > 0, "an undeclared command must warn on the spawn response", resp.Msg.GetWarnings())
+
+	g.enrollExecutorExtra(t, map[string]string{"env": "home", "cmdkey": suffix},
+		"--mcp-command", "fixture="+fixture)
+	g.waitForLiveExecutors(t, 2)
+
+	es := openChildEventsAll(t, g, childID)
+	time.Sleep(2100 * time.Millisecond) // past the failed-dial redial cooldown
+	sendPrompt(t, client, childID, "/clear")
+	sendPrompt(t, client, childID, "go")
+	es.waitEvent(t, userTextContains(childID, "echo: hello"), 60*time.Second)
 }
 
 // When the hosted process dies mid-call, its stderr reaches the MODEL in the

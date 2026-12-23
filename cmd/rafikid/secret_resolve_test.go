@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -587,4 +588,21 @@ func TestMCPFaceScrubbedFailureKeepsTheErrorChain(t *testing.T) {
 // executorsRow is one live executor row for the fake plane.
 func executorsRow(id, owner string) executors.Executor {
 	return executors.Executor{ID: id, OwnerUserID: owner}
+}
+
+// A definition secret resolution with no child identity (a test connection)
+// refuses a dynamic Vault path before any Vault work, naming the fix.
+func TestResolveSecretFieldsRefusesDynamicVaultForTestConnection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newSecretResolveFixture(t, nil)
+	f.c.secrets.vault = &vaultRuntime{}
+	_, err := f.st.PutDefinition(context.Background(), f.owner, secrets.Definition{
+		Name: "dyn", Description: "dynamic", Source: secrets.SourceVault,
+		Path: "database/creds/staging", AllFields: true,
+	})
+	ck.NoError(err, "put Vault secret definition")
+	_, err = f.c.resolveSecretFields(context.Background(), secrets.ChildIdentity{Owner: f.owner},
+		[]mcpdefs.SecretRef{{Name: "dyn", Field: "password"}})
+	ck.Require().Error(err, "a dynamic Vault secret was resolved for a test connection")
+	ck.Eq("this server uses a dynamic Vault secret; start an agent to test it", err.Error(), "refusal text")
 }

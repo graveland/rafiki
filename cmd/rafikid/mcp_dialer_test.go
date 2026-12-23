@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,6 +18,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/secrets"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -31,22 +32,46 @@ func writeMCPConfig(t *testing.T, body string) string {
 	return path
 }
 
-// A child with no via_executor entries resolves nothing and never touches the
-// executor plane — every ordinary mcp.json behaves exactly as before.
-func TestResolveMCPDialerNilWithoutViaExecutor(t *testing.T) {
-	c := assert.NewAborting(t)
-	path := writeMCPConfig(t, `{"mcpServers":{"local":{"command":"hesabu","args":["mcp"]}}}`)
-	dial, err := resolveMCPDialer(path, "", "", nil)
-	c.NoError(err, "resolveMCPDialer")
-	c.Nil(dial, "dialer for a config with no via_executor server")
+// allScope is a scope that allows every name and reads one central file.
+func allScope(path, owner string) mcpScope {
+	return mcpScope{
+		Identity:   secrets.ChildIdentity{ChildID: "c_mcp", Owner: owner},
+		Chain:      [][]string{{secrets.LiteralPattern}},
+		ConfigPath: path,
+	}
 }
 
-// A via_executor server with no executor pool fails closed, naming the knobs —
-// this is what a daemon without the executor plane (and `rafikid agent`) gets.
-func TestResolveMCPDialerRefusesWithoutAPool(t *testing.T) {
+// centralDial resolves one server from a central config and returns its Dial.
+func centralDial(t *testing.T, path, owner string, pool *execpool.Pool) (func(context.Context) error, []string) {
+	t.Helper()
+	c := newTestController(t)
+	c.execPoolConn = pool
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	servers, warnings := c.mcpServersFor(ctx, allScope(path, owner), nil)
+	if len(servers) != 1 {
+		return nil, append(warnings, "expected one server")
+	}
+	srv := servers[0]
+	return func(dctx context.Context) error {
+		tr, err := srv.Dial(dctx)
+		if err != nil {
+			return err
+		}
+		if tr == nil {
+			return errors.New("dial returned a nil transport")
+		}
+		return nil
+	}, warnings
+}
+
+// A via_executor server with no executor pool fails at DIAL, naming the knobs.
+func TestMCPDialViaExecutorRefusesWithoutAPool(t *testing.T) {
 	c := assert.NewCollecting(t)
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
-	_, err := resolveMCPDialer(path, "", "", nil)
+	dial, _ := centralDial(t, path, "", nil)
+	c.Require().NotNil(dial, "no server was resolved")
+	err := dial(context.Background())
 	c.Require().Error(err, "resolved a via_executor server with no executor plane")
 	c.StrContains(err.Error(), `mcp server "hesabu"`, "error names the server")
 	c.StrContains(err.Error(), "via_executor requires the executor plane", "error")
@@ -54,25 +79,24 @@ func TestResolveMCPDialerRefusesWithoutAPool(t *testing.T) {
 
 // No live executor advertising the name says how to declare it: the laptop has
 // not been updated, and that is the operator's actual problem.
-func TestResolveMCPDialerNoExecutorDeclaresTheName(t *testing.T) {
+func TestMCPDialViaExecutorNoExecutorDeclaresTheName(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := newMCPPool(t, fakeMCPExec{
 		token:       "t_one",
 		exec:        executors.Executor{ID: "exec-1", Enabled: true, Labels: map[string]string{"name": "greyshift"}},
-		mcpCommands: nil, // declares no MCP commands
+		mcpCommands: nil,
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
-
-	_, err := resolveMCPDialer(path, "", "", pool)
-	c.Require().Error(err, "resolved a server no executor declares")
+	dial, _ := centralDial(t, path, "", pool)
+	c.Require().NotNil(dial, "no server was resolved")
+	err := dial(context.Background())
+	c.Require().Error(err, "dialed a server no executor declares")
 	c.StrContains(err.Error(), "declares MCP command", "error")
 	c.StrContains(err.Error(), "--mcp-command hesabu=", "error names the flag")
 }
 
-// An executor DOES declare the name but none matching the selector says THAT:
-// it is a selector problem, not a missing flag, and the two must not read the
-// same.
-func TestResolveMCPDialerNamesAMismatchedSelector(t *testing.T) {
+// An executor DOES declare the name but none matching the selector says THAT.
+func TestMCPDialViaExecutorNamesAMismatchedSelector(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := newMCPPool(t, fakeMCPExec{
 		token:       "t_one",
@@ -80,32 +104,33 @@ func TestResolveMCPDialerNamesAMismatchedSelector(t *testing.T) {
 		mcpCommands: []string{"hesabu"},
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
-
-	_, err := resolveMCPDialer(path, "", "", pool)
-	c.Require().Error(err, "resolved a server on a non-matching executor")
+	dial, _ := centralDial(t, path, "", pool)
+	c.Require().NotNil(dial, "no server was resolved")
+	err := dial(context.Background())
+	c.Require().Error(err, "dialed a server on a non-matching executor")
 	c.StrContains(err.Error(), "no executor matching selector", "error")
 	c.StrContains(err.Error(), "name=greyshift", "error names the selector")
 	c.False(strings.Contains(err.Error(), "--mcp-command"), "error blames the wrong thing: %v", err)
 }
 
-// A PROXY server resolves the same way, and its "no executor" message names
-// --proxy rather than --mcp-command.
-func TestResolveMCPDialerProxyNamesTheProxyFlag(t *testing.T) {
+// A PROXY server names --proxy rather than --mcp-command.
+func TestMCPDialViaExecutorProxyNamesTheProxyFlag(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := newMCPPool(t, fakeMCPExec{
 		token: "t_one",
 		exec:  executors.Executor{ID: "exec-1", Enabled: true, Labels: map[string]string{"name": "greyshift"}},
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"codescan":{"via_executor":{"selector":"name=greyshift","proxy":"codescan"}}}}`)
-
-	_, err := resolveMCPDialer(path, "", "", pool)
-	c.Require().Error(err, "resolved a proxy server no executor advertises")
+	dial, _ := centralDial(t, path, "", pool)
+	c.Require().NotNil(dial, "no server was resolved")
+	err := dial(context.Background())
+	c.Require().Error(err, "dialed a proxy server no executor advertises")
 	c.StrContains(err.Error(), "advertises proxy", "error")
 	c.StrContains(err.Error(), "--proxy codescan=", "error names the flag")
 }
 
 // A malformed selector EXCLUDES rather than admits, and says so by name.
-func TestResolveMCPDialerRefusesABadSelector(t *testing.T) {
+func TestMCPDialViaExecutorRefusesABadSelector(t *testing.T) {
 	c := assert.NewCollecting(t)
 	pool := newMCPPool(t, fakeMCPExec{
 		token:       "t_one",
@@ -113,16 +138,16 @@ func TestResolveMCPDialerRefusesABadSelector(t *testing.T) {
 		mcpCommands: []string{"hesabu"},
 	})
 	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"=bad","command":"hesabu"}}}}`)
-
-	_, err := resolveMCPDialer(path, "", "", pool)
-	c.Require().Error(err, "resolved a server through a malformed selector")
+	dial, _ := centralDial(t, path, "", pool)
+	c.Require().NotNil(dial, "no server was resolved")
+	err := dial(context.Background())
+	c.Require().Error(err, "dialed a server through a malformed selector")
 	c.StrContains(err.Error(), `mcp server "hesabu"`, "error names the server")
 	c.StrContains(err.Error(), "via_executor.selector", "error names the field")
 }
 
-// D10: when several executors match, the LOWEST ID wins — a child's server must
-// land on the same machine twice in a row.
-func TestResolveMCPDialerPicksTheLowestExecutorID(t *testing.T) {
+// When several executors match, the LOWEST ID wins.
+func TestMCPDialViaExecutorPicksTheLowestExecutorID(t *testing.T) {
 	c := assert.NewAborting(t)
 	pool := newMCPPool(t,
 		fakeMCPExec{
@@ -136,30 +161,30 @@ func TestResolveMCPDialerPicksTheLowestExecutorID(t *testing.T) {
 			mcpCommands: []string{"hesabu"},
 		},
 	)
-	path := writeMCPConfig(t, `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`)
-
-	resolved, err := resolveMCPEntries(path, "", "", pool)
-	c.NoError(err, "resolveMCPEntries")
-	c.Require().True(len(resolved) == 1, "resolved %d entries, want 1", len(resolved))
-	c.Eq(resolved["hesabu"].executorID, "exec-a", "resolved executor")
+	got, err := resolveMCPExecutor("hesabu", viaCommandSel("name=greyshift", "hesabu"), "", pool)
+	c.NoError(err, "resolveMCPExecutor")
+	c.Eq("exec-a", got, "resolved executor")
 }
 
-// An entry the child's allowlist excludes never refuses its spawn: it is not
-// this child's server.
-func TestResolveMCPDialerSkipsEntriesOutsideTheAllowlist(t *testing.T) {
+// An entry the chain does not allow is never kept, and never dialled.
+func TestMCPServersForSkipsEntriesOutsideTheChain(t *testing.T) {
 	c := assert.NewAborting(t)
-	pool := execpool.New(relayFakeStore{}) // no executor at all
 	path := writeMCPConfig(t, `{"mcpServers":{
 		"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}},
 		"codescan":{"via_executor":{"selector":"name=greyshift","proxy":"codescan"}}
 	}}`)
-
-	dial, err := resolveMCPDialer(path, "localonly", "", pool)
-	c.NoError(err, "a server outside the allowlist refused the spawn")
-	c.Nil(dial, "dialer for a config whose via_executor servers are all excluded")
+	ctrl := newTestController(t)
+	scope := allScope(path, "")
+	scope.Chain = [][]string{{"localonly"}}
+	servers, _ := ctrl.mcpServersFor(context.Background(), scope, nil)
+	c.Len(servers, 0, "servers outside the chain")
 }
 
 // ─── helpers ────────────────────────────────────────────────────────────────
+
+func viaCommandSel(selector, command string) *tools.MCPViaExecutor {
+	return &tools.MCPViaExecutor{Selector: selector, Command: command}
+}
 
 // fakeMCPExec is one fake executor to admit into a test pool.
 type fakeMCPExec struct {
@@ -210,7 +235,7 @@ func (h *mcpDescribeHandler) Health(
 }
 
 // newMCPPool admits every given fake executor over a real unix-socket
-// reverse-dial — the same path a local executor uses — and waits until they are
+// reverse-dial (the same path a local executor uses) and waits until they are
 // all live.
 func newMCPPool(t *testing.T, execs ...fakeMCPExec) *execpool.Pool {
 	t.Helper()
@@ -259,35 +284,4 @@ func newMCPPool(t *testing.T, execs ...fakeMCPExec) *execpool.Pool {
 	}
 	t.Fatalf("fake executors never joined the pool: %d of %d live", len(pool.Live()), len(execs))
 	return nil
-}
-
-// A server no connected executor declares is the transient case recovery pends
-// on; one an executor declares under a selector that cannot match is a deploy
-// mistake and must not be.
-func TestResolveMCPExecutorMarksOnlyTheNotLiveCase(t *testing.T) {
-	c := assert.NewCollecting(t)
-	cfg := `{"mcpServers":{"hesabu":{"via_executor":{"selector":"name=greyshift","command":"hesabu"}}}}`
-
-	empty := newMCPPool(t, fakeMCPExec{
-		token: "t_one",
-		exec:  executors.Executor{ID: "exec-1", Enabled: true, Labels: map[string]string{"name": "greyshift"}},
-	})
-	_, err := resolveMCPDialer(writeMCPConfig(t, cfg), "", "", empty)
-	c.True(errors.Is(err, errMCPExecutorNotLive), "no executor declares the command: %v", err)
-
-	wrongLabels := newMCPPool(t, fakeMCPExec{
-		token:       "t_two",
-		exec:        executors.Executor{ID: "exec-2", Enabled: true, Labels: map[string]string{"name": "other"}},
-		mcpCommands: []string{"hesabu"},
-	})
-	_, err = resolveMCPDialer(writeMCPConfig(t, cfg), "", "", wrongLabels)
-	c.Require().Error(err, "mismatched selector")
-	c.False(errors.Is(err, errMCPExecutorNotLive), "a selector mismatch is not transient: %v", err)
-}
-
-// The resume path stringifies runner failures into a ControllerError; recovery
-// still has to see through it.
-func TestAgentRunnerErrorKeepsTheCause(t *testing.T) {
-	ce := agentRunnerError(fmt.Errorf("agent runtime options: %w", errMCPExecutorNotLive))
-	assert.NewCollecting(t).True(errors.Is(ce, errMCPExecutorNotLive), "errors.Is through agentRunnerError")
 }

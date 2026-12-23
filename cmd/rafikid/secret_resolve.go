@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"strings"
 	"sync"
@@ -13,8 +14,10 @@ import (
 
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/secretsdb"
+	"go.graveland.dev/rafiki/pkg/vault"
 )
 
 // secretUnavailable is the one refusal for a child whose secret namespace
@@ -558,4 +561,157 @@ func uniqueSecretNames(names []string) []string {
 		out = append(out, name)
 	}
 	return out
+}
+
+// resolveSecretFields resolves the secret fields one MCP definition references
+// into their values. It reads the owner's live secret definitions directly and
+// does NOT consult the child's secret chain: writing the definition is the
+// owner's authorisation to use its secrets. A missing secret or field is
+// secret "<name>" has no field "<field>".
+//
+// With an empty ChildID (a test connection) a Vault definition is read through
+// an owner login for a KV v2 path only; any other path is refused because a
+// dynamic read would mint a lease with no child to end it.
+func (c *Controller) resolveSecretFields(ctx context.Context, identity secrets.ChildIdentity, refs []mcpdefs.SecretRef) (map[mcpdefs.SecretRef]string, error) {
+	out := make(map[mcpdefs.SecretRef]string, len(refs))
+	if len(refs) == 0 {
+		return out, nil
+	}
+	store := c.secrets.store
+	if store == nil {
+		return nil, errors.New("secrets are not available on this daemon")
+	}
+	owner := identity.Owner
+	var names []string
+	byName := make(map[string][]mcpdefs.SecretRef)
+	for _, ref := range refs {
+		if _, seen := byName[ref.Name]; !seen {
+			names = append(names, ref.Name)
+		}
+		byName[ref.Name] = append(byName[ref.Name], ref)
+	}
+	for _, name := range names {
+		group := byName[name]
+		def, err := store.GetLive(ctx, owner, name)
+		if err != nil {
+			if errors.Is(err, secretsdb.ErrNotFound) {
+				return nil, fmt.Errorf("secret %q has no field %q", name, group[0].Field)
+			}
+			return nil, fmt.Errorf("secret %q: %w", name, err)
+		}
+		envs := make([]string, len(group))
+		for i, ref := range group {
+			env, ok := secretFieldEnv(def, ref.Field)
+			if !ok {
+				return nil, fmt.Errorf("secret %q has no field %q", name, ref.Field)
+			}
+			envs[i] = env
+		}
+		var values map[string][]byte
+		if def.Source == secrets.SourceVault {
+			values, err = c.mcpVaultSecretValues(ctx, identity, def)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			values, err = store.Values(ctx, owner, def)
+			if err != nil {
+				return nil, fmt.Errorf("secret %q: %w", name, err)
+			}
+		}
+		for i, ref := range group {
+			value, ok := values[envs[i]]
+			if !ok {
+				return nil, fmt.Errorf("secret %q has no field %q", name, ref.Field)
+			}
+			out[ref] = string(value)
+		}
+	}
+	return out, nil
+}
+
+// secretFieldEnv maps a secret field key to the env name its value is exposed
+// as: the definition's declared mapping, or the generated spelling for an
+// unlisted key of a Vault AllFields definition.
+func secretFieldEnv(def secrets.Definition, key string) (string, bool) {
+	for _, f := range def.Fields {
+		if f.Key == key {
+			return f.Env, true
+		}
+	}
+	if def.Source == secrets.SourceVault && def.AllFields {
+		return secrets.GeneratedEnv(def.Name, key), true
+	}
+	return "", false
+}
+
+// mcpVaultSecretValues resolves one Vault definition for an MCP definition's
+// connection. A child's identity goes through the normal per-child resolver; a
+// test connection (no child id) reads a KV v2 path through an owner login and
+// refuses every other path.
+func (c *Controller) mcpVaultSecretValues(ctx context.Context, identity secrets.ChildIdentity, def secrets.Definition) (map[string][]byte, error) {
+	vr := c.secrets.vault
+	if vr == nil {
+		return nil, fmt.Errorf("secret %q uses Vault, which is not configured on this daemon", def.Name)
+	}
+	if identity.ChildID != "" {
+		values, err := vr.resolve(ctx, identity, def)
+		if err != nil {
+			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+		}
+		return values, nil
+	}
+	if !vault.IsKVv2Path(def.Path) {
+		return nil, errors.New("this server uses a dynamic Vault secret; start an agent to test it")
+	}
+	return c.resolveVaultKVForOwner(ctx, vr, identity.Owner, def)
+}
+
+// resolveVaultKVForOwner reads one KV v2 definition for a test connection with
+// an owner login (no child identity), stores the static resolution so the
+// owner's scrubber learns it, and revokes the login token on every exit path.
+func (c *Controller) resolveVaultKVForOwner(ctx context.Context, vr *vaultRuntime, owner string, def secrets.Definition) (map[string][]byte, error) {
+	if vr.invalidate == nil {
+		return nil, fmt.Errorf("secret %q: Vault is not attached to this daemon", def.Name)
+	}
+	if owner == "" {
+		return nil, fmt.Errorf("secret %q: no owner to resolve for", def.Name)
+	}
+	jwt, err := vr.signer.Sign(vault.Claims{Issuer: vr.issuer, Audience: vr.audience, Owner: owner}, time.Now())
+	if err != nil {
+		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+	}
+	tok, err := vr.client.Login(ctx, jwt)
+	if err != nil {
+		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+	}
+	defer func() {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), vaultOrphanRevokeTimeout)
+		defer cancel()
+		if rerr := vr.client.RevokeSelf(rctx, tok.Value); rerr != nil {
+			slog.Warn("vault: revoke test-connection login token failed", "owner", owner, "error", rerr)
+		}
+	}()
+	sec, err := vr.client.Read(ctx, tok.Value, def.Path, def.KVVersion)
+	if err != nil {
+		if vault.IsForbidden(err) {
+			return nil, fmt.Errorf("secret %q: Vault denied %s for this owner", def.Name, def.Path)
+		}
+		return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+	}
+	if sec.LeaseID != "" {
+		vr.revokeUnstoredLease(tok.Value, "test", def.Name, sec.LeaseID)
+		return nil, errors.New("this server uses a dynamic Vault secret; start an agent to test it")
+	}
+	values, scrubbed, err := vaultFieldValues(def, sec.Data)
+	if err != nil {
+		return nil, err
+	}
+	if vr.store != nil {
+		if err := vr.store.PutStatic(ctx, owner, def.ID, def.Version, values, scrubbed); err != nil {
+			return nil, fmt.Errorf("secret %q: %w", def.Name, err)
+		}
+	}
+	vr.invalidate(owner)
+	return values, nil
 }

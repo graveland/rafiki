@@ -526,6 +526,20 @@ func TestMcpOAuthOwnFaceAdvertisesNoProtectedResourceMetadata(t *testing.T) {
 	c.NotEq(http.StatusNotFound, rec.Code, "an entitled caller reaches the MCP handler")
 }
 
+// TestMCPOAuthKeepsTheOperatorPolicyWhenUnavailable pins that a daemon with no
+// RAFIKI_SECRETS_KEY still compiles and keeps [mcp_oauth]: a direct HTTP
+// definition dials through the guarded stream client from it.
+func TestMCPOAuthKeepsTheOperatorPolicyWhenUnavailable(t *testing.T) {
+	c := assert.NewAborting(t)
+	policy, err := mcpoauth.Config{AllowHosts: []string{"127.0.0.1"}}.Policy()
+	c.NoError(err, "policy")
+	broker := newMCPOAuth(context.Background(), nil, nil, policy, "RAFIKI_SECRETS_KEY is not set", slog.Default())
+	ok, _ := broker.available()
+	c.False(ok, "no key means OAuth is unavailable")
+	c.True(broker.policy == policy, "the operator policy must survive an unavailable engine")
+	c.NotNil(broker.guardedStreamClient(), "guarded stream client")
+}
+
 // TestMcpOAuthToolsFactorySeamIsExplicit pins the type meeting point: the
 // broker's factory is a tools.MCPHTTPFactory, and it is produced by converting
 // the engine's mcpoauth.PassiveFactory at this one site. pkg/fundi/tools must
@@ -672,13 +686,11 @@ func (r *recordingRevocationEndpoint) tokens() []string {
 	return append([]string(nil), r.posted...)
 }
 
-// TestMcpOAuthRuntimeOptionsBindTheFactoryToTheCredentialOwner is the E-minor
-// gap: the fundi seam is bound from the CREDENTIAL owner, which is the stored
-// snapshot column on a resume and the authenticated identity at spawn — never the
-// ATTRIBUTION owner, which can come from an owner label. An absent credential
-// owner leaves the option nil, which is "this process holds no MCP credentials",
-// not "look up whatever is there".
-func TestMcpOAuthRuntimeOptionsBindTheFactoryToTheCredentialOwner(t *testing.T) {
+// TestMcpRuntimeSourceUsesTheCredentialOwner pins the E-minor gap: the MCP
+// runtime source and its scope resolve against the CREDENTIAL owner, the stored
+// snapshot column on a resume and the authenticated identity at spawn, never
+// the attribution owner. The daemon always sets MCPSource and MCPWarn.
+func TestMcpRuntimeSourceUsesTheCredentialOwner(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctrl := newTestController(t)
 	ctrl.mcpOAuth = newTestBroker(t, &fakeMcpStore{})
@@ -689,28 +701,21 @@ func TestMcpOAuthRuntimeOptionsBindTheFactoryToTheCredentialOwner(t *testing.T) 
 		Model: "anthropic/claude-sonnet-4-5",
 	}
 
+	scope := ctrl.mcpScopeForSpawn(req, "c_mcp_scope", "owner-credential")
+	c.Eq("owner-credential", scope.Identity.Owner, "scope owner is the credential owner")
+	empty := ctrl.mcpScopeForSpawn(req, "c_mcp_scope0", "")
+	c.Eq("", empty.Identity.Owner, "an ownerless child has no scope owner")
+
 	ro, err := ctrl.agentRuntimeOptionsFor(req, "c_mcp_seam", false,
 		"brent", "owner-attribution", "owner-credential", "")
 	c.Require().NoError(err, "agentRuntimeOptionsFor")
-	c.True(ro.MCPHTTP != nil, "a credential owner must get the engine's factory")
+	c.True(ro.MCPSource != nil, "a credential owner must get the MCP source")
+	c.True(ro.MCPWarn != nil, "a credential owner must get MCPWarn")
 
-	// The attribution owner alone is not enough: a resume whose snapshot has no
-	// owner column must not spend whatever a same-named label resolves to.
 	ro, err = ctrl.agentRuntimeOptionsFor(req, "c_mcp_seam2", false,
 		"brent", "owner-attribution", "", "")
 	c.Require().NoError(err, "agentRuntimeOptionsFor (no credential owner)")
-	c.True(ro.MCPHTTP == nil, "no credential owner means no factory, even when an attribution owner is present")
-
-	ro, err = ctrl.agentRuntimeOptionsFor(req, "c_mcp_seam3", false, "", "", "", "")
-	c.Require().NoError(err, "agentRuntimeOptionsFor (ownerless)")
-	c.True(ro.MCPHTTP == nil, "an ownerless child gets no factory")
-
-	// And no broker at all — the standalone `rafikid fundi` shape, and a daemon
-	// with no key or database — leaves the option nil rather than erroring.
-	bare := newTestController(t)
-	ro, err = bare.agentRuntimeOptionsFor(req, "c_mcp_seam4", false, "brent", "u1", "u1", "")
-	c.Require().NoError(err, "agentRuntimeOptionsFor (no broker)")
-	c.True(ro.MCPHTTP == nil, "a daemon without a broker must not bind a factory")
+	c.True(ro.MCPSource != nil, "an ownerless child still gets a source that resolves its central servers")
 }
 
 // recordingMcpLoginBackend answers the three verbs and records who asked, so a

@@ -36,6 +36,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
 	"go.graveland.dev/rafiki/pkg/modelaliasdb"
 	"go.graveland.dev/rafiki/pkg/oidclogin"
@@ -862,6 +863,13 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// Connect mounts and every child, like the provider credential machinery
 	// beside it.
 	ctrl.mcpOAuth = mcpAuth
+	// The user MCP definition manager: the store, executor resolution on write
+	// and the test connection. DB-only, like every Postgres-backed store. The
+	// OAuth broker resolves an empty config_path login against it too.
+	if pool != nil {
+		ctrl.mcpDefs = &mcpDefinitions{store: mcpdefsdb.New(pool), c: ctrl}
+		mcpAuth.defs = ctrl.mcpDefs
+	}
 	// The daemon's one conversation store: this Controller's capture store and
 	// every fundi child's llm.Client go through the same cache the proxy face
 	// captures into.

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +32,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inproc"
 	"go.graveland.dev/rafiki/pkg/llm"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/pins"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -38,6 +40,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 	"go.graveland.dev/rafiki/pkg/recall"
 	"go.graveland.dev/rafiki/pkg/routing"
+	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -606,6 +609,40 @@ func credentialOwnerUserID(ownerUserID string, snap *childstore.Snapshot) string
 	return ownerUserID
 }
 
+// mcpChainWithModelDefault appends a model declaration's mcp_servers default
+// as one more narrowing set when the chain's last set is exactly {"all"}. A
+// default that does not parse is ignored: nothing about MCP refuses a spawn.
+func mcpChainWithModelDefault(chain [][]string, modelDefault *string) [][]string {
+	if len(chain) == 0 || modelDefault == nil {
+		return chain
+	}
+	last := chain[len(chain)-1]
+	if len(last) != 1 || last[0] != secrets.LiteralPattern {
+		return chain
+	}
+	raw := strings.TrimSpace(*modelDefault)
+	var narrowing []string
+	switch raw {
+	case "", "none":
+		narrowing = []string{}
+	case "*", secrets.LiteralPattern:
+		return chain
+	default:
+		for _, part := range strings.Split(raw, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" || mcpdefs.ValidPattern(p) != nil {
+				return chain
+			}
+			narrowing = append(narrowing, p)
+		}
+	}
+	out := make([][]string, 0, len(chain)+1)
+	for _, set := range chain {
+		out = append(out, append([]string{}, set...))
+	}
+	return append(out, narrowing)
+}
+
 // spawnAgentRuntimeOptions builds the RuntimeOptions for an agent-kind req on
 // the SPAWN path, where there is no stored snapshot yet and the child's owner IS
 // the authenticated identity, so it is also the only user whose per-user provider
@@ -661,6 +698,11 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	if err != nil {
 		return fundi.RuntimeOptions{}, fmt.Errorf("agent flags: %w", err)
 	}
+	// The daemon resolves MCP through MCPSource below, so toRuntimeOptions must
+	// not stat <cwd>/.mcp.json on the daemon host for a non-admin user's agent.
+	// A non-empty unrelated value skips that default lookup; the resulting
+	// RuntimeOptions.MCPConfig is cleared once the source is installed.
+	f.mcpConfig = paths.GlobalMCPConfig()
 	ro, err := f.toRuntimeOptions(req.Cwd, c.pool, c.execPool != nil, c.providers)
 	if err != nil {
 		return fundi.RuntimeOptions{}, fmt.Errorf("agent runtime options: %w", err)
@@ -742,26 +784,45 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	ro.ProviderSenders = senders
 	ro.KeySource = keySource
 
-	// via_executor MCP servers resolve ONCE here, at spawn, with the chosen
-	// executor id closed into the dialer: a config error refuses the spawn
-	// rather than leaving the child quietly toolless, and a server cannot hop
-	// machines mid-life. nil when this child has no via_executor entries. Bound
-	// to credentialOwner because the server runs with its machine's credentials.
-	dial, err := c.mcpDialer(ro, credentialOwner)
-	if err != nil {
-		return fundi.RuntimeOptions{}, fmt.Errorf("agent runtime options: %w", err)
+	// MCP servers resolve through one scope built here, and the source re-reads
+	// definitions at every prompt rebuild. The scope's owner is always the
+	// credential owner, never the attribution owner, because a relay or a
+	// definition runs with that user's credentials.
+	var scope mcpScope
+	if row, ok := c.st.Get(childID); ok {
+		scope = c.mcpScopeForRow(row)
+	} else {
+		scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
 	}
-	ro.MCPDial = dial
-
-	// The other half of the MCP seam: the owner-bound factory a direct-URL
-	// entry dials through, which is where a stored OAuth grant is spent. It is
-	// bound to credentialOwner — the user whose credential may be spent — and
-	// NOT to ownerUserID, which on a resume/recovery is best effort and can come
-	// from an owner label. An empty credentialOwner leaves the option nil, which
-	// the runtime reads as "this process holds no MCP credentials": the entry
-	// still dials, unauthenticated, exactly as it did before this feature.
-	if credentialOwner != "" && c.mcpOAuth != nil {
-		ro.MCPHTTP = c.mcpOAuth.passiveFactory(credentialOwner)
+	scope.Identity.Owner = credentialOwner
+	mcpDefaults, _ := resolveModelDefaults(providersOrDefault(c.providers), f.model)
+	scope.Chain = mcpChainWithModelDefault(scope.Chain, mcpDefaults.MCPServers)
+	// The source is the only MCP input on this path: clear the config-path
+	// fields toRuntimeOptions also fills for the standalone CLI, so a stored
+	// --no-mcp cannot skip the source (the chain's empty set already means
+	// none, and the source's warnings still surface).
+	ro.MCPConfig = ""
+	ro.MCPServers = ""
+	ro.NoMCP = false
+	var mcpBuilds atomic.Int32
+	ro.MCPSource = func(ctx context.Context, env []string) ([]tools.MCPServer, []string) {
+		mcpBuilds.Add(1)
+		return c.mcpServersFor(ctx, scope, env)
+	}
+	ro.MCPWarn = func(ws []string) {
+		if len(ws) == 0 {
+			return
+		}
+		// The first source pass is the launch build, whose warnings belong in
+		// the spawn/resume response. Every later pass is a rebuild, with no
+		// response to carry them, so they become relaunch warnings on the bus.
+		if mcpBuilds.Load() <= 1 {
+			if len(warnOut) > 0 && warnOut[0] != nil {
+				*warnOut[0] = append(*warnOut[0], ws...)
+			}
+			return
+		}
+		c.publishRelaunchWarnings(childID, ws)
 	}
 
 	// The daemon's ONE shared model catalog, so this child's llm.Client never

@@ -71,8 +71,15 @@ func TestMCPResultScrubOnTheRuntimePath(t *testing.T) {
 		t.Helper()
 		c := assert.NewAborting(t)
 		opts := fakeRuntimeOptions(t, t.TempDir())
-		opts.MCPConfig = viaExecutorMCPConfig(t)
-		opts.MCPDial = inMemoryDial(leakServer(t))
+		mcpPath := viaExecutorMCPConfig(t)
+		leak := leakServer(t)
+		opts.MCPSource = func(_ context.Context, env []string) ([]tools.MCPServer, []string) {
+			cfg, err := tools.LoadMCPConfig(mcpPath)
+			if err != nil {
+				return nil, []string{err.Error()}
+			}
+			return tools.MCPServersFromConfig(cfg, env, inMemoryDial(leak), nil), nil
+		}
 		opts.Scrub = scrub
 		fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
 		eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -15,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/conv"
@@ -751,42 +751,6 @@ func TestWaitSectionFollowsFilteredToolSet(t *testing.T) {
 	c.NotStrContains(systemText("read"), "## Waiting", "an allowlist without agent_spawn or bash_start must silence the section; got")
 }
 
-// TestMcpOAuthRuntimeOptionThreadsTheFactory pins the runtime half of the
-// out-of-band seam: a factory handed to BuildRuntime as RuntimeOptions.MCPHTTP
-// is what ConnectMCP consults for a direct-URL entry. The factory refuses here,
-// which is also the behaviour under test at the runtime level — one server's
-// refused credential is a skipped server, never a failed spawn.
-func TestMcpOAuthRuntimeOptionThreadsTheFactory(t *testing.T) {
-	c := assert.NewAborting(t)
-	const endpoint = "https://mcp.example.test/mcp"
-	mcpPath := filepath.Join(t.TempDir(), ".mcp.json")
-	c.NoError(os.WriteFile(mcpPath, []byte(`{"mcpServers":{"srv":{"url":"`+endpoint+`","headers":{"X-Mcp-Tenant":"acme"}}}}`), 0o644), "write mcp config")
-
-	type factoryCall struct {
-		server   string
-		endpoint string
-		headers  map[string]string
-	}
-	var calls []factoryCall
-	opts := fakeRuntimeOptions(t, t.TempDir())
-	opts.MCPConfig = mcpPath
-	opts.MCPHTTP = func(_ context.Context, server, canonicalEndpoint string, headers map[string]string) (auth.OAuthHandler, *http.Client, error) {
-		calls = append(calls, factoryCall{server: server, endpoint: canonicalEndpoint, headers: headers})
-		return nil, nil, errors.New("no credential for this owner")
-	}
-
-	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
-	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
-	c.NoError(err, "a refused MCP credential must not fail the spawn")
-	defer shutdown()
-	c.NotNil(eng, "BuildRuntime returned a nil engine")
-
-	c.Eq(1, len(calls), "factory calls")
-	c.Eq("srv", calls[0].server, "factory server name")
-	c.Eq(endpoint, calls[0].endpoint, "factory endpoint")
-	c.Eq("acme", calls[0].headers["X-Mcp-Tenant"], "factory headers")
-}
-
 // waitTestTool is a registry member with nothing behind it: canWait only ever
 // asks for the NAME.
 type waitTestTool string
@@ -1091,30 +1055,21 @@ func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
 func TestBuildRuntimeMCPConfigReloadsOnRebuild(t *testing.T) {
 	c := assert.NewAborting(t)
 	silenceSlog(t)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	c.Require().NoError(err, "reserve a port")
+	addr := ln.Addr().String()
+	c.NoError(ln.Close(), "close the reserved listener")
 	mcpPath := filepath.Join(t.TempDir(), ".mcp.json")
-	c.NoError(os.WriteFile(mcpPath, []byte(`{"mcpServers":{"srv":{"via_executor":{"selector":"x","command":"cmd"}}}}`), 0o644), "write mcp config")
+	c.NoError(os.WriteFile(mcpPath, []byte(`{"mcpServers":{"srv":{"url":"http://`+addr+`/mcp"}}}`), 0o644), "write mcp config")
 
 	server := mcp.NewServer(&mcp.Implementation{Name: "cfg"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "cfg ping"},
 		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
 			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
 		})
-	var online atomic.Bool
-	var dials atomic.Int32
 	opts := fakeRuntimeOptions(t, t.TempDir())
 	opts.FakeTurns = ""
 	opts.MCPConfig = mcpPath
-	opts.MCPDial = func(ctx context.Context, _ string, _ tools.MCPServerConfig) (mcp.Transport, error) {
-		dials.Add(1)
-		if !online.Load() {
-			return nil, errors.New("offline")
-		}
-		serverTransport, clientTransport := mcp.NewInMemoryTransports()
-		if _, err := server.Connect(ctx, serverTransport, nil); err != nil {
-			return nil, err
-		}
-		return clientTransport, nil
-	}
 	opts.ProviderSenders = map[string]llm.Sender{"anthropic": scriptedSender(t, slashSummaryBody, slashSummaryBody)}
 
 	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
@@ -1129,10 +1084,14 @@ func TestBuildRuntimeMCPConfigReloadsOnRebuild(t *testing.T) {
 	c.Require().True(ok, "engine tools must wrap a Registry")
 	c.False(reg.Retains("mcp__srv__ping"), "an offline config server has no tool at start")
 
-	online.Store(true)
+	srv := &http.Server{Handler: mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)}
+	ln2, err := net.Listen("tcp", addr)
+	c.Require().NoError(err, "listen on the reserved port")
+	go func() { _ = srv.Serve(ln2) }()
+	t.Cleanup(func() { _ = srv.Close() })
+
 	time.Sleep(2100 * time.Millisecond)
 	eng.HandlePrompt("/clear")
 	eng.Wait()
-	c.Eq(int32(2), dials.Load(), "the config server must be dialled again after a rebuild")
 	c.True(reg.Retains("mcp__srv__ping"), "a late config server appears on the next rebuild")
 }

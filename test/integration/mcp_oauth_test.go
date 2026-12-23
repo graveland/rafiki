@@ -81,6 +81,30 @@ func fakeTurnsToolCalls(t *testing.T, tool string, n int) string {
 	return path
 }
 
+// mcpOAuthAdminUser creates a live ADMIN user (mcp_config is a daemon-host
+// file, so only an admin or a local socket caller may name one) and returns its
+// token with a scratch profile directory carrying it for CLI invocations.
+func mcpOAuthAdminUser(t *testing.T) (token, configDir string) {
+	t.Helper()
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	_, token = createRecallUser(t, pool, "mcp-oauth-admin-"+uniqueSuffix(), true)
+	configDir = t.TempDir()
+	writeProfileToken(t, configDir, token)
+	return token, configDir
+}
+
+// mcpOAuthAdminToken creates a live ADMIN user and returns its bearer token.
+func mcpOAuthAdminToken(t *testing.T) string {
+	t.Helper()
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	pool := openPool(t, dsn)
+	t.Cleanup(pool.Close)
+	_, token := createRecallUser(t, pool, "mcp-oauth-admin-"+uniqueSuffix(), true)
+	return token
+}
+
 // spawnFundiOwningMCP spawns a fundi child AS the user whose token it is given,
 // with the MCP config under test and the scripted turns. The user ownership is
 // the whole point: the daemon binds the credential factory to the credential
@@ -257,7 +281,7 @@ func TestMcpOAuthEndToEnd(t *testing.T) {
 	c := assert.NewAborting(t)
 	fx := newFakeMCPOAuth(t)
 	d := bootMCPOAuthDaemon(t)
-	token, configDir := scriptUser(t, d)
+	token, configDir := mcpOAuthAdminUser(t)
 
 	// A UNIQUE endpoint path per run, and the rows it creates are swept: the
 	// suite shares one never-reset database, and every grant this test leaves
@@ -665,7 +689,7 @@ func TestMcpOAuthNoBearerReachesAChild(t *testing.T) {
 		"CLAUDE_BINARY="+fakeClaudeBin(t),
 		"FAKE_CLAUDE_DIR="+dumps,
 	)
-	token := d.createMCPUser(t)
+	token := mcpOAuthAdminToken(t)
 	suffix := uniqueEndpointSuffix()
 	endpoint := fx.endpointAt(suffix)
 	sweepMCPRows(t, suffix)

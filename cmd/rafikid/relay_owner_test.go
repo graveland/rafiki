@@ -3,13 +3,14 @@
 package main
 
 import (
-	"errors"
+	"context"
 	"testing"
 
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/sandbox"
+	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -71,22 +72,19 @@ func TestRelayOwnershipDecidesTheExecutor(t *testing.T) {
 			c := assert.NewCollecting(t)
 			pool := newMCPPool(t, tc.execs...)
 
-			resolved, err := resolveMCPEntries(writeMCPConfig(t, cfg), "", tc.owner, pool)
+			got, err := resolveMCPExecutor("hesabu", viaCommandSel("role=workstation", "hesabu"), tc.owner, pool)
 			rt, rtErr := relayTransport(provider, tc.owner, pool)
 
 			if tc.want == "" {
 				c.Require().Error(err, "mcp server resolved on an executor that may not relay")
-				// An excluded executor reads as absent: recovery waits for a usable
-				// one, and the error names no machine the caller does not own.
-				c.True(errors.Is(err, errMCPExecutorNotLive), "refusal is not the transient case: %v", err)
 				c.NotStrContains(err.Error(), "exec-1", "error discloses a foreign executor")
 				c.Require().Error(rtErr, "provider relayed through an executor that may not relay")
 				c.Nil(rt, "transport beside a refusal")
 				c.NotStrContains(rtErr.Error(), "exec-1", "error discloses a foreign executor")
 				return
 			}
-			c.Require().NoError(err, "resolveMCPEntries")
-			c.Eq(resolved["hesabu"].executorID, tc.want, "mcp executor")
+			c.Require().NoError(err, "resolveMCPExecutor")
+			c.Eq(got, tc.want, "mcp executor")
 			c.Require().NoError(rtErr, "relayTransport")
 			c.NotNil(rt, "relay transport")
 			c.Eq(relayCandidates(pool, tc.owner)[0].Executor.ID, tc.want, "first relay candidate")
@@ -130,11 +128,26 @@ func TestAgentRuntimeOptionsBoundsRelaysByCredentialOwner(t *testing.T) {
 			`{"mcpServers":{"hesabu":{"via_executor":{"selector":"role=workstation","command":"hesabu"}}}}`),
 	}
 
-	_, err := ctrl.agentRuntimeOptionsFor(req, "c_relay_foreign", false, "", relayOwnerA, relayOwnerB, "")
-	c.True(errors.Is(err, errMCPExecutorNotLive), "foreign credential owner: %v", err)
+	ctrl.users = &mcpAdminListStore{owners: []users.User{
+		{ID: relayOwnerA, IsAdmin: true},
+		{ID: relayOwnerB, IsAdmin: true},
+	}}
+
+	roForeign, err := ctrl.agentRuntimeOptionsFor(req, "c_relay_foreign", false, "", relayOwnerA, relayOwnerB, "")
+	c.Require().NoError(err, "foreign credential owner builds options")
+	servers, _ := roForeign.MCPSource(context.Background(), nil)
+	c.Require().Eq(1, len(servers), "central server resolved")
+	_, err = servers[0].Dial(context.Background())
+	c.Error(err, "foreign credential owner relayed through owner A's executor")
+
 	ro, err := ctrl.agentRuntimeOptionsFor(req, "c_relay_own", false, "", relayOwnerA, relayOwnerA, "")
 	c.Require().NoError(err, "own executor")
-	c.True(ro.MCPDial != nil, "no dialer for the owner's own executor")
+	c.True(ro.MCPSource != nil, "no MCP source for the owner's own executor")
+	servers, _ = ro.MCPSource(context.Background(), nil)
+	c.Require().Eq(1, len(servers), "central server resolved for the owner")
+	tr, err := servers[0].Dial(context.Background())
+	c.NoError(err, "own executor dials")
+	c.NotNil(tr, "transport for the owner's own executor")
 
 	ctrl.providers = &providers.Set{
 		DefaultProvider: "vmlx",

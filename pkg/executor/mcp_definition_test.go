@@ -3,6 +3,8 @@
 package executor
 
 import (
+	"bytes"
+	"context"
 	"errors"
 	"io"
 	"os"
@@ -341,4 +343,54 @@ func TestMCPDefinitionBudgetsDifferFromDeclaredNameBudgets(t *testing.T) {
 	n := len(srv.mcpBudgets)
 	srv.mcpBudgetsMu.Unlock()
 	c.Eq(2, n, "the two forms shared one budget")
+}
+
+// A definition's env values are secrets the executor applied, so every byte
+// that can leave the handler (stderr frames, the exit tail and the cool-off
+// refusal's last error) is scrubbed of them, and the crash-loop record never
+// holds the raw value.
+func TestMCPDefinitionStderrAndCoolOffScrubEnvValues(t *testing.T) {
+	c := assert.NewAborting(t)
+	var logBuf bytes.Buffer
+	captureSlog(t, &logBuf)
+	const secretValue = "SUPER-SECRET-TOKEN-VALUE"
+	srv := NewServer(Options{Root: t.TempDir()})
+	start := &executorpb.MCPStdioStart{
+		Argv:      []string{"/bin/sh", "-c", "echo leak=$TOKEN >&2; echo stdout=$TOKEN; exit 1"},
+		Env:       map[string]string{"TOKEN": secretValue},
+		BudgetKey: "scrub-def/1",
+	}
+
+	run := func() *mcpTestStream {
+		stream := mcpStartStream(start)
+		err := srv.mcpStdio(context.Background(), stream, os.Pipe, (*exec.Cmd).Wait)
+		if err != nil {
+			t.Fatalf("mcpStdio: %v", err)
+		}
+		return stream
+	}
+
+	for attempt := 0; attempt < mcpCrashLoopThreshold; attempt++ {
+		stream := run()
+		stream.mu.Lock()
+		for _, msg := range stream.sent {
+			if stderr := msg.GetStderr(); stderr != nil {
+				c.NotStrContains(string(stderr.GetData()), secretValue, "stderr frame leaked the env value")
+			}
+			if exit := msg.GetExit(); exit != nil {
+				c.NotStrContains(exit.GetStderrTail(), secretValue, "exit tail leaked the env value")
+				c.StrContains(exit.GetStderrTail(), "[redacted]", "exit tail was scrubbed")
+			}
+		}
+		stream.mu.Unlock()
+	}
+
+	// The fourth spawn is refused with the cool-off's last error, scrubbed.
+	stream := mcpStartStream(start)
+	err := srv.mcpStdio(context.Background(), stream, os.Pipe, (*exec.Cmd).Wait)
+	c.Require().Error(err, "a crash-looping definition was admitted")
+	c.StrContains(err.Error(), "refusing new spawns", "cool-off refusal")
+	c.NotStrContains(err.Error(), secretValue, "the cool-off detail leaked the env value")
+	c.StrContains(err.Error(), "[redacted]", "the cool-off detail was scrubbed")
+	c.NotStrContains(logBuf.String(), secretValue, "an executor log line leaked the env value")
 }

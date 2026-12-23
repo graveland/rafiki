@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"path/filepath"
 	"strings"
 	"time"
@@ -44,6 +45,8 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/mcpauthdb"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
+	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secretbox"
@@ -67,8 +70,15 @@ const mcpOwnerCleanupTimeout = 30 * time.Second
 type mcpOAuth struct {
 	engine *mcpoauth.Engine
 	store  mcpoauth.Store
-	why    string // non-empty = unavailable, the reason shown to users
-	log    *slog.Logger
+	// policy is the operator's destination allowlist. It is kept even when the
+	// engine is unavailable: a user definition's direct HTTP connection still
+	// uses StreamClient from it.
+	policy *mcpoauth.Policy
+	// defs is the definition manager an empty config_path login resolves
+	// against. nil when this daemon has no definitions store.
+	defs *mcpDefinitions
+	why  string // non-empty = unavailable, the reason shown to users
+	log  *slog.Logger
 }
 
 // newMCPOAuth builds the broker over one pool and the secretbox the provider
@@ -88,7 +98,7 @@ func newMCPOAuth(ctx context.Context, pool *pgxpool.Pool, box *secretbox.Box, po
 		if why == "" {
 			why = "MCP OAuth needs a database and RAFIKI_SECRETS_KEY; static or unauthenticated MCP servers still work"
 		}
-		return &mcpOAuth{why: why, log: log}
+		return &mcpOAuth{policy: policy, why: why, log: log}
 	}
 	store := mcpauthdb.New(pool, box)
 	engine, err := mcpoauth.NewEngine(ctx, mcpoauth.EngineOptions{
@@ -97,9 +107,24 @@ func newMCPOAuth(ctx context.Context, pool *pgxpool.Pool, box *secretbox.Box, po
 		Logger: log,
 	})
 	if err != nil {
-		return &mcpOAuth{why: fmt.Sprintf("MCP OAuth is unavailable: %v", err), log: log}
+		return &mcpOAuth{policy: policy, why: fmt.Sprintf("MCP OAuth is unavailable: %v", err), log: log}
 	}
-	return &mcpOAuth{engine: engine, store: store, why: "", log: log}
+	return &mcpOAuth{engine: engine, store: store, policy: policy, why: "", log: log}
+}
+
+// guardedStreamClient is the destination-checked HTTP client a direct HTTP MCP
+// definition always dials with, including when no OAuth grant is stored and
+// when the OAuth engine is unavailable: the operator's [mcp_oauth] policy is
+// compiled even with no RAFIKI_SECRETS_KEY. A nil policy behaves as the zero
+// policy, public HTTPS only.
+func (m *mcpOAuth) guardedStreamClient() *http.Client {
+	if m == nil || m.policy == nil {
+		// A nil *Policy is mcpoauth's documented public-HTTPS-only default and
+		// shares its one transport.
+		var nilPolicy *mcpoauth.Policy
+		return nilPolicy.StreamClient()
+	}
+	return m.policy.StreamClient()
 }
 
 // available reports whether MCP OAuth can be used at all, and why not when it
@@ -127,8 +152,8 @@ func (m *mcpOAuth) close() {
 	_ = m.engine.Close()
 }
 
-// passiveFactory is the out-of-band MCPHTTP factory for ONE owner's children,
-// or nil when this daemon can serve no stored credential.
+// passiveFactory is the out-of-band MCPHTTP factory for ONE owner's MCP
+// servers, or nil when this daemon can serve no stored credential.
 //
 // It is the single place the two named function types meet: mcpoauth's
 // PassiveFactory and tools' MCPHTTPFactory have the same signature and
@@ -237,6 +262,65 @@ func mcpServerEndpointFor(configPath, serverName string, purpose mcpEntryPurpose
 			serverName, key, mcpEntryVerb(purpose))
 	}
 	return entry.URL, nil
+}
+
+// entryEndpoint resolves the endpoint a login or entry-form logout names: an
+// exact config file entry when configPath is given, otherwise the caller's own
+// MCP definition.
+func (m *mcpOAuth) entryEndpoint(ctx context.Context, ownerUserID, configPath, serverName string, purpose mcpEntryPurpose) (string, error) {
+	if strings.TrimSpace(configPath) != "" {
+		return mcpServerEndpointFor(configPath, serverName, purpose)
+	}
+	return m.definitionEndpoint(ctx, ownerUserID, serverName, purpose)
+}
+
+// definitionEndpoint resolves one of the caller's live definitions to its URL,
+// refusing everything an interactive OAuth login cannot use: a stdio
+// definition, one on an executor, or one carrying an explicit Authorization
+// header.
+func (m *mcpOAuth) definitionEndpoint(ctx context.Context, ownerUserID, serverName string, purpose mcpEntryPurpose) (string, error) {
+	if strings.TrimSpace(serverName) == "" {
+		return "", mcpEntryRefused(purpose, "server is required: name the .mcp.json entry or your MCP definition")
+	}
+	if m == nil || m.defs == nil || m.defs.store == nil {
+		return "", mcpEntryRefused(purpose, "config_path is required: this daemon has no MCP definitions store")
+	}
+	if ownerUserID == "" {
+		return "", mcpEntryRefused(purpose, "config_path is required: an MCP definition belongs to a user")
+	}
+	d, err := m.defs.store.Get(ctx, ownerUserID, serverName)
+	if err != nil {
+		if errors.Is(err, mcpdefsdb.ErrNotFound) {
+			return "", mcpEntryRefused(purpose, "no MCP definition named %q, and no MCP config path was given", serverName)
+		}
+		// The store's text can name database internals; log it and answer an
+		// authored refusal.
+		if m.log != nil {
+			m.log.Warn("MCP OAuth: reading an MCP definition failed", "server", serverName, "error", err)
+		}
+		return "", mcpInvalidArgument(fmt.Sprintf("reading the MCP definition %q failed", serverName))
+	}
+	switch d.Method {
+	case mcpdefs.MethodStdio:
+		return "", mcpEntryRefused(purpose,
+			"server %q is a stdio definition: a local process carries no OAuth grant, so this entry is not one the daemon can log in or out", serverName)
+	case mcpdefs.MethodHTTP:
+	default:
+		return "", mcpEntryRefused(purpose, "server %q has an unknown method %q", serverName, d.Method)
+	}
+	if d.ExecutorID != "" {
+		return "", mcpEntryRefused(purpose,
+			"server %q runs on an executor: its transport and credentials live on the executor machine, so the daemon cannot resolve or log it in", serverName)
+	}
+	if key, ok := mcpAuthorizationHeader(d.Headers); ok {
+		return "", mcpEntryRefused(purpose,
+			"server %q sets an %s header in its definition: an explicit header disables stored OAuth for that entry, so remove the header (or the definition) and %s",
+			serverName, key, mcpEntryVerb(purpose))
+	}
+	if d.URL == "" {
+		return "", mcpEntryRefused(purpose, "server %q has no url: only a direct url definition can carry an OAuth grant", serverName)
+	}
+	return d.URL, nil
 }
 
 // mcpEntryVerb is the advice half of a refusal: what to do after removing the
@@ -386,7 +470,7 @@ func (m *mcpOAuth) BeginMcpLogin(
 			Code: protocol.ErrUnavailable, Message: why,
 		}
 	}
-	endpoint, err := mcpServerEndpoint(configPath, serverName)
+	endpoint, err := m.entryEndpoint(ctx, ownerUserID, configPath, serverName, mcpEntryForLogin)
 	if err != nil {
 		return connectapi.ProviderLoginBegin{}, err
 	}
@@ -457,7 +541,7 @@ func (m *mcpOAuth) DeleteMcpCredential(
 	} else {
 		// The logout purpose: an entry this daemon will not resolve still has to
 		// tell the user about --resource, which needs no config file at all.
-		endpoint, err := mcpServerEndpointFor(sel.ConfigPath, sel.Server, mcpEntryForLogout)
+		endpoint, err := m.entryEndpoint(ctx, ownerUserID, sel.ConfigPath, sel.Server, mcpEntryForLogout)
 		if err != nil {
 			return err
 		}

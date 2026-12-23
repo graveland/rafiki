@@ -108,22 +108,29 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 	// A claude preset fixes nothing but model/provider/executor/labels/
 	// prompts/budgets: every field that only a fundi child can honour is
 	// refused, in this order, so a request that sets several reports the
-	// first.
+	// first. mcp_servers applies to claude children too; it is refused for
+	// script children with the same wording.
 	if target == presets.KindClaude || target == presets.KindScript {
-		for _, bad := range []struct {
+		type fieldCheck struct {
 			field string
 			set   bool
-		}{
+		}
+		checks := []fieldCheck{
 			{"thinking", req.Thinking != ""},
 			{"tools", req.Tools != ""},
 			{"tools", req.NoBuiltinTools},
 			{"skills", len(req.Skills) > 0},
 			{"skills", req.NoSkills},
-			{"mcp_servers", len(req.MCPServers) > 0},
-			{"mcp_servers", req.NoMCP},
-			{"context_files", req.NoContextFiles},
-			{"system_prompt", req.SystemPrompt != ""},
-		} {
+		}
+		if target == presets.KindScript {
+			checks = append(checks,
+				fieldCheck{"mcp_servers", len(req.MCPServers) > 0},
+				fieldCheck{"mcp_servers", req.NoMCP})
+		}
+		checks = append(checks,
+			fieldCheck{"context_files", req.NoContextFiles},
+			fieldCheck{"system_prompt", req.SystemPrompt != ""})
+		for _, bad := range checks {
 			if bad.set {
 				return req, nil, &connectapi.ControllerError{
 					Code:    protocol.ErrInvalidArgs,
@@ -241,12 +248,9 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 		req.Skills = skillList
 		req.NoSkills = skillOff
 
-		mcpList, mcpOff, err := narrowAllowlist("mcp_servers", req.Preset, rec.MCPServers, req.MCPServers, req.NoMCP)
-		if err != nil {
-			return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
-		}
-		req.MCPServers = mcpList
-		req.NoMCP = mcpOff
+		// mcp_servers is not narrowed into one list here: Controller.Spawn builds
+		// the child's chain from the preset's set and the request's set as
+		// separate links, so a request inside a preset intersects with it.
 	}
 
 	// Secrets: the preset fills only a request that named nothing, the same

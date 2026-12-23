@@ -48,6 +48,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/eventlogdb"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
@@ -693,13 +694,26 @@ type Controller struct {
 	settingsLock func() func()
 
 	// mcpOAuth is the daemon's MCP OAuth broker: the interactive login engine
-	// the Control verbs reach, and the owner-bound passive factory every fundi
-	// child binds its direct-URL MCP servers through (RuntimeOptions.MCPHTTP).
-	// Nil on a Controller a test built by hand and on a daemon whose
-	// RAFIKI_SECRETS_KEY or database is missing: a child then dials exactly as
-	// it always did — unauthenticated, which is fine for a public server and
-	// produces the `rafiki mcp login` hint for a protected one.
+	// the Control verbs reach, the owner-bound passive factory a central
+	// direct-URL entry dials through, and the operator policy whose guarded
+	// stream client every direct HTTP definition uses. Nil on a Controller a
+	// test built by hand and on a daemon whose RAFIKI_SECRETS_KEY or database
+	// is missing: a definition still dials through the zero policy (public
+	// HTTPS only), and a central entry produces the `rafiki mcp login` hint
+	// for a protected one.
 	mcpOAuth *mcpOAuth
+
+	// mcpDefs is the MCP definition manager (store and connection tracking).
+	// Nil on a daemon with no database or a hand-built Controller.
+	mcpDefs *mcpDefinitions
+	// mcpLastResolved caches each child's last resolved MCP servers for a
+	// definitions-store outage. Guarded by mcpLastMu.
+	mcpLastMu       sync.Mutex
+	mcpLastResolved map[string][]tools.MCPServer
+	// mcpConns tracks open definition connections per owner so a user removal
+	// can close them. Guarded by mcpConnsMu.
+	mcpConnsMu sync.Mutex
+	mcpConns   map[string]map[*mcpOwnedConn]struct{}
 
 	// display-state refresh worker (see display_state_service.go). displayWake
 	// is nil on a hand-built Controller that never ran NewController, which is
@@ -2659,6 +2673,22 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		return protocol.SpawnResponseData{}, err
 	}
 
+	// The child's MCP server chain resolves ONCE here, next to the secret set:
+	// the parent's chain, then the preset's set, then the request's, and {"all"}
+	// when neither stated one. It is stored on the child row, and the runtime
+	// narrows it by the model's mcp_servers default at each launch. A script
+	// child starts no agent runtime and gets no chain.
+	if req.Kind != protocol.KindScript {
+		chain, err := c.resolveSpawnMCPChain(ctx, req, presetRec, owner)
+		if err != nil {
+			return protocol.SpawnResponseData{}, err
+		}
+		req.MCPChain = chain
+		if explicit := spawnMCPConfigPath(req); explicit != "" {
+			req.MCPConfig = explicit
+		}
+	}
+
 	if req.AdoptChildrenFrom != "" {
 		c.lineageBirth.Lock()
 		defer c.lineageBirth.Unlock()
@@ -3189,6 +3219,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		MCPConfig:          req.MCPConfig,
 		MCPServers:         req.MCPServers,
 		NoMCP:              req.NoMCP,
+		MCPChain:           req.MCPChain,
 		PromptTemplates:    req.PromptTemplates,
 		NoPromptTemplates:  req.NoPromptTemplates,
 		Themes:             req.Themes,
@@ -3613,6 +3644,7 @@ func (c *Controller) activateLiveChild(
 		MCPConfig:          snap.MCPConfig,
 		MCPServers:         snap.MCPServers,
 		NoMCP:              snap.NoMCP,
+		MCPChain:           snap.EffectiveMCPChain(),
 		PromptTemplates:    snap.PromptTemplates,
 		NoPromptTemplates:  snap.NoPromptTemplates,
 		Themes:             snap.Themes,
@@ -3735,29 +3767,32 @@ func (c *Controller) activateLiveChild(
 // conversation via --resume <id> (ResumeSession=SessionID).
 func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol.SpawnRequest {
 	req := protocol.SpawnRequest{
-		Kind:               snap.Kind,
-		ConfigDir:          snap.ConfigDir,
-		Name:               snap.Name,
-		Cwd:                snap.Cwd,
-		Provider:           snap.Provider,
-		Model:              snap.Model,
-		Thinking:           snap.Thinking,
-		APIKey:             apiKey,
-		NoSession:          snap.NoSession,
-		SessionDir:         snap.SessionDir,
-		ForkSession:        snap.ForkSession,
-		Tools:              strings.Join(snap.Tools, ","),
-		NoTools:            snap.NoTools,
-		NoBuiltinTools:     snap.NoBuiltinTools,
-		Routing:            snap.Routing, // resolved ONCE at the original spawn; resume never re-resolves
-		Extensions:         snap.Extensions,
-		NoExtensions:       snap.NoExtensions,
-		Skills:             snap.Skills,
-		NoSkills:           snap.NoSkills,
-		SkillsDirs:         snap.SkillsDirs,
-		MCPConfig:          snap.MCPConfig,
-		MCPServers:         snap.MCPServers,
-		NoMCP:              snap.NoMCP,
+		Kind:           snap.Kind,
+		ConfigDir:      snap.ConfigDir,
+		Name:           snap.Name,
+		Cwd:            snap.Cwd,
+		Provider:       snap.Provider,
+		Model:          snap.Model,
+		Thinking:       snap.Thinking,
+		APIKey:         apiKey,
+		NoSession:      snap.NoSession,
+		SessionDir:     snap.SessionDir,
+		ForkSession:    snap.ForkSession,
+		Tools:          strings.Join(snap.Tools, ","),
+		NoTools:        snap.NoTools,
+		NoBuiltinTools: snap.NoBuiltinTools,
+		Routing:        snap.Routing, // resolved ONCE at the original spawn; resume never re-resolves
+		Extensions:     snap.Extensions,
+		NoExtensions:   snap.NoExtensions,
+		Skills:         snap.Skills,
+		NoSkills:       snap.NoSkills,
+		SkillsDirs:     snap.SkillsDirs,
+		MCPConfig:      snap.MCPConfig,
+		MCPServers:     snap.MCPServers,
+		NoMCP:          snap.NoMCP,
+		// The stored chain, carried verbatim: resume and respawn never re-resolve
+		// MCP selection.
+		MCPChain:           snap.EffectiveMCPChain(),
 		PromptTemplates:    snap.PromptTemplates,
 		NoPromptTemplates:  snap.NoPromptTemplates,
 		Themes:             snap.Themes,
@@ -5137,6 +5172,9 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	// from handleChildExit — which never runs for a refused spawn, so the
 	// credential would stay live until a later mint triggered sweepMCPTokens.
 	c.forgetMCPToken(childID)
+	// An MCP definition's secret resolution during the failed build may have
+	// stored a Vault token for this child that will never exist.
+	c.endVaultForAbortedSpawn(childID)
 	// The script-output hook registers per-spawn state at spec-build time and
 	// creates the coalescer lazily on the child's first line; both live until
 	// handleChildExit takes them. A refused spawn has an output line's worth of
@@ -8254,6 +8292,14 @@ func (c *Controller) UserRm(ctx context.Context, username string) error {
 			slog.Warn("user removed: delete provider keys failed", "username", username, "error", err)
 		}
 	}
+	// MCP definitions belong to the user too: tombstone them with their cached
+	// tool lists and close every definition connection still open for them.
+	if c.mcpDefs != nil {
+		if err := c.mcpDefs.DeleteOwner(ctx, userID); err != nil {
+			slog.Warn("user removed: delete MCP definitions failed", "username", username, "error", err)
+		}
+	}
+	c.closeMCPDefinitionConns(userID)
 	// The MCP grants go the same way, with the order the design fixes: local
 	// invalidation FIRST (cancel this daemon's pending logins, then advance
 	// every grant/binding/endpoint fence), and only a bounded best-effort

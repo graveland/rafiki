@@ -202,8 +202,6 @@ func TestApplyPresetClaudeRejectsFundiFields(t *testing.T) {
 		{"tools", protocol.SpawnRequest{NoBuiltinTools: true}},
 		{"skills", protocol.SpawnRequest{Skills: []string{"s"}}},
 		{"skills", protocol.SpawnRequest{NoSkills: true}},
-		{"mcp_servers", protocol.SpawnRequest{MCPServers: []string{"m"}}},
-		{"mcp_servers", protocol.SpawnRequest{NoMCP: true}},
 		{"context_files", protocol.SpawnRequest{NoContextFiles: true}},
 		{"system_prompt", protocol.SpawnRequest{SystemPrompt: "sp"}},
 	} {
@@ -216,6 +214,24 @@ func TestApplyPresetClaudeRejectsFundiFields(t *testing.T) {
 			assert.NewAborting(t).Eq(want, msg, "message")
 		})
 	}
+}
+
+// A claude preset accepts mcp_servers: the field applies to claude children
+// too, and the chain keeps the request's own set alongside the preset's.
+func TestApplyPresetClaudeAcceptsMCPServers(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakePresetStore("owner-1", presets.Record{
+		ID: 7, Name: "cp", Kind: presets.KindClaude, Labels: map[string]string{},
+	})
+	c := presetController(store)
+	got, _, err := c.applyPreset(context.Background(), protocol.SpawnRequest{
+		Preset: "cp", MCPServers: []string{"linear-acme"},
+	}, "owner-1")
+	ck.NoError(err, "a claude preset with mcp_servers")
+	ck.EqDiff([]string{"linear-acme"}, got.MCPServers, "the request's set is left for the spawn chain")
+	got, _, err = c.applyPreset(context.Background(), protocol.SpawnRequest{Preset: "cp", NoMCP: true}, "owner-1")
+	ck.NoError(err, "a claude preset with no_mcp")
+	ck.True(got.NoMCP, "NoMCP = false, want true")
 }
 
 func intPtr(i int) *int { return &i }

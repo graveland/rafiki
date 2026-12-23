@@ -210,6 +210,19 @@ func TestResumeRequestFromSnapshotCarriesMCPServersAndNoMCP(t *testing.T) {
 	c.True(off.NoMCP, "NoMCP = false, want true — a resumed child silently regains MCP it was spawned without")
 }
 
+// TestResumeRequestFromSnapshotCarriesTheStoredMCPChain pins that resume and
+// respawn carry the stored chain rather than rebuilding it.
+func TestResumeRequestFromSnapshotCarriesTheStoredMCPChain(t *testing.T) {
+	c := assert.NewCollecting(t)
+	snap := childstore.Snapshot{
+		Kind:     protocol.KindFundi,
+		Model:    "anthropic/claude-sonnet-5",
+		MCPChain: [][]string{{"all"}, {"linear-*", "github"}},
+	}
+	req := resumeRequestFromSnapshot(snap, "")
+	c.EqDeep(snap.MCPChain, req.MCPChain, "MCPChain")
+}
+
 // TestBuildAgentArgv_NoSkillsAndDefaults confirms the no-skills / minimal
 // request path emits only --spill-dir plus whatever ExtraArgs were given, with
 // none of the optional flags present when the request leaves them empty.

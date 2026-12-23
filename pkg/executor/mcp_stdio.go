@@ -348,6 +348,32 @@ type mcpStartPlan struct {
 	display      string
 	budgetKey    string
 	declaredName string
+	// scrub hides every definition env value a process could echo. It is nil
+	// for a declared name, whose operator-supplied env is not a secret carrier
+	// from the daemon.
+	scrub func(string) string
+}
+
+// redact hides the definition's env values in text before it leaves the
+// handler through a stderr frame, the exit tail, the crash-loop record or a
+// log line.
+func (p mcpStartPlan) redact(text string) string {
+	if p.scrub == nil {
+		return text
+	}
+	return p.scrub(text)
+}
+
+// redactError is redact for an error value, keeping nil nil.
+func (p mcpStartPlan) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	if scrubbed := p.redact(text); scrubbed != text {
+		return errors.New(scrubbed)
+	}
+	return err
 }
 
 // resolveMCPStart validates one MCPStdioStart and resolves it to a plan. It
@@ -408,6 +434,7 @@ func (s *Server) resolveMCPStart(start *executorpb.MCPStdioStart) (mcpStartPlan,
 		env:       s.definitionEnv(env),
 		display:   budgetKey,
 		budgetKey: mcpBudgetKeyDefPrefix + budgetKey,
+		scrub:     mcpEnvScrubber(env),
 	}, nil
 }
 
@@ -444,6 +471,36 @@ func (s *Server) definitionEnv(extra map[string]string) []string {
 		out = append(out, k+"="+extra[k])
 	}
 	return out
+}
+
+// mcpEnvScrubber builds a text redactor for one definition's env values. Every
+// non-empty value is replaced, longest first, so a value that contains another
+// is not left half-redacted.
+func mcpEnvScrubber(env map[string]string) func(string) string {
+	if len(env) == 0 {
+		return nil
+	}
+	values := make([]string, 0, len(env))
+	for _, v := range env {
+		if v != "" {
+			values = append(values, v)
+		}
+	}
+	if len(values) == 0 {
+		return nil
+	}
+	sort.Slice(values, func(i, j int) bool {
+		if len(values[i]) != len(values[j]) {
+			return len(values[i]) > len(values[j])
+		}
+		return values[i] < values[j]
+	})
+	return func(text string) string {
+		for _, v := range values {
+			text = strings.ReplaceAll(text, v, "[redacted]")
+		}
+		return text
+	}
 }
 
 // mcpSink serializes sends on one stream. Connect's server-side BidiStream is
@@ -537,15 +594,15 @@ func (s *Server) mcpStdio(
 	// reasoning as AdminServer.Launch's hand-built stderr pipe).
 	stdinR, stdinW, err := openPipe()
 	if err != nil {
-		budget.noteFailure(err.Error())
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdin pipe: %w", display, err))
+		budget.noteFailure(plan.redact(err.Error()))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdin pipe: %w", display, plan.redactError(err)))
 	}
 	stdoutR, stdoutW, err := openPipe()
 	if err != nil {
 		stdinR.Close()
 		stdinW.Close()
-		budget.noteFailure(err.Error())
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdout pipe: %w", display, err))
+		budget.noteFailure(plan.redact(err.Error()))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stdout pipe: %w", display, plan.redactError(err)))
 	}
 	stderrR, stderrW, err := openPipe()
 	if err != nil {
@@ -553,8 +610,8 @@ func (s *Server) mcpStdio(
 		stdinW.Close()
 		stdoutR.Close()
 		stdoutW.Close()
-		budget.noteFailure(err.Error())
-		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stderr pipe: %w", display, err))
+		budget.noteFailure(plan.redact(err.Error()))
+		return connect.NewError(connect.CodeInternal, fmt.Errorf("mcp stdio: %q: stderr pipe: %w", display, plan.redactError(err)))
 	}
 	cmd.Stdin = stdinR
 	cmd.Stdout = stdoutW
@@ -566,7 +623,7 @@ func (s *Server) mcpStdio(
 	}
 	if err := cmd.Start(); err != nil {
 		closeAll()
-		budget.noteFailure(err.Error())
+		budget.noteFailure(plan.redact(err.Error()))
 		// Only a definition's argv is reported this way: the declared form has
 		// always answered Unavailable, and a failed chdir to --root also
 		// matches os.ErrNotExist without meaning the program is missing.
@@ -575,7 +632,7 @@ func (s *Server) mcpStdio(
 				fmt.Errorf("%q was not found on this machine; use an absolute path", argv[0]))
 		}
 		return connect.NewError(connect.CodeUnavailable,
-			fmt.Errorf("mcp stdio: spawning %q: %w", argv[0], err))
+			fmt.Errorf("mcp stdio: spawning %q: %w", argv[0], plan.redactError(err)))
 	}
 	// The child holds its own copies now. The parent's copies of the three
 	// child-side ends must go, or the pumps would never see EOF.
@@ -702,7 +759,7 @@ func (s *Server) mcpStdio(
 		for {
 			n, rerr := stderrR.Read(buf)
 			if n > 0 {
-				chunk := append([]byte(nil), buf[:n]...)
+				chunk := []byte(plan.redact(string(buf[:n])))
 				ring.append(chunk)
 				sink.trySend(&executorpb.MCPStdioResponse{
 					Msg: &executorpb.MCPStdioResponse_Stderr{Stderr: &executorpb.MCPStdioStderr{Data: chunk}},
@@ -732,7 +789,7 @@ func (s *Server) mcpStdio(
 					stdinDone <- nil
 				} else {
 					stdinDone <- nil
-					slog.Debug("executor: mcp stdio stream ended", "name", display, "error", rerr)
+					slog.Debug("executor: mcp stdio stream ended", "name", display, "error", plan.redactError(rerr))
 				}
 				return
 			}
@@ -747,7 +804,7 @@ func (s *Server) mcpStdio(
 				if _, werr := stdinW.Write(data); werr != nil {
 					// A write to a dead process's stdin is the process being
 					// gone, which the exit frame reports properly.
-					slog.Debug("executor: mcp stdio stdin write failed", "name", display, "error", werr)
+					slog.Debug("executor: mcp stdio stdin write failed", "name", display, "error", plan.redactError(werr))
 					stdinDone <- nil
 					return
 				}
@@ -817,10 +874,10 @@ func (s *Server) mcpStdio(
 			signal = ws.Signal().String()
 		}
 	}
-	tail := ring.tail()
+	tail := plan.redact(ring.tail())
 	budget.noteExit(killedByUs.Load(), time.Since(startedAt),
 		fmt.Sprintf("(%s): %s", mcpExitStatus(code, signal), tail))
-	slog.Info("executor: mcp server exited", "name", display, "pid", pid, "exitCode", code, "signal", signal, "error", waitErr)
+	slog.Info("executor: mcp server exited", "name", display, "pid", pid, "exitCode", code, "signal", signal, "error", plan.redactError(waitErr))
 
 	if pumpErr != nil {
 		return pumpErr

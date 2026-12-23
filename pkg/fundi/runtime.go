@@ -159,27 +159,9 @@ type RuntimeOptions struct {
 	MCPServers string
 	// NoMCP disables MCP entirely, overriding MCPConfig even when it is set.
 	NoMCP bool
-	// MCPDial builds the transport for a server declared with via_executor —
-	// one that lives on an executor's machine rather than this process's. The
-	// daemon supplies it, having already resolved which executor serves each
-	// declared name at spawn time; nil means this process has no executor
-	// plane (the standalone `rafikid fundi`, and every daemon with no pool), in
-	// which case a via_executor server fails with a message naming the knobs
-	// that would enable it rather than silently dialling localhost.
-	MCPDial tools.MCPDialer
-	// MCPHTTP builds the HTTP side of a DIRECT-URL entry — the OAuth handler and
-	// guarded client the streamable transport dials with — from the owner's
-	// stored credentials. The daemon supplies it; nil means this process holds no
-	// such credentials (the standalone `rafikid fundi`), and a direct-URL entry
-	// then dials exactly as it did before the seam existed. It is consulted only
-	// for an entry that sets url and carries no Authorization header of its own:
-	// stdio, via_executor and explicitly authenticated entries never reach it.
-	// The concrete factory lives in pkg/mcpoauth (see
-	// docs/reference/mcp-oauth.md).
-	MCPHTTP tools.MCPHTTPFactory
 	// MCPSource resolves this agent's servers. It runs at start and at every
 	// rebuild. When nil, the servers come from MCPConfig as before. With a
-	// source set, MCPConfig, MCPServers, MCPDial and MCPHTTP are ignored.
+	// source set, MCPConfig and MCPServers are ignored.
 	//
 	// MCPSource has no error return: a source that cannot read its store must
 	// return the servers it returned last time, because an empty answer means
@@ -1098,7 +1080,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		// Filter before connecting anything, so a restricted server is never
 		// even attempted, not merely hidden after connecting.
 		mcpCfg.MCPServers = filterMCPServers(mcpCfg.MCPServers, opts.MCPServers)
-		servers := tools.MCPServersFromConfig(mcpCfg, mergedEnv, opts.MCPDial, opts.MCPHTTP)
+		servers := tools.MCPServersFromConfig(mcpCfg, mergedEnv, nil, nil)
 		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
 		mcpShutdown = mcpSet.Close
 		mcpServers = func(context.Context) ([]tools.MCPServer, []string) { return servers, nil }
