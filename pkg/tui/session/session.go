@@ -10,6 +10,7 @@ package session
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"image"
 	_ "image/gif"  // registered for DecodeConfig
@@ -22,6 +23,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inject"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // Kind identifies what kind of conversational unit a Block is.
@@ -43,6 +45,13 @@ const (
 	// these unless asked, and it is a kind of its own rather than KindSystem
 	// because KindSystem (errors, compaction boundaries) is always worth seeing.
 	KindInjected
+	// KindResult is a top-level agent's recorded agent_result verdict. The
+	// daemon publishes it on the child's own event log as a ScriptReport of
+	// protocol.ResultKind; it renders as the agent's reply with a result tag,
+	// which is why it is its own kind and not KindAssistant — the model produced
+	// no conversation turn here, and LastAssistant and the settle logic must
+	// never treat it as one.
+	KindResult
 )
 
 // ToolCall is one tool invocation inside an assistant turn.
@@ -222,6 +231,12 @@ type Session struct {
 	// turnStart is the ts of the open turn's TurnStart, zero between turns.
 	// History carries no turn events, so a replayed turn has no duration.
 	turnStart time.Time
+	// seededResult is the raw JSON payload of a result block backfilled from
+	// ChildSummary.result (AppendResult). A focus replay that later delivers
+	// that very event is a duplicate of what the block already shows, not a
+	// new verdict; the first result event that differs — or arrives after the
+	// duplicate was absorbed — appends normally and clears this.
+	seededResult string
 }
 
 // stamp returns the time a block built right now belongs to: the event's own
@@ -498,12 +513,32 @@ func (s *Session) applyPayload(ev *rafikiv1.Event) {
 		// the payload carries no cursor semantics of its own.
 		s.applyScriptOutput(p.ScriptOutput)
 	case *rafikiv1.Event_ScriptReport:
-		s.Blocks = append(s.Blocks, Block{
-			Kind:  KindSystem,
-			At:    s.stamp(),
-			Text:  scriptReportText(p.ScriptReport),
-			Final: true,
-		})
+		if p.ScriptReport.GetKind() == protocol.ResultKind {
+			data := p.ScriptReport.GetDataJson()
+			if s.seededResult != "" && s.seededResult == data {
+				// The focus replay caught up with the verdict the summary
+				// backfill already rendered: one verdict, one block.
+				s.seededResult = ""
+				break
+			}
+			s.seededResult = ""
+			// A top-level agent's verdict: rendered as its result, close to an
+			// assistant reply with result decoration, rather than as one more
+			// system report line.
+			s.Blocks = append(s.Blocks, Block{
+				Kind:  KindResult,
+				At:    s.stamp(),
+				Text:  ResultText(data),
+				Final: true,
+			})
+		} else {
+			s.Blocks = append(s.Blocks, Block{
+				Kind:  KindSystem,
+				At:    s.stamp(),
+				Text:  scriptReportText(p.ScriptReport),
+				Final: true,
+			})
+		}
 		s.recomputeFinalized()
 	case *rafikiv1.Event_SystemMessage:
 		s.applySystemMessage(p.SystemMessage)
@@ -577,6 +612,48 @@ func scriptReportText(sr *rafikiv1.ScriptReport) string {
 		text += " " + strings.Join(strings.Fields(data), " ")
 	}
 	return text
+}
+
+// ResultText unwraps a stored result's JSON payload for display: the
+// agent_result tool stores its verdict as a JSON string, so the decoded string
+// is what a reader should see; any other JSON value — a script's structured
+// result — stays verbatim.
+func ResultText(data string) string {
+	var text string
+	if err := json.Unmarshal([]byte(data), &text); err == nil {
+		return text
+	}
+	return data
+}
+
+// AppendResult appends a KindResult block from a raw stored result payload
+// (ChildSummary.result: a JSON string for agent_result, any JSON value for a
+// script caller) unless the session already holds one.
+//
+// It exists for the BACKFILL case: the stored ChildSummary.result is the only
+// record of a verdict logged before this client attached. A live result
+// arrives as a ScriptReport event and lands here through Apply; a non-script
+// child's history fetch reads conversation rows and the focus stream resumes
+// at the log head captured before the fetch, so an earlier event is never
+// replayed and the summary is the fallback. It reports whether it appended.
+func (s *Session) AppendResult(data string) bool {
+	if data == "" {
+		return false
+	}
+	for _, b := range s.Blocks {
+		if b.Kind == KindResult {
+			return false
+		}
+	}
+	s.Blocks = append(s.Blocks, Block{
+		Kind:  KindResult,
+		At:    s.stamp(),
+		Text:  ResultText(data),
+		Final: true,
+	})
+	s.seededResult = data
+	s.recomputeFinalized()
+	return true
 }
 
 // retryScheduleText renders the will_retry=true schedule line. The fire

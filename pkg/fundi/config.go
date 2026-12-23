@@ -100,7 +100,9 @@ type Config struct {
 	// background jobs, so tell it to end its turn rather than poll.
 	Wait bool
 	// Outcome emits the reporting section: the child has agent_result, so its
-	// turn end is something a watching parent needs to be told.
+	// turn end is something a watching parent needs to be told. BuildRuntime
+	// suppresses it for a top-level agent (RuntimeOptions.TopLevel): it has no
+	// parent watching.
 	Outcome bool
 	// Questions emits the asking-the-operator section: the child has the
 	// question tools, so how to ask (and how to fall back when it cannot) is

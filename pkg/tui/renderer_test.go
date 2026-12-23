@@ -1041,3 +1041,14 @@ func TestFoldedRowsNeverExceedTheWidth(t *testing.T) {
 		}
 	}
 }
+
+// A KindResult block renders as the agent's verdict under its own tag row:
+// close to an assistant reply, marked as a result.
+func TestRenderResultBlock(t *testing.T) {
+	c := assert.NewCollecting(t)
+	r := newRenderer()
+	r.width = 80
+	out := ansi.Strip(r.renderBlock(session.Block{Kind: session.KindResult, Text: "DONE — two findings", Final: true}))
+	c.StrContains(out, "✓ result", "result tag row")
+	c.StrContains(out, "DONE — two findings", "verdict body")
+}

@@ -407,6 +407,13 @@ type ToolOpts struct {
 	// Parent, when non-nil, gives this caller agent_report and agent_result.
 	Parent ParentReporter
 
+	// TopLevel marks the calling agent as having no parent in the agent tree
+	// (spawned by an operator or an MCP client). agent_result still
+	// materializes for it — as an optional verdict channel clients surface —
+	// but its description is the top-level one rather than the parent-framed
+	// one, which promises a notification no parent will ever receive.
+	TopLevel bool
+
 	// Schedules backs CronCreate/CronDelete/CronList/ScheduleWakeup, bound
 	// to this agent's own child id by the daemon. Nil declines all four.
 	Schedules ScheduleManager

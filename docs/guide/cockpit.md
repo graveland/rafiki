@@ -65,6 +65,14 @@ replays for a script row. A live script child's status is `running` from
 spawn to exit — output never moves it — and its `cost_usd` is its subtree's
 spend, the fundi and claude children it spawned priced into it.
 
+A TOP-LEVEL agent's recorded `agent_result` arrives as a `script_report` event
+of kind `result`: the pane renders it as a `✓ result` block — the verdict as
+flush-left prose like an assistant reply, under its own tag row — and when
+the client attached after the verdict was recorded, the block is backfilled
+from `ChildSummary.result` (the stored copy, since the event is only live on
+the log). A parented child's result instead rides its parent's settle
+fragment.
+
 ## Keys
 
 The agent rail indents the whole row two columns per tree level. Each row reserves

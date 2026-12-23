@@ -163,3 +163,58 @@ func TestParentToolsDeclineWithoutReporter(t *testing.T) {
 		}
 	}
 }
+
+// prRunTopLevel is prRun for a top-level caller: the same two tools with the
+// TopLevel flag set, which is what the daemon binds for a child with no parent.
+func prRunTopLevel(t *testing.T, rep *prFakeReporter, name, input string) (string, error) {
+	t.Helper()
+	reg := DefaultBlueprint.MaterializeOnly(ToolOpts{Parent: rep, TopLevel: true}, []string{"agent_report", "agent_result"})
+	res, err := reg.Execute(context.Background(), name, json.RawMessage(input))
+	return res.Text, err
+}
+
+// TestAgentResultTopLevelDescriptionIsNotParentFramed pins the top-level
+// split: the tool stays (clients surface its verdict), but neither its
+// description nor its result-field schema may promise a parent notification —
+// a top-level agent has no parent and its ordinary reply already ends its
+// turn. The parented spelling is asserted beside it so the split is two-sided.
+func TestAgentResultTopLevelDescriptionIsNotParentFramed(t *testing.T) {
+	c := assert.NewCollecting(t)
+	rep := &prFakeReporter{}
+
+	tool, err := (&AgentResultBlueprint{}).Materialize(ToolOpts{Parent: rep, TopLevel: true})
+	c.Require().NoError(err, "Materialize")
+	c.Require().NotNil(tool, "top-level agent_result must still materialize: clients surface its verdict")
+	desc := tool.Description()
+	c.StrContains(desc, "You have no parent", "top-level description")
+	c.StrContains(desc, "operator's clients", "top-level description")
+	for _, phrase := range []string{"ALWAYS call", "your parent learns", "your parent sees"} {
+		c.NotStrContains(desc, phrase, "top-level description keeps parent-framed wording %q", phrase)
+	}
+	schema, err := json.Marshal(tool.InputSchema())
+	c.Require().NoError(err, "marshal schema")
+	c.NotStrContains(string(schema), "your parent", "top-level result schema still promises a parent")
+
+	parented, err := (&AgentResultBlueprint{}).Materialize(ToolOpts{Parent: rep})
+	c.Require().NoError(err, "Materialize(parented)")
+	c.StrContains(parented.Description(), "ALWAYS call", "parented description")
+}
+
+// TestAgentResultTopLevelTellsTheModelClientsSurfaceIt pins the execution half
+// of the top-level split: the tool result says what actually happens (clients
+// surface it), not the parented settle-notification promise. agent_report
+// stays available to the same caller — a top-level note reaches the operator.
+func TestAgentResultTopLevelTellsTheModelClientsSurfaceIt(t *testing.T) {
+	c := assert.NewCollecting(t)
+	rep := &prFakeReporter{}
+	out, err := prRunTopLevel(t, rep, "agent_result", `{"result":"DONE"}`)
+	c.NoError(err, "agent_result")
+	c.Eq("result recorded; clients can surface it as this agent's verdict\n", out, "result text")
+	c.Len(rep.results, 1, "SetResult calls")
+	c.Eq("DONE", rep.results[0], "result")
+
+	out, err = prRunTopLevel(t, rep, "agent_report", `{"message":"still working"}`)
+	c.NoError(err, "agent_report")
+	c.Eq("reported\n", out, "agent_report result text")
+	c.Len(rep.reported, 1, "Report calls")
+}

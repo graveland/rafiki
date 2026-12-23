@@ -482,6 +482,11 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// boundary (excluding self); lifecycle operations stay subtree-scoped
 	// (newControllerSpawner).
 	isChild := id.Via == server.ProvenanceChildToken
+	// A top-level child has no parent to settle to. agent_result still
+	// materializes for it — as an optional verdict channel clients surface —
+	// but its description is the top-level spelling rather than the parent-framed
+	// text that promises a notification no parent will receive.
+	topLevel := isChild && topLevelChild(ctrl.st, id.ChildID)
 	// A request inside an existing session needs no tool server: the SDK reads
 	// only its protocol versions (see versionProbe). The nil answers stay
 	// ahead of this, so an uncredentialed caller is refused exactly as before.
@@ -538,6 +543,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// same nil-means-decline rule Agents follows).
 	if isChild {
 		opts.Parent = newParentReporter(ctrl, id.ChildID)
+		opts.TopLevel = topLevel
 		opts.ChildID = id.ChildID
 		if s, ok := ctrl.st.Get(id.ChildID); ok && isPinAgent(s) {
 			opts.Context = contextService{ctrl, id.ChildID}
@@ -717,10 +723,14 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		track = func(ss *mcp.ServerSession) { f.trackChildSession(childID, ss) }
 	}
 
+	descs := mcpToolDescriptions
+	if isChild && topLevel {
+		descs = mcpTopLevelToolDescriptions
+	}
 	srv := mcpserver.New(mcpserver.Options{
 		Tools:           toolset,
 		DecorateSuccess: f.bashPosts.noticeDecorator(id.ChildID, opts.Notices, opts.Scrub),
-		Descriptions:    mcpToolDescriptions,
+		Descriptions:    descs,
 		ServerOptions:   settlementHooksFor(owner, track),
 		RegisterSession: settlementRegistrationFor(owner, track),
 		Version:         f.version,
@@ -1198,6 +1208,21 @@ var mcpToolDescriptions = func() map[string]string {
 		"pymodule_get":    get.Description() + mcpPymoduleRunPointer,
 		"pymodule_delete": del.Description() + mcpPymoduleRunPointer,
 	}
+}()
+
+// mcpTopLevelToolDescriptions is mcpToolDescriptions for a TOP-LEVEL child
+// caller: the same surface with agent_result's parent-framed description (and
+// schema note, which the tool itself carries) replaced by the top-level one.
+// A per-caller map is built once because the rest of the surface is
+// caller-kind-neutral, and the SDK applies the map at server construction, so a
+// tool's own Description method never wins on this face.
+var mcpTopLevelToolDescriptions = func() map[string]string {
+	m := make(map[string]string, len(mcpToolDescriptions))
+	for k, v := range mcpToolDescriptions {
+		m[k] = v
+	}
+	m["agent_result"] = mcpSurfacePrefix + tools.AgentResultDescription(true)
+	return m
 }()
 
 // registerSettlementSession adds one session to the settlement registry under

@@ -181,6 +181,14 @@ func scriptReportFragment(childID, name, kind, dataJSON string) string {
 // rides a later settle fragment. A script child's result is the work product
 // of its whole run and is never cleared this way.
 //
+// A TOP-LEVEL child has nobody to settle to, so the stored result would be
+// written and never read: SetResult also publishes it to the child's own
+// durable event log as a ScriptReport of protocol.ResultKind, the event every
+// client already decodes, so the TUI and API consumers can surface the verdict
+// — live and again on a cursor replay. A parented child's result stays off the
+// log: its parent's settle fragment is the one delivery, and a second copy
+// would duplicate it in the child's own transcript.
+//
 // The in-memory session is updated first, then the durable row is written from
 // the same snapshot — the same order every other persistent field write uses,
 // so a crash between the two leaves at worst a stale row, never a phantom
@@ -206,6 +214,16 @@ func (h scriptHub) SetResult(ctx context.Context, callerID, resultJSON string) e
 		// Warn, don't fail: the caller's result IS recorded in memory, and the
 		// next ordinary writeRecord (status change, exit) carries it.
 		slog.Warn("persist script result", "childId", callerID, "error", err)
+	}
+	if parent, hasParent := h.c.st.ParentOf(callerID); !hasParent || parent == "" {
+		h.c.publishEvent(callerID, &rafikiv1.Event{
+			ChildId: callerID,
+			Ts:      timestamppb.Now(),
+			Payload: &rafikiv1.Event_ScriptReport{ScriptReport: &rafikiv1.ScriptReport{
+				Kind:     protocol.ResultKind,
+				DataJson: resultJSON,
+			}},
+		})
 	}
 	return nil
 }

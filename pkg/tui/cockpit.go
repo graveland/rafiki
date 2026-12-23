@@ -1447,6 +1447,7 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			s.ApplyHistory(ev)
 		}
 		c.seedScrollback(msg.childID, false, s, msg.events)
+		c.seedResultFromSummary(msg.childID, s)
 		// The message may have been persisted while this child was not being
 		// streamed, in which case the history is the acknowledgement. Only a
 		// fundi row is retired here: a fetched transcript cannot say whether a
@@ -3946,6 +3947,28 @@ func (c *Cockpit) historyCmd(childID string) tea.Cmd {
 		events, err := c.getTranscriptPage(childID, false, time.Time{})
 		return historyMsg{childID: childID, after: after, events: events, err: err}
 	}
+}
+
+// seedResultFromSummary appends a top-level agent's stored verdict as a
+// KindResult block when the fetched transcript does not already carry one.
+//
+// A result recorded while this client was not watching reaches the pane only
+// as a ScriptReport event on the child's durable event log — and the focus
+// stream resumes at the watermark captured before the history fetch, so that
+// event is never replayed to a client that attached afterwards. A non-script
+// child's history fetch reads conversation rows, which never include the
+// report. ChildSummary.result is the daemon's stored copy of the latest
+// verdict (cleared when the child's next turn starts), and the rail row
+// carries it from ListChildren. Only a top-level child publishes its result
+// this way — a parented child's rides its parent's settle fragment — so the
+// parentless check mirrors the daemon's publication rule and a parented child
+// never grows a result block that no live event would ever have produced.
+func (c *Cockpit) seedResultFromSummary(childID string, s *session.Session) {
+	n, ok := c.rail.Get(childID)
+	if !ok || n.ParentID != "" || n.Result == "" {
+		return
+	}
+	s.AppendResult(n.Result)
 }
 
 // startFocus opens the subscription for childID resuming after ordinal.

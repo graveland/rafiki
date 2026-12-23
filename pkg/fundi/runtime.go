@@ -365,6 +365,15 @@ type RuntimeOptions struct {
 	// fundi` process, which has no parent to report to.
 	Parent tools.ParentReporter
 
+	// TopLevel marks this child as having no parent in the agent tree. It
+	// reaches two gates, both about a parent that does not exist: the
+	// Reporting-back prompt section (Outcome below) is suppressed, and
+	// agent_result's description says the verdict is for the operator's
+	// clients rather than for a parent's settle notification. The tool itself
+	// stays available: a top-level agent's result is published to its own
+	// event log so clients can surface it.
+	TopLevel bool
+
 	// Schedules backs the four schedule tools; nil declines them.
 	Schedules tools.ScheduleManager
 
@@ -956,6 +965,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		ExecutorInstaller:  opts.ExecutorInstaller,
 		Executors:          opts.Executors,
 		Parent:             opts.Parent,
+		TopLevel:           opts.TopLevel,
 		Schedules:          opts.Schedules,
 		Quota:              opts.Quota,
 		Conversations:      opts.Conversations,
@@ -1111,7 +1121,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		SkillsInventory:        skills.SkillsInventory(discovered),
 		Recall:                 recallGuidance,
 		Wait:                   canWait(registry),
-		Outcome:                canReport(registry),
+		Outcome:                canReport(registry) && !opts.TopLevel,
 		Questions:              opts.Questions != nil,
 		CompactGuidance:        opts.Compact != nil && registry.Retains((tools.CompactBlueprint{}).Name()),
 		Cwd:                    opts.Cwd,

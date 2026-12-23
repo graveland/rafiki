@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tui/rail"
 
 	"github.com/multigres/testkit/assert"
@@ -938,4 +939,45 @@ func TestApplySpawnAdoptionRegroupsWorker(t *testing.T) {
 	grandchild, ok := r.Get("grandchild")
 	ck.True(ok)
 	ck.Eq("worker", grandchild.ParentID)
+}
+
+// Seed and Reconcile both carry ChildSummary.result onto the node: it is the
+// backfill source for a top-level agent's verdict a client attached too late
+// to receive as an event.
+func TestSeedCarriesTheStoredResult(t *testing.T) {
+	c := assert.NewCollecting(t)
+	r := rail.New()
+	s := summary("c_top", "top", "", "idle", 3)
+	s.Result = `"DONE"`
+	r.Seed([]*rafikiv1.ChildSummary{s})
+	n, ok := r.Get("c_top")
+	c.Require().True(ok, "node")
+	c.Eq(`"DONE"`, n.Result, "seeded result")
+
+	s.Result = ""
+	r.Reconcile([]*rafikiv1.ChildSummary{s})
+	n, _ = r.Get("c_top")
+	c.Eq("", n.Result, "cleared result after reconcile")
+}
+
+// A top-level agent's result event updates the rail node's Result, so a focus
+// fetch issued after the rail tier saw the event can backfill it even though
+// the focus stream resumes past the event's ordinal.
+func TestApplyResultReportFoldsIntoResult(t *testing.T) {
+	c := assert.NewCollecting(t)
+	r := rail.New()
+	r.Seed([]*rafikiv1.ChildSummary{summary("c_top", "top", "", "streaming", 0)})
+	r.Apply(&rafikiv1.Event{ChildId: "c_top", Payload: &rafikiv1.Event_ScriptReport{
+		ScriptReport: &rafikiv1.ScriptReport{Kind: protocol.ResultKind, DataJson: `"DONE"`},
+	}})
+	n, ok := r.Get("c_top")
+	c.Require().True(ok, "node")
+	c.Eq(`"DONE"`, n.Result, "result folded from the event")
+
+	// A non-result report (agent_report) is not a verdict and must not touch it.
+	r.Apply(&rafikiv1.Event{ChildId: "c_top", Payload: &rafikiv1.Event_ScriptReport{
+		ScriptReport: &rafikiv1.ScriptReport{Kind: "progress", DataJson: `"working"`},
+	}})
+	n, _ = r.Get("c_top")
+	c.Eq(`"DONE"`, n.Result, "progress report must not replace the verdict")
 }

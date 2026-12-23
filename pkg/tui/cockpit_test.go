@@ -3642,3 +3642,53 @@ func TestSearchRailToggleIsInTheFooter(t *testing.T) {
 	footer := ansi.Strip(c.footerHints())
 	ck.StrContains(footer, c.keys.SearchToggle.Help().Key, "the footer is missing the search toggle")
 }
+
+// A top-level agent's stored verdict is backfilled into a freshly fetched
+// transcript. The result event is live on the child's event log only for a
+// session that was already watching: the focus stream resumes at the watermark
+// captured before the history fetch, so a client that attached after the
+// verdict would otherwise never show it. ChildSummary.result is the backfill.
+func TestHistoryBackfillsTopLevelResultFromSummary(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestCockpit("c_top")
+	defer c.shutdown()
+	sum := fundiSummary("c_top", "top", 4)
+	sum.Result = `"DONE — two findings"`
+	c.Update(seedMsg{children: []*rafikiv1.ChildSummary{sum}})
+	c.Update(historyMsg{childID: "c_top", after: 4, events: []*rafikiv1.Event{
+		historyEvent("c_top", "hello", 0, false),
+	}})
+
+	s := c.sessions["c_top"]
+	ck.Require().NotNil(s, "session")
+	var got string
+	for _, b := range s.Blocks {
+		if b.Kind == session.KindResult {
+			got = b.Text
+		}
+	}
+	ck.Eq("DONE — two findings", got, "backfilled result block")
+}
+
+// A parented child's stored result is NOT backfilled: the daemon publishes a
+// result event only for a parentless child (a parented result rides the
+// parent's settle fragment), so a seeded block here would be one no live
+// session could ever produce.
+func TestHistoryDoesNotBackfillAParentedChildsResult(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestCockpit("c_kid")
+	defer c.shutdown()
+	sum := fundiSummary("c_kid", "kid", 4)
+	sum.Labels = map[string]string{rail.ParentLabel: "c_coord"}
+	sum.Result = `"DONE"`
+	c.Update(seedMsg{children: []*rafikiv1.ChildSummary{
+		fundiSummary("c_coord", "coord", 1), sum,
+	}})
+	c.Update(historyMsg{childID: "c_kid", after: 4, events: nil})
+
+	s := c.sessions["c_kid"]
+	ck.Require().NotNil(s, "session")
+	for _, b := range s.Blocks {
+		ck.NotEq(session.KindResult, b.Kind, "parented child's summary result must not become a result block")
+	}
+}

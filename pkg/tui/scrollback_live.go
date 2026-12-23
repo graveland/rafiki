@@ -169,6 +169,8 @@ func sameHistoryWitness(live, stored session.Block) bool {
 		return live.InjectedKind == stored.InjectedKind
 	case session.KindSystem:
 		return true
+	case session.KindResult:
+		return true
 	}
 	return false
 }

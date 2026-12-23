@@ -9,6 +9,7 @@ import (
 	"time"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tui/session"
 
 	"github.com/multigres/testkit/assert"
@@ -1179,4 +1180,54 @@ func TestInjectedOnlyMessageAfterASettleReopensTheWatermark(t *testing.T) {
 	c.Eq("A", s.Blocks[0].Text, "block[0] text")
 	c.Eq(session.KindAssistant, s.Blocks[1].Kind, "block[1] is the placeholder")
 	c.Eq(0, s.Finalized, "the watermark is reopened at the insert index and stays there for the renderer")
+}
+
+// A result-kind ScriptReport is a top-level agent's recorded verdict: it lands
+// as a KindResult block with its JSON-string payload decoded — not as a
+// "report: result" system line and not as an assistant block (the model did
+// not write a conversation turn here).
+func TestApplyResultReportIsAResultBlock(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := session.New("c_top")
+	s.Apply(&rafikiv1.Event{ChildId: "c_top", Payload: &rafikiv1.Event_ScriptReport{
+		ScriptReport: &rafikiv1.ScriptReport{Kind: protocol.ResultKind, DataJson: `"DONE — two findings"`},
+	}})
+	c.Require().Len(s.Blocks, 1, "blocks")
+	c.Eq(session.KindResult, s.Blocks[0].Kind, "block kind")
+	c.Eq("DONE — two findings", s.Blocks[0].Text, "decoded verdict")
+	c.True(s.Blocks[0].Final, "result block is final")
+	c.Nil(s.LastAssistant(), "a result block must not be mistaken for an assistant turn")
+	// A structured (non-string) payload survives verbatim.
+	c.Eq(`{"findings":2}`, session.ResultText(`{"findings":2}`), "structured result")
+}
+
+// AppendResult backfills a verdict a client could not receive as an event, and
+// never duplicates one it already holds (a live result block already in the
+// session, or a second backfill on a re-fetch).
+func TestAppendResultBackfillsOnce(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := session.New("c_top")
+	c.True(s.AppendResult(`"DONE"`), "first append")
+	c.False(s.AppendResult(`"DONE again"`), "second append must not duplicate")
+	c.Require().Len(s.Blocks, 1, "blocks")
+	c.Eq(session.KindResult, s.Blocks[0].Kind, "block kind")
+	c.Eq("DONE", s.Blocks[0].Text, "text")
+	c.True(s.Blocks[0].Final, "backfilled block is final")
+}
+
+// The focus replay of the very event the backfill came from must not show the
+// verdict twice; a genuinely new (different) result still appends.
+func TestBackfilledResultIsNotDuplicatedByItsReplay(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := session.New("c_top")
+	c.True(s.AppendResult(`"DONE"`), "backfill")
+	s.Apply(&rafikiv1.Event{ChildId: "c_top", Payload: &rafikiv1.Event_ScriptReport{
+		ScriptReport: &rafikiv1.ScriptReport{Kind: protocol.ResultKind, DataJson: `"DONE"`},
+	}})
+	c.Len(s.Blocks, 1, "replayed backfilled result must not append a second block")
+	s.Apply(&rafikiv1.Event{ChildId: "c_top", Payload: &rafikiv1.Event_ScriptReport{
+		ScriptReport: &rafikiv1.ScriptReport{Kind: protocol.ResultKind, DataJson: `"NEXT"`},
+	}})
+	c.Require().Len(s.Blocks, 2, "a new result appends")
+	c.Eq("NEXT", s.Blocks[1].Text, "second verdict text")
 }

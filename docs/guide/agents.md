@@ -197,6 +197,11 @@ messaging an agent grants no authority to kill, route or budget it.
 
 Use `agent_report` for non-blocking status or a question to your own
 spawner, and `agent_result` for the verdict it reads when your turn ends. A
+TOP-LEVEL agent has no parent: it still has `agent_result`, but there the
+verdict is optional — published to its own event log for operator clients (the
+TUI shows it as a `✓ result` block, API consumers may use it as a
+notification) — and ending the turn with a normal reply already ends the turn;
+it is not a wake-up for anyone. A
 question for the OPERATOR is different: a top-level agent asks it with
 `question_create`, and `agent_report kind=question` from a top-level agent is
 refused (there is no parent to carry it). Use `agent_send` to give a worker

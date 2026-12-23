@@ -108,7 +108,9 @@ type SysPromptConfig struct {
 	// tool that can leave work running (canWait, runtime.go).
 	Wait bool
 	// Outcome, when true, emits the reporting section: the child has agent_result,
-	// so how its turn ends is something its parent is watching (canReport).
+	// so how its turn ends is something its parent is watching (canReport). A
+	// top-level agent has no parent watching, so BuildRuntime leaves it false
+	// for one even though agent_result is registered.
 	Outcome bool
 	// Questions, when true, emits the asking-the-operator section: the child has
 	// the question tools, so it can open a record the operator answers.

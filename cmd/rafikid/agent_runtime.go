@@ -1048,8 +1048,15 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	}
 	// Same binding rule for the child→parent verbs: agent_report and
 	// agent_result report from THIS child's position in the tree, through the
-	// same hub the Connect verbs run.
+	// same hub the Connect verbs run. TopLevel records whether there IS a parent
+	// to report to: the tool stays for a top-level agent (as an optional verdict
+	// clients surface), but its description, its result text and the
+	// Reporting-back prompt section all assume a parent, so those are gated on
+	// this. A fresh spawn has no row yet and takes the REQUEST's parent; a
+	// resume/recovery reads the stored label — the same split Presets below uses.
 	ro.Parent = newParentReporter(c, childID)
+	_, parentedInStore := c.st.ParentOf(childID)
+	ro.TopLevel = req.ParentChildID == "" && !parentedInStore
 	// The schedule tools are bound to THIS child, the same per-child rule as
 	// Parent above: the tool methods take no child id. A DB-less daemon has no
 	// schedule store, so the four tools decline.
@@ -1114,7 +1121,6 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// resume.
 	if c.pool != nil && c.presetStore != nil {
 		b := newPresetBinding(c, ownerUserID, childID)
-		_, parentedInStore := c.st.ParentOf(childID)
 		if req.ParentChildID != "" || parentedInStore {
 			ro.Presets = childPresetBinding{b}
 		} else {

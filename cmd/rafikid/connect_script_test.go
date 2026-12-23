@@ -336,3 +336,72 @@ func TestScriptReceiveStreamsInboxAndStops(t *testing.T) {
 		t.Fatalf("Recv after terminal stop = %v, want io.EOF", err)
 	}
 }
+
+// TestSetResultTopLevelPublishesAResultReport: a top-level child has no parent
+// to settle to, so a stored result would be read by nobody. SetResult publishes
+// it to the child's own durable event log as a ScriptReport of
+// protocol.ResultKind, carrying the stored JSON verbatim — the event clients
+// surface as the agent's result.
+func TestSetResultTopLevelPublishesAResultReport(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, elog, _ := scriptHubFixture(t)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_top", Name: "top", Status: protocol.StatusStreaming, StartedAt: time.Now(),
+	})
+	hub := c.connectScriptHub()
+	const result = `"DONE — two findings"`
+	ck.NoError(hub.SetResult(context.Background(), "c_top", result), "SetResult")
+
+	snap, ok := c.st.Get("c_top")
+	ck.True(ok, "child row")
+	ck.Eq(result, snap.Result, "stored result")
+
+	recs, err := elog.Read(context.Background(), "c_top", -1, 10)
+	ck.NoError(err, "event log read")
+	ck.Len(recs, 1, "want 1 durable event, got %d", len(recs))
+	var ev rafikiv1.Event
+	ck.NoError(protojson.Unmarshal(recs[0].Payload, &ev), "unmarshal payload")
+	report := ev.GetScriptReport()
+	if report == nil || report.GetKind() != protocol.ResultKind || report.GetDataJson() != result {
+		t.Fatalf("payload = %+v", &ev)
+	}
+}
+
+// TestSetResultParentedDoesNotPublishAResultReport: a parented child's result
+// rides its parent's settle fragment — the one delivery. Publishing it on the
+// child's own log as well would put a second copy in its transcript and wake
+// nothing.
+func TestSetResultParentedDoesNotPublishAResultReport(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, cap, elog, clk := scriptHubFixture(t)
+	scriptParented(c)
+	hub := c.connectScriptHub()
+	ck.NoError(hub.SetResult(context.Background(), "c_script", `"DONE"`), "SetResult")
+
+	clk.Advance(6 * time.Second)
+	ck.Empty(cap.batches(), "SetResult must not push into the parent's event buffer")
+	recs, err := elog.Read(context.Background(), "c_script", -1, 10)
+	ck.NoError(err, "event log read")
+	ck.Empty(recs, "a parented child's result must not be published on its own log")
+}
+
+// The agent_result tool's daemon-side path (parentReporter → scriptHub) gets
+// the same top-level publication with no second implementation.
+func TestParentReporterTopLevelResultReachesTheEventLog(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, elog, _ := scriptHubFixture(t)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_top", Name: "top", Status: protocol.StatusStreaming, StartedAt: time.Now(),
+	})
+	ck.NoError(newParentReporter(c, "c_top").SetResult(context.Background(), "DONE"), "SetResult")
+
+	recs, err := elog.Read(context.Background(), "c_top", -1, 10)
+	ck.NoError(err, "event log read")
+	ck.Require().Len(recs, 1, "want 1 durable event, got %d", len(recs))
+	var ev rafikiv1.Event
+	ck.NoError(protojson.Unmarshal(recs[0].Payload, &ev), "unmarshal payload")
+	report := ev.GetScriptReport()
+	ck.Require().NotNil(report, "script report payload")
+	ck.Eq(protocol.ResultKind, report.GetKind(), "report kind")
+	ck.Eq(`"DONE"`, report.GetDataJson(), "report data is the stored JSON")
+}

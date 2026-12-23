@@ -1095,3 +1095,47 @@ func TestBuildRuntimeMCPConfigReloadsOnRebuild(t *testing.T) {
 	eng.Wait()
 	c.True(reg.Retains("mcp__srv__ping"), "a late config server appears on the next rebuild")
 }
+
+// testParentReporter is a ParentReporter with no behaviour: the runtime tests
+// only need the binding to make agent_result materialize.
+type testParentReporter struct{}
+
+func (testParentReporter) Report(context.Context, string, string) error { return nil }
+func (testParentReporter) SetResult(context.Context, string) error      { return nil }
+
+// TestReportingSectionOnlyForParentedChild pins the Outcome gate: the
+// Reporting-back section tells the child how its turn end wakes its parent,
+// which is a lie for a top-level agent. The child must still have agent_result
+// (the tool stays for top-level agents, as a verdict clients surface), so the
+// section is gated on TopLevel, not on the tool's absence.
+func TestReportingSectionOnlyForParentedChild(t *testing.T) {
+	c := assert.NewAborting(t)
+	silenceSlog(t)
+
+	systemText := func(topLevel bool) string {
+		sender := newCapturingSender(t, sampleEndTurn)
+		opts := fakeRuntimeOptions(t, t.TempDir())
+		opts.FakeTurns = ""
+		opts.Parent = testParentReporter{}
+		opts.TopLevel = topLevel
+		opts.ProviderSenders = map[string]llm.Sender{"anthropic": sender}
+
+		fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
+		eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
+		c.Require().NoError(err, "BuildRuntime")
+		defer shutdown()
+
+		eng.HandlePrompt("hi")
+		eng.Wait()
+		c.Require().Len(sender.captured, 1, "expected exactly one API request")
+
+		var sb strings.Builder
+		for _, block := range sender.captured[0].System {
+			sb.WriteString(block.Text)
+		}
+		return sb.String()
+	}
+
+	c.StrContains(systemText(false), "## Reporting back", "a parented child must be told how its turn end reaches its parent")
+	c.NotStrContains(systemText(true), "## Reporting back", "a top-level agent has no parent to report to")
+}

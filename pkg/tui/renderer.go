@@ -432,6 +432,11 @@ var (
 	styleToolResult = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))                                   // grey
 	styleToolArg    = lipgloss.NewStyle().Foreground(lipgloss.Color("7"))                                   // arg summary
 
+	// styleResult tags a recorded agent_result verdict — the one block that is
+	// the verdict itself rather than commentary. Green, unlike every other
+	// gutter colour, so a result is findable in a long transcript at a glance.
+	styleResult = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
+
 	// styleWorking marks the transcript's tail spinner -- the only on-screen
 	// cue that an agent is mid-turn during a stretch (composing a reply,
 	// compacting) that streams no incremental content to render.
@@ -591,10 +596,36 @@ func (r *renderer) renderBlock(b session.Block) string {
 			r.writeWrapped(&sb, prefix, text.Render(line))
 		}
 		return sb.String()
+	case session.KindResult:
+		return r.renderResult(b)
 	case session.KindAssistant:
 		return r.renderAssistant(b)
 	}
 	return ""
+}
+
+// renderResult draws a top-level agent's recorded verdict: the same flush-left
+// markdown prose an assistant reply gets, under its own tag row so it is never
+// mistaken for a turn the model wrote. It is the one block type that says
+// "this was the answer" — a live result arrives mid-turn, before the turn's
+// own final assistant text, which is why it cannot simply be that text.
+func (r *renderer) renderResult(b session.Block) string {
+	var sb strings.Builder
+	sb.WriteString("\n")
+	sb.WriteString(styleResult.Render("✓ result"))
+	sb.WriteString("\n")
+	text := sanitizeControlChars(b.Text)
+	rendered, err := r.md.Render(text)
+	if err == nil {
+		rendered = strings.TrimSpace(rendered)
+		for _, line := range strings.Split(rendered, "\n") {
+			r.writeWrapped(&sb, "", line)
+		}
+	} else {
+		r.writeWrapped(&sb, "", text)
+	}
+	sb.WriteString("\n")
+	return sb.String()
 }
 
 // renderAssistant renders an assistant turn with thinking, tool calls, and results.

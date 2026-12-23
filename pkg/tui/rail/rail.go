@@ -122,6 +122,14 @@ type Node struct {
 	// otherwise decide again and change the child's tools mid-conversation.
 	WorkspaceTools string
 
+	// Result is the child's stored verdict (ChildSummary.result) as ListChildren
+	// reports it — a top-level agent's latest agent_result, cleared by the
+	// daemon when its next turn starts. It seeds the transcript's result block
+	// when the client attached after the verdict was recorded: the verdict
+	// event is live on the event log only for a session already watching, so
+	// the summary is the backfill for a fresh pane.
+	Result string
+
 	// Latest is the highest ordinal known to exist for this child; it drives the
 	// activity indicator. RailCursor is the highest ordinal RECEIVED on the rail
 	// stream and is the reconnect resume point. Seen is the highest delivered to
@@ -391,6 +399,7 @@ func (r *Rail) seed(summaries []*rafikiv1.ChildSummary, refreshStatus bool) []No
 			existing.Cwd = s.GetCwd()
 			existing.Model = s.GetModel()
 			existing.Kind = s.GetKind()
+			existing.Result = s.GetResult()
 			existing.WorkspaceTools = s.GetWorkspaceTools()
 			existing.MaxCost = s.GetMaxCost()
 			existing.MaxChildren = int(s.GetMaxChildren())
@@ -418,6 +427,7 @@ func (r *Rail) seed(summaries []*rafikiv1.ChildSummary, refreshStatus bool) []No
 			SessionID: s.GetSessionId(),
 			Cwd:       s.GetCwd(),
 			Model:     s.GetModel(),
+			Result:    s.GetResult(),
 			// The spawn-resolved workspace tools mode: the row is what a switch
 			// reconstructs a spawn from, so it must survive seeding.
 			WorkspaceTools: s.GetWorkspaceTools(),
@@ -572,6 +582,14 @@ func (r *Rail) Apply(ev *rafikiv1.Event) {
 	case *rafikiv1.Event_ChildRenamed:
 		if statusOrdinalAdmits(n, ev) {
 			n.Name = p.ChildRenamed.GetName()
+		}
+	case *rafikiv1.Event_ScriptReport:
+		// A top-level agent's recorded verdict (protocol.ResultKind) keeps
+		// Node.Result current on the rail tier, so the summary backfill a
+		// later focus fetch uses is not stale when the rail stream saw the
+		// event but the focus stream (resuming past it) never delivered it.
+		if p.ScriptReport.GetKind() == protocol.ResultKind {
+			n.Result = p.ScriptReport.GetDataJson()
 		}
 	case *rafikiv1.Event_Retry:
 		if statusOrdinalAdmits(n, ev) {
