@@ -240,13 +240,18 @@ socket = "/tmp/bare.sock"
 }
 
 // TestProfileMCPServersKey pins the `mcp_servers` profile key: it parses, it
-// validates its patterns at load time, and an unset key stays empty.
+// validates its patterns at load time, and an unset key stays empty. A
+// central entry name may hold upper case, so GitHub is a valid pattern.
 func TestProfileMCPServersKey(t *testing.T) {
 	c := assert.NewCollecting(t)
 	s, err := Parse([]byte(`
 [profile.work]
 socket      = "/tmp/ctl.sock"
 mcp_servers = "linear-*,github"
+
+[profile.upper]
+socket      = "/tmp/upper.sock"
+mcp_servers = "GitHub"
 
 [profile.bare]
 socket = "/tmp/bare.sock"
@@ -260,10 +265,17 @@ socket = "/tmp/bare.sock"
 	c.Require().NotNil(got, "parsed set")
 	c.EqDeep([]string{"linear-*", "github"}, *got, "parsed set")
 
+	upper, _ := s.Get("upper")
+	c.Eq("GitHub", upper.MCPServers, "an upper-case central entry name")
+	gotUpper, err := ParseMCPServers(upper.MCPServers)
+	c.Require().NoError(err, "ParseMCPServers(GitHub)")
+	c.Require().NotNil(gotUpper, "parsed GitHub set")
+	c.EqDeep([]string{"GitHub"}, *gotUpper, "parsed GitHub set")
+
 	bare, _ := s.Get("bare")
 	c.Eq("", bare.MCPServers, "an unset key must stay empty")
 
-	for _, bad := range []string{"a**b", "none,all", "github,,npm", "GitHub", "a b"} {
+	for _, bad := range []string{"a**b", "none,all", "github,,npm", "a\\u0001b"} {
 		_, err := Parse([]byte("[profile.x]\nsocket = \"/tmp/x.sock\"\nmcp_servers = \"" + bad + "\"\n"))
 		c.Error(err, "Parse(mcp_servers=%q) = nil error", bad)
 	}
@@ -285,6 +297,7 @@ func TestMCPServersParsing(t *testing.T) {
 		{"all", true, nil},
 		{"none", false, []string{}},
 		{"github", false, []string{"github"}},
+		{"GitHub", false, []string{"GitHub"}},
 		{"linear-*,github", false, []string{"linear-*", "github"}},
 		{" all , github ", false, []string{"all", "github"}},
 	} {
@@ -304,8 +317,21 @@ func TestMCPServersParsing(t *testing.T) {
 	c.Require().NotNil(*none, "none must parse to a non-nil empty slice")
 	c.Empty(*none, "none is the empty set")
 
-	for _, bad := range []string{"a**b", "none,all", "github,,npm", "GitHub", "a b"} {
+	for _, bad := range []string{"a**b", "none,all", "github,,npm", "a\x01b"} {
 		_, err := ParseMCPServers(bad)
 		c.Error(err, "ParseMCPServers(%q) = nil error", bad)
+	}
+}
+
+// TestMCPServersErrorMessages pins the wording: an error names the MCP server
+// pattern, never the profile key and never the secret grammar.
+func TestMCPServersErrorMessages(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, bad := range []string{"a**b", "none,all", "github,,npm", "a\x01b"} {
+		_, err := ParseMCPServers(bad)
+		c.Require().Error(err, "ParseMCPServers(%q) = nil error", bad)
+		c.StrContains(err.Error(), "MCP server pattern", "ParseMCPServers(%q) message", bad)
+		c.NotStrContains(err.Error(), "mcp_servers", "ParseMCPServers(%q) message repeats the profile key", bad)
+		c.NotStrContains(err.Error(), "secret pattern", "ParseMCPServers(%q) message calls it a secret pattern", bad)
 	}
 }

@@ -16,6 +16,7 @@
 package profile
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
 )
@@ -243,8 +245,7 @@ func ParseSecretSet(value string) ([]string, error) {
 // field stays absent so the daemon's default, all, applies), "none" returns a
 // pointer to a NON-NIL empty slice (the explicit empty set), and a list
 // returns a pointer to those patterns. Entries are names or globs; their
-// syntax is judged by secrets.ValidPattern, the same grammar the selection
-// path matches with.
+// syntax is judged by mcpdefs.ValidPattern.
 func ParseMCPServers(value string) (*[]string, error) {
 	if strings.TrimSpace(value) == "" {
 		return nil, nil
@@ -254,20 +255,20 @@ func ParseMCPServers(value string) (*[]string, error) {
 	for _, part := range strings.Split(value, ",") {
 		p := strings.TrimSpace(part)
 		if p == "" {
-			return nil, fmt.Errorf("mcp_servers %q has an empty entry", value)
+			return nil, errors.New("empty MCP server pattern in the list")
 		}
 		if p == "none" {
 			none = true
 			continue
 		}
-		if err := secrets.ValidPattern(p); err != nil {
-			return nil, fmt.Errorf("mcp_servers %q: %w", value, err)
+		if err := mcpdefs.ValidPattern(p); err != nil {
+			return nil, err
 		}
 		out = append(out, p)
 	}
 	if none {
 		if len(out) > 0 {
-			return nil, fmt.Errorf("mcp_servers %q combines \"none\" with other entries; \"none\" is the whole set", value)
+			return nil, errors.New("\"none\" cannot be combined with an MCP server pattern; it is the whole set")
 		}
 		empty := []string{}
 		return &empty, nil

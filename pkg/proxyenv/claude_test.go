@@ -404,9 +404,9 @@ func TestManagedClaudeDisablesAutoMemory(t *testing.T) {
 	}
 }
 
-// The MCP config document is byte-identical to what it was before named
-// servers existed when nothing valid is passed, so a child with no user MCP
-// servers sees exactly the old config.
+// When no valid named server is passed, the MCP config document holds only
+// the rafiki entry. The literal below pins that document's bytes, so a child
+// with no user MCP servers gets exactly the rafiki-only config.
 func TestClaudeEnv_MCPConfigByteIdenticalWhenNoNames(t *testing.T) {
 	c := assert.NewCollecting(t)
 	const want = `{"mcpServers":{"rafiki":{"type":"http","url":"http://localhost:8035/mcp","headers":{"Authorization":"Bearer ${RAFIKI_MCP_TOKEN}"}}}}`

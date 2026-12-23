@@ -411,8 +411,8 @@ override `model`/`thinking`/budgets, append to the system prompt, and only
 narrow `tools`/`skills`/`mcp_servers`/`context_files` — a preset's allowlist
 never widens, and its system prompt is never replaced. A claude-kind preset
 accepts only `model`, `provider`, `append_system_prompt`, `executor`,
-`labels`, `workspace_tools` and budgets; `workspace_tools` pins whether the
-child uses Claude Code's built-in file and shell tools or rafiki's
+`labels`, `mcp_servers`, `workspace_tools` and budgets; `workspace_tools` pins
+whether the child uses Claude Code's built-in file and shell tools or rafiki's
 executor-routed ones (`--workspace-tools` on `rafiki create` and `rafiki preset
 put`, see [agent-cli.md](../agent-cli.md)).
 

@@ -502,9 +502,10 @@ func TestPresetStoreProviderKeysKeepsNilAndEmptyDistinct(t *testing.T) {
 }
 
 // TestPresetStoreClaudeMCPCheck pins the database CHECK after migration 0106:
-// a claude preset may name the MCP servers it connects, while a script preset
-// is still refused by presets_script_check. Raw INSERTs, because Validate is
-// not the gate under test here.
+// a claude preset may name the MCP servers it connects, while the claude arm
+// still refuses its other fundi-only knobs and a script preset is still
+// refused by presets_script_check. Raw INSERTs, because Validate is not the
+// gate under test here.
 func TestPresetStoreClaudeMCPCheck(t *testing.T) {
 	c := assert.NewAborting(t)
 	_, pool := testStore(t)
@@ -513,6 +514,23 @@ func TestPresetStoreClaudeMCPCheck(t *testing.T) {
 	if _, err := pool.Exec(ctx,
 		`INSERT INTO conversations.presets (name, kind, mcp_servers) VALUES ('x-claude-mcp', 'claude', ARRAY['linear-acme'])`); err != nil {
 		t.Fatalf("raw INSERT of a claude preset with mcp_servers = %v, want the CHECK to accept it", err)
+	}
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{
+			name: "claude preset with tools",
+			sql:  `INSERT INTO conversations.presets (name, kind, tools) VALUES ('x-claude-tools', 'claude', ARRAY['Bash'])`,
+		},
+		{
+			name: "claude preset with system_prompt",
+			sql:  `INSERT INTO conversations.presets (name, kind, system_prompt) VALUES ('x-claude-prompt', 'claude', 'be brief')`,
+		},
+	} {
+		_, err := pool.Exec(ctx, tc.sql)
+		c.Require().Error(err, "raw INSERT of a %s = nil error, want presets_check to refuse it", tc.name)
+		c.StrContains(err.Error(), "presets_check", "the refusal of a %s must come from the claude arm's CHECK", tc.name)
 	}
 	_, err := pool.Exec(ctx,
 		`INSERT INTO conversations.presets (name, kind, mcp_servers) VALUES ('x-script-mcp', 'script', ARRAY['linear-acme'])`)

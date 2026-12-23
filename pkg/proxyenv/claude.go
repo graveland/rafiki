@@ -232,7 +232,7 @@ type mcpServerConfig struct {
 // Claude Code expands from the RAFIKI_MCP_TOKEN environment variable at
 // connect time, never inline; argv is world-readable via ps on this machine.
 // Keys are emitted sorted (encoding/json orders map keys); an empty servers
-// list produces the same bytes as before the named servers existed.
+// list produces a document holding only the rafiki entry.
 func mcpConfigJSON(baseURL string, servers []string) string {
 	entries := map[string]mcpServerConfig{
 		mcpServerName: {
