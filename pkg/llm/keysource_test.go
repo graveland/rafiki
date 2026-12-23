@@ -1473,3 +1473,50 @@ api_key_env = "KEYS_BACKUP"
 	c.Eq(int32(0), transHits.Load(), "the translation-error fallback must not be contacted")
 	c.Eq(int32(0), backupHits.Load(), "the keyless fallback must not be contacted")
 }
+
+func TestKeyA429DoesNotDelayKeyB(t *testing.T) {
+	c := assert.NewCollecting(t)
+	primary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("X-Api-Key") == "key-a" {
+			w.Header().Set("Retry-After", "2")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}}`)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, anthropicOK)
+	}))
+	defer primary.Close()
+	set := keysourceParseSet(t, fmt.Sprintf(`
+default_provider = "primary"
+
+[providers.primary]
+kind = "anthropic"
+base_url = %q
+api_key_env = "KEYS_PRIMARY"
+`, primary.URL))
+	ks := KeySource(func(ctx context.Context, _ string) (Credential, error) {
+		kind, _ := ctx.Value(keysourceTestKey{}).(string)
+		if kind == "a" {
+			return Credential{Value: "key-a", ID: "owner/primary/a"}, nil
+		}
+		return Credential{Value: "key-b", ID: "owner/primary/b"}, nil
+	})
+	client, err := NewClient(WithProviders(set), WithKeySource(ks), WithLogger(testLogger(t)))
+	c.Require().NoError(err, "NewClient")
+
+	ctxA := context.WithValue(context.Background(), keysourceTestKey{}, "a")
+	if _, err := client.send(ctxA, SendMeta{}, userTextRequest("primary/m"), nil); err == nil {
+		t.Fatalf("key A's 429 must fail the send")
+	}
+
+	start := time.Now()
+	ctxB := context.WithValue(context.Background(), keysourceTestKey{}, "b")
+	if _, err := client.send(ctxB, SendMeta{}, userTextRequest("primary/m"), nil); err != nil {
+		t.Fatalf("send with key B: %v", err)
+	}
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Fatalf("key B's send waited %v behind key A's 429; the model gate must be keyed per credential", d)
+	}
+}

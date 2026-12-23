@@ -33,6 +33,9 @@ type providerDecision struct {
 	// model is the resolved provider-local model id every guard call for this
 	// request used (PinFor, ExclusionsFor, IgnoredFor and the observations).
 	model string
+	// keyID is the credential ID resolved for this attempt; it keys the model
+	// gate so one credential's 429 never delays another's request.
+	keyID string
 }
 
 // failureDetailBytes bounds the error excerpt carried into ban evidence. The

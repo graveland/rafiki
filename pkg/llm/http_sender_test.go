@@ -446,7 +446,7 @@ func TestStreamInBandRateLimitUsesModelGate(t *testing.T) {
 	isRL, _ := isRateLimit(err)
 	c.True(isRL, "the in-band 429 must surface as a rate limit, got: %v", err)
 	c.Eq(int32(2), hits.Load(), "attempts (one retry through the gate)")
-	c.True(modelGateBlocked(client.modelGate, "oa/gpt-4o"), "the gate must have recorded the 429 for the model")
+	c.True(modelGateBlocked(client.modelGate, gateKey("oa/gpt-4o", "", "central")), "the gate must have recorded the 429 for the model and credential")
 }
 
 // TestStreamInBandTransientIsRetryable pins the HTTP-level shape of a transient

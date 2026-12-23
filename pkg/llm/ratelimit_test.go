@@ -171,17 +171,36 @@ func TestRateGateKeysPinnedRequestsByProvider(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	const model = "z-ai/glm-5.3-flash"
 
-	ck.Eq(model, gateKey(model, ""), "an unpinned request keeps the bare model key")
-	ck.Eq(model+"|a", gateKey(model, "a"), "a pinned request keys by provider")
+	ck.Eq(model+"|central", gateKey(model, "", "central"), "an unpinned request keys by the model and credential")
+	ck.Eq(model+"|a|central", gateKey(model, "a", "central"), "a pinned request keys by provider and credential")
 
 	g := NewModelGate(10*time.Second, 300*time.Second)
-	g.record429(gateKey(model, "a"), 0)
+	g.record429(gateKey(model, "a", "central"), 0)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	ck.Error(g.beforeSend(ctx, gateKey(model, "a")), "the pinned provider's own key must be gated")
-	ck.NoError(g.beforeSend(context.Background(), gateKey(model, "b")),
+	ck.Error(g.beforeSend(ctx, gateKey(model, "a", "central")), "the pinned provider's own key must be gated")
+	ck.NoError(g.beforeSend(context.Background(), gateKey(model, "b", "central")),
 		"another provider serving the same model must not be gated")
-	ck.NoError(g.beforeSend(context.Background(), gateKey(model, "")),
+	ck.NoError(g.beforeSend(context.Background(), gateKey(model, "", "central")),
 		"an unpinned request must not be gated by one provider's 429")
+}
+
+// TestRateGateKeysByCredential pins the gate's per-credential isolation: a
+// 429 against one credential never blocks another credential for the same
+// model, unpinned or pinned.
+func TestRateGateKeysByCredential(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	const model = "z-ai/glm-5.3-flash"
+
+	ck.NotEq(gateKey(model, "", "owner/a"), gateKey(model, "", "owner/b"), "unpinned keys differ by credential")
+	ck.NotEq(gateKey(model, "p", "owner/a"), gateKey(model, "p", "owner/b"), "pinned keys differ by credential")
+
+	g := NewModelGate(10*time.Second, 300*time.Second)
+	g.record429(gateKey(model, "", "owner/a"), 0)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	ck.Error(g.beforeSend(ctx, gateKey(model, "", "owner/a")), "the failing credential is gated")
+	ck.NoError(g.beforeSend(context.Background(), gateKey(model, "", "owner/b")),
+		"another user's credential must not wait for owner/a's 429")
 }

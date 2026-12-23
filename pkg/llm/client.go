@@ -565,7 +565,7 @@ func (c *Client) sendOnce(ctx context.Context, meta SendMeta, req *msg.Request, 
 		return resp, p.decision, err
 	}
 
-	if err := c.modelGate.beforeSend(ctx, gateKey(p.req.Model, p.decision.pin)); err != nil {
+	if err := c.modelGate.beforeSend(ctx, gateKey(p.req.Model, p.decision.pin, p.decision.keyID)); err != nil {
 		return nil, p.decision, err
 	}
 
@@ -787,6 +787,7 @@ func (c *Client) prepareSend(ctx context.Context, meta SendMeta, in *msg.Request
 	// guard receives must all name the same pin.
 	spec := c.spec()
 	extra, decision := c.mutateParams(p, decl, req.Model, extra, spec, meta.ConversationID)
+	decision.keyID = cred.ID
 
 	// The parked call's only-list, computed HERE while the declaration is in
 	// hand — the same pinOnly rule applyProviderPrefs applies (spec Only >
@@ -992,7 +993,7 @@ func (c *Client) sendStreaming(ctx context.Context, meta SendMeta, req *msg.Requ
 		if !isRL || attempt >= rlp.MaxRetries {
 			return resp, attempted, delivered, err
 		}
-		c.modelGate.record429(gateKey(model, decision.pin), retryAfter)
+		c.modelGate.record429(gateKey(model, decision.pin, decision.keyID), retryAfter)
 		c.logger.Warn("rate limit hit; retrying after backoff",
 			"model", model, "attempt", attempt+1, "max", rlp.MaxRetries)
 	}
@@ -1017,7 +1018,7 @@ func (c *Client) sendStreamingAttempt(ctx context.Context, meta SendMeta, req *m
 		return nil, false, false, p.decision, nil
 	}
 
-	if err := c.modelGate.beforeSend(ctx, gateKey(p.req.Model, p.decision.pin)); err != nil {
+	if err := c.modelGate.beforeSend(ctx, gateKey(p.req.Model, p.decision.pin, p.decision.keyID)); err != nil {
 		return nil, false, false, p.decision, err
 	}
 
@@ -1160,7 +1161,7 @@ func (c *Client) sendStreamingAttempt(ctx context.Context, meta SendMeta, req *m
 	}
 
 	recordPrimaryResult(breaker, now, nil)
-	c.modelGate.recordSuccess(gateKey(p.req.Model, p.decision.pin))
+	c.modelGate.recordSuccess(gateKey(p.req.Model, p.decision.pin, p.decision.keyID))
 	latency := int(time.Since(start).Milliseconds())
 	// acc is the fully accumulated response at this point (the loop above has
 	// already run to completion) — this is a completed turn's final usage, not
@@ -1264,8 +1265,8 @@ func recordPrimaryResult(breaker *routing.Breaker, now time.Time, err error) {
 
 // recordModelResult updates the model gate from a callModel result, under the
 // same key the request's own gate consultation used.
-func (c *Client) recordModelResult(req *msg.Request, err error, decision providerDecision) {
-	key := gateKey(req.Model, decision.pin)
+func (c *Client) recordModelResult(req *msg.Request, err error, decision providerDecision, keyID string) {
+	key := gateKey(req.Model, decision.pin, keyID)
 	if err == nil {
 		c.modelGate.recordSuccess(key)
 		return
@@ -1321,7 +1322,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 
 	if breaker == nil {
 		resp, err := callSender(ctx, sender, req, extra)
-		c.recordModelResult(req, err, decision)
+		c.recordModelResult(req, err, decision, keyID)
 		if err != nil {
 			c.observeFailure(ref, decision, primary, err)
 		}
@@ -1332,7 +1333,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 	if usePrimary {
 		resp, err := callSender(ctx, sender, req, extra)
 		recordPrimaryResult(breaker, now, err)
-		c.recordModelResult(req, err, decision)
+		c.recordModelResult(req, err, decision, keyID)
 		if err == nil {
 			return resp, primary, nil
 		}
@@ -1397,7 +1398,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 		fbExtra, _ := c.mutateParams(fbProvider, nil, fbReq.Model, extra, spec, "")
 		resp, err := callSender(ctx, fbSender, &fbReq, fbExtra)
 		if err == nil {
-			c.modelGate.recordSuccess(gateKey(req.Model, decision.pin))
+			c.modelGate.recordSuccess(gateKey(req.Model, decision.pin, keyID))
 			return resp, fb, nil
 		}
 		if isKeyUnavailable(err) {
@@ -1421,7 +1422,7 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 		// gets its own attempt, and record the result so a success closes it.
 		resp, err := callSender(ctx, sender, req, extra)
 		recordPrimaryResult(breaker, now, err)
-		c.recordModelResult(req, err, decision)
+		c.recordModelResult(req, err, decision, keyID)
 		if err == nil {
 			return resp, primary, nil
 		}
