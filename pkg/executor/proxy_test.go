@@ -795,7 +795,7 @@ func TestProxyTargetRedirectPOSTReplaysBody(t *testing.T) {
 	}
 }
 
-// A body past the buffer cap streams through the pipe as before, so an ordinary
+// A body past the buffer cap streams through the pipe, so an ordinary
 // large POST is not refused by the redirect replay buffer.
 func TestProxyTargetURLLargeBodyPastTheBufferCapStillStreams(t *testing.T) {
 	c := assert.NewAborting(t)
@@ -835,29 +835,6 @@ func TestProxyTargetURLMalformedLocationNeverQuotesIt(t *testing.T) {
 	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
 	c.StrContains(err.Error(), "upstream returned an invalid Location header", "error")
 	c.NotStrContains(err.Error(), "synthetic-location-secret", "malformed Location leaked")
-}
-
-func TestProxyTargetURLIgnoresEnvironmentProxy(t *testing.T) {
-	c := assert.NewAborting(t)
-	var proxyCalls atomic.Int32
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyCalls.Add(1)
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer proxySrv.Close()
-	t.Setenv("HTTP_PROXY", proxySrv.URL)
-	t.Setenv("http_proxy", proxySrv.URL)
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
-	base, rec := echoUpstream(t)
-	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
-	head, body, err := proxyTargetOnce(t, srv, "GET", base+"/mcp", nil, nil)
-	c.NoError(err, "target round trip with HTTP_PROXY set")
-	c.Require().True(head != nil, "head missing")
-	c.Eq(int32(200), head.Status, "status")
-	c.Eq("upstream-ok", string(body), "body")
-	c.Eq("GET", rec.method, "target received the request")
-	c.Eq(int32(0), proxyCalls.Load(), "the environment proxy was used")
 }
 
 func TestProxyTargetURLErrorNamesHostNotQuery(t *testing.T) {

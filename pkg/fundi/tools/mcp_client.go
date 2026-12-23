@@ -204,6 +204,12 @@ type MCPClient struct {
 	// saveWG tracks background Saves started by rememberLiveTools so Close
 	// waits for them. Adds happen under mu while !closed.
 	saveWG sync.WaitGroup
+	// saveMu serializes Saves to the cache store, so a slow save cannot
+	// overwrite a newer list; saveGen is guarded by mu and bumped whenever a
+	// new list is recorded, and a save whose generation is behind it is
+	// skipped.
+	saveMu  sync.Mutex
+	saveGen uint64
 
 	// afterConnect is a test seam invoked once a session has connected,
 	// before the client checks whether it was closed while connecting.
@@ -319,8 +325,8 @@ func (c *MCPClient) relistTools(ctx context.Context, sess *mcp.ClientSession, lo
 
 // rememberLiveTools stores a live listing and saves it in the background when
 // it changed from the list last kept for this session, so a slow store never
-// extends a caller's tool-list budget. Close waits for the save. It leaves a
-// closed client alone.
+// extends a caller's tool-list budget. Close waits for the save, and saves are
+// serialized so the newest list wins. It leaves a closed client alone.
 func (c *MCPClient) rememberLiveTools(sess *mcp.ClientSession, tools []MCPTool) {
 	c.mu.Lock()
 	if c.closed || c.sess != sess {
@@ -328,8 +334,11 @@ func (c *MCPClient) rememberLiveTools(sess *mcp.ClientSession, tools []MCPTool) 
 		return
 	}
 	changed := !mcpToolsEqual(c.tools, tools)
+	var gen uint64
 	if changed {
 		c.tools = cloneMCPTools(tools)
+		c.saveGen++
+		gen = c.saveGen
 	}
 	srv := c.server
 	save := changed && srv.Save != nil
@@ -341,11 +350,26 @@ func (c *MCPClient) rememberLiveTools(sess *mcp.ClientSession, tools []MCPTool) 
 		snapshot := cloneMCPTools(tools)
 		go func() {
 			defer c.saveWG.Done()
-			sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
-			defer cancel()
-			srv.Save(sctx, snapshot)
+			c.saveTools(srv, snapshot, gen)
 		}()
 	}
+}
+
+// saveTools writes snapshot to the server's cache store unless a newer list
+// has been recorded since gen was taken. Saves are serialized by saveMu so the
+// store ends with the newest list.
+func (c *MCPClient) saveTools(srv MCPServer, snapshot []MCPTool, gen uint64) {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	c.mu.Lock()
+	stale := gen != c.saveGen
+	c.mu.Unlock()
+	if stale {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
+	defer cancel()
+	srv.Save(sctx, snapshot)
 }
 
 func mcpToolsEqual(a, b []MCPTool) bool {
@@ -622,6 +646,7 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 
 	c.mu.Lock()
 	blocked := c.closed || a.timedOut
+	var saveGen uint64
 	if !blocked {
 		a.completed = true
 		if c.attempt == a {
@@ -631,6 +656,8 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 		c.health = health
 		c.sessCancel = a.cancel
 		c.tools = tools
+		c.saveGen++
+		saveGen = c.saveGen
 		c.lastDialErr = nil
 		a.sess = sess
 		a.health = health
@@ -656,9 +683,7 @@ func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
 		a.timer.Stop()
 	}
 	if srv.Save != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
-		srv.Save(sctx, cloneMCPTools(tools))
-		cancel()
+		c.saveTools(srv, cloneMCPTools(tools), saveGen)
 	}
 	close(a.done)
 }

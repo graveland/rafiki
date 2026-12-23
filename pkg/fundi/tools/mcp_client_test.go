@@ -250,6 +250,75 @@ func TestMCPClientLiveListSaveDoesNotBlockToolsAndCloseWaits(t *testing.T) {
 	}
 }
 
+// Two tool-list changes in quick succession with a slow store leave the newest
+// list in the cache: saves are serialized and a save superseded by a newer list
+// never writes the store.
+func TestMCPClientLiveListSavesKeepTheNewestList(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("svc")
+	var saveSeq atomic.Int32
+	secondWrote := make(chan struct{})
+	var secondOnce sync.Once
+	var mu sync.Mutex
+	var saved []MCPTool
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial:   inMemoryDial(server),
+		Save: func(_ context.Context, tools []MCPTool) {
+			n := saveSeq.Add(1)
+			if n == 2 {
+				// The first re-list save is the slow one: it holds the store
+				// until the next list change has been saved, or times out.
+				select {
+				case <-secondWrote:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+			mu.Lock()
+			saved = cloneMCPTools(tools)
+			mu.Unlock()
+			if n == 3 {
+				secondOnce.Do(func() { close(secondWrote) })
+			}
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	_, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "first Tools")
+	c.True(live, "first Tools must be live")
+	c.Require().Eq(int32(1), saveSeq.Load(), "the initial connect saved one list")
+
+	addTool := func(name string) {
+		mcp.AddTool(server, &mcp.Tool{Name: name, Description: name},
+			func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+				return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+			})
+	}
+	addTool("extra_one")
+	_, live, err = client.Tools(context.Background())
+	c.Require().NoError(err, "second Tools")
+	c.True(live, "second Tools must be live")
+
+	addTool("extra_two")
+	_, live, err = client.Tools(context.Background())
+	c.Require().NoError(err, "third Tools")
+	c.True(live, "third Tools must be live")
+
+	client.Close()
+	mu.Lock()
+	final := cloneMCPTools(saved)
+	mu.Unlock()
+	names := make([]string, 0, len(final))
+	for _, tool := range final {
+		names = append(names, tool.Name)
+	}
+	c.Contains(names, "extra_one", "saved list kept the first added tool")
+	c.Contains(names, "extra_two", "the newest saved list replaced the older one")
+}
+
 func TestMCPClientListPaginationCapsAndScrubsBeforeSave(t *testing.T) {
 	c := assert.NewAborting(t)
 	const secret = "s3cr3t-value-123"

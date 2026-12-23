@@ -378,9 +378,8 @@ func (s *Server) GetChild(
 }
 
 // childAllowedSpawnFields is the set of SpawnRequest field numbers a caller
-// with child provenance may set (fields 1-14, 30-40 and 44: the
-// child-reachable shape of SpawnRequest that predates the Wave 1 OPERATOR-ONLY
-// range). Any other set field — including one added in the future — is refused
+// with child provenance may set: fields 1-14, 30-40 and 44. Any other set
+// field — including one added in the future — is refused
 // to a child credential by default: firstOperatorOnlySet fails CLOSED on
 // everything not in this set, rather than open on a literal operator-only list
 // that a new field could silently miss. See control.proto's comment on

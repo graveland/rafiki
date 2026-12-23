@@ -220,13 +220,13 @@ func (s *Server) DeleteMcpCredential(
 	switch {
 	case byEntry && byResource:
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("give either config_path and server, server, or resource, not both"))
+			errors.New("give only one of: config_path and server; server alone; or resource"))
 	case sel.ConfigPath != "" && sel.Server == "":
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("config_path needs a server: name the .mcp.json entry to delete"))
 	case !byEntry && !byResource:
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("give either config_path and server, server, or resource"))
+			errors.New("give one of: config_path and server; server alone; or resource"))
 	}
 	if err := b.DeleteMcpCredential(ctx, owner, sel); err != nil {
 		return nil, mcpLoginError(err)

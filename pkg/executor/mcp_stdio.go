@@ -747,9 +747,10 @@ func (s *Server) mcpStdio(
 	if err := cmd.Start(); err != nil {
 		closeAll()
 		budget.noteFailure(plan.redact(err.Error()))
-		// Only a definition's argv is reported this way: the declared form has
-		// always answered Unavailable, and a failed chdir to --root also
-		// matches os.ErrNotExist without meaning the program is missing.
+		// Only a definition's argv is reported this way: the declared form and
+		// every other start failure answer Unavailable, and a failed chdir to
+		// --root also matches os.ErrNotExist without meaning the program is
+		// missing.
 		if plan.declaredName == "" && s.programNotFound(err) {
 			return connect.NewError(connect.CodeInvalidArgument,
 				fmt.Errorf("%q was not found on this machine; use an absolute path", argv[0]))

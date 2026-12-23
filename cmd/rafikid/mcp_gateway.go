@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -110,13 +111,15 @@ func (ch *mcpGatewayChild) merge(servers []tools.MCPServer) []*mcpGatewayServer 
 			continue
 		}
 		keep[norm] = true
+		next := &mcpGatewayServer{name: norm, server: s, owner: ch.owner}
 		if old, ok := ch.servers[norm]; ok {
 			if old.server.Digest == s.Digest {
 				continue
 			}
+			old.setReplacement(next)
 			closing = append(closing, old)
 		}
-		ch.servers[norm] = &mcpGatewayServer{name: norm, server: s, owner: ch.owner}
+		ch.servers[norm] = next
 	}
 	for norm, old := range ch.servers {
 		if !keep[norm] {
@@ -137,6 +140,33 @@ type mcpGatewayServer struct {
 	client    *tools.MCPClient
 	listed    []tools.MCPTool
 	listedSet bool
+	// replacement points at the server object installed in this object's
+	// place when a merge replaced it with a different digest. A session
+	// opened on this object follows the link so its calls reach the current
+	// server instead of answering "is closed".
+	replacement *mcpGatewayServer
+}
+
+// setReplacement records next as the object now serving this server's name.
+func (s *mcpGatewayServer) setReplacement(next *mcpGatewayServer) {
+	s.mu.Lock()
+	s.replacement = next
+	s.mu.Unlock()
+}
+
+// current follows replacement links to the server object now serving this
+// name. A server closed without a replacement is itself.
+func (s *mcpGatewayServer) current() *mcpGatewayServer {
+	cur := s
+	for {
+		cur.mu.Lock()
+		next := cur.replacement
+		cur.mu.Unlock()
+		if next == nil {
+			return cur
+		}
+		cur = next
+	}
 }
 
 // mcpServerNameFromPath returns the server name of a /mcp/s/<name> request.
@@ -511,7 +541,9 @@ func gatewayJSONText(v any, scrub func(string) string) string {
 		return string(raw)
 	}
 	var generic any
-	if err := json.Unmarshal(raw, &generic); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&generic); err != nil {
 		return scrubText(scrub, string(raw))
 	}
 	out, err := json.Marshal(gatewayScrubJSONValue(generic, scrub))
@@ -525,7 +557,7 @@ func gatewayScrubJSONValue(v any, scrub func(string) string) any {
 	switch x := v.(type) {
 	case string:
 		return scrub(x)
-	case float64, bool:
+	case float64, json.Number, bool:
 		raw, err := json.Marshal(x)
 		if err != nil {
 			return x
@@ -637,7 +669,7 @@ func (f *mcpFace) newGatewayServer(ctrl *Controller, p principal, gs *mcpGateway
 	)
 	ensureTools := func(ctx context.Context) {
 		scrub := ctrl.scrubOwnerFunc(gs.owner)
-		listed := gs.listTools(ctx, scrub)
+		listed := gs.current().listTools(ctx, scrub)
 		regMu.Lock()
 		defer regMu.Unlock()
 		for _, t := range listed {
@@ -662,7 +694,7 @@ func (f *mcpFace) newGatewayServer(ctrl *Controller, p principal, gs *mcpGateway
 				if req != nil && req.Params != nil && len(req.Params.Arguments) > 0 {
 					args = req.Params.Arguments
 				}
-				return gs.call(ctx, ctrl, p.ChildID, toolName, args)
+				return gs.current().call(ctx, ctrl, p.ChildID, toolName, args)
 			})
 		}
 	}

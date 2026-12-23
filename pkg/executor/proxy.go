@@ -100,8 +100,8 @@ func (s *Server) Proxy(
 
 	// A target_url is a user's own MCP definition: a complete URL this daemon
 	// sent, reached with a dedicated client that ignores the environment proxy
-	// and follows same-origin redirects only. A proxy_name is the operator's
-	// declared base, forwarded as before.
+	// and follows same-origin redirects only. A proxy_name resolves to the
+	// operator's declared base URL.
 	targetURL := start.GetTargetUrl()
 	definition := targetURL != ""
 	var (
@@ -138,7 +138,8 @@ func (s *Server) Proxy(
 		}
 		// A unix base names a socket, not an origin: the target is still built
 		// as an http:// URL (joinProxyPath keeps validating the path) and the
-		// dialer is what carries the socket. http/https bases join as before.
+		// dialer is what carries the socket. http/https bases join onto their
+		// own path.
 		httpBase := base
 		if strings.HasPrefix(base, "unix://") {
 			dialUnix = strings.TrimPrefix(base, "unix://")
@@ -166,8 +167,7 @@ func (s *Server) Proxy(
 		// A definition request is buffered up to the protocol frame cap so
 		// req.GetBody exists and providerhttp.Guarded can follow a same-origin
 		// 307/308 inside the executor, replaying the body. Past the cap the
-		// body streams through the pipe as before, which a redirect cannot
-		// replay.
+		// body streams through the pipe, which a redirect cannot replay.
 		buf := append([]byte(nil), firstChunk...)
 		for len(buf) <= protocol.MaxFrameBytes {
 			b, ok := nextProxyBody(stream)

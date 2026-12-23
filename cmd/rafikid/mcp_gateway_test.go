@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -499,6 +500,18 @@ func TestGatewayJSONContentScrubsBeforeEncoding(t *testing.T) {
 	txt = out.Content[0].(*mcp.TextContent).Text
 	ck.StrContains(txt, `"n":"[secret]"`, "numeric secret scrubbed")
 	ck.NotStrContains(txt, numericSecret, "numeric secret survived")
+
+	// A number beyond 2^53 keeps its exact digits through the JSON round trip,
+	// so the scrubber matches it instead of a float64 rounding leaking the
+	// leading digits.
+	const bigNumericSecret = "12345678901234567890"
+	scrubBig := func(s string) string { return strings.ReplaceAll(s, bigNumericSecret, "[secret]") }
+	out = gatewayCallResult(&mcp.CallToolResult{
+		StructuredContent: map[string]any{"n": json.Number(bigNumericSecret)},
+	}, scrubBig)
+	txt = out.Content[0].(*mcp.TextContent).Text
+	ck.StrContains(txt, `"n":"[secret]"`, "large numeric secret scrubbed")
+	ck.NotStrContains(txt, "12345678901234567", "rounded leading digits of a large numeric secret survived")
 }
 
 // A halted child's call never reaches the upstream.
@@ -976,6 +989,130 @@ func TestGatewaySurvivesDefinitionsOutageOnSameSession(t *testing.T) {
 	ck.False(res.IsError, "call after recovery isError: %s", gatewayText(res))
 	ck.Eq("echo: recovered", gatewayText(res), "call after recovery text")
 	ck.Eq(int32(1), up.initializes.Load(), "the live upstream client was kept across recovery")
+}
+
+// A session opened during a definitions outage on the central fallback keeps
+// working after recovery replaces that name with the owner's definition: the
+// session's tools route to the object now serving the name.
+func TestGatewayReplacedServerRecoversOnExistingSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	oldUp := newGatewayUpstream(t)
+	newUp := newGatewayUpstream(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, fmt.Sprintf(
+		`{"mcpServers":{"a":{"url":%q}}}`, oldUp.url)))
+
+	badPool, err := pgxpool.New(context.Background(),
+		"postgres://postgres@127.0.0.1:1/postgres?sslmode=disable&connect_timeout=1")
+	ck.NoError(err, "bad pool")
+	t.Cleanup(badPool.Close)
+
+	f := newMCPFixture(t)
+	t.Cleanup(func() { f.c.closeMCPGatewayOwner(f.owner) })
+	policy, err := mcpoauth.Config{
+		AllowHosts:     []string{"127.0.0.1"},
+		AllowCIDRs:     []string{"127.0.0.1/32"},
+		AllowHTTPHosts: []string{"127.0.0.1"},
+	}.Policy()
+	ck.NoError(err, "policy")
+	f.c.mcpOAuth = &mcpOAuth{policy: policy, log: discardLogger()}
+	liveDefs := f.c.mcpDefs
+	f.c.mcpDefs = &mcpDefinitions{store: mcpdefsdb.New(badPool), c: f.c}
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_swap", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	_, err = liveDefs.store.Put(context.Background(), f.owner, mcpdefs.Definition{
+		Name: "a", Method: mcpdefs.MethodHTTP, URL: newUp.url,
+	})
+	ck.NoError(err, "put definition")
+	tok := f.c.mintMCPToken("c_swap")
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	ts := mountGatewayFace(t, face, f.c)
+	cs := connectGatewayPath(t, ts, "/mcp/s/a", tok)
+
+	ck.Contains(gatewayToolNames(t, cs), "echo", "tools listed during the definitions outage")
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "echo", Arguments: map[string]any{"message": "before"},
+	})
+	ck.NoError(err, "call during outage")
+	ck.False(res.IsError, "call during outage isError: %s", gatewayText(res))
+	ck.Eq("echo: before", gatewayText(res), "call during outage text")
+	ck.True(oldUp.calls.Load() > 0, "the central fallback served the outage call")
+
+	// Recover the definitions store: the owner's definition replaces the
+	// central server, and the same session routes onward to the replacement.
+	f.c.mcpDefs = liveDefs
+	oldCalls := oldUp.calls.Load()
+	newCalls := newUp.calls.Load()
+	res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "echo", Arguments: map[string]any{"message": "after"},
+	})
+	ck.NoError(err, "call after replacement")
+	ck.False(res.IsError, "call after replacement isError: %s", gatewayText(res))
+	ck.Eq("echo: after", gatewayText(res), "call after replacement text")
+	ck.Eq(oldCalls, oldUp.calls.Load(), "the replaced upstream must not be called")
+	ck.Eq(newCalls+1, newUp.calls.Load(), "the replacement upstream served the call")
+	ck.Contains(gatewayToolNames(t, cs), "echo", "tools listed after replacement on the same session")
+}
+
+// A server removed by a successful resolution is refused with the same 404 on
+// an existing session, so the client starts a new session.
+func TestGatewayRemovedServerAnswersTheSame404OnExistingSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	up := newGatewayUpstream(t)
+	cfgPath := writeMCPConfig(t, fmt.Sprintf(`{"mcpServers":{"a":{"url":%q}}}`, up.url))
+	t.Setenv("RAFIKI_MCP_CONFIG", cfgPath)
+
+	badPool, err := pgxpool.New(context.Background(),
+		"postgres://postgres@127.0.0.1:1/postgres?sslmode=disable&connect_timeout=1")
+	ck.NoError(err, "bad pool")
+	t.Cleanup(badPool.Close)
+
+	f := newMCPFixture(t)
+	t.Cleanup(func() { f.c.closeMCPGatewayOwner(f.owner) })
+	liveDefs := f.c.mcpDefs
+	f.c.mcpDefs = &mcpDefinitions{store: mcpdefsdb.New(badPool), c: f.c}
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_gone", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := f.c.mintMCPToken("c_gone")
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	ts := mountGatewayFace(t, face, f.c)
+	cs := connectGatewayPath(t, ts, "/mcp/s/a", tok)
+	ck.Contains(gatewayToolNames(t, cs), "echo", "tools listed during the definitions outage")
+	sid := cs.ID()
+	ck.Require().NotEq("", sid, "session id")
+
+	// Recover with the server name gone from the central config.
+	f.c.mcpDefs = liveDefs
+	ck.NoError(os.WriteFile(cfgPath, []byte(`{"mcpServers":{}}`), 0o600), "rewrite config")
+	code, body := postGatewaySession(t, ts.URL+"/mcp/s/a", tok, sid, mcpListToolsBody)
+	ck.Eq(http.StatusNotFound, code, "a removed server is refused on the existing session")
+	ck.StrContains(string(body), mcpServerNotFoundText, "the same refusal body")
+}
+
+// postGatewaySession sends one authenticated streamable-HTTP POST with a
+// session id and returns the status and body.
+func postGatewaySession(t *testing.T, url, token, sid, body string) (int, []byte) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	ck.NoError(err, "new request")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set(mcpSessionHeader, sid)
+	resp, err := http.DefaultClient.Do(req)
+	ck.NoError(err, "post")
+	defer resp.Body.Close()
+	data, err := io.ReadAll(resp.Body)
+	ck.NoError(err, "read body")
+	return resp.StatusCode, data
 }
 
 // A degraded retry keeps the existing servers, and a successful resolution
