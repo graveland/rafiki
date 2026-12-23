@@ -170,6 +170,21 @@ func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, creden
 	}
 }
 
+// mcpDefinitionsUnavailablePrefix begins the warning mcpServersFor adds when
+// the definitions store could not be read.
+const mcpDefinitionsUnavailablePrefix = "MCP definitions are unavailable:"
+
+// mcpResolutionDefinitionsUnavailable reports whether warnings include the
+// definitions-store outage.
+func mcpResolutionDefinitionsUnavailable(warnings []string) bool {
+	for _, w := range warnings {
+		if strings.HasPrefix(w, mcpDefinitionsUnavailablePrefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // mcpScopeWithModelDefault applies a model declaration's mcp_servers default
 // as one more narrowing set, read at each launch. It never refuses.
 func (c *Controller) mcpScopeWithModelDefault(scope mcpScope, model string) mcpScope {
@@ -221,10 +236,11 @@ func (c *Controller) warnClaudeMCPNoGateway(ctx context.Context, childID, creden
 }
 
 // claudeMCPServerNames returns the normalized names of the servers the child's
-// chain allows, reachable or not, for a claude launch.
-func (c *Controller) claudeMCPServerNames(req protocol.SpawnRequest, childID, credentialOwner string) []string {
+// chain allows, reachable or not, for a claude launch, together with the
+// resolution warnings.
+func (c *Controller) claudeMCPServerNames(req protocol.SpawnRequest, childID, credentialOwner string) ([]string, []string) {
 	if c == nil || req.NoMCP {
-		return nil
+		return nil, nil
 	}
 	ctx, cancel := context.WithTimeout(c.controlContext(), mcpLookupTimeout)
 	defer cancel()
@@ -233,7 +249,9 @@ func (c *Controller) claudeMCPServerNames(req protocol.SpawnRequest, childID, cr
 	if c.st != nil {
 		if snap, ok := c.st.Get(childID); ok {
 			scope = c.mcpScopeForRow(snap)
-			model = snap.Model
+			if model == "" {
+				model = snap.Model
+			}
 		} else {
 			scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
 		}
@@ -241,7 +259,7 @@ func (c *Controller) claudeMCPServerNames(req protocol.SpawnRequest, childID, cr
 		scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
 	}
 	scope = c.mcpScopeWithModelDefault(scope, model)
-	servers, _ := c.mcpServersFor(ctx, scope, nil)
+	servers, warnings := c.mcpServersFor(ctx, scope, nil)
 	names := make([]string, 0, len(servers))
 	for _, s := range servers {
 		name := tools.NormalizeMCPName(s.Name)
@@ -249,7 +267,7 @@ func (c *Controller) claudeMCPServerNames(req protocol.SpawnRequest, childID, cr
 			names = append(names, name)
 		}
 	}
-	return names
+	return names, warnings
 }
 
 // mcpServersFor resolves a child's MCP servers: central entries first, then
@@ -298,7 +316,7 @@ func (c *Controller) mcpServersFor(ctx context.Context, sc mcpScope, env []strin
 	if owner != "" && store != nil {
 		defs, err := store.List(ctx, owner)
 		if err != nil {
-			warnings = append(warnings, fmt.Sprintf("MCP definitions are unavailable: %v", err))
+			warnings = append(warnings, fmt.Sprintf("%s %v", mcpDefinitionsUnavailablePrefix, err))
 			if cached, ok := c.lastMCPServers(sc.Identity.ChildID); ok {
 				return cached, warnings
 			}

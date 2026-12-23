@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -48,12 +49,25 @@ var gatewayToolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 type mcpGateway struct {
 	mu       sync.Mutex
 	children map[string]*mcpGatewayChild
+	// gen bumps on every close of a child, so a resolution that began
+	// before the close cannot be re-inserted after it.
+	gen map[string]uint64
+	// removedOwners remembers owners removed by UserRm; their children are
+	// never served again by this daemon.
+	removedOwners map[string]struct{}
 }
+
+// errGatewayClosed refuses gateway state for a child that exited, is closed,
+// or belongs to a removed owner.
+var errGatewayClosed = errors.New("mcp gateway is closed for this child")
 
 type mcpGatewayChild struct {
 	childID string
 	owner   string
 	servers map[string]*mcpGatewayServer
+	// degraded marks a resolution that reported the definitions store
+	// unavailable; a later request resolves again instead of reusing it.
+	degraded bool
 }
 
 type mcpGatewayServer struct {
@@ -62,6 +76,7 @@ type mcpGatewayServer struct {
 	owner  string
 
 	mu        sync.Mutex
+	closed    bool
 	client    *tools.MCPClient
 	listed    []tools.MCPTool
 	listedSet bool
@@ -105,7 +120,16 @@ func gatewayAllowed(ctx context.Context, ctrl *Controller, id *server.Identity, 
 // first use and caching them for the child's life.
 func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapshot) (*mcpGatewayChild, error) {
 	c.mcpGateway.mu.Lock()
-	if ch := c.mcpGateway.children[snap.ChildID]; ch != nil && ch.owner == snap.OwnerUserID {
+	if _, removed := c.mcpGateway.removedOwners[snap.OwnerUserID]; removed && snap.OwnerUserID != "" {
+		c.mcpGateway.mu.Unlock()
+		return nil, errGatewayClosed
+	}
+	if snap.Status == protocol.StatusExited {
+		c.mcpGateway.mu.Unlock()
+		return nil, errGatewayClosed
+	}
+	gen := c.mcpGateway.gen[snap.ChildID]
+	if ch := c.mcpGateway.children[snap.ChildID]; ch != nil && ch.owner == snap.OwnerUserID && !ch.degraded {
 		c.mcpGateway.mu.Unlock()
 		return ch, nil
 	}
@@ -117,10 +141,12 @@ func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapsh
 	if len(warnings) > 0 {
 		slog.Warn("mcp gateway: server resolution warnings", "child", snap.ChildID, "warnings", warnings)
 	}
+	degraded := mcpResolutionDefinitionsUnavailable(warnings)
 	ch := &mcpGatewayChild{
-		childID: snap.ChildID,
-		owner:   snap.OwnerUserID,
-		servers: make(map[string]*mcpGatewayServer, len(servers)),
+		childID:  snap.ChildID,
+		owner:    snap.OwnerUserID,
+		servers:  make(map[string]*mcpGatewayServer, len(servers)),
+		degraded: degraded,
 	}
 	for _, s := range servers {
 		norm := tools.NormalizeMCPName(s.Name)
@@ -128,15 +154,34 @@ func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapsh
 	}
 
 	c.mcpGateway.mu.Lock()
+	if _, removed := c.mcpGateway.removedOwners[snap.OwnerUserID]; removed && snap.OwnerUserID != "" {
+		c.mcpGateway.mu.Unlock()
+		return nil, errGatewayClosed
+	}
+	if c.mcpGateway.gen[snap.ChildID] != gen {
+		c.mcpGateway.mu.Unlock()
+		return nil, errGatewayClosed
+	}
+	if cur, ok := c.st.Get(snap.ChildID); !ok || cur.Status == protocol.StatusExited {
+		c.mcpGateway.mu.Unlock()
+		return nil, errGatewayClosed
+	}
+	var replaced *mcpGatewayChild
+	if existing := c.mcpGateway.children[snap.ChildID]; existing != nil && existing.owner == snap.OwnerUserID {
+		if !existing.degraded {
+			c.mcpGateway.mu.Unlock()
+			return existing, nil
+		}
+		replaced = existing
+	}
 	if c.mcpGateway.children == nil {
 		c.mcpGateway.children = make(map[string]*mcpGatewayChild)
 	}
-	if existing := c.mcpGateway.children[snap.ChildID]; existing != nil && existing.owner == snap.OwnerUserID {
-		c.mcpGateway.mu.Unlock()
-		return existing, nil
-	}
 	c.mcpGateway.children[snap.ChildID] = ch
 	c.mcpGateway.mu.Unlock()
+	if replaced != nil {
+		replaced.close()
+	}
 	return ch, nil
 }
 
@@ -146,6 +191,10 @@ func (c *Controller) closeMCPGateway(childID string) {
 		return
 	}
 	c.mcpGateway.mu.Lock()
+	if c.mcpGateway.gen == nil {
+		c.mcpGateway.gen = make(map[string]uint64)
+	}
+	c.mcpGateway.gen[childID]++
 	ch := c.mcpGateway.children[childID]
 	delete(c.mcpGateway.children, childID)
 	c.mcpGateway.mu.Unlock()
@@ -161,11 +210,19 @@ func (c *Controller) closeMCPGatewayOwner(owner string) {
 		return
 	}
 	c.mcpGateway.mu.Lock()
+	if c.mcpGateway.removedOwners == nil {
+		c.mcpGateway.removedOwners = make(map[string]struct{})
+	}
+	c.mcpGateway.removedOwners[owner] = struct{}{}
+	if c.mcpGateway.gen == nil {
+		c.mcpGateway.gen = make(map[string]uint64)
+	}
 	var closing []*mcpGatewayChild
 	for id, ch := range c.mcpGateway.children {
 		if ch.owner == owner {
 			closing = append(closing, ch)
 			delete(c.mcpGateway.children, id)
+			c.mcpGateway.gen[id]++
 		}
 	}
 	c.mcpGateway.mu.Unlock()
@@ -182,6 +239,7 @@ func (ch *mcpGatewayChild) close() {
 
 func (s *mcpGatewayServer) close() {
 	s.mu.Lock()
+	s.closed = true
 	client := s.client
 	s.client = nil
 	s.listed = nil
@@ -192,13 +250,16 @@ func (s *mcpGatewayServer) close() {
 	}
 }
 
-func (s *mcpGatewayServer) withClient(scrub func(string) string) *tools.MCPClient {
+func (s *mcpGatewayServer) withClient(scrub func(string) string) (*tools.MCPClient, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false
+	}
 	if s.client == nil {
 		s.client = tools.NewMCPClient(s.server, scrub)
 	}
-	return s.client
+	return s.client, true
 }
 
 // listTools returns the tool list this child sees for the server. The first
@@ -206,6 +267,10 @@ func (s *mcpGatewayServer) withClient(scrub func(string) string) *tools.MCPClien
 // later request can try again.
 func (s *mcpGatewayServer) listTools(ctx context.Context, scrub func(string) string) []tools.MCPTool {
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	if s.listedSet {
 		ts := append([]tools.MCPTool(nil), s.listed...)
 		s.mu.Unlock()
@@ -225,6 +290,10 @@ func (s *mcpGatewayServer) listTools(ctx context.Context, scrub func(string) str
 		return nil
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
 	if !s.listedSet {
 		s.listed = append([]tools.MCPTool(nil), ts...)
 		s.listedSet = true
@@ -263,7 +332,10 @@ func (s *mcpGatewayServer) call(ctx context.Context, ctrl *Controller, childID s
 	if err := gatewayBudgetCheck(ctx, ctrl, childID); err != nil {
 		return gatewayErrorResult(err.Error(), scrub), nil
 	}
-	client := s.withClient(scrub)
+	client, ok := s.withClient(scrub)
+	if !ok {
+		return gatewayErrorResult(fmt.Sprintf("mcp server %q is closed", s.name), scrub), nil
+	}
 	params := &mcp.CallToolParams{Name: toolName}
 	if len(args) > 0 {
 		params.Arguments = args
@@ -286,20 +358,47 @@ func gatewayErrorResult(text string, scrub func(string) string) *mcp.CallToolRes
 }
 
 // gatewayCallResult scrubs and limits upstream content: text is scrubbed and
-// capped, images pass up to 5 MiB total, every other content type becomes
-// scrubbed JSON text, and structured content is dropped when text is present or
-// rendered as scrubbed JSON text otherwise.
+// capped at gatewayTextLimit characters across the whole result, images pass
+// up to 5 MiB total, every other content type becomes scrubbed JSON text, and
+// structured content is dropped when text is present or rendered as scrubbed
+// JSON text otherwise.
 func gatewayCallResult(res *mcp.CallToolResult, scrub func(string) string) *mcp.CallToolResult {
 	out := &mcp.CallToolResult{IsError: res.IsError}
 	imageBytes := 0
 	hasText := false
+	remaining := gatewayTextLimit
+	truncated := false
+	takeText := func(s string) (string, bool) {
+		if s == "" {
+			return "", false
+		}
+		if remaining <= 0 {
+			if !truncated {
+				truncated = true
+				return gatewayTruncatedMarker, true
+			}
+			return "", false
+		}
+		r := []rune(s)
+		if len(r) <= remaining {
+			remaining -= len(r)
+			return s, true
+		}
+		kept := string(r[:remaining]) + gatewayTruncatedMarker
+		remaining = 0
+		truncated = true
+		return kept, true
+	}
+	addText := func(s string) {
+		if kept, ok := takeText(s); ok {
+			out.Content = append(out.Content, &mcp.TextContent{Text: kept})
+		}
+	}
 	for _, c := range res.Content {
 		switch v := c.(type) {
 		case *mcp.TextContent:
 			hasText = true
-			out.Content = append(out.Content, &mcp.TextContent{
-				Text: gatewayLimitText(scrubText(scrub, v.Text)),
-			})
+			addText(scrubText(scrub, v.Text))
 		case *mcp.ImageContent:
 			if imageBytes+len(v.Data) > gatewayImageLimit {
 				out.Content = append(out.Content, &mcp.TextContent{
@@ -313,28 +412,57 @@ func gatewayCallResult(res *mcp.CallToolResult, scrub func(string) string) *mcp.
 				MIMEType: v.MIMEType,
 			})
 		default:
-			text := gatewayJSONText(c)
-			out.Content = append(out.Content, &mcp.TextContent{
-				Text: gatewayLimitText(scrubText(scrub, text)),
-			})
 			hasText = true
+			addText(gatewayJSONText(c, scrub))
 		}
 	}
 	if res.StructuredContent != nil && !hasText {
-		text := gatewayJSONText(res.StructuredContent)
-		out.Content = append(out.Content, &mcp.TextContent{
-			Text: gatewayLimitText(scrubText(scrub, text)),
-		})
+		addText(gatewayJSONText(res.StructuredContent, scrub))
 	}
 	return out
 }
 
-func gatewayJSONText(v any) string {
-	b, err := json.Marshal(v)
+// gatewayJSONText renders v as JSON text after scrubbing the decoded string
+// values. Scrubbing the decoded value, not the encoded text, keeps a secret
+// that JSON escapes (a quote, backslash, newline or HTML character) redacted.
+func gatewayJSONText(v any, scrub func(string) string) string {
+	raw, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Sprintf("%v", v)
+		return scrubText(scrub, fmt.Sprintf("%v", v))
 	}
-	return string(b)
+	if scrub == nil {
+		return string(raw)
+	}
+	var generic any
+	if err := json.Unmarshal(raw, &generic); err != nil {
+		return scrubText(scrub, string(raw))
+	}
+	out, err := json.Marshal(gatewayScrubJSONValue(generic, scrub))
+	if err != nil {
+		return scrubText(scrub, string(raw))
+	}
+	return string(out)
+}
+
+func gatewayScrubJSONValue(v any, scrub func(string) string) any {
+	switch x := v.(type) {
+	case string:
+		return scrub(x)
+	case []any:
+		out := make([]any, len(x))
+		for i, e := range x {
+			out[i] = gatewayScrubJSONValue(e, scrub)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(x))
+		for k, e := range x {
+			out[k] = gatewayScrubJSONValue(e, scrub)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 func scrubText(scrub func(string) string, s string) string {
@@ -413,7 +541,7 @@ func (f *mcpFace) newGatewayServer(ctrl *Controller, p principal, gs *mcpGateway
 		Name:    "rafiki",
 		Title:   "rafiki MCP server " + serverName,
 		Version: f.version,
-	}, nil)
+	}, &mcp.ServerOptions{HasTools: true})
 
 	var (
 		regMu      sync.Mutex

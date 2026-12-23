@@ -21,6 +21,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -49,9 +50,19 @@ func TestGatewayStdioHelper(t *testing.T) {
 
 type gatewayUpstream struct {
 	srv         *httptest.Server
+	mcpSrv      *mcp.Server
 	url         string
 	initializes atomic.Int32
 	calls       atomic.Int32
+}
+
+// addLateTool adds a tool after the upstream has started, so a second
+// gateway session can tell a fresh listing from the kept first list.
+func (u *gatewayUpstream) addLateTool(name string) {
+	mcp.AddTool(u.mcpSrv, &mcp.Tool{Name: name, Description: name}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		u.calls.Add(1)
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: name}}}, nil, nil
+	})
 }
 
 func newGatewayUpstream(t *testing.T) *gatewayUpstream {
@@ -92,6 +103,7 @@ func newGatewayUpstream(t *testing.T) *gatewayUpstream {
 	add(strings.Repeat("L", 123), "final name too long", func(map[string]any) *mcp.CallToolResult {
 		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "long"}}}
 	})
+	u.mcpSrv = srv
 	u.srv = httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
 	u.url = u.srv.URL + "/mcp"
 	t.Cleanup(u.srv.Close)
@@ -298,6 +310,9 @@ func TestGatewayListsFilteredToolsAndFirstListSticks(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newGatewayFixture(t)
 	cs := f.connect("/mcp/s/a", f.tokens["c_a"])
+	init := cs.InitializeResult()
+	ck.Require().True(init != nil && init.Capabilities != nil, "initialize result capabilities")
+	ck.True(init.Capabilities.Tools != nil, "the gateway must advertise the tools capability, got %+v", init.Capabilities)
 	names := gatewayToolNames(t, cs)
 	ck.Contains(names, "echo", "listed")
 	ck.Contains(names, "structured_only", "listed")
@@ -305,12 +320,27 @@ func TestGatewayListsFilteredToolsAndFirstListSticks(t *testing.T) {
 	ck.NotContains(names, "a.b", "tool name with a dot breaks ^[a-zA-Z0-9_-]+$")
 	ck.NotContains(names, strings.Repeat("L", 123), "final mcp__a__<tool> name exceeds 128 chars")
 
-	// The first non-empty list is repeated to a reconnecting client without
-	// another upstream listing.
-	upCalls := f.up.calls.Load()
+	// The first non-empty list is repeated to a reconnecting client even after
+	// the upstream starts advertising another tool.
+	f.up.addLateTool("late_tool")
 	cs2 := f.connect("/mcp/s/a", f.tokens["c_a"])
-	ck.EqDiff(names, gatewayToolNames(t, cs2), "second session sees the same tools")
-	ck.Eq(upCalls, f.up.calls.Load(), "first non-empty list is kept in memory")
+	second := gatewayToolNames(t, cs2)
+	ck.EqDiff(names, second, "second session sees the kept first list")
+	ck.NotContains(second, "late_tool", "a reconnecting client must not see a re-listed upstream")
+}
+
+// initialize advertises tools and answers without waiting for the upstream:
+// the configured server points at a dead listener.
+func TestGatewayInitializeAdvertisesToolsWithoutWaitingUpstream(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{"a":{"url":"http://127.0.0.1:1/mcp"}}}`))
+	start := time.Now()
+	code, body := f.rawPost("/mcp/s/a", f.tokens["c_a"], "", mcpInitializeBody)
+	elapsed := time.Since(start)
+	ck.Eq(http.StatusOK, code, "initialize status")
+	ck.True(elapsed < 2*time.Second, "initialize waited for the upstream: %s", elapsed)
+	ck.StrContains(string(body), `"tools":{`, "raw initialize advertises tools: %.400s", body)
 }
 
 func TestGatewayToolCallAndResults(t *testing.T) {
@@ -339,20 +369,43 @@ func TestGatewayToolCallAndResults(t *testing.T) {
 	ck.Eq("upstream said no", gatewayText(res), "upstream error text")
 }
 
-func TestGatewayUpstreamFailureIsAnIsErrorResult(t *testing.T) {
+// A call on an existing session after the gateway closed is an isError result
+// and starts no new upstream client.
+func TestGatewayClosedCallIsErrorAndStartsNothing(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newGatewayFixture(t)
 	cs := f.connect("/mcp/s/a", f.tokens["c_a"])
 	gatewayToolNames(t, cs)
+	beforeInit := f.up.initializes.Load()
+	beforeCalls := f.up.calls.Load()
 
-	// Close the child's upstream client, then the upstream it was talking to,
-	// so the next call cannot connect.
 	f.ctrl.closeMCPGateway("c_a")
-	f.up.srv.Close()
 	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo"})
+	ck.NoError(err, "a closed server is an isError result, never a transport error")
+	ck.True(res.IsError, "closed server must set isError")
+	ck.StrContains(gatewayText(res), "closed", "closed refusal text")
+	ck.Eq(beforeInit, f.up.initializes.Load(), "a closed session must not start a new upstream client")
+	ck.Eq(beforeCalls, f.up.calls.Load(), "a closed session must not call the upstream")
+}
+
+// An upstream connection failure is an isError result with scrubbed text.
+func TestGatewayUpstreamFailureIsAnIsErrorResult(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	gs := &mcpGatewayServer{
+		name:  "dead",
+		owner: "u",
+		server: tools.MCPServer{
+			Name: "dead",
+			Dial: func(context.Context) (mcp.Transport, error) {
+				return nil, errors.New("dial refused")
+			},
+		},
+	}
+	res, err := gs.call(context.Background(), ctrl, "c_x", "echo", nil)
 	ck.NoError(err, "an upstream failure is an isError result, never a transport error")
 	ck.True(res.IsError, "upstream failure must set isError")
-	ck.NotEq("", gatewayText(res), "upstream failure carries text")
+	ck.StrContains(gatewayText(res), "dial refused", "upstream failure carries text")
 }
 
 func TestGatewayResultRewriteRules(t *testing.T) {
@@ -368,6 +421,20 @@ func TestGatewayResultRewriteRules(t *testing.T) {
 	ck.True(strings.HasPrefix(txt, "[secret] "), "text scrubbed: %.20q", txt)
 	ck.True(strings.HasSuffix(txt, gatewayTruncatedMarker), "truncation marker appended")
 	ck.Eq(gatewayTextLimit+len(gatewayTruncatedMarker), len([]rune(txt)), "capped at 100000 characters")
+
+	// The cap is per RESULT: multiple text blocks share one 100000-char budget
+	// and carry one truncation marker.
+	out = gatewayCallResult(&mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.TextContent{Text: strings.Repeat("a", 60_000)},
+		&mcp.TextContent{Text: strings.Repeat("b", 60_000)},
+		&mcp.TextContent{Text: "ZZZZ-after-cap"},
+	}}, nil)
+	total := gatewayText(out)
+	ck.Eq(1, strings.Count(total, gatewayTruncatedMarker), "one truncation marker per result")
+	ck.Eq(gatewayTextLimit+len(gatewayTruncatedMarker), len([]rune(total)), "total text capped at 100000 characters")
+	ck.True(strings.HasPrefix(total, strings.Repeat("a", 60_000)), "first block kept")
+	ck.StrContains(total, strings.Repeat("b", 40_000), "second block fills the remaining budget")
+	ck.NotStrContains(total, "ZZZZ-after-cap", "text past the per-result cap is dropped")
 
 	// Images pass through up to 5 MiB total; the next image is omitted.
 	img := make([]byte, 3<<20)
@@ -392,6 +459,29 @@ func TestGatewayResultRewriteRules(t *testing.T) {
 	txt = out.Content[0].(*mcp.TextContent).Text
 	ck.StrContains(txt, "https://x/", "the original content is rendered as JSON text")
 	ck.NotStrContains(txt, "SECRET", "the JSON text is scrubbed")
+}
+
+// A secret containing JSON-special characters is scrubbed in its decoded form
+// before the JSON text is encoded, so escaping cannot smuggle it past.
+func TestGatewayJSONContentScrubsBeforeEncoding(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const secret = `s3cr&t"value`
+	scrub := func(s string) string { return strings.ReplaceAll(s, secret, "[secret]") }
+
+	out := gatewayCallResult(&mcp.CallToolResult{StructuredContent: map[string]any{"echo": secret}}, scrub)
+	ck.Len(out.Content, 1, "structured content rendered as one text block")
+	txt := out.Content[0].(*mcp.TextContent).Text
+	ck.StrContains(txt, "[secret]", "structured secret scrubbed")
+	ck.NotStrContains(txt, "s3cr", "secret fragment survived")
+	ck.NotStrContains(txt, `\u0026`, "JSON-escaped ampersand survived")
+
+	out = gatewayCallResult(&mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.ResourceLink{URI: "https://x/" + secret, Name: secret},
+	}}, scrub)
+	txt = out.Content[0].(*mcp.TextContent).Text
+	ck.StrContains(txt, "[secret]", "non-text content secret scrubbed before encoding")
+	ck.NotStrContains(txt, "s3cr", "secret fragment survived in non-text content")
+	ck.NotStrContains(txt, `\u0026`, "JSON-escaped ampersand survived in non-text content")
 }
 
 // A halted child's call never reaches the upstream.
@@ -619,4 +709,195 @@ func TestGatewayClaudeChildSpendsOAuthGrant(t *testing.T) {
 	if v, ok := gotAuth.Load().(string); ok {
 		ck.Eq("Bearer grant-token", v, "upstream Authorization from the stored grant")
 	}
+}
+
+// gatewayStdioConfig points the central config at the helper MCP server.
+func gatewayStdioConfig(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	assert.NewAborting(t).NoError(err, "os.Executable")
+	return writeMCPConfig(t, fmt.Sprintf(`{"mcpServers":{"stdio":{
+		"command":%q,
+		"args":["-test.run=^TestGatewayStdioHelper$"],
+		"env":{"RAFIKI_MCP_GATEWAY_STDIO_HELPER":"1"}
+	}}}`, exe))
+}
+
+// mountGatewayFace mounts the face with the standard token middleware.
+func mountGatewayFace(t *testing.T, face *mcpFace, ctrl *Controller) *httptest.Server {
+	t.Helper()
+	auth := server.NewUserTokenAuth(&mcpStubUsers{}, "boot-secret", time.Second)
+	auth.SetChildTokenLookup(ctrl.ChildForMCPToken)
+	mux := http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = face.Routes()
+	h.MCPServersPath, h.MCPServers = face.ServerRoutes()
+	h.Mount(mux, auth.Middleware)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts
+}
+
+func connectGatewayPath(t *testing.T, ts *httptest.Server, path, token string) *mcp.ClientSession {
+	t.Helper()
+	tr := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + path,
+		HTTPClient:           &http.Client{Transport: gatewayBearerRT{token: token}},
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "gateway-stdio-test"}, nil)
+	cs, err := client.Connect(context.Background(), tr, nil)
+	assert.NewAborting(t).NoError(err, "connect %s", path)
+	t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+func gatewayCallPID(t *testing.T, cs *mcp.ClientSession) int {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	gatewayToolNames(t, cs)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "pid"})
+	ck.NoError(err, "pid call")
+	ck.False(res.IsError, "pid isError: %s", gatewayText(res))
+	pid, err := strconv.Atoi(strings.TrimSpace(gatewayText(res)))
+	ck.NoError(err, "pid %q", gatewayText(res))
+	ck.True(pid > 0, "pid")
+	return pid
+}
+
+func waitGatewayProcessDead(t *testing.T, pid int, what string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("%s: upstream process %d still alive", what, pid)
+}
+
+// A relaunch closes the child's gateway state: the upstream process ends and a
+// call on an existing session is an isError result that starts nothing.
+func TestGatewayRelaunchCloseEndsUpstreamAndRefusesExistingCall(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", gatewayStdioConfig(t))
+	face, _ := mcpFaceFixture(t)
+	ctrl := face.controller()
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_relaunch", OwnerUserID: "u_owner", Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := ctrl.mintMCPToken("c_relaunch")
+	ts := mountGatewayFace(t, face, ctrl)
+	cs := connectGatewayPath(t, ts, "/mcp/s/stdio", tok)
+	pid := gatewayCallPID(t, cs)
+
+	ctrl.closeMCPGateway("c_relaunch")
+	waitGatewayProcessDead(t, pid, "relaunch close")
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "pid"})
+	ck.NoError(err, "a call after close is an isError result, never a transport error")
+	ck.True(res.IsError, "a closed session must return isError")
+	ck.StrContains(gatewayText(res), "closed", "closed refusal text")
+}
+
+// UserRm closes the gateway; the upstream process ends and the removed
+// owner's child is no longer served.
+func TestGatewayUserRmEndsUpstreamAndRefusesChild(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", gatewayStdioConfig(t))
+	f := newMCPFixture(t)
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_userrm", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := f.c.mintMCPToken("c_userrm")
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	ts := mountGatewayFace(t, face, f.c)
+	cs := connectGatewayPath(t, ts, "/mcp/s/stdio", tok)
+	pid := gatewayCallPID(t, cs)
+
+	ck.NoError(f.c.UserRm(context.Background(), f.ownerName), "UserRm")
+	waitGatewayProcessDead(t, pid, "UserRm")
+	ck.False(gatewayAllowed(context.Background(), f.c,
+		&server.Identity{UserID: f.owner, ChildID: "c_userrm", Via: server.ProvenanceChildToken}, "stdio"),
+		"a removed owner's child must not be served at /mcp/s/")
+}
+
+// A resolution that reported the definitions store unavailable is not cached:
+// the next request resolves again.
+func TestGatewayDegradedResolutionIsNotCached(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{"a":{"url":"http://127.0.0.1:1/mcp"}}}`))
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_degraded", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	snap, ok := f.c.st.Get("c_degraded")
+	ck.Require().True(ok, "child row")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	ch1, err := f.c.gatewayChildFor(ctx, snap)
+	ck.NoError(err, "first degraded resolution")
+	ch2, err := f.c.gatewayChildFor(ctx, snap)
+	ck.NoError(err, "second degraded resolution")
+	ck.False(ch1 == ch2, "a degraded resolution must not be reused for the child's life")
+	ch1.servers["a"].mu.Lock()
+	closed := ch1.servers["a"].closed
+	ch1.servers["a"].mu.Unlock()
+	ck.True(closed, "the replaced degraded state is closed")
+}
+
+// tools/list waits at most 5 s for the upstream, then uses the saved list.
+func TestGatewayToolsListWaitsFiveSecondsThenUsesSavedList(t *testing.T) {
+	ck := assert.NewAborting(t)
+	saved := []tools.MCPTool{{Name: "saved", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	srv := tools.MCPServer{
+		Name: "slow",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return nil, errors.New("dial ended")
+		},
+		Load: func(context.Context) ([]tools.MCPTool, bool) { return saved, true },
+	}
+	gs := &mcpGatewayServer{name: "slow", server: srv, owner: "u"}
+	start := time.Now()
+	got := gs.listTools(context.Background(), nil)
+	elapsed := time.Since(start)
+	ck.EqDiff(saved, got, "saved list returned after the wait")
+	ck.True(elapsed >= 4*time.Second, "waited for the upstream: %s", elapsed)
+	ck.True(elapsed < 7*time.Second, "bounded at 5s: %s", elapsed)
+	gs.close()
+}
+
+// An exited child gets no new gateway state, and a close while live forces the
+// next resolution to build fresh state.
+func TestGatewayRefusesExitedChildAndRebuildsAfterClose(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	snap, ok := f.ctrl.st.Get("c_a")
+	ck.Require().True(ok, "child row")
+	ch1, err := f.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.NoError(err, "live resolution")
+	f.ctrl.closeMCPGateway("c_a")
+	ch2, err := f.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.NoError(err, "resolution after a live close")
+	ck.False(ch1 == ch2, "a close discards the child's gateway state")
+
+	ck.NoError(f.ctrl.st.Update("c_a", func(s *childstore.Session) { s.Status = protocol.StatusExited }), "mark exited")
+	snap, _ = f.ctrl.st.Get("c_a")
+	_, err = f.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.Error(err, "an exited child must not be given gateway state")
+	ck.True(errors.Is(err, errGatewayClosed), "exited refusal: %v", err)
 }

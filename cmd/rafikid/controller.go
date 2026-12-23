@@ -3037,11 +3037,12 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}
 	}()
 	req.SuppressRecallNudge = c.suppressRecallNudge(owner.UserID)
-	env, vals := c.buildEnv(req, childID, c.socketPath, owner.UserID)
+	var spawnWarnings []string
+	env, vals := c.buildEnv(req, childID, c.socketPath, owner.UserID, &spawnWarnings)
 	localClaude := req.Kind == protocol.KindClaude && !c.claudeExecutorRouted()
 	if localClaude {
 		// Do not read local facts for a child that cannot use this host.
-		if _, err := c.claudeRunnerWithContext(ctx, req, childID, ownerName, owner.UserID, nil, nil); err != nil {
+		if _, err := c.claudeRunnerWithContext(ctx, req, childID, ownerName, owner.UserID, nil, nil, &spawnWarnings); err != nil {
 			return protocol.SpawnResponseData{}, spawnRunnerError(err)
 		}
 		mcp := vals.MCPConfig != ""
@@ -3084,7 +3085,6 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// the child's cwd). They ride SpawnResponseData.Warnings back to the caller
 	// and are logged here at WARN, which is how a PARENTED spawn's warnings
 	// become visible at all: agent_spawn's tool result carries none.
-	var spawnWarnings []string
 	var runner child.Runner
 	if !localClaude {
 		runner, err = c.agentRunnerFor(ctx, req, childID, false, ownerName, owner.UserID, nil, forkFromNodeID, nil, &spawnWarnings)
@@ -4222,7 +4222,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 
 	var resumeWarnings []string
 	var localPinGeneration string
-	env, vals := c.buildEnv(req, childID, c.socketPath, credentialOwnerUserID(ownerUserID, &snap))
+	env, vals := c.buildEnv(req, childID, c.socketPath, credentialOwnerUserID(ownerUserID, &snap), &resumeWarnings)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &resumeWarnings)
 		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "", true)
@@ -4523,7 +4523,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	var respawnWarnings []string
 	var localPinGeneration string
 	c.closeMCPGateway(childID)
-	env, vals := c.buildEnv(req, childID, c.socketPath, credentialOwnerUserID(ownerUserID, &snap))
+	env, vals := c.buildEnv(req, childID, c.socketPath, credentialOwnerUserID(ownerUserID, &snap), &respawnWarnings)
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &respawnWarnings)
 		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "", true)
@@ -7470,7 +7470,7 @@ func claudeEnv(configDir string) []string {
 // senderOptions): an "anthropic/" prefixed model needs ANTHROPIC_API_KEY,
 // anything else needs OPENROUTER_API_KEY - there is no separate --provider
 // concept any more.
-func (c *Controller) buildEnv(req protocol.SpawnRequest, childID, socketPath string, credentialOwner ...string) (env []string, vals proxyenv.Values) {
+func (c *Controller) buildEnv(req protocol.SpawnRequest, childID, socketPath, credentialOwner string, warnOut *[]string) (env []string, vals proxyenv.Values) {
 	for k, v := range req.Env {
 		env = append(env, k+"="+v)
 	}
@@ -7485,7 +7485,7 @@ func (c *Controller) buildEnv(req protocol.SpawnRequest, childID, socketPath str
 		}
 		env = append(env, envVar+"="+req.APIKey)
 	}
-	proxyEnv, vals := c.proxyChildEnv(req, childID, credentialOwner...)
+	proxyEnv, vals := c.proxyChildEnvWithWarnings(req, childID, credentialOwner, warnOut)
 	env = append(env, proxyEnv...)
 	return env, vals
 }
@@ -7517,6 +7517,10 @@ func (c *Controller) proxyEndpoint() (url, token string) {
 }
 
 func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string, credentialOwner ...string) (env []string, vals proxyenv.Values) {
+	return c.proxyChildEnvWithWarnings(req, childID, launchOwner(c, childID, credentialOwner), nil)
+}
+
+func (c *Controller) proxyChildEnvWithWarnings(req protocol.SpawnRequest, childID, credentialOwner string, warnOut *[]string) (env []string, vals proxyenv.Values) {
 	url, token := c.proxyEndpoint()
 	if url == "" || req.Kind == protocol.KindFundi || !proxyRoutesKind(req.Kind) {
 		return proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{ManagedChild: req.Kind == protocol.KindClaude})
@@ -7563,10 +7567,16 @@ func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string, cr
 		// is mint-or-reused per child so a resume/respawn of the same child
 		// keeps the credential it already holds, and proxyenv renders it into
 		// RAFIKI_MCP_TOKEN plus the --mcp-config placeholder — never argv.
+		names, warnings := c.claudeMCPServerNames(req, childID, credentialOwner)
+		// The daraja path reports these warnings from darajaClaudeParams; a
+		// local launch reports them here.
+		if warnOut != nil && !(req.Kind == protocol.KindClaude && c.claudeExecutorRouted()) {
+			c.warnAppend(warnOut, warnings...)
+		}
 		env, vals = proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{
 			URL: url, Token: token, Model: req.Model, Headers: headers,
 			MCPToken: c.mintMCPToken(childID), ManagedChild: true,
-			MCPServers: c.claudeMCPServerNames(req, childID, launchOwner(c, childID, credentialOwner)),
+			MCPServers: names,
 		})
 		// A mint grew the credential map; the sweep that bounds it hangs off
 		// the mints that grew it (see sweepMCPTokensIfDue — forget only runs

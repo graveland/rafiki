@@ -305,7 +305,7 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	if err != nil {
 		return nil, err
 	}
-	params := c.darajaClaudeParams(req, childID, credentialOwnerUserID(ownerUserID, snap))
+	params := c.darajaClaudeParamsWithWarnings(req, childID, credentialOwnerUserID(ownerUserID, snap), warnOut...)
 	c.applyClaudeMCPSupport(exec, params, childID, warnOut...)
 	mcp := params.ProxyUrl != ""
 	if snap == nil {
@@ -501,6 +501,10 @@ func (c *Controller) applyClaudeMCPSupport(exec executors.Executor, params *dara
 // own machine — see proxyenv.ClaudeEnv's doc comment — which is what makes
 // passthrough actually achievable here.
 func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID string, credentialOwner ...string) *darajapb.ClaudeParams {
+	return c.darajaClaudeParamsWithWarnings(req, childID, launchOwner(c, childID, credentialOwner), nil)
+}
+
+func (c *Controller) darajaClaudeParamsWithWarnings(req protocol.SpawnRequest, childID, credentialOwner string, warnOut ...*[]string) *darajapb.ClaudeParams {
 	url, token := c.proxyEndpoint()
 	// The same gate the local-subprocess path derives from vals.MCPConfig !=
 	// "" (proxyChildEnv returns empty Values under exactly this condition):
@@ -532,7 +536,11 @@ func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID strin
 	c.sweepMCPTokensIfDue()
 	// Normalized server names the injected config points at, or none when the
 	// child has no proxy URL (no gateway to reach).
-	p.McpServers = c.claudeMCPServerNames(req, childID, launchOwner(c, childID, credentialOwner))
+	names, warnings := c.claudeMCPServerNames(req, childID, credentialOwner)
+	p.McpServers = names
+	if len(warnOut) > 0 {
+		c.warnAppend(warnOut[0], warnings...)
+	}
 
 	mode, err := proxyenv.ParsePassthroughMode(req.PassthroughAuth)
 	if err != nil {

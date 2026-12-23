@@ -31,6 +31,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/sandbox"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -1686,18 +1687,134 @@ func TestClaudeLaunchNamesCarryNoDefinitionDetails(t *testing.T) {
 		Headers: map[string]string{"Authorization": "Bearer {secret:linear-secret.token}"},
 	}
 	f.putDefinition(t, def)
+	f.putDefinition(t, mcpdefs.Definition{
+		Name: "hesabu", Method: mcpdefs.MethodStdio,
+		Argv: []string{"hesabu", "--token", "ARGV-ONLY-SECRET"}, ExecutorID: "exec-1",
+	})
 	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Model: "claude-sonnet-5", MCPChain: [][]string{{"all"}}}
 	env, vals := f.c.proxyChildEnv(req, "c_def_launch", f.owner)
-	ck.StrContains(vals.MCPConfig, `"linear_acme"`, "normalized definition name in the injected config")
+	ck.StrContains(vals.MCPConfig, `"linear_acme"`, "normalized http definition name in the injected config")
+	ck.StrContains(vals.MCPConfig, `"hesabu"`, "normalized stdio definition name in the injected config")
 	joined := strings.Join(append(append(append([]string{}, env...), vals.MCPConfig), buildClaudeArgv(req, vals)...), "\n")
 	ck.NotStrContains(joined, "mcp.example.invalid", "definition URL leaked to the child")
 	ck.NotStrContains(joined, "/private/path", "definition path leaked to the child")
 	ck.NotStrContains(joined, secretValue, "definition secret leaked to the child")
 	ck.NotStrContains(joined, "linear-secret", "secret reference leaked to the child")
+	ck.NotStrContains(joined, "ARGV-ONLY-SECRET", "stdio definition argv leaked to the child")
 
 	params := f.c.darajaClaudeParams(req, "c_def_launch", f.owner)
-	ck.EqDiff([]string{"linear_acme"}, params.McpServers, "daraja names")
+	ck.EqDiff([]string{"hesabu", "linear_acme"}, params.McpServers, "daraja names")
 	wire := strings.Join(append(append([]string{}, params.McpServers...), params.ExtraArgs...), "\n")
 	ck.NotStrContains(wire, "mcp.example.invalid", "definition URL leaked to the launch")
 	ck.NotStrContains(wire, secretValue, "definition secret leaked to the launch")
+	ck.NotStrContains(wire, "ARGV-ONLY-SECRET", "stdio definition argv leaked to the launch")
+}
+
+// Two models with different mcp_servers defaults: a relaunch's req.Model
+// override decides the launch names, not the stored row's model.
+func TestClaudeLaunchNamesUseReqModelOverride(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{
+		"a":{"url":"https://a.example.invalid/mcp"},
+		"b":{"url":"https://b.example.invalid/mcp"}
+	}}`))
+	set, err := providers.Parse([]byte(`
+default_provider = "anthropic"
+[providers.anthropic]
+kind = "anthropic"
+[providers.anthropic.models.alpha]
+id = "claude-alpha"
+mcp_servers = "a"
+[providers.anthropic.models.beta]
+id = "claude-beta"
+mcp_servers = "b"
+`))
+	ck.NoError(err, "providers.Parse")
+	ctrl := newTestController(t)
+	ctrl.providers = set
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_model_override", OwnerUserID: "", Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		Model: "anthropic/alpha", MCPChain: [][]string{{"all"}},
+	})
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Model: "anthropic/beta", MCPChain: [][]string{{"all"}}}
+	names, _ := ctrl.claudeMCPServerNames(req, "c_model_override", "")
+	ck.EqDiff([]string{"b"}, names, "launch names follow the relaunch's req.Model, not the stored row model")
+}
+
+// Resolution warnings reach a claude launch's warnings on both paths.
+func TestClaudeLaunchCarriesResolutionWarnings(t *testing.T) {
+	ck := assert.NewAborting(t)
+	bad := writeMCPConfig(t, `{"mcpServers": {`)
+	t.Setenv("RAFIKI_MCP_CONFIG", bad)
+	t.Setenv("RAFIKI_URL", "")
+	ctrl := newTestController(t)
+	ctrl.proxyURL, ctrl.proxyToken = "http://127.0.0.1:1/", "tok"
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, MCPChain: [][]string{{"all"}}}
+
+	var localWarnings []string
+	ctrl.buildEnv(req, "c_warn_local", t.TempDir(), "", &localWarnings)
+	ck.True(len(localWarnings) > 0, "local launch must carry the resolution warning")
+	found := false
+	for _, w := range localWarnings {
+		if strings.Contains(w, "could not be parsed") {
+			found = true
+		}
+	}
+	ck.True(found, "local warnings = %v, want the unparsable config warning", localWarnings)
+
+	var darajaWarnings []string
+	ctrl.darajaClaudeParamsWithWarnings(req, "c_warn_daraja", "", &darajaWarnings)
+	found = false
+	for _, w := range darajaWarnings {
+		if strings.Contains(w, "could not be parsed") {
+			found = true
+		}
+	}
+	ck.True(found, "daraja warnings = %v, want the unparsable config warning", darajaWarnings)
+}
+
+// The no-proxy warning reaches a claude launch's warnings (the local spawn
+// path passes its warning collector into claudeRunnerWithContext).
+func TestClaudeLocalLaunchCarriesNoProxyWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	f.c.proxyURL, f.c.proxyToken = "", ""
+	t.Setenv("RAFIKI_URL", "")
+	f.putDefinition(t, mcpdefs.Definition{Name: "linear-acme", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example.invalid/mcp"})
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), MCPChain: [][]string{{"all"}}, Executors: []string{childstore.ExecutorSetAll}}
+	var warnings []string
+	_, err := f.c.agentRunner(req, "c_noproxy_warn", false, f.ownerName, f.owner, nil, &warnings)
+	ck.NoError(err, "agentRunner claude")
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "no proxy URL") {
+			found = true
+		}
+	}
+	ck.True(found, "warnings = %v, want the no-proxy warning", warnings)
+}
+
+// The local spawn path surfaces the no-proxy warning in SpawnResponse.Warnings.
+func TestClaudeLocalSpawnReportsNoProxyWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	f.c.proxyURL, f.c.proxyToken = "", ""
+	t.Setenv("RAFIKI_URL", "")
+	f.putDefinition(t, mcpdefs.Definition{Name: "linear-acme", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example.invalid/mcp"})
+	req := protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: fakePiBin(t),
+		NoSession: true, Executors: []string{childstore.ExecutorSetAll},
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	res, err := f.c.Spawn(ctx, req, users.Identity{UserID: f.owner, Username: f.ownerName})
+	ck.NoError(err, "local claude spawn")
+	found := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "no proxy URL") {
+			found = true
+		}
+	}
+	ck.True(found, "SpawnResponse.Warnings = %v, want the no-proxy warning", res.Warnings)
 }
