@@ -194,7 +194,7 @@ func (s *Server) acquireMCPStream(key, display string) (*mcpBudget, func(), erro
 		}
 		s.mcpBudgets[key] = b
 	}
-	release, err := b.acquireWith(display)
+	release, err := b.acquire(display)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -235,12 +235,6 @@ func (b *mcpBudget) idleAndClear(now time.Time) bool {
 // acquire reserves one concurrent stream for display, or refuses with the
 // reason. The caller must call the returned release exactly once.
 func (b *mcpBudget) acquire(display string) (func(), error) {
-	return b.acquireWith(display)
-}
-
-// acquireWith is acquire's implementation, separate so acquireMCPStream can
-// call it while holding the map lock.
-func (b *mcpBudget) acquireWith(display string) (func(), error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := time.Now()
@@ -525,8 +519,9 @@ func (s *Server) mcpStdio(
 	}
 	defer release()
 
-	// argv is copied: a declared slice is the operator's, and an argv from the
-	// daemon must not be observable after it is sent either.
+	// argv is a private copy made in resolveMCPStart, and exec.Command builds
+	// its own args slice, so this request never aliases the operator's
+	// declared slice or the caller's.
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Env = plan.env
 	cmd.Dir = s.opts.Root
@@ -572,7 +567,10 @@ func (s *Server) mcpStdio(
 	if err := cmd.Start(); err != nil {
 		closeAll()
 		budget.noteFailure(err.Error())
-		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, os.ErrNotExist) {
+		// Only a definition's argv is reported this way: the declared form has
+		// always answered Unavailable, and a failed chdir to --root also
+		// matches os.ErrNotExist without meaning the program is missing.
+		if plan.declaredName == "" && s.programNotFound(err) {
 			return connect.NewError(connect.CodeInvalidArgument,
 				fmt.Errorf("%q was not found on this machine; use an absolute path", argv[0]))
 		}
@@ -837,6 +835,26 @@ func (s *Server) mcpStdio(
 		return err
 	}
 	return nil
+}
+
+// programNotFound reports that exec could not find the program to run. With a
+// process group set, os/exec skips its working-directory pre-check, so a
+// missing --root surfaces as the same fork/exec ENOENT as a missing absolute
+// program; the program is only reported missing when the root itself exists.
+func (s *Server) programNotFound(err error) bool {
+	if errors.Is(err, exec.ErrNotFound) {
+		return true
+	}
+	var pe *os.PathError
+	if !errors.As(err, &pe) || pe.Op != "fork/exec" || !errors.Is(pe.Err, os.ErrNotExist) {
+		return false
+	}
+	if s.opts.Root != "" {
+		if _, statErr := os.Stat(s.opts.Root); statErr != nil {
+			return false
+		}
+	}
+	return true
 }
 
 // mcpExitStatus renders a process's fate for a message a model may read.

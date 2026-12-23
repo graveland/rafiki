@@ -20,6 +20,7 @@ import (
 
 	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // ParseProxyFlags parses repeated --proxy name=base_url pairs into the
@@ -155,9 +156,33 @@ func (s *Server) Proxy(
 	// Reading ahead to the first body chunk tells an empty body from a
 	// streamed one: only a request that sends bytes gets the pipe.
 	firstChunk, more := nextProxyBody(stream)
-	var body io.Reader = http.NoBody
+	var (
+		body           io.Reader = http.NoBody
+		definitionBody []byte
+	)
 	pr, pw := io.Pipe()
 	defer pr.Close() // unblock the filler goroutine on every return path
+	if definition && more {
+		// A definition request is buffered up to the protocol frame cap so
+		// req.GetBody exists and providerhttp.Guarded can follow a same-origin
+		// 307/308 inside the executor, replaying the body. Past the cap the
+		// body streams through the pipe as before, which a redirect cannot
+		// replay.
+		buf := append([]byte(nil), firstChunk...)
+		for len(buf) <= protocol.MaxFrameBytes {
+			b, ok := nextProxyBody(stream)
+			if !ok {
+				break
+			}
+			buf = append(buf, b...)
+		}
+		if len(buf) <= protocol.MaxFrameBytes {
+			definitionBody = buf
+			more = false
+		} else {
+			firstChunk = buf
+		}
+	}
 	if more {
 		body = pr
 		go func() {
@@ -176,11 +201,20 @@ func (s *Server) Proxy(
 			}
 		}()
 	}
+	if definitionBody != nil {
+		body = bytes.NewReader(definitionBody)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, start.GetMethod(), target, body)
 
 	if err != nil {
 		return connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("proxy: build request: %w", err))
+	}
+	if definitionBody != nil {
+		req.ContentLength = int64(len(definitionBody))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(definitionBody)), nil
+		}
 	}
 	for k, v := range start.GetHeaders() {
 		req.Header.Set(k, v)
@@ -239,7 +273,7 @@ func (s *Server) Proxy(
 			// The host is the address the caller named; the query string may
 			// carry a credential and must not reach an error message.
 			return connect.NewError(connect.CodeUnavailable,
-				fmt.Errorf("proxy: %s: %w", targetHost, stripURLError(err)))
+				fmt.Errorf("proxy: %s: %w", targetHost, stripTargetError(err)))
 		}
 		return connect.NewError(connect.CodeUnavailable, fmt.Errorf("proxy: %s: %w", start.GetProxyName(), err))
 	}
@@ -375,24 +409,34 @@ func validateTargetURL(raw string) (*url.URL, error) {
 }
 
 // definitionProxyClient returns the shared client for ProxyStart.target_url:
-// no environment proxy, and same-origin redirects only.
+// no environment proxy, and same-origin redirects only. The transport is a
+// clone of http.DefaultTransport so its dial, idle and TLS-handshake timeouts
+// are kept, with the environment proxy removed.
 func (s *Server) definitionProxyClient() *http.Client {
 	s.proxyMu.Lock()
 	defer s.proxyMu.Unlock()
 	if s.definitionClient == nil {
-		s.definitionClient = providerhttp.Guarded(&http.Client{
-			Transport: &http.Transport{Proxy: nil},
-		})
+		transport := &http.Transport{}
+		if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = dt.Clone()
+		}
+		transport.Proxy = nil
+		s.definitionClient = providerhttp.Guarded(&http.Client{Transport: transport})
 	}
 	return s.definitionClient
 }
 
-// stripURLError drops net/http's *url.Error wrapper, which quotes the whole
-// request URL including its query string.
-func stripURLError(err error) error {
+// stripTargetError drops net/http's *url.Error wrapper, which quotes the whole
+// request URL including its query string. A malformed Location header is also
+// quoted verbatim by net/http and may come from the upstream's own query, so it
+// is replaced by a fixed message.
+func stripTargetError(err error) error {
 	var ue *url.Error
 	if errors.As(err, &ue) {
-		return ue.Err
+		err = ue.Err
+	}
+	if strings.HasPrefix(err.Error(), "failed to parse Location header") {
+		return errors.New("upstream returned an invalid Location header")
 	}
 	return err
 }

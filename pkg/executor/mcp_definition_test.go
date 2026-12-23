@@ -217,6 +217,42 @@ func TestMCPDefinitionCommandNotFoundNamesTheProgram(t *testing.T) {
 	c.True(started == nil, "a started frame was sent for a missing program")
 }
 
+// The declared form keeps its original Unavailable answer: only a user
+// definition's argv is reported as "was not found on this machine".
+func TestMCPDeclaredCommandNotFoundKeepsUnavailable(t *testing.T) {
+	c := assert.NewAborting(t)
+	const missing = "rafiki-no-such-program-5c8b"
+	srv := NewServer(Options{
+		Root:        t.TempDir(),
+		MCPCommands: map[string][]string{"missing": {missing}},
+	})
+	stream := mcpStartStream(&executorpb.MCPStdioStart{Name: "missing"})
+	err := srv.mcpStdio(t.Context(), stream, os.Pipe, (*exec.Cmd).Wait)
+	c.Require().Error(err, "a missing declared program was accepted")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
+	c.StrContains(err.(*connect.Error).Message(), `mcp stdio: spawning "`+missing+`"`, "message")
+	c.NotStrContains(err.Error(), "was not found on this machine", "declared form message changed")
+	started, _, _ := stream.frames()
+	c.True(started == nil, "a started frame was sent for a missing program")
+}
+
+// A failed chdir into --root is also os.ErrNotExist, and must not be reported
+// as the program being missing.
+func TestMCPDefinitionBadRootIsNotAMissingProgram(t *testing.T) {
+	c := assert.NewAborting(t)
+	envBin, err := exec.LookPath("env")
+	c.Require().NoError(err, "env on PATH")
+	srv := NewServer(Options{Root: filepath.Join(t.TempDir(), "no-such-root")})
+	stream := mcpStartStream(&executorpb.MCPStdioStart{Argv: []string{envBin}, BudgetKey: "def-bad-root"})
+	err = srv.mcpStdio(t.Context(), stream, os.Pipe, (*exec.Cmd).Wait)
+	c.Require().Error(err, "a missing working directory was accepted")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
+	c.StrContains(err.(*connect.Error).Message(), `mcp stdio: spawning`, "message")
+	c.NotStrContains(err.Error(), "was not found on this machine", "chdir failure reported as a missing program")
+	started, _, _ := stream.frames()
+	c.True(started == nil, "a started frame was sent")
+}
+
 func TestMCPDefinitionBudgetsAreSeparateAndBounded(t *testing.T) {
 	c := assert.NewAborting(t)
 	srv := NewServer(Options{Root: t.TempDir()})

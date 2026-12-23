@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -21,6 +22,7 @@ import (
 	"go.graveland.dev/rafiki/internal/providerhttp"
 	"go.graveland.dev/rafiki/pkg/executor"
 	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -569,10 +571,13 @@ func proxyTargetOnce(t *testing.T, srv *executor.Server, method, targetURL strin
 			Start: &executorpb.ProxyStart{Method: method, TargetUrl: targetURL, Headers: headers},
 		},
 	}), "send start")
-	if len(body) > 0 {
-		_ = stream.Send(&executorpb.ProxyRequest{
-			Msg: &executorpb.ProxyRequest_Body{Body: body},
+	for len(body) > 0 {
+		n := min(len(body), 1<<20)
+		err := stream.Send(&executorpb.ProxyRequest{
+			Msg: &executorpb.ProxyRequest_Body{Body: body[:n]},
 		})
+		c.NoError(err, "send body chunk")
+		body = body[n:]
 	}
 	_ = stream.CloseRequest()
 
@@ -695,9 +700,9 @@ func TestProxyTargetURLDeclaredOnlyRefuses(t *testing.T) {
 }
 
 func TestProxyTargetURLRefusesCrossOriginRedirect(t *testing.T) {
-	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect} {
+	for _, status := range []int{http.StatusFound, http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		method := http.MethodGet
-		if status == http.StatusTemporaryRedirect {
+		if status != http.StatusFound {
 			method = http.MethodPost
 		}
 		t.Run(http.StatusText(status), func(t *testing.T) {
@@ -749,6 +754,87 @@ func TestProxyTargetURLFollowsSameOriginRedirect(t *testing.T) {
 	c.Eq(int32(200), head.Status, "status")
 	c.Eq("final", string(body), "final body")
 	c.Eq(int32(1), calls.Load(), "final hopped once")
+}
+
+// A 307 or 308 on POST replays the request body, which the executor can do
+// only because a definition request is buffered up to protocol.MaxFrameBytes.
+func TestProxyTargetRedirectPOSTReplaysBody(t *testing.T) {
+	for _, status := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			c := assert.NewAborting(t)
+			type finalRequest struct {
+				method string
+				body   []byte
+			}
+			final := make(chan finalRequest, 1)
+			var starts atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/start" {
+					starts.Add(1)
+					_, _ = io.Copy(io.Discard, r.Body)
+					http.Redirect(w, r, "/final", status)
+					return
+				}
+				body, _ := io.ReadAll(r.Body)
+				final <- finalRequest{method: r.Method, body: body}
+				_, _ = w.Write([]byte("final"))
+			}))
+			defer upstream.Close()
+			srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+			payload := []byte(`{"jsonrpc":"2.0","method":"tools/list"}`)
+			head, body, err := proxyTargetOnce(t, srv, http.MethodPost, upstream.URL+"/start", nil, payload)
+			c.Require().NoError(err, "same-origin %d on POST", status)
+			c.Require().True(head != nil, "head missing")
+			c.Eq(int32(200), head.Status, "status")
+			c.Eq("final", string(body), "final body")
+			c.Eq(int32(1), starts.Load(), "start requests")
+			got := <-final
+			c.Eq(http.MethodPost, got.method, "redirected method")
+			c.Eq(string(payload), string(got.body), "redirected upstream received the replayed body")
+		})
+	}
+}
+
+// A body past the buffer cap streams through the pipe as before, so an ordinary
+// large POST is not refused by the redirect replay buffer.
+func TestProxyTargetURLLargeBodyPastTheBufferCapStillStreams(t *testing.T) {
+	c := assert.NewAborting(t)
+	body := bytes.Repeat([]byte("a"), protocol.MaxFrameBytes+(1<<20))
+	var received atomic.Int64
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	c.Require().NoError(err, "listen")
+	upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n, _ := io.Copy(io.Discard, r.Body)
+		received.Store(n)
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("upstream-ok"))
+	})}
+	t.Cleanup(func() { _ = upstream.Close() })
+	go func() { _ = upstream.Serve(ln) }()
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	head, respBody, err := proxyTargetOnce(t, srv, http.MethodPost, "http://"+ln.Addr().String()+"/mcp", nil, body)
+	c.Require().NoError(err, "large POST through a target_url")
+	c.Require().True(head != nil, "head missing")
+	c.Eq(int32(200), head.Status, "status")
+	c.Eq("upstream-ok", string(respBody), "upstream body")
+	c.Eq(int64(len(body)), received.Load(), "upstream received the whole body")
+}
+
+// net/http quotes a malformed Location header verbatim; the definition error
+// path must replace it, because the header may echo a query string.
+func TestProxyTargetURLMalformedLocationNeverQuotesIt(t *testing.T) {
+	c := assert.NewAborting(t)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", "http://origin.invalid/%zz?token=synthetic-location-secret")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer upstream.Close()
+	srv := executor.NewServer(executor.Options{Root: t.TempDir()})
+	_, _, err := proxyTargetOnce(t, srv, http.MethodGet, upstream.URL+"/start", nil, nil)
+	c.Require().Error(err, "malformed Location was accepted")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
+	c.StrContains(err.Error(), "upstream returned an invalid Location header", "error")
+	c.NotStrContains(err.Error(), "synthetic-location-secret", "malformed Location leaked")
 }
 
 func TestProxyTargetURLIgnoresEnvironmentProxy(t *testing.T) {

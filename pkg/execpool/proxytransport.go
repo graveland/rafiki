@@ -32,6 +32,9 @@ type proxyTransport struct {
 	// targetHost is the host of targetURL for messages: never the whole URL,
 	// whose query may carry a secret.
 	targetHost string
+	// target reports that this transport rides ProxyStart.target_url, even
+	// when targetURL could not be parsed.
+	target bool
 }
 
 // NewProxyTransport builds the relay transport for one provider on one
@@ -46,20 +49,32 @@ func NewProviderProxyTransport(p *Pool, executorID, proxyName string) http.Round
 	return &proxyTransport{pool: p, executorID: executorID, proxyName: proxyName, provider: true}
 }
 
+// invalidTargetHost is the fixed placeholder used in errors when a target URL
+// has no usable host, so the raw URL and its query are never quoted.
+const invalidTargetHost = "<invalid target>"
+
 // NewMCPTargetTransport builds a relay transport for one user MCP definition's
 // complete URL on one executor. It checks the executor's mcp_definitions
 // capability at CONNECT time, before opening the stream, and refuses any
 // request whose URL is not exactly targetURL.
 func NewMCPTargetTransport(p *Pool, executorID, targetURL string) http.RoundTripper {
-	host := targetURL
-	if u, err := url.Parse(targetURL); err == nil && u.Host != "" {
-		host = u.Host
+	t := &proxyTransport{
+		pool:       p,
+		executorID: executorID,
+		targetHost: invalidTargetHost,
+		target:     targetURL != "",
 	}
-	return &proxyTransport{pool: p, executorID: executorID, targetURL: targetURL, targetHost: host}
+	if u, err := url.Parse(targetURL); err == nil && u.Host != "" {
+		// url.URL.String normalises the scheme's case and escapes the path, so
+		// requests must be compared against the parsed target's spelling.
+		t.targetURL = u.String()
+		t.targetHost = u.Host
+	}
+	return t
 }
 
 // isTarget reports whether this transport rides ProxyStart.target_url.
-func (t *proxyTransport) isTarget() bool { return t.targetURL != "" }
+func (t *proxyTransport) isTarget() bool { return t.target }
 
 // wrap prefixes an error with this transport's subject. A target is named by
 // host only; a declared proxy keeps its name.
@@ -76,7 +91,7 @@ func (t *proxyTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		err    error
 	)
 	if t.isTarget() {
-		if req.URL == nil || req.URL.String() != t.targetURL {
+		if req.URL == nil || t.targetURL == "" || req.URL.String() != t.targetURL {
 			return nil, t.wrap(errors.New("request URL is not the configured target"))
 		}
 		client, err = t.pool.connectClientForMCPDefinitions(t.executorID)

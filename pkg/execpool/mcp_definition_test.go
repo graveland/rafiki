@@ -7,8 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -282,26 +285,66 @@ func TestMCPTargetTransportRefusesCrossOriginRedirect(t *testing.T) {
 	}
 }
 
+// nonLoopbackIPv4 returns a non-loopback IPv4 address of this machine, so a
+// test target is a host Go's ProxyFromEnvironment would actually proxy.
+func nonLoopbackIPv4(t *testing.T) string {
+	t.Helper()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		ipnet, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if ip := ipnet.IP.To4(); ip != nil && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			return ip.String()
+		}
+	}
+	return ""
+}
+
 func TestMCPTargetTransportIgnoresEnvironmentProxy(t *testing.T) {
 	c := assert.NewAborting(t)
-	var proxyCalls atomic.Int32
-	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		proxyCalls.Add(1)
-		w.WriteHeader(http.StatusBadGateway)
-	}))
-	defer proxySrv.Close()
-	t.Setenv("HTTP_PROXY", proxySrv.URL)
-	t.Setenv("http_proxy", proxySrv.URL)
-	t.Setenv("NO_PROXY", "")
-	t.Setenv("no_proxy", "")
+	if nonLoopbackIPv4(t) == "" {
+		t.Skip("no non-loopback IPv4 address on this machine")
+	}
+	if os.Getenv("RAFIKI_TEST_ENV_PROXY_CHILD") == "" {
+		// Go caches the environment proxy once per process, and this package's
+		// fixture already dials loopback, so the real check runs in a fresh
+		// child process whose environment names the proxy from the start.
+		proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadGateway)
+		}))
+		defer proxySrv.Close()
+		cmd := exec.Command(os.Args[0], "-test.run=^TestMCPTargetTransportIgnoresEnvironmentProxy$")
+		cmd.Env = append(os.Environ(),
+			"RAFIKI_TEST_ENV_PROXY_CHILD=1",
+			"HTTP_PROXY="+proxySrv.URL,
+			"http_proxy="+proxySrv.URL,
+			"NO_PROXY=",
+			"no_proxy=",
+		)
+		out, err := cmd.CombinedOutput()
+		c.Require().NoError(err, "child target test failed:\n%s", out)
+		return
+	}
+
+	ip := nonLoopbackIPv4(t)
 	var upstreamCalls atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ln, err := net.Listen("tcp", net.JoinHostPort(ip, "0"))
+	if err != nil {
+		t.Skipf("cannot listen on %s: %v", ip, err)
+	}
+	upstream := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls.Add(1)
 		w.WriteHeader(http.StatusNoContent)
-	}))
-	defer upstream.Close()
+	})}
+	t.Cleanup(func() { _ = upstream.Close() })
+	go func() { _ = upstream.Serve(ln) }()
 	p, executorID := mcpDefinitionPoolFixture(t, executor.Options{})
-	target := upstream.URL + "/mcp"
+	target := "http://" + ln.Addr().String() + "/mcp"
 	rt := NewMCPTargetTransport(p, executorID, target)
 	resp, err := (&http.Client{Transport: rt}).Get(target)
 	c.NoError(err, "target request with HTTP_PROXY set")
@@ -310,5 +353,40 @@ func TestMCPTargetTransportIgnoresEnvironmentProxy(t *testing.T) {
 		c.Eq(http.StatusNoContent, resp.StatusCode, "status")
 	}
 	c.Eq(int32(1), upstreamCalls.Load(), "target received the request")
-	c.Eq(int32(0), proxyCalls.Load(), "the environment proxy was used")
+}
+
+// The target is compared against the parsed URL's spelling: url.URL.String
+// lower-cases the scheme, so a definition such as HTTP://host/mcp is accepted.
+func TestMCPTargetTransportAcceptsANormalizedTargetURL(t *testing.T) {
+	c := assert.NewAborting(t)
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	p, executorID := mcpDefinitionPoolFixture(t, executor.Options{})
+	target := "HTTP://" + strings.TrimPrefix(upstream.URL, "http://") + "/mcp"
+	rt := NewMCPTargetTransport(p, executorID, target)
+	resp, err := (&http.Client{Transport: rt}).Get(target)
+	c.NoError(err, "uppercase scheme target")
+	if resp != nil {
+		resp.Body.Close()
+		c.Eq(http.StatusNoContent, resp.StatusCode, "status")
+	}
+	c.Eq(int32(1), upstreamCalls.Load(), "upstream received the request")
+}
+
+// A target with no parseable host falls back to a fixed placeholder, never the
+// raw URL whose query may carry a secret.
+func TestMCPTargetTransportErrorNamesAFixedPlaceholderNotTheURL(t *testing.T) {
+	c := assert.NewAborting(t)
+	p, executorID := mcpDefinitionPoolFixture(t, executor.Options{})
+	rt := NewMCPTargetTransport(p, executorID, "http://?token=synthetic-target-secret")
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:1/mcp", nil)
+	c.Require().NoError(err, "NewRequest")
+	_, err = rt.RoundTrip(req)
+	c.Require().Error(err, "an unparseable target was accepted")
+	c.StrContains(err.Error(), invalidTargetHost, "error names the placeholder")
+	c.NotStrContains(err.Error(), "synthetic-target-secret", "target query leaked")
 }

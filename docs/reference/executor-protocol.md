@@ -1720,8 +1720,11 @@ provider keys), then the definition's `env` added; env names pass
 `secrets.ValidEnvName`, and an error names the variable, never its value. A
 definition budget with no active stream, no cool-off and no failure in the
 window is dropped when a new budget is created, so the budget map cannot grow
-without limit. A program that cannot be found answers `"<program>" was not found
-on this machine; use an absolute path`.
+without limit. A definition's program that cannot be found answers `"<program>"
+was not found on this machine; use an absolute path`; a declared command that
+cannot be started keeps its original `Unavailable` answer
+`mcp stdio: spawning "<program>": ...`, and a failure to enter `--root` is
+never reported as a missing program.
 
 **The definition form is opt-in per machine.** `rafiki executor serve
 --mcp-declared-only` (passed through by `executor service install`) sets
@@ -1803,9 +1806,14 @@ absolute `http` or `https` with a host and no userinfo, must carry an empty
 `proxy_name` and `path`, and accepts only GET, POST and DELETE. It uses a
 dedicated client with NO environment proxy and same-origin redirects only
 (`providerhttp.Guarded`); the docker container-create guard and unix-socket
-proxies do not apply to it. A cross-origin redirect is a `FailedPrecondition`
-with `providerhttp.ErrUnsafeRedirect`, and the second host receives nothing.
-Errors name the host, never the query string, which may carry a secret. On a
+proxies do not apply to it. A definition request body is buffered up to
+`protocol.MaxFrameBytes` (16 MiB) so the executor can replay it; a same-origin
+307 or 308 on POST is therefore followed inside the executor, while a larger
+body streams through the pipe and cannot be replayed. A cross-origin redirect
+is a `FailedPrecondition` with `providerhttp.ErrUnsafeRedirect`, and the second
+host receives nothing. Errors name the host, never the query string, which may
+carry a secret; a malformed `Location` header is reported as `upstream returned
+an invalid Location header` without quoting its value. On a
 `--mcp-declared-only` executor `target_url` is refused with the same
 `PermissionDenied` message as the argv form.
 

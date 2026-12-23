@@ -3,6 +3,7 @@
 package executor
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/multigres/testkit/assert"
@@ -36,4 +37,19 @@ func TestJoinProxyPathStillRefusesEscapes(t *testing.T) {
 		_, err := joinProxyPath("http://host:8080/mcp", p)
 		c.Require().Error(err, "joinProxyPath accepted %q", p)
 	}
+}
+
+// The definition client must not consult the environment proxy at all, and must
+// keep the default transport's timeouts. A loopback fixture cannot catch this:
+// Go's ProxyFromEnvironment never proxies loopback hosts.
+func TestDefinitionProxyClientDisablesTheEnvironmentProxy(t *testing.T) {
+	c := assert.NewAborting(t)
+	srv := NewServer(Options{Root: t.TempDir()})
+	client := srv.definitionProxyClient()
+	transport, ok := client.Transport.(*http.Transport)
+	c.Require().True(ok, "definition client transport is %T, want *http.Transport", client.Transport)
+	c.True(transport.Proxy == nil, "definition client must not consult the environment proxy")
+	c.True(transport.DialContext != nil, "definition client must keep the default dialer")
+	c.True(transport.IdleConnTimeout > 0, "definition client must keep the default idle timeout")
+	c.True(transport.TLSHandshakeTimeout > 0, "definition client must keep the default TLS handshake timeout")
 }
