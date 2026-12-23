@@ -704,6 +704,11 @@ func (s *Session) applyUserMessage(um *rafikiv1.UserMessage) {
 	// interleave the two lists.
 	var added []Block
 	for _, cb := range um.GetInjected() {
+		// The wall-clock line is for the model; a reader has the block's own
+		// timestamp.
+		if cb.GetInjectedKind() == string(inject.KindClock) {
+			continue
+		}
 		added = append(added, Block{
 			Kind:         KindInjected,
 			At:           s.stamp(),
