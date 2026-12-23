@@ -768,10 +768,8 @@ type Controller struct {
 	// listener is not configured (require the pool to mint tokens).
 	execStore executors.Store
 
-	// execSets serialises child executor-set updates and remembers which
-	// executors `all` agents were already told about. See
-	// executor_set_notify.go.
-	execSets executorSetNotifier
+	// execSets serialises child executor-set writes.
+	execSets executorSetState
 	// executorSetLookupTimeout overrides the default lookup timeout when set
 	// before the controller starts handling executor operations.
 	executorSetLookupTimeout time.Duration
@@ -8067,11 +8065,8 @@ func (c *Controller) ExecutorEnable(req protocol.ExecutorEnableRequest) error {
 	return c.setExecutorEnabled(req.ExecutorID, true)
 }
 
-// setExecutorEnabled switches an executor on or off and tells `all` agents when
-// the state actually changed. The row read, the write and the notice happen
-// under the executor's ordering lock: two disables cannot both see "enabled"
-// and both notify, and an older transition's notice cannot arrive after a newer
-// one's. The whole operation ends with executorAdminTimeout.
+// setExecutorEnabled switches an executor on or off. The whole operation ends
+// with executorAdminTimeout.
 func (c *Controller) setExecutorEnabled(ref string, enabled bool) error {
 	if err := c.requireExecutorStore(); err != nil {
 		return err
@@ -8082,28 +8077,7 @@ func (c *Controller) setExecutorEnabled(ref string, enabled bool) error {
 	if err != nil {
 		return err
 	}
-	unlock, ok := c.lockExecutorWithin(ctx, e.ID)
-	if !ok {
-		return &connectapi.ControllerError{
-			Code:    protocol.ErrUnavailable,
-			Message: fmt.Sprintf("another operation on executor %s did not finish in time; retry", shortID(e.ID)),
-		}
-	}
-	defer unlock()
-	// Re-read under the lock: the row resolved above may predate a transition
-	// that finished while this call waited.
-	cur, err := c.execStore.Get(ctx, e.ID)
-	if err != nil {
-		return translateExecutorErr(err)
-	}
-	if err := translateExecutorErr(c.execStore.SetEnabled(ctx, cur.ID, enabled)); err != nil {
-		return err
-	}
-	if cur.Enabled != enabled {
-		cur.Enabled = enabled
-		c.noticeExecutorEnabledLocked(cur, enabled)
-	}
-	return nil
+	return translateExecutorErr(c.execStore.SetEnabled(ctx, e.ID, enabled))
 }
 
 // ExecutorDelete permanently removes an executor row. Unlike disable, this
@@ -8150,9 +8124,9 @@ func (c *Controller) ExecutorDelete(req protocol.ExecutorDeleteRequest) error {
 	if err := translateExecutorErr(c.execStore.Delete(ctx, e.ID)); err != nil {
 		return err
 	}
-	// The row is gone, so what decides whose set shrinks and who is told (owner,
-	// name, labels) comes from the row read above.
-	c.removeFromExecutorSets(e.ID, e.OwnerUserID, installNameOf(e), e.Labels, e.Admits)
+	// The row is gone, so what decides whose set shrinks (owner, labels) comes
+	// from the row read above.
+	c.removeFromExecutorSets(e.ID, e.OwnerUserID, e.Labels)
 	return nil
 }
 

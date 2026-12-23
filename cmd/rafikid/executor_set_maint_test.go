@@ -7,7 +7,6 @@ import (
 	"errors"
 	"net"
 	"slices"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,35 +25,17 @@ import (
 
 const notifyOtherOwner = "u_other"
 
-// steerLog records every executor notice the controller pushed, per child, the
-// way the event buffer hands them to delivery. before, when set, runs ahead of
-// each recorded notice and may block it.
+// steerLog records every steer the controller pushed, per child, the
+// way the event buffer hands them to delivery.
 type steerLog struct {
-	mu     sync.Mutex
-	byID   map[string][]string
-	before func(childID, text string)
+	mu   sync.Mutex
+	byID map[string][]string
 }
 
 func (l *steerLog) of(childID string) []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return append([]string(nil), l.byID[childID]...)
-}
-
-// waitForNotices blocks until childID has n notices or the deadline passes, and
-// returns what it has. A notice pushed from the on-connect hook lands after the
-// install that waited on the same hook returns, so a test reads it by waiting
-// on the log, never by sleeping.
-func (l *steerLog) waitForNotices(t *testing.T, childID string, n int) []string {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		got := l.of(childID)
-		if len(got) >= n || time.Now().After(deadline) {
-			return got
-		}
-		time.Sleep(time.Millisecond)
-	}
 }
 
 // attachSteerLog gives a controller an event buffer whose flush is recorded.
@@ -64,9 +45,6 @@ func attachSteerLog(ctrl *Controller) *steerLog {
 	buf := eventbuf.New(eventbuf.Config{}, clock.NewFakeClock(time.Now()))
 	buf.SetFlush(func(childID, _ string, orphans []inbox.Inbound) {
 		for _, o := range orphans {
-			if l.before != nil {
-				l.before(childID, o.Text)
-			}
 			l.mu.Lock()
 			l.byID[childID] = append(l.byID[childID], o.Text)
 			l.mu.Unlock()
@@ -437,7 +415,6 @@ func TestInstallAddsToTheInstallersSet(t *testing.T) {
 	store := &setRecordStore{}
 	f.ctrl.setWriter = store
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-A"})
 	connectHook(f, func() string { return "exec-1" })
 
@@ -450,7 +427,7 @@ func TestInstallAddsToTheInstallersSet(t *testing.T) {
 	stored, ok := store.stored("c_kid")
 	c.Require().True(ok, "the child's row was written")
 	c.EqDeep(want, stored, "the persisted set")
-	c.EqDeep([]string{executorAddedNotice("ublk-s2", []string{installTestLauncherN, "alpha", "ublk-s2"})}, log.of("c_kid"), "exactly one notice")
+	c.Empty(log.of("c_kid"), "no notice")
 }
 
 // A script an agent runs authenticates as the operator; grant_child_id is how
@@ -461,7 +438,6 @@ func TestInstallGrantsTheNamedChildForAUserCaller(t *testing.T) {
 	log := attachSteerLog(f.ctrl)
 	store := &setRecordStore{}
 	f.ctrl.setWriter = store
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
 	connectHook(f, func() string { return "exec-1" })
 
@@ -476,7 +452,7 @@ func TestInstallGrantsTheNamedChildForAUserCaller(t *testing.T) {
 	stored, ok := store.stored("c_kid")
 	c.Require().True(ok, "the child's row was written")
 	c.EqDeep(want, stored, "the persisted set")
-	c.Len(log.of("c_kid"), 1, "one EXECUTOR ADDED notice")
+	c.Empty(log.of("c_kid"), "no notice")
 }
 
 // Without grant_child_id a user caller's install grants no one: the operator's
@@ -484,7 +460,6 @@ func TestInstallGrantsTheNamedChildForAUserCaller(t *testing.T) {
 func TestInstallByAUserGrantsNoOneByDefault(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
 	connectHook(f, func() string { return "exec-1" })
 
@@ -532,7 +507,6 @@ func TestInstallGrantRefusals(t *testing.T) {
 func TestInstallGrantFromTheUnixSocketNamesAnyRunningChild(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher})
 	connectHook(f, func() string { return "exec-1" })
 
@@ -561,7 +535,6 @@ func TestReinstallAddsToTheReinstallersSet(t *testing.T) {
 	log := attachSteerLog(f.ctrl)
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	f.seedInstalledExecutor()
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-A"})
 	connectHook(f, func() string { return "exec-1" })
 	f.launcher.probeResults = nil
@@ -571,11 +544,11 @@ func TestReinstallAddsToTheReinstallersSet(t *testing.T) {
 
 	c.Eq("", f.installs.liveRows()[0].InstalledByChild, "the recipe's author is unchanged")
 	c.EqDeep([]string{installTestLauncher, "exec-A", "exec-1"}, setOf(f, "c_kid"), "the reinstaller's set")
-	c.Len(log.of("c_kid"), 1, "notices")
+	c.Empty(log.of("c_kid"), "no notice")
 }
 
 // A reinstall by a child that already holds the executor changes nothing, so it
-// is told nothing and nothing is written.
+// nothing is written.
 func TestReinstallByAMemberChangesNothing(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
@@ -583,7 +556,6 @@ func TestReinstallByAMemberChangesNothing(t *testing.T) {
 	store := &setRecordStore{}
 	f.ctrl.setWriter = store
 	f.seedInstalledExecutor()
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-1"})
 	connectHook(f, func() string { return "exec-1" })
 	f.launcher.probeResults = nil
@@ -593,15 +565,14 @@ func TestReinstallByAMemberChangesNothing(t *testing.T) {
 	waitPersists(t, f.ctrl)
 
 	c.EqDeep([]string{installTestLauncher, "exec-1"}, setOf(f, "c_kid"), "the set is unchanged")
-	c.Empty(log.of("c_kid"), "no EXECUTOR ADDED for a member")
+	c.Empty(log.of("c_kid"), "no notice")
 	c.Eq(0, store.writes(), "nothing is written")
 }
 
-func TestInstallByAnAllChildChangesNothingButAnnounces(t *testing.T) {
+func TestInstallByAnAllChildChangesNothing(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
 	log := attachSteerLog(f.ctrl)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
 	connectHook(f, func() string { return "exec-1" })
 
@@ -609,9 +580,7 @@ func TestInstallByAnAllChildChangesNothingButAnnounces(t *testing.T) {
 	c.Require().NoError(err, "install")
 
 	c.EqDeep([]string{childstore.ExecutorSetAll}, setOf(f, "c_all"), "an all set stays all")
-	// The announcement comes from the on-connect hook, after the install that
-	// waited on it has returned.
-	c.EqDeep([]string{executorAvailableNotice("ublk-s2")}, log.waitForNotices(t, "c_all", 1), "one announcement, from the connect hook only")
+	c.Empty(log.of("c_all"), "no notice")
 }
 
 func TestLegacyRowMaterializesOnInstall(t *testing.T) {
@@ -620,7 +589,6 @@ func TestLegacyRowMaterializesOnInstall(t *testing.T) {
 	log := attachSteerLog(f.ctrl)
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_old", "role=w")
 	connectHook(f, func() string { return "exec-1" })
 	// The legacy child reaches its launcher through the same selector.
@@ -632,7 +600,7 @@ func TestLegacyRowMaterializesOnInstall(t *testing.T) {
 	got := slices.Clone(setOf(f, "c_old"))
 	slices.Sort(got)
 	c.EqDeep([]string{"exec-1", "exec-A", "exec-B"}, got, "the selector's members plus the install")
-	c.Len(log.of("c_old"), 1, "notices")
+	c.Empty(log.of("c_old"), "no notice")
 }
 
 // A listing that fails after the install connected must not turn a legacy child
@@ -643,7 +611,6 @@ func TestLegacyInstallWithUnlistableExecutorsLeavesTheSetUntouched(t *testing.T)
 	log := attachSteerLog(f.ctrl)
 	gate := gateExecStore(f)
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_old", "role=w")
 	f.pool.live[0].Executor.Labels["role"] = "w"
 	f.state.serve = func(ctx context.Context, _ net.Conn) error {
@@ -657,14 +624,13 @@ func TestLegacyInstallWithUnlistableExecutorsLeavesTheSetUntouched(t *testing.T)
 	c.Require().NoError(err, "the install itself succeeds")
 
 	c.Eq(true, setOf(f, "c_old") == nil, "the legacy set stays legacy (nil)")
-	c.Empty(log.of("c_old"), "no notice names a set that was not stored")
+	c.Empty(log.of("c_old"), "no notice")
 }
 
 func TestLegacyInstallWithUnparsableSelectorLeavesTheSetUntouched(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
 	log := attachSteerLog(f.ctrl)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_bad", "role in (")
 
 	f.ctrl.addToExecutorSet("c_bad", "exec-1")
@@ -682,7 +648,6 @@ func removalFixture(t *testing.T) (*installFixture, *steerLog, *setRecordStore) 
 	f.ctrl.setWriter = store
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	f.seedInstalledExecutor()
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_ap", installTestOwner, protocol.StatusIdle, []string{"exec-A", "exec-1"})
 	seedSetChild(t, f, "c_p", installTestOwner, protocol.StatusStreaming, []string{"exec-1"})
 	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
@@ -709,13 +674,9 @@ func assertRemovedEverywhere(t *testing.T, f *installFixture, log *steerLog, sto
 	c.EqDeep([]string{"exec-A"}, setOf(f, "c_ap:t1"), "a native thread of an owned parent loses the id")
 	c.EqDeep([]string{"exec-1"}, setOf(f, "c_foreign:t1"), "a native thread of another owner's parent is untouched")
 
-	c.EqDeep([]string{executorRemovedNotice("ublk-s2", []string{"alpha"})}, log.of("c_ap"), "c_ap notice")
-	c.EqDeep([]string{executorRemovedNotice("ublk-s2", nil)}, log.of("c_p"), "c_p notice")
-	c.EqDeep([]string{executorRemovedNotice("ublk-s2", []string{"all"})}, log.of("c_all"), "c_all notice")
-	c.Empty(log.of("c_a"), "a child that never held it is not told")
-	c.Empty(log.of("c_foreign"), "another owner's child is not told")
-	c.Empty(log.of("c_gone"), "an exited child is not told")
-	c.Empty(log.of("c_ap:t1"), "a native thread is not a notice recipient; its parent is")
+	for _, id := range []string{"c_ap", "c_p", "c_all", "c_a", "c_foreign", "c_gone", "c_ap:t1"} {
+		c.Empty(log.of(id), "%s: a removal is announced to nobody", id)
+	}
 
 	stored, ok := store.stored("c_gone")
 	c.Eq(true, ok, "the exited child's row was written")
@@ -751,40 +712,34 @@ func TestDeleteRemovesALegacySelectorMember(t *testing.T) {
 		ID: "exec-S", Labels: map[string]string{"machine": "sbx", "role": "w", sandbox.RowLabelSandbox: "1"},
 		OwnerUserID: installTestOwner, Enabled: true,
 	}
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_old", "role=w")
 	seedLegacyChild(t, f, "c_other", "role=gpu")
 
 	c.Require().NoError(connectExecutorAdmin{c: f.ctrl}.Delete(context.Background(), "exec-B"), "delete")
 
 	c.EqDeep([]string{"exec-A"}, setOf(f, "c_old"), "materialized minus the removed id, sandbox excluded")
-	c.EqDeep([]string{executorRemovedNotice("beta", []string{"alpha"})}, log.of("c_old"), "notice")
+	c.Empty(log.of("c_old"), "no notice")
 	c.Eq(true, setOf(f, "c_other") == nil, "a legacy child whose selector never reached the row is untouched")
-	c.Empty(log.of("c_other"), "and is not told")
 }
 
 // A removal that cannot compute a legacy child's remaining set leaves the set
-// alone and never states that nothing remains.
-func TestRemovalWithUnlistableExecutorsOmitsTheRemainingLine(t *testing.T) {
+// alone.
+func TestRemovalWithUnlistableExecutorsLeavesTheLegacySet(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
 	log := attachSteerLog(f.ctrl)
 	gate := gateExecStore(f)
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_old", "role=w")
 	row := f.execs.execs["exec-B"]
 	delete(f.execs.execs, "exec-B")
 	gate.failList(errors.New("store down"))
 
-	f.ctrl.removeFromExecutorSets(row.ID, row.OwnerUserID, "beta", row.Labels, "")
+	f.ctrl.removeFromExecutorSets(row.ID, row.OwnerUserID, row.Labels)
 
 	c.Eq(true, setOf(f, "c_old") == nil, "the legacy set is untouched")
-	got := log.of("c_old")
-	c.Require().Len(got, 1, "one notice")
-	c.EqDeep(executorRemovedUnknownRestNotice("beta"), got[0], "notice")
-	c.Eq(false, strings.Contains(got[0], "Remaining: none"), "never claims nothing remains")
+	c.Empty(log.of("c_old"), "no notice")
 }
 
 // A stale id left in a stored set addresses nothing: reach is computed from the
@@ -812,13 +767,11 @@ func TestInstallUninstallReinstallTransitions(t *testing.T) {
 	f := newInstallFixture(t)
 	log := attachSteerLog(f.ctrl)
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-A"})
 	cur := "exec-1"
 	connectHook(f, func() string { return cur })
 	caller := childInstallCaller("c_kid")
 	base := []string{installTestLauncher, "exec-A"}
-	names := []string{installTestLauncherN, "alpha", "ublk-s2"}
 
 	_, err := f.ctrl.InstallExecutor(context.Background(), caller, installReq(installTestLauncherN))
 	c.Require().NoError(err, "install")
@@ -832,11 +785,7 @@ func TestInstallUninstallReinstallTransitions(t *testing.T) {
 	c.Require().NoError(err, "reinstall")
 	c.EqDeep(append(slices.Clone(base), "exec-2"), setOf(f, "c_kid"), "after reinstall")
 
-	c.EqDeep([]string{
-		executorAddedNotice("ublk-s2", names),
-		executorRemovedNotice("ublk-s2", []string{installTestLauncherN, "alpha"}),
-		executorAddedNotice("ublk-s2", names),
-	}, log.of("c_kid"), "one notice per step, in order")
+	c.Empty(log.of("c_kid"), "no step is announced")
 }
 
 // With no event buffer the install and uninstall still succeed and the set
@@ -845,7 +794,6 @@ func TestSetUpdatesWithoutAnEventBuffer(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-A"})
 	connectHook(f, func() string { return "exec-1" })
 	f.ctrl.evbuf = nil
@@ -864,7 +812,6 @@ func TestPersistFailureNeverFailsTheInstallOrUninstall(t *testing.T) {
 	store := &setRecordStore{err: errors.New("child store down")}
 	f.ctrl.setWriter = store
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-A"})
 	connectHook(f, func() string { return "exec-1" })
 	caller := childInstallCaller("c_kid")
@@ -886,7 +833,6 @@ func TestStuckChildStoreDoesNotHangTheInstallOrUninstall(t *testing.T) {
 	t.Cleanup(func() { close(release) })
 	f.ctrl.setWriter = &setRecordStore{block: release}
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{installTestLauncher, "exec-A"})
 	connectHook(f, func() string { return "exec-1" })
 	caller := childInstallCaller("c_kid")
@@ -911,7 +857,6 @@ func TestStuckExecutorStoreDoesNotHangRemovalOrTheConnectHook(t *testing.T) {
 	release := make(chan struct{})
 	t.Cleanup(func() { close(release) })
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_old", "role=w")
 	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
 
@@ -920,142 +865,19 @@ func TestStuckExecutorStoreDoesNotHangRemovalOrTheConnectHook(t *testing.T) {
 	gate.mu.Unlock()
 
 	within(t, 2*time.Second, "removal with a stuck listing", func() {
-		f.ctrl.removeFromExecutorSets("exec-B", installTestOwner, "beta", map[string]string{"role": "w"}, "")
+		f.ctrl.removeFromExecutorSets("exec-B", installTestOwner, map[string]string{"role": "w"})
 	})
 	c.Eq(true, setOf(f, "c_old") == nil, "the legacy set is untouched")
-	c.Len(log.of("c_old"), 1, "the legacy child is told without a Remaining line")
 
 	within(t, 2*time.Second, "the on-connect hook with a stuck row read", func() {
 		f.ctrl.onExecutorConnect(context.Background(), "exec-NEW")
 	})
-	c.Len(log.of("c_all"), 1, "an unreadable row announces nothing beyond the removal notice")
-	c.Eq(false, f.ctrl.execSets.wasAnnounced("exec-NEW"), "and is not remembered, so a later connect retries")
-}
-
-func TestAnnounceNewSkipsSeededAndSandboxes(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_all1", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_all2", installTestOwner, protocol.StatusStreaming, nil)
-	seedSetChild(t, f, "c_exited", installTestOwner, protocol.StatusExited, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_ids", installTestOwner, protocol.StatusIdle, []string{"exec-A"})
-	seedSetChild(t, f, "c_foreign", notifyOtherOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedNativeThread(t, f, "c_all1", "t1")
-
-	f.ctrl.announceIfNew("exec-A")
-	c.Empty(log.of("c_all1"), "a seeded executor reconnecting is not new")
-
-	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
-	f.ctrl.announceIfNew("exec-B")
-	f.ctrl.announceIfNew("exec-B")
-	want := []string{executorAvailableNotice("beta")}
-	c.EqDeep(want, log.of("c_all1"), "an all child is told once")
-	c.EqDeep(want, log.of("c_all2"), "a legacy child with no selector is all")
-	c.Empty(log.of("c_exited"), "an exited child is not told")
-	c.Empty(log.of("c_ids"), "an ids child is not told")
-	c.Empty(log.of("c_foreign"), "another owner's child is not told")
-	c.Empty(log.of("c_all1:t1"), "a native thread is not told; its parent is")
-
-	f.execs.execs["exec-S"] = executors.Executor{
-		ID: "exec-S", Labels: map[string]string{"machine": "sbx", "rafiki/sandbox": "1"},
-		OwnerUserID: installTestOwner, Enabled: true,
-	}
-	f.ctrl.announceIfNew("exec-S")
-	c.Len(log.of("c_all1"), 1, "a sandbox is never announced")
-}
-
-// An executor that does not admit a child is not announced to it: the call-time
-// `all` resolution would refuse it.
-func TestAnnounceHonoursAdmitsAgainstTheChildsLabels(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_in", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_out", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	c.Require().NoError(f.ctrl.st.Update("c_out", func(s *childstore.Session) { s.Labels["owner"] = "someone-else" }), "relabel")
-	f.execs.execs["exec-G"] = executors.Executor{
-		ID: "exec-G", Labels: map[string]string{"machine": "gamma"}, Admits: "owner=" + installTestOwnerName,
-		OwnerUserID: installTestOwner, Enabled: true,
-	}
-
-	f.ctrl.announceIfNew("exec-G")
-
-	c.EqDeep([]string{executorAvailableNotice("gamma")}, log.of("c_in"), "the admitted child is told")
-	c.Empty(log.of("c_out"), "a child the executor does not admit is not told")
-}
-
-// The wiring main.go installs: the seed runs before the hook is registered, and
-// the registered hook is the one that announces a new executor and skips a
-// seeded one.
-func TestWireExecutorConnectSeedsThenAnnounces(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	pool := &connectSetterFake{ctrl: f.ctrl}
-
-	f.ctrl.wireExecutorConnect(context.Background(), pool)
-
-	c.Require().NotNil(pool.fn, "the hook is registered")
-	c.Eq(true, pool.seededAtRegistration, "the seed ran before the hook was registered")
-	pool.fn("exec-A")
-	c.Empty(log.of("c_all"), "an executor that already had a row is not announced")
-	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
-	pool.fn("exec-B")
-	c.EqDeep([]string{executorAvailableNotice("beta")}, log.of("c_all"), "a new executor is announced")
-}
-
-type connectSetterFake struct {
-	ctrl                 *Controller
-	fn                   func(string)
-	seededAtRegistration bool
-}
-
-func (p *connectSetterFake) SetOnConnect(fn func(string)) {
-	p.fn = fn
-	p.seededAtRegistration = p.ctrl.execSets.wasAnnounced("exec-A")
-}
-
-func TestExecutorDisableAndEnableNoticeAllChildrenWithoutChangingSets(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_ids", installTestOwner, protocol.StatusIdle, []string{"exec-A"})
-	seedSetChild(t, f, "c_exited", installTestOwner, protocol.StatusExited, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_foreign", notifyOtherOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-
-	c.Require().NoError(f.ctrl.ExecutorDisable(protocol.ExecutorDisableRequest{ExecutorID: "exec-A"}), "disable")
-	c.EqDeep([]string{executorDisabledNotice("alpha")}, log.of("c_all"), "an all child is told of the disable")
-	c.Empty(log.of("c_ids"), "an ids child is not an all child")
-	c.Empty(log.of("c_exited"), "an exited child is not told")
-	c.Empty(log.of("c_foreign"), "another owner's child is not told")
-	c.EqDeep([]string{"exec-A"}, setOf(f, "c_ids"), "disable changes no set")
-
-	// The fake store does not flip Enabled; the row the controller reads decides
-	// whether the transition is a change.
-	row := f.execs.execs["exec-A"]
-	row.Enabled = false
-	f.execs.execs["exec-A"] = row
-	c.Require().NoError(f.ctrl.ExecutorEnable(protocol.ExecutorEnableRequest{ExecutorID: "exec-A"}), "enable")
-	c.EqDeep([]string{executorDisabledNotice("alpha"), executorEnabledNotice("alpha")}, log.of("c_all"), "and of the re-enable")
-	c.EqDeep([]string{"exec-A"}, setOf(f, "c_ids"), "enable changes no set")
-
-	row.Enabled = true
-	f.execs.execs["exec-A"] = row
-	c.Require().NoError(f.ctrl.ExecutorEnable(protocol.ExecutorEnableRequest{ExecutorID: "exec-A"}), "enable again")
-	c.Len(log.of("c_all"), 2, "enabling an enabled executor is not a change")
+	c.Empty(log.of("c_old"), "no notice")
+	c.Empty(log.of("c_all"), "no notice")
 }
 
 // A spawn-block sandbox is a member of its child's set. Removing it takes it out
-// of that set, tells that child, and tells nobody else.
+// of that set and announces nothing.
 func TestSandboxRemovalUpdatesTheHoldersSet(t *testing.T) {
 	c := assert.NewAborting(t)
 	env := newSandboxEnv(t)
@@ -1085,90 +907,8 @@ func TestSandboxRemovalUpdatesTheHoldersSet(t *testing.T) {
 
 	held, _ := env.ctrl.st.Get("c_holder")
 	c.EqDeep([]string{}, held.ExecutorSet, "the holder lost the sandbox")
-	c.EqDeep([]string{executorRemovedNotice(shortID("exec-created"), nil)}, log.of("c_holder"), "the holder is told")
-	c.Empty(log.of("c_all"), "an all child never held it and is not told")
-}
-
-// A connect that raced a failed install's rollback was announced to `all`
-// agents; the rollback tells them it is gone and forgets it.
-func TestRollbackAfterAConnectTellsAllAgents(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetExecutor(f, "exec-R", "racer", installTestOwner)
-
-	f.ctrl.announceIfNew("exec-R")
-	c.Require().True(f.ctrl.execSets.wasAnnounced("exec-R"), "announced")
-	f.ctrl.rollbackInstall("", "exec-R")
-
-	c.Eq(false, f.ctrl.execSets.wasAnnounced("exec-R"), "the announced entry is cleared")
-	c.EqDeep([]string{
-		executorAvailableNotice("racer"),
-		executorRemovedNotice("racer", []string{childstore.ExecutorSetAll}),
-	}, log.of("c_all"), "told available, then removed")
-
-	seedSetExecutor(f, "exec-Q", "quiet", installTestOwner)
-	f.ctrl.rollbackInstall("", "exec-Q")
-	c.Len(log.of("c_all"), 2, "a rollback nobody was told about tells nobody")
-}
-
-// The interleaving where a connect announces while the rollback is in flight:
-// the announcement has marked the executor and is reading its row when the
-// rollback starts. The rollback must wait for it, so the agents are told
-// "available" and then "removed", never the reverse, and never "available"
-// with no "removed" after the row is gone.
-func TestRollbackDuringAnAnnouncementWaitsForIt(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	gate := gateExecStore(f)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetExecutor(f, "exec-R", "racer", installTestOwner)
-
-	hold, entered := make(chan struct{}), make(chan struct{})
-	gate.mu.Lock()
-	gate.firstGetHold, gate.firstGetEntered = hold, entered
-	gate.mu.Unlock()
-
-	done := make(chan struct{}, 2)
-	go func() { defer func() { done <- struct{}{} }(); f.ctrl.announceIfNew("exec-R") }()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the announcement never read the row")
-	}
-	go func() { defer func() { done <- struct{}{} }(); f.ctrl.rollbackInstall("", "exec-R") }()
-	eventually(t, "the rollback to queue behind the announcement", func() bool { return waitersOn(f.ctrl, "exec-R") == 2 })
-	close(hold)
-	for range 2 {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the announcement and rollback did not both finish")
-		}
-	}
-
-	c.EqDeep([]string{
-		executorAvailableNotice("racer"),
-		executorRemovedNotice("racer", []string{childstore.ExecutorSetAll}),
-	}, log.of("c_all"), "available, then removed")
-	c.Eq(false, f.ctrl.execSets.wasAnnounced("exec-R"), "nothing is left announced")
-	_, still := f.execs.execs["exec-R"]
-	c.Eq(false, still, "the row is gone")
-}
-
-// waitersOn is how many operations hold or await executorID's ordering lock.
-func waitersOn(ctrl *Controller, executorID string) int {
-	k := &ctrl.execSets.ordering
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if e := k.entries[executorID]; e != nil {
-		return e.refs
-	}
-	return 0
+	c.Empty(log.of("c_holder"), "no notice")
+	c.Empty(log.of("c_all"), "no notice")
 }
 
 // eventually polls cond until it holds, failing the test at the deadline.
@@ -1181,56 +921,6 @@ func eventually(t *testing.T, what string, cond func() bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-}
-
-// A removal must not overtake the announcement of the same executor: an agent
-// told "removed" and then "available" would believe a gone executor is usable.
-// The announcement is held inside its delivery, the removal is observed queued
-// on the ordering lock, and only then is the announcement released.
-func TestRemovalNeverOvertakesTheAnnouncement(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetExecutor(f, "exec-R", "racer", installTestOwner)
-
-	inFlush := make(chan struct{})
-	release := make(chan struct{})
-	var once sync.Once
-	log.before = func(_, text string) {
-		if text == executorAvailableNotice("racer") {
-			once.Do(func() { close(inFlush) })
-			<-release
-		}
-	}
-
-	done := make(chan struct{}, 2)
-	go func() { defer func() { done <- struct{}{} }(); f.ctrl.announceIfNew("exec-R") }()
-	select {
-	case <-inFlush:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the announcement never reached delivery")
-	}
-	go func() {
-		defer func() { done <- struct{}{} }()
-		f.ctrl.removeFromExecutorSets("exec-R", installTestOwner, "racer", map[string]string{"machine": "racer"}, "")
-	}()
-	// The removal is now contending for the executor's lock: holder plus waiter.
-	eventually(t, "the removal to queue behind the announcement", func() bool { return waitersOn(f.ctrl, "exec-R") == 2 })
-	close(release)
-	for range 2 {
-		select {
-		case <-done:
-		case <-time.After(5 * time.Second):
-			t.Fatal("the announcement and removal did not both finish")
-		}
-	}
-
-	c.EqDeep([]string{
-		executorAvailableNotice("racer"),
-		executorRemovedNotice("racer", []string{childstore.ExecutorSetAll}),
-	}, log.of("c_all"), "available first, then removed")
 }
 
 // rowUpsertForbidden is a child store that fails the test on any full-row
@@ -1257,11 +947,10 @@ func TestSetUpdateNeverUpsertsTheRow(t *testing.T) {
 	f.ctrl.setWriter = store
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	f.seedInstalledExecutor()
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{"exec-A", "exec-1"})
 	seedSetChild(t, f, "c_gone", installTestOwner, protocol.StatusExited, []string{"exec-A", "exec-1"})
 
-	f.ctrl.removeFromExecutorSets("exec-1", installTestOwner, "ublk-s2", map[string]string{"machine": "ublk-s2"}, "")
+	f.ctrl.removeFromExecutorSets("exec-1", installTestOwner, map[string]string{"machine": "ublk-s2"})
 	f.ctrl.addToExecutorSet("c_kid", "exec-B")
 	waitPersists(t, f.ctrl)
 
@@ -1301,7 +990,6 @@ func TestConcurrentRemovalsPersistTheNewestSet(t *testing.T) {
 	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
 	seedSetExecutor(f, "exec-B", "beta", installTestOwner)
 	seedSetExecutor(f, "exec-C", "gamma", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{"exec-A", "exec-B", "exec-C"})
 
 	firstEntered := make(chan struct{})
@@ -1314,13 +1002,13 @@ func TestConcurrentRemovalsPersistTheNewestSet(t *testing.T) {
 	}}
 	f.ctrl.setWriter = store
 
-	f.ctrl.removeFromExecutorSets("exec-A", installTestOwner, "alpha", map[string]string{"machine": "alpha"}, "")
+	f.ctrl.removeFromExecutorSets("exec-A", installTestOwner, map[string]string{"machine": "alpha"})
 	select {
 	case <-firstEntered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the first write never reached the store")
 	}
-	f.ctrl.removeFromExecutorSets("exec-B", installTestOwner, "beta", map[string]string{"machine": "beta"}, "")
+	f.ctrl.removeFromExecutorSets("exec-B", installTestOwner, map[string]string{"machine": "beta"})
 	// The second write is queued behind the first on the child's write lock.
 	eventually(t, "the second write to queue", func() bool {
 		k := &f.ctrl.execSets.persistLocks
@@ -1349,7 +1037,6 @@ func TestConcurrentRemovalsOfDifferentExecutorsLoseNoMember(t *testing.T) {
 	for _, id := range ids {
 		seedSetExecutor(f, id, "m-"+id, installTestOwner)
 	}
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, ids)
 
 	var wg sync.WaitGroup
@@ -1357,7 +1044,7 @@ func TestConcurrentRemovalsOfDifferentExecutorsLoseNoMember(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			f.ctrl.removeFromExecutorSets(id, installTestOwner, "m-"+id, map[string]string{"machine": "m-" + id}, "")
+			f.ctrl.removeFromExecutorSets(id, installTestOwner, map[string]string{"machine": "m-" + id})
 		}()
 	}
 	within(t, 5*time.Second, "the removals", wg.Wait)
@@ -1368,16 +1055,15 @@ func TestConcurrentRemovalsOfDifferentExecutorsLoseNoMember(t *testing.T) {
 	c.EqDeep([]string{"exec-F"}, stored, "and the stored set agrees")
 }
 
-// Two legacy children's removals race: X's materialization lists the owner's
-// executors while Y's removal already converted the row to a finite set. X's
-// notice must name the true remainder, not claim nothing remains.
-func TestConcurrentLegacyRemovalsReportTheTrueRemainder(t *testing.T) {
+// Two removals race over one legacy child: X's materialization lists the owner's
+// executors while Y's removal already converted the row to a finite set. The row
+// keeps the true remainder.
+func TestConcurrentLegacyRemovalsKeepTheTrueRemainder(t *testing.T) {
 	c := assert.NewAborting(t)
 	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
+	attachSteerLog(f.ctrl)
 	gate := gateExecStore(f)
 	seedSetExecutor(f, "exec-Z", "zeta", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
 	seedLegacyChild(t, f, "c_old", "role=w")
 	labels := map[string]string{"role": "w"}
 
@@ -1389,14 +1075,14 @@ func TestConcurrentLegacyRemovalsReportTheTrueRemainder(t *testing.T) {
 	done := make(chan struct{}, 2)
 	go func() {
 		defer func() { done <- struct{}{} }()
-		f.ctrl.removeFromExecutorSets("exec-X", installTestOwner, "xray", labels, "")
+		f.ctrl.removeFromExecutorSets("exec-X", installTestOwner, labels)
 	}()
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the first removal never listed the executors")
 	}
-	f.ctrl.removeFromExecutorSets("exec-Y", installTestOwner, "yankee", labels, "")
+	f.ctrl.removeFromExecutorSets("exec-Y", installTestOwner, labels)
 	close(hold)
 	select {
 	case <-done:
@@ -1404,83 +1090,7 @@ func TestConcurrentLegacyRemovalsReportTheTrueRemainder(t *testing.T) {
 		t.Fatal("the first removal did not finish")
 	}
 
-	got := log.waitForNotices(t, "c_old", 2)
-	c.Len(got, 2, "one notice per removal")
-	for _, n := range got {
-		c.True(!strings.Contains(n, "Remaining: none"), "no notice may claim nothing remains: %q", n)
-		c.True(strings.Contains(n, "Remaining: zeta"), "each names the true remainder: %q", n)
-	}
 	c.EqDeep([]string{"exec-Z"}, setOf(f, "c_old"), "the stored set")
-}
-
-// Concurrent disables of one executor notify once, and the last notice always
-// agrees with the executor's final state.
-func TestConcurrentDisablesNoticeOnce(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	gate := gateExecStore(f)
-	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	// Callers are held after reading the row until all four have read it; a
-	// serialised implementation lets only one in at a time, so the group never
-	// assembles and the rendezvous times out.
-	gate.mu.Lock()
-	gate.rendezvous, gate.rendezvousTimeout = 4, 100*time.Millisecond
-	gate.mu.Unlock()
-
-	var wg sync.WaitGroup
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			c.NoError(f.ctrl.ExecutorDisable(protocol.ExecutorDisableRequest{ExecutorID: "exec-A"}), "disable")
-		}()
-	}
-	within(t, 10*time.Second, "the disables", wg.Wait)
-
-	c.EqDeep([]string{executorDisabledNotice("alpha")}, log.of("c_all"), "one DISABLED notice")
-}
-
-// An enable and a disable racing leave the last notice in step with the final
-// state: a delayed disable must not announce DISABLED after an enable won.
-func TestRacingEnableAndDisableEndWithTheFinalState(t *testing.T) {
-	for range 20 {
-		f := newInstallFixture(t)
-		log := attachSteerLog(f.ctrl)
-		gate := gateExecStore(f)
-		seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-		f.ctrl.seedAnnouncedExecutors(context.Background())
-		seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-
-		var wg sync.WaitGroup
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			_ = f.ctrl.ExecutorDisable(protocol.ExecutorDisableRequest{ExecutorID: "exec-A"})
-		}()
-		go func() {
-			defer wg.Done()
-			_ = f.ctrl.ExecutorEnable(protocol.ExecutorEnableRequest{ExecutorID: "exec-A"})
-		}()
-		within(t, 10*time.Second, "enable and disable", wg.Wait)
-
-		gate.dataMu.Lock()
-		final := f.execs.execs["exec-A"].Enabled
-		gate.dataMu.Unlock()
-		notices := log.of("c_all")
-		if len(notices) == 0 {
-			continue
-		}
-		want := executorDisabledNotice("alpha")
-		if final {
-			want = executorEnabledNotice("alpha")
-		}
-		if notices[len(notices)-1] != want {
-			t.Fatalf("the last notice %q disagrees with the final state (enabled=%v): %q", notices[len(notices)-1], final, notices)
-		}
-	}
 }
 
 // Every administrative executor call ends with its deadline when the store
@@ -1516,81 +1126,4 @@ func TestAdminExecutorCallsAreBoundedByTheirDeadline(t *testing.T) {
 	within(t, 3*time.Second, "reference resolution with a stuck read", func() {
 		assert.NewAborting(t).Error(f.ctrl.ExecutorDisable(protocol.ExecutorDisableRequest{ExecutorID: "exec-A"}), "disable")
 	})
-}
-
-// A wait on another operation's ordering lock ends at its deadline, and each
-// path degrades the way its contract says: a removal still maintains the sets
-// (unordered), an announcement is skipped and retried on the next connect, and
-// an enable or disable is refused as unavailable.
-func TestOrderingWaitsAreBounded(t *testing.T) {
-	prev := executorOrderTimeout
-	executorOrderTimeout = 60 * time.Millisecond
-	t.Cleanup(func() { executorOrderTimeout = prev })
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_kid", installTestOwner, protocol.StatusIdle, []string{"exec-A"})
-	seedSetChild(t, f, "c_all", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-
-	hold, ok := f.ctrl.execSets.ordering.lock(context.Background(), "exec-A")
-	c.Require().True(ok, "hold the executor's ordering lock")
-	t.Cleanup(hold)
-
-	within(t, 3*time.Second, "an announcement behind a held lock", func() {
-		f.ctrl.announceIfNew("exec-A")
-	})
-	c.Eq(false, f.ctrl.execSets.wasAnnounced("exec-A") && len(log.of("c_all")) > 0, "no announcement was delivered")
-
-	within(t, 3*time.Second, "a disable behind a held lock", func() {
-		err := f.ctrl.ExecutorDisable(protocol.ExecutorDisableRequest{ExecutorID: "exec-A"})
-		c.Error(err, "refused")
-	})
-
-	within(t, 3*time.Second, "a removal behind a held lock", func() {
-		f.ctrl.removeFromExecutorSets("exec-A", installTestOwner, "alpha", map[string]string{"machine": "alpha", "role": "w"}, "")
-	})
-	c.EqDeep([]string{}, setOf(f, "c_kid"), "the removal still took the id out of the set")
-}
-
-// Disable and enable notices honour Admits on the child's labels exactly as the
-// announce does: a child the executor never admitted is not told it was
-// switched off or on.
-func TestDisableAndEnableNoticesHonourAdmitsAgainstTheChildsLabels(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	seedSetExecutor(f, "exec-A", "alpha", installTestOwner)
-	row := f.execs.execs["exec-A"]
-	row.Admits = "owner=" + installTestOwnerName
-	f.execs.execs["exec-A"] = row
-	f.ctrl.seedAnnouncedExecutors(context.Background())
-	seedSetChild(t, f, "c_in", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_out", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	c.Require().NoError(f.ctrl.st.Update("c_out", func(s *childstore.Session) { s.Labels["owner"] = "someone-else" }), "relabel")
-
-	c.Require().NoError(f.ctrl.ExecutorDisable(protocol.ExecutorDisableRequest{ExecutorID: "exec-A"}), "disable")
-	row = f.execs.execs["exec-A"]
-	row.Enabled = false
-	f.execs.execs["exec-A"] = row
-	c.Require().NoError(f.ctrl.ExecutorEnable(protocol.ExecutorEnableRequest{ExecutorID: "exec-A"}), "enable")
-
-	c.EqDeep([]string{executorDisabledNotice("alpha"), executorEnabledNotice("alpha")}, log.of("c_in"), "the admitted child hears both")
-	c.Empty(log.of("c_out"), "a child the executor does not admit hears neither")
-}
-
-func TestRemovalNoticeHonoursAdmitsAgainstTheChildsLabels(t *testing.T) {
-	c := assert.NewAborting(t)
-	f := newInstallFixture(t)
-	log := attachSteerLog(f.ctrl)
-	seedSetChild(t, f, "c_in", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	seedSetChild(t, f, "c_out", installTestOwner, protocol.StatusIdle, []string{childstore.ExecutorSetAll})
-	c.Require().NoError(f.ctrl.st.Update("c_in", func(s *childstore.Session) { s.Labels["owner"] = installTestOwnerName }), "label")
-	c.Require().NoError(f.ctrl.st.Update("c_out", func(s *childstore.Session) { s.Labels["owner"] = "someone-else" }), "relabel")
-
-	f.ctrl.removeFromExecutorSets("exec-Z", installTestOwner, "zulu", map[string]string{"machine": "zulu"}, "owner="+installTestOwnerName)
-
-	c.EqDeep([]string{executorRemovedNotice("zulu", []string{childstore.ExecutorSetAll})}, log.of("c_in"), "the admitted child is told")
-	c.Empty(log.of("c_out"), "a child the removed executor never admitted is not told")
 }

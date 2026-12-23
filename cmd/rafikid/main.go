@@ -1116,7 +1116,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	}
 	if execPool != nil {
 		// The on-connect hook (onExecutorConnect) pushes the skill and pymodule
-		// trees, resumes the children waiting for the executor and announces it.
+		// trees and resumes the children waiting for the executor.
 		ctrl.wireExecutorConnect(baseCtx, execPool)
 	}
 

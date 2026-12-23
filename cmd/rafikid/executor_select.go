@@ -466,14 +466,6 @@ func executorAdmitsChild(e executors.Executor, childLabels map[string]string, ow
 	if e.OwnerUserID != ownerUserID {
 		return false
 	}
-	return executorAdmitsLabels(e, childLabels)
-}
-
-// executorAdmitsLabels is the executor's own Admits selector read against a
-// child's labels, without the Enabled and owner checks. A notice about an
-// executor that was just switched off still has to ask whether the child was
-// ever meant to use it.
-func executorAdmitsLabels(e executors.Executor, childLabels map[string]string) bool {
 	admits, err := executors.ParseSelector(e.Admits)
 	if err != nil {
 		// A malformed admission selector must EXCLUDE, never admit. An operator

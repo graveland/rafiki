@@ -999,8 +999,6 @@ func (c *Controller) rollbackInstall(installRowID, executorID string) {
 				"install", installRowID, "executor", shortID(executorID), "error", err)
 		}
 	}
-	// A connect that raced the rollback may already have announced the row to
-	// `all` agents; the rollback under the executor's ordering lock tells them.
 	c.rollbackExecutorRow(ctx, executorID)
 }
 
@@ -1804,7 +1802,7 @@ func (c *Controller) UninstallExecutor(ctx context.Context, caller installCaller
 	// The row is gone, so nothing can be listed for this id again; drop its
 	// in-memory launch outcome rather than holding an entry nobody can read.
 	c.install.forgetOutcome(e.ID)
-	c.removeFromExecutorSets(e.ID, e.OwnerUserID, installNameOf(e), e.Labels, e.Admits)
+	c.removeFromExecutorSets(e.ID, e.OwnerUserID, e.Labels)
 	return nil
 }
 

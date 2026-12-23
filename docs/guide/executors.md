@@ -192,22 +192,18 @@ the executors in it.
   a `claude` or `script` child, the daemon would fork it on its own host; that
   is refused for any child whose set is not `all`.
 
-The set changes while the agent runs, and each change reaches a live agent as an
-`executor` notice (`<rafiki-event source="executor">`):
+The set changes while the agent runs. None of these changes is announced: the
+agent sees them in its next tool call and in `executor_list`.
 
 - **Install** (`executor_install`, including a reinstall) adds the executor to
-  the installer's set; the notice says that workspace tools now require
-  `executor` once the set has more than one member. An installer whose set is
-  `all` changes nothing and is told like any other `all` agent.
+  the installer's set. An installer whose set is `all` changes nothing.
 - **Uninstall, delete, or removing a sandbox** removes the id from the set of
-  every non-closed holder. Live holders get a notice; exited ones are updated
-  silently, so a resume does not bring the dead id back.
-- **Enrolling or installing an executor yourself** notifies every live `all`
-  agent whose labels the executor admits. Their set already includes it.
+  every non-closed holder, exited ones included, so a resume does not bring the
+  dead id back.
+- **Enrolling or installing an executor yourself** changes no set; an `all`
+  agent whose labels the executor admits can use it at once.
 - **Disabling or re-enabling** an executor changes no set (admission excludes a
-  disabled executor, and enabling restores it); live `all` agents are told. The
-  state change and its notice are serialised per executor, so two disables
-  produce one notice and a notice never contradicts the final state.
+  disabled executor, and enabling restores it).
 - **Operator edit (`rafiki settings --executors`, the cockpit's `e`).** The
   operator may replace one child's stored set with an explicit list of machine
   names or ids, or `all`; an empty list is refused, and the set may not drop the
