@@ -3388,9 +3388,9 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// daemon's log. Logged HERE rather than where each is produced so a
 	// parented spawn (whose tool result carries no warnings) still leaves a
 	// WARN naming the child behind it.
-	spawnWarnings = c.warningsCopy(&spawnWarnings)
-	res.Warnings = append(res.Warnings, spawnWarnings...)
-	for _, w := range spawnWarnings {
+	lateSpawnWarnings := c.warningsCopy(&spawnWarnings)
+	res.Warnings = append(res.Warnings, lateSpawnWarnings...)
+	for _, w := range lateSpawnWarnings {
 		slog.Warn("spawn warning", "child", childID, "warning", w)
 	}
 	return res, nil
@@ -3660,7 +3660,7 @@ func (c *Controller) activateLiveChild(
 		MCPConfig:          snap.MCPConfig,
 		MCPServers:         snap.MCPServers,
 		NoMCP:              snap.NoMCP,
-		MCPChain:           snap.EffectiveMCPChain(),
+		MCPChain:           mcpChainForRow(snap),
 		PromptTemplates:    snap.PromptTemplates,
 		NoPromptTemplates:  snap.NoPromptTemplates,
 		Themes:             snap.Themes,
@@ -3803,12 +3803,12 @@ func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol
 		Skills:         snap.Skills,
 		NoSkills:       snap.NoSkills,
 		SkillsDirs:     snap.SkillsDirs,
-		MCPConfig:      snap.MCPConfig,
+		MCPConfig:      snapshotMCPConfigPath(snap),
 		MCPServers:     snap.MCPServers,
 		NoMCP:          snap.NoMCP,
-		// The stored chain, carried verbatim: resume and respawn never re-resolve
-		// MCP selection.
-		MCPChain:           snap.EffectiveMCPChain(),
+		// The stored chain, or for a legacy row the chain derived once from its
+		// fields and extra_args; resume and respawn never re-resolve selection.
+		MCPChain:           mcpChainForRow(snap),
 		PromptTemplates:    snap.PromptTemplates,
 		NoPromptTemplates:  snap.NoPromptTemplates,
 		Themes:             snap.Themes,
@@ -4396,9 +4396,9 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		cut.run.claude.replacement = ch
 		c.compactMu.Unlock()
 	}
-	resumeWarnings = c.warningsCopy(&resumeWarnings)
-	res.Warnings = append(res.Warnings, resumeWarnings...)
-	c.publishRelaunchWarnings(childID, resumeWarnings)
+	lateResumeWarnings := c.warningsCopy(&resumeWarnings)
+	res.Warnings = append(res.Warnings, lateResumeWarnings...)
+	c.publishRelaunchWarnings(childID, lateResumeWarnings)
 	return res, nil
 }
 
@@ -4626,9 +4626,9 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	}
 	// The child is live: disarm the rollback before anything else can fail.
 	relaunch.commit()
-	respawnWarnings = c.warningsCopy(&respawnWarnings)
-	res.Warnings = append(res.Warnings, respawnWarnings...)
-	c.publishRelaunchWarnings(childID, respawnWarnings)
+	lateRespawnWarnings := c.warningsCopy(&respawnWarnings)
+	res.Warnings = append(res.Warnings, lateRespawnWarnings...)
+	c.publishRelaunchWarnings(childID, lateRespawnWarnings)
 	return res, nil
 }
 

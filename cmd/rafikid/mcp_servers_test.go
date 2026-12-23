@@ -1187,11 +1187,6 @@ func TestDefinitionVaultKVOwnerLoginAndScrubDuringDial(t *testing.T) {
 	})
 	ck.NoError(err, "put Vault secret definition")
 
-	got, err := f.c.resolveSecretFields(ctx, secrets.ChildIdentity{Owner: f.owner},
-		[]mcpdefs.SecretRef{{Name: "vaultdef", Field: "token"}})
-	ck.NoError(err, "KV v2 owner-login resolve for a test connection")
-	ck.Eq(kvValue, got[mcpdefs.SecretRef{Name: "vaultdef", Field: "token"}], "resolved value")
-
 	policy, err := mcpoauth.Config{
 		AllowHosts:     []string{"127.0.0.1"},
 		AllowCIDRs:     []string{"127.0.0.1/32"},
@@ -1225,6 +1220,12 @@ func TestDefinitionVaultKVOwnerLoginAndScrubDuringDial(t *testing.T) {
 	ck.NoError(err, "LoadTools")
 	ck.True(ok, "tools saved")
 	ck.NotStrContains(string(raw), kvValue, "saved tool cache leaked the Vault value")
+
+	// The test connection's own KV v2 owner-login path resolves the value.
+	got, err := f.c.resolveSecretFields(ctx, secrets.ChildIdentity{Owner: f.owner},
+		[]mcpdefs.SecretRef{{Name: "vaultdef", Field: "token"}})
+	ck.NoError(err, "KV v2 owner-login resolve for a test connection")
+	ck.Eq(kvValue, got[mcpdefs.SecretRef{Name: "vaultdef", Field: "token"}], "resolved value")
 }
 
 // spawnFailAfterVaultStore is a ChildStore whose first Upsert waits until the
@@ -1369,7 +1370,7 @@ func TestDefinitionPrivateHostnameRefused(t *testing.T) {
 	policy, err := mcpoauth.Config{AllowHosts: []string{"127.0.0.1"}}.Policy()
 	ck.NoError(err, "policy")
 	f.c.mcpOAuth = &mcpOAuth{policy: policy}
-	def := f.putDefinition(t, mcpdefs.Definition{Name: "private", Method: mcpdefs.MethodHTTP, URL: "http://localhost:1/mcp"})
+	def := f.putDefinition(t, mcpdefs.Definition{Name: "private", Method: mcpdefs.MethodHTTP, URL: "https://localhost/mcp"})
 	tr, err := f.c.dialMCPDefinition(context.Background(), secrets.ChildIdentity{Owner: f.owner}, def)
 	ck.NoError(err, "build transport")
 	hc := tr.(*mcp.StreamableClientTransport).HTTPClient
@@ -1383,25 +1384,31 @@ func TestDefinitionPrivateHostnameRefused(t *testing.T) {
 func TestSpawnWarningsCollectorIsSynchronized(t *testing.T) {
 	ctrl := newTestController(t)
 	var warnings []string
-	stop := make(chan struct{})
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				ctrl.warnAppend(&warnings, "late warning")
-			}
+		for i := 0; i < 200; i++ {
+			ctrl.warnAppend(&warnings, "late warning")
 		}
 	}()
-	for i := 0; i < 500; i++ {
-		_ = ctrl.warningsCopy(&warnings)
+	var last []string
+	for {
+		select {
+		case <-done:
+			last = ctrl.warningsCopy(&warnings)
+			goto finished
+		default:
+			last = ctrl.warningsCopy(&warnings)
+			for _, w := range last {
+				if w == "" {
+					t.Fatal("empty warning in snapshot")
+				}
+			}
+		}
 	}
-	close(stop)
-	<-done
-	assert.NewAborting(t).True(len(warnings) > 0, "warnings were appended")
+finished:
+	assert.NewAborting(t).True(len(last) > 0, "warnings were appended")
+	_ = warnings
 }
 
 // A session that connects after its owner was removed is closed at once, and a
@@ -1442,4 +1449,130 @@ func TestUserRmClosesMidDialSessionAndForgetsCachedServers(t *testing.T) {
 	if _, ok := ctrl.lastMCPServers("c_prune"); ok {
 		t.Fatal("cached resolution survived child close/exit")
 	}
+}
+
+// A bad central entry is a warning, keeps the good entries, and the literal
+// check still runs over the good entries.
+func TestBadCentralEntryKeepsGoodEntriesAndLiteralCheck(t *testing.T) {
+	ck := assert.NewAborting(t)
+	cwd := t.TempDir()
+	central := filepath.Join(cwd, ".mcp.json")
+	ck.NoError(os.WriteFile(central, []byte(`{"mcpServers":{
+		"good":{"command":"echo"},
+		"bad":{"via_executor":{}}
+	}}`), 0o600), "write cwd mcp config")
+	ctrl := newTestController(t)
+	ctx := context.Background()
+
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: cwd, MCPServers: []string{"good"},
+	}, nil, users.Identity{})
+	ck.NoError(err, "good entry must be accepted")
+	ck.EqDeep([][]string{{"good"}}, chain, "chain")
+
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: cwd, MCPServers: []string{"nope"},
+	}, nil, users.Identity{})
+	ck.Error(err, "an unknown literal must still be refused when another entry is bad")
+	ck.StrContains(err.Error(), `no MCP server is named "nope"`, "literal check")
+
+	scope := allScope(central, "")
+	servers, warnings := ctrl.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"good"}, mcpNames(servers), "good entries kept")
+	ck.True(len(warnings) > 0, "bad entry must warn")
+}
+
+// Two consecutive resumes of a legacy row whose flags live only in ExtraArgs
+// keep the derived chain, and a child of such a parent inherits it. An invalid
+// legacy pattern is matched verbatim and never widens to all.
+func TestLegacyExtraArgsChainPersistsAcrossResumesAndChildren(t *testing.T) {
+	ck := assert.NewAborting(t)
+	snap := childstore.Snapshot{
+		ChildID: "c_legacy_resume", Kind: protocol.KindFundi, Cwd: t.TempDir(),
+		MCPServers: []string{"stored-*"}, ExtraArgs: []string{"--no-mcp"},
+	}
+	first := resumeRequestFromSnapshot(snap, "")
+	ck.EqDeep([][]string{{}}, first.MCPChain, "first resume derives the legacy chain")
+
+	// The resume persists the chain on the replacement row; a second resume reads it.
+	snap.MCPChain = first.MCPChain
+	second := resumeRequestFromSnapshot(snap, "")
+	ck.EqDeep([][]string{{}}, second.MCPChain, "second resume keeps the chain")
+
+	ctrl := newTestController(t)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_legacy_parent", Kind: protocol.KindFundi, Status: protocol.StatusExited,
+		MCPServers: []string{"stored-*"}, ExtraArgs: []string{"--no-mcp"},
+	})
+	childChain, err := ctrl.resolveSpawnMCPChain(context.Background(), protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: t.TempDir(), ParentChildID: "c_legacy_parent",
+		MCPServers: []string{"all"},
+	}, nil, users.Identity{})
+	ck.NoError(err, "child of a legacy parent")
+	ck.False(secrets.ChainAllows(childChain, "anything"), "legacy parent with --no-mcp must allow nothing: %v", childChain)
+
+	// An invalid legacy pattern is used verbatim, never widened to all.
+	badPattern := childstore.Snapshot{
+		ChildID: "c_legacy_bad", Kind: protocol.KindFundi, Cwd: t.TempDir(),
+		ExtraArgs: []string{"--mcp-servers", "bad**pattern"},
+	}
+	chain := mcpChainForRow(badPattern)
+	ck.EqDeep([][]string{{"bad**pattern"}}, chain, "invalid pattern preserved verbatim, not widened to all")
+	ck.False(secrets.ChainAllows(chain, "any-server"), "an invalid pattern must not widen to all")
+}
+
+// For an admin claude child the literal check consults mcp_config, but never
+// extra_args --mcp-config (Claude Code's own flag).
+func TestClaudeLiteralCheckUsesMcpConfigNotExtraArgs(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.users = &mcpAdminListStore{owners: []users.User{{ID: "u-admin", IsAdmin: true}}}
+	admin := users.Identity{UserID: "u-admin"}
+	ctx := context.Background()
+	cfg := writeMCPConfig(t, `{"mcpServers":{"from-config":{"command":"echo"}}}`)
+	other := writeMCPConfig(t, `{"mcpServers":{"only-extra":{"command":"echo"}}}`)
+
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), MCPConfig: cfg, MCPServers: []string{"from-config"},
+	}, nil, admin)
+	ck.NoError(err, "a literal defined in the claude child's mcp_config must be accepted")
+	ck.EqDeep([][]string{{"from-config"}}, chain, "chain")
+
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), ExtraArgs: []string{"--mcp-config", other}, MCPServers: []string{"only-extra"},
+	}, nil, admin)
+	ck.Error(err, "extra_args --mcp-config must not feed the claude literal check")
+	ck.StrContains(err.Error(), `no MCP server is named "only-extra"`, "literal check")
+}
+
+// MCPServer's session hooks fire once on install and once on close, which is
+// what lets a definition session be untracked when the client drops it.
+func TestMCPClientSessionHooksFireOnConnectAndClose(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	server := mcp.NewServer(&mcp.Implementation{Name: "hooks"}, nil)
+	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "ping"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+	})
+	srvTrans, cliTrans := mcp.NewInMemoryTransports()
+	srvSess, err := server.Connect(ctx, srvTrans, nil)
+	ck.NoError(err, "server connect")
+	defer srvSess.Close()
+
+	var connects, closes atomic.Int32
+	client := tools.NewMCPClient(tools.MCPServer{
+		Name: "hook-srv", Digest: "d",
+		Dial:      func(context.Context) (mcp.Transport, error) { return cliTrans, nil },
+		OnConnect: func(*mcp.ClientSession) { connects.Add(1) },
+		OnClose:   func(*mcp.ClientSession) { closes.Add(1) },
+	}, nil)
+	defer client.Close()
+	if _, _, err := client.Tools(ctx); err != nil {
+		t.Fatalf("Tools: %v", err)
+	}
+	ck.Eq(int32(1), connects.Load(), "OnConnect calls")
+	ck.Eq(int32(0), closes.Load(), "OnClose calls before close")
+	client.Close()
+	ck.Eq(int32(1), closes.Load(), "OnClose calls after close")
 }

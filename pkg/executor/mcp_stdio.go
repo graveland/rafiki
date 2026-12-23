@@ -513,49 +513,83 @@ func mcpEnvScrubber(env map[string]string) func(string) string {
 	}
 }
 
+// longestMCPMatch returns the longest value matching pending at i, or 0. The
+// longest match wins so a short value that prefixes a longer one cannot leave
+// the longer value's suffix behind.
+func longestMCPMatch(pending []byte, i int, bs [][]byte) int {
+	best := 0
+	for _, v := range bs {
+		if len(v) > best && len(pending)-i >= len(v) && bytes.HasPrefix(pending[i:], v) {
+			best = len(v)
+		}
+	}
+	return best
+}
+
+func mcpValueBytes(values []string) ([][]byte, int) {
+	bs := make([][]byte, len(values))
+	maxLen := 0
+	for i, v := range values {
+		bs[i] = []byte(v)
+		if len(v) > maxLen {
+			maxLen = len(v)
+		}
+	}
+	return bs, maxLen
+}
+
 // scrubMCPStream redacts values from one chunk of a byte stream, returning the
-// bytes safe to emit now and the trailing suffix to carry into the next chunk
-// (a proper prefix of some value, which might complete the secret). A value
-// split across reads is therefore redacted as one occurrence before any byte
-// of it leaves the handler.
+// bytes safe to emit now and the trailing suffix to carry into the next read.
+// It holds back at least (longest value - 1) bytes, so every complete decision
+// for a byte it emits had the full longest-value window available and the
+// longest match always wins across chunk boundaries.
 func scrubMCPStream(pending []byte, values []string) (out []byte, rest []byte) {
 	if len(values) == 0 {
 		return append([]byte(nil), pending...), nil
 	}
-	bs := make([][]byte, len(values))
-	for i, v := range values {
-		bs[i] = []byte(v)
+	bs, maxLen := mcpValueBytes(values)
+	hold := maxLen - 1
+	if hold < 0 {
+		hold = 0
 	}
+	if len(pending) <= hold {
+		return nil, append([]byte(nil), pending...)
+	}
+	safeEnd := len(pending) - hold
 	var b strings.Builder
 	i := 0
-	for i < len(pending) {
-		matched := 0
-		for _, v := range bs {
-			if len(pending)-i >= len(v) && bytes.HasPrefix(pending[i:], v) {
-				matched = len(v)
-				break
-			}
-		}
-		if matched > 0 {
+	for i < safeEnd {
+		if matched := longestMCPMatch(pending, i, bs); matched > 0 {
 			b.WriteString("[redacted]")
 			i += matched
 			continue
 		}
-		rem := pending[i:]
-		partial := false
-		for _, v := range bs {
-			if len(rem) < len(v) && bytes.HasPrefix(v, rem) {
-				partial = true
-				break
-			}
-		}
-		if partial {
-			return []byte(b.String()), append([]byte(nil), rem...)
+		b.WriteByte(pending[i])
+		i++
+	}
+	return []byte(b.String()), append([]byte(nil), pending[i:]...)
+}
+
+// scrubMCPStreamFinal redacts whatever remains when the stream ends. No
+// complete value can remain unredacted; an incomplete prefix is emitted as it
+// stands, and the longest complete match wins.
+func scrubMCPStreamFinal(pending []byte, values []string) []byte {
+	if len(values) == 0 || len(pending) == 0 {
+		return append([]byte(nil), pending...)
+	}
+	bs, _ := mcpValueBytes(values)
+	var b strings.Builder
+	i := 0
+	for i < len(pending) {
+		if matched := longestMCPMatch(pending, i, bs); matched > 0 {
+			b.WriteString("[redacted]")
+			i += matched
+			continue
 		}
 		b.WriteByte(pending[i])
 		i++
 	}
-	return []byte(b.String()), nil
+	return []byte(b.String())
 }
 
 // mcpStderrStream carries a partial secret prefix across stderr reads so the
@@ -575,12 +609,11 @@ func (s *mcpStderrStream) feed(chunk []byte) []byte {
 	return out
 }
 
-// flush releases whatever partial prefix remained when the stream ended: a
-// prefix of a value is not a secret, and no complete value remains in pending.
+// flush releases whatever partial prefix remained when the stream ended.
 func (s *mcpStderrStream) flush() []byte {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	out := append([]byte(nil), s.pending...)
+	out := scrubMCPStreamFinal(s.pending, s.values)
 	s.pending = nil
 	return out
 }

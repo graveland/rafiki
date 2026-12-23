@@ -71,17 +71,7 @@ type mcpScope struct {
 func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 	ctx, cancel := context.WithTimeout(c.controlContext(), mcpLookupTimeout)
 	defer cancel()
-	scan := scanMCPFlags(mcpFlagInput{
-		config:    snap.MCPConfig,
-		servers:   snap.MCPServers,
-		noMCP:     snap.NoMCP,
-		extraArgs: snap.ExtraArgs,
-	})
-	explicit := snap.MCPConfig
-	if snap.Kind != protocol.KindClaude && scan.configTouched {
-		explicit = scan.configPath
-	}
-	path, ignored := c.centralMCPConfigPath(ctx, snap.Cwd, explicit, snap.OwnerUserID)
+	path, ignored := c.centralMCPConfigPath(ctx, snap.Cwd, snapshotMCPConfigPath(snap), snap.OwnerUserID)
 	id := secrets.ChildIdentity{
 		ChildID: snap.ChildID,
 		Owner:   snap.OwnerUserID,
@@ -90,20 +80,50 @@ func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 	if c.st != nil {
 		id.RootID = c.st.RootOf(snap.ChildID)
 	}
-	chain := snap.EffectiveMCPChain()
-	if snap.MCPChain == nil {
-		// A legacy row stores no chain; its own set comes from the stored fields
-		// and any flags carried only in ExtraArgs (last flag wins, as agentFlags).
-		if own, err := scan.ownSet(); err == nil {
-			chain = [][]string{own}
-		}
-	}
 	return mcpScope{
 		Identity:      id,
-		Chain:         chain,
+		Chain:         mcpChainForRow(snap),
 		ConfigPath:    path,
 		ignoredConfig: ignored,
 	}
+}
+
+// mcpChainForRow is the ONE place a stored row's MCP chain is derived. A row
+// with a stored chain uses it verbatim. A legacy row (MCPChain == nil) derives
+// its own set from the stored fields and any flags carried only in ExtraArgs
+// (last flag wins, as agentFlags); its patterns are used verbatim for matching,
+// never re-validated and never widened to all. Resume persists this resolved
+// chain on the row.
+func mcpChainForRow(snap childstore.Snapshot) [][]string {
+	if snap.MCPChain != nil {
+		return snap.EffectiveMCPChain()
+	}
+	scan := scanMCPFlags(mcpFlagInput{
+		config:    snap.MCPConfig,
+		servers:   snap.MCPServers,
+		noMCP:     snap.NoMCP,
+		extraArgs: snap.ExtraArgs,
+	})
+	return [][]string{legacyOwnSetFromScan(scan)}
+}
+
+// snapshotMCPConfigPath is the config path a stored row resolves to: a claude
+// row keeps its stored path untouched (Claude Code's own flag), while any other
+// kind applies --mcp-config from ExtraArgs last-wins over the stored path.
+func snapshotMCPConfigPath(snap childstore.Snapshot) string {
+	if snap.Kind == protocol.KindClaude {
+		return snap.MCPConfig
+	}
+	scan := scanMCPFlags(mcpFlagInput{
+		config:    snap.MCPConfig,
+		servers:   snap.MCPServers,
+		noMCP:     snap.NoMCP,
+		extraArgs: snap.ExtraArgs,
+	})
+	if scan.configTouched {
+		return scan.configPath
+	}
+	return snap.MCPConfig
 }
 
 // mcpScopeForSpawn builds the scope for a fresh spawn, where the child has no
@@ -130,14 +150,7 @@ func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, creden
 	}
 	chain := req.MCPChain
 	if chain == nil {
-		own, err := scan.ownSet()
-		if err != nil {
-			own = []string{secrets.LiteralPattern}
-			if req.NoMCP || scan.noMCP {
-				own = []string{}
-			}
-		}
-		chain = [][]string{own}
+		chain = [][]string{legacyOwnSetFromScan(scan)}
 	}
 	return mcpScope{
 		Identity:      id,
@@ -781,17 +794,24 @@ func (s mcpFlagScan) requestSet() ([]string, bool, error) {
 	return out, true, nil
 }
 
-// ownSet is the child's own set from the scanned flags: the empty set for
-// --no-mcp, the list for --mcp-servers, or {"all"} when nothing was stated.
-func (s mcpFlagScan) ownSet() ([]string, error) {
-	set, stated, err := s.requestSet()
-	if err != nil {
-		return nil, err
+// legacyOwnSetFromScan is the child's own set from the scanned flags without
+// validation: the empty set for --no-mcp, the comma-split list verbatim for
+// --mcp-servers, or {"all"} when nothing was stated. A legacy row's invalid or
+// unknown pattern is matched verbatim and can therefore never widen to all.
+func legacyOwnSetFromScan(s mcpFlagScan) []string {
+	if s.noMCP {
+		return []string{}
 	}
-	if stated {
-		return set, nil
+	trimmed := strings.TrimSpace(s.servers)
+	if trimmed == "" {
+		return []string{secrets.LiteralPattern}
 	}
-	return []string{secrets.LiteralPattern}, nil
+	parts := strings.Split(trimmed, ",")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		out = append(out, strings.TrimSpace(part))
+	}
+	return out
 }
 
 // resolveSpawnMCPChain validates the request's own and its preset's server sets
@@ -820,6 +840,13 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 				}
 			}
 		}
+	}
+	// The literal check consults the explicit config file for every kind that
+	// uses it: the resolved path for a non-claude child, and for claude only the
+	// request's mcp_config (never extra_args --mcp-config, Claude's own flag).
+	literalConfig := explicit
+	if claude {
+		literalConfig = req.MCPConfig
 	}
 
 	presetSet := []string(nil)
@@ -856,7 +883,7 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 	}
 
 	declared := append(append([]string{}, presetSet...), reqSet...)
-	if err := c.checkMCPLiterals(ctx, owner.UserID, req.Cwd, explicit, declared); err != nil {
+	if err := c.checkMCPLiterals(ctx, owner.UserID, req.Cwd, literalConfig, declared); err != nil {
 		return nil, err
 	}
 
@@ -869,7 +896,7 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 				Message: "parentChildId: no such child: " + req.ParentChildID,
 			}
 		}
-		for _, set := range parent.EffectiveMCPChain() {
+		for _, set := range mcpChainForRow(parent) {
 			chain = append(chain, append([]string{}, set...))
 		}
 	}
@@ -901,11 +928,11 @@ func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, exp
 	names := map[string]bool{}
 	path, _ := c.centralMCPConfigPath(ctx, cwd, explicit, ownerUserID)
 	if path != "" {
-		cfg, centralWarnings, _ := loadCentralMCPConfigLenient(path)
-		if len(centralWarnings) > 0 {
-			// A malformed global file or a bad entry is a warning, never a
-			// refused spawn (design ruling 6): the name may live in the part
-			// that did not parse.
+		cfg, _, parsed := loadCentralMCPConfigLenient(path)
+		if !parsed {
+			// A malformed file is a warning, never a refused spawn (design
+			// ruling 6): the name may live in the part that did not parse. A
+			// bad ENTRY keeps the literal check working over the good entries.
 			return nil
 		}
 		for name := range cfg.MCPServers {

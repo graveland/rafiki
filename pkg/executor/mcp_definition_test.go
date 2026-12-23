@@ -447,3 +447,51 @@ func TestMCPDefinitionStderrScrubsSplitSecret(t *testing.T) {
 	c.NotStrContains(cutTail, secretValue, "the ring cut leaked the secret suffix")
 	c.StrContains(cutTail, "[redacted]", "the ring cut tail was redacted")
 }
+
+// A short env value that is a prefix of a longer one (or a one-character value
+// prefixing a secret) must not redact early and leak the longer value's suffix
+// across two writes.
+func TestMCPDefinitionStderrScrubsShortPrefixOfLongerValue(t *testing.T) {
+	c := assert.NewAborting(t)
+	srv := NewServer(Options{Root: t.TempDir()})
+	run := func(start *executorpb.MCPStdioStart) (frames, tail string) {
+		stream := mcpStartStream(start)
+		if err := srv.mcpStdio(context.Background(), stream, os.Pipe, (*exec.Cmd).Wait); err != nil {
+			t.Fatalf("mcpStdio: %v", err)
+		}
+		var b strings.Builder
+		stream.mu.Lock()
+		defer stream.mu.Unlock()
+		for _, msg := range stream.sent {
+			if stderr := msg.GetStderr(); stderr != nil {
+				b.Write(stderr.GetData())
+			}
+			if exit := msg.GetExit(); exit != nil {
+				tail = exit.GetStderrTail()
+			}
+		}
+		return b.String(), tail
+	}
+
+	frames, tail := run(&executorpb.MCPStdioStart{
+		Argv:      []string{"/bin/sh", "-c", `printf "sk-live" >&2; sleep 0.05; printf "-XYZ-ok\n" >&2; exit 1`},
+		Env:       map[string]string{"SHORT": "sk-live", "LONG": "sk-live-XYZ"},
+		BudgetKey: "prefix-long/1",
+	})
+	for _, got := range []string{frames, tail} {
+		c.NotStrContains(got, "sk-live", "short value leaked")
+		c.NotStrContains(got, "XYZ", "longer value's suffix leaked")
+		c.StrContains(got, "[redacted]", "redacted marker")
+	}
+
+	frames, tail = run(&executorpb.MCPStdioStart{
+		Argv:      []string{"/bin/sh", "-c", `printf "s" >&2; sleep 0.05; printf "uper-secret\n" >&2; exit 1`},
+		Env:       map[string]string{"A": "s", "SECRET": "super-secret"},
+		BudgetKey: "one-char-prefix/1",
+	})
+	for _, got := range []string{frames, tail} {
+		c.NotStrContains(got, "uper-secret", "one-character value leaked the rest of the secret")
+		c.NotStrContains(got, "super-secret", "secret leaked")
+		c.StrContains(got, "[redacted]", "redacted marker")
+	}
+}

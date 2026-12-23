@@ -1158,7 +1158,13 @@ func (c *Controller) maybeEndVault(childID string) {
 		return
 	}
 	if !owed {
-		c.markVaultEndedIfUnused(childID)
+		// Marking the use-ended denial must hold the lifecycle claim too: a
+		// relaunch clears the memo just before it makes the child live, and a
+		// sweep racing that window would otherwise mark a live child ended.
+		if c.spawnClaims.tryClaimStopped(childID) {
+			c.markVaultEndedIfUnused(childID)
+			c.spawnClaims.release(childID)
+		}
 		c.clearVaultEndPending(childID)
 		return
 	}

@@ -1924,3 +1924,50 @@ func captureDefaultSlog(t *testing.T) *bytes.Buffer {
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return buf
 }
+
+// A relaunch clears the use-ended memo and a failed relaunch's rollback puts it
+// back.
+func TestVaultRelaunchClearsAndRollbackRestoresMemo(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+
+	id := f.child(t, protocol.StatusExited, nil)
+	f.c.markVaultUseEnded(id)
+	snap, ok := f.c.st.Get(id)
+	ck.True(ok, "read child")
+	tok, err := f.c.reopenVaultForRelaunch(t.Context(), snap)
+	ck.NoError(err, "reopen")
+	ck.Require().NotNil(tok, "reopen handle")
+	ck.False(f.c.vaultUseEnded(id), "relaunch must clear the use-ended memo")
+	tok.commit()
+	ck.False(f.c.vaultUseEnded(id), "commit keeps the memo cleared")
+
+	id2 := f.child(t, protocol.StatusExited, nil)
+	f.c.markVaultUseEnded(id2)
+	snap2, ok := f.c.st.Get(id2)
+	ck.True(ok, "read second child")
+	tok2, err := f.c.reopenVaultForRelaunch(t.Context(), snap2)
+	ck.NoError(err, "reopen second")
+	ck.Require().NotNil(tok2, "reopen handle second")
+	ck.False(f.c.vaultUseEnded(id2), "relaunch clears memo second")
+	launchErr := errors.New("launch failed")
+	tok2.rollbackOnFailure(&launchErr)
+	ck.True(f.c.vaultUseEnded(id2), "failed rollback restores the use-ended memo")
+}
+
+// maybeEndVault must not mark a child ended while a relaunch holds the
+// lifecycle claim (the window between clearing the memo and making the child
+// live).
+func TestMaybeEndVaultDoesNotMarkUnderLifecycleClaim(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newVaultLifecycleFixture(t)
+	id := f.child(t, protocol.StatusExited, nil)
+	if !f.c.spawnClaims.tryClaimStopped(id) {
+		t.Fatal("could not take the lifecycle claim")
+	}
+	f.c.maybeEndVault(id)
+	ck.False(f.c.vaultUseEnded(id), "a held lifecycle claim must block the mark")
+	f.c.spawnClaims.release(id)
+	f.c.maybeEndVault(id)
+	ck.True(f.c.vaultUseEnded(id), "after the claim is released the child is marked ended")
+}
