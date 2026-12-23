@@ -44,6 +44,9 @@ type vaultRuntime struct {
 	// aborted spawn). SetVault installs it: a late background resolve must not
 	// mint or store a credential after that point.
 	tokenEnded func(childID string) bool
+	// noteUse records that a child attempted a Vault resolve, so its exit knows
+	// it may have a resolve in flight. SetVault installs it.
+	noteUse func(childID string)
 
 	// putToken is *vaultdb.Store's PutToken in production; a test substitutes it
 	// to exercise a store write that fails after Vault has already issued a
@@ -124,6 +127,9 @@ func (v *vaultRuntime) childToken(ctx context.Context, id secrets.ChildIdentity)
 	defer unlock()
 	if v.tokenEnded != nil && v.tokenEnded(id.ChildID) {
 		return "", errors.New("the child's Vault token is revoked")
+	}
+	if v.noteUse != nil {
+		v.noteUse(id.ChildID)
 	}
 	if _, _, token, _, ok, err := v.store.Token(ctx, id.ChildID); err != nil {
 		return "", err

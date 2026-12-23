@@ -1962,12 +1962,25 @@ func TestMaybeEndVaultDoesNotMarkUnderLifecycleClaim(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newVaultLifecycleFixture(t)
 	id := f.child(t, protocol.StatusExited, nil)
+	f.c.noteVaultUse(id)
 	if !f.c.spawnClaims.tryClaimStopped(id) {
 		t.Fatal("could not take the lifecycle claim")
 	}
 	f.c.maybeEndVault(id)
 	ck.False(f.c.vaultUseEnded(id), "a held lifecycle claim must block the mark")
+	ck.True(f.life.hasPendingEnd(id), "a busy claim must keep the end-pending flag for a later pass")
 	f.c.spawnClaims.release(id)
 	f.c.maybeEndVault(id)
 	ck.True(f.c.vaultUseEnded(id), "after the claim is released the child is marked ended")
+	ck.False(f.life.hasPendingEnd(id), "a completed mark clears the end-pending flag")
+}
+
+// hasPendingEnd reports whether childID is in the lifecycle's pending end set.
+func (l *vaultLifecycle) hasPendingEnd(childID string) bool {
+	for _, id := range l.pendingEndList() {
+		if id == childID {
+			return true
+		}
+	}
+	return false
 }

@@ -538,27 +538,35 @@ func mcpValueBytes(values []string) ([][]byte, int) {
 	return bs, maxLen
 }
 
-// scrubMCPStream redacts values from one chunk of a byte stream, returning the
-// bytes safe to emit now and the trailing suffix to carry into the next read.
-// It holds back at least (longest value - 1) bytes, so every complete decision
-// for a byte it emits had the full longest-value window available and the
-// longest match always wins across chunk boundaries.
+// mcpPrefixOfLongerValue reports whether rem is a proper prefix of some env
+// value, so emitting it now could split a value that completes in the next read.
+func mcpPrefixOfLongerValue(rem []byte, bs [][]byte) bool {
+	for _, v := range bs {
+		if len(rem) < len(v) && bytes.HasPrefix(v, rem) {
+			return true
+		}
+	}
+	return false
+}
+
+// scrubMCPStream redacts values from one buffered chunk and returns the bytes
+// safe to emit now plus the trailing suffix to carry into the next read. Only
+// a suffix that is a proper prefix of some value is held back, so ordinary
+// stderr text is emitted immediately; a full shorter match at a position that
+// could still grow into a longer value is held too, so the longest value wins
+// across chunk boundaries.
 func scrubMCPStream(pending []byte, values []string) (out []byte, rest []byte) {
 	if len(values) == 0 {
 		return append([]byte(nil), pending...), nil
 	}
-	bs, maxLen := mcpValueBytes(values)
-	hold := maxLen - 1
-	if hold < 0 {
-		hold = 0
-	}
-	if len(pending) <= hold {
-		return nil, append([]byte(nil), pending...)
-	}
-	safeEnd := len(pending) - hold
+	bs, _ := mcpValueBytes(values)
 	var b strings.Builder
 	i := 0
-	for i < safeEnd {
+	for i < len(pending) {
+		rem := pending[i:]
+		if mcpPrefixOfLongerValue(rem, bs) {
+			return []byte(b.String()), append([]byte(nil), rem...)
+		}
 		if matched := longestMCPMatch(pending, i, bs); matched > 0 {
 			b.WriteString("[redacted]")
 			i += matched
@@ -567,7 +575,7 @@ func scrubMCPStream(pending []byte, values []string) (out []byte, rest []byte) {
 		b.WriteByte(pending[i])
 		i++
 	}
-	return []byte(b.String()), append([]byte(nil), pending[i:]...)
+	return []byte(b.String()), nil
 }
 
 // scrubMCPStreamFinal redacts whatever remains when the stream ends. No

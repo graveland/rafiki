@@ -495,3 +495,14 @@ func TestMCPDefinitionStderrScrubsShortPrefixOfLongerValue(t *testing.T) {
 		c.StrContains(got, "[redacted]", "redacted marker")
 	}
 }
+
+// Normal stderr text with no value-prefix suffix is emitted immediately; only
+// a proper prefix of an env value is carried to the next read.
+func TestMCPStderrStreamEmitsNormalTextWithoutWaiting(t *testing.T) {
+	c := assert.NewAborting(t)
+	stream := &mcpStderrStream{values: []string{"SUPER-SECRET-VALUE"}}
+	c.Eq("normal line\n", string(stream.feed([]byte("normal line\n"))), "ordinary stderr must not be held")
+	c.Eq("prefix ", string(stream.feed([]byte("prefix SUPER-SEC"))), "text before the held prefix is emitted immediately")
+	c.Eq("", string(stream.feed(nil)), "a value prefix stays held with no new bytes")
+	c.Eq("[redacted]\n", string(stream.feed([]byte("RET-VALUE\n"))), "the split secret is redacted when it completes")
+}

@@ -1354,6 +1354,7 @@ func TestLateVaultResolveAfterUseEndedIsRefused(t *testing.T) {
 		ChildID: exitedID, Kind: protocol.KindFundi, Status: protocol.StatusExited,
 		OwnerUserID: f.owner, StartedAt: time.Now(),
 	})
+	f.c.noteVaultUse(exitedID)
 	f.c.maybeEndVault(exitedID)
 	_, err = rt.resolve(ctx, secrets.ChildIdentity{ChildID: exitedID, Owner: f.owner}, def)
 	ck.Require().Error(err, "a late resolve after exit minted a token")
@@ -1575,4 +1576,46 @@ func TestMCPClientSessionHooksFireOnConnectAndClose(t *testing.T) {
 	ck.Eq(int32(0), closes.Load(), "OnClose calls before close")
 	client.Close()
 	ck.Eq(int32(1), closes.Load(), "OnClose calls after close")
+}
+
+// The real Resume path persists a legacy row's extra_args-derived chain on the
+// replacement row, so a second resume and a child of that parent keep it.
+// Reverting activateLiveChild's persistence to snap.EffectiveMCPChain fails
+// the first assertion.
+func TestLegacyExtraArgsChainPersistsThroughRealResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	childID := "c_legacy_real_resume"
+	seedExitedFundiChild(t, ctrl, childID, "", nil)
+	ck.NoError(ctrl.st.Update(childID, func(s *childstore.Session) {
+		s.ExtraArgs = []string{"--no-mcp"}
+		s.MCPChain = nil
+		s.MCPServers = nil
+		s.NoMCP = false
+	}), "seed legacy extra_args")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := ctrl.Resume(ctx, childID, "")
+	ck.Require().NoError(err, "first resume of a legacy row")
+	snap := mustSnapshot(t, ctrl, childID)
+	ck.EqDeep([][]string{{}}, snap.MCPChain, "first resume must persist the legacy extra_args chain")
+
+	killCtx, killCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer killCancel()
+	_, err = ctrl.Kill(killCtx, childID, 2*time.Second, 500*time.Millisecond)
+	ck.Require().NoError(err, "kill after first resume")
+	waitForExited(t, ctrl.st, childID, 5*time.Second)
+
+	_, err = ctrl.Resume(ctx, childID, "")
+	ck.Require().NoError(err, "second resume")
+	snap2 := mustSnapshot(t, ctrl, childID)
+	ck.EqDeep([][]string{{}}, snap2.MCPChain, "second resume keeps the stored legacy chain")
+
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: t.TempDir(), ParentChildID: childID,
+		MCPServers: []string{"all"},
+	}, nil, users.Identity{})
+	ck.NoError(err, "child of the resumed legacy parent")
+	ck.False(secrets.ChainAllows(chain, "any-server"), "a child of a legacy --no-mcp parent must allow nothing: %v", chain)
 }

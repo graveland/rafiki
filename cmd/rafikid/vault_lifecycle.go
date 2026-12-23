@@ -1060,6 +1060,30 @@ func (c *Controller) vaultOwnsToken(childID string) bool {
 	return c.vaultClosedChild(childID)
 }
 
+// noteVaultUse records that childID attempted a Vault resolve.
+func (c *Controller) noteVaultUse(childID string) {
+	if childID == "" {
+		return
+	}
+	c.vaultUsedMu.Lock()
+	if c.vaultUsed == nil {
+		c.vaultUsed = make(map[string]struct{})
+	}
+	c.vaultUsed[childID] = struct{}{}
+	c.vaultUsedMu.Unlock()
+}
+
+// vaultWasUsed reports whether childID attempted a Vault resolve.
+func (c *Controller) vaultWasUsed(childID string) bool {
+	if childID == "" {
+		return false
+	}
+	c.vaultUsedMu.Lock()
+	defer c.vaultUsedMu.Unlock()
+	_, ok := c.vaultUsed[childID]
+	return ok
+}
+
 // markVaultUseEnded records that childID's Vault use has ended. A late
 // background resolve checks this before it mints or stores a credential.
 func (c *Controller) markVaultUseEnded(childID string) {
@@ -1096,6 +1120,31 @@ func (c *Controller) vaultUseEnded(childID string) bool {
 	defer c.vaultEndedMu.Unlock()
 	_, ok := c.vaultEnded[childID]
 	return ok
+}
+
+// vaultEndMarkCandidate reports whether an exited, owned, idle child that used
+// Vault needs the use-ended denial recorded. It is the cheap pre-check before
+// taking the lifecycle claim.
+func (c *Controller) vaultEndMarkCandidate(childID string) bool {
+	if c.secrets.vault == nil || c.st == nil || c.stopping.Load() || childID == "" {
+		return false
+	}
+	if snap, ok := c.st.Get(childID); ok {
+		if snap.Status != protocol.StatusExited || !c.ownsChildRow(snap) {
+			return false
+		}
+	} else if !c.vaultClosedChild(childID) {
+		return false
+	}
+	if c.cm != nil {
+		if _, live := c.cm.Get(childID); live {
+			return false
+		}
+	}
+	if c.runningJobsFor(childID) != 0 {
+		return false
+	}
+	return c.vaultWasUsed(childID)
 }
 
 // markVaultEndedIfUnused records the denial for an ended child without a token
@@ -1150,21 +1199,30 @@ func (c *Controller) maybeEndVault(childID string) {
 	// The cheap checks run WITHOUT the claim first. Holding the claim across a
 	// revoke (up to the 10 s call timeout) makes every other lifecycle verb for
 	// this child skip, and a boot-time job-exit replay must not consume an
-	// auto-resume that way: an evaluation that finds nothing to end never takes
-	// the claim at all.
+	// auto-resume that way. A live child, or one that never used Vault, never
+	// takes the claim here; an exited child that did use Vault takes it briefly
+	// to record the use-ended denial.
 	owed, err := c.vaultEndOwed(childID)
 	if err != nil {
 		c.keepVaultEndPending(childID, err)
 		return
 	}
 	if !owed {
+		if c.vaultUseEnded(childID) || !c.vaultEndMarkCandidate(childID) {
+			c.clearVaultEndPending(childID)
+			return
+		}
 		// Marking the use-ended denial must hold the lifecycle claim too: a
 		// relaunch clears the memo just before it makes the child live, and a
 		// sweep racing that window would otherwise mark a live child ended.
-		if c.spawnClaims.tryClaimStopped(childID) {
-			c.markVaultEndedIfUnused(childID)
-			c.spawnClaims.release(childID)
+		if !c.spawnClaims.tryClaimStopped(childID) {
+			// A lifecycle verb owns the child right now; keep the pending flag
+			// so a later pass retries the mark instead of losing it.
+			c.keepVaultEndPending(childID, nil)
+			return
 		}
+		c.markVaultEndedIfUnused(childID)
+		c.spawnClaims.release(childID)
 		c.clearVaultEndPending(childID)
 		return
 	}
