@@ -39,10 +39,21 @@ func TestShapingFlagsSuppressTheForm(t *testing.T) {
 		// form has no home row, and a shaping flag the form cannot carry would
 		// be silently dropped.
 		{"--home", "greyshift"},
+		// --parent picks which agent this spawn descends from; the form has no
+		// parent field, so it must spawn directly.
+		{"--parent", "c_parent"},
 	} {
 		cmd, args := createCmdFor(t, argv...)
 		assert.NewCollecting(t).False(wantsCreateForm(cmd, args, true), "%v should spawn directly, not open the form", argv)
 	}
+}
+
+// -i forces the form even with a parent flag, so the form path refuses it
+// rather than spawning without the parent.
+func TestCreateFormRefusesParentFlag(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Error(createFormParentRefusal(protocol.SpawnRequest{ParentChildID: "c_parent"}), "--parent cannot use the form")
+	c.NoError(createFormParentRefusal(protocol.SpawnRequest{}), "no parent is fine")
 }
 
 // A flag that says what happens AFTER the spawn is not a shaping flag.

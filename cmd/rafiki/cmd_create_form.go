@@ -23,7 +23,7 @@ import (
 var shapingFlags = []string{
 	"model", "kind", "cwd", "preset", "detached",
 	"executor", "executor-selector", "executors", "home", "session", "fork", "fork-from", "from-tag", "append-system-prompt", "thinking",
-	"prefill-files", "pymodule", "compact", "key",
+	"prefill-files", "pymodule", "compact", "key", "parent",
 }
 
 // wantsCreateForm decides whether `rafiki create` should ask.

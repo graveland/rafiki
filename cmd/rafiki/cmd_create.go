@@ -496,6 +496,18 @@ func resolveCreateProviderKeys(req protocol.SpawnRequest, presetKeys, profileKey
 	return out
 }
 
+// createFormParentRefusal refuses the interactive create form for a spawn that
+// names a parent: the form builds its own request and has no parent field, so
+// a form spawn would silently drop the parent (and, with it, the parent's
+// inherited provider-key selection). A bare `create --parent` takes the direct
+// path because "parent" is a shaping flag; only -i can reach this.
+func createFormParentRefusal(req protocol.SpawnRequest) error {
+	if req.ParentChildID != "" {
+		return errors.New("--parent cannot be used with the create form; drop --interactive to spawn directly")
+	}
+	return nil
+}
+
 // Both repeatable flags share one accumulator so interleaved text and memory
 // flags preserve order. Parsing is deferred to avoid pflag echoing pin bodies
 // in flag-value errors.
@@ -1632,6 +1644,9 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	flagExecutor, _ := cmd.Flags().GetString("executor")
 
 	if wantsCreateForm(cmd, args, isStdinTTY()) {
+		if err := createFormParentRefusal(req); err != nil {
+			return err
+		}
 		if req.Kind == protocol.KindScript {
 			// Reachable only for a profile with `kind = "script"` and a bare
 			// create: --pymodule and --kind are shaping flags, so a spelled

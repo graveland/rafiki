@@ -538,6 +538,8 @@ func ConversationKeySelection(ctx context.Context, pool *pgxpool.Pool, conversat
 	return owner, keys, false, nil
 }
 
+var _ recall.EffectiveKeyNameStore = (*Store)(nil)
+
 // EffectiveProviderKeyName names the key a group's background request spends:
 // the group's named key when keyName is non-empty, else the owner's default
 // key for provider, else "central". It is the same effective-name rule the
