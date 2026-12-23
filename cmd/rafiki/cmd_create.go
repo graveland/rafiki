@@ -27,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 	"go.graveland.dev/rafiki/pkg/pymodules"
+	"go.graveland.dev/rafiki/pkg/secrets"
 )
 
 func newCreateCmd() *cobra.Command {
@@ -223,6 +224,9 @@ func addSpawnFlags(cmd *cobra.Command) {
 	cmd.MarkFlagsMutuallyExclusive("executors", "executor-selector")
 	cmd.Flags().String("secrets", "",
 		"named secrets this agent may use: comma-separated names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `secrets`, else the set last spawned from this profile)")
+	cmd.Flags().String("mcp-servers", "",
+		"MCP servers this agent may use: comma-separated definition and central entry names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `mcp_servers`, else all)")
+	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.Flags().StringArray("key", nil,
 		"provider key selection as <provider>/<name>, or <provider>/central (repeatable; default: the preset's provider_keys, else the profile's keys)")
 	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
@@ -508,6 +512,20 @@ func createFormParentRefusal(req protocol.SpawnRequest) error {
 	return nil
 }
 
+// createFormMCPRefusal decides what a declared --mcp-servers does to the
+// create form: the form has no MCP server row, so the flag takes the direct
+// path rather than opening a form that would silently drop it, and an explicit
+// --interactive is refused. suppress is true only for a bare declaration.
+func createFormMCPRefusal(cmd *cobra.Command) (suppress bool, err error) {
+	if !cmd.Flags().Changed("mcp-servers") {
+		return false, nil
+	}
+	if interactive, _ := cmd.Flags().GetBool("interactive"); interactive {
+		return false, errors.New("--mcp-servers cannot be used with the create form; drop --interactive to spawn directly")
+	}
+	return true, nil
+}
+
 // Both repeatable flags share one accumulator so interleaved text and memory
 // flags preserve order. Parsing is deferred to avoid pflag echoing pin bodies
 // in flag-value errors.
@@ -574,6 +592,47 @@ func parseSecretsFlag(cmd *cobra.Command) (*[]string, error) {
 		return nil, errors.New(`--secrets needs a value: pass a name, a glob, "all", or "none" for the empty set`)
 	}
 	return &set, nil
+}
+
+// parseCreateMCPServersFlag reads --mcp-servers for create. A nil result means
+// the flag was not given. "none" is a non-nil empty set, and "all" travels as
+// the literal all pattern: the flag is the first link of create's precedence,
+// so it must outrank the preset and the profile rather than falling through
+// to them.
+func parseCreateMCPServersFlag(cmd *cobra.Command) (*[]string, error) {
+	if !cmd.Flags().Changed("mcp-servers") {
+		return nil, nil
+	}
+	raw, _ := cmd.Flags().GetString("mcp-servers")
+	set, err := parseMCPServersValue("--mcp-servers", raw)
+	if err != nil {
+		return nil, err
+	}
+	if set == nil {
+		all := []string{secrets.LiteralPattern}
+		return &all, nil
+	}
+	return set, nil
+}
+
+// resolveMCPServers picks the MCP server set a create sends: --mcp-servers,
+// then the named preset's set, then the profile's `mcp_servers` key, then
+// absent (the daemon's default, all). A preset that sets the field wins over
+// the profile, and the request then leaves the field ABSENT: the daemon
+// applies the preset's own set as a chain link, and sending the profile's set
+// too would intersect the two instead. A nil result means absent; a non-nil
+// empty slice is the explicit empty set (none).
+func resolveMCPServers(flagSet *[]string, presetSet []string, presetSetStated bool, profileSet *[]string) []string {
+	if flagSet != nil {
+		return *flagSet
+	}
+	if presetSetStated {
+		return nil
+	}
+	if profileSet != nil {
+		return *profileSet
+	}
+	return nil
 }
 
 // rememberCreateSecrets records the set a successful create actually sent, so
@@ -959,6 +1018,9 @@ func connectSpawnRequest(req protocol.SpawnRequest) *rafikiv1.SpawnRequest {
 	// when empty, because "none" is a different request from "absent".
 	if req.Secrets != nil {
 		out.Secrets = &rafikiv1.StringList{Items: *req.Secrets}
+	}
+	if req.MCPServers != nil {
+		out.McpServers = &rafikiv1.StringList{Items: req.MCPServers}
 	}
 	if req.ForkFrom != nil {
 		out.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{
@@ -1494,6 +1556,12 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	// --mcp-servers is parsed here for the same reason: its chain also needs
+	// the named preset, which only the daemon's GetPreset knows.
+	flagMCPServers, err := parseCreateMCPServersFlag(cmd)
+	if err != nil {
+		return err
+	}
 
 	ep, err := newConnectEndpoint(cmd)
 	if err != nil {
@@ -1538,6 +1606,8 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	// does not choose any; it decides which profile keys may ride the spawn.
 	var presetSecrets *[]string
 	var presetProviderKeys map[string]string
+	var presetMCPServers []string
+	presetMCPServersStated := false
 	if presetName != "" {
 		resp, err := ctrl.GetPreset(cmdCtx(cmd),
 			connect.NewRequest(&rafikiv1.GetPresetRequest{Name: presetName}))
@@ -1558,6 +1628,10 @@ func runCreate(cmd *cobra.Command, args []string) error {
 		if rec.Secrets != nil {
 			set := rec.Secrets
 			presetSecrets = &set
+		}
+		if rec.MCPServers != nil {
+			presetMCPServersStated = true
+			presetMCPServers = append([]string{}, rec.MCPServers...)
 		}
 		if rec.ProviderKeys != nil {
 			keys := make(map[string]string, len(rec.ProviderKeys))
@@ -1589,6 +1663,23 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	// source's selection above preset, default and central, and a profile's
 	// keys must never be merged into that spawn.
 	req.ProviderKeys = resolveCreateProviderKeys(req, presetProviderKeys, p.Keys)
+
+	// The MCP server set: --mcp-servers > the preset's > the profile's
+	// `mcp_servers` > absent (the daemon's default, all). A preset that sets
+	// the field leaves the request absent so the daemon applies the preset's
+	// own set. A script child has no MCP tools, so an ambient profile default
+	// must not ride it; an explicit flag still travels to the daemon's refusal.
+	if req.Kind == protocol.KindScript {
+		if flagMCPServers != nil {
+			req.MCPServers = *flagMCPServers
+		}
+	} else {
+		profileMCPServers, err := profileMCPServerSet(p)
+		if err != nil {
+			return err
+		}
+		req.MCPServers = resolveMCPServers(flagMCPServers, presetMCPServers, presetMCPServersStated, profileMCPServers)
+	}
 
 	// The declared workspace-tools mode is judged against the FINAL kind, which
 	// the preset branch above may just have supplied — see workspaceToolsRefusal.
@@ -1643,7 +1734,15 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	detached, _ := cmd.Flags().GetBool("detached")
 	flagExecutor, _ := cmd.Flags().GetString("executor")
 
-	if wantsCreateForm(cmd, args, isStdinTTY()) {
+	wantsForm := wantsCreateForm(cmd, args, isStdinTTY())
+	if wantsForm {
+		suppress, err := createFormMCPRefusal(cmd)
+		if err != nil {
+			return err
+		}
+		wantsForm = !suppress
+	}
+	if wantsForm {
 		if err := createFormParentRefusal(req); err != nil {
 			return err
 		}

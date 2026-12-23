@@ -104,7 +104,7 @@ func (s *presetPutRecorder) PutPreset(_ context.Context, req *connect.Request[ra
 // what is being written.
 func TestPresetPutNameMismatch(t *testing.T) {
 	c := assert.NewCollecting(t)
-	_, err := presetPutRequest("argname", []byte(`{"name":"filename"}`), nil)
+	_, err := presetPutRequest("argname", []byte(`{"name":"filename"}`), nil, nil)
 	c.Require().Error(err, "presetPutRequest with a mismatched name = nil error, want a failure")
 	c.StrContains(err.Error(), `name in file "filename" does not match "argname"`, "error = %v, want the mismatch named with both names", err)
 }
@@ -115,12 +115,12 @@ func TestPresetPutNameMismatch(t *testing.T) {
 // "all tools" into "no tools" on a plain save.
 func TestPresetPutParsesTriState(t *testing.T) {
 	c := assert.NewCollecting(t)
-	req, err := presetPutRequest("strict", []byte(`{"tools":[]}`), nil)
+	req, err := presetPutRequest("strict", []byte(`{"tools":[]}`), nil, nil)
 	c.Require().NoError(err, "presetPutRequest(tools:[])")
 	c.Require().NotNil(req.Preset.Tools, "Tools = nil for {\"tools\":[]}, want a non-nil empty StringList (none)")
 	c.Empty(req.Preset.Tools.Items, "Tools.Items")
 
-	req, err = presetPutRequest("bare", []byte(`{}`), nil)
+	req, err = presetPutRequest("bare", []byte(`{}`), nil, nil)
 	c.Require().NoError(err, "presetPutRequest({})")
 	c.Nil(req.Preset.Tools, "Tools")
 }
@@ -147,7 +147,7 @@ func TestPresetPutWorkspaceTools(t *testing.T) {
 		{`{"kind":"claude","workspace_tools":"native"}`, nil, &native},
 		{`{"kind":"claude"}`, nil, nil},
 	} {
-		req, err := presetPutRequest("claude-seat", []byte(tc.doc), tc.flag)
+		req, err := presetPutRequest("claude-seat", []byte(tc.doc), tc.flag, nil)
 		c.Require().NoError(err, "presetPutRequest(%s, flag=%v)", tc.doc, tc.flag)
 		if tc.want == nil {
 			c.Eq("", req.Preset.GetWorkspaceTools(), "unset stays unset for %s", tc.doc)
@@ -243,4 +243,79 @@ func TestPresetViewDeletedAt(t *testing.T) {
 	b, err := json.Marshal(presetView{Spec: presets.SpecOf(rec)})
 	c.Require().NoError(err)
 	c.NotStrContains(string(b), "deleted_at", "live preset view carries deleted_at: %s", b)
+}
+
+// TestPresetPutMCPServersFlag pins --mcp-servers' parsing on preset put. The
+// override is tri-state: not given is a nil pointer (the file decides), "all"
+// is a non-nil pointer to a nil slice (clear the file's list to unset), "none"
+// is a non-nil empty set, and a list is those patterns.
+func TestPresetPutMCPServersFlag(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	cmd := newPresetPutCmd()
+	c.Require().NotNil(cmd.Flags().Lookup("mcp-servers"), "preset put has no --mcp-servers flag")
+	got, err := presetPutMCPServersFlag(cmd)
+	c.Require().NoError(err, "unset flag")
+	c.Nil(got, "an unset flag must not override the file")
+
+	cmd = newPresetPutCmd()
+	c.Require().NoError(cmd.Flags().Set("mcp-servers", "linear-*,github"))
+	got, err = presetPutMCPServersFlag(cmd)
+	c.Require().NoError(err, "list")
+	c.Require().NotNil(got, "list")
+	c.EqDeep([]string{"linear-*", "github"}, *got, "list")
+
+	cmd = newPresetPutCmd()
+	c.Require().NoError(cmd.Flags().Set("mcp-servers", "none"))
+	got, err = presetPutMCPServersFlag(cmd)
+	c.Require().NoError(err, "none")
+	c.Require().NotNil(got, "none")
+	c.NotNil(*got, "none is a non-nil empty slice")
+	c.Empty(*got, "none")
+
+	cmd = newPresetPutCmd()
+	c.Require().NoError(cmd.Flags().Set("mcp-servers", "all"))
+	got, err = presetPutMCPServersFlag(cmd)
+	c.Require().NoError(err, "all")
+	c.Require().NotNil(got, "all still overrides the file")
+	c.Nil(*got, "all clears the value to unset")
+
+	for _, bad := range []string{"", "a**b", "none,all"} {
+		cmd = newPresetPutCmd()
+		c.Require().NoError(cmd.Flags().Set("mcp-servers", bad))
+		_, err = presetPutMCPServersFlag(cmd)
+		c.Require().Error(err, "--mcp-servers %q must be refused", bad)
+		c.StrContains(err.Error(), "--mcp-servers", "error names the flag: %v", err)
+	}
+}
+
+// TestPresetPutMCPServersOverride pins --mcp-servers' effect on the request:
+// the flag overrides the file's mcp_servers whichever way the file points, and
+// leaving it off keeps the file's value.
+func TestPresetPutMCPServersOverride(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	req, err := presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, nil)
+	c.Require().NoError(err, "file only")
+	c.EqDeep([]string{"from-file"}, req.Preset.GetMcpServers().GetItems(), "the file's list is kept")
+
+	override := []string{"linear-*", "github"}
+	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &override)
+	c.Require().NoError(err, "flag list")
+	c.EqDeep(override, req.Preset.GetMcpServers().GetItems(), "the flag overrides the file")
+
+	none := []string{}
+	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &none)
+	c.Require().NoError(err, "flag none")
+	c.Require().NotNil(req.Preset.GetMcpServers(), "none must be a present empty StringList")
+	c.Empty(req.Preset.GetMcpServers().GetItems(), "none")
+
+	var unset []string
+	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &unset)
+	c.Require().NoError(err, "flag all")
+	c.Nil(req.Preset.GetMcpServers(), "all clears the file's list to unset")
+
+	req, err = presetPutRequest("seat", []byte(`{}`), nil, &unset)
+	c.Require().NoError(err, "flag all on a bare file")
+	c.Nil(req.Preset.GetMcpServers(), "all leaves an unset list unset")
 }

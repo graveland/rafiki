@@ -29,6 +29,7 @@ package main
 //     transport.
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -54,32 +55,55 @@ func mcpLoginRetryHint(server string) string {
 func newMCPCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "mcp",
-		Short: "Log in to remote MCP servers that authenticate with OAuth",
-		Long: `Authenticate to an MCP server that requires OAuth, and forget that
-credential again.
+		Short: "Manage your MCP server definitions and log in to OAuth servers",
+		Long: `Manage the MCP servers your agents may use, and authenticate to the ones
+that require OAuth.
 
-A login is EXPLICIT: it never starts during a spawn, and nothing in a spawn can
-start one. The daemon runs the whole flow, stores the resulting grant encrypted
-against YOUR user id, and hands back only a consent URL — the access token, the
-refresh token and the client secret never leave the daemon, and no CLI process
-or child ever holds one of them.
+A definition names one server and how rafikid reaches it: an http url, or a
+stdio command that runs on one of your executors (never on the daemon host).
+Header and environment values carry secret REFERENCES, never values:
 
-Only a direct ` + "`url`" + ` entry can log in. A stdio server is a local process that
-needs no OAuth; a via_executor server runs on an executor's machine, where its
-credentials live; an entry that sets its own Authorization header has an
-explicit credential that stored OAuth must not override.
+  rafiki mcp add linear-acme --url https://mcp.linear.app/mcp \
+      --header 'Authorization=Bearer {secret:linear-acme.token}'
+  rafiki mcp add hesabu --executor greyshift --env 'TOKEN={secret:hesabu.token}' -- hesabu mcp --stdio
+  rafiki mcp ls
+  rafiki mcp test linear-acme
+  rafiki mcp rm linear-acme
 
-The config file is read by the DAEMON, at the absolute path named here
-(--mcp-config, else ./.mcp.json, else $RAFIKI_MCP_CONFIG, else the config
-directory's mcp.json). With a remote profile that path must exist on the daemon
-host: this command never uploads a project file, and it never reads or parses
-one — it only stat's ./.mcp.json to decide which of those paths applies.
+A definition replaces a central entry of the same name. A literal name an
+agent's --mcp-servers allowlist names that matches neither a definition nor a
+central entry is refused at spawn; nothing else about MCP refuses a spawn.
+
+OAuth logins are EXPLICIT: they never start during a spawn, and nothing in a
+spawn can start one. The daemon runs the whole flow, stores the resulting grant
+encrypted against YOUR user id, and hands back only a consent URL: the access
+token, the refresh token and the client secret never leave the daemon, and no
+CLI process or child ever holds one of them.
+
+Only a direct ` + "`url`" + ` definition or config entry can log in. A stdio server
+is a local process that needs no OAuth; a via_executor server runs on an
+executor's machine, where its credentials live; an entry that sets its own
+Authorization header has an explicit credential that stored OAuth must not
+override.
+
+With no --mcp-config, login and logout use your definition of that name when
+you have one. Otherwise they name an entry of the daemon's config file, read by
+the DAEMON at the absolute path named here (--mcp-config, else ./.mcp.json, else
+$RAFIKI_MCP_CONFIG, else the config directory's mcp.json). With a remote profile
+that path must exist on the daemon host: this command never uploads a project
+file, and it never reads or parses one; it only stat's ./.mcp.json to decide
+which of those paths applies.
 
 Subcommands:
-  login       start a login for one configured server
+  add         create or replace one definition, then test the connection
+  ls          list your definitions and the central entries
+  test        connect once and print the tool names and the time taken
+  rm          delete a definition; running agents keep it until they reconnect
+  login       start a login for one configured server or definition
   logout      forget a stored grant, by server or by resource URL`,
 	}
-	cmd.AddCommand(newMCPLoginCmd(), newMCPLogoutCmd())
+	cmd.AddCommand(newMCPAddCmd(), newMCPListCmd(), newMCPTestCmd(), newMCPRmCmd(),
+		newMCPLoginCmd(), newMCPLogoutCmd())
 	return cmd
 }
 
@@ -88,11 +112,11 @@ func newMCPLoginCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "login <server>",
 		Short: "Log in to a remote MCP server that requires OAuth",
-		Long: `Run the OAuth flow for one direct-url entry of an MCP config file and store
-the resulting grant against your user id. A running child of yours then spends
-it passively: it never prompts, never opens a browser and never discovers the
-authorization server itself. A server it cannot reach or authenticate is
-skipped with a hint naming this command.
+		Long: `Run the OAuth flow for one of your MCP definitions, or for one direct-url
+entry of an MCP config file, and store the resulting grant against your user
+id. A running child of yours then spends it passively: it never prompts, never
+opens a browser and never discovers the authorization server itself. A server
+it cannot reach or authenticate is skipped with a hint naming this command.
 
 The flow may take more than one consent round (a server can ask for a wider
 scope once it sees your tool list). Each round opens a new URL and waits again;
@@ -100,11 +124,15 @@ the same login continues, and the grant is stored only when the last round
 succeeds.
 
 The callback is served on the port and path the daemon names (1456,
-/mcp/oauth/callback, on 127.0.0.1) — that is the redirect URI the server
+/mcp/oauth/callback, on 127.0.0.1), which is the redirect URI the server
 registered. A port already in use is an error naming the port: free it and
 retry. --no-browser opens no browser but still binds that port, and also
 accepts the redirect URL pasted back, which is how a browser on another machine
 finishes the flow.
+
+With no --mcp-config, the name is used as one of your definitions when
+ListMcpDefinitions has one; otherwise it is looked up in the daemon's config
+file (./.mcp.json, $RAFIKI_MCP_CONFIG, or the config dir's mcp.json).
 
 Examples:
   rafiki mcp login linear
@@ -120,7 +148,30 @@ Examples:
 		"request this OAuth scope (repeatable); empty means the scopes the server asks for")
 	cmd.Flags().Bool("no-browser", false,
 		"do not open a browser; print the authorize URL and also accept the pasted redirect URL")
+	cmd.ValidArgsFunction = completeMCPServerNames
 	return cmd
+}
+
+// mcpDefinitionLister is the slice of the Connect client the login and logout
+// definition lookup needs.
+type mcpDefinitionLister interface {
+	ListMcpDefinitions(context.Context, *connect.Request[rafikiv1.ListMcpDefinitionsRequest]) (*connect.Response[rafikiv1.ListMcpDefinitionsResponse], error)
+}
+
+// mcpDefinitionNamed reports whether the caller has a live MCP definition of
+// this name. A daemon that cannot answer (an older daemon, or one without the
+// database) reads as no, so the caller falls back to the config file lookup.
+func mcpDefinitionNamed(ctx context.Context, c mcpDefinitionLister, name string) bool {
+	resp, err := c.ListMcpDefinitions(ctx, connect.NewRequest(&rafikiv1.ListMcpDefinitionsRequest{}))
+	if err != nil {
+		return false
+	}
+	for _, row := range resp.Msg.GetRows() {
+		if row.GetDefinition().GetName() == name {
+			return true
+		}
+	}
+	return false
 }
 
 // mcpConfigPath resolves the absolute path this command names, in the documented
@@ -183,16 +234,22 @@ func runMCPLogin(cmd *cobra.Command, args []string) error {
 	scopes, _ := cmd.Flags().GetStringArray("scope")
 	noBrowser, _ := cmd.Flags().GetBool("no-browser")
 
-	configPath, err := mcpConfigPath(explicitConfig)
-	if err != nil {
-		return err
-	}
 	ctx := cmdCtx(cmd)
 	ctrl := ep.control()
 	ui := loginIO{
 		noBrowser: noBrowser,
 		stdin:     cmd.InOrStdin(),
 		stderr:    cmd.ErrOrStderr(),
+	}
+
+	// With no explicit config file, a name that matches one of the caller's
+	// definitions selects it: the daemon resolves the definition itself.
+	configPath := ""
+	if explicitConfig != "" || !mcpDefinitionNamed(ctx, ctrl, server) {
+		configPath, err = mcpConfigPath(explicitConfig)
+		if err != nil {
+			return err
+		}
 	}
 
 	begin, err := ctrl.BeginMcpLogin(ctx, connect.NewRequest(&rafikiv1.BeginMcpLoginRequest{
@@ -250,11 +307,13 @@ func newMCPLogoutCmd() *cobra.Command {
 (an explicit login creates a fresh registration and supersedes the previous
 one), or the grant bound to a resource URL.
 
-The two forms are exclusive — a server with --mcp-config, or --resource — and
-one of them is required. The server form resolves the same direct-url entry a
-login would and invalidates its endpoint, which also fences a first login still
-in flight; the resource form touches no config at all, so a grant can be removed
-after its project file is gone.
+The two forms are exclusive: a server (with or without --mcp-config), or
+--resource; one of them is required. With no --mcp-config, a server name that
+matches one of your definitions selects the definition. Otherwise the server
+form resolves the same direct-url entry a login would and invalidates its
+endpoint, which also fences a first login still in flight; the resource form
+touches no config at all, so a grant can be removed after its project file is
+gone.
 
 A logout happens locally first and is not undone by a revocation that fails
 upstream. A running child of yours then fails its next authenticated MCP request
@@ -272,6 +331,7 @@ Examples:
 		"path to the MCP config file (absolute on the daemon host); used with a server name")
 	cmd.Flags().String("resource", "",
 		"canonical MCP resource URL to remove, instead of a configured server")
+	cmd.ValidArgsFunction = completeMCPServerNames
 	return cmd
 }
 
@@ -294,11 +354,17 @@ func runMCPLogout(cmd *cobra.Command, args []string) error {
 	req := &rafikiv1.DeleteMcpCredentialRequest{Resource: resource}
 	label := resource
 	if resource == "" {
-		configPath, err := mcpConfigPath(explicitConfig)
-		if err != nil {
-			return err
+		// With no explicit config file, a name that matches one of the caller's
+		// definitions removes that definition's credential.
+		if explicitConfig == "" && mcpDefinitionNamed(cmdCtx(cmd), ep.control(), args[0]) {
+			req.Server = args[0]
+		} else {
+			configPath, err := mcpConfigPath(explicitConfig)
+			if err != nil {
+				return err
+			}
+			req.ConfigPath, req.Server = configPath, args[0]
 		}
-		req.ConfigPath, req.Server = configPath, args[0]
 		label = args[0]
 	}
 	if _, err := ep.control().DeleteMcpCredential(cmdCtx(cmd), connect.NewRequest(req)); err != nil {

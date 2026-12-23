@@ -259,6 +259,10 @@ func newPresetPutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			mcpServers, err := presetPutMCPServersFlag(cmd)
+			if err != nil {
+				return err
+			}
 			var data []byte
 			if file == "-" {
 				data, err = io.ReadAll(os.Stdin)
@@ -268,7 +272,7 @@ func newPresetPutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req, err := presetPutRequest(name, data, workspaceTools, pins...)
+			req, err := presetPutRequest(name, data, workspaceTools, mcpServers, pins...)
 			if err != nil {
 				return err
 			}
@@ -288,6 +292,9 @@ func newPresetPutCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&file, "file", "f", "", "path to the preset JSON (-f - reads stdin)")
 	cmd.Flags().String("workspace-tools", "",
 		"claude only: pin the child's workspace tools — native (Claude Code's built-in file and shell tools) or rafiki (rafiki's executor-routed ones, which needs the executor pool)")
+	cmd.Flags().String("mcp-servers", "",
+		"MCP servers the preset's children may use: comma-separated names and globs, \"all\", or \"none\" (overrides the file's mcp_servers)")
+	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.ValidArgsFunction = completePresetNames
 	return cmd
 }
@@ -313,13 +320,40 @@ func presetPutWorkspaceToolsFlag(cmd *cobra.Command) (*string, error) {
 	return &v, nil
 }
 
+// presetPutMCPServersFlag resolves --mcp-servers into an override for the
+// file's value. A nil result means the flag was not passed (the file decides).
+// Otherwise the pointed-to slice is the value to store, with one special
+// shape: a non-nil pointer to a NIL slice is "all", which clears the file's
+// list to unset. That cannot be a plain nil pointer because nil already means
+// "the flag was not passed".
+func presetPutMCPServersFlag(cmd *cobra.Command) (*[]string, error) {
+	if !cmd.Flags().Changed("mcp-servers") {
+		return nil, nil
+	}
+	raw, _ := cmd.Flags().GetString("mcp-servers")
+	set, err := parseMCPServersValue("--mcp-servers", raw)
+	if err != nil {
+		return nil, err
+	}
+	if set == nil {
+		var unset []string
+		return &unset, nil
+	}
+	return set, nil
+}
+
 // presetPutRequest turns a preset JSON file into a PutPresetRequest. Extracted
 // so the tri-state parsing and the name check are testable without a daemon.
 //
 // workspaceTools, when non-nil, overrides the file's workspace_tools: the flag
 // is a declaration made on the command line, and the file it edits may be a
 // shared or generated one the caller does not want to rewrite.
-func presetPutRequest(name string, data []byte, workspaceTools *string, pins ...protocol.PinSpec) (*rafikiv1.PutPresetRequest, error) {
+//
+// mcpServers follows the same override rule: nil means the flag was not given
+// (the file decides), a non-nil pointer to a nil slice clears the file's list
+// to unset ("all"), and a non-nil pointer to a non-nil slice stores that set
+// (empty = "none").
+func presetPutRequest(name string, data []byte, workspaceTools *string, mcpServers *[]string, pins ...protocol.PinSpec) (*rafikiv1.PutPresetRequest, error) {
 	spec, err := presets.ParseSpec(data)
 	if err != nil {
 		return nil, err
@@ -330,6 +364,13 @@ func presetPutRequest(name string, data []byte, workspaceTools *string, pins ...
 	spec.Name = name
 	if workspaceTools != nil {
 		spec.WorkspaceTools = workspaceTools
+	}
+	if mcpServers != nil {
+		if *mcpServers == nil {
+			spec.MCPServers = nil
+		} else {
+			spec.MCPServers = mcpServers
+		}
 	}
 	spec.Pins = append(spec.Pins, pins...)
 	if err := presets.ValidatePinSpecs(spec.Pins); err != nil {

@@ -57,6 +57,11 @@ type fakeMcpLoginRPC struct {
 	compResps []*rafikiv1.CompleteMcpLoginResponse
 	compErr   error
 	delErr    error
+
+	// listRows answers ListMcpDefinitions, the definition lookup login and
+	// logout do when no --mcp-config is given.
+	listRows []*rafikiv1.McpDefinitionRow
+	listErr  error
 }
 
 func newFakeMcpLoginRPC() *fakeMcpLoginRPC { return &fakeMcpLoginRPC{} }
@@ -110,6 +115,18 @@ func (f *fakeMcpLoginRPC) DeleteMcpCredential(
 		return nil, err
 	}
 	return connect.NewResponse(&rafikiv1.DeleteMcpCredentialResponse{}), nil
+}
+
+func (f *fakeMcpLoginRPC) ListMcpDefinitions(
+	_ context.Context, req *connect.Request[rafikiv1.ListMcpDefinitionsRequest],
+) (*connect.Response[rafikiv1.ListMcpDefinitionsResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record(req)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	return connect.NewResponse(&rafikiv1.ListMcpDefinitionsResponse{Rows: f.listRows}), nil
 }
 
 func (f *fakeMcpLoginRPC) lastBegin(t *testing.T) *rafikiv1.BeginMcpLoginRequest {
@@ -593,6 +610,91 @@ func TestMcpOAuthLoginCarriesTheProfileBearer(t *testing.T) {
 		c.Eq("Bearer rfk_mcp_bearer", auth, "every RPC must carry the profile's bearer on its transport")
 	}
 	c.Eq(2, len(fake.authorizations()), "both calls must arrive, each with the credential")
+}
+
+// TestMcpOAuthLoginUsesTheOwnersDefinition: with no --mcp-config, a server
+// name that matches one of the caller's definitions sends an empty
+// config_path, which is how the daemon resolves the definition itself.
+func TestMcpOAuthLoginUsesTheOwnersDefinition(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := newFakeMcpLoginRPC()
+	fake.listRows = []*rafikiv1.McpDefinitionRow{{
+		Definition: &rafikiv1.McpDefinition{Name: "linear-acme", Method: "http", Url: "https://mcp.example.net/mcp"},
+	}}
+	fake.beginErr = connect.NewError(connect.CodeInvalidArgument, errors.New("stop after begin"))
+	serveMcpScratch(t, fake)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root, _, _ := mcpCLIRoot(t, ctx, strings.NewReader(""), "mcp", "login", "linear-acme", "--no-browser")
+	c.Require().Error(root.Execute(), "the stubbed Begin error must fail the command")
+	begin := fake.lastBegin(t)
+	c.Require().NotNil(begin, "the daemon never saw BeginMcpLogin")
+	c.Eq("", begin.GetConfigPath(), "a definition login sends an empty config_path")
+	c.Eq("linear-acme", begin.GetServer(), "server")
+}
+
+// TestMcpOAuthLoginFallsBackToTheConfigFile: no definition of that name means
+// today's config file lookup, at the absolute path it resolves.
+func TestMcpOAuthLoginFallsBackToTheConfigFile(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := newFakeMcpLoginRPC()
+	fake.beginErr = connect.NewError(connect.CodeInvalidArgument, errors.New("stop after begin"))
+	serveMcpScratch(t, fake)
+	t.Chdir(t.TempDir())
+	fromEnv := filepath.Join(t.TempDir(), "env.json")
+	t.Setenv(paths.MCPConfig, fromEnv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root, _, _ := mcpCLIRoot(t, ctx, strings.NewReader(""), "mcp", "login", "linear-acme", "--no-browser")
+	c.Require().Error(root.Execute(), "the stubbed Begin error must fail the command")
+	begin := fake.lastBegin(t)
+	c.Require().NotNil(begin, "the daemon never saw BeginMcpLogin")
+	c.Eq(fromEnv, begin.GetConfigPath(), "with no definition the config file path is resolved as before")
+}
+
+// TestMcpOAuthLogoutUsesTheOwnersDefinition: with no --mcp-config, a name that
+// matches one of the caller's definitions names that definition, with an empty
+// config_path.
+func TestMcpOAuthLogoutUsesTheOwnersDefinition(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := newFakeMcpLoginRPC()
+	fake.listRows = []*rafikiv1.McpDefinitionRow{{
+		Definition: &rafikiv1.McpDefinition{Name: "linear-acme", Method: "http", Url: "https://mcp.example.net/mcp"},
+	}}
+	serveMcpScratch(t, fake)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root, stdout, stderr := mcpCLIRoot(t, ctx, strings.NewReader(""), "mcp", "logout", "linear-acme")
+	c.Require().NoError(root.Execute(), "mcp logout linear-acme:\n%s", stderr.String())
+	c.Eq("logged out of linear-acme\n", stdout.String(), "stdout")
+	req := fake.lastDelete(t)
+	c.Require().NotNil(req, "the daemon never saw DeleteMcpCredential")
+	c.Eq("", req.GetConfigPath(), "a definition logout sends an empty config_path")
+	c.Eq("linear-acme", req.GetServer(), "server")
+}
+
+// TestMcpOAuthLogoutFallsBackToTheConfigFile: no definition of that name keeps
+// today's config file lookup for the server form.
+func TestMcpOAuthLogoutFallsBackToTheConfigFile(t *testing.T) {
+	c := assert.NewAborting(t)
+	fake := newFakeMcpLoginRPC()
+	serveMcpScratch(t, fake)
+	t.Chdir(t.TempDir())
+	fromEnv := filepath.Join(t.TempDir(), "env.json")
+	t.Setenv(paths.MCPConfig, fromEnv)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root, stdout, stderr := mcpCLIRoot(t, ctx, strings.NewReader(""), "mcp", "logout", "linear-acme")
+	c.Require().NoError(root.Execute(), "mcp logout linear-acme:\n%s", stderr.String())
+	c.Eq("logged out of linear-acme\n", stdout.String(), "stdout")
+	req := fake.lastDelete(t)
+	c.Require().NotNil(req, "the daemon never saw DeleteMcpCredential")
+	c.Eq(fromEnv, req.GetConfigPath(), "with no definition the config file path is resolved as before")
+	c.Eq("linear-acme", req.GetServer(), "server")
 }
 
 // syncBuffer is a bytes.Buffer a test can read while the command under test is

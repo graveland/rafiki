@@ -157,6 +157,7 @@ and exactly one of socket/connect_socket and url is set.`,
 					"model":          p.Model,
 					"preset":         p.Preset,
 					"secrets":        p.Secrets,
+					"mcp_servers":    p.MCPServers,
 					"labels":         labels,
 					"keys":           keys,
 				}
@@ -189,6 +190,7 @@ and exactly one of socket/connect_socket and url is set.`,
 			fmt.Fprintf(w, "model:    %s\n", defaultDash(p.Model))
 			fmt.Fprintf(w, "preset:   %s\n", defaultDash(p.Preset))
 			fmt.Fprintf(w, "secrets:  %s\n", defaultDash(p.Secrets))
+			fmt.Fprintf(w, "mcp_servers: %s\n", defaultDash(p.MCPServers))
 			fmt.Fprintf(w, "labels:   %s\n", defaultDash(formatProfileLabels(p.Labels)))
 			keysText := "-"
 			if len(p.Keys) > 0 {
@@ -262,6 +264,8 @@ func newProfileAddCmd() *cobra.Command {
 	cmd.Flags().String("model", "", "default model for `rafiki create`")
 	cmd.Flags().String("preset", "", "default preset for `rafiki create` (a name from `rafiki preset list`)")
 	cmd.Flags().String("secrets", "", "default secret set for `rafiki create`: a comma list of names and globs, \"all\", or \"none\" (see `rafiki secret --help`)")
+	cmd.Flags().String("mcp-servers", "", "default MCP server set for `rafiki create`: a comma list of definition and central entry names and globs, \"all\", or \"none\"")
+	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.Flags().StringArray("key", nil, "default provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	cmd.Flags().StringArray("label", nil, "default label k=v (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
@@ -284,6 +288,7 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	model, _ := cmd.Flags().GetString("model")
 	preset, _ := cmd.Flags().GetString("preset")
 	secrets, _ := cmd.Flags().GetString("secrets")
+	mcpServersRaw, _ := cmd.Flags().GetString("mcp-servers")
 	keyFlags, _ := cmd.Flags().GetStringArray("key")
 	labelPairs, _ := cmd.Flags().GetStringArray("label")
 
@@ -308,6 +313,14 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	mcpServers := ""
+	if cmd.Flags().Changed("mcp-servers") {
+		set, err := parseMCPServersValue("--mcp-servers", mcpServersRaw)
+		if err != nil {
+			return err
+		}
+		mcpServers = mcpServersProfileValue(set)
+	}
 
 	set, err := loadForEdit()
 	if err != nil {
@@ -318,8 +331,8 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	}
 	newProfile := profile.Profile{
 		Name: name, URL: url, Socket: socket, Proxy: proxy,
-		Kind: kind, Model: model, Preset: preset, Secrets: secrets, Labels: labels,
-		Keys: profileKeys,
+		Kind: kind, Model: model, Preset: preset, Secrets: secrets,
+		MCPServers: mcpServers, Labels: labels, Keys: profileKeys,
 	}
 	// Validate BEFORE writing anything: a bad profile written to disk corrupts
 	// the manifest for every subsequent `rafiki profile *` command until it is
@@ -347,17 +360,20 @@ func runProfileAdd(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// newProfileSetCmd changes an existing profile's provider key selection. The
-// profile is named or defaults to the selected one; --key is repeatable and
-// replaces the profile's keys selection with the entries given.
+// newProfileSetCmd changes an existing profile's provider key selection or
+// MCP server set. The profile is named or defaults to the selected one;
+// --key is repeatable and replaces the profile's keys selection with the
+// entries given, and --mcp-servers replaces its mcp_servers value.
 func newProfileSetCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "set [name]",
-		Short: "Change a profile's default provider key selection",
+		Short: "Change a profile's default provider key selection or MCP server set",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if !cmd.Flags().Changed("key") {
-				return errors.New("pass --key <provider>/<name> (repeatable)")
+			keyChanged := cmd.Flags().Changed("key")
+			mcpChanged := cmd.Flags().Changed("mcp-servers")
+			if !keyChanged && !mcpChanged {
+				return errors.New("pass --key <provider>/<name> (repeatable) or --mcp-servers <set>")
 			}
 			name := profile.LoadPointer()
 			if len(args) == 1 {
@@ -366,10 +382,23 @@ func newProfileSetCmd() *cobra.Command {
 			if name == "" {
 				return errors.New("no profile selected and none named; try `rafiki profile list`")
 			}
-			raw, _ := cmd.Flags().GetStringArray("key")
-			keys, err := parseProviderKeyFlags(raw)
-			if err != nil {
-				return err
+			var keys map[string]string
+			if keyChanged {
+				raw, _ := cmd.Flags().GetStringArray("key")
+				var err error
+				keys, err = parseProviderKeyFlags(raw)
+				if err != nil {
+					return err
+				}
+			}
+			var mcpSet *[]string
+			if mcpChanged {
+				raw, _ := cmd.Flags().GetString("mcp-servers")
+				var err error
+				mcpSet, err = parseMCPServersValue("--mcp-servers", raw)
+				if err != nil {
+					return err
+				}
 			}
 			set, err := loadForEdit()
 			if err != nil {
@@ -379,7 +408,12 @@ func newProfileSetCmd() *cobra.Command {
 			if !ok {
 				return fmt.Errorf("unknown profile %q (known: %s)", name, strings.Join(set.Names(), ", "))
 			}
-			p.Keys = keys
+			if keyChanged {
+				p.Keys = keys
+			}
+			if mcpChanged {
+				p.MCPServers = mcpServersProfileValue(mcpSet)
+			}
 			if err := profile.Validate(p); err != nil {
 				return err
 			}
@@ -387,12 +421,19 @@ func newProfileSetCmd() *cobra.Command {
 			if err := profile.Save(set); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "updated profile %q keys: %s\n", name, formatProviderKeySelection(keys))
+			if keyChanged {
+				fmt.Fprintf(cmd.OutOrStdout(), "updated profile %q keys: %s\n", name, formatProviderKeySelection(keys))
+			}
+			if mcpChanged {
+				fmt.Fprintf(cmd.OutOrStdout(), "updated profile %q mcp_servers: %s\n", name, formatMCPServersSet(mcpSet))
+			}
 			return nil
 		},
 	}
 	cmd.Flags().StringArray("key", nil, "default provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
+	cmd.Flags().String("mcp-servers", "", "default MCP server set for `rafiki create`: a comma list of definition and central entry names and globs, \"all\", or \"none\"")
+	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return completeProfileNames(toComplete), cobra.ShellCompDirectiveNoFileComp
 	}

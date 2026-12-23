@@ -351,3 +351,95 @@ func TestProfileSetKeys(t *testing.T) {
 	_, err = runProfileCmd(t, "set", "work", "--key", "openrouter/acme", "--key", "openrouter/personal")
 	c.Error(err, "duplicate provider")
 }
+
+// profile add --mcp-servers stores the profile's default MCP server set, and
+// show reports it in both the human and JSON renderings.
+func TestProfileAddMCPServers(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+
+	out, err := runProfileCmd(t, "add", "work", "--socket", "/tmp/work.sock",
+		"--mcp-servers", "linear-*,github")
+	c.Require().NoError(err, "profile add --mcp-servers")
+	c.StrContains(out, `added profile "work"`, "added line")
+
+	set, err := profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	p, ok := set.Get("work")
+	c.Require().True(ok, "work profile")
+	c.Eq("linear-*,github", p.MCPServers, "profile mcp_servers")
+
+	show, err := runProfileCmd(t, "show", "work")
+	c.Require().NoError(err, "profile show")
+	c.StrContains(show, "mcp_servers: linear-*,github", "human show reports mcp_servers")
+
+	jsonOut, err := runProfileShowViaRoot(t, "work", "-o", "json")
+	c.Require().NoError(err, "profile show -o json")
+	var rec map[string]any
+	c.Require().NoError(json.Unmarshal([]byte(jsonOut), &rec), "show -o json:\n%s", jsonOut)
+	c.Eq("linear-*,github", rec["mcp_servers"], "json record carries mcp_servers")
+
+	_, err = runProfileCmd(t, "add", "bad", "--socket", "/tmp/bad.sock", "--mcp-servers", "a**b")
+	c.Require().Error(err, "an invalid MCP server pattern must be refused")
+	c.StrContains(err.Error(), "--mcp-servers", "error names the flag: %v", err)
+	set, err = profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	_, ok = set.Get("bad")
+	c.False(ok, "a refused add must not write the profile")
+}
+
+// profile set --mcp-servers replaces the profile's mcp_servers value: list,
+// none (the explicit empty set) and all (back to unset). It combines with --key
+// and does not disturb keys when only --mcp-servers is given.
+func TestProfileSetMCPServers(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+
+	_, err := runProfileCmd(t, "add", "work", "--socket", "/tmp/work.sock")
+	c.Require().NoError(err, "profile add")
+	c.Require().NoError(profile.SavePointer("work"), "SavePointer")
+
+	out, err := runProfileCmd(t, "set", "--mcp-servers", "linear-*,github")
+	c.Require().NoError(err, "profile set --mcp-servers")
+	c.StrContains(out, `updated profile "work" mcp_servers: linear-*,github`, "set line")
+	set, err := profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	p, ok := set.Get("work")
+	c.Require().True(ok, "work profile")
+	c.Eq("linear-*,github", p.MCPServers, "profile mcp_servers")
+
+	_, err = runProfileCmd(t, "set", "work", "--mcp-servers", "none")
+	c.Require().NoError(err, "profile set none")
+	set, _ = profile.Load()
+	p, _ = set.Get("work")
+	c.Eq("none", p.MCPServers, "none is stored explicitly")
+
+	out, err = runProfileCmd(t, "set", "work", "--mcp-servers", "all")
+	c.Require().NoError(err, "profile set all")
+	c.StrContains(out, `updated profile "work" mcp_servers: all`, "all line")
+	set, _ = profile.Load()
+	p, _ = set.Get("work")
+	c.Eq("", p.MCPServers, "all clears the key to unset")
+
+	// Both flags together: each applies and neither clears the other.
+	_, err = runProfileCmd(t, "set", "work", "--key", "openrouter/acme", "--mcp-servers", "github")
+	c.Require().NoError(err, "profile set --key and --mcp-servers")
+	set, _ = profile.Load()
+	p, _ = set.Get("work")
+	c.EqDiff(map[string]string{"openrouter": "acme"}, p.Keys, "keys kept")
+	c.Eq("github", p.MCPServers, "mcp_servers kept")
+
+	// mcp-servers alone leaves the keys selection untouched.
+	_, err = runProfileCmd(t, "set", "work", "--mcp-servers", "hesabu")
+	c.Require().NoError(err, "profile set mcp-servers alone")
+	set, _ = profile.Load()
+	p, _ = set.Get("work")
+	c.EqDiff(map[string]string{"openrouter": "acme"}, p.Keys, "keys untouched")
+	c.Eq("hesabu", p.MCPServers, "mcp_servers replaced")
+
+	for _, bad := range []string{"a**b", ""} {
+		_, err = runProfileCmd(t, "set", "work", "--mcp-servers", bad)
+		c.Require().Error(err, "--mcp-servers %q must be refused", bad)
+		c.StrContains(err.Error(), "--mcp-servers", "error names the flag: %v", err)
+	}
+}

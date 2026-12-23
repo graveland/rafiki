@@ -353,3 +353,71 @@ func completeStoredProviderKeyRefs(cmd *cobra.Command, args []string, toComplete
 	}
 	return completeProviderKeyRefs(cmd, toComplete, false), cobra.ShellCompDirectiveNoFileComp
 }
+
+// completionMCPServers returns the caller's MCP definition names, plus the
+// daemon's central mcp.json entry names when includeCentral is set, sorted and
+// deduplicated. It goes through newConnectEndpoint and completionDeadline, and
+// every failure yields no candidates: a completion handler must never exit,
+// never block the shell past its deadline, and never print.
+func completionMCPServers(cmd *cobra.Command, includeCentral bool) []string {
+	ep, err := newConnectEndpoint(cmd)
+	if err != nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), completionDeadline)
+	defer cancel()
+	resp, err := ep.control().ListMcpDefinitions(ctx, connect.NewRequest(&rafikiv1.ListMcpDefinitionsRequest{}))
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(resp.Msg.GetRows())+len(resp.Msg.GetCentral()))
+	out := make([]string, 0, len(resp.Msg.GetRows())+len(resp.Msg.GetCentral()))
+	add := func(name string) {
+		if name == "" {
+			return
+		}
+		if _, ok := seen[name]; ok {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	for _, row := range resp.Msg.GetRows() {
+		add(row.GetDefinition().GetName())
+	}
+	if includeCentral {
+		for _, c := range resp.Msg.GetCentral() {
+			add(c.GetName())
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// completeMCPServersFlag completes --mcp-servers' last comma-separated element
+// with definition and central entry names, keeping the typed head.
+func completeMCPServersFlag(cmd *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	head, last := "", toComplete
+	if i := strings.LastIndex(toComplete, ","); i >= 0 {
+		head, last = toComplete[:i+1], toComplete[i+1:]
+	}
+	cands := filterByPrefix(completionMCPServers(cmd, true), last)
+	out := make([]string, 0, len(cands))
+	for _, cand := range cands {
+		out = append(out, head+cand)
+	}
+	return out, cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveNoSpace
+}
+
+// completeMCPServerNames completes the server argument of `rafiki mcp login`
+// and `rafiki mcp logout` with definition and central entry names, unless
+// --mcp-config names a file (whose entries this client never reads).
+func completeMCPServerNames(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+	if len(args) > 0 {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	if cfg, _ := cmd.Flags().GetString("mcp-config"); cfg != "" {
+		return nil, cobra.ShellCompDirectiveNoFileComp
+	}
+	return filterByPrefix(completionMCPServers(cmd, true), toComplete), cobra.ShellCompDirectiveNoFileComp
+}

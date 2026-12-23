@@ -1606,6 +1606,8 @@ type createStubControl struct {
 	executors []*rafikiv1.ExecutorRow
 	childID   string
 	warnings  []string
+	// preset, when set, answers GetPreset for create's --preset branch.
+	preset *rafikiv1.PresetRow
 
 	// spawned is the request the daemon was asked to spawn — the only place the
 	// test can see what the client actually sent.
@@ -1616,6 +1618,15 @@ func (s *createStubControl) ListExecutors(
 	context.Context, *connect.Request[rafikiv1.ListExecutorsRequest],
 ) (*connect.Response[rafikiv1.ListExecutorsResponse], error) {
 	return connect.NewResponse(&rafikiv1.ListExecutorsResponse{Rows: s.executors}), nil
+}
+
+func (s *createStubControl) GetPreset(
+	_ context.Context, req *connect.Request[rafikiv1.GetPresetRequest],
+) (*connect.Response[rafikiv1.GetPresetResponse], error) {
+	if s.preset == nil {
+		return nil, connect.NewError(connect.CodeNotFound, errors.New("no preset"))
+	}
+	return connect.NewResponse(&rafikiv1.GetPresetResponse{Rows: []*rafikiv1.PresetRow{s.preset}}), nil
 }
 
 func (s *createStubControl) Spawn(
@@ -1966,7 +1977,7 @@ func TestCreateAndPresetPutSharePinFlagSyntax(t *testing.T) {
 	c.NoError(cmd.ParseFlags([]string{"--pin-memory", "second=user.rules", "--pin", "third=x=y"}))
 	pins, err := parsePinFlags(cmd)
 	c.NoError(err)
-	req, err := presetPutRequest("seat", []byte(`{"pins":[{"text":"from file","why":"first"}]}`), nil, pins...)
+	req, err := presetPutRequest("seat", []byte(`{"pins":[{"text":"from file","why":"first"}]}`), nil, nil, pins...)
 	c.NoError(err)
 	c.EqDeep([]protocol.PinSpec{{Text: "from file", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}, {Text: "x=y", Why: "third"}}, presets.FromProto(req.GetPreset()).Pins)
 }
@@ -2116,4 +2127,199 @@ func TestResolveCreateProviderKeysParentedSpawnSendsNoProfileKeys(t *testing.T) 
 		ProviderKeys:  map[string]string{"openrouter": "explicit"},
 	}, presetKeys, profileKeys)
 	c.EqDeep(map[string]string{"openrouter": "explicit"}, got, "an explicit --key still rides for the daemon's refusal")
+}
+
+// ─── --mcp-servers: flag > preset > profile > absent ─────────────────────────
+
+// TestResolveMCPServersChain pins create's MCP server set precedence. A preset
+// that sets the field wins over the profile and leaves the request field
+// ABSENT so the daemon applies the preset's own set as a chain link.
+func TestResolveMCPServersChain(t *testing.T) {
+	c := assert.NewAborting(t)
+	flag := []string{"linear-*", "github"}
+	presetNone := []string{}
+	presetSome := []string{"work-*"}
+	profileSet := []string{"npm"}
+
+	got := resolveMCPServers(&flag, presetSome, true, &profileSet)
+	c.EqDeep(flag, got, "--mcp-servers wins over the preset and the profile")
+
+	got = resolveMCPServers(nil, presetSome, true, &profileSet)
+	c.Nil(got, "a preset that sets the field leaves the request field absent")
+
+	got = resolveMCPServers(nil, presetNone, true, &profileSet)
+	c.Nil(got, "a preset that sets NONE also leaves the field absent")
+
+	got = resolveMCPServers(nil, nil, false, &profileSet)
+	c.EqDeep(profileSet, got, "the profile's set is sent when neither flag nor preset sets one")
+
+	got = resolveMCPServers(nil, nil, false, nil)
+	c.Nil(got, "nothing declared leaves the field absent")
+
+	none := []string{}
+	got = resolveMCPServers(&none, nil, false, &profileSet)
+	c.Require().NotNil(got, "an explicit none must be sent, not dropped")
+	c.Empty(got, "an explicit none is the empty set")
+}
+
+func TestParseCreateMCPServersFlag(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	cmd := newTestCreateCmd()
+	got, err := parseCreateMCPServersFlag(cmd)
+	c.Require().NoError(err, "absent --mcp-servers")
+	c.Nil(got, "an absent --mcp-servers must leave the field absent")
+
+	for _, tc := range []struct {
+		value string
+		want  []string
+	}{
+		{"all", []string{"all"}},
+		{"linear-*,github", []string{"linear-*", "github"}},
+		{" linear-* , github ", []string{"linear-*", "github"}},
+		{"none", []string{}},
+	} {
+		cmd := newTestCreateCmd()
+		c.Require().NoError(cmd.Flags().Set("mcp-servers", tc.value), "--mcp-servers %s", tc.value)
+		got, err := parseCreateMCPServersFlag(cmd)
+		c.Require().NoError(err, "--mcp-servers %s", tc.value)
+		c.Require().NotNil(got, "--mcp-servers %s must be sent", tc.value)
+		c.EqDeep(tc.want, *got, "--mcp-servers %s", tc.value)
+	}
+
+	for _, bad := range []string{"", "a**b", "none,all", "github,,npm"} {
+		cmd := newTestCreateCmd()
+		c.Require().NoError(cmd.Flags().Set("mcp-servers", bad), "--mcp-servers %q", bad)
+		_, err := parseCreateMCPServersFlag(cmd)
+		c.Require().Error(err, "--mcp-servers %q = nil error", bad)
+		c.StrContains(err.Error(), "--mcp-servers", "error = %v, want the flag named", err)
+	}
+}
+
+// TestConnectSpawnRequestCarriesMCPServersTriState pins the wire: absent stays
+// nil, an explicit empty set becomes a NON-NIL StringList with no items, and a
+// set carries its items.
+func TestConnectSpawnRequestCarriesMCPServersTriState(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	absent := connectSpawnRequest(protocol.SpawnRequest{Cwd: "/tmp"})
+	c.Nil(absent.GetMcpServers(), "an absent set must leave the wire field unset")
+
+	none := []string{}
+	empty := connectSpawnRequest(protocol.SpawnRequest{Cwd: "/tmp", MCPServers: none})
+	c.Require().NotNil(empty.GetMcpServers(), "an explicit none must be a non-nil StringList")
+	c.Empty(empty.GetMcpServers().GetItems(), "an explicit none carries no items")
+
+	some := []string{"linear-*", "github"}
+	full := connectSpawnRequest(protocol.SpawnRequest{Cwd: "/tmp", MCPServers: some})
+	c.Require().NotNil(full.GetMcpServers(), "a set must be a non-nil StringList")
+	c.EqDeep(some, full.GetMcpServers().GetItems(), "the set's items")
+}
+
+// TestCreateRegistersTheMCPServersFlag pins that the flag and its completion
+// exist on create at all: a chain nothing can reach is not a feature.
+func TestCreateRegistersTheMCPServersFlag(t *testing.T) {
+	c := assert.NewAborting(t)
+	cmd := newTestCreateCmd()
+	c.Require().NotNil(cmd.Flags().Lookup("mcp-servers"), "create has no --mcp-servers flag")
+	_, ok := cmd.GetFlagCompletionFunc("mcp-servers")
+	c.True(ok, "no completion function registered for --mcp-servers")
+}
+
+// setScratchProfileMCPServers gives the scratch create profile a default
+// mcp_servers value, keeping the rest of the profile intact.
+func setScratchProfileMCPServers(t *testing.T, value string) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	set, err := profile.Load()
+	c.Require().NoError(err, "profile.Load")
+	p, ok := set.Get("scratch")
+	c.Require().True(ok, "scratch profile")
+	p.MCPServers = value
+	set.Profiles["scratch"] = p
+	c.Require().NoError(profile.Save(set), "profile.Save")
+	resetProfileCache()
+}
+
+// TestRunCreateMCPServersPrecedence drives the real create request shaping over
+// a scratch daemon: the flag wins, then the preset, then the profile.
+func TestRunCreateMCPServersPrecedence(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flag      string
+		profile   string
+		preset    *[]string
+		want      []string
+		wantEmpty bool
+	}{
+		{"nothing declared leaves the field absent", "", "", nil, nil, false},
+		{"profile only", "", "github", nil, []string{"github"}, false},
+		{"flag beats profile", "linear-*", "github", nil, []string{"linear-*"}, false},
+		{"flag all beats profile", "all", "github", nil, []string{"all"}, false},
+		{"flag none beats profile", "none", "github", nil, nil, true},
+		{"preset beats profile", "", "github", &[]string{"work-*"}, nil, false},
+		{"flag beats preset", "linear-*", "github", &[]string{"work-*"}, []string{"linear-*"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			stub := &createStubControl{}
+			if tc.preset != nil {
+				stub.preset = presets.ToProto(presets.Record{
+					Name: "seat", Kind: presets.KindFundi,
+					MCPServers: append([]string{}, (*tc.preset)...),
+				})
+			}
+			serveCreateStub(t, stub)
+			if tc.profile != "" {
+				setScratchProfileMCPServers(t, tc.profile)
+			}
+			argv := []string{"--detached", "--executors", "greyshift"}
+			if tc.flag != "" {
+				argv = append(argv, "--mcp-servers", tc.flag)
+			}
+			if tc.preset != nil {
+				argv = append(argv, "--preset", "seat")
+			}
+			cmd := createCmdForRun(t, argv...)
+			c.Require().NoError(runCreate(cmd, nil), "runCreate")
+			c.Require().NotNil(stub.spawned, "no Spawn reached the daemon")
+			got := stub.spawned.GetMcpServers()
+			switch {
+			case tc.wantEmpty:
+				c.Require().NotNil(got, "an explicit none must be a non-nil StringList")
+				c.Empty(got.GetItems(), "none carries no items")
+			case tc.want == nil:
+				c.Nil(got, "the field must stay absent")
+			default:
+				c.Require().NotNil(got, "a set must be a non-nil StringList")
+				c.EqDeep(tc.want, got.GetItems(), "the set's items")
+			}
+		})
+	}
+}
+
+// A declared --mcp-servers takes the direct path instead of opening the create
+// form (the TUI has no MCP server row to carry it), and an explicit
+// --interactive is refused rather than silently dropping the flag.
+func TestCreateFormMCPRefusal(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	cmd := newCreateCmd()
+	suppress, err := createFormMCPRefusal(cmd)
+	c.NoError(err, "no --mcp-servers")
+	c.False(suppress, "no --mcp-servers leaves the form decision alone")
+
+	cmd = newCreateCmd()
+	c.Require().NoError(cmd.Flags().Set("mcp-servers", "linear-*"))
+	suppress, err = createFormMCPRefusal(cmd)
+	c.NoError(err, "bare --mcp-servers")
+	c.True(suppress, "a declared --mcp-servers must suppress the automatic form")
+
+	cmd = newCreateCmd()
+	c.Require().NoError(cmd.Flags().Set("mcp-servers", "linear-*"))
+	c.Require().NoError(cmd.Flags().Set("interactive", "true"))
+	_, err = createFormMCPRefusal(cmd)
+	c.Error(err, "--mcp-servers with --interactive must be refused")
+	c.StrContains(err.Error(), "--mcp-servers", "error names the flag: %v", err)
+	c.StrContains(err.Error(), "--interactive", "error names --interactive: %v", err)
 }

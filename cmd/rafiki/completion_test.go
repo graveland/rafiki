@@ -429,3 +429,83 @@ func TestCompleteProviderKeyRefs(t *testing.T) {
 	none, _ := completeStoredProviderKeyRefs(cmd, []string{"openrouter/acme"}, "")
 	c.Eq(0, len(none), "past the first arg there is nothing to offer")
 }
+
+// seedMCPServerCompletion isolates the profile state and serves one
+// ListMcpDefinitions answer on the scratch profile's socket.
+func seedMCPServerCompletion(t *testing.T, rows []*rafikiv1.McpDefinitionRow, central []*rafikiv1.McpCentralEntry) {
+	t.Helper()
+	c := assert.NewAborting(t)
+	isolateProfiles(t)
+	resetProfileCache()
+	dir, err := os.MkdirTemp("", "cmpm")
+	c.NoError(err, "MkdirTemp")
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	sock := filepath.Join(dir, "controller.sock")
+	routePath, handler := rafikiv1connect.NewControlHandler(&fakeMCPDefs{rows: rows, central: central})
+	serveConnectOnUnixSocket(t, sock, routePath, handler)
+	c.NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"scratch": {Name: "scratch", Socket: sock},
+	}}), "Save")
+	c.NoError(profile.SavePointer("scratch"), "SavePointer")
+}
+
+// TestCompleteMCPServerNames pins the MCP server completion: definition and
+// central entry names through newConnectEndpoint, deduplicated, sorted, with a
+// comma list completing its last element; an unreachable daemon yields nothing
+// and never blocks the shell.
+func TestCompleteMCPServerNames(t *testing.T) {
+	c := assert.NewCollecting(t)
+	seedMCPServerCompletion(t,
+		[]*rafikiv1.McpDefinitionRow{
+			{Definition: &rafikiv1.McpDefinition{Name: "linear-acme"}},
+			{Definition: &rafikiv1.McpDefinition{Name: "hesabu"}},
+		},
+		[]*rafikiv1.McpCentralEntry{{Name: "github"}, {Name: "hesabu"}})
+
+	cmd := &cobra.Command{}
+	c.EqDeep([]string{"github", "hesabu", "linear-acme"}, completionMCPServers(cmd, true),
+		"definition and central names, once each, sorted")
+	c.EqDeep([]string{"hesabu", "linear-acme"}, completionMCPServers(cmd, false),
+		"definitions only")
+
+	cands, directive := completeMCPServersFlag(cmd, nil, "")
+	c.Eq(cobra.ShellCompDirectiveNoFileComp|cobra.ShellCompDirectiveNoSpace, directive, "flag directive")
+	c.EqDeep([]string{"github", "hesabu", "linear-acme"}, cands, "flag candidates")
+
+	cands, _ = completeMCPServersFlag(cmd, nil, "hesabu,lin")
+	c.EqDeep([]string{"hesabu,linear-acme"}, cands, "the comma head is kept and the last element completed")
+
+	defs, _ := completeMCPDefinitionNames(cmd, nil, "li")
+	c.EqDeep([]string{"linear-acme"}, defs, "definition completion excludes central entries")
+
+	names, _ := completeMCPServerNames(cmd, nil, "git")
+	c.EqDeep([]string{"github"}, names, "login/logout completion includes central entries")
+
+	withConfig := &cobra.Command{}
+	withConfig.Flags().String("mcp-config", "", "")
+	c.Require().NoError(withConfig.Flags().Set("mcp-config", "/tmp/elsewhere.json"))
+	none, _ := completeMCPServerNames(withConfig, nil, "")
+	c.Empty(none, "a --mcp-config file's entries are daemon-side, so nothing is offered")
+
+	// Every --mcp-servers flag is wired to the completion.
+	for name, cm := range map[string]*cobra.Command{
+		"create":      newTestCreateCmd(),
+		"preset put":  newPresetPutCmd(),
+		"profile add": newProfileAddCmd(),
+		"profile set": newProfileSetCmd(),
+	} {
+		_, ok := cm.GetFlagCompletionFunc("mcp-servers")
+		c.True(ok, "%s has no completion function for --mcp-servers", name)
+	}
+
+	// An unreachable daemon yields no candidates, never an error or a block.
+	seedRemoteProfile(t, "personal", "https://127.0.0.1:1", "t")
+	done := make(chan []string, 1)
+	go func() { done <- completionMCPServers(nil, true) }()
+	select {
+	case got := <-done:
+		c.Empty(got, "an unreachable daemon yields no candidates")
+	case <-time.After(5 * time.Second):
+		t.Fatal("MCP completion blocked the shell for 5s; it must bound its own deadline")
+	}
+}
