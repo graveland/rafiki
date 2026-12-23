@@ -435,3 +435,50 @@ func TestSummarizerChatGPTNoLoginBlocksKeyAndServesOtherUsers(t *testing.T) {
 		c.Empty(got, "login-less conversation was not summarised")
 	}
 }
+
+func TestStoreEffectiveProviderKeyNameAndBlockNeverShortens(t *testing.T) {
+	c := assert.NewAborting(t)
+	st, pool := testStore(t)
+	ctx := context.Background()
+	owner := insertUser(t, pool, "effective-key")
+	conv := insertConversation(t, pool, convFixture{Owner: owner, Name: "eff"})
+	// An empty map (not SQL NULL) is the non-legacy shape: unnamed provider
+	// resolves to the owner's default key, then central.
+	setConversationKeys(t, pool, conv, `{}`)
+	win := insertWindow(t, pool, conv, owner, 0, 0, 0, "eff text", true)
+
+	name, err := st.EffectiveProviderKeyName(ctx, owner, "openrouter", "")
+	c.Require().NoError(err, "EffectiveProviderKeyName no default")
+	c.Eq("central", name, "with no default the effective name is central")
+	name, err = st.EffectiveProviderKeyName(ctx, owner, "openrouter", "named")
+	c.Require().NoError(err, "EffectiveProviderKeyName named")
+	c.Eq("named", name, "an explicit name is returned as is")
+	name, err = st.EffectiveProviderKeyName(ctx, "", "openrouter", "")
+	c.Require().NoError(err, "EffectiveProviderKeyName ownerless")
+	c.Eq("central", name, "ownerless work is central")
+
+	box, err := secretbox.New(bytes.Repeat([]byte{8}, 32))
+	c.Require().NoError(err, "secretbox.New")
+	keys := providerkeysdb.New(pool, box)
+	_, err = keys.Put(ctx, owner, "openrouter", "personal", "sk-or-v1-abcdefghijklmnop", true)
+	c.Require().NoError(err, "Put personal as default")
+	name, err = st.EffectiveProviderKeyName(ctx, owner, "openrouter", "")
+	c.Require().NoError(err, "EffectiveProviderKeyName default")
+	c.Eq("personal", name, "an unnamed group's effective name is the owner's default key")
+
+	c.Require().NoError(st.BlockProviderKey(ctx, owner, "openrouter", "personal", "refused", time.Now().Add(time.Hour)), "block personal")
+	items, err := st.PendingEmbeds(ctx, "em", 50, "openrouter")
+	c.Require().NoError(err, "PendingEmbeds")
+	_, has := itemsByID(items)[win]
+	c.False(has, "a block under the effective name hides the unnamed window")
+
+	c.Require().NoError(st.BlockProviderKey(ctx, owner, "openrouter", "personal", "transient", time.Now().Add(5*time.Minute)), "short block")
+	var until time.Time
+	c.Require().NoError(pool.QueryRow(ctx, `SELECT blocked_until FROM conversations.provider_key_block
+		WHERE owner_user_id = $1::uuid AND provider = 'openrouter' AND name = 'personal'`, owner).Scan(&until), "read block")
+	c.True(until.After(time.Now().Add(30*time.Minute)), "a five-minute deferral never shortens a live one-hour block, got %v", until)
+	items, err = st.PendingEmbeds(ctx, "em", 50, "openrouter")
+	c.Require().NoError(err, "PendingEmbeds after short block")
+	_, has = itemsByID(items)[win]
+	c.False(has, "the window stays hidden under the live block")
+}

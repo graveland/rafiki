@@ -23,6 +23,9 @@ import (
 type indexerFakeStore struct {
 	Store
 
+	// defaultKey maps "owner/provider" to that owner's default key name.
+	defaultKey map[string]string
+
 	tryLockOK    bool
 	tryLockErr   error
 	tryLockCalls int
@@ -68,6 +71,19 @@ type indexerFakeStore struct {
 type indexerBlockCall struct {
 	owner, provider, name, reason string
 	until                         time.Time
+}
+
+// EffectiveProviderKeyName resolves an unnamed group's effective key the way
+// the real pending queries do: the owner's default key for the provider, then
+// central.
+func (f *indexerFakeStore) EffectiveProviderKeyName(_ context.Context, owner, provider, keyName string) (string, error) {
+	if keyName != "" {
+		return keyName, nil
+	}
+	if n := f.defaultKey[owner+"/"+provider]; n != "" {
+		return n, nil
+	}
+	return providerkeys.Central, nil
 }
 
 func (f *indexerFakeStore) BlockProviderKey(_ context.Context, owner, provider, name, reason string, until time.Time) error {
@@ -156,11 +172,12 @@ func (f *indexerFakeStore) pendingEmbeds(ctx context.Context, model string, limi
 		}
 		blocked := false
 		if provider != "" {
+			effective, _ := f.EffectiveProviderKeyName(ctx, it.OwnerUserID, provider, it.KeyName)
 			for _, b := range f.blocked {
 				if b.owner != it.OwnerUserID || b.provider != provider {
 					continue
 				}
-				if b.name == it.KeyName || (it.KeyName == "" && b.name == "central") {
+				if b.name == effective {
 					blocked = true
 					break
 				}
@@ -757,6 +774,49 @@ func TestIndexerEmbedKeyFailureWithoutANameBlocksCentral(t *testing.T) {
 	c.Require().NoError(ix.Tick(context.Background()), "Tick")
 	c.Require().Len(store.blocked, 1, "blocked key")
 	c.Eq("central", store.blocked[0].name, "no name and no group key name falls back to central")
+}
+
+func TestIndexerEmbedUnnamedGroupBlocksAndDefersEffectiveDefaultKey(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		err      error
+		wantTTL  time.Duration
+		wantReas string
+	}{
+		{
+			name:     "transient error defers the default key for five minutes",
+			err:      stubHTTPStatusError{status: 429},
+			wantTTL:  embedGroupDefer,
+			wantReas: "upstream refused with HTTP 429",
+		},
+		{
+			name:     "key refusal blocks the default key for an hour",
+			err:      stubHTTPStatusError{status: 402},
+			wantTTL:  time.Hour,
+			wantReas: "upstream refused with HTTP 402",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			store := &indexerFakeStore{
+				defaultKey: map[string]string{"ownerA/openrouter": "personal"},
+				pending: []EmbedItem{
+					{Source: SourceMemory, ID: "a1", Text: "a1", OwnerUserID: "ownerA", KeyName: ""},
+				},
+			}
+			emb := &groupingEmbedder{model: "em", provider: "openrouter", failOwner: map[string]error{"ownerA": tc.err}}
+			ix := NewIndexer(IndexerOptions{Store: store, Embedder: emb, Logger: indexerTestLogger()})
+			before := time.Now()
+			ck.Require().NoError(ix.Tick(context.Background()), "Tick")
+			ck.Require().Len(store.blocked, 1, "one block")
+			b := store.blocked[0]
+			ck.Eq("ownerA", b.owner, "owner")
+			ck.Eq("personal", b.name, "an unnamed group is blocked under the owner's default key, the name the pending query filters by")
+			ck.Eq(tc.wantReas, b.reason, "reason")
+			ck.True(!b.until.Before(before.Add(tc.wantTTL-time.Minute)), "until at least the TTL from now")
+			ck.True(b.until.Before(before.Add(tc.wantTTL+time.Minute)), "until at most the TTL from now")
+		})
+	}
 }
 
 func TestIndexerEmbedKeyFailureLogsNoWarning(t *testing.T) {

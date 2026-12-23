@@ -365,6 +365,16 @@ type OwnerlessUnusableUntilStore interface {
 	PendingEmbedsUntil(ctx context.Context, model string, limit int, provider string, ownerlessUnusableUntil time.Time) ([]EmbedItem, error)
 }
 
+// EffectiveKeyNameStore is the optional capability a Store implements to name
+// the key a group's request actually spends: the group's named key when it has
+// one, else the owner's default key for that provider, else "central". The
+// pending queries filter blocks by that effective name, so a block recorded
+// under any other name would never hide the group's rows. A Store without it
+// falls back to the group's named key, then "central".
+type EffectiveKeyNameStore interface {
+	EffectiveProviderKeyName(ctx context.Context, owner, provider, keyName string) (string, error)
+}
+
 // KeyUnavailableError reports that background work could not use the provider
 // key it needed, so nothing was sent. Provider and Name name the key (Name is
 // the effective key name, a stored name or "central"); no error carries a key

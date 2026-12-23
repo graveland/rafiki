@@ -538,8 +538,33 @@ func ConversationKeySelection(ctx context.Context, pool *pgxpool.Pool, conversat
 	return owner, keys, false, nil
 }
 
+// EffectiveProviderKeyName names the key a group's background request spends:
+// the group's named key when keyName is non-empty, else the owner's default
+// key for provider, else "central". It is the same effective-name rule the
+// pending queries filter provider_key_block by.
+func (s *Store) EffectiveProviderKeyName(ctx context.Context, owner, provider, keyName string) (string, error) {
+	if owner == "" {
+		return "central", nil
+	}
+	uid, ok := parseID(owner)
+	if !ok {
+		return "", recall.ErrNotFound
+	}
+	var name string
+	err := s.pool.QueryRow(ctx, `SELECT coalesce(nullif($3, ''), (SELECT pk.name FROM conversations.provider_key pk
+			WHERE pk.owner_user_id = $1::uuid AND pk.provider = $2 AND pk.is_default), 'central')`,
+		uid, provider, keyName).Scan(&name)
+	if err != nil {
+		return "", err
+	}
+	return name, nil
+}
+
 // BlockProviderKey marks owner's key unusable for background work until until.
-// A later block replaces the reason and expiry.
+// A later live block replaces the reason and extends the expiry, never
+// shortens it: a short transient deferral must not lift a live one-hour key
+// block on the same name. A block whose until is already in the past (or
+// immediately so) still writes its own expiry, which is how a block is cleared.
 func (s *Store) BlockProviderKey(ctx context.Context, owner, provider, name, reason string, until time.Time) error {
 	if owner == "" {
 		return nil
@@ -556,7 +581,8 @@ func (s *Store) BlockProviderKey(ctx context.Context, owner, provider, name, rea
 		VALUES ($1::uuid, $2, $3, $4, $5)
 		ON CONFLICT (owner_user_id, provider, name) DO UPDATE SET
 			reason = EXCLUDED.reason,
-			blocked_until = EXCLUDED.blocked_until`,
+			blocked_until = CASE WHEN EXCLUDED.blocked_until <= now() THEN EXCLUDED.blocked_until
+				ELSE GREATEST(conversations.provider_key_block.blocked_until, EXCLUDED.blocked_until) END`,
 		uid, provider, name, reason, until)
 	return err
 }

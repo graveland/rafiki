@@ -496,13 +496,39 @@ const embedGroupDefer = 5 * time.Minute
 
 // blockEmbedKey records the failed effective key until until: one hour for a
 // key failure, embedGroupDefer for any other group error. Ownerless rows have
-// no block row (they resolve to central).
+// no block row (they resolve to central). The name must be the EFFECTIVE name
+// the pending queries filter blocks by: an error that names no key and a group
+// with no explicit selection both spend the owner's default key (or central
+// when none is set), so the store is asked for that name.
 func (ix *Indexer) blockEmbedKey(ctx context.Context, provider string, g embedGroup, cause error, until time.Time) error {
 	if g.owner == "" {
 		return nil
 	}
-	return ix.store.BlockProviderKey(ctx, g.owner, provider, keyFailureName(cause, g.keyName),
+	return ix.store.BlockProviderKey(ctx, g.owner, provider, ix.embedGroupKeyName(ctx, provider, g, cause),
 		embedFailureReason(cause), until)
+}
+
+// embedGroupKeyName names the key a failed embedding group spent: the name
+// the error carries, else the group's explicit selection, else the store's
+// effective name for the owner and provider (the owner's default, then
+// central).
+func (ix *Indexer) embedGroupKeyName(ctx context.Context, provider string, g embedGroup, cause error) string {
+	var keyErr *KeyUnavailableError
+	if errors.As(cause, &keyErr) && keyErr.Name != "" {
+		return keyErr.Name
+	}
+	if g.keyName != "" {
+		return g.keyName
+	}
+	if es, ok := ix.store.(EffectiveKeyNameStore); ok {
+		if name, err := es.EffectiveProviderKeyName(ctx, g.owner, provider, g.keyName); err == nil && name != "" {
+			return name
+		} else if err != nil {
+			ix.logger.Warn("recall embeddings: resolving the effective key name failed; blocking central",
+				"provider", provider, "error", err)
+		}
+	}
+	return providerkeys.Central
 }
 
 // embedFailureReason is the value-free reason stored on a block row for an
