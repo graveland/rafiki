@@ -34,11 +34,60 @@ func TestMountRegistersMCPUnderWrap(t *testing.T) {
 	c.Eq("applied", rec.Header().Get("X-Mount-Wrap"), "wrap did not run before the handler: sentinel header")
 }
 
+// The per-server MCP surface mounts at /mcp/s/ under the same wrap, and /mcp
+// stays an exact match: a request to /mcp reaches only the agent-control
+// handler.
+func TestMountRegistersPerServerMCPUnderWrap(t *testing.T) {
+	c := assert.NewAborting(t)
+	var controlRan, serverRan bool
+	h := Handler{
+		MCPPath: "/mcp",
+		MCP: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			controlRan = true
+			w.WriteHeader(http.StatusOK)
+		}),
+		MCPServersPath: "/mcp/s/",
+		MCPServers: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			serverRan = true
+			w.WriteHeader(http.StatusOK)
+		}),
+	}
+	mux := http.NewServeMux()
+	h.Mount(mux, func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Mount-Wrap", "applied")
+			next.ServeHTTP(w, r)
+		})
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp/s/a", nil))
+	c.True(serverRan, "per-server handler never ran")
+	c.False(controlRan, "/mcp handler ran for /mcp/s/a")
+	c.Eq("applied", rec.Header().Get("X-Mount-Wrap"), "/mcp/s/ wrap")
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	c.True(controlRan, "exact /mcp must stay on the agent-control handler")
+	c.Eq("applied", rec.Header().Get("X-Mount-Wrap"), "/mcp wrap")
+}
+
 func TestMountSkipsMCPWhenUnset(t *testing.T) {
 	cases := []struct {
-		name string
-		h    Handler
+		name, path string
+		h          Handler
 	}{
+		{
+			name: "server path with nil handler",
+			path: "/mcp/s/a",
+			h:    Handler{MCPServersPath: "/mcp/s/"},
+		},
+		{
+			name: "server handler with empty path",
+			path: "/mcp/s/a",
+			h: Handler{
+				MCPServers: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}),
+			},
+		},
 		{
 			name: "path with nil handler",
 			h:    Handler{MCPPath: "/mcp/"},
@@ -54,8 +103,12 @@ func TestMountSkipsMCPWhenUnset(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
 			tc.h.Mount(mux, nil)
+			path := tc.path
+			if path == "" {
+				path = "/mcp/"
+			}
 			rec := httptest.NewRecorder()
-			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/mcp/", nil))
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
 			assert.NewAborting(t).Eq(http.StatusNotFound, rec.Code, "want 404, got")
 		})
 	}

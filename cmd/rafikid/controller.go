@@ -708,6 +708,9 @@ type Controller struct {
 	// mcpDefs is the MCP definition manager (store and connection tracking).
 	// Nil on a daemon with no database or a hand-built Controller.
 	mcpDefs *mcpDefinitions
+	// mcpGateway holds one upstream MCPClient per (child, server) for the
+	// claude child's /mcp/s/<name> surface.
+	mcpGateway mcpGateway
 	// mcpLastResolved caches each child's last resolved MCP servers for a
 	// definitions-store outage. Guarded by mcpLastMu.
 	mcpLastMu       sync.Mutex
@@ -1688,6 +1691,7 @@ func (c *Controller) forgetMCPToken(childID string) {
 	}
 	c.mcpTokensMu.Unlock()
 	c.forgetMCPServers(childID)
+	c.closeMCPGateway(childID)
 	if closer := c.mcpSessionCloser.Load(); closer != nil {
 		(*closer)(childID)
 	}
@@ -3033,7 +3037,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}
 	}()
 	req.SuppressRecallNudge = c.suppressRecallNudge(owner.UserID)
-	env, vals := c.buildEnv(req, childID, c.socketPath)
+	env, vals := c.buildEnv(req, childID, c.socketPath, owner.UserID)
 	localClaude := req.Kind == protocol.KindClaude && !c.claudeExecutorRouted()
 	if localClaude {
 		// Do not read local facts for a child that cannot use this host.
@@ -4143,6 +4147,9 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		snap.SessionID = modelOverride.session
 		snap.Provider, snap.Model = splitModel(modelOverride.model)
 	}
+	// A relaunch starts the child's MCP view fresh: the first non-empty tool
+	// list and its upstream clients belong to the previous launch.
+	c.closeMCPGateway(childID)
 	kind := snap.Kind
 	if kind == "" {
 		kind = protocol.KindFundi
@@ -4215,7 +4222,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 
 	var resumeWarnings []string
 	var localPinGeneration string
-	env, vals := c.buildEnv(req, childID, c.socketPath)
+	env, vals := c.buildEnv(req, childID, c.socketPath, credentialOwnerUserID(ownerUserID, &snap))
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &resumeWarnings)
 		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "", true)
@@ -4515,7 +4522,8 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 
 	var respawnWarnings []string
 	var localPinGeneration string
-	env, vals := c.buildEnv(req, childID, c.socketPath)
+	c.closeMCPGateway(childID)
+	env, vals := c.buildEnv(req, childID, c.socketPath, credentialOwnerUserID(ownerUserID, &snap))
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		req.MemoryBlock, req.SuppressRecallNudge = c.relaunchMemory(childID, artifact, ownerUserID, vals.MCPConfig != "", &respawnWarnings)
 		localPinGeneration, err = c.stageLocalClaudePins(ctx, &req, childID, ownerUserID, vals.MCPConfig != "", true)
@@ -7462,7 +7470,7 @@ func claudeEnv(configDir string) []string {
 // senderOptions): an "anthropic/" prefixed model needs ANTHROPIC_API_KEY,
 // anything else needs OPENROUTER_API_KEY - there is no separate --provider
 // concept any more.
-func (c *Controller) buildEnv(req protocol.SpawnRequest, childID, socketPath string) (env []string, vals proxyenv.Values) {
+func (c *Controller) buildEnv(req protocol.SpawnRequest, childID, socketPath string, credentialOwner ...string) (env []string, vals proxyenv.Values) {
 	for k, v := range req.Env {
 		env = append(env, k+"="+v)
 	}
@@ -7477,7 +7485,7 @@ func (c *Controller) buildEnv(req protocol.SpawnRequest, childID, socketPath str
 		}
 		env = append(env, envVar+"="+req.APIKey)
 	}
-	proxyEnv, vals := c.proxyChildEnv(req, childID)
+	proxyEnv, vals := c.proxyChildEnv(req, childID, credentialOwner...)
 	env = append(env, proxyEnv...)
 	return env, vals
 }
@@ -7508,7 +7516,7 @@ func (c *Controller) proxyEndpoint() (url, token string) {
 	return url, token
 }
 
-func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string) (env []string, vals proxyenv.Values) {
+func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string, credentialOwner ...string) (env []string, vals proxyenv.Values) {
 	url, token := c.proxyEndpoint()
 	if url == "" || req.Kind == protocol.KindFundi || !proxyRoutesKind(req.Kind) {
 		return proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{ManagedChild: req.Kind == protocol.KindClaude})
@@ -7558,6 +7566,7 @@ func (c *Controller) proxyChildEnv(req protocol.SpawnRequest, childID string) (e
 		env, vals = proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{
 			URL: url, Token: token, Model: req.Model, Headers: headers,
 			MCPToken: c.mintMCPToken(childID), ManagedChild: true,
+			MCPServers: c.claudeMCPServerNames(req, childID, launchOwner(c, childID, credentialOwner)),
 		})
 		// A mint grew the credential map; the sweep that bounds it hangs off
 		// the mints that grew it (see sweepMCPTokensIfDue — forget only runs
@@ -8321,6 +8330,7 @@ func (c *Controller) UserRm(ctx context.Context, username string) error {
 	// mid-dial is closed when it arrives), then tombstone the definitions and
 	// their cached tool lists.
 	c.closeMCPDefinitionSessions(userID)
+	c.closeMCPGatewayOwner(userID)
 	if c.mcpDefs != nil {
 		if err := c.mcpDefs.DeleteOwner(ctx, userID); err != nil {
 			slog.Warn("user removed: delete MCP definitions failed", "username", username, "error", err)

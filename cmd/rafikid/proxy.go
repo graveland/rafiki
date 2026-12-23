@@ -465,6 +465,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	h.LoginPath, h.Login = connectServer.LoginRoutes()
 	mcpFace := newMCPFace(logger, quotaStore, version.String())
 	h.MCPPath, h.MCP = mcpFace.Routes()
+	h.MCPServersPath, h.MCPServers = mcpFace.ServerRoutes()
 	h.Mount(mux, func(next http.Handler) http.Handler {
 		return captureStartupGate(opts.CaptureReady, tokenAuth.Middleware(traceMiddleware(next)))
 	})

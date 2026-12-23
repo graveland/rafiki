@@ -125,3 +125,28 @@ func TestProxyChildEnv_ExplicitURLOverridesTheEmbeddedFace(t *testing.T) {
 	c.Eq("http://shared-capture:8035", envMap["ANTHROPIC_BASE_URL"], "ANTHROPIC_BASE_URL")
 	c.Eq("shared-token", envMap["ANTHROPIC_AUTH_TOKEN"], "token")
 }
+
+// The claude launch config lists one normalized server entry per server the
+// chain allows, pointing only at rafikid's /mcp/s/<name> with the placeholder
+// token: no definition URL, argv or secret value reaches Claude Code.
+func TestProxyChildEnv_ClaudeCarriesNormalizedMCPServers(t *testing.T) {
+	t.Setenv(paths.URL, "")
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{
+		"linear-acme":{"url":"https://mcp.example.invalid/mcp","headers":{"Authorization":"Bearer SECRET-VALUE"}},
+		"not-allowed":{"url":"https://other.example.invalid/mcp"}
+	}}`))
+	ctrl := &Controller{proxyURL: "http://localhost:8035", proxyToken: "tok"}
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Model: "glm-5.2", MCPChain: [][]string{{"linear-*"}}}
+	env, vals := ctrl.proxyChildEnv(req, "c_mcp_names")
+	c := assert.NewAborting(t)
+	c.StrContains(vals.MCPConfig, `"linear_acme"`, "normalized server name in the injected config")
+	c.StrContains(vals.MCPConfig, "http://localhost:8035/mcp/s/linear_acme", "gateway URL for the server")
+	c.NotStrContains(vals.MCPConfig, "not-allowed", "a server outside the chain must not be configured")
+	c.NotStrContains(vals.MCPConfig, "not_allowed", "a server outside the chain must not be configured")
+	c.NotStrContains(vals.MCPConfig, "mcp.example.invalid", "target URL must never reach the child")
+	c.NotStrContains(vals.MCPConfig, "SECRET-VALUE", "header value must never reach the child")
+	c.NotStrContains(vals.MCPConfig, "Bearer SECRET", "secret must never reach the child")
+	joined := strings.Join(append(append([]string{}, env...), vals.MCPConfig), "\n")
+	c.NotStrContains(joined, "mcp.example.invalid", "target URL in the child environment")
+	c.NotStrContains(joined, "SECRET-VALUE", "secret in the child environment")
+}

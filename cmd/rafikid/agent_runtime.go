@@ -294,6 +294,7 @@ func (c *Controller) claudeRunner(req protocol.SpawnRequest, childID, ownerName,
 }
 
 func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.SpawnRequest, childID, ownerName, ownerUserID string, snap *childstore.Snapshot, artifact *recall.MemoryBlock, warnOut ...*[]string) (child.Runner, error) {
+	c.warnClaudeMCPNoGateway(ctx, childID, credentialOwnerUserID(ownerUserID, snap), warnOut...)
 	if !c.claudeExecutorRouted() {
 		if err := c.localForkRefused(c.baseCtx, protocol.KindClaude, childID, req.ParentChildID, ownerUserID, req.Executors); err != nil {
 			return nil, err
@@ -304,7 +305,8 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	if err != nil {
 		return nil, err
 	}
-	params := c.darajaClaudeParams(req, childID)
+	params := c.darajaClaudeParams(req, childID, credentialOwnerUserID(ownerUserID, snap))
+	c.applyClaudeMCPSupport(exec, params, childID, warnOut...)
 	mcp := params.ProxyUrl != ""
 	if snap == nil {
 		req.MemoryBlock, err = c.spawnMemoryBlock(ctx, req, childID, ownerUserID, mcp, mcp, exec.Isolation == "container", c.darajaProjectFacts(req, exec.ID))
@@ -466,6 +468,24 @@ func (c *Controller) bindClaudeWorkspaceTools(req protocol.SpawnRequest, childID
 	c.noteBoundExecutor(childID, be)
 }
 
+// applyClaudeMCPSupport drops the server names when the launch executor
+// predates mcp_child_servers and warns once with the operator-facing text.
+func (c *Controller) applyClaudeMCPSupport(exec executors.Executor, params *darajapb.ClaudeParams, childID string, warnOut ...*[]string) {
+	if len(params.McpServers) == 0 || c.execPoolConn == nil || c.execPoolConn.SupportsMCPChildServers(exec.ID) {
+		return
+	}
+	name := exec.Labels["machine"]
+	if name == "" {
+		name = exec.ID
+	}
+	msg := fmt.Sprintf("executor %s is too old to give claude agents MCP servers; upgrade it", name)
+	slog.Warn(msg, "child", childID, "executor", exec.ID)
+	if len(warnOut) > 0 {
+		c.warnAppend(warnOut[0], msg)
+	}
+	params.McpServers = nil
+}
+
 // darajaClaudeParams builds the ClaudeParams a daraja-hosted claude child
 // launches with, including Phase 2's passthrough-billing fields. The
 // req→wire mapping itself lives in daraja.ClaudeParamsForRequest — reachable
@@ -480,7 +500,7 @@ func (c *Controller) bindClaudeWorkspaceTools(req protocol.SpawnRequest, childID
 // ANTHROPIC_API_KEY), daraja builds a COMPLETE environment on the executor's
 // own machine — see proxyenv.ClaudeEnv's doc comment — which is what makes
 // passthrough actually achievable here.
-func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID string) *darajapb.ClaudeParams {
+func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID string, credentialOwner ...string) *darajapb.ClaudeParams {
 	url, token := c.proxyEndpoint()
 	// The same gate the local-subprocess path derives from vals.MCPConfig !=
 	// "" (proxyChildEnv returns empty Values under exactly this condition):
@@ -510,6 +530,9 @@ func (c *Controller) darajaClaudeParams(req protocol.SpawnRequest, childID strin
 	// per mint, and a spawn that fails after the mint leaks it (forget only
 	// runs from handleChildExit).
 	c.sweepMCPTokensIfDue()
+	// Normalized server names the injected config points at, or none when the
+	// child has no proxy URL (no gateway to reach).
+	p.McpServers = c.claudeMCPServerNames(req, childID, launchOwner(c, childID, credentialOwner))
 
 	mode, err := proxyenv.ParsePassthroughMode(req.PassthroughAuth)
 	if err != nil {

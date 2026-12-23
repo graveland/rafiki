@@ -1631,3 +1631,73 @@ func TestLegacyExtraArgsChainPersistsThroughRealResume(t *testing.T) {
 	ck.NoError(err, "child of the resumed legacy parent")
 	ck.False(secrets.ChainAllows(chain, "any-server"), "a child of a legacy --no-mcp parent must allow nothing: %v", chain)
 }
+
+// A claude child's central file is the global mcp.json or an admin's explicit
+// mcp_config, never <cwd>/.mcp.json (Claude Code reads the project file itself).
+func TestClaudeScopeNeverUsesCwdMCPConfig(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	cwd := t.TempDir()
+	cwdCfg := filepath.Join(cwd, ".mcp.json")
+	ck.NoError(os.WriteFile(cwdCfg, []byte(`{"mcpServers":{"cwd":{"command":"echo"}}}`), 0o600), "write cwd config")
+
+	spawnScope := ctrl.mcpScopeForSpawn(protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: cwd}, "c_spawn", "")
+	ck.Eq(paths.GlobalMCPConfig(), spawnScope.ConfigPath, "spawn claude never reads <cwd>/.mcp.json")
+
+	snap := childstore.Snapshot{ChildID: "c_row", Kind: protocol.KindClaude, Cwd: cwd, MCPChain: [][]string{{"all"}}}
+	rowScope := ctrl.mcpScopeForRow(snap)
+	ck.Eq(paths.GlobalMCPConfig(), rowScope.ConfigPath, "stored claude row never reads <cwd>/.mcp.json")
+
+	explicit := writeMCPConfig(t, `{"mcpServers":{"admin":{"url":"https://mcp.example.invalid/mcp"}}}`)
+	adminScope := ctrl.mcpScopeForSpawn(protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: cwd, MCPConfig: explicit}, "c_admin", "")
+	ck.Eq(explicit, adminScope.ConfigPath, "an explicit mcp_config is used for a claude child by local trust or an admin")
+}
+
+// warnClaudeMCPNoGateway warns once when the user has definitions but the
+// daemon has no proxy URL.
+func TestWarnClaudeMCPNoGateway(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	f.c.proxyURL, f.c.proxyToken = "", ""
+	t.Setenv("RAFIKI_URL", "")
+	f.putDefinition(t, mcpdefs.Definition{Name: "linear-acme", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example.invalid/mcp"})
+	var warnings []string
+	f.c.warnClaudeMCPNoGateway(context.Background(), "c_nowarn", f.owner, &warnings)
+	ck.Eq(1, len(warnings), "one warning for an owner with definitions")
+	ck.StrContains(warnings[0], "no proxy URL", "warning names the missing proxy URL")
+
+	warnings = nil
+	f.c.warnClaudeMCPNoGateway(context.Background(), "c_other_owner", f.other, &warnings)
+	ck.Eq(0, len(warnings), "no warning for an owner with no definitions")
+}
+
+// A claude launch carries a definition's normalized server name, never its
+// URL, argv or secret value.
+func TestClaudeLaunchNamesCarryNoDefinitionDetails(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	const secretValue = "definition-secret-value-123"
+	f.putSecret(t, "linear-secret", "token", secretValue)
+	f.c.proxyURL, f.c.proxyToken = "http://localhost:8035", "boot-tok"
+	t.Setenv("RAFIKI_URL", "")
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{}}`))
+	def := mcpdefs.Definition{
+		Name: "linear-acme", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example.invalid/private/path",
+		Headers: map[string]string{"Authorization": "Bearer {secret:linear-secret.token}"},
+	}
+	f.putDefinition(t, def)
+	req := protocol.SpawnRequest{Kind: protocol.KindClaude, Model: "claude-sonnet-5", MCPChain: [][]string{{"all"}}}
+	env, vals := f.c.proxyChildEnv(req, "c_def_launch", f.owner)
+	ck.StrContains(vals.MCPConfig, `"linear_acme"`, "normalized definition name in the injected config")
+	joined := strings.Join(append(append(append([]string{}, env...), vals.MCPConfig), buildClaudeArgv(req, vals)...), "\n")
+	ck.NotStrContains(joined, "mcp.example.invalid", "definition URL leaked to the child")
+	ck.NotStrContains(joined, "/private/path", "definition path leaked to the child")
+	ck.NotStrContains(joined, secretValue, "definition secret leaked to the child")
+	ck.NotStrContains(joined, "linear-secret", "secret reference leaked to the child")
+
+	params := f.c.darajaClaudeParams(req, "c_def_launch", f.owner)
+	ck.EqDiff([]string{"linear_acme"}, params.McpServers, "daraja names")
+	wire := strings.Join(append(append([]string{}, params.McpServers...), params.ExtraArgs...), "\n")
+	ck.NotStrContains(wire, "mcp.example.invalid", "definition URL leaked to the launch")
+	ck.NotStrContains(wire, secretValue, "definition secret leaked to the launch")
+}

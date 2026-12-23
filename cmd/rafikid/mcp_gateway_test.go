@@ -1,0 +1,622 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
+	"go.graveland.dev/rafiki/pkg/mcpoauth"
+	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/secrets"
+	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/users"
+
+	"github.com/multigres/testkit/assert"
+)
+
+// TestGatewayStdioHelper is the upstream stdio MCP server the close test runs
+// as a child process of itself.
+func TestGatewayStdioHelper(t *testing.T) {
+	if os.Getenv("RAFIKI_MCP_GATEWAY_STDIO_HELPER") != "1" {
+		return
+	}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "gateway-stdio-helper"}, nil)
+	mcp.AddTool(srv, &mcp.Tool{Name: "pid", Description: "process id"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: strconv.Itoa(os.Getpid())}}}, nil, nil
+	})
+	if err := srv.Run(context.Background(), &mcp.StdioTransport{}); err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+type gatewayUpstream struct {
+	srv         *httptest.Server
+	url         string
+	initializes atomic.Int32
+	calls       atomic.Int32
+}
+
+func newGatewayUpstream(t *testing.T) *gatewayUpstream {
+	t.Helper()
+	u := &gatewayUpstream{}
+	srv := mcp.NewServer(&mcp.Implementation{Name: "gateway-upstream", Version: "1"}, &mcp.ServerOptions{
+		InitializedHandler: func(context.Context, *mcp.InitializedRequest) { u.initializes.Add(1) },
+	})
+	add := func(name, desc string, h func(map[string]any) *mcp.CallToolResult) {
+		mcp.AddTool(srv, &mcp.Tool{Name: name, Description: desc}, func(_ context.Context, _ *mcp.CallToolRequest, args any) (*mcp.CallToolResult, any, error) {
+			u.calls.Add(1)
+			m, _ := args.(map[string]any)
+			return h(m), nil, nil
+		})
+	}
+	add("echo", "echo text", func(m map[string]any) *mcp.CallToolResult {
+		text := "no-args"
+		if s, ok := m["message"].(string); ok {
+			text = s
+		}
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "echo: " + text}}}
+	})
+	add("structured_only", "structured content only", func(map[string]any) *mcp.CallToolResult {
+		return &mcp.CallToolResult{StructuredContent: map[string]any{"answer": 42}}
+	})
+	add("structured_with_text", "text and structured content", func(map[string]any) *mcp.CallToolResult {
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: "text wins"}},
+			StructuredContent: map[string]any{"answer": 42},
+		}
+	})
+	add("error_tool", "returns isError", func(map[string]any) *mcp.CallToolResult {
+		return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: "upstream said no"}}}
+	})
+	add("a.b", "invalid Claude Code tool name", func(map[string]any) *mcp.CallToolResult {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "dot"}}}
+	})
+	add(strings.Repeat("L", 123), "final name too long", func(map[string]any) *mcp.CallToolResult {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "long"}}}
+	})
+	u.srv = httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	u.url = u.srv.URL + "/mcp"
+	t.Cleanup(u.srv.Close)
+	return u
+}
+
+type gatewayFixture struct {
+	t       *testing.T
+	face    *mcpFace
+	ctrl    *Controller
+	mux     *http.ServeMux
+	ts      *httptest.Server
+	tokens  map[string]string
+	up      *gatewayUpstream
+	config  string
+	created []string
+}
+
+func newGatewayFixture(t *testing.T) *gatewayFixture {
+	t.Helper()
+	up := newGatewayUpstream(t)
+	config := writeMCPConfig(t, fmt.Sprintf(`{"mcpServers":{
+		"a":{"url":%q},
+		"b":{"url":%q}
+	}}`, up.url, up.url))
+	t.Setenv("RAFIKI_MCP_CONFIG", config)
+
+	f := &gatewayFixture{t: t, up: up, config: config, tokens: map[string]string{}}
+	f.face, _ = mcpFaceFixture(t)
+	f.ctrl = f.face.controller()
+
+	// Children with different stored chains over the same central file.
+	f.addChild("c_a", "u_owner", [][]string{{"a"}})
+	f.addChild("c_b", "u_owner", [][]string{{"b"}})
+	f.addChild("c_all", "u_owner", [][]string{{secrets.LiteralPattern}})
+	f.addChild("c_ancestor", "u_owner", [][]string{{secrets.LiteralPattern}, {"a"}})
+	f.addFundi("c_fundi", "u_owner", [][]string{{secrets.LiteralPattern}})
+
+	stub := &mcpStubUsers{tokens: map[string]users.Identity{
+		"tok-user": {UserID: "u_owner", Username: "owner"},
+	}}
+	auth := server.NewUserTokenAuth(stub, "boot-secret", time.Second)
+	auth.SetChildTokenLookup(f.ctrl.ChildForMCPToken)
+	f.mux = http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = f.face.Routes()
+	h.MCPServersPath, h.MCPServers = f.face.ServerRoutes()
+	h.Mount(f.mux, auth.Middleware)
+	f.ts = httptest.NewServer(f.mux)
+	t.Cleanup(f.ts.Close)
+	t.Cleanup(func() { f.ctrl.closeMCPGatewayOwner("u_owner") })
+	return f
+}
+
+func (f *gatewayFixture) addChild(id, owner string, chain [][]string) {
+	f.insertChild(id, owner, protocol.KindClaude, chain)
+}
+
+func (f *gatewayFixture) addFundi(id, owner string, chain [][]string) {
+	f.insertChild(id, owner, protocol.KindFundi, chain)
+}
+
+func (f *gatewayFixture) insertChild(id, owner, kind string, chain [][]string) {
+	f.ctrl.st.Insert(&childstore.Session{
+		ChildID: id, OwnerUserID: owner, Kind: kind, Status: protocol.StatusIdle,
+		StartedAt: time.Now(), MCPChain: chain,
+	})
+	f.registerToken(id)
+}
+
+func (f *gatewayFixture) registerToken(childID string) {
+	tok := f.ctrl.mintMCPToken(childID)
+	f.tokens[childID] = tok
+}
+
+// gatewayConnect opens an MCP client session to path with token.
+func (f *gatewayFixture) connect(path, token string) *mcp.ClientSession {
+	f.t.Helper()
+	c := assert.NewAborting(f.t)
+	tr := &mcp.StreamableClientTransport{
+		Endpoint:             f.ts.URL + path,
+		HTTPClient:           &http.Client{Transport: gatewayBearerRT{token: token}},
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "gateway-test", Version: "0"}, nil)
+	cs, err := client.Connect(context.Background(), tr, nil)
+	c.NoError(err, "connect %s", path)
+	f.t.Cleanup(func() { _ = cs.Close() })
+	return cs
+}
+
+type gatewayBearerRT struct {
+	token  string
+	record *atomic.Value
+}
+
+func (r gatewayBearerRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	clone := req.Clone(req.Context())
+	clone.Header.Set("Authorization", "Bearer "+r.token)
+	if r.record != nil {
+		r.record.Store(clone.Header.Get("Authorization"))
+	}
+	return http.DefaultTransport.RoundTrip(clone)
+}
+
+// rawPost sends one authenticated streamable-HTTP POST and returns status and
+// body bytes.
+func (f *gatewayFixture) rawPost(path, token, sid, body string) (int, []byte) {
+	f.t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if sid != "" {
+		req.Header.Set("Mcp-Session-Id", sid)
+	}
+	rec := httptest.NewRecorder()
+	f.mux.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func gatewayToolNames(t *testing.T, cs *mcp.ClientSession) []string {
+	t.Helper()
+	res, err := cs.ListTools(context.Background(), nil)
+	assert.NewAborting(t).NoError(err, "ListTools")
+	out := make([]string, 0, len(res.Tools))
+	for _, tl := range res.Tools {
+		out = append(out, tl.Name)
+	}
+	return out
+}
+
+func gatewayText(res *mcp.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(*mcp.TextContent); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+	return b.String()
+}
+
+// Every refusal on /mcp/s/ answers ONE identical 404 body, before the session
+// lookup, so it never reveals which server names exist.
+func TestGatewayRefusalsAreOneIdentical404(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+
+	cases := []struct {
+		name  string
+		path  string
+		token string
+	}{
+		{"child A on a server only B has", "/mcp/s/b", f.tokens["c_a"]},
+		{"name outside the ancestor's set", "/mcp/s/b", f.tokens["c_ancestor"]},
+		{"a name that does not exist", "/mcp/s/does-not-exist", f.tokens["c_a"]},
+		{"user token", "/mcp/s/a", "tok-user"},
+		{"per-boot token", "/mcp/s/a", "boot-secret"},
+		{"a fundi child", "/mcp/s/a", f.tokens["c_fundi"]},
+	}
+	var want []byte
+	for _, tc := range cases {
+		code, body := f.rawPost(tc.path, tc.token, "", mcpInitializeBody)
+		ck.Eq(http.StatusNotFound, code, "%s: status", tc.name)
+		if want == nil {
+			want = body
+		}
+		ck.EqDiff(want, body, "%s: body must be byte-identical", tc.name)
+	}
+	ck.StrContains(string(want), "mcp server not found", "the one refusal body")
+}
+
+// A session opened on /mcp/s/a cannot be used on /mcp/s/b or on /mcp.
+func TestGatewaySessionIsBoundToItsServer(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	tok := f.tokens["c_all"]
+
+	// Initialize over raw HTTP to capture the session id the gateway bound.
+	code, hdr := func() (int, http.Header) {
+		req := httptest.NewRequest(http.MethodPost, "/mcp/s/a", strings.NewReader(mcpInitializeBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		f.mux.ServeHTTP(rec, req)
+		return rec.Code, rec.Header()
+	}()
+	ck.Eq(http.StatusOK, code, "initialize on /mcp/s/a")
+	sid := hdr.Get(mcpSessionHeader)
+	ck.NotEq("", sid, "session id")
+
+	code, body := f.rawPost("/mcp/s/b", tok, sid, mcpListToolsBody)
+	ck.Eq(http.StatusForbidden, code, "session on another server: %s", body)
+	code, body = f.rawPost(mcpFacePath, tok, sid, mcpListToolsBody)
+	ck.Eq(http.StatusForbidden, code, "session on /mcp: %s", body)
+	code, _ = f.rawPost("/mcp/s/a", tok, sid, mcpListToolsBody)
+	ck.Eq(http.StatusOK, code, "session on its own server")
+}
+
+func TestGatewayListsFilteredToolsAndFirstListSticks(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	cs := f.connect("/mcp/s/a", f.tokens["c_a"])
+	names := gatewayToolNames(t, cs)
+	ck.Contains(names, "echo", "listed")
+	ck.Contains(names, "structured_only", "listed")
+	ck.Contains(names, "error_tool", "listed")
+	ck.NotContains(names, "a.b", "tool name with a dot breaks ^[a-zA-Z0-9_-]+$")
+	ck.NotContains(names, strings.Repeat("L", 123), "final mcp__a__<tool> name exceeds 128 chars")
+
+	// The first non-empty list is repeated to a reconnecting client without
+	// another upstream listing.
+	upCalls := f.up.calls.Load()
+	cs2 := f.connect("/mcp/s/a", f.tokens["c_a"])
+	ck.EqDiff(names, gatewayToolNames(t, cs2), "second session sees the same tools")
+	ck.Eq(upCalls, f.up.calls.Load(), "first non-empty list is kept in memory")
+}
+
+func TestGatewayToolCallAndResults(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	cs := f.connect("/mcp/s/a", f.tokens["c_a"])
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "echo", Arguments: map[string]any{"message": "hello"},
+	})
+	ck.NoError(err, "echo call")
+	ck.False(res.IsError, "echo isError")
+	ck.Eq("echo: hello", gatewayText(res), "echo text")
+
+	res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "structured_only"})
+	ck.NoError(err, "structured_only call")
+	ck.StrContains(gatewayText(res), `"answer":42`, "structured content rendered as text")
+
+	res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "structured_with_text"})
+	ck.NoError(err, "structured_with_text call")
+	ck.Eq("text wins", gatewayText(res), "structured content dropped when text is present")
+
+	res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "error_tool"})
+	ck.NoError(err, "upstream isError must not be a transport error")
+	ck.True(res.IsError, "upstream isError preserved")
+	ck.Eq("upstream said no", gatewayText(res), "upstream error text")
+}
+
+func TestGatewayUpstreamFailureIsAnIsErrorResult(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	cs := f.connect("/mcp/s/a", f.tokens["c_a"])
+	gatewayToolNames(t, cs)
+
+	// Close the child's upstream client, then the upstream it was talking to,
+	// so the next call cannot connect.
+	f.ctrl.closeMCPGateway("c_a")
+	f.up.srv.Close()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo"})
+	ck.NoError(err, "an upstream failure is an isError result, never a transport error")
+	ck.True(res.IsError, "upstream failure must set isError")
+	ck.NotEq("", gatewayText(res), "upstream failure carries text")
+}
+
+func TestGatewayResultRewriteRules(t *testing.T) {
+	ck := assert.NewAborting(t)
+	scrub := func(s string) string { return strings.ReplaceAll(s, "SECRET", "[secret]") }
+
+	long := strings.Repeat("x", gatewayTextLimit+10)
+	out := gatewayCallResult(&mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.TextContent{Text: "SECRET " + long},
+	}}, scrub)
+	ck.Len(out.Content, 1, "one block")
+	txt := out.Content[0].(*mcp.TextContent).Text
+	ck.True(strings.HasPrefix(txt, "[secret] "), "text scrubbed: %.20q", txt)
+	ck.True(strings.HasSuffix(txt, gatewayTruncatedMarker), "truncation marker appended")
+	ck.Eq(gatewayTextLimit+len(gatewayTruncatedMarker), len([]rune(txt)), "capped at 100000 characters")
+
+	// Images pass through up to 5 MiB total; the next image is omitted.
+	img := make([]byte, 3<<20)
+	out = gatewayCallResult(&mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.ImageContent{Data: img, MIMEType: "image/png"},
+		&mcp.ImageContent{Data: img, MIMEType: "image/png"},
+		&mcp.ImageContent{Data: img, MIMEType: "image/png"},
+	}}, scrub)
+	imgs := 0
+	for _, c := range out.Content {
+		if _, ok := c.(*mcp.ImageContent); ok {
+			imgs++
+		}
+	}
+	ck.Eq(1, imgs, "only images within the 5 MiB total pass through")
+
+	// Any other content type becomes scrubbed JSON text.
+	out = gatewayCallResult(&mcp.CallToolResult{Content: []mcp.Content{
+		&mcp.ResourceLink{URI: "https://x/SECRET", Name: "SECRET-resource"},
+	}}, scrub)
+	ck.Len(out.Content, 1, "one block")
+	txt = out.Content[0].(*mcp.TextContent).Text
+	ck.StrContains(txt, "https://x/", "the original content is rendered as JSON text")
+	ck.NotStrContains(txt, "SECRET", "the JSON text is scrubbed")
+}
+
+// A halted child's call never reaches the upstream.
+func TestGatewayHaltedChildNeverReachesUpstream(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	cs := f.connect("/mcp/s/a", f.tokens["c_a"])
+	gatewayToolNames(t, cs)
+	before := f.up.calls.Load()
+	f.ctrl.breaches.mark("c_a")
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo"})
+	ck.NoError(err, "call")
+	ck.True(res.IsError, "halted call is an isError result")
+	ck.StrContains(gatewayText(res), "budget exhausted on c_a", "refusal names the breached root")
+	ck.Eq(before, f.up.calls.Load(), "a halted child's call reached the upstream")
+}
+
+// 20 parallel calls from 20 sessions share one upstream session.
+func TestGatewayTwentyParallelCallsShareOneUpstreamSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	tok := f.tokens["c_a"]
+
+	const n = 20
+	sessions := make([]*mcp.ClientSession, 0, n)
+	for i := 0; i < n; i++ {
+		sessions = append(sessions, f.connect("/mcp/s/a", tok))
+	}
+	// Warm the tool list once so the parallel calls do not race the first
+	// listing; the sharing claim is about the upstream session.
+	gatewayToolNames(t, sessions[0])
+
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(cs *mcp.ClientSession) {
+			defer wg.Done()
+			res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+				Name: "echo", Arguments: map[string]any{"message": "parallel"},
+			})
+			if err == nil && (res.IsError || gatewayText(res) != "echo: parallel") {
+				err = fmt.Errorf("unexpected result: %+v", res)
+			}
+			if err != nil {
+				errs <- err
+			}
+		}(sessions[i])
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("parallel call failed: %v", err)
+	}
+	ck.Eq(int32(n), f.up.calls.Load(), "every call reached the upstream")
+	ck.Eq(int32(1), f.up.initializes.Load(), "20 parallel calls share one upstream session")
+}
+
+// Closing the child ends the upstream stdio process.
+func TestGatewayClosingChildEndsUpstreamProcess(t *testing.T) {
+	ck := assert.NewAborting(t)
+	exe, err := os.Executable()
+	ck.NoError(err, "os.Executable")
+	config := writeMCPConfig(t, fmt.Sprintf(`{"mcpServers":{"stdio":{
+		"command":%q,
+		"args":["-test.run=^TestGatewayStdioHelper$"],
+		"env":{"RAFIKI_MCP_GATEWAY_STDIO_HELPER":"1"}
+	}}}`, exe))
+	t.Setenv("RAFIKI_MCP_CONFIG", config)
+
+	face, _ := mcpFaceFixture(t)
+	ctrl := face.controller()
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_stdio", OwnerUserID: "u_owner", Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := ctrl.mintMCPToken("c_stdio")
+
+	auth := server.NewUserTokenAuth(&mcpStubUsers{}, "boot-secret", time.Second)
+	auth.SetChildTokenLookup(ctrl.ChildForMCPToken)
+	mux := http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = face.Routes()
+	h.MCPServersPath, h.MCPServers = face.ServerRoutes()
+	h.Mount(mux, auth.Middleware)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+
+	tr := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp/s/stdio",
+		HTTPClient:           &http.Client{Transport: gatewayBearerRT{token: tok}},
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "gateway-stdio-test"}, nil)
+	cs, err := client.Connect(context.Background(), tr, nil)
+	ck.NoError(err, "connect to stdio server")
+	t.Cleanup(func() { _ = cs.Close() })
+	gatewayToolNames(t, cs)
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "pid"})
+	ck.NoError(err, "pid call")
+	pid, err := strconv.Atoi(strings.TrimSpace(gatewayText(res)))
+	ck.NoError(err, "pid %q", gatewayText(res))
+	ck.True(pid > 0, "pid")
+
+	ctrl.forgetMCPToken("c_stdio")
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("upstream process %d still alive after the child closed", pid)
+}
+
+// gatewayToolNameAllowed and gatewayAcceptableSchema pin the two skip rules.
+func TestGatewayToolFilters(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ck.True(gatewayToolNameAllowed("a", "create_issue"), "valid name")
+	ck.False(gatewayToolNameAllowed("a", "a.b"), "dot is outside ^[a-zA-Z0-9_-]+$")
+	ck.False(gatewayToolNameAllowed("a", strings.Repeat("x", 122)), "mcp__a__ + 122 > 128")
+	ck.False(gatewayToolNameAllowed("a", ""), "empty tool name")
+	_, ok := gatewayAcceptableSchema(json.RawMessage(`{"type":"object"}`))
+	ck.True(ok, "object schema accepted")
+	_, ok = gatewayAcceptableSchema(json.RawMessage(`{"type":"string"}`))
+	ck.False(ok, "non-object schema skipped")
+	_, ok = gatewayAcceptableSchema(json.RawMessage(`not json`))
+	ck.False(ok, "undecodable schema skipped")
+}
+
+// gatewayOAuthStore is a fake MCP OAuth store with one stored binding and a
+// usable access token, so a claude child's gateway dial spends the grant.
+type gatewayOAuthStore struct {
+	*fakeMcpStore
+	binding  mcpoauth.Binding
+	grant    mcpoauth.Grant
+	acquired atomic.Int32
+}
+
+func (s *gatewayOAuthStore) LookupBinding(context.Context, string, string) (mcpoauth.Binding, error) {
+	return s.binding, nil
+}
+
+func (s *gatewayOAuthStore) Acquire(context.Context, string, string, int64, mcpoauth.RefreshFunc) (mcpoauth.Grant, error) {
+	s.acquired.Add(1)
+	return s.grant, nil
+}
+
+// An OAuth grant is spent for a claude child: the definition has no
+// Authorization header, and the upstream receives the stored grant's bearer.
+func TestGatewayClaudeChildSpendsOAuthGrant(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var gotAuth atomic.Value
+	upSrv := mcp.NewServer(&mcp.Implementation{Name: "oauth-up"}, nil)
+	mcp.AddTool(upSrv, &mcp.Tool{Name: "ping", Description: "ping"}, func(context.Context, *mcp.CallToolRequest, any) (*mcp.CallToolResult, any, error) {
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "pong"}}}, nil, nil
+	})
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return upSrv }, nil)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		mcpHandler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(up.Close)
+
+	policy, err := mcpoauth.Config{
+		AllowHosts:     []string{"127.0.0.1"},
+		AllowCIDRs:     []string{"127.0.0.1/32"},
+		AllowHTTPHosts: []string{"127.0.0.1"},
+	}.Policy()
+	ck.NoError(err, "policy")
+	url := up.URL + "/mcp"
+	resource, err := mcpoauth.Canonicalize(url)
+	ck.NoError(err, "canonicalize")
+	store := &gatewayOAuthStore{
+		fakeMcpStore: &fakeMcpStore{},
+		binding: mcpoauth.Binding{
+			OwnerUserID: "u", Resource: resource, Issuer: "https://auth.example.invalid", GrantGeneration: 1,
+		},
+		grant: mcpoauth.Grant{
+			Resource: resource, Issuer: "https://auth.example.invalid", Generation: 1,
+			Token: mcpoauth.Token{AccessToken: "grant-token", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
+		},
+	}
+	engine, err := mcpoauth.NewEngine(context.Background(), mcpoauth.EngineOptions{Store: store, Policy: policy, Logger: discardLogger()})
+	ck.NoError(err, "engine")
+	t.Cleanup(func() { _ = engine.Close() })
+
+	f := newMCPFixture(t)
+	f.c.mcpOAuth = &mcpOAuth{engine: engine, store: store, policy: policy, log: discardLogger()}
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{}}`))
+	f.putDefinition(t, mcpdefs.Definition{Name: "linear-acme", Method: mcpdefs.MethodHTTP, URL: url})
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_oauth", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := f.c.mintMCPToken("c_oauth")
+
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	auth := server.NewUserTokenAuth(&mcpStubUsers{}, "boot-secret", time.Second)
+	auth.SetChildTokenLookup(f.c.ChildForMCPToken)
+	mux := http.NewServeMux()
+	h := &server.Handler{}
+	h.MCPPath, h.MCP = face.Routes()
+	h.MCPServersPath, h.MCPServers = face.ServerRoutes()
+	h.Mount(mux, auth.Middleware)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { f.c.closeMCPGatewayOwner(f.owner) })
+
+	tr := &mcp.StreamableClientTransport{
+		Endpoint:             ts.URL + "/mcp/s/linear_acme",
+		HTTPClient:           &http.Client{Transport: gatewayBearerRT{token: tok}},
+		DisableStandaloneSSE: true,
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "gateway-oauth-test"}, nil)
+	cs, err := client.Connect(context.Background(), tr, nil)
+	ck.NoError(err, "connect")
+	t.Cleanup(func() { _ = cs.Close() })
+	names := gatewayToolNames(t, cs)
+	ck.Contains(names, "ping", "definition tool listed")
+	ck.True(store.acquired.Load() > 0, "the OAuth grant was acquired")
+	if v, ok := gotAuth.Load().(string); ok {
+		ck.Eq("Bearer grant-token", v, "upstream Authorization from the stored grant")
+	}
+}

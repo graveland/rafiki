@@ -82,3 +82,38 @@ func TestMCPInjectedConfigReachesTheAgentControlSurface(t *testing.T) {
 	}
 	mcpAssertExactToolNames(t, "injected user token", mcpToolNames, got)
 }
+
+// The injected config lists one /mcp/s/<name> entry per normalized server name,
+// all authenticated with the same RAFIKI_MCP_TOKEN placeholder. Invalid names
+// and the reserved "rafiki" key are skipped.
+func TestMCPInjectedConfigListsPerServerEntries(t *testing.T) {
+	c := assert.NewAborting(t)
+	env, vals := proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{
+		URL:        "http://127.0.0.1:8035",
+		Token:      "boot-token",
+		MCPToken:   "child-token",
+		MCPServers: []string{"linear_acme", "rafiki", "bad/name"},
+	})
+	var doc struct {
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+		} `json:"mcpServers"`
+	}
+	c.Require().NoError(json.Unmarshal([]byte(vals.MCPConfig), &doc), "injected config JSON")
+	c.Eq(2, len(doc.MCPServers), "rafiki plus the one valid server")
+	entry, ok := doc.MCPServers["linear_acme"]
+	c.Require().True(ok, "normalized server entry")
+	c.Eq("http", entry.Type, "type")
+	c.Eq("http://127.0.0.1:8035/mcp/s/linear_acme", entry.URL, "gateway URL")
+	c.Eq("Bearer ${RAFIKI_MCP_TOKEN}", entry.Headers["Authorization"], "placeholder header")
+	c.NotStrContains(vals.MCPConfig, "child-token", "the child secret must never be inline in argv")
+	found := false
+	for _, e := range env {
+		if e == "RAFIKI_MCP_TOKEN=child-token" {
+			found = true
+		}
+	}
+	c.True(found, "RAFIKI_MCP_TOKEN carries the per-child secret")
+}

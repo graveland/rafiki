@@ -71,7 +71,12 @@ type mcpScope struct {
 func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 	ctx, cancel := context.WithTimeout(c.controlContext(), mcpLookupTimeout)
 	defer cancel()
-	path, ignored := c.centralMCPConfigPath(ctx, snap.Cwd, snapshotMCPConfigPath(snap), snap.OwnerUserID)
+	var path, ignored string
+	if snap.Kind == protocol.KindClaude {
+		path, ignored = c.centralMCPConfigPathForClaude(ctx, snapshotMCPConfigPath(snap), snap.OwnerUserID)
+	} else {
+		path, ignored = c.centralMCPConfigPath(ctx, snap.Cwd, snapshotMCPConfigPath(snap), snap.OwnerUserID)
+	}
 	id := secrets.ChildIdentity{
 		ChildID: snap.ChildID,
 		Owner:   snap.OwnerUserID,
@@ -136,7 +141,12 @@ func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, creden
 	if req.Kind != protocol.KindClaude {
 		explicit = scan.configPath
 	}
-	path, ignored := c.centralMCPConfigPath(ctx, req.Cwd, explicit, credentialOwner)
+	var path, ignored string
+	if req.Kind == protocol.KindClaude {
+		path, ignored = c.centralMCPConfigPathForClaude(ctx, explicit, credentialOwner)
+	} else {
+		path, ignored = c.centralMCPConfigPath(ctx, req.Cwd, explicit, credentialOwner)
+	}
 	id := secrets.ChildIdentity{
 		ChildID: childID,
 		RootID:  childID,
@@ -158,6 +168,88 @@ func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, creden
 		ConfigPath:    path,
 		ignoredConfig: ignored,
 	}
+}
+
+// mcpScopeWithModelDefault applies a model declaration's mcp_servers default
+// as one more narrowing set, read at each launch. It never refuses.
+func (c *Controller) mcpScopeWithModelDefault(scope mcpScope, model string) mcpScope {
+	defaults, _ := resolveModelDefaults(providersOrDefault(c.providers), model)
+	scope.Chain = mcpChainWithModelDefault(scope.Chain, defaults.MCPServers)
+	return scope
+}
+
+// launchOwner is the credential owner a launch resolves MCP servers for: the
+// caller's value when it supplied one, otherwise the stored child row's.
+func launchOwner(c *Controller, childID string, provided []string) string {
+	if len(provided) > 0 {
+		return provided[0]
+	}
+	if c != nil && c.st != nil {
+		if snap, ok := c.st.Get(childID); ok {
+			return snap.OwnerUserID
+		}
+	}
+	return ""
+}
+
+// warnClaudeMCPNoGateway warns once per spawn when a claude child cannot
+// reach the MCP gateway because this daemon has no proxy URL, while the owner
+// has definitions that would otherwise be served.
+func (c *Controller) warnClaudeMCPNoGateway(ctx context.Context, childID, credentialOwner string, warnOut ...*[]string) {
+	if c == nil || credentialOwner == "" {
+		return
+	}
+	if url, _ := c.proxyEndpoint(); url != "" {
+		return
+	}
+	store := c.mcpDefsStore()
+	if store == nil {
+		return
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, mcpLookupTimeout)
+	defer cancel()
+	defs, err := store.List(lookupCtx, credentialOwner)
+	if err != nil || len(defs) == 0 {
+		return
+	}
+	msg := "claude agents cannot use your MCP definitions because this daemon has no proxy URL configured"
+	if len(warnOut) > 0 {
+		c.warnAppend(warnOut[0], msg)
+		return
+	}
+	slog.Warn(msg, "child", childID)
+}
+
+// claudeMCPServerNames returns the normalized names of the servers the child's
+// chain allows, reachable or not, for a claude launch.
+func (c *Controller) claudeMCPServerNames(req protocol.SpawnRequest, childID, credentialOwner string) []string {
+	if c == nil || req.NoMCP {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(c.controlContext(), mcpLookupTimeout)
+	defer cancel()
+	var scope mcpScope
+	model := req.Model
+	if c.st != nil {
+		if snap, ok := c.st.Get(childID); ok {
+			scope = c.mcpScopeForRow(snap)
+			model = snap.Model
+		} else {
+			scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
+		}
+	} else {
+		scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
+	}
+	scope = c.mcpScopeWithModelDefault(scope, model)
+	servers, _ := c.mcpServersFor(ctx, scope, nil)
+	names := make([]string, 0, len(servers))
+	for _, s := range servers {
+		name := tools.NormalizeMCPName(s.Name)
+		if name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // mcpServersFor resolves a child's MCP servers: central entries first, then
@@ -686,6 +778,23 @@ func (c *Controller) liveAdminUser(ctx context.Context, userID string) bool {
 		}
 	}
 	return false
+}
+
+// centralMCPConfigPathForClaude resolves the central file for a claude child:
+// the global mcp.json, or an admin's explicit mcp_config, never
+// <cwd>/.mcp.json (Claude Code reads a project's own file itself, and serving
+// it here would give every server twice).
+func (c *Controller) centralMCPConfigPathForClaude(ctx context.Context, explicit, ownerUserID string) (path, ignored string) {
+	if ownerUserID == "" || c.liveAdminUser(ctx, ownerUserID) {
+		if explicit != "" {
+			return explicit, ""
+		}
+		return paths.GlobalMCPConfig(), ""
+	}
+	if explicit != "" {
+		ignored = explicit
+	}
+	return paths.GlobalMCPConfig(), ignored
 }
 
 // centralMCPConfigPath resolves the one central mcp.json a scope reads. A

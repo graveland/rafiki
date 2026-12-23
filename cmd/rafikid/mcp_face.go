@@ -30,6 +30,10 @@ import (
 // a redirect net/http would resolve. ServeMux pattern "/mcp" is an exact match.
 const mcpFacePath = "/mcp"
 
+// mcpServerFacePath is the per-server mount a claude child reaches: one entry
+// per server in its injected MCP config, at /mcp/s/<name>.
+const mcpServerFacePath = "/mcp/s/"
+
 // mcpFace serves the MCP agent-control surface.
 //
 // The Controller is set after construction because the proxy face is built
@@ -85,9 +89,11 @@ type mcpFace struct {
 // enough once children hold credentials: two children of one owner share a
 // UserID, so a UserID-keyed map lets child B present child A's session id and
 // execute against A's bound spawner. An empty ChildID is the interactive user.
+// Server is the /mcp/s/<name> server a session was opened on; empty on /mcp.
 type principal struct {
 	UserID  string
 	ChildID string
+	Server  string
 }
 
 // mcpSessionHeader names the session a streamable-HTTP request belongs to.
@@ -149,27 +155,53 @@ func (f *mcpFace) SetController(c *Controller) {
 // the wrap, any authenticated caller presenting another caller's
 // Mcp-Session-Id would execute that caller's bound tool set.
 func (f *mcpFace) Routes() (string, http.Handler) {
+	return f.route(mcpFacePath, false)
+}
+
+// ServerRoutes returns the /mcp/s/ mount handler for the per-server surface a
+// claude child connects to. It shares the session table, idle sweep and
+// close-on-exit tracking with Routes.
+func (f *mcpFace) ServerRoutes() (string, http.Handler) {
+	return f.route(mcpServerFacePath, true)
+}
+
+func (f *mcpFace) route(path string, gateway bool) (string, http.Handler) {
 	sdk := mcp.NewStreamableHTTPHandler(f.getServer, nil)
-	return mcpFacePath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return path, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		arrived := time.Now()
-		// A nil server is an answer, not an empty tool list: MCP clients can
-		// read a status, and the two nil reasons deserve different ones.
-		// ctrl == nil is genuinely transient — the proxy face is built before
-		// the controller is wired (see SetController) and a client can retry
-		// and recover, contrary to what the old toolless-fallback comment
-		// claimed. Every other nil is a credential that authenticated but is
-		// not entitled to agent control.
-		if f.controller() == nil {
-			w.Header().Set("Retry-After", "1")
-			http.Error(w, "mcp agent-control surface is starting; retry shortly", http.StatusServiceUnavailable)
-			return
-		}
+		ctrl := f.controller()
 		id := server.IdentityFromContext(r.Context())
-		if !mcpEntitled(id) {
-			http.Error(w, "credential is not entitled to rafiki agent control", http.StatusForbidden)
-			return
+		serverName := ""
+		if gateway {
+			// One identical 404 for every refusal (non-claude-child
+			// credential, a name outside this child's servers, a name that
+			// does not exist), decided before the session lookup so the answer
+			// reveals nothing about which names exist.
+			name, ok := mcpServerNameFromPath(r.URL.Path)
+			if ctrl == nil || !ok || !gatewayAllowed(r.Context(), ctrl, id, name) {
+				http.Error(w, mcpServerNotFoundText, http.StatusNotFound)
+				return
+			}
+			serverName = name
+		} else {
+			// A nil server is an answer, not an empty tool list: MCP clients can
+			// read a status, and the two nil reasons deserve different ones.
+			// ctrl == nil is genuinely transient — the proxy face is built before
+			// the controller is wired (see SetController) and a client can retry
+			// and recover, contrary to what the old toolless-fallback comment
+			// claimed. Every other nil is a credential that authenticated but is
+			// not entitled to agent control.
+			if ctrl == nil {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "mcp agent-control surface is starting; retry shortly", http.StatusServiceUnavailable)
+				return
+			}
+			if !mcpEntitled(id) {
+				http.Error(w, "credential is not entitled to rafiki agent control", http.StatusForbidden)
+				return
+			}
 		}
-		p := principal{UserID: id.UserID, ChildID: id.ChildID}
+		p := principal{UserID: id.UserID, ChildID: id.ChildID, Server: serverName}
 		sid := r.Header.Get(mcpSessionHeader)
 		if sid != "" && !f.sessionKnown(sid) {
 			// 404 is what the MCP spec requires for a session the server no
@@ -432,6 +464,9 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	ctrl := f.controller()
 	if ctrl == nil {
 		return nil // caller returns 503; see Routes
+	}
+	if name, ok := mcpServerNameFromPath(r.URL.Path); ok {
+		return f.getGatewayServer(r, ctrl, name)
 	}
 	if !mcpEntitled(id) {
 		return nil

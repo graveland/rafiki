@@ -23,6 +23,11 @@ type Handler struct {
 	MCPPath string
 	MCP     http.Handler
 
+	// MCPServersPath and MCPServers mount the per-server MCP surface a claude
+	// child reaches at /mcp/s/<name>, behind the same wrap as every other face.
+	MCPServersPath string
+	MCPServers     http.Handler
+
 	// LoginPath and Login mount the OIDC login engine, registered WITHOUT
 	// wrap by Mount — see the comment there.
 	LoginPath string
@@ -62,5 +67,8 @@ func (h *Handler) Mount(mux *http.ServeMux, wrap func(http.Handler) http.Handler
 	}
 	if h.MCP != nil && h.MCPPath != "" {
 		mux.Handle(h.MCPPath, wrap(h.MCP))
+	}
+	if h.MCPServers != nil && h.MCPServersPath != "" {
+		mux.Handle(h.MCPServersPath, wrap(h.MCPServers))
 	}
 }

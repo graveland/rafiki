@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/inbox"
@@ -778,4 +779,37 @@ func TestAgentRunnerCurrentMaxCostReadsLiveStoreValue(t *testing.T) {
 	cost := 500.00
 	ck.Require().NoError(c.st.SetBudget("c_live_budget", &cost, nil))
 	ck.Eq(500.00, ro.CurrentMaxCost(), "CurrentMaxCost() after a store update")
+}
+
+// darajaClaudeParams passes the normalized server names the chain allows.
+func TestDarajaClaudeParams_CarriesNormalizedMCPServers(t *testing.T) {
+	t.Setenv("RAFIKI_URL", "")
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{
+		"linear-acme":{"url":"https://mcp.example.invalid/mcp"},
+		"other":{"url":"https://other.example.invalid/mcp"}
+	}}`))
+	c := newTestController(t)
+	c.proxyURL, c.proxyToken = "http://127.0.0.1:1/", "tok"
+	p := c.darajaClaudeParams(protocol.SpawnRequest{
+		Kind: protocol.KindClaude, MCPChain: [][]string{{"linear-*"}},
+	}, "c_daraja_names")
+	ck := assert.NewAborting(t)
+	ck.EqDiff([]string{"linear_acme"}, p.McpServers, "normalized names the chain allows")
+	for _, a := range append([]string{p.McpToken, p.ProxyToken}, p.ExtraArgs...) {
+		ck.NotStrContains(a, "mcp.example.invalid", "target URL must never reach the launch")
+	}
+}
+
+// applyClaudeMCPSupport drops the names and warns with the operator-facing
+// text when the launch executor predates mcp_child_servers.
+func TestApplyClaudeMCPSupportWarnsOnOldExecutor(t *testing.T) {
+	ck := assert.NewAborting(t)
+	exec := executors.Executor{ID: "exec-old", Labels: map[string]string{"machine": "greyshift"}}
+	c := newTestController(t)
+	c.execPoolConn = newMCPPool(t, fakeMCPExec{token: "t-old", exec: exec})
+	params := &darajapb.ClaudeParams{McpServers: []string{"linear_acme"}}
+	var warnings []string
+	c.applyClaudeMCPSupport(exec, params, "c_old", &warnings)
+	ck.Nil(params.McpServers, "no names are sent to an old executor")
+	ck.EqDiff([]string{"executor greyshift is too old to give claude agents MCP servers; upgrade it"}, warnings, "warning text")
 }

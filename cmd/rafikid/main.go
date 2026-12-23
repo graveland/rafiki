@@ -1283,6 +1283,11 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			if vaultSource != nil && vaultSource.importer != nil {
 				face.Control.SetSecretImporter(vaultSource.importer)
 			}
+			// Per-user MCP definitions: the Connect verbs manage the caller's
+			// own definitions through the daemon's manager adapter.
+			if ctrl.mcpDefs != nil {
+				face.Control.SetMcpDefinitionManager(connectMcpDefinitions{m: ctrl.mcpDefs})
+			}
 			// Tags are DB-backed and shared: ONE store serves both the Tag RPCs
 			// and a from_tag spawn's resolution, so a tag a caller just created
 			// is one a spawn can fork from. A daemon with no database leaves
