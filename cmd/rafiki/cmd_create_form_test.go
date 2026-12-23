@@ -7,6 +7,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
@@ -148,4 +149,45 @@ func TestCreateFormDefaultsCarryThePreset(t *testing.T) {
 	c.Eq("reviewer", got.Preset, "Preset")
 	c.False(got.Name != "scout" || got.Kind != "fundi" || got.Executor != "greyshift" || got.Cwd != "/tmp/x", "defaults wrong: %+v", got)
 	c.Eq("", got.Model, "Model")
+}
+
+// `create -i --preset X` where X states a server set leaves the initial form's
+// set absent so the daemon applies the preset; the cockpit's other forms
+// (`n`, fork, switch) hold no preset, so the options must carry the profile's
+// own set separately or they spawn with every server.
+func TestCreateFormCockpitOptionsKeepThePresetSetSeparateFromTheProfile(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+	c.Require().NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"scratch": {Name: "scratch", Socket: "/tmp/create-mcp.sock", MCPServers: "none"},
+	}}), "profile.Save")
+	c.Require().NoError(profile.SavePointer("scratch"), "SavePointer")
+	resetProfileCache()
+	resolved, err := profile.Resolve(profile.Selection{})
+	c.Require().NoError(err, "profile.Resolve")
+	c.Eq("scratch", resolved.Name, "scratch profile")
+	profileSet, err := profileMCPServerSet(resolved)
+	c.Require().NoError(err, "profileMCPServerSet")
+	c.Require().NotNil(profileSet, "the profile states none")
+	c.Len(*profileSet, 0, "none carries no items")
+
+	// What runCreate assembles for --preset seat when the preset states a set:
+	// resolveMCPServers leaves the request's MCP servers absent.
+	presetSet := resolveMCPServers(nil, []string{"work-*"}, true, profileSet)
+	req := protocol.SpawnRequest{Cwd: "/tmp/x", Preset: "seat", MCPServers: presetSet}
+	opts, err := createFormCockpitOptions(resolved, req, connectEndpoint{baseURL: "http://127.0.0.1:1"}, "auto", "")
+	c.Require().NoError(err, "createFormCockpitOptions")
+	c.Eq("seat", opts.CreateDefaults.Preset, "the preset rides the initial form")
+	c.Nil(opts.CreateDefaults.MCPServers, "the preset's set stays absent on the initial form")
+	c.Require().NotNil(opts.ProfileMCPServers, "the profile's none must reach the cockpit")
+	c.Len(*opts.ProfileMCPServers, 0, "none carries no items")
+
+	// With no preset the profile's none is the initial form's set too.
+	req = protocol.SpawnRequest{Cwd: "/tmp/x", MCPServers: resolveMCPServers(nil, nil, false, profileSet)}
+	opts, err = createFormCockpitOptions(resolved, req, connectEndpoint{baseURL: "http://127.0.0.1:1"}, "auto", "")
+	c.Require().NoError(err, "createFormCockpitOptions")
+	c.Require().NotNil(opts.CreateDefaults.MCPServers, "the profile none reaches the initial form")
+	c.Len(*opts.CreateDefaults.MCPServers, 0, "none carries no items")
+	c.Require().NotNil(opts.ProfileMCPServers, "the profile's none reaches the cockpit")
+	c.Len(*opts.ProfileMCPServers, 0, "none carries no items")
 }

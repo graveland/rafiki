@@ -588,14 +588,16 @@ func (f *spawnForm) cycleWorkspaceTools(delta int) {
 	f.workspaceIx = (f.workspaceIx + delta + len(workspaceModes)) % len(workspaceModes)
 }
 
-// newSpawnForm builds a fresh spawn form carrying the declared MCP server set.
-// The form has no row for that set, so every spawn form the cockpit opens
-// (create, fork, switch and search fork) must carry it or the daemon applies
-// its own default (all servers) instead of the declared "none".
+// newSpawnForm builds a fresh spawn form carrying the profile's declared MCP
+// server set. The form has no row for that set, so every spawn form the
+// cockpit opens (fork, switch, search fork and the create form the constructor
+// then prefills) must carry it or the daemon applies its own default (all
+// servers) instead of the declared "none". The initial create form's
+// createFormDefaults value replaces it in prefill when the caller resolved one.
 func (c *Cockpit) newSpawnForm() *spawnForm {
 	f := newSpawnForm()
-	if c.declaredMCPServers != nil {
-		set := append([]string{}, (*c.declaredMCPServers)...)
+	if c.profileMCPServers != nil {
+		set := append([]string{}, (*c.profileMCPServers)...)
 		f.mcpServers = &set
 	}
 	return f
@@ -606,9 +608,15 @@ func (c *Cockpit) newSpawnForm() *spawnForm {
 // budget arrives in USD and the field shows what a person would type back in.
 func (f *spawnForm) prefill(d SpawnDefaults, cur *clientstate.Currency) {
 	f.preset = d.Preset
+	// The create form takes the request's own resolved set, replacing the
+	// profile default newSpawnForm seeded: under a preset that states a server
+	// set the request is ABSENT (nil here) so the daemon applies the preset,
+	// and sending the profile's set alongside would intersect the two.
 	if d.MCPServers != nil {
 		set := append([]string{}, (*d.MCPServers)...)
 		f.mcpServers = &set
+	} else {
+		f.mcpServers = nil
 	}
 	if d.Name != "" {
 		f.inputs[fieldName].SetValue(d.Name)

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/profile"
+
 	"github.com/multigres/testkit/assert"
 )
 
@@ -114,4 +116,33 @@ func TestRootDeclaresAttachFlags(t *testing.T) {
 	got, err := imagesFlag(root)
 	c.NoError(err, "imagesFlag on root")
 	c.Eq("auto", got, "root --images default")
+}
+
+// `rafiki attach` and a bare `rafiki` open the cockpit with no create request,
+// so the only MCP declaration they can honor is the profile's. Without it in
+// the options, `n`, fork and switch would spawn with every server even under
+// `mcp_servers = "none"`.
+func TestAttachCockpitOptionsCarryTheProfileMCPServersSet(t *testing.T) {
+	c := assert.NewCollecting(t)
+	isolateProfiles(t)
+	c.Require().NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"scratch": {Name: "scratch", Socket: "/tmp/attach-mcp.sock", MCPServers: "none"},
+	}}), "profile.Save")
+	c.Require().NoError(profile.SavePointer("scratch"), "SavePointer")
+	resetProfileCache()
+
+	opts, err := attachCockpitOptions(newAttachCmd(), connectEndpoint{baseURL: "http://127.0.0.1:1"}, "c_1")
+	c.Require().NoError(err, "attachCockpitOptions")
+	c.Require().NotNil(opts.ProfileMCPServers, "the profile's none must reach the cockpit")
+	c.Len(*opts.ProfileMCPServers, 0, "none carries no items")
+	c.Nil(opts.CreateDefaults.MCPServers, "attach has no create prefill to supply a set")
+
+	// No profile key stays absent, so the daemon's own default applies.
+	c.Require().NoError(profile.Save(profile.Set{Profiles: map[string]profile.Profile{
+		"scratch": {Name: "scratch", Socket: "/tmp/attach-mcp.sock"},
+	}}), "profile.Save")
+	resetProfileCache()
+	opts, err = attachCockpitOptions(newAttachCmd(), connectEndpoint{baseURL: "http://127.0.0.1:1"}, "")
+	c.Require().NoError(err, "attachCockpitOptions")
+	c.Nil(opts.ProfileMCPServers, "an absent profile key stays absent")
 }

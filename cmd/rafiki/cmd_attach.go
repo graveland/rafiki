@@ -219,9 +219,39 @@ func finishCockpit(m *tui.Cockpit, runErr error) error {
 // screen is entered. That ordering is the point: a daemon that cannot serve
 // the TUI must produce a line on stderr, not a working-looking UI that answers
 // nothing. The predecessor logged a warning and continued.
-func runTUIForChild(cmd *cobra.Command, ep connectEndpoint, childID string) error {
+// attachCockpitOptions builds the cockpit options for `rafiki attach` (and a
+// bare `rafiki`), which is no create request: the forms the cockpit opens on
+// its own (`n`, fork, switch, search fork) carry the PROFILE's declared MCP
+// server set, so a profile `mcp_servers = "none"` does not spawn an agent with
+// every server.
+func attachCockpitOptions(cmd *cobra.Command, ep connectEndpoint, childID string) (tui.Options, error) {
 	// Before installing TUI logging, so a bad value fails on a clean terminal.
 	images, err := imagesFlag(cmd)
+	if err != nil {
+		return tui.Options{}, err
+	}
+	p := mustProfile(cmd)
+	profileMCPServers, err := profileMCPServerSet(p)
+	if err != nil {
+		return tui.Options{}, err
+	}
+	return tui.Options{
+		HTTPClient:        ep.httpClient,
+		BaseURL:           ep.baseURL,
+		ChildID:           childID,
+		Subject:           subjectFor(childID),
+		ProfileName:       p.Name,
+		ShowProfileBadge:  multipleProfilesConfigured(),
+		Images:            images,
+		ProfileMCPServers: profileMCPServers,
+		// attach can open the create form too, so it seeds the secrets row
+		// from the same remembered value create does.
+		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
+	}, nil
+}
+
+func runTUIForChild(cmd *cobra.Command, ep connectEndpoint, childID string) error {
+	opts, err := attachCockpitOptions(cmd, ep, childID)
 	if err != nil {
 		return err
 	}
@@ -233,19 +263,7 @@ func runTUIForChild(cmd *cobra.Command, ep connectEndpoint, childID string) erro
 		return err
 	}
 	defer restoreLogging()
-	p := mustProfile(cmd)
-	m := tui.NewCockpit(tui.Options{
-		HTTPClient:       ep.httpClient,
-		BaseURL:          ep.baseURL,
-		ChildID:          childID,
-		Subject:          subjectFor(childID),
-		ProfileName:      p.Name,
-		ShowProfileBadge: multipleProfilesConfigured(),
-		Images:           images,
-		// attach can open the create form too, so it seeds the secrets row
-		// from the same remembered value create does.
-		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
-	})
+	m := tui.NewCockpit(opts)
 	_, runErr := tea.NewProgram(m).Run()
 	if runErr != nil {
 		// After the alt screen is gone, not before. A dying executor that

@@ -1183,10 +1183,12 @@ func TestSpawnFormCarriesTheDeclaredMCPServersSet(t *testing.T) {
 	ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "an absent declaration stays absent")
 }
 
-// The form has no MCP server row, so EVERY way the cockpit opens one -- the
-// `n` key, a fork and a model switch -- must carry the declared set; only the
-// create path is covered by prefill.
-func TestSpawnFormsAllCarryTheDeclaredMCPServersSet(t *testing.T) {
+// The form has no MCP server row, so EVERY way the cockpit opens one without
+// a create prefill -- the `n` key, a fork and a model switch, which is all an
+// attach cockpit can open -- must carry the profile's declared set, or the
+// daemon applies its own default (all servers). CreateDefaults is empty here,
+// as it is for `rafiki attach` and a bare `rafiki`.
+func TestSpawnFormsAllCarryTheProfileMCPServersSet(t *testing.T) {
 	check := func(t *testing.T, c *Cockpit) {
 		t.Helper()
 		ck := assert.NewCollecting(t)
@@ -1200,13 +1202,13 @@ func TestSpawnFormsAllCarryTheDeclaredMCPServersSet(t *testing.T) {
 	none := []string{}
 
 	t.Run("n", func(t *testing.T) {
-		c := profiledCockpit("mcp-forms-n", Options{CreateDefaults: SpawnDefaults{MCPServers: &none}})
+		c := profiledCockpit("mcp-forms-n", Options{ProfileMCPServers: &none})
 		c.openSpawnForm()
 		check(t, c)
 	})
 
 	t.Run("fork", func(t *testing.T) {
-		c := profiledCockpit("mcp-forms-fork", Options{CreateDefaults: SpawnDefaults{MCPServers: &none}})
+		c := profiledCockpit("mcp-forms-fork", Options{ProfileMCPServers: &none})
 		sum := summaryFor("c_src", "source", 0)
 		sum.Kind = protocol.KindFundi
 		sum.Model = "fakeor/mini"
@@ -1217,7 +1219,7 @@ func TestSpawnFormsAllCarryTheDeclaredMCPServersSet(t *testing.T) {
 	})
 
 	t.Run("switch", func(t *testing.T) {
-		c := profiledCockpit("mcp-forms-switch", Options{CreateDefaults: SpawnDefaults{MCPServers: &none}})
+		c := profiledCockpit("mcp-forms-switch", Options{ProfileMCPServers: &none})
 		sum := summaryFor("c_src", "source", 0)
 		sum.Kind = protocol.KindClaude
 		sum.Model = "claude-sonnet-4-5"
@@ -1226,6 +1228,72 @@ func TestSpawnFormsAllCarryTheDeclaredMCPServersSet(t *testing.T) {
 		c.switchModelOf("c_src", "claude-opus-4-1")
 		check(t, c)
 	})
+}
+
+// `create -i --preset X` leaves the initial form ABSENT when X states a server
+// set (the daemon applies the preset, and sending the profile's set alongside
+// would intersect the two), while the `n`, fork and switch forms opened from
+// that cockpit carry the profile's own set because they hold no preset.
+func TestCreateFormPresetLeavesTheProfileSetToTheFormsOpenedLater(t *testing.T) {
+	none := []string{}
+	newCockpit := func(name string) *Cockpit {
+		return profiledCockpit(name, Options{
+			OpenCreate:        true,
+			CreateDefaults:    SpawnDefaults{Cwd: "/tmp", Preset: "researcher"},
+			ProfileMCPServers: &none,
+		})
+	}
+	initial := func(t *testing.T, c *Cockpit) {
+		t.Helper()
+		ck := assert.NewCollecting(t)
+		ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+		p, problem := c.form.params(nil)
+		ck.Require().Eq("", problem, "form params")
+		got := c.buildSpawnRequest(p)
+		ck.Eq("researcher", got.GetPreset(), "the preset rides the first form")
+		ck.Nil(got.GetMcpServers(), "the preset's set stays absent so the daemon applies it")
+	}
+	ck := assert.NewCollecting(t)
+
+	c := newCockpit("mcp-create-preset-initial")
+	initial(t, c)
+
+	c = newCockpit("mcp-create-preset-n")
+	c.openSpawnForm()
+	ck.Require().NotNil(c.form, "the n form must be open")
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "n form params")
+	wire := c.buildSpawnRequest(p).GetMcpServers()
+	ck.Require().NotNil(wire, "n after a preset create must carry the profile none")
+	ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+
+	c = newCockpit("mcp-create-preset-fork")
+	sum := summaryFor("c_src", "source", 0)
+	sum.Kind = protocol.KindFundi
+	sum.Model = "fakeor/mini"
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	c.selected = "c_src"
+	c.forkSelected()
+	ck.Require().NotNil(c.form, "the fork form must be open")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "fork form params")
+	wire = c.buildSpawnRequest(p).GetMcpServers()
+	ck.Require().NotNil(wire, "fork after a preset create must carry the profile none")
+	ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+
+	c = newCockpit("mcp-create-preset-switch")
+	sum = summaryFor("c_src", "source", 0)
+	sum.Kind = protocol.KindClaude
+	sum.Model = "claude-sonnet-4-5"
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	c.selected = "c_src"
+	c.switchModelOf("c_src", "claude-opus-4-1")
+	ck.Require().NotNil(c.form, "the switch form must be open")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "switch form params")
+	wire = c.buildSpawnRequest(p).GetMcpServers()
+	ck.Require().NotNil(wire, "switch after a preset create must carry the profile none")
+	ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
 }
 
 // A remembered choice never outranks a declared one: what the caller passed is

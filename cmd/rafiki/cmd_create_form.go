@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/clientstate"
+	"go.graveland.dev/rafiki/pkg/profile"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/tui"
 )
@@ -117,29 +118,11 @@ func runCreateForm(cmd *cobra.Command, req protocol.SpawnRequest, noLocalExecuto
 		defer stop()
 	}
 
-	m := tui.NewCockpit(tui.Options{
-		HTTPClient:  ep.httpClient,
-		BaseURL:     ep.baseURL,
-		OpenCreate:  true,
-		ProfileName: p.Name,
-		// ExecutorSelector is the caller's own --executor-selector when one was
-		// given -- a declared policy that must keep applying to every kind,
-		// exactly as the flag branch does -- and the session executor's
-		// selector otherwise, which is fundi-only by construction now. The
-		// distinction is what buildSpawnRequest switches on; without it the
-		// session selector would either pin a launch-required kind to a machine
-		// that cannot serve it or a declared selector would be silently
-		// dropped on the same kind.
-		ExecutorSelector:         executorSelector,
-		ExecutorSelectorFromFlag: req.ExecutorSelector != "",
-		ShowProfileBadge:         multipleProfilesConfigured(),
-		CreateDefaults:           createFormDefaults(req),
-		Images:                   images,
-		// The secrets row seeds from the set the last spawn on this profile
-		// sent, exactly as the model and executor rows do. The accessor is
-		// injected because client state belongs to the caller.
-		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
-	})
+	opts, err := createFormCockpitOptions(p, req, ep, images, executorSelector)
+	if err != nil {
+		return err
+	}
+	m := tui.NewCockpit(opts)
 	// The form's key row shows the provider key selection the request already
 	// resolved (explicit --key, else profile keys), and a fork/switch request
 	// carries only its explicit entries. The rest of the selection still rides
@@ -157,6 +140,43 @@ func runCreateForm(cmd *cobra.Command, req protocol.SpawnRequest, noLocalExecuto
 	// stale either way.
 	dropChildCompletionCache(cmd)
 	return nil
+}
+
+// createFormCockpitOptions builds the cockpit options for the create form. The
+// two MCP declarations are separate on purpose: CreateDefaults.MCPServers is
+// the initial form's preset-aware set (absent when the preset states one, so
+// the daemon applies it), while ProfileMCPServers is the profile's own set,
+// which the forms opened afterwards (`n`, fork, switch, search fork) carry
+// because they hold no preset.
+func createFormCockpitOptions(p profile.Resolved, req protocol.SpawnRequest, ep connectEndpoint, images, executorSelector string) (tui.Options, error) {
+	profileMCPServers, err := profileMCPServerSet(p)
+	if err != nil {
+		return tui.Options{}, err
+	}
+	return tui.Options{
+		HTTPClient:  ep.httpClient,
+		BaseURL:     ep.baseURL,
+		OpenCreate:  true,
+		ProfileName: p.Name,
+		// ExecutorSelector is the caller's own --executor-selector when one was
+		// given -- a declared policy that must keep applying to every kind,
+		// exactly as the flag branch does -- and the session executor's
+		// selector otherwise, which is fundi-only by construction now. The
+		// distinction is what buildSpawnRequest switches on; without it the
+		// session selector would either pin a launch-required kind to a machine
+		// that cannot serve it or a declared selector would be silently
+		// dropped on the same kind.
+		ExecutorSelector:         executorSelector,
+		ExecutorSelectorFromFlag: req.ExecutorSelector != "",
+		ShowProfileBadge:         multipleProfilesConfigured(),
+		CreateDefaults:           createFormDefaults(req),
+		ProfileMCPServers:        profileMCPServers,
+		Images:                   images,
+		// The secrets row seeds from the set the last spawn on this profile
+		// sent, exactly as the model and executor rows do. The accessor is
+		// injected because client state belongs to the caller.
+		LastSecrets: func() ([]string, bool) { return clientstate.LastSecretsFor(p.Name) },
+	}, nil
 }
 
 // createFormDefaults prefills the form with exactly what a bare create would

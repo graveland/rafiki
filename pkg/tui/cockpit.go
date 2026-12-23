@@ -331,6 +331,14 @@ type Options struct {
 	// what it is about to do rather than replacing it with a questionnaire.
 	OpenCreate     bool
 	CreateDefaults SpawnDefaults
+	// ProfileMCPServers is the PROFILE's declared MCP server set, carried by
+	// every spawn form the cockpit opens on its own (`n`, fork, switch and
+	// search fork). It is separate from CreateDefaults.MCPServers, which is the
+	// initial create form's preset-aware set: a preset that states a server
+	// set leaves CreateDefaults.MCPServers nil so the daemon applies the
+	// preset, and the later forms -- which carry no preset -- must still honor
+	// the profile rather than fall back to every server.
+	ProfileMCPServers *[]string
 	// ExecutorSelector rides on every spawn this cockpit issues, for its whole
 	// lifetime -- not just the first. It carries either the LOCAL SESSION
 	// EXECUTOR's selector (runCreateForm stands one up for fundi-only forms)
@@ -402,10 +410,12 @@ type SpawnDefaults struct {
 	// empty slice is a declared NONE, which the row shows as "none" because a
 	// blank row means ABSENT (the daemon's own default).
 	Secrets *[]string
-	// MCPServers is the DECLARED MCP server set (the preset's or the profile's)
-	// carried through the form. The form has no row for it, so the value rides
-	// every spawn unchanged; nil is ABSENT (the daemon's default, all), and a
-	// non-nil empty slice is the explicit empty set (none).
+	// MCPServers is the DECLARED MCP server set that prefills the initial
+	// create form (the request's resolved value: the flag's, else the profile's,
+	// else absent when the preset states one). The form has no row for it, so
+	// the value rides the spawn unchanged; nil is ABSENT (the daemon's default,
+	// all), and a non-nil empty slice is the explicit empty set (none). The
+	// forms opened after it take Options.ProfileMCPServers instead.
 	MCPServers *[]string
 }
 
@@ -612,10 +622,11 @@ type Cockpit struct {
 	// lastSecrets is Options.LastSecrets, stored so seedRemembered can read the
 	// remembered set without the form holding the accessor itself.
 	lastSecrets func() ([]string, bool)
-	// declaredMCPServers is Options.CreateDefaults.MCPServers: the profile's or
-	// preset's declared server set, carried unchanged by every spawn form the
-	// cockpit opens (not only the one the constructor prefills).
-	declaredMCPServers *[]string
+	// profileMCPServers is Options.ProfileMCPServers: the profile's declared
+	// server set, carried unchanged by every spawn form the cockpit opens on
+	// its own. The constructor's create form is then prefilled with
+	// CreateDefaults.MCPServers, which is preset-aware and may replace it.
+	profileMCPServers *[]string
 	// picker is the full model browser opened from the form's model row, nil
 	// when none. It stacks ON TOP of the form -- esc returns to the form
 	// rather than dismissing both, because the other fields are still half
@@ -757,7 +768,7 @@ func NewCockpit(opts Options) *Cockpit {
 		profileName:              opts.ProfileName,
 		showProfileBadge:         opts.ShowProfileBadge,
 		lastSecrets:              opts.LastSecrets,
-		declaredMCPServers:       opts.CreateDefaults.MCPServers,
+		profileMCPServers:        opts.ProfileMCPServers,
 		historyInFlight:          make(map[string]bool),
 		questionView:             newQuestionsView(),
 		searchHistInFlight:       make(map[string]bool),

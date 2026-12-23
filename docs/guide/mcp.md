@@ -78,6 +78,9 @@ An agent gets **all** servers by default. Narrow it with `--mcp-servers` on
 comma-separated list of names or globs (`*` matches any run of name
 characters, `?` exactly one), `all` for the whole set, or `none` for the empty
 set. The precedence is `--mcp-servers`, then preset, then profile, then all.
+In the cockpit, a create form prefilled from `--preset` keeps that preset, and
+every form opened afterwards (`n`, fork, switch, or any form opened from
+`rafiki attach`) carries the profile's set.
 
 The set is stored on the child as patterns. A child's servers are those matched
 by its own set **and** every ancestor's, so a child can only narrow what it
