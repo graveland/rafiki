@@ -240,6 +240,11 @@ func loadBuiltins() []Model {
 // yields no entries. Errors are logged nowhere on purpose — this is completion,
 // and the discard logger keeps a slow network from printing over the prompt.
 func loadOpenRouter(ctx context.Context) []Model {
+	// The select below picks at random when both channels are ready, so a
+	// context that is already over has to be refused before the lookup starts.
+	if ctx.Err() != nil {
+		return nil
+	}
 	store := routing.FileSnapshotStore{Path: filepath.Join(paths.CacheDir(), "openrouter_catalog.json")}
 	cat := routing.NewModelCatalog(
 		&http.Client{Timeout: openRouterTimeout},
