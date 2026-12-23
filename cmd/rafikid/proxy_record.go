@@ -577,6 +577,8 @@ var recordCredentialHeaders = []string{
 	"Proxy-Authorization",
 	"X-Api-Key",
 	"Anthropic-Api-Key",
+	"X-Rafiki-Token",
+	"X-Rafiki-Child-Token",
 }
 
 // redactRecordedCredentials replaces each credential header's value with its

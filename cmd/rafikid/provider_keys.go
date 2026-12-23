@@ -362,6 +362,15 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 
 	isChild := req.ParentChildID != ""
 	if isChild {
+		if len(req.ProviderKeys) > 0 {
+			// An explicit selection on a parented spawn would be silently
+			// replaced by the parent's map and bill a key the caller did not
+			// choose, so it is refused rather than ignored.
+			return nil, &connectapi.ControllerError{
+				Code:    protocol.ErrInvalidArgs,
+				Message: "provider keys are inherited from the parent agent; remove provider_keys from a child spawn",
+			}
+		}
 		var parentSel providerkeys.Selection
 		if parent != nil {
 			parentSel = parent.ProviderKeys

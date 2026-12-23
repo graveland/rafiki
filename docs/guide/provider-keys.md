@@ -72,8 +72,10 @@ provider that takes a key, the order is:
 5. the daemon's central key for that provider, when it has one.
 
 A child spawned under a parent copies its parent's selection, which beats a
-preset's. A provider with no entry in the resolved map means nothing was
-available at spawn. Native Claude Code Task subagents spend through their
+preset's. An explicit `provider_keys` on a spawn that names a parent is refused
+with `InvalidArgument` rather than ignored, because the inherited map would
+otherwise bill a key the caller did not choose. A provider with no entry in the
+resolved map means nothing was available at spawn. Native Claude Code Task subagents spend through their
 parent's session, so their rows copy the parent's selection at creation and a
 settings change on the parent updates its live native rows.
 

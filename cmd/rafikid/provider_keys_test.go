@@ -371,9 +371,30 @@ func TestProviderKeySelectionTable(t *testing.T) {
 		})
 		id := spawnProviderKeyClaude(t, ctrl, protocol.SpawnRequest{
 			ParentChildID: "c_parent", Preset: "seat",
-			ProviderKeys: map[string]string{"anthropic": "personal"},
 		}, users.Identity{UserID: "owner-a"})
 		ck.Eq("acme", providerKeysOf(t, ctrl, id)["anthropic"], "parent selection")
+	})
+
+	t.Run("parented spawn with an explicit selection is refused", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		store.add("owner-a", "anthropic", "acme", "sk-acme-123456", false)
+		store.add("owner-a", "anthropic", "personal", "sk-personal-123456", false)
+		ctrl, _ := newProviderKeyFixture(t, store)
+		ctrl.st.Insert(&childstore.Session{
+			ChildID: "c_parent", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+			OwnerUserID: "owner-a", ExecutorSet: []string{childstore.ExecutorSetAll},
+			MaxDepth: 3, MaxChildren: 5, ProviderKeys: map[string]string{"anthropic": "acme"},
+			Labels: map[string]string{},
+		})
+		_, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+			Kind: protocol.KindClaude, ParentChildID: "c_parent",
+			ProviderKeys: map[string]string{"anthropic": "personal"},
+			Cwd:          t.TempDir(), PiBinary: fakePiBin(t), NoSession: true,
+			PassthroughAuth: "on", Model: "anthropic/claude-sonnet-4-5",
+		}, users.Identity{UserID: "owner-a"})
+		ck.Eq(protocol.ErrInvalidArgs, controllerErrorCode(t, err), "error code (%v)", err)
+		ck.StrContains(err.Error(), "provider keys are inherited from the parent agent", "error text")
 	})
 }
 

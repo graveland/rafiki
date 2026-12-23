@@ -904,3 +904,21 @@ func TestProxyRecordLeavesNonJSONBodiesAlone(t *testing.T) {
 	r.c.EqDeep([]byte(body), redactRecordedJSONFields([]byte(body), []string{recordDefaultRedactedField}),
 		"a non-JSON body must be untouched")
 }
+
+// TestProxyRecordRedactsRafikiTokens pins that the daemon's own bearer
+// credentials (the per-boot token and a child's token) are digested like any
+// other credential header, never recorded verbatim, while non-secret routing
+// headers stay readable.
+func TestProxyRecordRedactsRafikiTokens(t *testing.T) {
+	ck := assert.NewAborting(t)
+	h := http.Header{}
+	h.Set("X-Rafiki-Token", "boot-secret-token")
+	h.Set("X-Rafiki-Child-Token", "child-secret-token")
+	h.Set("X-Rafiki-Session", "c_abc")
+	redactRecordedCredentials(h)
+	ck.Eq("sha256:"+recordTokenDigest("boot-secret-token"), h.Get("X-Rafiki-Token"), "per-boot token digested")
+	ck.Eq("sha256:"+recordTokenDigest("child-secret-token"), h.Get("X-Rafiki-Child-Token"), "child token digested")
+	ck.Eq("c_abc", h.Get("X-Rafiki-Session"), "session id is not a secret")
+	ck.NotStrContains(h.Get("X-Rafiki-Token"), "boot-secret-token", "the token never survives")
+	ck.NotStrContains(h.Get("X-Rafiki-Child-Token"), "child-secret-token", "the child token never survives")
+}

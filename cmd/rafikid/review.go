@@ -618,8 +618,8 @@ func (q *reviewQueue) breakerSet() *routing.BreakerSet {
 	return q.breakers
 }
 
-// clientOptions is the option list shared by the worker's cached client and
-// each job's filtered-provider client.
+// clientOptions is the option list shared by each job's filtered-provider
+// client.
 func (q *reviewQueue) clientOptions(prov *providers.Set) []llm.ClientOption {
 	opts := []llm.ClientOption{llm.WithProviders(prov), llm.WithBreakerSet(q.breakerSet())}
 	if q.catalog != nil {
