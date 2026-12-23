@@ -452,10 +452,20 @@ func TestMCPSetReloadRelistsALiveSession(t *testing.T) {
 	c.Eq(int32(1), dials.Load(), "the live session must not be dialled again")
 	names := toolNamesOf(r.Definitions())
 	c.Len(names, 2, "the second reload must pick up the new tool: %v", names)
-	savedMu.Lock()
-	savedCount := len(saved)
-	savedMu.Unlock()
-	c.Eq(2, savedCount, "the cache must be updated when the live list changed")
+	// The live listing's Save runs in the background, so wait for it.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		savedMu.Lock()
+		savedCount := len(saved)
+		savedMu.Unlock()
+		if savedCount == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the cache was not updated to two tools, got %d", savedCount)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // Reload after Close dials nothing and registers nothing.
@@ -508,6 +518,97 @@ func (t *blockingCloseTransport) Connect(ctx context.Context) (mcp.Connection, e
 		return nil, err
 	}
 	return &blockingCloseConn{Connection: conn, closed: t.closed, release: t.release}, nil
+}
+
+// Close waits for every session close the set starts, so a stdio server that
+// ignores stdin EOF is not orphaned when the process exits.
+func TestMCPSetCloseWaitsForSessionClose(t *testing.T) {
+	newBlockingServer := func(digest string, closed, release chan struct{}) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: digest,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				serverTransport, clientTransport := mcp.NewInMemoryTransports()
+				if _, err := mcpServerWithPing("svc", "ping").Connect(ctx, serverTransport, nil); err != nil {
+					return nil, err
+				}
+				return &blockingCloseTransport{inner: clientTransport, closed: closed, release: release}, nil
+			},
+		}
+	}
+
+	t.Run("current session", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		closed := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		r := NewRegistry()
+		set := NewMCPSet(r, OutputPolicy{}, nil)
+		t.Cleanup(func() { set.Close() })
+		t.Cleanup(unblock)
+		c.Empty(set.Reload(context.Background(), []MCPServer{newBlockingServer("d1", closed, release)}), "reload")
+		closeDone := make(chan struct{})
+		go func() {
+			set.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the session was never closed")
+		}
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned before the session close finished")
+		case <-time.After(50 * time.Millisecond):
+		}
+		unblock()
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after the session close finished")
+		}
+	})
+
+	t.Run("evicted client", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		closed := make(chan struct{})
+		release := make(chan struct{})
+		var releaseOnce sync.Once
+		unblock := func() { releaseOnce.Do(func() { close(release) }) }
+		r := NewRegistry()
+		set := NewMCPSet(r, OutputPolicy{}, nil)
+		t.Cleanup(func() { set.Close() })
+		t.Cleanup(unblock)
+		c.Empty(set.Reload(context.Background(), []MCPServer{newBlockingServer("d1", closed, release)}), "first reload")
+		c.Empty(set.Reload(context.Background(), []MCPServer{{
+			Name:   "svc",
+			Digest: "d2",
+			Dial:   inMemoryDial(mcpServerWithPing("svc", "ping")),
+		}}), "second reload evicts the first client")
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the evicted client's session was never closed")
+		}
+		closeDone := make(chan struct{})
+		go func() {
+			set.Close()
+			close(closeDone)
+		}()
+		select {
+		case <-closeDone:
+			t.Fatal("Close returned while an evicted client's session close was still running")
+		case <-time.After(50 * time.Millisecond):
+		}
+		unblock()
+		select {
+		case <-closeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close did not return after the evicted session close finished")
+		}
+	})
 }
 
 // Reload does not wait for an evicted client's session shutdown; a hung

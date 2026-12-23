@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/multigres/testkit/assert"
 )
@@ -56,6 +57,197 @@ func (t *ctxGrabTransport) captured() context.Context {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.ctx
+}
+
+// slowListTransport holds every tools/list request until its context ends or
+// release closes, so a test can make one re-list time out while the session
+// stays live.
+type slowListTransport struct {
+	mcp.Transport
+	slow    *atomic.Bool
+	release chan struct{}
+}
+
+func (t *slowListTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.Transport.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &slowListConn{Connection: conn, slow: t.slow, release: t.release}, nil
+}
+
+type slowListConn struct {
+	mcp.Connection
+	slow    *atomic.Bool
+	release chan struct{}
+}
+
+func (c *slowListConn) Write(ctx context.Context, msg jsonrpc.Message) error {
+	if req, ok := msg.(*jsonrpc.Request); ok && req.Method == "tools/list" && c.slow.Load() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-c.release:
+		}
+	}
+	return c.Connection.Write(ctx, msg)
+}
+
+// A live session whose re-list times out answers from the loaded list: Load
+// starts together with the re-list, not afterwards on the expired context.
+func TestMCPClientRelistTimeoutFallsBackToLoadedList(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("svc")
+	var slow atomic.Bool
+	release := make(chan struct{})
+	defer close(release)
+	saved := []MCPTool{{Name: "cached", Description: "from cache", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			inner, err := inMemoryDial(server)(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &slowListTransport{Transport: inner, slow: &slow, release: release}, nil
+		},
+		Load: func(ctx context.Context) ([]MCPTool, bool) {
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			return cloneMCPTools(saved), true
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	first, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "first Tools")
+	c.True(live, "first Tools must be live")
+	c.Require().Len(first, 3, "newTestMCPServer exposes three tools")
+
+	slow.Store(true)
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	got, live, err := client.Tools(short)
+	c.Require().NoError(err, "a timed-out re-list must answer from the loaded list")
+	c.False(live, "a loaded list answers live=false")
+	c.Require().Len(got, 1, "loaded tools")
+	c.Eq("cached", got[0].Name, "loaded tool name")
+}
+
+// A re-list that times out with no loaded list keeps the list already held for
+// the still-live session rather than losing it.
+func TestMCPClientRelistTimeoutKeepsTheHeldList(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("svc")
+	var slow atomic.Bool
+	release := make(chan struct{})
+	defer close(release)
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			inner, err := inMemoryDial(server)(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return &slowListTransport{Transport: inner, slow: &slow, release: release}, nil
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+
+	first, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "first Tools")
+	c.True(live, "first Tools must be live")
+	c.Require().Len(first, 3, "newTestMCPServer exposes three tools")
+
+	slow.Store(true)
+	short, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	got, live, err := client.Tools(short)
+	c.Require().NoError(err, "a timed-out re-list must keep the held list")
+	c.True(live, "the held list came from the live session")
+	c.EqDeep(first, got, "held list")
+}
+
+// A live listing's Save runs in the background: Tools answers without waiting
+// for a slow store, and Close waits for the save to finish.
+func TestMCPClientLiveListSaveDoesNotBlockToolsAndCloseWaits(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := newTestMCPServer("svc")
+	var blockSave atomic.Bool
+	saveStarted := make(chan struct{})
+	var saveStartedOnce sync.Once
+	saveRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(saveRelease) }) }
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial:   inMemoryDial(server),
+		Save: func(context.Context, []MCPTool) {
+			if blockSave.Load() {
+				saveStartedOnce.Do(func() { close(saveStarted) })
+				<-saveRelease
+			}
+		},
+	}
+	client := NewMCPClient(srv, nil)
+	t.Cleanup(client.Close)
+	t.Cleanup(unblock)
+
+	first, live, err := client.Tools(context.Background())
+	c.Require().NoError(err, "first Tools")
+	c.True(live, "first Tools must be live")
+	c.Require().Len(first, 3, "newTestMCPServer exposes three tools")
+
+	mcp.AddTool(server, &mcp.Tool{Name: "extra_save", Description: "added later"},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil, nil
+		})
+	blockSave.Store(true)
+	type result struct {
+		tools []MCPTool
+		live  bool
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		tools, live, err := client.Tools(context.Background())
+		done <- result{tools: tools, live: live, err: err}
+	}()
+	select {
+	case res := <-done:
+		c.Require().NoError(res.err, "second Tools")
+		c.True(res.live, "second Tools must be live")
+		c.Len(res.tools, 4, "re-list must see the added tool")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Tools waited for the save goroutine")
+	}
+	select {
+	case <-saveStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the changed list was never saved")
+	}
+	closeDone := make(chan struct{})
+	go func() {
+		client.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned while the save was still running")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case <-closeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not return after the save finished")
+	}
 }
 
 func TestMCPClientListPaginationCapsAndScrubsBeforeSave(t *testing.T) {

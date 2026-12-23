@@ -42,29 +42,47 @@ type MCPSet struct {
 	closed     bool
 	clients    []*mcpSetClientEntry
 	registered []mcpSetServerRegistration
+
+	// closeWG tracks every client close the set starts (evicted by Reload or
+	// closed by Close), so Close waits for all of them. Adds happen under mu
+	// before Close can Wait, because Close sets closed under the same mutex.
+	closeWG   sync.WaitGroup
+	closeDone chan struct{}
 }
 
 // NewMCPSet builds a set over r. p clips and spills tool output; scrub hides
 // the owner's secret values in descriptions before save and registration.
 func NewMCPSet(r *Registry, p OutputPolicy, scrub func(string) string) *MCPSet {
-	return &MCPSet{r: r, p: p, scrub: scrub}
+	return &MCPSet{r: r, p: p, scrub: scrub, closeDone: make(chan struct{})}
 }
 
-// Close closes every client the set owns. A reload after Close does nothing.
+// Close closes every client the set owns and waits for every session close the
+// set has started, including clients a Reload already evicted, so callers
+// (rafikid fundi shutting down) cannot exit while a stdio server is still
+// closing. A concurrent or repeated Close waits for the first one. A reload
+// after Close does nothing.
 func (s *MCPSet) Close() {
 	s.mu.Lock()
 	if s.closed {
+		done := s.closeDone
 		s.mu.Unlock()
+		<-done
 		return
 	}
 	s.closed = true
 	clients := s.clients
 	s.clients = nil
 	s.registered = nil
+	s.closeWG.Add(len(clients))
 	s.mu.Unlock()
 	for _, e := range clients {
-		go e.client.Close()
+		go func(c *MCPClient) {
+			defer s.closeWG.Done()
+			c.Close()
+		}(e.client)
 	}
+	s.closeWG.Wait()
+	close(s.closeDone)
 }
 
 // Reload resolves servers against the set's current clients and replaces the
@@ -202,9 +220,15 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 	}
 	s.clients = entries
 	s.registered = newRegs
+	if len(closing) > 0 {
+		s.closeWG.Add(len(closing))
+	}
 	s.mu.Unlock()
 	for _, client := range closing {
-		go client.Close()
+		go func(c *MCPClient) {
+			defer s.closeWG.Done()
+			c.Close()
+		}(client)
 	}
 	return warnings
 }

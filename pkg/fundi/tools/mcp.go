@@ -193,14 +193,22 @@ func ConnectMCP(ctx context.Context, r *Registry, cfg MCPConfig, p OutputPolicy,
 		opts = toolOpts[0]
 	}
 	set := NewMCPSet(r, p, opts.Scrub)
-	servers := make([]MCPServer, 0, len(cfg.MCPServers))
-	for name, sc := range cfg.MCPServers {
-		servers = append(servers, NewMCPServer(name, sc, env, dial, httpFactory))
-	}
+	servers := MCPServersFromConfig(cfg, env, dial, httpFactory)
 	for _, warning := range set.Reload(ctx, servers) {
 		slog.Warn("agent/tools: mcp", "warning", warning)
 	}
 	return set.Close, nil
+}
+
+// MCPServersFromConfig resolves cfg's entries into the MCPServer list both
+// ConnectMCP and the runtime's config path dial, so one config file resolves
+// to the same server either way.
+func MCPServersFromConfig(cfg MCPConfig, env []string, dial MCPDialer, httpFactory MCPHTTPFactory) []MCPServer {
+	servers := make([]MCPServer, 0, len(cfg.MCPServers))
+	for name, sc := range cfg.MCPServers {
+		servers = append(servers, NewMCPServer(name, sc, env, dial, httpFactory))
+	}
+	return servers
 }
 
 // MCPDialer builds the transport for one via_executor server, resolving the

@@ -1098,10 +1098,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		// Filter before connecting anything, so a restricted server is never
 		// even attempted, not merely hidden after connecting.
 		mcpCfg.MCPServers = filterMCPServers(mcpCfg.MCPServers, opts.MCPServers)
-		servers := make([]tools.MCPServer, 0, len(mcpCfg.MCPServers))
-		for name, sc := range mcpCfg.MCPServers {
-			servers = append(servers, tools.NewMCPServer(name, sc, mergedEnv, opts.MCPDial, opts.MCPHTTP))
-		}
+		servers := tools.MCPServersFromConfig(mcpCfg, mergedEnv, opts.MCPDial, opts.MCPHTTP)
 		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
 		mcpShutdown = mcpSet.Close
 		mcpServers = func(context.Context) ([]tools.MCPServer, []string) { return servers, nil }

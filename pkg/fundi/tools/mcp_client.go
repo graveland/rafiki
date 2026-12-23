@@ -195,6 +195,10 @@ type MCPClient struct {
 	lastDialErr error
 	attempt     *mcpConnectAttempt
 
+	// saveWG tracks background Saves started by rememberLiveTools so Close
+	// waits for them. Adds happen under mu while !closed.
+	saveWG sync.WaitGroup
+
 	// afterConnect is a test seam invoked once a session has connected,
 	// before the client checks whether it was closed while connecting.
 	afterConnect func()
@@ -234,7 +238,9 @@ func (c *MCPClient) updateServer(s MCPServer) {
 // cache; the registered list changes only when the caller re-registers it.
 // The connection attempt and Load start together; the call waits for the
 // connection until ctx's deadline and then answers with the loaded list while
-// the attempt continues in the background.
+// the attempt continues in the background. A live session's re-list also runs
+// together with Load, and a re-list that fails without the session dying falls
+// back to the loaded list and then to the list already held for that session.
 func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 	c.mu.Lock()
 	if c.closed {
@@ -245,17 +251,7 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 	sess := c.sess
 	c.mu.Unlock()
 	if sess != nil {
-		tools, err := c.fetchTools(ctx, sess)
-		if err == nil {
-			c.rememberLiveTools(sess, tools)
-			return cloneMCPTools(tools), true, nil
-		}
-		if deadSession(err) {
-			c.noteDead(sess)
-		}
-		loadCh, cancelLoad := c.startLoad(ctx)
-		defer cancelLoad()
-		return c.loadedOrFailure(ctx, loadCh, &unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)})
+		return c.relistTools(ctx, sess, nil)
 	}
 
 	loadCh, cancelLoad := c.startLoad(ctx)
@@ -266,15 +262,7 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 		return c.loadedOrFailure(ctx, loadCh, err)
 	}
 	if sess != nil {
-		tools, err := c.fetchTools(ctx, sess)
-		if err == nil {
-			c.rememberLiveTools(sess, tools)
-			return cloneMCPTools(tools), true, nil
-		}
-		if deadSession(err) {
-			c.noteDead(sess)
-		}
-		return c.loadedOrFailure(ctx, loadCh, &unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)})
+		return c.relistTools(ctx, sess, loadCh)
 	}
 
 	select {
@@ -293,8 +281,40 @@ func (c *MCPClient) Tools(ctx context.Context) ([]MCPTool, bool, error) {
 	}
 }
 
-// rememberLiveTools stores a live listing and saves it when it changed from
-// the list last kept for this session. It leaves a closed client alone.
+// relistTools re-lists a live session while loadCh (started by the caller, or
+// started here when nil) runs together with the listing. When the re-list
+// fails without the session dying, the loaded list answers, and with neither
+// the list already held for this session answers.
+func (c *MCPClient) relistTools(ctx context.Context, sess *mcp.ClientSession, loadCh <-chan mcpLoadResult) ([]MCPTool, bool, error) {
+	if loadCh == nil {
+		var cancelLoad func()
+		loadCh, cancelLoad = c.startLoad(ctx)
+		defer cancelLoad()
+	}
+	tools, err := c.fetchTools(ctx, sess)
+	if err == nil {
+		c.rememberLiveTools(sess, tools)
+		return cloneMCPTools(tools), true, nil
+	}
+	dead := deadSession(err)
+	if dead {
+		c.noteDead(sess)
+	}
+	cause := &unavailableError{name: c.serverName(), err: fmt.Errorf("listing tools: %w", err)}
+	tools, live, gerr := c.loadedOrFailure(ctx, loadCh, cause)
+	if gerr == nil || dead {
+		return tools, live, gerr
+	}
+	if held, ok := c.cachedLiveTools(); ok {
+		return held, true, nil
+	}
+	return nil, false, gerr
+}
+
+// rememberLiveTools stores a live listing and saves it in the background when
+// it changed from the list last kept for this session, so a slow store never
+// extends a caller's tool-list budget. Close waits for the save. It leaves a
+// closed client alone.
 func (c *MCPClient) rememberLiveTools(sess *mcp.ClientSession, tools []MCPTool) {
 	c.mu.Lock()
 	if c.closed || c.sess != sess {
@@ -306,11 +326,19 @@ func (c *MCPClient) rememberLiveTools(sess *mcp.ClientSession, tools []MCPTool) 
 		c.tools = cloneMCPTools(tools)
 	}
 	srv := c.server
+	save := changed && srv.Save != nil
+	if save {
+		c.saveWG.Add(1)
+	}
 	c.mu.Unlock()
-	if changed && srv.Save != nil {
-		sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
-		srv.Save(sctx, cloneMCPTools(tools))
-		cancel()
+	if save {
+		snapshot := cloneMCPTools(tools)
+		go func() {
+			defer c.saveWG.Done()
+			sctx, cancel := context.WithTimeout(context.Background(), mcpCacheOpTimeout)
+			defer cancel()
+			srv.Save(sctx, snapshot)
+		}()
 	}
 }
 
@@ -735,7 +763,8 @@ func (c *MCPClient) currentSession() *mcp.ClientSession {
 }
 
 // Close cancels an attempt in flight, and a session that arrives after Close
-// is closed at once. Safe to call repeatedly.
+// is closed at once. It waits for a listing's background Save to finish. Safe
+// to call repeatedly.
 func (c *MCPClient) Close() {
 	c.mu.Lock()
 	if c.closed {
@@ -770,6 +799,7 @@ func (c *MCPClient) Close() {
 	if cancelSess != nil {
 		cancelSess()
 	}
+	c.saveWG.Wait()
 }
 
 // exitOf reports whether health's server process was seen to end, and how.
