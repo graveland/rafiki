@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,16 @@ import (
 
 	"github.com/multigres/testkit/assert"
 )
+
+// hostEnv is the environment the test binary was started with. A go command
+// belongs in it: under the isolated HOME it downloads every module into a
+// read-only cache there, and its telemetry process writes to HOME after the
+// command has returned, so the directory cannot be removed.
+var hostEnv []string
+
+// isolatedStateEnv marks a process that already runs in the isolated
+// environment.
+const isolatedStateEnv = "RAFIKI_TEST_CLI_STATE_DIR"
 
 // TestMain isolates the client state directory for the whole package.
 //
@@ -25,6 +36,13 @@ import (
 // Package-wide, because the coupling is inside the request builder rather than
 // in any one test.
 func TestMain(m *testing.M) {
+	// Tests start this binary again as a helper. A helper inherits its parent's
+	// isolation, and it must not make a directory of its own: one that execs
+	// another program or is killed never gets to remove it.
+	if os.Getenv(isolatedStateEnv) != "" {
+		os.Exit(m.Run())
+	}
+	hostEnv = os.Environ()
 	// Setup and service tests only see a password when a fixture sets one.
 	if err := os.Unsetenv("PGPASSWORD"); err != nil {
 		panic(err)
@@ -33,6 +51,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
+	os.Setenv(isolatedStateEnv, dir)
 	// XDG_CONFIG_HOME too, not just STATE: profile resolution reads
 	// profiles.toml and BOOTSTRAP WRITES ONE. Without this, running the unit
 	// tests creates a profiles.toml in the developer's real ~/.config/rafiki.
@@ -70,7 +89,12 @@ func TestMain(m *testing.M) {
 		os.Setenv(v, "")
 	}
 	code := m.Run()
-	os.RemoveAll(dir)
+	if err := os.RemoveAll(dir); err != nil {
+		fmt.Fprintf(os.Stderr, "TestMain: remove %s: %v\n", dir, err)
+		if code == 0 {
+			code = 1
+		}
+	}
 	os.Exit(code)
 }
 

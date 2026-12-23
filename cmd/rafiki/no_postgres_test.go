@@ -12,6 +12,13 @@ import (
 	"testing"
 )
 
+// goList runs `go list` in the environment the test binary was started with.
+func goList(args ...string) ([]byte, error) {
+	cmd := exec.Command("go", append([]string{"list"}, args...)...)
+	cmd.Env = hostEnv
+	return cmd.Output()
+}
+
 // The two-binary split is the whole point of this architecture and the easiest
 // invariant for a future change to violate silently: Go imports whole packages,
 // so one import of a package that happens to contain a pgxpool field is enough.
@@ -29,7 +36,7 @@ import (
 // than importing anything, because a test that imported the offending package
 // would itself be the violation.
 func TestClientDoesNotLinkPostgres(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps", "go.graveland.dev/rafiki/cmd/rafiki").Output()
+	out, err := goList("-deps", "go.graveland.dev/rafiki/cmd/rafiki")
 	if err != nil {
 		// FAIL, do not skip: this test is the ENFORCEMENT of "cmd/rafiki
 		// links zero pgx packages", and a guard that silently skips on a
@@ -89,7 +96,7 @@ var daemonOnlyImports = []struct{ path, reason string }{
 // imports it (or go-oidc): oauth2 may reach the client only through
 // third-party code.
 func TestClientDoesNotLinkOIDC(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps", "-json", "go.graveland.dev/rafiki/cmd/rafiki").Output()
+	out, err := goList("-deps", "-json", "go.graveland.dev/rafiki/cmd/rafiki")
 	if err != nil {
 		// FAIL, do not skip: this test enforces "the client links no first-party
 		// OAuth/OIDC library", and a guard that silently skips on a missing
