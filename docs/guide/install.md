@@ -23,6 +23,13 @@ those executors together. The daemon refuses provider requests to an executor
 that cannot enforce redirect protection; generic MCP and Docker proxying
 remain available.
 
+**Per-user provider keys:** migration 0104 adds the provider-key table and
+nullable selection columns. Users add keys with `rafiki key add`; a selected
+key never falls back to the central key. An older daemon ignores a child's
+`provider_keys` and bills its own central key, so roll back only if that
+billing is acceptable. See
+[Per-user provider API keys](provider-keys.md).
+
 **Self-managed installs** (the `install.sh` route, and source builds) update with
 `rafiki upgrade`: it downloads the latest release, verifies its signature against
 keys built into the binary, replaces `rafiki` and `rafikid` in place, then runs
@@ -76,6 +83,11 @@ runtime requires on `PATH`). Docker (or OrbStack) is needed only for the
    before adding the native entry. Leave `api_key_env` unset for Claude login
    only; the daemon warns that the public route has no API key, but login
    passthrough still works.
+   For a shared daemon where each user brings their own provider key, keep the
+   `api_key_env` line and leave the variable unset in the daemon's service
+   environment; users add named keys with `rafiki key add`. A spawn is refused
+   only when the model's provider needs a key and none resolves. See
+   [Per-user provider API keys](provider-keys.md).
 6. Daemon service, bound to loopback unless you answer yes to network access.
 7. Your admin user and profile.
 8. The local executor.

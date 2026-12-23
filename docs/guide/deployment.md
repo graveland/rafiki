@@ -787,9 +787,9 @@ docker run -d --name rafikid -p 8036:8036 \
 | `RAFIKI_DAEMON_ID` | a stable name for this daemon, recorded as the holder of its conversation leases so a restarting daemon reclaims its own children at once instead of waiting out the 5-minute lease TTL. **Required where the filesystem is ephemeral** (Kubernetes) because the laptop default generates one into the data dir. **Must be unique per running daemon**: two daemons sharing a value reclaim each other's leases and both drive the same conversation |
 | `RAFIKI_CONTROL_LISTEN`, `RAFIKI_CONTROL_TLS_CERT`, `RAFIKI_CONTROL_TLS_KEY` | the remote control plane. All three or the daemon refuses to start; TLS is mandatory on TCP. Certificates are re-read on every handshake, so cert-manager rotation needs no restart |
 | `RAFIKI_EXECUTORS_ENABLED=1` | executor enrollment is **off** by default once a TCP control listener exists, so that opening the control plane does not silently open executor enrollment. Turn it on deliberately |
-| provider keys | `ANTHROPIC_API_KEY` for `fundi` children (and `OPENROUTER_API_KEY` for non-Anthropic models) in the daemon's environment, or a `providers.toml` in its config dir |
+| provider keys | `ANTHROPIC_API_KEY` for `fundi` children (and `OPENROUTER_API_KEY` for non-Anthropic models) in the daemon's environment, or a `providers.toml` in its config dir. Users may instead store named keys per provider ([Per-user provider API keys](provider-keys.md)); keep `api_key_env` and leave the variable unset to require them |
 | `RAFIKI_CONFIG` | optional path to `rafikid.toml` (telemetry, and the `[mcp_oauth]` destination policy) |
-| `RAFIKI_SECRETS_KEY` | optional; seals provider logins and MCP OAuth credentials at rest. Without it those logins answer `Unavailable` and the rest of the daemon runs normally |
+| `RAFIKI_SECRETS_KEY` | optional; seals provider logins, per-user provider API keys and MCP OAuth credentials at rest. Without it those writes and logins answer `Unavailable` and the rest of the daemon runs normally |
 
 The whole variable list is in [Configuration](configuration.md#environment) and
 `.env.example`. Config files (`providers.toml`, `oidc.toml`, `rafikid.toml`,
@@ -891,11 +891,12 @@ server deployment has to get right:
   indexes, so a previous-release daemon keeps running against the migrated
   schema: no stop-the-world, just don't skip it.
 - **One secrets key, shared.** `RAFIKI_SECRETS_KEY` seals MCP client secrets and
-  access/refresh tokens exactly as it seals provider logins - one AES-256-GCM
-  ciphertext per grant, bound to its owner and canonical resource, so it cannot
-  be opened for another user or moved to another server. Every daemon serving
-  the same database needs the same key; replacing the value makes every stored
-  grant unreadable and everyone logs in again. There is no MCP-specific key.
+  access/refresh tokens exactly as it seals provider logins and per-user
+  provider API keys - one AES-256-GCM ciphertext per grant, bound to its owner
+  and canonical resource, so it cannot be opened for another user or moved to
+  another server. Every daemon serving the same database needs the same key;
+  replacing the value makes every stored grant and stored provider API key
+  unreadable and people add or log in again. There is no MCP-specific key.
 - **Reach: the MCP server AND its OAuth endpoints.** The daemon, not the client
   and not the executor, contacts the configured MCP endpoint plus whatever
   discovery points at - protected-resource metadata, authorization-server
@@ -1024,6 +1025,9 @@ response codes and the deploy-order rule for notify tokens are in
 4. **Mint notify tokens only after every daemon sharing the database is
    upgraded, and revoke them before rolling any daemon back.** An older daemon
    reads a notify-scoped token as a full-authority one.
+   Provider keys (migration 0104) are the same shape: an older daemon ignores a
+   child's `provider_keys` and bills its own central key, so roll back only if
+   that billing is acceptable.
 5. Before adding a migration while another branch is deployed, check the
    highest version in the target database: the chain must stay contiguous.
 

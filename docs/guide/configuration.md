@@ -328,12 +328,24 @@ restarting. An explicitly keyless gateway uses `base_url` and omits
 `api_key_env`; an unset named variable produces a startup warning.
 
 The daemon's OpenRouter slash-model, failover and chat routes use the
-`[providers.openrouter]` entry only if its kind is `anthropic-openrouter` and
-its `api_key_env` supplies a key. They use its `base_url` (default:
-`https://openrouter.ai/api`). A missing or differently typed entry does not
-enable these routes, even with `OPENROUTER_API_KEY` set. The built-in registry
-still uses `OPENROUTER_API_KEY`. The internal client also uses the registry,
-not a face-specific override.
+`[providers.openrouter]` entry only if its kind is `anthropic-openrouter`.
+They use its `base_url` (default: `https://openrouter.ai/api`). Its
+`api_key_env` supplies the central key; with no central key the routes still
+work for a caller whose selected or default user key resolves. A missing or
+differently typed entry does not enable these routes, even with
+`OPENROUTER_API_KEY` set. The built-in registry still uses
+`OPENROUTER_API_KEY`. The internal client also uses the registry, not a
+face-specific override.
+
+**Per-user keys.** A provider takes an API key when its entry sets
+`api_key_env` and its kind is not `openai-responses-chatgpt`. Users can store
+named keys for it (`rafiki key add`, or the `PutProviderKey` Control RPC) and
+choose one per agent. Keeping `api_key_env` and leaving that variable unset in
+the daemon's environment makes the provider require each user's own key;
+removing the line makes the provider keyless. A spawn is refused only when the
+model's own provider takes a key and none resolves, and a selected key never
+falls back to the central key. See
+[Per-user provider API keys](provider-keys.md).
 
 ## OpenAI Responses providers
 

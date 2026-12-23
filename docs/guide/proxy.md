@@ -244,7 +244,9 @@ serve a banned host. Data policy is the exception in the other direction:
 No concrete model ids are hardcoded: `<tier>-latest` names name tiers and the
 catalog is the source of truth, so an unresolvable name errors instead of
 falling back to a stale id. Slash ids on the daemon face require an `openrouter` registry entry of kind
-`anthropic-openrouter` with a resolved key (`OPENROUTER_API_KEY` in the built-in registry).
+`anthropic-openrouter`, and a request needs a resolvable OpenRouter key: the
+caller's selected or default user key, else the central `OPENROUTER_API_KEY`
+(see [Per-user provider API keys](#per-user-provider-api-keys)).
 
 OpenAI tiers come from the catalog's own `~openai/gpt-<tier>-latest` entries;
 the concrete model is the newest `openai/gpt-<version>-<tier>` by created
@@ -410,6 +412,43 @@ the flow says so when it is not. Both verbs need a real user credential (a child
 credential, and the local socket's identity-less trust, are refused), because
 the credential belongs to the person, not to the daemon.
 
+### Per-user provider API keys
+
+Instead of one central key per provider, each user can store named API keys
+(`rafiki key add openrouter/acme`) and choose one per agent. The full user view
+is [Per-user provider API keys](provider-keys.md); what the proxy faces do:
+
+- Every request resolves its key per provider, so a rotated value reaches a
+  running child's next request. A selected key never falls back to the central
+  key: if it is deleted, revoked or out of credit, the request fails and names
+  the key (JSON error bodies keep their shape with the note appended to
+  `error.message`).
+- A Claude Code child proves which child is calling with `X-Rafiki-Child-Token`
+  (its per-child secret). Only that proof, or a real user token, can select a
+  **user** key. A request with only the per-boot token uses the central key and
+  nothing else, whatever `X-Rafiki-Session` names, and is refused when there is
+  no central key. A valid child token whose `X-Rafiki-Session` names a different
+  child is refused with 403.
+- A user token (for example a `rafiki claude` session with no child) selects a
+  key with `X-Rafiki-Provider-Key` (`provider/name,...`), else the owner's
+  default, else the central key. The header is stripped before forwarding.
+- Passthrough auth is untouched: a request carrying the caller's own Anthropic
+  credential forwards it and attaches no daemon key.
+- `/v1/chat/completions` is always mounted and resolves its upstream's key the
+  same way; with no key anywhere it answers 401 naming the provider.
+- Failover to a provider the child has no key for is skipped and the original
+  error is returned. The circuit breaker is per `(provider, key)`, so one
+  user's rejected account does not push another user onto the fallback; the
+  `upstream` metric reports whether any breaker for the upstream is open and
+  never carries a key name. `ProviderGuard` stays shared and judges hosts, not
+  accounts.
+- A `:batch` call records the owner and key name on its batch row and resolves
+  them on submit, poll and fetch; requests with different keys never share a
+  batch.
+
+Key values never leave the daemon: no RPC returns one, and no log line, error,
+metric label or span carries a value. Key names may appear in errors and logs.
+
 ### Batch transport (`:batch` model ids)
 
 A fundi child on an OpenRouter model id ending `:batch` (e.g.
@@ -429,8 +468,9 @@ contains an assistant message (a tool-shaped pre-fill) is never parked.
 Discounts are per model, not a rule — check `rafiki models` pricing for the
 `:batch` id against the base id before choosing one (e.g.
 `glm-5.3-flash:batch` costs MORE than live). A spawn carrying its own API
-key on a `:batch` model is refused; batches use the daemon's `openrouter`
-provider key.
+key on a `:batch` model is refused; each parked call is billed to the key the
+child's selection names at park time (or the central key), and the batch row
+records that owner and key name.
 
 ## Model effort adaptation
 

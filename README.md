@@ -44,6 +44,9 @@ for real](docs/guide/deployment.md).
   key: `rafiki providers login chatgpt` runs the OAuth flow for that user and
   the daemon seals the tokens at rest. `rafiki claude` can bill a Claude
   subscription the same way.
+- **Bring your own provider keys.** Each user can store named API keys per
+  provider and choose which one an agent spends; a selected key never falls
+  back to the daemon's central key, and agents cannot read or choose keys.
 - **Multi-user and multi-daemon.** Per-user tokens or OIDC single sign-on;
   one client reaches many daemons through named profiles.
 
@@ -109,6 +112,7 @@ Three Swahili words, three roles:
 | [The cockpit and web UI](docs/guide/cockpit.md) | watching and driving agents; keys |
 | [Agents and subagents](docs/guide/agents.md) | child kinds, script children, subagent trees, limits, presets |
 | [Agent secrets](docs/guide/secrets.md) | named credentials for agents: definitions, the `secrets` set, the Vault source and metadata import, scrubbing, the threat model |
+| [Per-user provider API keys](docs/guide/provider-keys.md) | named keys per user and provider, selection, the child-token proof, background spend |
 | [Executors, daraja and sandboxes](docs/guide/executors.md) | where agents run and what they can touch |
 | [Repos, skills and the Python SDK](docs/guide/repos-and-skills.md) | shared code and skills; scripting rafiki |
 | [Recall and memory](docs/guide/recall.md) | searching past conversations, `rafiki memory render`, and the SessionStart hook |

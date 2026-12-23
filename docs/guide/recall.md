@@ -623,11 +623,26 @@ url = "https://api.openai.com/v1/embeddings"
 api_key_env = "OPENAI_API_KEY"
 model = "text-embedding-3-small"
 dimensions = 1536
+# provider = "openrouter"  # optional: whose per-user provider keys apply
 
 [summaries]
 model = "openrouter/<model>"
 # max_segment_tokens = 200000
 ```
+
+Background work is billed to the conversation's owner through that
+conversation's provider key: a summary or embedding uses the conversation's
+child's key for the model's provider, else the owner's default, else the
+central key; a search-query embedding uses the searching user's default, else
+central. `[embeddings]` is a URL, not a provider name, so without `provider =`
+it uses only the central key. A named key that fails is never replaced: the job
+is skipped (and marked per owner, provider and key name for an hour so it
+cannot block other users' work). A ChatGPT login can pay for summaries on its
+provider; a Claude subscription cannot, because the daemon never holds that
+login. Each user can turn background spending off with `rafiki key background
+off`. The spend queries report summaries and reviews separately from agent
+turns; embeddings are not in the spend query. See
+[Per-user provider API keys](provider-keys.md).
 
 `rafiki setup` writes `providers.toml` and owns it while it is unchanged since
 setup wrote it (the SHA-256 is kept in `install.toml`); a re-run rewrites an

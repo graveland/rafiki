@@ -164,3 +164,18 @@ A daemon that starts without the key (or with a value that is not base64 of 32
 bytes) does not refuse to start: it runs, reports those providers UNAVAILABLE
 with the reason, and refuses a login rather than storing a token unsealed. There
 is no plaintext fallback and no daemon-wide credential.
+
+## Per-user provider API keys
+
+Users can store named API keys for a provider (`rafiki key add openrouter/acme`)
+in `conversations.provider_key`. Each value is sealed with AES-256-GCM under
+the same `RAFIKI_SECRETS_KEY`, with the associated data bound to
+`owner|provider-key|provider|name`, so a row copied to another owner, provider
+or name fails to open. No RPC returns a value; a listing shows only the last
+four characters of values of at least 16 characters. A daemon without the
+secrets key answers a key put with `Unavailable` while central keys keep
+working. Removing a user deletes that user's keys.
+
+A selected key never falls back to the central key, and a Claude child proves
+which child is calling through its own per-child secret before a user key can
+be selected. See [Per-user provider API keys](provider-keys.md).
