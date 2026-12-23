@@ -136,6 +136,11 @@ type spawnParams struct {
 	// preset is not a form field: it arrives via SpawnDefaults and rides every
 	// spawn this form issues, resolved daemon-side via Controller.Spawn.
 	preset string
+	// mcpServers is not a form field either: it is the server set the caller
+	// already resolved (preset or profile) and it rides every spawn unchanged.
+	// Nil stays ABSENT (the daemon's default, all); a non-nil empty slice is the
+	// explicit none.
+	mcpServers *[]string
 	// workspaceTools is the workspace tools row's value, sent VERBATIM for a
 	// claude child ("native" and "rafiki" as well as the empty default) and
 	// empty for every other kind. The row is a declaration like the kind row:
@@ -228,6 +233,9 @@ type spawnForm struct {
 	// preset is the caller's SpawnDefaults.Preset, echoed into every spawn —
 	// not an editable field.
 	preset string
+	// mcpServers is the caller's SpawnDefaults.MCPServers, echoed into every
+	// spawn and not an editable field.
+	mcpServers *[]string
 	// err is the daemon's refusal, kept so the form can stay open with the
 	// values still in it. Dismissing a form on failure throws away exactly the
 	// input the user needs to correct.
@@ -585,6 +593,10 @@ func (f *spawnForm) cycleWorkspaceTools(delta int) {
 // budget arrives in USD and the field shows what a person would type back in.
 func (f *spawnForm) prefill(d SpawnDefaults, cur *clientstate.Currency) {
 	f.preset = d.Preset
+	if d.MCPServers != nil {
+		set := append([]string{}, (*d.MCPServers)...)
+		f.mcpServers = &set
+	}
 	if d.Name != "" {
 		f.inputs[fieldName].SetValue(d.Name)
 	}
@@ -669,6 +681,13 @@ func secretSet(raw string) (set []string, ok bool) {
 // set rides as a present StringList including an empty one, which is the whole
 // reason the request uses a wrapper: a bare repeated string has no presence.
 func secretList(set *[]string) *rafikiv1.StringList {
+	return stringList(set)
+}
+
+// stringList wraps a tri-state set for a SpawnRequest list field: nil stays
+// ABSENT, and a non-nil set rides as a present StringList including an empty
+// one.
+func stringList(set *[]string) *rafikiv1.StringList {
 	if set == nil {
 		return nil
 	}
@@ -728,6 +747,7 @@ func (f *spawnForm) params(cur *clientstate.Currency) (spawnParams, string) {
 		executor:     strings.TrimSpace(f.inputs[fieldExecutor].Value()),
 		cwd:          cwd,
 		preset:       f.preset,
+		mcpServers:   f.mcpServers,
 		forkFrom:     f.forkFrom,
 		switchSource: f.switchSource,
 		keepSource:   f.branches(),

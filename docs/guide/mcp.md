@@ -6,9 +6,10 @@ An agent's MCP tools come from two layers:
 - the daemon host's **central** `mcp.json`, shared by every user.
 
 A definition replaces a central entry whose normalized name matches (every
-character outside `[a-zA-Z0-9_]` becomes `_`). Nothing about a definition is
-stored in the clear: header and environment values are secret references,
-resolved by the daemon when it connects.
+character outside `[a-zA-Z0-9_]` becomes `_`). A definition's URL, command and
+argv, and any literal header or environment value are stored as given. Put
+tokens only in header or environment values as `{secret:<name>.<field>}`
+references; the daemon resolves those when it connects.
 
 ## Adding a definition
 
@@ -106,6 +107,19 @@ tools from the old configuration are never offered.
   stays until the next rebuild, and the cache is updated for the one after it.
 - A definition removed while an agent is running is refused at its next
   connection: your permission to use its secrets is gone.
+
+## Limits
+
+- A JSON-RPC message from a server is capped at 16 MiB, and an SSE event on a
+  streamable HTTP server too; a server that sends more fails that connection.
+- One server's complete tool list is capped at 1 MiB (as saved JSON). A server
+  past the limit is dropped with a warning; this applies to central entries
+  as well.
+- A paginated `tools/list` reads at most 100 pages; exceeding it fails that
+  server's listing.
+- At most 8 MCP connection attempts run at once in the daemon. Further attempts
+  wait for a free slot on their own 60-second attempt timeout, while a spawn
+  (5 seconds) or a tool call (30 seconds) stops waiting at its own deadline.
 
 ## When an edit reaches a running agent
 

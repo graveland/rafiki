@@ -193,5 +193,19 @@ func createFormDefaults(req protocol.SpawnRequest) tui.SpawnDefaults {
 		// is ABSENT: the row seeds from the remembered value and the daemon
 		// still decides.
 		Secrets: req.Secrets,
+		// MCPServers travels for the same reason: the form has no row for it, so
+		// dropping the profile's or preset's set here would spawn an agent with
+		// ALL servers. nil stays ABSENT so the daemon's own rules apply.
+		MCPServers: declaredMCPServers(req.MCPServers),
 	}
+}
+
+// declaredMCPServers turns the request's tri-state slice into the form's
+// tri-state pointer: nil stays nil (absent), the empty set stays present-empty.
+func declaredMCPServers(set []string) *[]string {
+	if set == nil {
+		return nil
+	}
+	out := append([]string{}, set...)
+	return &out
 }

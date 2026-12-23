@@ -1550,6 +1550,33 @@ func TestLegacyExtraArgsChainPersistsAcrossResumesAndChildren(t *testing.T) {
 	ck.False(secrets.ChainAllows(chain, "any-server"), "an invalid pattern must not widen to all")
 }
 
+// A claude child is served the global mcp.json (or an admin's explicit
+// mcp_config), never <cwd>/.mcp.json, so the literal check consults that file:
+// a global name is accepted, a project-only name is refused.
+func TestClaudeLiteralCheckUsesTheGlobalFileNotProjectMcpJson(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.users = &mcpAdminListStore{owners: []users.User{{ID: "u-admin", IsAdmin: true}}}
+	admin := users.Identity{UserID: "u-admin"}
+	ctx := context.Background()
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{"global-only":{"command":"echo"}}}`))
+	cwd := t.TempDir()
+	ck.NoError(os.WriteFile(filepath.Join(cwd, ".mcp.json"),
+		[]byte(`{"mcpServers":{"project-only":{"command":"echo"}}}`), 0o600), "write project mcp json")
+
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: cwd, MCPServers: []string{"global-only"},
+	}, nil, admin)
+	ck.NoError(err, "a server in the global mcp.json serves a claude child and must pass the literal check")
+	ck.EqDeep([][]string{{"global-only"}}, chain, "chain")
+
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: cwd, MCPServers: []string{"project-only"},
+	}, nil, admin)
+	ck.Error(err, "a name only in <cwd>/.mcp.json is never served to a claude child")
+	ck.StrContains(err.Error(), `no MCP server is named "project-only"`, "literal check")
+}
+
 // For an admin claude child the literal check consults mcp_config, but never
 // extra_args --mcp-config (Claude Code's own flag).
 func TestClaudeLiteralCheckUsesMcpConfigNotExtraArgs(t *testing.T) {

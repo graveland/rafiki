@@ -1010,7 +1010,7 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 	}
 
 	declared := append(append([]string{}, presetSet...), reqSet...)
-	if err := c.checkMCPLiterals(ctx, owner.UserID, req.Cwd, literalConfig, declared); err != nil {
+	if err := c.checkMCPLiterals(ctx, owner.UserID, req.Cwd, literalConfig, claude, declared); err != nil {
 		return nil, err
 	}
 
@@ -1041,8 +1041,11 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 
 // checkMCPLiterals refuses a literal pattern in a declared set that names no
 // live definition and no central entry. A glob is never refused, and a
-// definitions-store outage skips the check rather than refusing a spawn.
-func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, explicit string, patterns []string) error {
+// definitions-store outage skips the check rather than refusing a spawn. The
+// central file consulted is the one the child is actually served from: a claude
+// child reads the global mcp.json or the admin's explicit mcp_config, never
+// <cwd>/.mcp.json (Claude Code reads a project's own file itself).
+func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, explicit string, claude bool, patterns []string) error {
 	var literals []string
 	for _, p := range patterns {
 		if secrets.IsLiteral(p) {
@@ -1053,7 +1056,12 @@ func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, exp
 		return nil
 	}
 	names := map[string]bool{}
-	path, _ := c.centralMCPConfigPath(ctx, cwd, explicit, ownerUserID)
+	var path string
+	if claude {
+		path, _ = c.centralMCPConfigPathForClaude(ctx, explicit, ownerUserID)
+	} else {
+		path, _ = c.centralMCPConfigPath(ctx, cwd, explicit, ownerUserID)
+	}
 	if path != "" {
 		cfg, _, parsed := loadCentralMCPConfigLenient(path)
 		if !parsed {

@@ -1144,6 +1144,45 @@ func TestSpawnFormRememberedNoneSeedsAsNone(t *testing.T) {
 	assert.NewCollecting(t).Eq("none", c.form.inputs[fieldSecrets].Value(), "secrets row")
 }
 
+// The form has no MCP server row, so the profile's or preset's set must ride
+// the form's spawn unchanged: a profile `mcp_servers = "none"` must not spawn
+// an agent with every server.
+func TestSpawnFormCarriesTheDeclaredMCPServersSet(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	none := []string{}
+	c := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		CreateDefaults: SpawnDefaults{Cwd: "/tmp", MCPServers: &none},
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	p, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	wire := c.buildSpawnRequest(p).GetMcpServers()
+	ck.Require().NotNil(wire, "a declared none must ride the form spawn as a present empty list")
+	ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+
+	named := []string{"github"}
+	c = NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		CreateDefaults: SpawnDefaults{Cwd: "/tmp", MCPServers: &named},
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	wire = c.buildSpawnRequest(p).GetMcpServers()
+	ck.Require().NotNil(wire, "a declared set must ride the form spawn")
+	ck.EqDeep([]string{"github"}, wire.GetItems(), "the declared set rides unchanged")
+
+	c = NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		CreateDefaults: SpawnDefaults{Cwd: "/tmp"},
+	})
+	ck.Require().NotNil(c.form, "OpenCreate did not open the form")
+	p, problem = c.form.params(nil)
+	ck.Require().Eq("", problem, "params")
+	ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "an absent declaration stays absent")
+}
+
 // A remembered choice never outranks a declared one: what the caller passed is
 // a decision and the profile's memory is an inference.
 func TestSpawnFormDeclaredSecretsOutrankTheRememberedOnes(t *testing.T) {

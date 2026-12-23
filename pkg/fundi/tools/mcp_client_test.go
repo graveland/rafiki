@@ -504,6 +504,90 @@ func TestMCPClientConcurrentCallsMakeOneDial(t *testing.T) {
 	}
 }
 
+// At most mcpConnectLimit MCP connection attempts run at once, and a caller
+// waiting past the limit still stops at its own context deadline.
+func TestMCPClientBoundsConcurrentConnectionAttempts(t *testing.T) {
+	c := assert.NewAborting(t)
+	release := make(chan struct{})
+	started := make(chan struct{}, mcpConnectLimit+1)
+	var active, peak atomic.Int32
+	newBlockingClient := func(name string) *MCPClient {
+		return NewMCPClient(MCPServer{
+			Name: name, Digest: "d",
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				n := active.Add(1)
+				for {
+					p := peak.Load()
+					if n <= p || peak.CompareAndSwap(p, n) {
+						break
+					}
+				}
+				started <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+				active.Add(-1)
+				return nil, errors.New("offline")
+			},
+		}, nil)
+	}
+
+	clients := make([]*MCPClient, 0, mcpConnectLimit+1)
+	for i := 0; i < mcpConnectLimit+1; i++ {
+		cl := newBlockingClient(fmt.Sprintf("bounded-%d", i))
+		clients = append(clients, cl)
+		t.Cleanup(cl.Close)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < mcpConnectLimit; i++ {
+		cl := clients[i]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _ = cl.Tools(context.Background())
+		}()
+	}
+	for i := 0; i < mcpConnectLimit; i++ {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+			t.Fatal("a bounded attempt never dialed")
+		}
+	}
+
+	// The attempt past the limit waits for a slot, and its caller returns at
+	// its own deadline without a dial.
+	waiting := clients[mcpConnectLimit]
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	begin := time.Now()
+	_, _, err := waiting.Tools(ctx)
+	c.Error(err, "a caller waiting for a slot must fail at its own deadline")
+	c.True(errors.Is(err, context.DeadlineExceeded), "waiting caller error: %v", err)
+	c.True(time.Since(begin) < 2*time.Second, "waiting caller did not return near its deadline")
+	select {
+	case <-started:
+		t.Fatal("an attempt past the limit dialed while every slot was taken")
+	default:
+	}
+	c.Eq(int32(mcpConnectLimit), peak.Load(), "at most the limit dials at once")
+
+	// A cancelled attempt keeps no connection buffers.
+	waiting.Close()
+	waiting.mu.Lock()
+	c.Nil(waiting.attempt, "cancelled attempt was retained")
+	c.Nil(waiting.sess, "cancelled attempt session was retained")
+	c.Len(waiting.tools, 0, "cancelled attempt tools were retained")
+	waiting.mu.Unlock()
+
+	close(release)
+	wg.Wait()
+	for i := 0; i < mcpConnectLimit; i++ {
+		clients[i].Close()
+	}
+}
+
 func TestMCPClientUnavailableCallIsScrubbed(t *testing.T) {
 	c := assert.NewAborting(t)
 	const secret = "s3cr3t-value-123"

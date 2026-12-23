@@ -25,11 +25,34 @@ const (
 	mcpConnectAttemptTimeout = 60 * time.Second
 	// mcpCallConnectWait is how long a tool call waits for a connection.
 	mcpCallConnectWait = 30 * time.Second
+	// mcpConnectLimit bounds how many MCP server connection attempts this
+	// process runs at once. Each attempt holds a transport and its streaming
+	// buffers, so many parallel definitions cannot all connect at the same
+	// time; attempts past the limit wait for a free slot on their own attempt
+	// context while their callers keep waiting only up to their own deadline.
+	mcpConnectLimit = 8
 	// mcpToolListLimit is the largest tool list a server may contribute.
 	mcpToolListLimit = 1000
 	// mcpCacheOpTimeout bounds Load and Save.
 	mcpCacheOpTimeout = 5 * time.Second
 )
+
+// mcpConnectSlots is the process-wide connection-attempt semaphore: a token is
+// taken for the whole of one attempt (dial, connect and the first listing) and
+// returned when it finishes.
+var mcpConnectSlots = make(chan struct{}, mcpConnectLimit)
+
+// acquireMCPConnectSlot waits for a connection slot or ctx's end.
+func acquireMCPConnectSlot(ctx context.Context) error {
+	select {
+	case mcpConnectSlots <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func releaseMCPConnectSlot() { <-mcpConnectSlots }
 
 // mcpRedialCooldown throttles reconnection attempts after a FAILED dial: a
 // dead server would otherwise be re-dialed on every tool call the model
@@ -483,12 +506,17 @@ func canonicalizeLoadedTools(list []MCPTool, scrub func(string) string, serverNa
 	return out
 }
 
+// canonicalSchemaJSON rewrites raw through unmarshal-then-marshal, the shape
+// json.Marshal gives a map. UseNumber preserves exact digits past 2^53 so a
+// numeric schema value reaches the scrubber as written.
 func canonicalSchemaJSON(raw json.RawMessage) json.RawMessage {
 	if len(raw) == 0 {
 		return raw
 	}
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&v); err != nil {
 		return raw
 	}
 	b, err := json.Marshal(v)
@@ -622,6 +650,11 @@ func (c *MCPClient) attemptTimedOut(a *mcpConnectAttempt) {
 }
 
 func (c *MCPClient) runAttempt(a *mcpConnectAttempt) {
+	if err := acquireMCPConnectSlot(a.ctx); err != nil {
+		c.finishAttemptFailure(a, err)
+		return
+	}
+	defer releaseMCPConnectSlot()
 	srv := c.serverSnapshot()
 	if srv.Dial == nil {
 		c.finishAttemptFailure(a, fmt.Errorf("mcp: server %q has no dial function", srv.Name))
@@ -762,6 +795,10 @@ func (c *MCPClient) finishAttemptFailure(a *mcpConnectAttempt, cause error) {
 	if c.attempt == a {
 		c.attempt = nil
 	}
+	// A failed or cancelled attempt retains no connection buffers.
+	a.sess = nil
+	a.health = nil
+	a.tools = nil
 	closed := c.closed
 	timedOut := a.timedOut
 	name := c.server.Name

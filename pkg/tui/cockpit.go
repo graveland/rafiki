@@ -402,6 +402,11 @@ type SpawnDefaults struct {
 	// empty slice is a declared NONE, which the row shows as "none" because a
 	// blank row means ABSENT (the daemon's own default).
 	Secrets *[]string
+	// MCPServers is the DECLARED MCP server set (the preset's or the profile's)
+	// carried through the form. The form has no row for it, so the value rides
+	// every spawn unchanged; nil is ABSENT (the daemon's default, all), and a
+	// non-nil empty slice is the explicit empty set (none).
+	MCPServers *[]string
 }
 
 // ── Model ───────────────────────────────────────────────────────────────────

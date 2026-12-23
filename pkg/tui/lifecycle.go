@@ -504,6 +504,11 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 		// Secrets is TRI-STATE and the wrapper is what carries it: nil is
 		// absent (inherit), a present empty list is none. See secretList.
 		Secrets: secretList(p.secrets),
+		// McpServers is the caller's declared server set (preset or profile),
+		// carried through the form unchanged: the form has no row for it, so
+		// leaving it off the wire would hand the spawn ALL servers instead of
+		// the narrowed set the caller resolved.
+		McpServers: stringList(p.mcpServers),
 	}
 	// ProviderKeys rides only when the form's key row named one: nil stays
 	// absent, so the daemon's parent, source, preset, default and central

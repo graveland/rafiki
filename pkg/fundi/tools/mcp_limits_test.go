@@ -48,6 +48,35 @@ func TestMCPSchemaAcceptableMatchesTheSDKKeyExactly(t *testing.T) {
 	c.False(mcpSchemaAcceptable(nil), "empty")
 }
 
+// A numeric or boolean schema value is scrubbed like text, and exact digits
+// past 2^53 survive the decode so a numeric secret still matches.
+func TestScrubMCPToolScrubsNumericSchemaValues(t *testing.T) {
+	c := assert.NewAborting(t)
+	const smallReward = "987654321"
+	const bigSecret = "9876543210000000001"
+	const bigMarker = "[secret:svc.big]"
+	const smallMarker = "[secret:svc.small]"
+	scrub := func(s string) string {
+		s = strings.ReplaceAll(s, bigSecret, bigMarker)
+		return strings.ReplaceAll(s, smallReward, smallMarker)
+	}
+
+	kept, ok := scrubMCPTool(MCPTool{
+		Name: "good",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{
+			"small":{"type":"number","default":987654321},
+			"big":{"type":"number","default":9876543210000000001},
+			"flag":{"type":"boolean","default":true}}}`),
+	}, scrub)
+	c.True(ok, "a schema with scrubbable numeric values is kept")
+	raw := string(kept.InputSchema)
+	c.NotStrContains(raw, smallReward, "numeric schema default survived scrubbing: %s", raw)
+	c.NotStrContains(raw, bigSecret, "a numeric secret past 2^53 survived scrubbing: %s", raw)
+	c.StrContains(raw, `"default":"`+smallMarker+`"`, "numeric default becomes the scrubbed text: %s", raw)
+	c.StrContains(raw, `"default":"`+bigMarker+`"`, ">2^53 value becomes the scrubbed text: %s", raw)
+	c.StrContains(raw, `"default":true`, "an unchanged boolean stays a boolean: %s", raw)
+}
+
 func TestScrubMCPToolDropsSecretNameAndBrokenSchema(t *testing.T) {
 	c := assert.NewAborting(t)
 	const secret = "s3cr3tvalue123"

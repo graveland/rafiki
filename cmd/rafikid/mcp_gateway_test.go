@@ -1057,6 +1057,70 @@ func TestGatewayReplacedServerRecoversOnExistingSession(t *testing.T) {
 	ck.Contains(gatewayToolNames(t, cs), "echo", "tools listed after replacement on the same session")
 }
 
+// A replaced server's CHANGED tool list does not reach a session that already
+// listed the old one: the successor keeps the first list until the child is
+// relaunched, while calls route to the new upstream.
+func TestGatewayReplacementKeepsTheFirstListUntilRelaunch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	oldUp := newGatewayUpstream(t)
+	newUp := newGatewayUpstream(t)
+	newUp.addLateTool("only_on_new")
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, fmt.Sprintf(
+		`{"mcpServers":{"a":{"url":%q}}}`, oldUp.url)))
+
+	badPool, err := pgxpool.New(context.Background(),
+		"postgres://postgres@127.0.0.1:1/postgres?sslmode=disable&connect_timeout=1")
+	ck.NoError(err, "bad pool")
+	t.Cleanup(badPool.Close)
+
+	f := newMCPFixture(t)
+	t.Cleanup(func() { f.c.closeMCPGatewayOwner(f.owner) })
+	policy, err := mcpoauth.Config{
+		AllowHosts:     []string{"127.0.0.1"},
+		AllowCIDRs:     []string{"127.0.0.1/32"},
+		AllowHTTPHosts: []string{"127.0.0.1"},
+	}.Policy()
+	ck.NoError(err, "policy")
+	f.c.mcpOAuth = &mcpOAuth{policy: policy, log: discardLogger()}
+	liveDefs := f.c.mcpDefs
+	f.c.mcpDefs = &mcpDefinitions{store: mcpdefsdb.New(badPool), c: f.c}
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_changed", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	_, err = liveDefs.store.Put(context.Background(), f.owner, mcpdefs.Definition{
+		Name: "a", Method: mcpdefs.MethodHTTP, URL: newUp.url,
+	})
+	ck.NoError(err, "put definition")
+	tok := f.c.mintMCPToken("c_changed")
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	ts := mountGatewayFace(t, face, f.c)
+	cs := connectGatewayPath(t, ts, "/mcp/s/a", tok)
+
+	original := gatewayToolNames(t, cs)
+	ck.Contains(original, "echo", "tools listed before the replacement")
+	ck.NotContains(original, "only_on_new", "the old server has no only_on_new")
+
+	f.c.mcpDefs = liveDefs
+	ck.EqDiff(original, gatewayToolNames(t, cs), "a changed tool list must not reach an existing session")
+	ck.NotContains(gatewayToolNames(t, cs), "only_on_new", "the replacement's new tool waits for relaunch")
+	newCalls := newUp.calls.Load()
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "echo", Arguments: map[string]any{"message": "after"},
+	})
+	ck.NoError(err, "call after replacement")
+	ck.False(res.IsError, "call after replacement isError: %s", gatewayText(res))
+	ck.Eq("echo: after", gatewayText(res), "call after replacement text")
+	ck.Eq(newCalls+1, newUp.calls.Load(), "the replacement upstream served the call")
+
+	// A relaunch resolves the new server afresh and picks up its list.
+	f.c.closeMCPGateway("c_changed")
+	cs2 := connectGatewayPath(t, ts, "/mcp/s/a", tok)
+	ck.Contains(gatewayToolNames(t, cs2), "only_on_new", "a relaunched child sees the new server's tool list")
+}
+
 // A server removed by a successful resolution is refused with the same 404 on
 // an existing session, so the client starts a new session.
 func TestGatewayRemovedServerAnswersTheSame404OnExistingSession(t *testing.T) {

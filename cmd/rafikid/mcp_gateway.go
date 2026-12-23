@@ -116,6 +116,7 @@ func (ch *mcpGatewayChild) merge(servers []tools.MCPServer) []*mcpGatewayServer 
 			if old.server.Digest == s.Digest {
 				continue
 			}
+			next.adoptListed(old)
 			old.setReplacement(next)
 			closing = append(closing, old)
 		}
@@ -152,6 +153,31 @@ func (s *mcpGatewayServer) setReplacement(next *mcpGatewayServer) {
 	s.mu.Lock()
 	s.replacement = next
 	s.mu.Unlock()
+}
+
+// adoptListed hands old's kept first tool list to its successor, so a server
+// replaced during a recovery keeps serving the child the list it first saw
+// until the child is relaunched. Calls still route to the successor through
+// current.
+func (s *mcpGatewayServer) adoptListed(old *mcpGatewayServer) {
+	old.mu.Lock()
+	listed := append([]tools.MCPTool(nil), old.listed...)
+	listedSet := old.listedSet
+	old.mu.Unlock()
+	if listedSet {
+		s.seedListed(listed)
+	}
+}
+
+// seedListed installs ts as the server's first list if it has none yet.
+func (s *mcpGatewayServer) seedListed(ts []tools.MCPTool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.listedSet || s.closed {
+		return
+	}
+	s.listed = append([]tools.MCPTool(nil), ts...)
+	s.listedSet = true
 }
 
 // current follows replacement links to the server object now serving this
@@ -380,7 +406,11 @@ func (s *mcpGatewayServer) listTools(ctx context.Context, scrub func(string) str
 	}
 	if s.listedSet {
 		ts := append([]tools.MCPTool(nil), s.listed...)
+		replacement := s.replacement
 		s.mu.Unlock()
+		if replacement != nil {
+			replacement.current().seedListed(ts)
+		}
 		return ts
 	}
 	client := s.client
@@ -406,7 +436,11 @@ func (s *mcpGatewayServer) listTools(ctx context.Context, scrub func(string) str
 		s.listedSet = true
 	}
 	ts = append([]tools.MCPTool(nil), s.listed...)
+	replacement := s.replacement
 	s.mu.Unlock()
+	if replacement != nil {
+		replacement.current().seedListed(ts)
+	}
 	return ts
 }
 

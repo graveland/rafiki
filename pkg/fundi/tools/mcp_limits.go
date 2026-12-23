@@ -141,6 +141,18 @@ func mcpScrubJSONValue(v any, scrub func(string) string) any {
 	switch x := v.(type) {
 	case string:
 		return scrub(x)
+	case json.Number, float64, bool:
+		// A numeric or boolean scalar is serialized and scrubbed as text so a
+		// secret that happens to be a number (a schema default, an enum value)
+		// is redacted too. UseNumber keeps exact digits past 2^53.
+		raw, err := json.Marshal(x)
+		if err != nil {
+			return v
+		}
+		if scrubbed := scrub(string(raw)); scrubbed != string(raw) {
+			return scrubbed
+		}
+		return v
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {

@@ -118,6 +118,24 @@ func TestWantsSessionExecutor(t *testing.T) {
 	}
 }
 
+// The form has no MCP server row, so the defaults must carry the profile's or
+// preset's set or the form spawn would drop it and get every server.
+func TestCreateFormDefaultsCarryTheMCPServersSet(t *testing.T) {
+	c := assert.NewCollecting(t)
+	none := []string{}
+	got := createFormDefaults(protocol.SpawnRequest{Cwd: "/tmp/x", MCPServers: none})
+	c.Require().NotNil(got.MCPServers, "a declared empty set must reach the form")
+	c.Len(*got.MCPServers, 0, "none carries no items")
+
+	named := []string{"github"}
+	got = createFormDefaults(protocol.SpawnRequest{Cwd: "/tmp/x", MCPServers: named})
+	c.Require().NotNil(got.MCPServers, "a declared set must reach the form")
+	c.EqDeep([]string{"github"}, *got.MCPServers, "the set rides unchanged")
+
+	got = createFormDefaults(protocol.SpawnRequest{Cwd: "/tmp/x"})
+	c.Nil(got.MCPServers, "an absent declaration stays absent")
+}
+
 // The form must be prefilled with exactly what a bare create would have
 // spawned -- the preset name included, so accepting the form spawns with it
 // (create's own Long help). The model prefill stays empty under a preset:
