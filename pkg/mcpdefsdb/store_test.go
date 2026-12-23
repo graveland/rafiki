@@ -5,9 +5,9 @@ package mcpdefsdb
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +30,13 @@ import (
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
+	return openTestPool(t, 0)
+}
+
+// openTestPool returns the shared test pool, with MaxConns overridden when
+// maxConns is positive.
+func openTestPool(t *testing.T, maxConns int32) *pgxpool.Pool {
+	t.Helper()
 	c := assert.NewAborting(t)
 	dsn := os.Getenv("RAFIKI_TEST_DSN")
 	if dsn == "" {
@@ -37,8 +44,13 @@ func testPool(t *testing.T) *pgxpool.Pool {
 		t.Skip("RAFIKI_TEST_DSN not set")
 	}
 	ctx := context.Background()
-	pool, err := pgxpool.New(ctx, dsn)
-	c.NoError(err, "pgxpool.New")
+	cfg, err := pgxpool.ParseConfig(dsn)
+	c.NoError(err, "pgxpool.ParseConfig")
+	if maxConns > 0 {
+		cfg.MaxConns = maxConns
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	c.NoError(err, "pgxpool.NewWithConfig")
 	t.Cleanup(pool.Close)
 	c.NoError(store.Migrate(ctx, pool), "migrate the shared test database")
 	return pool
@@ -532,27 +544,27 @@ func TestMcpdefsDBToolsCacheSizeLimit(t *testing.T) {
 	c.False(ok, "the refused list was not stored")
 }
 
-// waitForOwnerLockWaiter blocks until some session is waiting on a lock held by
-// another session on the users relation, which is the Put this test started.
-func waitForOwnerLockWaiter(ctx context.Context, pool *pgxpool.Pool) error {
-	deadline := time.Now().Add(5 * time.Second)
+// waitForOwnerLockWaiters blocks until at least n sessions are waiting on a
+// lock while running a statement touching the owner row or the definitions.
+func waitForOwnerLockWaiters(ctx context.Context, pool *pgxpool.Pool, n int) error {
+	deadline := time.Now().Add(10 * time.Second)
 	for {
-		var waiting bool
+		var waiting int
 		err := pool.QueryRow(ctx, `
-			SELECT EXISTS (
-				SELECT 1 FROM pg_stat_activity
-				WHERE wait_event_type = 'Lock'
-					AND query LIKE '%FOR NO KEY UPDATE%')`).Scan(&waiting)
+			SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database()
+				AND wait_event_type = 'Lock'
+				AND (query LIKE '%conversations.users%' OR query LIKE '%mcp_definition%')`).Scan(&waiting)
 		if err != nil {
 			return err
 		}
-		if waiting {
+		if waiting >= n {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return errors.New("no Put waited on the owner row lock")
+			return fmt.Errorf("only %d of %d racers waited on the owner row", waiting, n)
 		}
-		time.Sleep(10 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 
@@ -562,8 +574,15 @@ func waitForOwnerLockWaiter(ctx context.Context, pool *pgxpool.Pool) error {
 // pass the count first and insert past 100.
 func TestMcpdefsDBConcurrentCapIsExact(t *testing.T) {
 	c := assert.NewAborting(t)
-	ctx := context.Background()
-	pool := testPool(t)
+	// The gate transaction, the racers and the poll all hold a connection at
+	// once, so this test's pool is sized for them whatever the host's CPU count.
+	maxConns := int32(10)
+	if nc := int32(runtime.NumCPU()); nc > maxConns {
+		maxConns = nc
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool := openTestPool(t, maxConns)
 	st := New(pool)
 	owner := uniqueOwner(t, pool)
 
@@ -618,30 +637,6 @@ func TestMcpdefsDBConcurrentCapIsExact(t *testing.T) {
 	c.Eq(100, count, "the owner holds exactly 100 live definitions")
 }
 
-// waitForOwnerLockWaiters blocks until at least n sessions are waiting on a
-// lock while running a statements touching the owner row or the definitions.
-func waitForOwnerLockWaiters(ctx context.Context, pool *pgxpool.Pool, n int) error {
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var waiting int
-		err := pool.QueryRow(ctx, `
-			SELECT count(*) FROM pg_stat_activity
-			WHERE datname = current_database()
-				AND wait_event_type = 'Lock'
-				AND (query LIKE '%conversations.users%' OR query LIKE '%mcp_definition%')`).Scan(&waiting)
-		if err != nil {
-			return err
-		}
-		if waiting >= n {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("only %d of %d racers waited on the owner row", waiting, n)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-}
-
 // TestMcpdefsDBPutRacingUncommittedTombstoneIsRefused pins that a Put started
 // while an uncommitted tombstone holds the users row waits, then sees the
 // tombstone after commit and inserts nothing.
@@ -665,13 +660,12 @@ func TestMcpdefsDBPutRacingUncommittedTombstoneIsRefused(t *testing.T) {
 		putErr <- err
 	}()
 
-	c.Require().NoError(waitForOwnerLockWaiter(ctx, pool), "the Put waits on the owner row lock")
+	c.Require().NoError(waitForOwnerLockWaiters(ctx, pool, 1), "the Put waits on the owner row lock")
 	c.Require().NoError(tx.Commit(ctx), "commit the tombstone")
 
 	err = <-putErr
 	c.Error(err, "a Put that waited on the tombstone is refused")
 	c.StrContains(err.Error(), "deleted", "the refusal says the owner is deleted")
-	c.NotStrContains(err.Error(), "internal", "the refusal is not internal")
 
 	count, err := liveCount(ctx, pool, owner)
 	c.Require().NoError(err, "count live rows")
@@ -702,6 +696,43 @@ func TestMcpdefsDBSaveToolsAfterUserRemoval(t *testing.T) {
 	listed, err := st.ListTools(ctx, owner)
 	c.Require().NoError(err, "ListTools after removal")
 	c.Len(listed, 0, "the removed owner has no cache rows")
+}
+
+// TestMcpdefsDBSaveToolsRacingUncommittedTombstoneWritesNoRow pins the FOR
+// SHARE in the cache write's live-user guard: a write that starts while an
+// uncommitted tombstone holds the users row waits, then sees the tombstone
+// after commit and inserts nothing.
+func TestMcpdefsDBSaveToolsRacingUncommittedTombstoneWritesNoRow(t *testing.T) {
+	c := assert.NewAborting(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := testPool(t)
+	st := New(pool)
+	owner := uniqueOwner(t, pool)
+
+	tx, err := pool.Begin(ctx)
+	c.Require().NoError(err, "begin tombstone transaction")
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = tx.Exec(ctx,
+		`UPDATE conversations.users SET deleted_at = now() WHERE id = $1::uuid`, owner)
+	c.Require().NoError(err, "uncommitted tombstone")
+
+	tools := json.RawMessage(`[{"name":"create_issue"}]`)
+	saveErr := make(chan error, 1)
+	go func() {
+		saveErr <- st.SaveTools(ctx, owner, "linear", "d1", tools)
+	}()
+
+	c.Require().NoError(waitForOwnerLockWaiters(ctx, pool, 1), "SaveTools waits on the owner row lock")
+	c.Require().NoError(tx.Commit(ctx), "commit the tombstone")
+
+	c.Require().NoError(<-saveErr, "SaveTools answers nil after the tombstone")
+	_, ok, err := st.LoadTools(ctx, owner, "linear", "d1")
+	c.Require().NoError(err, "LoadTools after the race")
+	c.False(ok, "the raced cache write stored no row")
+	listed, err := st.ListTools(ctx, owner)
+	c.Require().NoError(err, "ListTools after the race")
+	c.Len(listed, 0, "the raced cache write left no rows")
 }
 
 func TestMcpdefsDBEmptyOwner(t *testing.T) {

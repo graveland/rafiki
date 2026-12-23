@@ -235,7 +235,10 @@ func (d Definition) validateHeaders() error {
 	seen := make(map[string]string, len(names))
 	for _, name := range names {
 		if !isHeaderToken(name) {
-			if tokenNameSafe(name) {
+			// isHeaderToken is false only for an empty name or a byte outside
+			// the token set; an empty name is safe to quote, anything else could
+			// be a pasted credential.
+			if name == "" {
 				return fmt.Errorf("mcp definition %q: header name %q is not a valid HTTP token", d.Name, name)
 			}
 			return fmt.Errorf("mcp definition %q: header name is not a valid HTTP token", d.Name)
@@ -311,23 +314,6 @@ func isHeaderToken(s string) bool {
 	if s == "" {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
-			continue
-		}
-		if strings.IndexByte(headerTokenChars, c) >= 0 {
-			continue
-		}
-		return false
-	}
-	return true
-}
-
-// tokenNameSafe reports whether every byte of s is in the RFC 7230 token set,
-// the empty string included. A name outside the set is refused without quoting
-// it, because the text could be a pasted credential.
-func tokenNameSafe(s string) bool {
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {

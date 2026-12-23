@@ -394,13 +394,17 @@ func (s *Store) SaveTools(ctx context.Context, ownerKey, server, digest string, 
 	}
 	// The guard keeps a cache write from recreating a removed user's row: an
 	// empty ownerKey is the ownerless key, and any other ownerKey must name a
-	// live user. The ON CONFLICT branch only runs for a row the SELECT produced.
+	// live user. FOR SHARE serializes the guard with the tombstone UPDATE of
+	// users.deleted_at: if that UPDATE was in flight, the lock wait rechecks
+	// the row under READ COMMITTED and the EXISTS turns false. The ON CONFLICT
+	// branch only runs for a row the SELECT produced.
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO conversations.mcp_tool_cache (owner_key, server, digest, tools, fetched_at)
 		SELECT $1::text, $2::text, $3::text, $4::jsonb, now()
 		WHERE $1::text = '' OR EXISTS (
 			SELECT 1 FROM conversations.users u
-			WHERE u.id::text = $1::text AND u.deleted_at IS NULL)
+			WHERE u.id::text = $1::text AND u.deleted_at IS NULL
+			FOR SHARE)
 		ON CONFLICT (owner_key, server)
 		DO UPDATE SET digest = EXCLUDED.digest, tools = EXCLUDED.tools, fetched_at = now()`,
 		ownerKey, server, digest, raw)
