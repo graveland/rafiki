@@ -125,14 +125,6 @@ func (f *defsFixture) list(token string) *rafikiv1.ListMcpDefinitionsResponse {
 	return resp.Msg
 }
 
-func (f *defsFixture) del(token, name string) {
-	f.t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	_, err := f.client.DeleteMcpDefinition(ctx, authorize(token, connect.NewRequest(&rafikiv1.DeleteMcpDefinitionRequest{Name: name})))
-	assert.NewAborting(f.t).NoError(err, "DeleteMcpDefinition(%s)", name)
-}
-
 func (f *defsFixture) test(token, name string) *rafikiv1.TestMcpDefinitionResponse {
 	f.t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -653,7 +645,7 @@ func TestMCPDefinitionsTwoTokensOneMachine(t *testing.T) {
 
 // TestMCPDefinitionsExecutorOfflineAtSpawn: with a saved tool list the agent
 // starts while its executor is offline, has the tools, gets the unavailable
-// error, and succeeds once the executor connects — with byte-identical tools
+// error, and succeeds once the executor connects, with byte-identical tools
 // in every model request.
 func TestMCPDefinitionsExecutorOfflineAtSpawn(t *testing.T) {
 	t.Parallel()
