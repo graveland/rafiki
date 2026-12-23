@@ -55,6 +55,7 @@ func TestProviderRegistryStartup(t *testing.T) {
 		name, contents, want string
 		makeSpecial          func(string) error
 		args                 []string
+		implicit             bool
 	}{
 		{name: "missing", want: "file not found"},
 		{name: "standalone fundi missing", want: "file not found", args: []string{"fundi", "--model", "anthropic/claude-test"}},
@@ -64,6 +65,7 @@ func TestProviderRegistryStartup(t *testing.T) {
 		{name: "unreadable", contents: valid, makeSpecial: func(path string) error { return os.Chmod(path, 0) }, want: "cannot open file for reading"},
 		{name: "directory", makeSpecial: func(path string) error { return os.Mkdir(path, 0o700) }, want: "not a regular file"},
 		{name: "fifo", makeSpecial: func(path string) error { return syscall.Mkfifo(path, 0o600) }, want: "not a regular file"},
+		{name: "implicit malformed", contents: "default_provider = [\"" + secret, want: "invalid TOML", implicit: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.name == "unreadable" && os.Geteuid() == 0 {
@@ -72,6 +74,12 @@ func TestProviderRegistryStartup(t *testing.T) {
 			ck := assert.NewAborting(t)
 			dir := t.TempDir()
 			path := filepath.Join(dir, "registry.toml")
+			provEnv := "RAFIKI_PROVIDERS=" + path
+			if tc.implicit {
+				path = filepath.Join(dir, "rafiki", "providers.toml")
+				provEnv = "RAFIKI_PROVIDERS="
+				ck.NoError(os.MkdirAll(filepath.Dir(path), 0o700), "make implicit config directory")
+			}
 			if tc.contents != "" {
 				ck.NoError(os.WriteFile(path, []byte(tc.contents), 0o600), "write fixture")
 			}
@@ -88,14 +96,18 @@ func TestProviderRegistryStartup(t *testing.T) {
 			cmd := exec.CommandContext(ctx, daemonBinary(), args...)
 			cmd.Env = append(os.Environ(), "HOME="+dir, "XDG_CONFIG_HOME="+dir,
 				"XDG_STATE_HOME="+dir, "XDG_RUNTIME_DIR="+dir, "RAFIKI_CONFIG="+filepath.Join(dir, "rafikid.toml"),
-				"RAFIKI_SOCKET="+socket, "RAFIKI_DB=embedded", "RAFIKI_PROVIDERS="+path)
+				"RAFIKI_SOCKET="+socket, "RAFIKI_DB=embedded", provEnv)
 			cmd.Env = append(cmd.Env, noRealProviderEnv()...)
 			cmd.Env = append(cmd.Env, proxyEnv...)
 			out, err := cmd.CombinedOutput()
 			var exit *exec.ExitError
 			ck.Eq(true, errors.As(err, &exit), "process must refuse startup: %v\n%s", err, out)
 			ck.Eq(1, exit.ExitCode(), "registry refusal must not hit the context timeout: %s", out)
-			ck.StrContains(string(out), "provider registry (RAFIKI_PROVIDERS=", "explicit failure")
+			if tc.implicit {
+				ck.StrContains(string(out), "providers: "+path, "implicit failure names the file")
+			} else {
+				ck.StrContains(string(out), "provider registry (RAFIKI_PROVIDERS=", "explicit failure")
+			}
 			ck.StrContains(string(out), tc.want, "failure reason")
 			ck.NotStrContains(string(out), secret, "diagnostic must redact registry contents")
 			ck.NotStrContains(string(out), "listening", "no listen announcement")
@@ -108,7 +120,6 @@ func TestProviderRegistryStartup(t *testing.T) {
 	for _, tc := range []struct{ name, log string }{
 		{"valid explicit", `msg="provider registry loaded" providers=[anthropic]` + "\n"},
 		{"implicit missing", `msg="provider registry loaded" providers="[anthropic openrouter]"` + "\n"},
-		{"implicit malformed", `msg="could not load provider registry; continuing with defaults"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ck := assert.NewAborting(t)
@@ -119,11 +130,6 @@ func TestProviderRegistryStartup(t *testing.T) {
 				ck.NoError(os.WriteFile(path, []byte(valid), 0o600), "write valid registry")
 			}
 			configDir := t.TempDir()
-			if tc.name == "implicit malformed" {
-				dir := filepath.Join(configDir, "rafiki")
-				ck.NoError(os.Mkdir(dir, 0o700), "make implicit config directory")
-				ck.NoError(os.WriteFile(filepath.Join(dir, "providers.toml"), []byte("default_provider = [\""+secret), 0o600), "write malformed implicit registry")
-			}
 			env := append([]string{"XDG_CONFIG_HOME=" + configDir, "RAFIKI_CONFIG=" + filepath.Join(configDir, "rafikid.toml"),
 				"RAFIKI_PROVIDERS=" + path}, proxyEnv...)
 			d := bootDaemonDB(t, "provider-registry-startup", env...)

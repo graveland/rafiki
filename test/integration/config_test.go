@@ -108,6 +108,38 @@ func TestDaemonConfigInvalidFileDoesNotStopFundiSubprocess(t *testing.T) {
 	c.StrContains(string(output), "max_depth")
 }
 
+// A present-but-invalid oidc.toml refuses daemon startup like every other
+// config file: running with login silently disabled hides the misconfiguration.
+func TestDaemonConfigInvalidOIDCFileRefusesStartup(t *testing.T) {
+	dsn := os.Getenv("RAFIKI_TEST_DSN")
+	if dsn == "" {
+		t.Skip("RAFIKI_TEST_DSN not set")
+	}
+	c := assert.NewAborting(t)
+	home := t.TempDir()
+	configDir := filepath.Join(home, "rafiki")
+	c.NoError(os.MkdirAll(configDir, 0o700), "make config dir")
+	// A valid TOML document whose contents fail validation: an https or
+	// loopback issuer is required.
+	const broken = "issuer = \"ftp://not-https.example\"\n" +
+		"client_id = \"test-client\"\n" +
+		"client_secret_env = \"RAFIKI_TEST_OIDC_CLIENT_SECRET\"\n" +
+		"email_domains = [\"example.test\"]\n"
+	c.NoError(os.WriteFile(filepath.Join(configDir, "oidc.toml"), []byte(broken), 0o600), "write broken oidc.toml")
+	env := append(subprocessEnv(), daemonFixtureEnv(t, home)...)
+	env = append(env, "HOME="+home, "RAFIKI_ENV_FILE=", "RAFIKI_DB="+dsn,
+		"OTEL_SDK_DISABLED=true", "RAFIKI_DAEMON_ID="+nextDaemonID())
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, daemonBinary())
+	cmd.Env, cmd.Dir = env, home
+	output, err := cmd.CombinedOutput()
+	c.Error(err, "daemon must refuse a broken oidc.toml")
+	c.StrContains(string(output), "oidc.toml", "names the config file")
+	c.StrContains(string(output), "must be an https URL", "validation error")
+	c.NotStrContains(string(output), "listening", "no listen announcement")
+}
+
 func TestDaemonConfigMigrationChecksInheritedPGPasswordBeforeFold(t *testing.T) {
 	const (
 		migratedPassword = "synthetic-password-from-dsn"

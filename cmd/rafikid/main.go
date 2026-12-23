@@ -374,8 +374,8 @@ type runDaemonOpts struct {
 	LogLevel string
 }
 
-// runDaemon configures logging and loads any explicit registry before handing
-// off to the runtime. A nil set defers implicit registry selection to the runtime.
+// runDaemon configures logging and loads the provider registry before handing
+// off to the runtime.
 func runDaemon(opts runDaemonOpts, start func(runDaemonOpts, *providers.Set) error) error {
 	level, err := resolveLogLevel(opts.LogLevel)
 	if err != nil {
@@ -388,14 +388,15 @@ func runDaemon(opts runDaemonOpts, start func(runDaemonOpts, *providers.Set) err
 		Level: level,
 	}))))
 
-	// An explicitly configured registry is a startup requirement. Check it
-	// before touching state, starting embedded Postgres, or opening any clients.
-	var prov *providers.Set
-	if path := paths.Get(paths.Providers); path != "" {
-		prov, err = providers.LoadExplicit(path)
-		if err != nil {
-			return err
-		}
+	// The provider registry is a startup requirement, explicit or implicit.
+	// Check it before touching state, starting embedded Postgres, or opening
+	// any clients: a file that exists and fails to load refuses startup, never
+	// falls back to the built-in registry (which would silently hide every
+	// provider the operator configured). Only an ABSENT implicit file yields
+	// the built-ins, inside providers.Load.
+	prov, err := providers.LoadConfigured()
+	if err != nil {
+		return err
 	}
 
 	return start(opts, prov)
@@ -466,6 +467,16 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	rcfg, err := rafikidconfig.Load(paths.DaemonConfigFile())
 	if err != nil {
 		slog.Error("rafikid.toml", "error", err)
+		os.Exit(1)
+	}
+
+	// oidc.toml is optional (a missing file means login is not configured),
+	// but an existing file that fails to load refuses startup like the other
+	// config files: running with login silently disabled hides the
+	// misconfiguration.
+	oidcCfg, err := oidclogin.LoadConfig(paths.OIDCFile())
+	if err != nil {
+		slog.Error("oidc.toml", "file", paths.OIDCFile(), "error", err)
 		os.Exit(1)
 	}
 
@@ -608,17 +619,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		slog.Warn("core skills sync failed; corpus left as-is", "error", err)
 	}
 
-	// Only the implicit XDG path may fall back to the built-in registry.
-	var registryErr error
-	if prov == nil {
-		prov, registryErr = providers.Load(paths.ProvidersFile())
-	}
-	if registryErr != nil {
-		slog.Error("could not load provider registry; continuing with defaults", "error", registryErr)
-		prov = providers.Default()
-	} else {
-		slog.Info("provider registry loaded", "providers", prov.Names())
-	}
+	// The registry was loaded in runDaemon, before state or the database: a
+	// provider file that exists and does not load has already refused startup.
+	slog.Info("provider registry loaded", "providers", prov.Names())
 
 	// Per-owner provider credentials: the ChatGPT subscription login, its
 	// access-token cache, its idle sweep and the login backend the Connect
@@ -697,15 +700,10 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		os.Exit(1)
 	}
 
-	// OIDC login configuration (oidc.toml). A broken file must not stop the
-	// daemon: log it and run with login unconfigured — `rafiki login` then
-	// answers FailedPrecondition, and nothing else is affected. A missing
-	// file is the ordinary state and logs once at Info.
-	oidcCfg, oidcErr := oidclogin.LoadConfig(paths.OIDCFile())
+	// OIDC login is unconfigured when oidc.toml is absent (oidcCfg == nil);
+	// a missing file is the ordinary state and logs once at Info.
 	var oidcSvc *oidclogin.Service
 	switch {
-	case oidcErr != nil:
-		slog.Error("could not load OIDC login configuration; login disabled", "file", paths.OIDCFile(), "error", oidcErr)
 	case oidcCfg == nil:
 		slog.Info("OIDC login not configured")
 	case pool == nil || userStore == nil:

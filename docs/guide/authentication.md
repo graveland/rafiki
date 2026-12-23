@@ -46,9 +46,9 @@ also accepts the redirect URL pasted on stdin (an `ssh -L` forward landing on
 another machine, a headless box). The flow waits 10 minutes; a
 pasted URL parses only for its query string.
 
-**`oidc.toml` keys** (all validated at daemon startup; a broken file logs and
-disables login rather than stopping the daemon — a missing file is the
-ordinary state):
+**`oidc.toml` keys** (all validated at daemon startup; a broken file refuses
+startup — the daemon logs the error and exits — while a missing file is the
+ordinary state and leaves login unconfigured):
 
 | Key | Meaning |
 |---|---|

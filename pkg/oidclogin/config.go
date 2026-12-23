@@ -62,8 +62,9 @@ type Config struct {
 
 // LoadConfig reads path. A missing file is (nil, nil) — login simply is not
 // configured, which is a daemon's ordinary state. A present-but-invalid file
-// is an error: the caller logs it and runs with login unconfigured, because a
-// mis-edited oidc.toml must never take the whole daemon down.
+// is an error, and the daemon treats it like its other config files: log it
+// and refuse to start, because running with login silently disabled hides the
+// misconfiguration.
 func LoadConfig(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if errors.Is(err, fs.ErrNotExist) {

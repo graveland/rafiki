@@ -279,7 +279,9 @@ When `RAFIKI_PROVIDERS` is unset or empty, the daemon instead checks
 `$XDG_CONFIG_HOME/rafiki/providers.toml` (normally
 `~/.config/rafiki/providers.toml`). A missing file uses the built-in Anthropic
 and OpenRouter registry. An invalid or unreadable file at this implicit path
-logs an error and uses the built-ins. The implicit path does not apply the
+refuses startup exactly as an explicit registry does: the daemon logs the
+error and exits before opening listeners, never falling back to the built-ins
+while a configured file exists. The implicit path does not apply the
 additional `base_url` checks above. In both modes, registry load errors omit
 TOML keys and values supplied by the file because they can contain credentials.
 
