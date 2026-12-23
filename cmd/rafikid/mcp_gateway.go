@@ -64,10 +64,67 @@ var errGatewayClosed = errors.New("mcp gateway is closed for this child")
 type mcpGatewayChild struct {
 	childID string
 	owner   string
+	// mu guards servers. degraded is guarded by Controller.mcpGateway.mu.
+	mu      sync.RWMutex
 	servers map[string]*mcpGatewayServer
 	// degraded marks a resolution that reported the definitions store
 	// unavailable; a later request resolves again instead of reusing it.
 	degraded bool
+}
+
+func (ch *mcpGatewayChild) server(name string) (*mcpGatewayServer, bool) {
+	ch.mu.RLock()
+	defer ch.mu.RUnlock()
+	s, ok := ch.servers[name]
+	return s, ok
+}
+
+func newGatewayChild(snap childstore.Snapshot, servers []tools.MCPServer, degraded bool) *mcpGatewayChild {
+	ch := &mcpGatewayChild{
+		childID:  snap.ChildID,
+		owner:    snap.OwnerUserID,
+		servers:  make(map[string]*mcpGatewayServer, len(servers)),
+		degraded: degraded,
+	}
+	for _, s := range servers {
+		norm := tools.NormalizeMCPName(s.Name)
+		if norm == "" {
+			continue
+		}
+		ch.servers[norm] = &mcpGatewayServer{name: norm, server: s, owner: snap.OwnerUserID}
+	}
+	return ch
+}
+
+// merge replaces ch's servers with a successful resolution: an unchanged
+// server (same digest) keeps its existing object and client, while a removed
+// or changed server is returned for closing by the caller.
+func (ch *mcpGatewayChild) merge(servers []tools.MCPServer) []*mcpGatewayServer {
+	ch.mu.Lock()
+	defer ch.mu.Unlock()
+	var closing []*mcpGatewayServer
+	keep := make(map[string]bool, len(servers))
+	for _, s := range servers {
+		norm := tools.NormalizeMCPName(s.Name)
+		if norm == "" {
+			continue
+		}
+		keep[norm] = true
+		if old, ok := ch.servers[norm]; ok {
+			if old.server.Digest == s.Digest {
+				continue
+			}
+			closing = append(closing, old)
+		}
+		ch.servers[norm] = &mcpGatewayServer{name: norm, server: s, owner: ch.owner}
+	}
+	for norm, old := range ch.servers {
+		if !keep[norm] {
+			closing = append(closing, old)
+			delete(ch.servers, norm)
+		}
+	}
+	return closing
 }
 
 type mcpGatewayServer struct {
@@ -112,19 +169,22 @@ func gatewayAllowed(ctx context.Context, ctrl *Controller, id *server.Identity, 
 	if err != nil {
 		return false
 	}
-	_, ok = child.servers[name]
+	_, ok = child.server(name)
 	return ok
 }
 
 // gatewayChildFor returns the child's gateway state, resolving its servers on
-// first use and caching them for the child's life.
+// first use. An existing successful state is reused as is. A state resolved
+// while the definitions store was unavailable retries on the next request, but
+// a failed retry leaves the live state untouched; a successful one keeps every
+// server whose digest is unchanged and closes only removed or changed ones.
 func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapshot) (*mcpGatewayChild, error) {
 	c.mcpGateway.mu.Lock()
 	if _, removed := c.mcpGateway.removedOwners[snap.OwnerUserID]; removed && snap.OwnerUserID != "" {
 		c.mcpGateway.mu.Unlock()
 		return nil, errGatewayClosed
 	}
-	if snap.Status == protocol.StatusExited {
+	if snap.Status == protocol.StatusExited && !c.spawnClaims.relaunching(snap.ChildID) {
 		c.mcpGateway.mu.Unlock()
 		return nil, errGatewayClosed
 	}
@@ -142,16 +202,6 @@ func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapsh
 		slog.Warn("mcp gateway: server resolution warnings", "child", snap.ChildID, "warnings", warnings)
 	}
 	degraded := mcpResolutionDefinitionsUnavailable(warnings)
-	ch := &mcpGatewayChild{
-		childID:  snap.ChildID,
-		owner:    snap.OwnerUserID,
-		servers:  make(map[string]*mcpGatewayServer, len(servers)),
-		degraded: degraded,
-	}
-	for _, s := range servers {
-		norm := tools.NormalizeMCPName(s.Name)
-		ch.servers[norm] = &mcpGatewayServer{name: norm, server: s, owner: snap.OwnerUserID}
-	}
 
 	c.mcpGateway.mu.Lock()
 	if _, removed := c.mcpGateway.removedOwners[snap.OwnerUserID]; removed && snap.OwnerUserID != "" {
@@ -162,26 +212,47 @@ func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapsh
 		c.mcpGateway.mu.Unlock()
 		return nil, errGatewayClosed
 	}
-	if cur, ok := c.st.Get(snap.ChildID); !ok || cur.Status == protocol.StatusExited {
+	if cur, ok := c.st.Get(snap.ChildID); !ok || (cur.Status == protocol.StatusExited && !c.spawnClaims.relaunching(snap.ChildID)) {
 		c.mcpGateway.mu.Unlock()
 		return nil, errGatewayClosed
 	}
-	var replaced *mcpGatewayChild
-	if existing := c.mcpGateway.children[snap.ChildID]; existing != nil && existing.owner == snap.OwnerUserID {
-		if !existing.degraded {
+	existing := c.mcpGateway.children[snap.ChildID]
+	if existing != nil && existing.owner != snap.OwnerUserID {
+		existing = nil
+	}
+	if existing != nil && !existing.degraded {
+		c.mcpGateway.mu.Unlock()
+		return existing, nil
+	}
+	if degraded {
+		if existing != nil {
+			// A failed retry must not replace or close the live state.
 			c.mcpGateway.mu.Unlock()
 			return existing, nil
 		}
-		replaced = existing
+		ch := newGatewayChild(snap, servers, true)
+		if c.mcpGateway.children == nil {
+			c.mcpGateway.children = make(map[string]*mcpGatewayChild)
+		}
+		c.mcpGateway.children[snap.ChildID] = ch
+		c.mcpGateway.mu.Unlock()
+		return ch, nil
 	}
+	if existing != nil {
+		closing := existing.merge(servers)
+		existing.degraded = false
+		c.mcpGateway.mu.Unlock()
+		for _, s := range closing {
+			s.close()
+		}
+		return existing, nil
+	}
+	ch := newGatewayChild(snap, servers, false)
 	if c.mcpGateway.children == nil {
 		c.mcpGateway.children = make(map[string]*mcpGatewayChild)
 	}
 	c.mcpGateway.children[snap.ChildID] = ch
 	c.mcpGateway.mu.Unlock()
-	if replaced != nil {
-		replaced.close()
-	}
 	return ch, nil
 }
 
@@ -232,7 +303,13 @@ func (c *Controller) closeMCPGatewayOwner(owner string) {
 }
 
 func (ch *mcpGatewayChild) close() {
+	ch.mu.RLock()
+	servers := make([]*mcpGatewayServer, 0, len(ch.servers))
 	for _, s := range ch.servers {
+		servers = append(servers, s)
+	}
+	ch.mu.RUnlock()
+	for _, s := range servers {
 		s.close()
 	}
 }
@@ -448,6 +525,15 @@ func gatewayScrubJSONValue(v any, scrub func(string) string) any {
 	switch x := v.(type) {
 	case string:
 		return scrub(x)
+	case float64, bool:
+		raw, err := json.Marshal(x)
+		if err != nil {
+			return x
+		}
+		if scrubbed := scrub(string(raw)); scrubbed != string(raw) {
+			return scrubbed
+		}
+		return x
 	case []any:
 		out := make([]any, len(x))
 		for i, e := range x {
@@ -457,7 +543,7 @@ func gatewayScrubJSONValue(v any, scrub func(string) string) any {
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, e := range x {
-			out[k] = gatewayScrubJSONValue(e, scrub)
+			out[scrub(k)] = gatewayScrubJSONValue(e, scrub)
 		}
 		return out
 	default:
@@ -529,7 +615,7 @@ func (f *mcpFace) getGatewayServer(r *http.Request, ctrl *Controller, name strin
 	if err != nil {
 		return nil
 	}
-	gs, ok := child.servers[name]
+	gs, ok := child.server(name)
 	if !ok {
 		return nil
 	}

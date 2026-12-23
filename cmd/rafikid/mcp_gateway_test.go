@@ -18,11 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/mcpdefs"
+	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/secrets"
@@ -482,6 +484,22 @@ func TestGatewayJSONContentScrubsBeforeEncoding(t *testing.T) {
 	ck.StrContains(txt, "[secret]", "non-text content secret scrubbed before encoding")
 	ck.NotStrContains(txt, "s3cr", "secret fragment survived in non-text content")
 	ck.NotStrContains(txt, `\u0026`, "JSON-escaped ampersand survived in non-text content")
+
+	// Object keys are scrubbed too.
+	scrubKey := func(s string) string { return strings.ReplaceAll(s, "SECRETKEY", "[key]") }
+	out = gatewayCallResult(&mcp.CallToolResult{StructuredContent: map[string]any{"SECRETKEY": 1}}, scrubKey)
+	txt = out.Content[0].(*mcp.TextContent).Text
+	ck.StrContains(txt, "[key]", "object key scrubbed")
+	ck.NotStrContains(txt, "SECRETKEY", "raw secret key survived")
+
+	// A secret carried as a JSON number is serialized and scrubbed; the
+	// scrubbed text replaces the number.
+	const numericSecret = "998877665544"
+	scrubNum := func(s string) string { return strings.ReplaceAll(s, numericSecret, "[secret]") }
+	out = gatewayCallResult(&mcp.CallToolResult{StructuredContent: map[string]any{"n": 998877665544}}, scrubNum)
+	txt = out.Content[0].(*mcp.TextContent).Text
+	ck.StrContains(txt, `"n":"[secret]"`, "numeric secret scrubbed")
+	ck.NotStrContains(txt, numericSecret, "numeric secret survived")
 }
 
 // A halted child's call never reaches the upstream.
@@ -828,9 +846,10 @@ func TestGatewayUserRmEndsUpstreamAndRefusesChild(t *testing.T) {
 		"a removed owner's child must not be served at /mcp/s/")
 }
 
-// A resolution that reported the definitions store unavailable is not cached:
-// the next request resolves again.
-func TestGatewayDegradedResolutionIsNotCached(t *testing.T) {
+// A degraded resolution keeps the live state and retries on the next request;
+// a successful retry clears the degraded mark without replacing an unchanged
+// server object.
+func TestGatewayDegradedResolutionIsRetriedWithoutReplacingLiveState(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newMCPFixture(t)
 	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{"a":{"url":"http://127.0.0.1:1/mcp"}}}`))
@@ -845,13 +864,19 @@ func TestGatewayDegradedResolutionIsNotCached(t *testing.T) {
 	cancel()
 	ch1, err := f.c.gatewayChildFor(ctx, snap)
 	ck.NoError(err, "first degraded resolution")
-	ch2, err := f.c.gatewayChildFor(ctx, snap)
-	ck.NoError(err, "second degraded resolution")
-	ck.False(ch1 == ch2, "a degraded resolution must not be reused for the child's life")
-	ch1.servers["a"].mu.Lock()
-	closed := ch1.servers["a"].closed
-	ch1.servers["a"].mu.Unlock()
-	ck.True(closed, "the replaced degraded state is closed")
+	a1, ok := ch1.server("a")
+	ck.Require().True(ok, "central server present in degraded state")
+
+	ch2, err := f.c.gatewayChildFor(context.Background(), snap)
+	ck.NoError(err, "successful retry")
+	ck.True(ch1 == ch2, "the live child state is kept across the retry")
+	a2, ok := ch2.server("a")
+	ck.Require().True(ok, "central server still present")
+	ck.True(a1 == a2, "an unchanged server keeps its object across recovery")
+	f.c.mcpGateway.mu.Lock()
+	degraded := ch2.degraded
+	f.c.mcpGateway.mu.Unlock()
+	ck.False(degraded, "a successful retry clears the degraded mark")
 }
 
 // tools/list waits at most 5 s for the upstream, then uses the saved list.
@@ -900,4 +925,102 @@ func TestGatewayRefusesExitedChildAndRebuildsAfterClose(t *testing.T) {
 	_, err = f.ctrl.gatewayChildFor(context.Background(), snap)
 	ck.Error(err, "an exited child must not be given gateway state")
 	ck.True(errors.Is(err, errGatewayClosed), "exited refusal: %v", err)
+}
+
+// A degraded resolution retries without closing the live state sessions are
+// bound to: a central server keeps its tools and calls work during and after
+// the definitions outage.
+func TestGatewaySurvivesDefinitionsOutageOnSameSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	up := newGatewayUpstream(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, fmt.Sprintf(
+		`{"mcpServers":{"a":{"url":%q}}}`, up.url)))
+
+	badPool, err := pgxpool.New(context.Background(),
+		"postgres://postgres@127.0.0.1:1/postgres?sslmode=disable&connect_timeout=1")
+	ck.NoError(err, "bad pool")
+	t.Cleanup(badPool.Close)
+
+	f := newMCPFixture(t)
+	t.Cleanup(func() { f.c.closeMCPGatewayOwner(f.owner) })
+	liveDefs := f.c.mcpDefs
+	f.c.mcpDefs = &mcpDefinitions{store: mcpdefsdb.New(badPool), c: f.c}
+	f.c.st.Insert(&childstore.Session{
+		ChildID: "c_outage", OwnerUserID: f.owner, Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain: [][]string{{secrets.LiteralPattern}},
+	})
+	tok := f.c.mintMCPToken("c_outage")
+	face := newMCPFace(discardLogger(), nil, "test")
+	face.SetController(f.c)
+	ts := mountGatewayFace(t, face, f.c)
+	cs := connectGatewayPath(t, ts, "/mcp/s/a", tok)
+
+	names := gatewayToolNames(t, cs)
+	ck.Contains(names, "echo", "tools listed during the definitions outage")
+	ck.Contains(gatewayToolNames(t, cs), "echo", "a second list on the same session still works during the outage")
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "echo", Arguments: map[string]any{"message": "outage"},
+	})
+	ck.NoError(err, "call during outage")
+	ck.False(res.IsError, "call during outage isError: %s", gatewayText(res))
+	ck.Eq("echo: outage", gatewayText(res), "call during outage text")
+
+	// Recover the definitions store. The same session keeps its tools and its
+	// upstream client.
+	f.c.mcpDefs = liveDefs
+	ck.Contains(gatewayToolNames(t, cs), "echo", "tools listed after recovery on the same session")
+	res, err = cs.CallTool(context.Background(), &mcp.CallToolParams{
+		Name: "echo", Arguments: map[string]any{"message": "recovered"},
+	})
+	ck.NoError(err, "call after recovery")
+	ck.False(res.IsError, "call after recovery isError: %s", gatewayText(res))
+	ck.Eq("echo: recovered", gatewayText(res), "call after recovery text")
+	ck.Eq(int32(1), up.initializes.Load(), "the live upstream client was kept across recovery")
+}
+
+// A degraded retry keeps the existing servers, and a successful resolution
+// closes only removed or digest-changed servers.
+func TestGatewayChildMergeKeepsUnchangedClosesChangedOrRemoved(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ch := newGatewayChild(childstore.Snapshot{ChildID: "c_m", OwnerUserID: "u"}, []tools.MCPServer{
+		{Name: "a", Digest: "d1"},
+		{Name: "b", Digest: "d2"},
+	}, false)
+	a1, _ := ch.server("a")
+	b1, _ := ch.server("b")
+
+	closing := ch.merge([]tools.MCPServer{{Name: "a", Digest: "d1"}})
+	ck.Eq(1, len(closing), "only the removed server closes")
+	ck.True(closing[0] == b1, "removed server b")
+	a2, _ := ch.server("a")
+	ck.True(a1 == a2, "unchanged server keeps its object")
+	_, ok := ch.server("b")
+	ck.False(ok, "b removed")
+
+	closing = ch.merge([]tools.MCPServer{{Name: "a", Digest: "d9"}})
+	ck.Eq(1, len(closing), "the digest-changed server closes")
+	ck.True(closing[0] == a1, "changed server a")
+	a3, _ := ch.server("a")
+	ck.False(a1 == a3, "changed server is replaced")
+}
+
+// An exited child is served while a relaunch claim is active (the window
+// between exit and activateLiveChild's row update), and refused without one.
+func TestGatewayAllowsExitedChildDuringRelaunchClaim(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	ck.NoError(f.ctrl.st.Update("c_a", func(s *childstore.Session) { s.Status = protocol.StatusExited }), "mark exited")
+	snap, ok := f.ctrl.st.Get("c_a")
+	ck.Require().True(ok, "child row")
+
+	_, err := f.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.True(errors.Is(err, errGatewayClosed), "exited child without a claim is refused: %v", err)
+
+	ck.True(f.ctrl.spawnClaims.tryClaim("c_a"), "take a relaunch claim")
+	defer f.ctrl.spawnClaims.release("c_a")
+	ch, err := f.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.NoError(err, "an exited child with an active relaunch claim is served")
+	_, ok = ch.server("a")
+	ck.True(ok, "server present during relaunch")
 }
