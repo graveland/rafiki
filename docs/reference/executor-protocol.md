@@ -1518,6 +1518,13 @@ executor forwards the four non-secret ones as `daraja serve` flags
 (`RAFIKI_DARAJA_PROXY_TOKEN`) — the same ps-visibility treatment the ticket
 gets, and for the same reason.
 
+`mcp_servers` (`repeated string`, field 13) is launch-only in the same sense:
+the executor forwards each name as a repeatable `--mcp-server <name>` flag,
+which daraja puts into `ClaudeOptions.MCPServers` (the per-child `/mcp/s/<name>`
+entries its Claude config lists). The names are normalized MCP server names
+and are not secret; no target URL, header, environment variable or argv of a
+server travels with them.
+
 `workspace_tools` (`"rafiki"`, or empty/`"native"` — the daemon resolves the
 mode before the spec is built, so the empty spelling only reaches here when the
 child kept its built-ins) is the opposite: it is
