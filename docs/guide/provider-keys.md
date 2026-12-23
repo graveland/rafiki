@@ -115,7 +115,11 @@ tool is redacted.
 
 A value that is missing or refused is marked per `(owner, provider, key name)`
 for one hour for background work, and the mark is removed when that owner's
-keys change.
+keys change. A background embedding request that fails for another reason
+(rate limit, server error, transport) defers that same `(owner, provider, key
+name)` for five minutes so other owners' work continues; that deferral shares
+the block row, so the owner's summaries and reviews for the same key pause for
+those five minutes too, and a longer live mark is never shortened by it.
 
 ## Proving which child is calling
 

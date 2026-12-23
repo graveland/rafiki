@@ -458,10 +458,14 @@ func spawnCarriesSource(req protocol.SpawnRequest) bool {
 // preset's selection and the profile's keys. Explicit wins over the preset,
 // and the preset wins over the profile; a preset's provider is never
 // overwritten by a profile key. A fork or switch keeps only explicit entries.
-// An empty result is nil so the wire field stays absent.
+// A spawn that names a parent (`--parent`) also keeps only explicit entries:
+// a child inherits its parent's selection and the daemon refuses an explicit
+// selection there, so merging the profile's keys would fail every `--parent`
+// create from a profile with keys. An empty result is nil so the wire field
+// stays absent.
 func resolveCreateProviderKeys(req protocol.SpawnRequest, presetKeys, profileKeys map[string]string) map[string]string {
 	explicit := req.ProviderKeys
-	if spawnCarriesSource(req) {
+	if spawnCarriesSource(req) || req.ParentChildID != "" {
 		if len(explicit) == 0 {
 			return nil
 		}

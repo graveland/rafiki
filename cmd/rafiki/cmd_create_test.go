@@ -2099,3 +2099,21 @@ func TestConnectSpawnRequestCarriesProviderKeys(t *testing.T) {
 	c.Require().NotNil(present.GetProviderKeys(), "non-nil is present")
 	c.EqDiff(map[string]string{"openrouter": "acme"}, present.GetProviderKeys().GetKeys(), "keys")
 }
+
+// A spawn that names a parent (--parent) inherits its parent's provider-key
+// selection and the daemon refuses an explicit selection there, so the client
+// must never merge the profile's or preset's keys into a parented spawn.
+func TestResolveCreateProviderKeysParentedSpawnSendsNoProfileKeys(t *testing.T) {
+	c := assert.NewAborting(t)
+	profileKeys := map[string]string{"openrouter": "profile", "anthropic": "work"}
+	presetKeys := map[string]string{"anthropic": "seat"}
+
+	got := resolveCreateProviderKeys(protocol.SpawnRequest{ParentChildID: "c_parent"}, presetKeys, profileKeys)
+	c.Nil(got, "a parented spawn sends no profile or preset keys")
+
+	got = resolveCreateProviderKeys(protocol.SpawnRequest{
+		ParentChildID: "c_parent",
+		ProviderKeys:  map[string]string{"openrouter": "explicit"},
+	}, presetKeys, profileKeys)
+	c.EqDeep(map[string]string{"openrouter": "explicit"}, got, "an explicit --key still rides for the daemon's refusal")
+}
