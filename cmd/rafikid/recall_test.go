@@ -838,10 +838,9 @@ func TestBackgroundEmbedKeyResolvesOwnerKeysAndNeverFallsBack(t *testing.T) {
 	c.Eq("central", resolved.Name, "central key name")
 
 	t.Setenv("PK_TEST_ANTHROPIC", "")
-	_, err = keys.backgroundEmbedKey(ctx, "anthropic", "owner-2", "")
-	c.Require().Error(err, "no keys and no central fails")
-	c.True(errors.As(err, &keyErr), "error %T must be *recall.KeyUnavailableError", err)
-	c.Eq("central", keyErr.Name, "the missing effective key is central")
+	resolved, err = keys.backgroundEmbedKey(ctx, "anthropic", "owner-2", "")
+	c.Require().NoError(err, "no keys and no central calls the endpoint unauthenticated")
+	c.Eq("", resolved.Value, "no credential")
 }
 
 // TestBackgroundEmbedClientSendsEachOwnersKey drives the real embeddings
@@ -953,13 +952,16 @@ func TestSummaryCompleterChatGPTCredentialCheckErrorSkips(t *testing.T) {
 // TestRecallSearchWithoutCentralKeyFallsBackToKeyword pins that keyword search
 // still works when no key resolves for the query embedding, with no embedding
 // request sent.
-func TestRecallSearchWithoutCentralKeyFallsBackToKeyword(t *testing.T) {
+func TestRecallSearchWithoutAnyKeyFallsBackToKeyword(t *testing.T) {
 	c := assert.NewAborting(t)
 	t.Setenv("PK_TEST_ANTHROPIC", "")
 	hits := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
-		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1]}]}`))
+		if r.Header.Get("Authorization") != "" {
+			t.Error("no key exists, so none may be sent")
+		}
+		w.WriteHeader(http.StatusUnauthorized)
 	}))
 	t.Cleanup(srv.Close)
 	set := providerKeyTestSet(srv.URL)
@@ -975,10 +977,10 @@ func TestRecallSearchWithoutCentralKeyFallsBackToKeyword(t *testing.T) {
 		Sources: []recall.Source{recall.SourceWindow},
 	}
 	got, err := recall.Search(context.Background(), st, cl, q, 5)
-	c.Require().NoError(err, "keyword search still works when no key resolves")
+	c.Require().NoError(err, "keyword search still works when the endpoint refuses")
 	c.Require().Len(got, 1, "keyword hits returned")
 	c.Eq("h1", got[0].ID, "hit id")
-	c.Eq(0, hits, "no embedding request with no usable key")
+	c.Eq(1, hits, "the configured endpoint is asked once")
 }
 
 // TestRecallEmbeddingsProviderWiresUserKeys pins buildRecallRuntime's
@@ -1590,10 +1592,12 @@ func TestSummariesOwnerDefaultNamedPrimaryNeverFailsOver(t *testing.T) {
 	}
 }
 
-// TestBackgroundKeySourceGatesProviderSelection pins that a keyless or
-// ChatGPT-login provider is unavailable when a selection exists and does not
-// name it: a named-key background job must not fail over to it with a central
-// credential. A selection naming it central (or no selection) still allows it.
+// TestBackgroundKeySourceGatesProviderSelection pins that a ChatGPT-login
+// provider is unavailable when a selection exists and does not name it: a
+// named-key background job must not fail over to it and bill the owner's
+// subscription. A selection naming it central (or no selection) still allows it.
+// Any other provider the selection leaves out gets no credential, which the
+// client never fails over with.
 func TestBackgroundKeySourceGatesProviderSelection(t *testing.T) {
 	c := assert.NewAborting(t)
 	set := providerKeyTestSet("http://127.0.0.1:0")
@@ -1602,7 +1606,10 @@ func TestBackgroundKeySourceGatesProviderSelection(t *testing.T) {
 	keys := newProviderKeys(store, func() *providers.Set { return set })
 	src := keys.SourceFromContext()
 	ctxNamed := providerkeys.WithSelection(context.Background(), "owner-1", providerkeys.Selection{"anthropic": "acme"})
-	for _, provider := range []string{"local", "chatgpt"} {
+	local, err := src(ctxNamed, "local")
+	c.Require().NoError(err, "a provider the selection leaves out")
+	c.Eq("", local.Value, "no credential")
+	for _, provider := range []string{"chatgpt"} {
 		_, err := src(ctxNamed, provider)
 		c.Require().Error(err, "provider %s absent from a named selection must be unavailable", provider)
 		var keyErr *llm.KeyUnavailableError

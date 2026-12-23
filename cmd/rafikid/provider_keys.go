@@ -22,7 +22,6 @@ import (
 	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providerkeysdb"
 	"go.graveland.dev/rafiki/pkg/providers"
-	"go.graveland.dev/rafiki/pkg/proxyenv"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -129,10 +128,11 @@ func (k *providerKeys) clock() time.Time {
 	return time.Now()
 }
 
-// providerTakesKey reports whether a provider uses an API key at all: a
-// keyless provider and a ChatGPT-login provider do not.
+// providerTakesKey reports whether a provider can be sent an API key. Only a
+// ChatGPT-login provider cannot; whether the daemon holds a central key for it
+// is a separate question (hasCentral).
 func providerTakesKey(p providers.Provider) bool {
-	return !p.Keyless() && p.Kind != providers.KindOpenAIResponsesChatGPT
+	return p.Kind != providers.KindOpenAIResponsesChatGPT
 }
 
 // takesKeyProviders returns every configured provider that takes a key, in the
@@ -178,8 +178,8 @@ func (k *providerKeys) centralProviders() []string {
 	return out
 }
 
-// requireConfiguredProvider refuses an unknown provider, a keyless one or a
-// ChatGPT-login one by name.
+// requireConfiguredProvider refuses an unknown provider or a ChatGPT-login one
+// by name.
 func (k *providerKeys) requireConfiguredProvider(provider string) (providers.Provider, error) {
 	set := k.providerSet()
 	if set == nil {
@@ -199,12 +199,6 @@ func (k *providerKeys) requireConfiguredProvider(provider string) (providers.Pro
 		return providers.Provider{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
 			Message: fmt.Sprintf("provider %q uses a ChatGPT login and takes no API key", provider),
-		}
-	}
-	if p.Keyless() {
-		return providers.Provider{}, &connectapi.ControllerError{
-			Code:    protocol.ErrInvalidArgs,
-			Message: fmt.Sprintf("provider %q is keyless and takes no API key", provider),
 		}
 	}
 	return p, nil
@@ -340,8 +334,8 @@ func (k *providerKeys) validateExplicit(ctx context.Context, owner string, expli
 }
 
 // SelectAtSpawn decides the child's provider-key selection once, at spawn. It
-// validates the request's explicit selection and refuses a model whose own
-// provider takes a key with nothing selected for it.
+// validates the request's explicit selection. A provider nothing resolves for is
+// left out, and its requests are sent without a credential.
 func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req protocol.SpawnRequest, parent *childstore.Snapshot, preset map[string]string) (providerkeys.Selection, error) {
 	if k == nil {
 		return nil, nil
@@ -379,9 +373,6 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 		}
 		sel := providerkeys.Resolve(takesKey, parentSel, nil, nil, true, nil, hasCentral)
 		dropUnresolvedCentral(sel, hasCentral)
-		if err := k.ensureModelKey(req, set, sel); err != nil {
-			return nil, err
-		}
 		return sel, nil
 	}
 
@@ -391,9 +382,6 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 		}
 		sel := providerkeys.Resolve(takesKey, nil, nil, nil, false, nil, hasCentral)
 		dropUnresolvedCentral(sel, hasCentral)
-		if err := k.ensureModelKey(req, set, sel); err != nil {
-			return nil, err
-		}
 		return sel, nil
 	}
 
@@ -449,64 +437,16 @@ func (k *providerKeys) SelectAtSpawn(ctx context.Context, owner string, req prot
 
 	sel := providerkeys.Resolve(takesKey, nil, explicit, preset, false, defaults, hasCentral)
 	dropUnresolvedCentral(sel, hasCentral)
-	if err := k.ensureModelKey(req, set, sel); err != nil {
-		return nil, err
-	}
 	return sel, nil
 }
 
 // dropUnresolvedCentral removes a selection entry that names central for a
-// provider the daemon has no central key for. An explicit central choice then
-// leaves the provider out of the map so the normal model-key refusal fires.
+// provider the daemon has no central key for.
 func dropUnresolvedCentral(sel providerkeys.Selection, hasCentral func(string) bool) {
 	for provider, name := range sel {
 		if name == providerkeys.Central && !hasCentral(provider) {
 			delete(sel, provider)
 		}
-	}
-}
-
-// ensureModelKey refuses a spawn whose model's own provider takes a key and
-// the selection has nothing for it. A missing fallback key never refuses.
-func (k *providerKeys) ensureModelKey(req protocol.SpawnRequest, set *providers.Set, sel providerkeys.Selection) error {
-	if set == nil {
-		return nil
-	}
-	if req.Kind == protocol.KindScript {
-		return nil
-	}
-	if req.APIKey != "" {
-		return nil
-	}
-	if req.Kind == protocol.KindClaude {
-		mode, err := proxyenv.ParsePassthroughMode(req.PassthroughAuth)
-		if err != nil {
-			mode = proxyenv.PassthroughAuto
-		}
-		if proxyenv.PassthroughAuthFor(mode, req.Model) {
-			return nil
-		}
-	}
-	if req.Model == "" {
-		return nil
-	}
-	p, _, err := set.Split(req.Model)
-	if err != nil {
-		return nil
-	}
-	if !providerTakesKey(p) {
-		return nil
-	}
-	if sel != nil {
-		if _, ok := sel[p.Name]; ok {
-			return nil
-		}
-	}
-	missing := &providerkeys.MissingError{Provider: p.Name}
-	return &connectapi.ControllerError{
-		Code:    protocol.ErrFailedPrecondition,
-		Message: missing.Error(),
-		Err:     missing,
 	}
 }
 
@@ -537,8 +477,7 @@ func (k *providerKeys) Value(ctx context.Context, ref providerkeys.Ref) (string,
 		}
 		key := p.APIKey()
 		if key == "" {
-			missing := &providerkeys.MissingError{Provider: ref.Provider}
-			return "", missing
+			return "", &providerkeys.MissingError{Provider: ref.Provider}
 		}
 		return key, nil
 	}
@@ -597,8 +536,8 @@ func providerKeyErrorIsDefinitive(err error) bool {
 }
 
 // selectionName returns the key name childID's current selection names for
-// provider. A nil selection means central; a non-nil map missing the provider
-// means nothing was available at spawn.
+// provider. A nil selection means central; "" means the selection leaves the
+// provider out, so it is sent no credential.
 func (k *providerKeys) selectionName(childID, owner, provider string) (string, error) {
 	if owner == "" {
 		return providerkeys.Central, nil
@@ -613,15 +552,12 @@ func (k *providerKeys) selectionName(childID, owner, provider string) (string, e
 	if snap.ProviderKeys == nil {
 		return providerkeys.Central, nil
 	}
-	name := snap.ProviderKeys[provider]
-	if name == "" {
-		return "", &providerkeys.MissingError{Provider: provider}
-	}
-	return name, nil
+	return snap.ProviderKeys[provider], nil
 }
 
 // credential resolves the credential for provider when the selection names
-// name. A keyless or ChatGPT-login provider takes no API key.
+// name. An empty name, a central key the daemon does not hold, and a
+// ChatGPT-login provider all resolve to no credential.
 func (k *providerKeys) credential(ctx context.Context, owner, provider, name string) (llm.Credential, error) {
 	if set := k.providerSet(); set != nil {
 		if p, ok := set.Get(provider); ok && !providerTakesKey(p) {
@@ -632,10 +568,13 @@ func (k *providerKeys) credential(ctx context.Context, owner, provider, name str
 		name = providerkeys.Central
 	}
 	if name == "" {
-		missing := &providerkeys.MissingError{Provider: provider}
-		return llm.Credential{}, &llm.KeyUnavailableError{Provider: provider, Err: missing}
+		return llm.Credential{ID: "central"}, nil
 	}
 	value, err := k.Value(ctx, providerkeys.Ref{Owner: owner, Provider: provider, Name: name})
+	var noCentral *providerkeys.MissingError
+	if name == providerkeys.Central && errors.As(err, &noCentral) {
+		return llm.Credential{ID: "central"}, nil
+	}
 	if err != nil {
 		return llm.Credential{}, &llm.KeyUnavailableError{Provider: provider, Err: err}
 	}
@@ -677,10 +616,10 @@ func (k *providerKeys) SourceFromContext() llm.KeySource {
 		hasSelection := ok && owner != "" && sel != nil
 		if set := k.providerSet(); set != nil {
 			if p, ok := set.Get(provider); ok && !providerTakesKey(p) {
-				// A keyless or ChatGPT-login provider sends no API key, but a
-				// selection that does not include it must still make it
-				// unavailable: otherwise a named-key background job could fail
-				// over to it with a central credential.
+				// A ChatGPT-login provider sends no API key, but a selection
+				// that does not include it must still make it unavailable:
+				// otherwise a named-key background job could fail over to it
+				// and bill the owner's subscription.
 				if hasSelection && sel[provider] != providerkeys.Central {
 					missing := &providerkeys.MissingError{Provider: provider}
 					return llm.Credential{}, &llm.KeyUnavailableError{Provider: provider, Err: missing}
@@ -690,12 +629,7 @@ func (k *providerKeys) SourceFromContext() llm.KeySource {
 		}
 		name := providerkeys.Central
 		if hasSelection {
-			n := sel[provider]
-			if n == "" {
-				missing := &providerkeys.MissingError{Provider: provider}
-				return llm.Credential{}, &llm.KeyUnavailableError{Provider: provider, Err: missing}
-			}
-			name = n
+			name = sel[provider]
 		}
 		return k.credential(ctx, owner, provider, name)
 	}
@@ -708,6 +642,10 @@ func (k *providerKeys) childKeyRef(childID, owner, provider string) (batch.KeyRe
 	name, err := k.selectionName(childID, owner, provider)
 	if err != nil {
 		return batch.KeyRef{}, &llm.KeyUnavailableError{Provider: provider, Err: err}
+	}
+	if name == "" && owner != "" {
+		missing := &providerkeys.MissingError{Provider: provider}
+		return batch.KeyRef{}, &llm.KeyUnavailableError{Provider: provider, Err: missing}
 	}
 	if name == providerkeys.Central || owner == "" {
 		return batch.CentralKey, nil
@@ -1001,8 +939,8 @@ func (c *Controller) selectProviderKeys(ctx context.Context, owner string, req p
 }
 
 // validateSettings checks an operator's provider-key selection change before
-// anything is written: an unknown name, a provider that cannot take a key, and
-// central where the daemon holds no central key are refused.
+// anything is written: an unknown name and a provider that cannot take a key
+// are refused.
 func (k *providerKeys) validateSettings(ctx context.Context, snap childstore.Snapshot, requested map[string]string) error {
 	if k == nil {
 		return &connectapi.ControllerError{
@@ -1011,7 +949,6 @@ func (k *providerKeys) validateSettings(ctx context.Context, snap childstore.Sna
 			Err:     errProviderKeysUnavailable,
 		}
 	}
-	set := k.providerSet()
 	providersList := make([]string, 0, len(requested))
 	for provider := range requested {
 		providersList = append(providersList, provider)
@@ -1049,13 +986,9 @@ func (k *providerKeys) validateSettings(ctx context.Context, snap childstore.Sna
 			return err
 		}
 		name := requested[provider]
+		// central is accepted with no central key: it is how an agent goes
+		// back to sending none.
 		if name == providerkeys.Central {
-			if !k.hasCentral(set, provider) {
-				return &connectapi.ControllerError{
-					Code:    protocol.ErrInvalidArgs,
-					Message: fmt.Sprintf("provider %q has no central API key", provider),
-				}
-			}
 			continue
 		}
 		if err := providerkeys.ValidName(name); err != nil {

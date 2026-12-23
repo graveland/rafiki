@@ -110,6 +110,8 @@ type responsesSender struct {
 	// keySourced is true when tokens resolves its credential per request from a
 	// KeySource rather than a static key.
 	keySourced bool
+	// provider names the registry entry a key-sourced sender resolves for.
+	provider string
 
 	client *http.Client
 
@@ -154,10 +156,13 @@ func newResponsesSenderFromSource(p providers.Provider, ks KeySource, rt http.Ro
 		return nil, err
 	}
 	s.keySourced = true
+	s.provider = p.Name
 	return s, nil
 }
 
 func (s *responsesSender) usesKeySource() bool { return s.keySourced }
+
+func (s *responsesSender) sendsNoCredential() bool { return s.tokens == StaticToken("") }
 
 // newResponsesSenderWithTokens builds the Responses API sender around tokens.
 func newResponsesSenderWithTokens(p providers.Provider, tokens TokenSource, rt http.RoundTripper) (*responsesSender, error) {
@@ -425,7 +430,7 @@ func (s *responsesSender) errorFor(resp *http.Response, body []byte) error {
 	if len(stored) > maxErrorBody {
 		stored = stored[:maxErrorBody]
 	}
-	return &msg.APIError{
+	apiErr := &msg.APIError{
 		Status:     resp.StatusCode,
 		Header:     resp.Header.Clone(),
 		Body:       stored,
@@ -434,6 +439,10 @@ func (s *responsesSender) errorFor(resp *http.Response, body []byte) error {
 		Dialect:    s.codec.Mode.Dialect(),
 		Message:    responsesErrorMessage(body),
 	}
+	if s.keySourced {
+		hintMissingKey(apiErr, resp, s.provider)
+	}
+	return apiErr
 }
 
 // responsesErrorMessage reads an error message from the endpoint's body, in

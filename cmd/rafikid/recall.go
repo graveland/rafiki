@@ -912,6 +912,12 @@ func (k *providerKeys) backgroundEmbedKey(ctx context.Context, provider, owner, 
 		return embed.ResolvedKey{}, errors.New("provider keys are not configured")
 	}
 	value, err := k.Value(ctx, providerkeys.Ref{Owner: owner, Provider: provider, Name: effective})
+	var noCentral *providerkeys.MissingError
+	if effective == providerkeys.Central && errors.As(err, &noCentral) {
+		// The embeddings endpoint is the one the operator configured: with no
+		// key it is called without a credential, as any primary is.
+		return embed.ResolvedKey{Name: effective}, nil
+	}
 	if err != nil {
 		if isDefinitiveKeyFailure(err) {
 			return embed.ResolvedKey{}, &recall.KeyUnavailableError{Provider: provider, Name: effective, Err: err}

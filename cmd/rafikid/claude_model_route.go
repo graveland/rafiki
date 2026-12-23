@@ -42,13 +42,11 @@ func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest, selecti
 		mode = proxyenv.PassthroughAuto // agent_runtime.go degrades the same way
 	}
 	passthrough := proxyenv.PassthroughAuthFor(mode, req.Model)
-	hasOpenRouter := selectionHasOpenRouter(selection)
-	if selection == nil {
-		// No per-spawn selection (a controller with no provider-key resolver):
-		// the proxy answers from the daemon's central key, as before.
-		_, key, configured := faceOpenRouter(c.providers)
-		hasOpenRouter = configured && key != ""
-	}
+	// With a selection, a missing key does not stop the proxy routing: the
+	// request goes out without a credential. With none (a controller with no
+	// provider-key resolver) the proxy has only the central key.
+	_, key, configured := faceOpenRouter(c.providers)
+	hasOpenRouter := configured && (selection != nil || key != "")
 	_, err = server.RouteModel(resolved, passthrough, hasOpenRouter)
 	switch {
 	case err == nil:
@@ -56,20 +54,10 @@ func (c *Controller) checkClaudeModelRoutable(req protocol.SpawnRequest, selecti
 	case errors.Is(err, server.ErrPassthroughNonAnthropic):
 		return claudeModelRefusal("model %q is not an Anthropic model, and passthrough auth bills your Claude subscription, which the proxy will not route to OpenRouter; set passthrough_auth=off or use an Anthropic model", req.Model)
 	case errors.Is(err, server.ErrOpenRouterNotConfigured):
-		return claudeModelRefusal("model %q routes through OpenRouter, but this spawn has no openrouter key; configure its api_key_env (OPENROUTER_API_KEY by default), add one with `rafiki key add openrouter/<name>`, or use an Anthropic model", req.Model)
+		return claudeModelRefusal("model %q routes through OpenRouter, but this daemon cannot reach OpenRouter; it needs a [providers.openrouter] entry of kind anthropic-openrouter (and OPENROUTER_API_KEY where there are no user keys), or use an Anthropic model", req.Model)
 	default:
 		return claudeModelRefusal("model %q cannot be routed: %v", req.Model, err)
 	}
-}
-
-// selectionHasOpenRouter reports whether a spawn's selection names a key for
-// openrouter. nil selection means the legacy central-only path, handled by the
-// caller.
-func selectionHasOpenRouter(selection providerkeys.Selection) bool {
-	if selection == nil {
-		return false
-	}
-	return selection["openrouter"] != ""
 }
 
 func claudeModelRefusal(format string, args ...any) error {

@@ -288,10 +288,10 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	set := providersOrDefault(opts.Providers)
 	anthropic := faceAnthropic(set)
 	anthropicKey := anthropic.APIKey()
-	if anthropicKey == "" && !anthropic.Keyless() {
-		logger.Warn("native Anthropic key is unset; set the configured variable in the daemon environment, or omit api_key_env for a keyless gateway; caller auth passthrough is unaffected", "api_key_env", anthropic.APIKeyEnv)
-	} else if anthropic.Keyless() && messagesUpstreamURL(set) == "https://api.anthropic.com" {
-		logger.Warn("native Anthropic public endpoint has no api_key_env; configure a key for non-passthrough requests, or set base_url for a keyless gateway")
+	// A named variable that is empty may be deliberate (users bring their own
+	// keys) or a misspelling, so say which one was read.
+	if anthropicKey == "" && anthropic.APIKeyEnv != "" {
+		logger.Warn("native Anthropic key is unset; there is no central key, so requests need a user key or caller auth passthrough", "api_key_env", anthropic.APIKeyEnv)
 	}
 	openrouterURL, openrouterKey, openrouterConfigured := faceOpenRouter(set)
 	// A fallback chain needs a fallback key to resolve: the central OpenRouter

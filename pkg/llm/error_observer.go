@@ -84,6 +84,8 @@ func (o *observedSender) Stream(ctx context.Context, req *msg.Request, opts msg.
 	return &observedDecoder{ctx: ctx, inner: dec, provider: o.provider, observe: o.observe, observeRaw: o.observeRaw}, nil
 }
 
+func (o *observedSender) sendsNoCredential() bool { return senderSendsNoCredential(o.inner) }
+
 // usesKeySource forwards the source-backed marker an ErrorObserver-wrapped
 // sender may carry.
 func (o *observedSender) usesKeySource() bool { return senderUsesKeySource(o.inner) }

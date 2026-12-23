@@ -203,7 +203,7 @@ func TestProxyFaceWarnsForMissingConfiguredNativeKey(t *testing.T) {
 			c.StrContains(logs.String(), "level=WARN msg=\"native Anthropic key is unset", "actionable startup warning")
 			c.StrContains(logs.String(), "api_key_env="+keyEnv)
 		} else {
-			c.NotStrContains(logs.String(), "native Anthropic", "configured keyless gateway doesn't warn")
+			c.NotStrContains(logs.String(), "native Anthropic", "no api_key_env, no warning")
 		}
 		c.NotStrContains(logs.String(), "synthetic-ambient-key")
 	}

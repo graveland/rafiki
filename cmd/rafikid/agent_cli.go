@@ -751,8 +751,10 @@ func checkDirectAnalyzeModel(set *providers.Set, model string) error {
 	if err != nil {
 		return fmt.Errorf("%w; use a configured provider prefix or --proxy-url/--proxy-token", err)
 	}
-	if p.Kind == providers.KindAnthropic && !p.Keyless() && p.APIKey() == "" {
-		return fmt.Errorf("provider %q requires %s, which is unset", p.Name, p.APIKeyEnv)
+	// This path has no user keys, and Anthropic's own endpoint refuses a request
+	// without one. A custom base_url may not want any.
+	if p.Kind == providers.KindAnthropic && p.BaseURL == "" && p.APIKey() == "" {
+		return fmt.Errorf("provider %q has no API key; set its api_key_env variable", p.Name)
 	}
 	return nil
 }

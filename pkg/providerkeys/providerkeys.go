@@ -95,6 +95,14 @@ func ParseRef(s string) (provider, name string, err error) {
 	return provider, name, nil
 }
 
+// NoKeyHint tells the caller of an unauthenticated request that was refused
+// how to give it a key. A running agent keeps the selection it spawned with, so
+// adding a key is not enough for it.
+func NoKeyHint(provider string) string {
+	return (&MissingError{Provider: provider}).Error() +
+		fmt.Sprintf("; a running agent also needs: rafiki settings <agent> --key %s/<name>", provider)
+}
+
 // Hint returns the last four characters of value, or "" when value is shorter
 // than 16 characters, where four characters would reveal too much of it.
 func Hint(value string) string {

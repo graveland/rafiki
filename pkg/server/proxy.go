@@ -1213,7 +1213,10 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		// No failover: the caller asked for this specific model.
 		// doOpenRouter forwards slash ids untranslated.
 		usedKeyFrom(r).set("openrouter", orID)
-		p.noteConversationKey(r.Context(), cr, caller, "openrouter", orID)
+		usedKeyFrom(r).setUnkeyed(p.keyResolver != nil && !passthrough && orKey == "")
+		if p.keyResolver == nil || orKey != "" {
+			p.noteConversationKey(r.Context(), cr, caller, "openrouter", orID)
+		}
 		resp, err = p.doOpenRouter(r.Context(), path, req, r, cr.convID, orKey)
 		return resp, "openrouter", err, false
 	}
@@ -1269,7 +1272,16 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		primaryID = "central"
 	}
 	usedKeyFrom(r).set("anthropic", primaryID)
-	p.noteConversationKey(r.Context(), cr, caller, "anthropic", primaryID)
+	usedKeyFrom(r).setUnkeyed(p.keyResolver != nil && primaryKey == "")
+	// Failover needs a key: without one the fallback would be sent the prompt
+	// only to refuse it, replacing the primary's answer.
+	openRouter = openRouter && (p.keyResolver == nil || orKey != "")
+	unkeyed := p.keyResolver != nil && primaryKey == ""
+	// Noting a key that does not exist would pin later background work to
+	// central even after the owner adds a default.
+	if !unkeyed {
+		p.noteConversationKey(r.Context(), cr, caller, "anthropic", primaryID)
+	}
 	breaker := p.breaker
 	if p.keyResolver != nil {
 		// A breaker pins to the fallback, so it only applies when this caller
@@ -1316,7 +1328,11 @@ func (p *MessagesProxy) selectUpstream(w http.ResponseWriter, r *http.Request, r
 		// Both an exhausted retry budget and an out-of-credit account trip the
 		// breaker: each means "stop sending traffic to the primary", and the
 		// breaker's periodic probe is what notices the account is funded again.
-		breaker.RecordResult(now, primaryFailed || outOfCredit)
+		// An unauthenticated refusal says nothing about the primary's health,
+		// and must not close a breaker keyed callers share.
+		if !unkeyed || (status != http.StatusUnauthorized && status != http.StatusForbidden) {
+			breaker.RecordResult(now, primaryFailed || outOfCredit)
+		}
 		p.observeBreakerState()
 		if (!primaryFailed && !outOfCredit) || !openRouter {
 			return resp, "anthropic", err, false
@@ -1879,6 +1895,11 @@ func (p *MessagesProxy) handleUpstreamError(w http.ResponseWriter, r *http.Reque
 		clientBody, surfaced = s, true
 	}
 	keyNote := ""
+	if hint, ok := noKeyHint(usedKeyFrom(r), resp.StatusCode); ok {
+		clientBody = appendErrorNote(clientBody, " ("+hint+")")
+		surfaced = true
+		keyNote = "; " + hint
+	}
 	if u := usedKeyFrom(r); u != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden || routing.CreditExhausted(resp.StatusCode, raw)) {
 		if provider, name, ok := userKeyLabel(u.id); ok {
 			clientBody = annotateProviderKeyError(clientBody, provider, name)

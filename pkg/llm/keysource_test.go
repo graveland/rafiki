@@ -402,39 +402,6 @@ api_key_env = "KEYS_ONE"
 	c.Eq(int32(0), mismatches.Load(), "requests whose key header did not match the body's key")
 }
 
-func TestSenderForSourceKeylessNeverCallsKeySource(t *testing.T) {
-	c := assert.NewAborting(t)
-	var ksCalls atomic.Int32
-	ks := KeySource(func(context.Context, string) (Credential, error) {
-		ksCalls.Add(1)
-		return Credential{}, errors.New("keyless provider must not resolve a key")
-	})
-	var gotKey, gotAuth atomic.Value
-	srv := keysourceAnthropicServer(t, func(r *http.Request) (int, string) {
-		gotKey.Store(r.Header.Get("X-Api-Key"))
-		gotAuth.Store(r.Header.Get("Authorization"))
-		return http.StatusOK, ""
-	})
-	p := providers.Provider{Name: "a", Kind: providers.KindAnthropic, BaseURL: srv.URL}
-	sender, err := SenderForSource(p, ks, nil)
-	c.NoError(err, "SenderForSource(keyless)")
-	got, ok := sender.(*httpSender)
-	c.Require().True(ok, "SenderForSource returned %T, want *httpSender", sender)
-	want, err := SenderForKey(p, "", nil)
-	c.NoError(err, "SenderForKey(keyless)")
-	wantSender, ok := want.(*httpSender)
-	c.Require().True(ok, "SenderForKey returned %T, want *httpSender", want)
-	c.True(got.auth == nil && wantSender.auth == nil, "both keyless senders must carry no auth")
-	c.Eq(wantSender.baseURL, got.baseURL, "base URL")
-	c.Eq(wantSender.codec.path, got.codec.path, "path")
-	if _, err := sender.Send(context.Background(), userTextRequest("m"), msg.EncodeOptions{}); err != nil {
-		t.Fatalf("Send: %v", err)
-	}
-	c.Eq(int32(0), ksCalls.Load(), "keyless SenderForSource must never call the key source")
-	c.Eq("", gotKey.Load(), "keyless provider must send no x-api-key")
-	c.Eq("", gotAuth.Load(), "keyless provider must send no Authorization")
-}
-
 func TestSenderForSourceChatGPTRefused(t *testing.T) {
 	c := assert.NewAborting(t)
 	ks := KeySource(func(context.Context, string) (Credential, error) {
@@ -922,42 +889,7 @@ api_key_env = "KEYS_B2"
 	c.Eq(int32(1), b2Hits.Load(), "b2 hits")
 }
 
-func TestPrimaryCredentialSkipsKeySourceForKeylessAndChatGPT(t *testing.T) {
-	t.Run("keyless provider", func(t *testing.T) {
-		c := assert.NewCollecting(t)
-		var ksCalls, hits atomic.Int32
-		var mu sync.Mutex
-		var keys []string
-		srv := keysourceAnthropicServer(t, func(r *http.Request) (int, string) {
-			hits.Add(1)
-			mu.Lock()
-			keys = append(keys, r.Header.Get("X-Api-Key"))
-			mu.Unlock()
-			return http.StatusOK, ""
-		})
-		set := keysourceParseSet(t, fmt.Sprintf(`
-default_provider = "p"
-
-[providers.p]
-kind = "anthropic"
-base_url = %q
-`, srv.URL))
-		ks := KeySource(func(context.Context, string) (Credential, error) {
-			ksCalls.Add(1)
-			return Credential{}, &KeyUnavailableError{Provider: "p", Err: errors.New("no key")}
-		})
-		client, err := NewClient(WithProviders(set), WithKeySource(ks), WithLogger(testLogger(t)))
-		c.Require().NoError(err, "NewClient")
-		if _, err := client.send(context.Background(), SendMeta{}, userTextRequest("p/m"), nil); err != nil {
-			t.Fatalf("send: %v", err)
-		}
-		c.Eq(int32(0), ksCalls.Load(), "a keyless provider must not consult the key source")
-		c.Eq(int32(1), hits.Load(), "requests")
-		mu.Lock()
-		got := append([]string(nil), keys...)
-		mu.Unlock()
-		c.EqDeep([]string{""}, got, "keyless provider sends no key header")
-	})
+func TestPrimaryCredentialSkipsKeySourceForChatGPT(t *testing.T) {
 	t.Run("ChatGPT kind", func(t *testing.T) {
 		c := assert.NewCollecting(t)
 		var ksCalls atomic.Int32

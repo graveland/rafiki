@@ -27,7 +27,6 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -327,10 +326,10 @@ func TestProviderKeysTwoUsersNeverShareAKey(t *testing.T) {
 	}
 }
 
-// TestProviderKeysNoKeyIsRefusedAtSpawn pins the exact refusal a user with no
-// key gets when the model's provider needs an API key and the daemon holds no
-// central key either.
-func TestProviderKeysNoKeyIsRefusedAtSpawn(t *testing.T) {
+// TestProviderKeysNoKeySpawnsAndSendsNoCredential: a user with no key and a
+// daemon with no central key still spawns, and the model's own provider is sent
+// no credential at all.
+func TestProviderKeysNoKeySpawnsAndSendsNoCredential(t *testing.T) {
 	t.Parallel()
 	c := assert.NewAborting(t)
 	up := newProviderKeyUpstream(t)
@@ -340,18 +339,13 @@ func TestProviderKeysNoKeyIsRefusedAtSpawn(t *testing.T) {
 	user, token := createProviderKeyUser(t, d)
 	t.Cleanup(func() { removeProviderKeyUser(t, d, user) })
 
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	_, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{
-		Cwd: "/tmp", Kind: protocol.KindFundi, Model: "openrouter/fake-model",
-	})))
-	c.Require().Error(err, "spawn with no key anywhere must be refused")
-	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "spawn refusal code: %v", err)
-	var ce *connect.Error
-	c.Require().True(errors.As(err, &ce), "spawn error must be a *connect.Error, got %T", err)
-	const want = "no API key for openrouter; add one with: rafiki key add openrouter/<name>"
-	c.Eq(want, ce.Message(), "spawn refusal text")
-	c.Len(up.requests(), 0, "a refused spawn must not reach an upstream")
+	child := spawnUserChild(t, client, token, &rafikiv1.SpawnRequest{
+		Cwd: "/tmp", Name: "pk-nokey-" + uniqueSuffix(), Kind: protocol.KindFundi, Model: "openrouter/fake-model",
+	})
+	sendPrompt(t, client, child, "hi")
+	reqs := up.waitRequests(t, 1, 60*time.Second)
+	c.Eq("", reqs[0].XAPIKey, "no key to send")
+	c.Eq("", reqs[0].Authorization, "no bearer credential to send")
 }
 
 // TestProviderKeysOAuthUserNeedsNoKey pins that a Claude subscription
@@ -588,15 +582,15 @@ func TestProviderKeysForgedSessionCannotSpend(t *testing.T) {
 	}
 
 	// 1. The per-boot token alone, naming the other user's child: central only,
-	// and there is no central key, so the request is refused and never reaches
-	// an upstream.
+	// and there is no central key, so the request goes out with no credential.
 	status, body := post(map[string]string{
 		"Authorization":    "Bearer " + bootToken,
 		"X-Rafiki-Session": childB,
 	})
-	c.Eq(http.StatusUnauthorized, status, "per-boot token with another user's session: body %s", body)
-	c.StrContains(body, "no API key for anthropic", "the refusal names the missing provider")
-	c.Len(up.requests(), 0, "the forged per-boot request must not reach an upstream")
+	c.Eq(http.StatusOK, status, "per-boot token with another user's session: body %s", body)
+	forged := up.waitRequests(t, 1, 60*time.Second)
+	c.Eq("", forged[0].XAPIKey, "a forged session spends nobody's key")
+	c.Eq("", forged[0].Authorization, "a forged session carries no credential")
 
 	// 2. The sender's own valid child token proving a different session than the
 	// one it names: refused before any key is selected.
@@ -607,7 +601,7 @@ func TestProviderKeysForgedSessionCannotSpend(t *testing.T) {
 	})
 	c.Eq(http.StatusForbidden, status, "child token naming another session: body %s", body)
 	c.StrContains(body, "child token does not match", "the mismatch must be named")
-	c.Len(up.requests(), 0, "a mismatched child proof must not reach an upstream")
+	c.Len(up.requests(), 1, "a mismatched child proof must not reach an upstream")
 
 	// 3. Positive control: the same proof naming its own session spends its own
 	// owner's key.
@@ -617,8 +611,8 @@ func TestProviderKeysForgedSessionCannotSpend(t *testing.T) {
 		"X-Rafiki-Session":     childA,
 	})
 	c.Eq(http.StatusOK, status, "valid child proof: body %s", body)
-	reqs := up.waitRequests(t, 1, 60*time.Second)
-	c.Eq(keyA, reqs[0].XAPIKey, "the proved child must spend its own owner's key")
+	reqs := up.waitRequests(t, 2, 60*time.Second)
+	c.Eq(keyA, reqs[1].XAPIKey, "the proved child must spend its own owner's key")
 	for _, r := range reqs {
 		c.NotEq(keyB, r.XAPIKey, "the other user's key was spent by a forged session")
 	}

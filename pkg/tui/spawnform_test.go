@@ -1468,18 +1468,16 @@ func TestSpawnFormKeyRowShowsWhatItWillSend(t *testing.T) {
 	ck.EqDiff(map[string]string{"openrouter": "central"}, p.providerKeys, "central selection")
 }
 
-// The key row is hidden for a provider that takes no key (a locally served or
-// ChatGPT-login provider), and the tab ring skips it.
-func TestSpawnFormKeyRowHiddenForKeylessProvider(t *testing.T) {
+// The key row is hidden only for a ChatGPT-login provider, which takes no key,
+// and the tab ring skips it. A locally served provider takes one.
+func TestSpawnFormKeyRowHiddenOnlyForLoginProvider(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := formCockpit(t)
 	c.form.inputs[fieldModel].SetValue("ollama/llama3")
 	c.form.refreshSuggestions([]*rafikiv1.ModelRow{
 		{Id: "ollama/llama3", Provider: "ollama", Source: "local"},
 	}, c.modelView)
-	ck.False(c.form.showsKeyRow(), "local provider takes no key")
-	view := ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
-	ck.NotStrContains(view, "key (ollama)", "hidden key row")
+	ck.True(c.form.showsKeyRow(), "local provider takes a key")
 
 	c.form.inputs[fieldModel].SetValue("chatgpt/gpt-5")
 	c.form.refreshSuggestions([]*rafikiv1.ModelRow{

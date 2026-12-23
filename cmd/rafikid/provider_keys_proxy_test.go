@@ -68,11 +68,9 @@ func TestProviderKeysProxyVerifiedChildResolution(t *testing.T) {
 	c.Eq("sk-ant-central-123456", value, "NULL map central value")
 	c.Eq("central", id, "NULL map central id")
 
-	_, _, err = proxy.ProxyKey(ctx, server.KeyCaller{ChildID: "c_no_provider", OwnerUserID: "u1"}, "anthropic")
-	var missing *providerkeys.MissingError
-	c.Require().True(errors.As(err, &missing), "missing provider entry must be a MissingError, got %v", err)
-	c.Eq("anthropic", missing.Provider, "missing provider")
-	c.Eq("", missing.Name, "no key name was selected")
+	value, _, err = proxy.ProxyKey(ctx, server.KeyCaller{ChildID: "c_no_provider", OwnerUserID: "u1"}, "anthropic")
+	c.NoError(err, "a provider the selection leaves out")
+	c.Eq("", value, "gets no credential, never central")
 
 	value, id, err = proxy.ProxyKey(ctx, server.KeyCaller{ChildID: "c_ownerless"}, "anthropic")
 	c.NoError(err, "ownerless child uses central")
@@ -125,7 +123,7 @@ func TestProviderKeysProxyUserTokenResolution(t *testing.T) {
 	c.Require().True(errors.As(err, &missing), "requested missing key must be MissingError, got %v", err)
 	c.Eq("nope", missing.Name, "missing requested key name")
 
-	// A user with no stored key and no central key is refused by name.
+	// A user with no stored key and no central key sends no credential.
 	badProxy := newProviderKeysProxy(newProviderKeys(store, func() *providers.Set {
 		p := providerKeyTestSet("http://127.0.0.1:1")
 		delete(p.Providers, "anthropic")
@@ -133,10 +131,9 @@ func TestProviderKeysProxyUserTokenResolution(t *testing.T) {
 		return p
 	}), nil, slog.New(slog.DiscardHandler))
 	t.Setenv("PK_TEST_ANTHROPIC_NONE", "")
-	_, _, err = badProxy.ProxyKey(ctx, server.KeyCaller{OwnerUserID: "u2"}, "anthropic")
-	missing = nil
-	c.Require().True(errors.As(err, &missing), "no key must be MissingError, got %v", err)
-	c.Eq("anthropic", missing.Provider, "missing provider")
+	value, _, err = badProxy.ProxyKey(ctx, server.KeyCaller{OwnerUserID: "u2"}, "anthropic")
+	c.NoError(err, "no key is not an error")
+	c.Eq("", value, "no credential")
 }
 
 func TestProviderKeysProxyCentralOnlyCaller(t *testing.T) {
@@ -226,7 +223,7 @@ func TestProviderKeysManagerMapsRowsAndRefusals(t *testing.T) {
 	c.False(background, "background off")
 
 	_, err = mgr.Put(ctx, "u1", "local", "acme", "sk-or-value-1234567890", false)
-	c.Error(err, "a keyless provider refuses a key")
+	c.NoError(err, "a provider without api_key_env takes a key")
 
 	_, _, err = mgr.Delete(ctx, "u1", "openrouter", "absent", true)
 	var missing *providerkeys.MissingError
@@ -591,13 +588,15 @@ func TestProxyFaceChildTokenAndNoCentralStillServesKeyedChild(t *testing.T) {
 	c.Eq("Bearer sk-ant-caller-credential", gotAuth, "caller credential forwarded")
 	c.Eq("", gotKey, "no daemon key attached on passthrough")
 
-	// A per-boot request with no child proof has no central key: 401 naming
-	// the provider.
+	// A per-boot request with no child proof has no central key: it goes out
+	// with no credential at all, never the named child's key.
+	gotKey, gotAuth = "unset", "unset"
 	code, body = postMessages(t, face.URL, face.Token, map[string]string{
 		"X-Rafiki-Session": "c_A",
 	})
-	c.Eq(http.StatusUnauthorized, code, "no central key refuses the unproved caller")
-	c.StrContains(body, "no API key for anthropic", "MissingError text")
+	c.Require().Eq(http.StatusOK, code, "unproved caller: %s", body)
+	c.Eq("", gotKey, "no user key for an unproved caller")
+	c.Eq("", gotAuth, "no authorization for an unproved caller")
 }
 
 // The local subprocess claude launch carries the per-child proof header built

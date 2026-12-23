@@ -14,7 +14,7 @@ The rules in one place:
 - **A selected key never falls back to the central key.** If it is deleted,
   revoked or out of credit, the turn fails and names the key.
 - **Having no keys is a normal state.** A Claude subscription, a ChatGPT login
-  and a keyless provider never require one.
+  and a local model never require one.
 - **No RPC, response, child process or metric label carries a key value.**
   Errors and logs may name the key, never its value.
 - An agent cannot choose, change, list or read keys.
@@ -61,7 +61,7 @@ becomes its default automatically.
 
 A spawn resolves its selection once, and the child keeps it. Later edits to the
 owner's default or a preset do not reach a running or resumed child. For each
-provider that takes a key, the order is:
+provider, the order is:
 
 1. an explicit `provider_keys` on the spawn (operator only);
 2. the source child's selection, for a fork, `from_tag`, `carry_schedules_from`
@@ -75,7 +75,8 @@ A child spawned under a parent copies its parent's selection, which beats a
 preset's. An explicit `provider_keys` on a spawn that names a parent is refused
 with `InvalidArgument` rather than ignored, because the inherited map would
 otherwise bill a key the caller did not choose. A provider with no entry in the
-resolved map means nothing was available at spawn. Native Claude Code Task subagents spend through their
+resolved map means nothing was available at spawn, and it is sent no
+credential. Native Claude Code Task subagents spend through their
 parent's session, so their rows copy the parent's selection at creation and a
 settings change on the parent updates its live native rows.
 
@@ -85,12 +86,20 @@ not rewritten. `rafiki create --key` sets it for that spawn and `rafiki profile
 set --key` for new spawns from the profile. The fork and tag spawns send only
 an explicit `--key`, never the profile's keys.
 
-A spawn is refused only when the model's own provider takes a key and no key
-resolves. With no key anywhere the refusal is:
+A spawn is never refused for having no key. A provider with no entry is sent
+no credential, which is what a local model or a subscription login wants. If the
+endpoint needed one, its 401 comes back with:
 
 ```
-no API key for openrouter; add one with: rafiki key add openrouter/<name>
+no API key for openrouter; add one with: rafiki key add openrouter/<name>; a running agent also needs: rafiki settings <agent> --key openrouter/<name>
 ```
+
+A running agent keeps the selection it spawned with, hence the second command.
+`--key <provider>/central` puts it back to the central key, or to none where the
+daemon holds no central key.
+
+A failover target is different: it is only tried when a key resolves for it, so
+a request is never sent unauthenticated to a provider nobody asked for.
 
 A name that no longer exists is:
 
@@ -98,11 +107,9 @@ A name that no longer exists is:
 provider key "acme" for openrouter does not exist; add it or change this agent's key
 ```
 
-A provider takes a key when its `providers.toml` entry sets `api_key_env` and
-its kind is not `openai-responses-chatgpt`. **Running with no central key** is
-an operator choice: keep `api_key_env` in the registry and leave the variable
-unset in the daemon's environment. Removing the `api_key_env` line instead
-makes the provider keyless (no credential is sent at all).
+Every provider accepts user keys except one of kind `openai-responses-chatgpt`,
+which uses its owner's ChatGPT login. `api_key_env` only says where the central
+key is: omit it, or leave the variable unset, and there is no central key.
 
 ### Rotation
 
@@ -133,7 +140,7 @@ resolves that header to the child and its owner:
 
 - only that proof, or a real user token, can select a **user** key;
 - a request with only the per-boot token uses the central key and nothing
-  else, whatever session it names, and is refused when there is no central key;
+  else, whatever session it names; with no central key it is sent no credential;
 - a valid child token that does not match the `X-Rafiki-Session` it accompanies
   is refused with 403.
 
@@ -146,7 +153,8 @@ that owner's default, or else the central key. The header is removed before
 forwarding.
 
 The `/v1/chat/completions` face is always mounted and resolves its upstream's
-key the same way; with no key anywhere it answers 401 naming the provider.
+key the same way; with no key anywhere the upstream's 401 comes back with the
+`rafiki key add` hint.
 
 ## Background work
 

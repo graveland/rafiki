@@ -27,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 	"go.graveland.dev/rafiki/pkg/prefixpart"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/rawtrace"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -1219,9 +1220,8 @@ func (c *Client) primaryGate(primary, keyID string, fallbacks []string, now time
 	return b.UsePrimary(now), b
 }
 
-// primaryCredential resolves the primary provider's credential for one request.
-// A client with no key source, a provider that takes no key (keyless or the
-// ChatGPT owner login), or an override sender that does not resolve keys per
+// primaryCredential resolves one provider's credential for one request.
+// A client with no key source, the ChatGPT owner login, or an override sender that does not resolve keys per
 // request uses the central key's ID without consulting the key source. A key
 // source error on a source-backed primary means the request must not be sent.
 func (c *Client) primaryCredential(ctx context.Context, provider string, sender Sender) (Credential, bool, error) {
@@ -1229,7 +1229,7 @@ func (c *Client) primaryCredential(ctx context.Context, provider string, sender 
 		return Credential{ID: centralKeyID}, false, nil
 	}
 	if p, ok := c.set.Get(provider); ok {
-		if p.Keyless() || p.Kind == providers.KindOpenAIResponsesChatGPT {
+		if p.Kind == providers.KindOpenAIResponsesChatGPT {
 			return Credential{ID: centralKeyID}, false, nil
 		}
 	}
@@ -1396,6 +1396,16 @@ func (c *Client) callModel(ctx context.Context, span trace.Span, primary, keyID 
 		// pinned path failed, and pinning it again would re-ask a provider that
 		// just refused.
 		fbExtra, _ := c.mutateParams(fbProvider, nil, fbReq.Model, extra, spec, "")
+		// A fallback is only tried with a key: it was not the provider asked
+		// for, so an unauthenticated request would hand it the prompt for
+		// nothing and replace the primary's error with its refusal.
+		if cred, fromSource, err := c.primaryCredential(ctx, fb, fbSender); err != nil {
+			keyErr = err
+			continue
+		} else if (fromSource && cred.Value == "") || senderSendsNoCredential(fbSender) {
+			keyErr = &KeyUnavailableError{Provider: fb, Err: &providerkeys.MissingError{Provider: fb}}
+			continue
+		}
 		resp, err := callSender(ctx, fbSender, &fbReq, fbExtra)
 		if err == nil {
 			c.modelGate.recordSuccess(gateKey(req.Model, decision.pin, keyID))

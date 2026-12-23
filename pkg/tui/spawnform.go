@@ -466,8 +466,7 @@ func (f *spawnForm) currentKeyProvider() string {
 }
 
 // keyProviderForModel finds the provider a model row belongs to and the row's
-// source. A locally served provider and a ChatGPT-login provider take no key,
-// so those rows hide the key row. A typed model with no row still yields the
+// source. A ChatGPT-login provider takes no key, so its rows hide the key row. A typed model with no row still yields the
 // provider prefix before the first slash.
 func keyProviderForModel(rows []*rafikiv1.ModelRow, model string) string {
 	if model == "" {
@@ -477,7 +476,7 @@ func keyProviderForModel(rows []*rafikiv1.ModelRow, model string) string {
 		if row.GetId() != model {
 			continue
 		}
-		if row.GetSource() == "local" || row.GetSource() == "login" {
+		if row.GetSource() == "login" {
 			return ""
 		}
 		return row.GetProvider()

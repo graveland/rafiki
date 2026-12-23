@@ -163,16 +163,15 @@ func TestClaudeSpawnAdmitsNativeTierWithColdCatalog(t *testing.T) {
 func TestClaudeModelRouteUsesTheSpawnSelection(t *testing.T) {
 	c := assert.NewCollecting(t)
 
-	withCentral := proxiedClaude(t, "or-key")
-	err := withCentral.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""), providerkeys.Selection{"anthropic": "central"})
-	ce := refusal(t, err)
-	c.Eq(protocol.ErrInvalidArgs, ce.Code, "code")
-	c.StrContains(ce.Message, "openrouter", "refusal names openrouter")
+	// A selection with nothing for openrouter still routes: the request goes
+	// out without a credential.
+	unkeyed := proxiedClaude(t, "")
+	c.NoError(unkeyed.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""), providerkeys.Selection{}), "no openrouter key is not a refusal")
 
 	noCentral := proxiedClaude(t, "")
 	c.NoError(noCentral.checkClaudeModelRoutable(claudeReq("openai/gpt-5.6-sol", ""), providerkeys.Selection{"openrouter": "acme"}), "a selection naming openrouter admits the slash model")
 
 	perr := noCentral.checkClaudeModelRoutable(claudeReq("z-ai/glm-5.3-flash", "on"), providerkeys.Selection{"openrouter": "acme"})
-	ce = refusal(t, perr)
+	ce := refusal(t, perr)
 	c.StrContains(ce.Message, "passthrough", "passthrough on a slash model keeps its own refusal")
 }

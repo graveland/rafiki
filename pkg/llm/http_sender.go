@@ -15,6 +15,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 	"go.graveland.dev/rafiki/pkg/msg/openaichat"
+	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/version"
 )
@@ -63,6 +64,8 @@ type httpSender struct {
 	// through a KeySource, so the client knows to resolve that key for the
 	// breaker and span before the request is made.
 	keySourced bool
+	// provider names the registry entry a key-sourced sender resolves for.
+	provider string
 	// sessionHeader is the header the openai kind sets itself from
 	// sessionIDFromContext; empty for the anthropic kinds, which use
 	// sessionIDTransport so the id rides the context.
@@ -254,6 +257,8 @@ func sourceBearerAuth(provider string, ks KeySource) func(*http.Request) error {
 
 func (s *httpSender) usesKeySource() bool { return s.keySourced }
 
+func (s *httpSender) sendsNoCredential() bool { return s.auth == nil }
+
 // Send issues one non-streamed call.
 func (s *httpSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {
 	opts.Stream = false
@@ -340,7 +345,7 @@ func (s *httpSender) errorFor(resp *http.Response, body []byte) *msg.APIError {
 	if len(stored) > maxErrorBody {
 		stored = stored[:maxErrorBody]
 	}
-	return &msg.APIError{
+	apiErr := &msg.APIError{
 		Status:     resp.StatusCode,
 		Header:     resp.Header.Clone(),
 		Body:       stored,
@@ -349,6 +354,25 @@ func (s *httpSender) errorFor(resp *http.Response, body []byte) *msg.APIError {
 		Dialect:    s.codec.dialect,
 		Message:    errorMessageOf(body),
 	}
+	if s.keySourced {
+		hintMissingKey(apiErr, resp, s.provider)
+	}
+	return apiErr
+}
+
+// hintMissingKey tells the caller how to add a key when the upstream rejected a
+// request that carried none. The status, body and classification stay the
+// upstream's own.
+func hintMissingKey(apiErr *msg.APIError, resp *http.Response, provider string) {
+	if resp.StatusCode != http.StatusUnauthorized || resp.Request == nil ||
+		resp.Request.Header.Get("X-Api-Key") != "" || resp.Request.Header.Get("Authorization") != "" {
+		return
+	}
+	hint := providerkeys.NoKeyHint(provider)
+	if apiErr.Message != "" {
+		hint = apiErr.Message + " (" + hint + ")"
+	}
+	apiErr.Message = hint
 }
 
 // errorMessageOf reads an Anthropic error body's error.message.

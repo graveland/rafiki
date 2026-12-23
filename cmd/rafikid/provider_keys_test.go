@@ -399,8 +399,7 @@ func TestProviderKeySelectionTable(t *testing.T) {
 }
 
 // TestProviderKeySelectionRefusals pins the spawn-time refusals: explicit
-// missing names, unknown/keyless/ChatGPT providers, ownerless explicit names,
-// and a model whose own provider needs a key none resolves.
+// missing names, unknown and ChatGPT providers, and ownerless explicit names.
 func TestProviderKeySelectionRefusals(t *testing.T) {
 	baseStore := func() *fakeProviderKeyStore {
 		store := newFakeProviderKeyStore()
@@ -420,13 +419,6 @@ func TestProviderKeySelectionRefusals(t *testing.T) {
 			owner:   users.Identity{UserID: "owner-a"},
 			code:    protocol.ErrInvalidArgs,
 			message: `unknown provider "nope"`,
-		},
-		{
-			name:    "keyless provider",
-			req:     protocol.SpawnRequest{ProviderKeys: map[string]string{"local": "acme"}},
-			owner:   users.Identity{UserID: "owner-a"},
-			code:    protocol.ErrInvalidArgs,
-			message: `provider "local" is keyless`,
 		},
 		{
 			name:    "ChatGPT login provider",
@@ -468,41 +460,34 @@ func TestProviderKeySelectionRefusals(t *testing.T) {
 		})
 	}
 
-	t.Run("model provider needs a key and none resolves", func(t *testing.T) {
+	t.Run("a model with no key anywhere still spawns", func(t *testing.T) {
 		ck := assert.NewAborting(t)
 		t.Setenv("PK_TEST_ANTHROPIC", "")
 		t.Setenv("PK_TEST_OPENROUTER", "")
-		ctrl := newTestController(t)
-		ctrl.providers = providerKeyTestSet("http://127.0.0.1:1")
-		store := newFakeProviderKeyStore()
-		ctrl.SetProviderKeys(newProviderKeys(store, func() *providers.Set { return ctrl.providers }))
-		_, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
-			Kind: protocol.KindFundi, Model: "openrouter/some/model", Cwd: t.TempDir(),
-		}, users.Identity{UserID: "owner-a"})
-		ck.Eq(protocol.ErrFailedPrecondition, controllerErrorCode(t, err), "error code (%v)", err)
-		ck.Eq(`no API key for openrouter; add one with: rafiki key add openrouter/<name>`, err.Error(), "error text")
+		ctrl, _ := newProviderKeyFixture(t, newFakeProviderKeyStore())
+		t.Setenv("PK_TEST_ANTHROPIC", "")
+		t.Setenv("PK_TEST_OPENROUTER", "")
+		sel, err := ctrl.selectProviderKeys(context.Background(), "owner-a", protocol.SpawnRequest{
+			Kind: protocol.KindFundi, Model: "openrouter/some/model",
+		}, nil)
+		ck.NoError(err, "no key must not refuse")
+		ck.EqDeep(providerkeys.Selection{}, sel, "nothing selected")
 	})
-}
 
-func TestProviderKeySelectionSkipsRefusal(t *testing.T) {
-	ck := assert.NewAborting(t)
-	t.Setenv("PK_TEST_ANTHROPIC", "")
-	t.Setenv("PK_TEST_OPENROUTER", "")
-	ctrl := newTestController(t)
-	ctrl.providers = providerKeyTestSet("http://127.0.0.1:1")
-	store := newFakeProviderKeyStore()
-	ctrl.SetProviderKeys(newProviderKeys(store, func() *providers.Set { return ctrl.providers }))
-
-	skip := []protocol.SpawnRequest{
-		{Kind: protocol.KindFundi, Model: "openrouter/x", APIKey: "sk-caller"},
-		{Kind: protocol.KindClaude, Model: "anthropic/claude-sonnet-4-5", PassthroughAuth: "on"},
-		{Kind: protocol.KindScript, Model: "openrouter/x"},
-		{Kind: protocol.KindFundi, Model: "unknown/model"},
-	}
-	for i, req := range skip {
-		_, err := ctrl.selectProviderKeys(context.Background(), "owner-a", req, nil)
-		ck.NoError(err, "skip case %d must not refuse: %v", i, err)
-	}
+	t.Run("a provider without api_key_env takes a user key", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		store := newFakeProviderKeyStore()
+		store.add("owner-a", "local", "mine", "sk-local-123456", true)
+		ctrl, _ := newProviderKeyFixture(t, store)
+		sel, err := ctrl.selectProviderKeys(context.Background(), "owner-a", protocol.SpawnRequest{
+			Kind: protocol.KindFundi, Model: "local/some-model",
+		}, nil)
+		ck.NoError(err, "select")
+		ck.Eq("mine", sel["local"], "the default applies")
+		cred, err := ctrl.keys.credential(context.Background(), "owner-a", "local", "mine")
+		ck.NoError(err, "credential")
+		ck.Eq("sk-local-123456", cred.Value, "the user key value is sent")
+	})
 }
 
 // fakeTagStore is the minimal tagStore needed by providerKeySourceChild's
@@ -811,7 +796,7 @@ func TestProviderKeysMethodsAndSettings(t *testing.T) {
 	ctx := server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-a", Username: "owner-a", Via: server.ProvenanceUser})
 
 	_, err := ctrl.keys.Put(ctx, "owner-a", "local", "acme", "sk-local-123456", false)
-	ck.Eq(protocol.ErrInvalidArgs, controllerErrorCode(t, err), "Put on a keyless provider")
+	ck.NoError(err, "Put on a provider without api_key_env")
 	_, err = ctrl.keys.Put(ctx, "owner-a", "chatgpt", "acme", "sk-gpt-123456", false)
 	ck.Eq(protocol.ErrInvalidArgs, controllerErrorCode(t, err), "Put on a ChatGPT provider")
 	ck.Eq(protocol.ErrInvalidArgs, controllerErrorCode(t, ctrl.keys.SetDefault(ctx, "owner-a", "nope", "acme")), "SetDefault unknown provider")
@@ -827,7 +812,7 @@ func TestProviderKeysMethodsAndSettings(t *testing.T) {
 
 	rows, background, central, err := ctrl.keys.List(ctx, "owner-a")
 	ck.Require().NoError(err, "List")
-	ck.Len(rows, 2, "stored keys")
+	ck.Len(rows, 3, "stored keys")
 	ck.False(background, "background setting")
 	ck.Contains(central, "anthropic", "anthropic central provider")
 	ck.Contains(central, "openrouter", "openrouter central provider")
@@ -859,7 +844,7 @@ func TestProviderKeysMethodsAndSettings(t *testing.T) {
 	t.Setenv("PK_TEST_OPENROUTER", "")
 	badCentral := map[string]string{"openrouter": providerkeys.Central}
 	_, err = ctrl.SetChildSettings(ctx, "c_kid", protocol.SettingsChange{ProviderKeys: &badCentral})
-	ck.Eq(protocol.ErrInvalidArgs, controllerErrorCode(t, err), "central with no central key refused")
+	ck.NoError(err, "central with no central key is how a selection is cleared")
 
 	childCtx := server.WithIdentity(ctx, &server.Identity{UserID: "owner-a", ChildID: "c_kid", Via: server.ProvenanceChildToken})
 	_, err = ctrl.SetChildSettings(childCtx, "c_kid", protocol.SettingsChange{ProviderKeys: &change})
@@ -971,7 +956,7 @@ func TestProviderKeyBatchAndScrub(t *testing.T) {
 
 // TestProviderKeySourceFromContext pins background work's context selection:
 // no context selection is central only, a selection names the user key, and a
-// non-nil selection missing the provider gives no key.
+// non-nil selection missing the provider gives no credential.
 func TestProviderKeySourceFromContext(t *testing.T) {
 	ck := assert.NewAborting(t)
 	store := newFakeProviderKeyStore()
@@ -991,10 +976,9 @@ func TestProviderKeySourceFromContext(t *testing.T) {
 	ck.Eq("owner-a/anthropic/acme", cred.ID, "credential ID")
 
 	ctx = providerkeys.WithSelection(context.Background(), "owner-a", providerkeys.Selection{})
-	_, err = src(ctx, "anthropic")
-	ck.Error(err, "a provider absent from a non-nil selection has no key")
-	var keyErr *llm.KeyUnavailableError
-	ck.True(errors.As(err, &keyErr), "error %T must be KeyUnavailableError", err)
+	cred, err = src(ctx, "anthropic")
+	ck.Require().NoError(err, "a provider the selection leaves out")
+	ck.Eq("", cred.Value, "gets no credential, never central")
 
 	ctx = providerkeys.WithSelection(context.Background(), "", providerkeys.Selection{"anthropic": "acme"})
 	cred, err = src(ctx, "anthropic")
@@ -1168,10 +1152,10 @@ func TestProviderKeyInFlightOpenCannotRecacheAfterWrite(t *testing.T) {
 	ck.Eq("sk-acme-new-2222", got, "the write's new value is read, not the in-flight old one")
 }
 
-// TestProviderKeyExplicitCentralNeedsACentralKey pins that an explicit central
+// TestProviderKeyExplicitCentralWithoutACentralKey pins that an explicit central
 // choice resolves only when the daemon has a central key; otherwise the
-// provider is left out and the normal model-key refusal fires.
-func TestProviderKeyExplicitCentralNeedsACentralKey(t *testing.T) {
+// provider is left out.
+func TestProviderKeyExplicitCentralWithoutACentralKey(t *testing.T) {
 	ck := assert.NewAborting(t)
 	store := newFakeProviderKeyStore()
 	store.add("owner-a", "openrouter", "acme", "sk-or-acme-123456", true)
@@ -1186,9 +1170,8 @@ func TestProviderKeyExplicitCentralNeedsACentralKey(t *testing.T) {
 
 	t.Setenv("PK_TEST_OPENROUTER", "")
 	sel, err = ctrl.selectProviderKeys(context.Background(), "owner-a", req, nil)
-	ck.Eq(protocol.ErrFailedPrecondition, controllerErrorCode(t, err), "error code (%v)", err)
-	ck.Eq(`no API key for openrouter; add one with: rafiki key add openrouter/<name>`, err.Error(), "empty-name MissingError text")
-	ck.Nil(sel, "no selection when central is unresolved")
+	ck.Require().NoError(err, "explicit central with no central key")
+	ck.Eq("", sel["openrouter"], "an unresolved central is left out")
 }
 
 // TestProviderKeySettingsConcurrentPartialMerges pins that two concurrent

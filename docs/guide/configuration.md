@@ -324,13 +324,10 @@ passthrough against a third-party gateway, declare `[providers.anthropic]` with
 `kind = "anthropic"` and the gateway's `base_url` before restarting. Setup can
 generate a keyless native entry for subscription use. To update an existing
 registry manually for first-party subscription use, add that entry without a
-`base_url` or `api_key_env`; keep your existing `default_provider`. Leaving the
+`base_url`; keep your existing `default_provider`. Leaving the
 entry out keeps the built-in public route, which is right for a subscription
-but wrong for a gateway. The startup warning about a public native endpoint
-with no `api_key_env` is expected for subscription-only use. OAuth can use this
-route; a fundi or other daemon-authenticated send may get a 401 without API
-credentials. A custom endpoint that intentionally accepts keyless requests
-needs no key.
+but wrong for a gateway. OAuth can use this route without any API key; a fundi
+or other daemon-authenticated send needs a central or user key.
 
 If `RAFIKI_PROVIDERS` names an explicit file, setup still refuses a selection
 with zero providers. For a subscription-only explicit registry, create the
@@ -347,8 +344,8 @@ kind = "anthropic"
 actually holds the gateway key and populate it in the daemon service
 environment. If the gateway used to take its key from `ANTHROPIC_API_KEY`
 regardless of `api_key_env`, migrate the key to the named variable before
-restarting. An explicitly keyless gateway uses `base_url` and omits
-`api_key_env`; an unset named variable produces a startup warning.
+restarting. A gateway that wants no credential uses `base_url` and omits
+`api_key_env`.
 
 The daemon's OpenRouter slash-model, failover and chat routes use the
 `[providers.openrouter]` entry only if its kind is `anthropic-openrouter`.
@@ -360,13 +357,10 @@ differently typed entry does not enable these routes, even with
 `OPENROUTER_API_KEY`. The internal client also uses the registry, not a
 face-specific override.
 
-**Per-user keys.** A provider takes an API key when its entry sets
-`api_key_env` and its kind is not `openai-responses-chatgpt`. Users can store
-named keys for it (`rafiki key add`, or the `PutProviderKey` Control RPC) and
-choose one per agent. Keeping `api_key_env` and leaving that variable unset in
-the daemon's environment makes the provider require each user's own key;
-removing the line makes the provider keyless. A spawn is refused only when the
-model's own provider takes a key and none resolves, and a selected key never
+**Per-user keys.** Users can store named keys for any provider except kind
+`openai-responses-chatgpt` (`rafiki key add`, or the `PutProviderKey` Control
+RPC) and choose one per agent. `api_key_env` only names the central key; without
+one, a caller with no key of their own sends no credential. A selected key never
 falls back to the central key. See
 [Per-user provider API keys](provider-keys.md).
 

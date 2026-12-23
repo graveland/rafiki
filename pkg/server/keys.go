@@ -132,13 +132,21 @@ func providerKeyFailure(err error) (int, string) {
 type usedKeyState struct {
 	provider string
 	id       string
+	// unkeyed: the resolver had no key, so the request carries no credential.
+	unkeyed bool
 }
 
 func (u *usedKeyState) set(provider, id string) {
 	if u == nil {
 		return
 	}
-	u.provider, u.id = provider, id
+	u.provider, u.id, u.unkeyed = provider, id, false
+}
+
+func (u *usedKeyState) setUnkeyed(unkeyed bool) {
+	if u != nil {
+		u.unkeyed = unkeyed
+	}
 }
 
 type usedKeyKey struct{}
@@ -151,6 +159,15 @@ func withUsedKeyHolder(r *http.Request) (*http.Request, *usedKeyState) {
 func usedKeyFrom(r *http.Request) *usedKeyState {
 	u, _ := r.Context().Value(usedKeyKey{}).(*usedKeyState)
 	return u
+}
+
+// noKeyHint is what an upstream 401 gets appended when the request carried no
+// key at all.
+func noKeyHint(u *usedKeyState, status int) (string, bool) {
+	if u == nil || !u.unkeyed || status != http.StatusUnauthorized {
+		return "", false
+	}
+	return providerkeys.NoKeyHint(u.provider), true
 }
 
 // userKeyLabel extracts the provider and key name from a credential id
@@ -171,7 +188,11 @@ func userKeyLabel(id string) (provider, name string, ok bool) {
 // key. JSON error bodies keep their shape with the note appended to
 // error.message; anything else gets the note appended as text.
 func annotateProviderKeyError(body []byte, provider, name string) []byte {
-	note := fmt.Sprintf(" (provider key %q for %s)", name, provider)
+	return appendErrorNote(body, fmt.Sprintf(" (provider key %q for %s)", name, provider))
+}
+
+// appendErrorNote appends note to a JSON body's error.message, or to the body.
+func appendErrorNote(body []byte, note string) []byte {
 	var generic map[string]any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()

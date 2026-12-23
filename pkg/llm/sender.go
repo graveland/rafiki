@@ -360,15 +360,11 @@ func SenderForKey(p providers.Provider, key string, rt http.RoundTripper) (Sende
 }
 
 // SenderForSource builds a Sender whose credential is resolved per request by
-// ks. A keyless provider builds the same sender as SenderForKey(p, "", rt) and
-// never calls ks. A nil ks means no per-request source, so a keyed provider
-// uses SenderFor and its environment key. The ChatGPT kind authenticates as an
+// ks. A nil ks means no per-request source, so the provider uses SenderFor and
+// its environment key. The ChatGPT kind authenticates as an
 // owner and returns ErrNeedsOwnerSender.
 func SenderForSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (Sender, error) {
 	if p.Kind == providers.KindOpenAIResponsesChatGPT {
-		return SenderForKey(p, "", rt)
-	}
-	if p.Keyless() {
 		return SenderForKey(p, "", rt)
 	}
 	if ks == nil {
@@ -380,15 +376,18 @@ func SenderForSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (
 		if base == "" {
 			base = anthropicBaseURL
 		}
-		return sourceSender(newAnthropicSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt))
+		s, err := newAnthropicSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt)
+		return sourceSender(p.Name, s, err)
 	case providers.KindAnthropicOpenRouter:
 		base := p.BaseURL
 		if base == "" {
 			base = openRouterBaseURL
 		}
-		return sourceSender(newOpenRouterSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt))
+		s, err := newOpenRouterSender(p, base, sourceKeyAuth("X-Api-Key", p.Name, ks), rt)
+		return sourceSender(p.Name, s, err)
 	case providers.KindOpenAI:
-		return sourceSender(newOpenAISender(p, sourceBearerAuth(p.Name, ks), rt))
+		s, err := newOpenAISender(p, sourceBearerAuth(p.Name, ks), rt)
+		return sourceSender(p.Name, s, err)
 	case providers.KindOpenAIResponses:
 		return newResponsesSenderFromSource(p, ks, rt)
 	default:
@@ -397,10 +396,11 @@ func SenderForSource(p providers.Provider, ks KeySource, rt http.RoundTripper) (
 }
 
 // sourceSender marks an httpSender as resolving its credential from a KeySource.
-func sourceSender(s *httpSender, err error) (Sender, error) {
+func sourceSender(provider string, s *httpSender, err error) (Sender, error) {
 	if err != nil {
 		return nil, err
 	}
 	s.keySourced = true
+	s.provider = provider
 	return s, nil
 }

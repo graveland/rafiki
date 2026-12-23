@@ -13,9 +13,7 @@ stays stopped and nothing is restarted: the old binary would run on a partly mig
 passthrough and native models keep working after an upgrade. If you use Claude
 Code through a custom gateway, declare the entry with `kind = "anthropic"` and
 the gateway's `base_url`, and check its `api_key_env`: migrate the key in the
-daemon service environment if it previously relied on `ANTHROPIC_API_KEY`. A
-warning about no `api_key_env` is expected for a subscription-only native
-entry. See the [registry and credential migration
+daemon service environment if it previously relied on `ANTHROPIC_API_KEY`. See the [registry and credential migration
 steps](configuration.md#anthropic-compatible-providers).
 
 **Providers routed via an executor (`via_executor`):** upgrade the daemon and
@@ -80,13 +78,9 @@ runtime requires on `PATH`). Docker (or OrbStack) is needed only for the
    native Claude requests (including Claude login) are refused until you add
    `[providers.anthropic]` with `kind = "anthropic"` and the intended endpoint.
    If another provider has that name, rename it and update its references
-   before adding the native entry. Leave `api_key_env` unset for Claude login
-   only; the daemon warns that the public route has no API key, but login
-   passthrough still works.
-   For a shared daemon where each user brings their own provider key, keep the
-   `api_key_env` line and leave the variable unset in the daemon's service
-   environment; users add named keys with `rafiki key add`. A spawn is refused
-   only when the model's provider needs a key and none resolves. See
+   before adding the native entry. Claude login needs no API key.
+   On a shared daemon, users add their own named keys with `rafiki key add`;
+   leave the central variable unset to have everyone bring their own. See
    [Per-user provider API keys](provider-keys.md).
 6. Daemon service, bound to loopback unless you answer yes to network access.
 7. Your admin user and profile.

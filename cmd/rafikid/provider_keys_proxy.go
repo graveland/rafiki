@@ -36,7 +36,8 @@ func newProviderKeysProxy(keys *providerKeys, pool *pgxpool.Pool, logger *slog.L
 }
 
 // ProxyKey returns the key value for provider and the id that names it for the
-// breaker and logs. A keyless or ChatGPT-login provider needs no key. A named
+// breaker and logs. A ChatGPT-login provider needs no key, and a provider nothing is
+// selected for gets none. A named
 // key that does not exist is a MissingError and never falls back to central.
 func (p *providerKeysProxy) ProxyKey(ctx context.Context, caller server.KeyCaller, provider string) (value, id string, err error) {
 	if p == nil || p.keys == nil {

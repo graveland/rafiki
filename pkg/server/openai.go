@@ -158,6 +158,7 @@ func (p *ChatCompletionsProxy) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	r, _ = withUsedKeyHolder(r)
 	usedKeyFrom(r).set(up.Name, keyID)
+	usedKeyFrom(r).setUnkeyed(p.keyResolver != nil && upstreamKey == "")
 
 	cr := p.beginCapture(r, reqBody, model)
 	if p.keyResolver != nil && caller.UserToken && caller.OwnerUserID != "" && cr.convID != "" {
@@ -208,6 +209,15 @@ func (p *ChatCompletionsProxy) selectUpstream(model string) (OpenAIUpstream, boo
 }
 
 func (p *ChatCompletionsProxy) streamAndCapture(w http.ResponseWriter, r *http.Request, resp *http.Response, cr captureRef, upstream, model string, start time.Time) {
+	hint, unkeyedRefusal := noKeyHint(usedKeyFrom(r), resp.StatusCode)
+	if unkeyedRefusal {
+		raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if rerr != nil {
+			p.logger.WarnContext(r.Context(), "openai proxy: reading upstream error body failed", "conversation", cr.convID, "error", rerr)
+		}
+		resp.Body = io.NopCloser(bytes.NewReader(appendErrorNote(raw, " ("+hint+")")))
+		resp.Header.Del("Content-Length")
+	}
 	for k, vs := range resp.Header {
 		for _, v := range vs {
 			w.Header().Add(k, v)
@@ -244,6 +254,9 @@ func (p *ChatCompletionsProxy) streamAndCapture(w http.ResponseWriter, r *http.R
 	switch {
 	case resp.StatusCode >= 400:
 		reason := "upstream status " + strconv.Itoa(resp.StatusCode)
+		if unkeyedRefusal {
+			reason += "; " + hint
+		}
 		if u := usedKeyFrom(r); u != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusPaymentRequired || resp.StatusCode == http.StatusForbidden || routing.CreditExhausted(resp.StatusCode, acc.Bytes())) {
 			if provider, name, ok := userKeyLabel(u.id); ok {
 				reason += fmt.Sprintf("; provider key %q for %s failed", name, provider)

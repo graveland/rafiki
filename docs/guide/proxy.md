@@ -244,8 +244,8 @@ serve a banned host. Data policy is the exception in the other direction:
 No concrete model ids are hardcoded: `<tier>-latest` names name tiers and the
 catalog is the source of truth, so an unresolvable name errors instead of
 falling back to a stale id. Slash ids on the daemon face require an `openrouter` registry entry of kind
-`anthropic-openrouter`, and a request needs a resolvable OpenRouter key: the
-caller's selected or default user key, else the central `OPENROUTER_API_KEY`
+`anthropic-openrouter`. A request spends the caller's selected or default user
+key, else the central `OPENROUTER_API_KEY`, else carries no credential
 (see [Per-user provider API keys](#per-user-provider-api-keys)).
 
 OpenAI tiers come from the catalog's own `~openai/gpt-<tier>-latest` entries;
@@ -426,8 +426,8 @@ is [Per-user provider API keys](provider-keys.md); what the proxy faces do:
 - A Claude Code child proves which child is calling with `X-Rafiki-Child-Token`
   (its per-child secret). Only that proof, or a real user token, can select a
   **user** key. A request with only the per-boot token uses the central key and
-  nothing else, whatever `X-Rafiki-Session` names, and is refused when there is
-  no central key. A valid child token whose `X-Rafiki-Session` names a different
+  nothing else, whatever `X-Rafiki-Session` names; with no central key it is
+  sent no credential. A valid child token whose `X-Rafiki-Session` names a different
   child is refused with 403.
 - A user token (for example a `rafiki claude` session with no child) selects a
   key with `X-Rafiki-Provider-Key` (`provider/name,...`), else the owner's
@@ -435,8 +435,9 @@ is [Per-user provider API keys](provider-keys.md); what the proxy faces do:
 - Passthrough auth is untouched: a request carrying the caller's own Anthropic
   credential forwards it and attaches no daemon key.
 - `/v1/chat/completions` is always mounted and resolves its upstream's key the
-  same way; with no key anywhere it answers 401 naming the provider.
-- Failover to a provider the child has no key for is skipped and the original
+  same way; with no key anywhere the upstream's 401 comes back with the
+  `rafiki key add` hint.
+- Failover to a provider the caller has no key for is skipped and the original
   error is returned. The circuit breaker is per `(provider, key)`, so one
   user's rejected account does not push another user onto the fallback; the
   `upstream` metric reports whether any breaker for the upstream is open and

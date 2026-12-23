@@ -119,6 +119,18 @@ type keySourceBacked interface {
 	usesKeySource() bool
 }
 
+// credentialess is the optional sender method reporting a static sender that
+// was built with no key.
+type credentialess interface {
+	sendsNoCredential() bool
+}
+
+// senderSendsNoCredential reports whether s is known to send no key at all.
+func senderSendsNoCredential(s Sender) bool {
+	c, ok := s.(credentialess)
+	return ok && c.sendsNoCredential()
+}
+
 // senderUsesKeySource reports whether s resolves its credential from a
 // KeySource per request.
 func senderUsesKeySource(s Sender) bool {

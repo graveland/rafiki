@@ -189,9 +189,6 @@ type ModelDecl struct {
 	Only []string `toml:"only"`
 }
 
-// Keyless reports whether this provider sends no credential at all.
-func (p Provider) Keyless() bool { return p.APIKeyEnv == "" }
-
 // APIKey resolves the provider's credential from the environment. Empty for a
 // keyless provider, and empty (not an error) when the named variable is unset —
 // an unset key surfaces as an upstream 401, which is a clearer diagnosis than a
