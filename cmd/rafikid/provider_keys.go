@@ -239,10 +239,12 @@ func (k *providerKeys) validateSelectionShape(sel map[string]string) error {
 	return nil
 }
 
-// readableKeys reads owner's stored key metadata once, returning each
-// provider's default name and every stored name. A nil store leaves both nil.
+// ownerlessKeyStoreProbe is a valid owner id that never has rows: listing its
+// keys tells a reachable store from a failing one.
 const ownerlessKeyStoreProbe = "00000000-0000-0000-0000-000000000000"
 
+// readableKeys reads owner's stored key metadata once, returning each
+// provider's default name and every stored name. A nil store leaves both nil.
 func (k *providerKeys) readableKeys(ctx context.Context, owner string) (defaults map[string]string, available map[string]map[string]bool, err error) {
 	if k.store == nil {
 		return nil, nil, nil

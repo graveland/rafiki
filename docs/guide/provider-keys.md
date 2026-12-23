@@ -206,11 +206,11 @@ token usage and are not in the spend query.
 ## Compatibility and rolling back
 
 With no user keys stored, every path resolves to the central key exactly as
-before. The migration adds nullable columns and one table.
+before. The migration adds two tables and some columns.
 
 An **older daemon ignores `child.provider_keys`** and spends its own central
 key for that child's requests. Roll back only if that billing is acceptable.
-The migration only adds nullable columns and one table, so a previous-release
+The migration only adds tables and columns, so a previous-release
 daemon keeps running against the migrated schema.
 
 Agents cannot see or choose keys: `SpawnRequest.provider_keys` is operator
