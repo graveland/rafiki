@@ -319,7 +319,7 @@ func (s *questionService) AnswerGroup(ctx context.Context, groupID string, items
 	if err != nil {
 		return nil, questionStoreError(err)
 	}
-	rows, err := s.rows(ctx, qs)
+	rows, err := s.rows(context.WithoutCancel(ctx), qs)
 	if err != nil {
 		return nil, err
 	}
@@ -359,7 +359,9 @@ func (s *questionService) WatchQuestions(ctx context.Context, ledger string) (co
 // with. The closure fact is read once, so the change a watcher receives and the
 // row the caller receives cannot disagree about whether the asker is reachable.
 func (s *questionService) committed(ctx context.Context, q questions.Question) (connectapi.QuestionRow, error) {
-	row, err := s.row(ctx, q)
+	// The write is stored: a caller that hangs up now must not cost the watchers
+	// the change.
+	row, err := s.row(context.WithoutCancel(ctx), q)
 	if err != nil {
 		return connectapi.QuestionRow{}, err
 	}

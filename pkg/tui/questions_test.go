@@ -1220,6 +1220,86 @@ func TestQuestionsWatchFillsTheHeldView(t *testing.T) {
 	ck.Eq(int64(2), c.questionView.get("q_01").GetRev(), "the live change applied")
 }
 
+// A connection can die without either end reporting it. The daemon's heartbeat
+// is what makes silence mean that, so a stream that says nothing is abandoned.
+func TestQuestionsWatchAbandonsASilentStream(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	setQuestionsTiming(t, &questionsWatchIdle, 100*time.Millisecond)
+	_, c, receive := openFakeQuestionsWatch(t)
+
+	done := make(chan tea.Msg, 1)
+	go func() { done <- receive() }()
+	select {
+	case msg := <-done:
+		ev, ok := msg.(questionsWatchEvent)
+		ck.Require().True(ok)
+		ck.Require().NotNil(ev.err, "silence ends the stream")
+		_, retry := c.Update(ev)
+		ck.NotNil(retry, "and a reconnect is armed")
+	case <-time.After(3 * time.Second):
+		ck.True(false, "the receive never gave up on a silent stream")
+	}
+}
+
+// A live stream can still have lost a change, so an old one is replaced: the
+// new snapshot is the reconcile.
+func TestQuestionsWatchResnapshotsAnOldStream(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	setQuestionsTiming(t, &questionsResyncEvery, time.Nanosecond)
+	s, c, receive := openFakeQuestionsWatch(t)
+
+	s.changes <- &rafikiv1.QuestionChange{Change: &rafikiv1.QuestionChange_Heartbeat{Heartbeat: true}}
+	_, reopen := c.Update(receive())
+	ck.Require().NotNil(reopen)
+
+	// The abandoned handler reads the same channel: it must be gone first.
+	select {
+	case <-s.done:
+	case <-time.After(3 * time.Second):
+		ck.Require().True(false, "the old stream was not cancelled")
+	}
+	s.changes <- &rafikiv1.QuestionChange{Change: &rafikiv1.QuestionChange_SnapshotEnd{SnapshotEnd: true}}
+	opened, ok := reopen().(questionsWatchOpened)
+	ck.Require().True(ok, "the reconcile opens a new stream")
+	ck.Require().Nil(opened.err)
+	_, receive = c.Update(opened)
+	ck.Len(c.questionView.open, 1, "the old view stays up until the new snapshot ends")
+	c.Update(receive())
+	ck.Len(c.questionView.open, 0, "the new snapshot drops what is no longer open")
+	ck.Eq("", c.notice, "a reconcile is not a disconnection")
+}
+
+// openFakeQuestionsWatch brings a cockpit to the live part of a watch holding
+// one question, and returns the armed receive.
+func openFakeQuestionsWatch(t *testing.T) (*questionsTestControl, *Cockpit, tea.Cmd) {
+	t.Helper()
+	s := newQuestionsTestControl()
+	_, handler := rafikiv1connect.NewControlHandler(s)
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	c := NewCockpit(Options{BaseURL: server.URL})
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	t.Cleanup(c.questionView.cancel)
+
+	s.changes <- &rafikiv1.QuestionChange{Seq: 1, Change: &rafikiv1.QuestionChange_Upsert{Upsert: questionRowFor("q_01", "work", 1, 1)}}
+	s.changes <- &rafikiv1.QuestionChange{Change: &rafikiv1.QuestionChange_SnapshotEnd{SnapshotEnd: true}}
+	opened, ok := c.openQuestionsWatch(0)().(questionsWatchOpened)
+	if !ok || opened.err != nil {
+		t.Fatalf("open the watch: %v", opened.err)
+	}
+	receive := c.applyQuestionsWatchOpen(opened)
+	_, receive = c.Update(receive())
+	_, receive = c.Update(receive())
+	return s, c, receive
+}
+
+func setQuestionsTiming(t *testing.T, v *time.Duration, d time.Duration) {
+	t.Helper()
+	old := *v
+	*v = d
+	t.Cleanup(func() { *v = old })
+}
+
 // ── status line and rail ─────────────────────────────────────────────────────
 
 func TestStatusLineCountsOpenOperatorTurnQuestions(t *testing.T) {

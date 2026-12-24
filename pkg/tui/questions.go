@@ -40,6 +40,20 @@ const (
 	questionsWatchMaxBackoff = 30 * time.Second
 )
 
+// Vars so a test can shorten them.
+var (
+	// questionsWatchIdle is how long the watch may say nothing before it is
+	// abandoned. The daemon sends a heartbeat every 15s, so silence this long
+	// means the stream or the path to it is dead, which a connection does not
+	// always report.
+	questionsWatchIdle = 45 * time.Second
+	// questionsResyncEvery is how old a stream may get before it is replaced.
+	// The new snapshot is what reconciles a view that lost a change: the daemon
+	// pushes only what was written through it, and only if the publish after the
+	// commit succeeded.
+	questionsResyncEvery = time.Minute
+)
+
 // questionsView is what the watch holds: the open questions by id, plus the
 // snapshot being built and the reconnect backoff.
 type questionsView struct {
@@ -480,6 +494,19 @@ func (o *questionsOverlay) move(delta int) {
 type questionsWatchOpened struct {
 	stream *connect.ServerStreamForClient[rafikiv1.QuestionChange]
 	err    error
+	// cancel ends this stream alone, not the feed.
+	cancel context.CancelFunc
+	since  time.Time
+}
+
+// close releases the stream. A receive must not be in flight.
+func (o questionsWatchOpened) close() {
+	if o.cancel != nil {
+		o.cancel()
+	}
+	if o.stream != nil {
+		_ = o.stream.Close()
+	}
 }
 
 type questionsWatchEvent struct {
@@ -503,36 +530,51 @@ func (c *Cockpit) openQuestionsWatch(delay time.Duration) tea.Cmd {
 		if ctx.Err() != nil {
 			return nil
 		}
-		stream, err := client.WatchQuestions(ctx, connect.NewRequest(&rafikiv1.WatchQuestionsRequest{}))
+		streamCtx, cancel := context.WithCancel(ctx)
+		// The call returns only once the daemon has sent something, so it is
+		// under the same idle window as a receive.
+		idle := time.AfterFunc(questionsWatchIdle, cancel)
+		stream, err := client.WatchQuestions(streamCtx, connect.NewRequest(&rafikiv1.WatchQuestionsRequest{}))
+		idle.Stop()
+		open := questionsWatchOpened{stream: stream, err: err, cancel: cancel, since: time.Now()}
 		if ctx.Err() != nil {
-			if stream != nil {
-				_ = stream.Close()
-			}
+			open.close()
 			return nil
 		}
-		return questionsWatchOpened{stream: stream, err: err}
+		if err != nil {
+			cancel()
+		}
+		return open
 	}
 }
 
 func waitQuestionChange(open questionsWatchOpened) tea.Cmd {
 	return func() tea.Msg {
-		if open.stream.Receive() {
+		// Armed only while waiting on the wire, so a busy UI is not mistaken for
+		// a silent daemon.
+		var idle *time.Timer
+		if open.cancel != nil {
+			idle = time.AfterFunc(questionsWatchIdle, open.cancel)
+		}
+		received := open.stream.Receive()
+		if idle != nil {
+			idle.Stop()
+		}
+		if received {
 			return questionsWatchEvent{questionsWatchOpened: open, change: open.stream.Msg()}
 		}
 		open.err = open.stream.Err()
 		if open.err == nil {
 			open.err = io.EOF
 		}
-		_ = open.stream.Close()
+		open.close()
 		return questionsWatchEvent{questionsWatchOpened: open}
 	}
 }
 
 func (c *Cockpit) applyQuestionsWatchOpen(msg questionsWatchOpened) tea.Cmd {
 	if c.questionView.ctx.Err() != nil {
-		if msg.stream != nil {
-			_ = msg.stream.Close()
-		}
+		msg.close()
 		return nil
 	}
 	if msg.err != nil {
@@ -546,8 +588,8 @@ func (c *Cockpit) applyQuestionsWatchOpen(msg questionsWatchOpened) tea.Cmd {
 
 func (c *Cockpit) applyQuestionsWatchEvent(msg questionsWatchEvent) tea.Cmd {
 	if c.questionView.ctx.Err() != nil {
-		if msg.err == nil && msg.stream != nil {
-			_ = msg.stream.Close()
+		if msg.err == nil {
+			msg.close()
 		}
 		return nil
 	}
@@ -556,6 +598,12 @@ func (c *Cockpit) applyQuestionsWatchEvent(msg questionsWatchEvent) tea.Cmd {
 	}
 	c.questionView.apply(msg.change)
 	c.refreshQuestions()
+	// A heartbeat only follows a completed snapshot, so replacing the stream on
+	// one never cuts a snapshot short.
+	if msg.change.GetHeartbeat() && time.Since(msg.since) >= questionsResyncEvery {
+		msg.close()
+		return c.openQuestionsWatch(0)
+	}
 	return waitQuestionChange(msg.questionsWatchOpened)
 }
 

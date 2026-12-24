@@ -526,6 +526,33 @@ func TestQuestionServicePublishesOnlyACommittedWrite(t *testing.T) {
 	}
 }
 
+// ctxQuestionStore fails the closure read on a dead context, as a database does.
+type ctxQuestionStore struct{ *fakeQuestionStore }
+
+func (s ctxQuestionStore) ClosedAskers(ctx context.Context, ids []string) (map[string]bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return s.fakeQuestionStore.ClosedAskers(ctx, ids)
+}
+
+// A write that committed must reach the watchers even when its caller has hung
+// up by the time it is published.
+func TestQuestionServicePublishesAfterTheCallerHangsUp(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := questionCallerFixture(t)
+	q := questions.Question{ID: "q_1", Owner: "u1", Ledger: "p", AskedBy: "c_fundi", State: questions.StateOpen, Seq: 1, Rev: 1}
+	svc := &questionService{c: c, store: ctxQuestionStore{&fakeQuestionStore{question: q}}}
+	sub := c.questionWatch.subscribe("u1", "")
+	defer sub.Cancel()
+	ctx, cancel := context.WithCancel(callerContext(&server.Identity{Via: server.ProvenanceChildToken, ChildID: "c_fundi"}))
+	cancel()
+
+	_, err := svc.UpdateQuestion(ctx, "q_1", 1, questions.UpdateInput{Title: "t", Body: "b"})
+	ck.NoError(err, "UpdateQuestion")
+	ck.Eq(1, len(sub.Changes), "the committed change was published")
+}
+
 // TestQuestionRowReportsAClosedAsker pins asker_closed to DURABLE closure: a
 // row that does not exist, or exists and is not closed, is not closed. An asker
 // owned by another daemon is absent from this daemon's live store and is still
