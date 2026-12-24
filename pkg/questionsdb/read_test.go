@@ -121,7 +121,7 @@ func TestListCarriesTheThread(t *testing.T) {
 	c.Eq(q.ID, list[0].ID, "the listed question")
 }
 
-func TestOpenForAskerAndHasOpenOperatorTurn(t *testing.T) {
+func TestReseqOpenForAskerAndHasOpenOperatorTurn(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctx := context.Background()
 	f := newFixture(t)
@@ -131,10 +131,12 @@ func TestOpenForAskerAndHasOpenOperatorTurn(t *testing.T) {
 	_, _, err := f.store.Answer(ctx, f.owner, f.user, done.ID, 1, "b", "")
 	c.NoError(err, "answer")
 
-	openQs, err := f.store.OpenForAsker(ctx, f.asker)
-	c.NoError(err, "open for asker")
+	openQs, err := f.store.ReseqOpenForAsker(ctx, f.asker)
+	c.NoError(err, "reseq for asker")
 	c.EqDeep([]string{open.ID}, ids(openQs), "only the open question")
-	c.Len(openQs[0].Events, 1, "open for asker carries the thread")
+	c.Len(openQs[0].Events, 1, "reseq for asker carries the thread")
+	c.Eq(open.Seq+1, openQs[0].Seq, "the seq advances, so watchers apply the republish")
+	c.Eq(open.Rev, openQs[0].Rev, "the revision the operator answers does not")
 
 	waiting, title, err := f.store.HasOpenOperatorTurn(ctx, f.asker)
 	c.NoError(err, "has open operator turn")

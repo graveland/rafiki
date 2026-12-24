@@ -284,20 +284,21 @@ func (s *Store) List(ctx context.Context, owner string, f questions.ListFilter) 
 	return out, next, nil
 }
 
-func (s *Store) OpenForAsker(ctx context.Context, askedBy string) ([]questions.Question, error) {
+func (s *Store) ReseqOpenForAsker(ctx context.Context, askedBy string) ([]questions.Question, error) {
 	if askedBy == "" {
 		return nil, &questions.ValidationError{Field: "asked_by", Msg: "is required"}
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+questionColumns+`
-	  FROM conversations.question q
-	 WHERE q.asked_by = $1 AND q.state = 'open'
-	 ORDER BY q.created_at, q.id`, askedBy)
+	rows, err := s.pool.Query(ctx, `WITH q AS (
+		UPDATE conversations.question SET seq = seq + 1
+		 WHERE asked_by = $1 AND state = 'open'
+		RETURNING *)
+	SELECT `+questionColumns+` FROM q ORDER BY q.created_at, q.id`, askedBy)
 	if err != nil {
-		return nil, fmt.Errorf("questions: open for asker: %w", err)
+		return nil, fmt.Errorf("questions: reseq for asker: %w", err)
 	}
 	out, err := collectQuestions(rows)
 	if err != nil {
-		return nil, fmt.Errorf("questions: open for asker: %w", err)
+		return nil, fmt.Errorf("questions: reseq for asker: %w", err)
 	}
 	ptrs := make([]*questions.Question, len(out))
 	for i := range out {

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -47,7 +48,7 @@ type fakeQuestionStore struct {
 	// test can drive the derived waiting_on=question fact without a database.
 	openTurn  bool
 	openTitle string
-	// openForAsker is OpenForAsker's answer, so a close test can drive the
+	// openForAsker is what ReseqOpenForAsker advances and returns, so a close test can drive the
 	// republish of the closed asker's questions.
 	openForAsker []questions.Question
 	// closedAskers is ClosedAskers' answer: the askers whose DURABLE child row
@@ -132,12 +133,15 @@ func (f *fakeQuestionStore) List(_ context.Context, owner string, filter questio
 	return f.listed, f.nextPage, nil
 }
 
-func (f *fakeQuestionStore) OpenForAsker(_ context.Context, askedBy string) ([]questions.Question, error) {
-	f.record("OpenForAsker")
+func (f *fakeQuestionStore) ReseqOpenForAsker(_ context.Context, askedBy string) ([]questions.Question, error) {
+	f.record("ReseqOpenForAsker")
 	f.mu.Lock()
 	f.gotAskedBy = askedBy
-	f.mu.Unlock()
-	return f.openForAsker, f.err
+	defer f.mu.Unlock()
+	for i := range f.openForAsker {
+		f.openForAsker[i].Seq++
+	}
+	return slices.Clone(f.openForAsker), f.err
 }
 
 func (f *fakeQuestionStore) ClosedAskers(_ context.Context, askedBy []string) (map[string]bool, error) {
@@ -438,6 +442,9 @@ func TestQuestionCloseRepublishesTheAskerClosedState(t *testing.T) {
 	}
 	sub := ctrl.questionWatch.subscribe("u1", "")
 	defer sub.Cancel()
+	// The hub has already published this question, as it has any real one.
+	ctrl.questionWatch.publish(connectapi.QuestionRow{Question: q})
+	<-sub.Changes
 
 	ck.Require().NoError(ctrl.Close("c_asker"), "Close")
 
@@ -446,6 +453,7 @@ func TestQuestionCloseRepublishesTheAskerClosedState(t *testing.T) {
 		ck.Require().NotNil(ch.Question, "the open question is republished as an upsert")
 		ck.Eq("q_1", ch.Question.ID)
 		ck.True(ch.Question.AskerClosed, "the republished state says the asker is closed")
+		ck.Eq(q.Seq+1, ch.Seq, "under a seq a client will apply")
 	case <-time.After(2 * time.Second):
 		t.Fatal("closing the asker published nothing: every watcher would keep the reply box")
 	}

@@ -577,7 +577,8 @@ func (c *Controller) catchUpQuestions(ctx context.Context) {
 }
 
 // publishClosedAskerQuestions republishes each of a just-closed child's open
-// questions, so a watcher receives asker_closed=true and drops the reply box.
+// questions under a new seq, so a watcher receives asker_closed=true and drops
+// the reply box.
 // The close tombstone has already committed when this runs, which is what the
 // durable closure read sees; the publish is best-effort and never fails a close.
 func (c *Controller) publishClosedAskerQuestions(childID string) {
@@ -586,7 +587,7 @@ func (c *Controller) publishClosedAskerQuestions(childID string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	qs, err := c.questionStore.OpenForAsker(ctx, childID)
+	qs, err := c.questionStore.ReseqOpenForAsker(ctx, childID)
 	if err != nil {
 		slog.Warn("close: read the child's open questions", "childId", childID, "error", err)
 		return

@@ -31,7 +31,7 @@ var (
 //
 // Every method that names an owner filters by it before anything else, so a
 // foreign id answers exactly like a missing one. The four methods that name
-// only an asker (OpenForAsker, HasOpenOperatorTurn, CatchUp, ClosedAskers) are
+// only an asker (ReseqOpenForAsker, HasOpenOperatorTurn, CatchUp, ClosedAskers) are
 // scoped by that child instead: a child id is unique across owners. Every write
 // is one transaction, and every write that can deliver returns whether it
 // inserted the asker's inbox row, so the caller can kick delivery after the
@@ -76,8 +76,11 @@ type Store interface {
 	// store from the thread, not from a stored column.
 	List(ctx context.Context, owner string, f ListFilter) ([]Question, string, error)
 
-	// OpenForAsker returns one asker's open questions, newest last.
-	OpenForAsker(ctx context.Context, askedBy string) ([]Question, error)
+	// ReseqOpenForAsker advances the seq of one asker's open questions and
+	// returns them, oldest first. It is for a change that lives outside the
+	// record (the asker closing): watchers apply only a higher seq, so without
+	// one the republished question is discarded.
+	ReseqOpenForAsker(ctx context.Context, askedBy string) ([]Question, error)
 
 	// HasOpenOperatorTurn reports whether the asker has an open question
 	// waiting on the operator, and the newest such question's title.
