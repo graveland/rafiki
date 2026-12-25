@@ -386,7 +386,11 @@ private func texts(_ session: TranscriptSession) -> [String] {
         #expect(await waitUntil { session.phase == .reconnecting(attempt: 1) })
         #expect(!session.transcript.blocks.contains { $0.isPartial })
         #expect(texts(session) == ["A"])
-        #expect(await waitUntil { session.phase == .live && texts(session) == ["A", "B"] })
+        #expect(
+            await waitUntil {
+                session.phase == .live && texts(session) == ["A", "B"]
+                    && requests(server, "StreamEvents").count == 2
+            })
         #expect(requests(server, "GetChild").count == 2)
         #expect(requests(server, "GetHistory").count == 2)
         #expect(requests(server, "StreamEvents").count == 2)
