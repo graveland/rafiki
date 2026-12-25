@@ -305,6 +305,41 @@ check-web: ## Typecheck, lint and test the web UI (needs node + pnpm + protoc).
 check-sdk-rust: ## Test, lint and format-check the Rust SDK (needs cargo).
 	cd sdk/rust && cargo fmt --check && cargo test --locked --all-features && cargo clippy --locked --all-targets --all-features -- -D warnings
 
+SWIFT_SDK := sdk/swift
+SWIFT_GEN_OUT ?= $(SWIFT_SDK)/Sources/RafikiSDK/Generated
+SWIFT_HAND_WRITTEN = $(filter-out $(SWIFT_SDK)/Sources/RafikiSDK/Generated,$(wildcard $(SWIFT_SDK)/Sources/RafikiSDK/*)) $(SWIFT_SDK)/Tests $(SWIFT_SDK)/Package.swift
+
+.PHONY: proto-swift
+proto-swift: ## Regenerate the Swift SDK's message types and Connect stubs (macOS, needs Swift and protoc).
+	@# Separate from `proto` because that target also runs in Linux sandboxes,
+	@# which have no Swift toolchain. The plugins are products of the SDK's own
+	@# dependencies, so Package.resolved pins them.
+	swift build --package-path $(SWIFT_SDK) --force-resolved-versions -c release --product protoc-gen-swift
+	swift build --package-path $(SWIFT_SDK) --force-resolved-versions -c release --product protoc-gen-connect-swift
+	rm -rf $(SWIFT_GEN_OUT)
+	mkdir -p $(SWIFT_GEN_OUT)
+	@set -e; bin=$$(swift build --package-path $(SWIFT_SDK) -c release --show-bin-path); set -x; \
+	$(PROTOC) --plugin=protoc-gen-swift=$$bin/protoc-gen-swift --proto_path=proto \
+		--swift_out=$(SWIFT_GEN_OUT) --swift_opt=Visibility=Public --swift_opt=FileNaming=PathToUnderscores \
+		rafiki/v1/control.proto rafiki/v1/event.proto rafiki/daraja/v1/daraja.proto; \
+	$(PROTOC) --plugin=protoc-gen-swift=$$bin/protoc-gen-swift --proto_path=$(SWIFT_SDK)/protos \
+		--swift_out=$(SWIFT_GEN_OUT) --swift_opt=FileNaming=PathToUnderscores \
+		google/rpc/error_details.proto; \
+	$(PROTOC) --plugin=protoc-gen-connect-swift=$$bin/protoc-gen-connect-swift --proto_path=proto \
+		--connect-swift_out=$(SWIFT_GEN_OUT) \
+		--connect-swift_opt=Visibility=Public,FileNaming=PathToUnderscores,GenerateAsyncMethods=true,GenerateCallbackMethods=false \
+		rafiki/v1/control.proto
+
+.PHONY: check-sdk-swift
+check-sdk-swift: ## Check the Swift SDK: generated code is current, formatting, tests, and an iOS build (macOS, needs Xcode and protoc).
+	@set -e; d=$$(mktemp -d); trap 'rm -rf "$$d"' EXIT; \
+	$(MAKE) --no-print-directory proto-swift SWIFT_GEN_OUT="$$d/gen"; \
+	diff -r "$$d/gen" $(SWIFT_SDK)/Sources/RafikiSDK/Generated || { \
+		echo "the Swift SDK's generated code is stale: run make proto-swift" >&2; exit 1; }
+	swift format lint --strict --recursive $(SWIFT_HAND_WRITTEN)
+	swift test --package-path $(SWIFT_SDK) --force-resolved-versions
+	cd $(SWIFT_SDK) && xcodebuild -quiet -scheme RafikiSDK -destination 'generic/platform=iOS' -derivedDataPath .build/xcode build
+
 CHART_DIR := chart
 CHART_CI_VALUES := $(sort $(wildcard $(CHART_DIR)/ci/*-values.yaml))
 

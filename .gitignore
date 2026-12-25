@@ -58,6 +58,9 @@ __pycache__/
 # web UI: dependencies, generated client and built assets are never committed
 /web/node_modules/
 /web/src/gen/
+# Swift SDK build output
+/sdk/swift/.build/
+/sdk/swift/.swiftpm/
 /pkg/webui/dist/*
 !/pkg/webui/dist/.gitkeep
 
