@@ -19,9 +19,12 @@ final class HTTPTransport: NSObject, HTTPClientInterface, @unchecked Sendable {
     static let streamRequestTimeout: TimeInterval = 24 * 60 * 60
 
     private let lock = NSLock()
-    private var streams: [Int: ResponseCallbacks] = [:]
+    private var streams: [Int: StreamEntry] = [:]
+    private var invalidated = false
     private let unaryTimeout: TimeInterval
     private var session: URLSession!
+
+    private static let activityKey = "rafiki.stream.activity"
 
     init(unaryTimeout: TimeInterval, configuration: URLSessionConfiguration = .ephemeral) {
         self.unaryTimeout = unaryTimeout
@@ -40,10 +43,38 @@ final class HTTPTransport: NSObject, HTTPClientInterface, @unchecked Sendable {
             configuration: configuration, delegate: Delegate(self), delegateQueue: queue)
     }
 
-    /// Cancels every request and releases the session.
-    func invalidate() { session.invalidateAndCancel() }
+    /// Cancels every request and releases the session. Later calls and streams
+    /// answer with a canceled error instead of touching the invalidated
+    /// session.
+    func invalidate() {
+        let session = lock.withLock { () -> URLSession? in
+            if invalidated { return nil }
+            invalidated = true
+            return self.session
+        }
+        session?.invalidateAndCancel()
+    }
 
     deinit { session.invalidateAndCancel() }
+
+    /// Runs `body` with `touch` attached to the stream created on this thread
+    /// during the call. connect-swift creates its HTTP stream synchronously
+    /// while a stream opens, so the next stream created here is the one being
+    /// opened.
+    func attachingActivity<T>(_ touch: @escaping @Sendable () -> Void, _ body: () -> T) -> T {
+        let box = StreamActivityBox(touch)
+        let dictionary = Thread.current.threadDictionary
+        let previous = dictionary[Self.activityKey]
+        dictionary[Self.activityKey] = box
+        defer {
+            if let previous {
+                dictionary[Self.activityKey] = previous
+            } else {
+                dictionary.removeObject(forKey: Self.activityKey)
+            }
+        }
+        return body()
+    }
 
     @discardableResult
     func unary(
@@ -51,29 +82,40 @@ final class HTTPTransport: NSObject, HTTPClientInterface, @unchecked Sendable {
         onMetrics: @escaping @Sendable (HTTPMetrics) -> Void,
         onResponse: @escaping @Sendable (HTTPResponse) -> Void
     ) -> Cancelable {
-        let task = session.dataTask(with: urlRequest(request, body: request.message, timeout: unaryTimeout)) {
-            data, response, error in
-            if let error {
-                let mapped = Self.connectError(error, streaming: false)
+        let prepared = urlRequest(request, body: request.message, timeout: unaryTimeout)
+        let task = lock.withLock { () -> URLSessionDataTask? in
+            guard !invalidated else { return nil }
+            return session.dataTask(with: prepared) { data, response, error in
+                if let error {
+                    let mapped = Self.connectError(error, streaming: false)
+                    onResponse(
+                        HTTPResponse(
+                            code: mapped.code, headers: [:], message: nil, trailers: [:],
+                            error: mapped, tracingInfo: nil))
+                    return
+                }
+                guard let response = response as? HTTPURLResponse else {
+                    let failure = ConnectError(code: .unknown, message: "not an HTTP response")
+                    onResponse(
+                        HTTPResponse(
+                            code: .unknown, headers: [:], message: nil, trailers: [:],
+                            error: failure, tracingInfo: nil))
+                    return
+                }
                 onResponse(
                     HTTPResponse(
-                        code: mapped.code, headers: [:], message: nil, trailers: [:],
-                        error: mapped, tracingInfo: nil))
-                return
+                        code: Code.fromHTTPStatus(response.statusCode),
+                        headers: Self.headers(response), message: data, trailers: [:], error: nil,
+                        tracingInfo: .init(httpStatus: response.statusCode)))
             }
-            guard let response = response as? HTTPURLResponse else {
-                let failure = ConnectError(code: .unknown, message: "not an HTTP response")
-                onResponse(
-                    HTTPResponse(
-                        code: .unknown, headers: [:], message: nil, trailers: [:],
-                        error: failure, tracingInfo: nil))
-                return
-            }
+        }
+        guard let task else {
             onResponse(
                 HTTPResponse(
-                    code: Code.fromHTTPStatus(response.statusCode),
-                    headers: Self.headers(response), message: data, trailers: [:], error: nil,
-                    tracingInfo: .init(httpStatus: response.statusCode)))
+                    code: .canceled, headers: [:], message: nil, trailers: [:],
+                    error: ConnectError(code: .canceled, message: "the client was shut down"),
+                    tracingInfo: nil))
+            return Cancelable {}
         }
         task.resume()
         return Cancelable { task.cancel() }
@@ -82,15 +124,28 @@ final class HTTPTransport: NSObject, HTTPClientInterface, @unchecked Sendable {
     func stream(
         request: HTTPRequest<Data?>, responseCallbacks: ResponseCallbacks
     ) -> RequestCallbacks<Data> {
-        let pending = PendingStream()
+        let pending = PendingStream(callbacks: responseCallbacks)
+        let touch = (Thread.current.threadDictionary[Self.activityKey] as? StreamActivityBox)?.take()
         return RequestCallbacks(
             cancel: { pending.cancel() },
             sendData: { pending.append($0) },
             sendClose: { [weak self] in
                 guard let self, let body = pending.takeBody() else { return }
-                let task = self.session.dataTask(
-                    with: self.urlRequest(request, body: body, timeout: Self.streamRequestTimeout))
-                self.lock.withLock { self.streams[task.taskIdentifier] = responseCallbacks }
+                let prepared = self.urlRequest(
+                    request, body: body, timeout: Self.streamRequestTimeout)
+                let task = self.lock.withLock { () -> URLSessionDataTask? in
+                    guard !self.invalidated else { return nil }
+                    let task = self.session.dataTask(with: prepared)
+                    self.streams[task.taskIdentifier] = StreamEntry(
+                        callbacks: responseCallbacks, touch: touch)
+                    return task
+                }
+                guard let task else {
+                    responseCallbacks.receiveClose(
+                        .canceled, [:],
+                        ConnectError(code: .canceled, message: "the client was shut down"))
+                    return
+                }
                 pending.start(task)
             })
     }
@@ -109,40 +164,45 @@ final class HTTPTransport: NSObject, HTTPClientInterface, @unchecked Sendable {
     }
 
     fileprivate func received(_ response: URLResponse, task: Int) {
-        guard let callbacks = lock.withLock({ streams[task] }),
+        guard let entry = lock.withLock({ streams[task] }),
             let response = response as? HTTPURLResponse
         else { return }
+        entry.touch?()
         let headers = Self.headers(response)
         guard response.statusCode != 200 else {
-            return callbacks.receiveResponseHeaders(headers)
+            return entry.callbacks.receiveResponseHeaders(headers)
         }
         // The headers are not passed on: connect-swift would report a proxy's
         // HTML 502 as an unexpected content type with the code `unknown`,
         // hiding that the daemon is only restarting.
         lock.withLock { _ = streams.removeValue(forKey: task) }
         let code = Code.fromHTTPStatus(response.statusCode)
-        callbacks.receiveClose(
+        entry.callbacks.receiveClose(
             code, [:],
             ConnectError(
                 code: code, message: "HTTP \(response.statusCode)", metadata: headers))
     }
 
     fileprivate func received(_ data: Data, task: Int) {
-        lock.withLock { streams[task] }?.receiveResponseData(data)
+        let entry = lock.withLock { streams[task] }
+        entry?.touch?()
+        entry?.callbacks.receiveResponseData(data)
     }
 
     fileprivate func completed(_ error: Error?, task: Int) {
-        guard let callbacks = lock.withLock({ streams.removeValue(forKey: task) }) else { return }
+        guard let entry = lock.withLock({ streams.removeValue(forKey: task) }) else { return }
         if let error {
             let mapped = Self.connectError(error, streaming: true)
-            callbacks.receiveClose(mapped.code, [:], mapped)
+            entry.callbacks.receiveClose(mapped.code, [:], mapped)
         } else {
             // A finished Connect stream ends with an end-of-stream envelope,
             // which has already completed the reader. Reaching this first
             // means the body was cut short.
-            callbacks.receiveClose(
+            entry.callbacks.receiveClose(
                 .unavailable, [:],
-                ConnectError(code: .unavailable, message: "stream closed without an end-of-stream message"))
+                ConnectError(
+                    code: .unavailable,
+                    message: "stream closed without an end-of-stream message"))
         }
     }
 
@@ -180,13 +240,42 @@ final class HTTPTransport: NSObject, HTTPClientInterface, @unchecked Sendable {
     }
 }
 
+/// One open server stream's response callbacks and idle-clock touch.
+private struct StreamEntry: Sendable {
+    let callbacks: ResponseCallbacks
+    let touch: (@Sendable () -> Void)?
+}
+
+/// Holds the activity touch for the stream connect-swift creates during an
+/// `open` call on this thread.
+private final class StreamActivityBox: NSObject, @unchecked Sendable {
+    private let lock = NSLock()
+    private var touch: (@Sendable () -> Void)?
+
+    init(_ touch: @escaping @Sendable () -> Void) {
+        self.touch = touch
+        super.init()
+    }
+
+    func take() -> (@Sendable () -> Void)? {
+        lock.withLock {
+            let taken = touch
+            touch = nil
+            return taken
+        }
+    }
+}
+
 /// A server stream before and after its one request message is complete.
 private final class PendingStream: @unchecked Sendable {
     private let lock = NSLock()
+    private let callbacks: ResponseCallbacks
     private var body = Data()
     private var sent = false
     private var cancelled = false
     private var task: URLSessionDataTask?
+
+    init(callbacks: ResponseCallbacks) { self.callbacks = callbacks }
 
     func append(_ data: Data) { lock.withLock { body.append(data) } }
 
@@ -209,12 +298,20 @@ private final class PendingStream: @unchecked Sendable {
         if cancelled { task.cancel() }
     }
 
+    /// Cancels the stream. Before a task exists, the cancel is reported to the
+    /// response callbacks so the reader still completes.
     func cancel() {
-        let task = lock.withLock {
-            cancelled = true
-            return self.task
+        let outcome: (task: URLSessionDataTask?, deliver: Bool) = lock.withLock {
+            if self.cancelled { return (self.task, false) }
+            self.cancelled = true
+            if self.task == nil && !self.sent { return (nil, true) }
+            return (self.task, false)
         }
-        task?.cancel()
+        if outcome.deliver {
+            callbacks.receiveClose(
+                .canceled, [:], ConnectError(code: .canceled, message: "the stream was cancelled"))
+        }
+        outcome.task?.cancel()
     }
 }
 

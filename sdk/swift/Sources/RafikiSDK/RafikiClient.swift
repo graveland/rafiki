@@ -29,12 +29,14 @@ public final class RafikiClient: Sendable {
         guard let host = baseURL.host(), !host.isEmpty, baseURL.query() == nil,
             baseURL.fragment() == nil, baseURL.user() == nil
         else {
-            throw RafikiError(.invalidURL, message: "\(baseURL) is not a server address")
+            throw RafikiError(
+                .invalidURL, message: "\(Self.displayAddress(baseURL)) is not a server address")
         }
         let loopback = ["127.0.0.1", "::1", "localhost"].contains(host)
         guard baseURL.scheme == "https" || (baseURL.scheme == "http" && loopback) else {
             throw RafikiError(
-                .invalidURL, message: "\(baseURL) must use https, or http to this machine")
+                .invalidURL,
+                message: "\(Self.displayAddress(baseURL)) must use https, or http to this machine")
         }
         self.baseURL = baseURL
         let token = token.flatMap { $0.isEmpty ? nil : $0 }
@@ -46,6 +48,16 @@ public final class RafikiClient: Sendable {
                 interceptors: [InterceptorFactory { _ in ProtocolInterceptor(token: token) }]))
         control = Rafiki_V1_ControlClient(client: client)
         login = Rafiki_V1_LoginClient(client: client)
+    }
+
+    /// The address without credentials, query or fragment, for error messages.
+    private static func displayAddress(_ url: URL) -> String {
+        var components = URLComponents()
+        components.scheme = url.scheme
+        components.host = url.host()
+        components.port = url.port
+        components.path = url.path()
+        return components.string ?? "the server address"
     }
 
     /// Cancels every open call and stream. The client is unusable afterwards.
@@ -70,7 +82,7 @@ public final class RafikiClient: Sendable {
         switch response.result {
         case .success(let message): return message
         case .failure(let error):
-            if error.code == .canceled { throw CancellationError() }
+            if error.code == .canceled && Task.isCancelled { throw CancellationError() }
             throw RafikiError(error)
         }
     }
@@ -78,18 +90,30 @@ public final class RafikiClient: Sendable {
     /// Opens one server stream. It ends by throwing `RafikiError`: `.idle`
     /// after `idle` with nothing received, `.unavailable` when the connection
     /// drops. A stream the daemon closes deliberately finishes without an
-    /// error. Ending the iteration cancels the request.
+    /// error. Releasing the stream cancels the request; a stream kept alive
+    /// after the loop keeps the request open and buffers its events.
     public func stream<Input: Sendable, Output>(
         _ request: Input, idle: Duration,
         open: (Rafiki_V1_ControlClient) -> any ServerOnlyAsyncStreamInterface<Input, Output>
     ) -> AsyncThrowingStream<StreamItem<Output>, Error> {
-        let source = open(control)
+        let activity = Activity()
+        let source = transport.attachingActivity({ activity.touch() }, { open(control) })
         let results = source.results()
         return AsyncThrowingStream { continuation in
-            let activity = Activity()
+            let canceller = TaskCanceller()
+            continuation.onTermination = { _ in
+                canceller.cancel()
+                // connect-swift only closes the send side when its reader
+                // goes away, which leaves the request open.
+                source.cancel()
+            }
             let reader = Task {
+                // Keep the client and its transport alive for as long as the
+                // stream runs.
+                let client = self
                 do { try source.send(request) } catch {
                     continuation.finish(throwing: error)
+                    withExtendedLifetime(client) {}
                     return
                 }
                 for await result in results {
@@ -110,7 +134,9 @@ public final class RafikiClient: Sendable {
                         }
                     }
                 }
+                withExtendedLifetime(client) {}
             }
+            canceller.add(reader)
             // The continuous clock keeps counting while the device sleeps, so
             // a stream that died during suspension is re-opened on waking.
             let watchdog = Task {
@@ -123,14 +149,34 @@ public final class RafikiClient: Sendable {
                     try? await Task.sleep(until: deadline, clock: .continuous)
                 }
             }
-            continuation.onTermination = { _ in
-                watchdog.cancel()
-                reader.cancel()
-                // connect-swift only closes the send side when its reader
-                // goes away, which leaves the request open.
-                source.cancel()
-            }
+            canceller.add(watchdog)
         }
+    }
+}
+
+/// Cancels tasks added to it, including a task added after `cancel()`.
+final class TaskCanceller: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    private var tasks: [Task<Void, Never>] = []
+
+    func add(_ task: Task<Void, Never>) {
+        let cancel = lock.withLock { () -> Bool in
+            if cancelled { return true }
+            tasks.append(task)
+            return false
+        }
+        if cancel { task.cancel() }
+    }
+
+    func cancel() {
+        let tasks = lock.withLock { () -> [Task<Void, Never>] in
+            cancelled = true
+            let pending = tasks
+            self.tasks = []
+            return pending
+        }
+        for task in tasks { task.cancel() }
     }
 }
 

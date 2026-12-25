@@ -154,6 +154,114 @@ import Testing
         #expect(await eventually { server.abandoned == 1 })
     }
 
+    @Test func aSlowStreamKeepsItsIdleClockCurrentWithBytes() async throws {
+        let server = try await SlowStreamServer(
+            body: try eventStreamBody([5], padding: 120), pieces: 8, interval: 0.1)
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var ordinals: [Int32] = []
+        for try await item in client.stream(
+            Rafiki_V1_StreamEventsRequest(), idle: .milliseconds(600), open: { $0.streamEvents() })
+        {
+            if case .message(let event) = item { ordinals.append(event.ordinal) }
+        }
+        #expect(ordinals == [5])
+        #expect(server.requests == 1)
+    }
+
+    @Test func aStreamKeepsItsClientAlive() async throws {
+        let server = try await SlowStreamServer(
+            body: try eventStreamBody([7]), pieces: 1, interval: 0, delay: 0.2)
+        let stream = try openStream(server, idle: .seconds(2))
+        var ordinals: [Int32] = []
+        for try await item in stream {
+            if case .message(let event) = item { ordinals.append(event.ordinal) }
+        }
+        #expect(ordinals == [7])
+        #expect(server.requests == 1)
+    }
+
+    @Test func callsAfterShutdownAreCanceled() async throws {
+        let server = try await StubServer { _ in try .unary(Rafiki_V1_GetChildResponse()) }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        client.shutdown()
+        await #expect { _ = try await client.call { await $0.getChild(request: .init()) } } throws: {
+            ($0 as? RafikiError)?.kind == .other(.canceled)
+        }
+        await #expect { _ = try await drain(client) } throws: {
+            ($0 as? RafikiError)?.kind == .other(.canceled)
+        }
+        #expect(server.requests.isEmpty)
+    }
+
+    @Test func cancellingAStreamBeforeItsRequestSendsCompletesItsResults() async throws {
+        let client = try RafikiClient(baseURL: URL(string: "http://127.0.0.1:1")!, token: nil)
+        let source = client.control.streamEvents()
+        let box = ResultBox<[StreamResult<Rafiki_V1_Event>]>()
+        let collector = Task {
+            var results: [StreamResult<Rafiki_V1_Event>] = []
+            for await result in source.results() { results.append(result) }
+            box.set(results)
+        }
+        source.cancel()
+        let finished = await eventually(.seconds(2)) { box.value != nil }
+        collector.cancel()
+        #expect(finished)
+        let results = box.value ?? []
+        #expect(results.count == 1)
+        if let first = results.first, case .complete(let code, let error, _) = first {
+            #expect(code == .canceled)
+            #expect((error as? ConnectError)?.code == .canceled)
+        } else {
+            Issue.record("expected one complete result, got \(results)")
+        }
+    }
+
+    @Test func theStreamCancellerCancelsTasksAddedBeforeAndAfterCancel() async {
+        let before = TaskCanceller()
+        let registered = Task {
+            _ = try? await Task.sleep(for: .seconds(1))
+        }
+        before.add(registered)
+        before.cancel()
+        await registered.value
+        #expect(registered.isCancelled)
+
+        let after = TaskCanceller()
+        after.cancel()
+        let late = Task {
+            _ = try? await Task.sleep(for: .seconds(1))
+        }
+        after.add(late)
+        await late.value
+        #expect(late.isCancelled)
+    }
+
+    @Test func aCanceledResponseIsAnErrorWhenTheTaskIsNotCancelled() async throws {
+        let server = try await StubServer { _ in try .error(499, code: "canceled") }
+        let error = try await failure(server)
+        #expect(error.kind == .other(.canceled))
+    }
+
+    @Test func invalidAddressesHideCredentialsAndQuery() {
+        let addresses = [
+            "https://user:secret@example.com",
+            "https://example.com?token=secret",
+            "https://user:secret@example.com?token=secret",
+            "http://user:secret@example.com",
+        ]
+        for address in addresses {
+            do {
+                _ = try RafikiClient(baseURL: URL(string: address)!, token: nil)
+                Issue.record("\(address) should be refused")
+            } catch let error as RafikiError {
+                #expect(error.kind == .invalidURL)
+                #expect(!error.message.contains("secret"))
+            } catch {
+                Issue.record("\(address) threw \(error)")
+            }
+        }
+    }
+
     @Test func leavingAStreamCancelsTheRequest() async throws {
         let server = try await StubServer { _ in
             try .stream([Rafiki_V1_Event.with { $0.ordinal = 1 }], .silent)
@@ -178,4 +286,33 @@ import Testing
         let client = try? RafikiClient(baseURL: URL(string: address)!, token: nil)
         #expect((client != nil) == allowed)
     }
+
+    private func eventStreamBody(_ ordinals: [Int32], padding: Int = 0) throws -> Data {
+        var body = Data()
+        for ordinal in ordinals {
+            let event = try Rafiki_V1_Event.with {
+                $0.ordinal = ordinal
+                if padding > 0 { $0.childID = String(repeating: "x", count: padding) }
+            }.serializedData()
+            body += StubServer.Answer.envelope(0, event)
+        }
+        body += StubServer.Answer.envelope(2, Data("{}".utf8))
+        return body
+    }
+
+    /// Opens a stream from a client that is released as this returns.
+    private func openStream(
+        _ server: SlowStreamServer, idle: Duration
+    ) throws -> AsyncThrowingStream<StreamItem<Rafiki_V1_Event>, Error> {
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        return client.stream(
+            Rafiki_V1_StreamEventsRequest(), idle: idle, open: { $0.streamEvents() })
+    }
+}
+
+private final class ResultBox<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: Value?
+    var value: Value? { lock.withLock { stored } }
+    func set(_ value: Value) { lock.withLock { stored = value } }
 }
