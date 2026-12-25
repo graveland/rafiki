@@ -779,7 +779,7 @@ if [ "$mode" = swift ]; then
 	# HTTP listener. RAFIKI_PROXY_LISTEN=127.0.0.1:0 let the kernel pick the
 	# port, and the daemon logs it on its "proxy face listening" line.
 	proxy_addr=$(grep -F 'proxy face listening' "$tmp/daemon.log" |
-		sed -n 's/.*addr=\([^ ]*\).*/\1/p' | tail -n 1)
+		sed -n 's/.*addr=\([^ ]*\).*/\1/p' | tail -n 1 || true)
 	[ -n "$proxy_addr" ] || die "rafikid logged no 'proxy face listening' addr, so the Swift SDK has no HTTP endpoint to dial:
 $(tail -n 40 "$tmp/daemon.log")"
 

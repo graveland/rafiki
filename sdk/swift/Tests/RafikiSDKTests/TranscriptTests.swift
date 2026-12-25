@@ -222,6 +222,43 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         transcript.apply(userEvent([textBlock("first")], ts: timestamp(1)))
         transcript.apply(userEvent([textBlock("second")], ts: timestamp(1)))
         #expect(transcript.blocks.map(\.text) == ["first", "second"])
+        #expect(Set(transcript.blocks.map(\.id)).count == transcript.blocks.count)
+    }
+
+    @Test func blocksSharingATimestampAndRoleGetDistinctBlockIDs() {
+        var transcript = Transcript()
+        let ts = timestamp(7)
+        transcript.apply(userEvent([textBlock("a")], ts: ts))
+        transcript.apply(assistantEvent([textBlock("b")], ts: ts))
+        transcript.apply(userEvent([textBlock("c")], ts: ts))
+        transcript.apply(systemEvent([textBlock("s")], ts: ts))
+        transcript.apply(
+            userEvent(
+                [textBlock("d")], injected: [textBlock("n1"), textBlock("n2")], ts: ts))
+        #expect(
+            transcript.blocks.map(\.id) == [
+                "7.0.user.0/0",
+                "7.0.assistant.0/0",
+                "7.0.user.1/0",
+                "7.0.system.0/0",
+                "7.0.user.2/0",
+                "7.0.user.2/1",
+                "7.0.user.2/2",
+            ])
+        #expect(Set(transcript.blocks.map(\.id)).count == transcript.blocks.count)
+    }
+
+    @Test func aLongHistoryFoldsEveryBlockWithUniqueIDs() {
+        let count = 2000
+        var held: [Rafiki_V1_Event] = []
+        for index in 0..<count {
+            held.append(assistantEvent([textBlock("m\(index)")], ts: timestamp(100)))
+        }
+        let transcript = Transcript(held: held)
+        #expect(transcript.blocks.count == count)
+        #expect(Set(transcript.blocks.map(\.id)).count == count)
+        #expect(transcript.blocks.first?.text == "m0")
+        #expect(transcript.blocks.last?.text == "m\(count - 1)")
     }
 
     @Test func retractedTailIsReplaced() {
@@ -291,6 +328,35 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(all.blocks.map(\.text) == ["X", "Y"])
         all.replaceAll(with: page, reachesStart: true)
         #expect(!all.hasOlder)
+    }
+
+    @Test func aFoundReplaceTailOverlapKeepsHasOlderUnchanged() {
+        var transcript = Transcript()
+        transcript.replaceAll(
+            with: [
+                userEvent([textBlock("A")], ts: timestamp(1)),
+                userEvent([textBlock("B")], ts: timestamp(2)),
+            ], reachesStart: true)
+        #expect(!transcript.hasOlder)
+        let page = [
+            userEvent([textBlock("B")], ts: timestamp(2)),
+            userEvent([textBlock("C")], ts: timestamp(3)),
+        ]
+        let replaced = transcript.replaceTail(with: page, reachesStart: false)
+        #expect(replaced)
+        #expect(!transcript.hasOlder)
+        #expect(texts(transcript.held) == ["A", "B", "C"])
+    }
+
+    @Test func prependSetsHasOlderFromReachesStart() {
+        var transcript = Transcript(held: [userEvent([textBlock("B")], ts: timestamp(2))])
+        transcript.prepend(
+            [userEvent([textBlock("A")], ts: timestamp(1))], reachesStart: false)
+        #expect(transcript.hasOlder)
+        #expect(texts(transcript.held) == ["A", "B"])
+        transcript.prepend([userEvent([textBlock("Z")], ts: timestamp(0))], reachesStart: true)
+        #expect(!transcript.hasOlder)
+        #expect(texts(transcript.held) == ["Z", "A", "B"])
     }
 
     @Test func blockIDsSurviveARebuild() {
@@ -370,6 +436,52 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(transcript.held.isEmpty)
     }
 
+    @Test func childExitDropsThePartialBlock() {
+        var transcript = Transcript(held: [userEvent([textBlock("hi")], ts: timestamp(1))])
+        transcript.apply(deltaEvent(text: "half"))
+        #expect(transcript.blocks.count == 2)
+        #expect(transcript.blocks.last?.isPartial == true)
+        transcript.apply(childExitedEvent())
+        #expect(transcript.blocks.count == 1)
+        #expect(!transcript.blocks[0].isPartial)
+    }
+
+    @Test func replaceTailDropsThePartialBlock() {
+        var transcript = Transcript(held: [userEvent([textBlock("A")], ts: timestamp(1))])
+        transcript.apply(deltaEvent(text: "half"))
+        #expect(transcript.blocks.last?.isPartial == true)
+        let page = [
+            userEvent([textBlock("A")], ts: timestamp(1)),
+            userEvent([textBlock("B")], ts: timestamp(2)),
+        ]
+        let replaced = transcript.replaceTail(with: page, reachesStart: false)
+        #expect(replaced)
+        #expect(transcript.blocks.map(\.text) == ["A", "B"])
+        #expect(transcript.blocks.filter { $0.isPartial }.isEmpty)
+    }
+
+    @Test func replaceAllDropsThePartialBlock() {
+        var transcript = Transcript(held: [userEvent([textBlock("A")], ts: timestamp(1))])
+        transcript.apply(deltaEvent(text: "half"))
+        #expect(transcript.blocks.last?.isPartial == true)
+        transcript.replaceAll(
+            with: [userEvent([textBlock("X")], ts: timestamp(3))], reachesStart: false)
+        #expect(transcript.blocks.count == 1)
+        #expect(!transcript.blocks[0].isPartial)
+        #expect(transcript.blocks[0].text == "X")
+    }
+
+    @Test func prependKeepsThePartialBlock() {
+        var transcript = Transcript(held: [userEvent([textBlock("B")], ts: timestamp(2))])
+        transcript.apply(deltaEvent(text: "half"))
+        #expect(transcript.blocks.last?.isPartial == true)
+        transcript.prepend(
+            [userEvent([textBlock("A")], ts: timestamp(1))], reachesStart: false)
+        #expect(transcript.blocks.count == 3)
+        #expect(transcript.blocks.last?.isPartial == true)
+        #expect(transcript.blocks.last?.text == "half")
+    }
+
     @Test func anAlreadyHeldAssistantMessageStillClearsThePartial() {
         var transcript = Transcript(held: [assistantEvent([textBlock("done")], ts: timestamp(1))])
         transcript.apply(deltaEvent(text: "partial"))
@@ -420,6 +532,7 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(transcript.blocks[0].injectedKind == nil)
         #expect(transcript.blocks[1].injectedKind == "jobs")
         #expect(transcript.blocks[2].injectedKind == nil)
+        #expect(Set(transcript.blocks.map(\.id)).count == transcript.blocks.count)
     }
 
     @Test func anInjectedOnlyMessageHasNoUserBlock() {
@@ -468,6 +581,50 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(transcript.blocks[0].toolCalls[0].isRunning)
         transcript.apply(childExitedEvent())
         #expect(!transcript.blocks[0].toolCalls[0].isRunning)
+    }
+
+    @Test func turnEndStopsRunningTools() {
+        var transcript = Transcript(held: [
+            assistantEvent([toolUseBlock("t1", "bash")], ts: timestamp(10))
+        ])
+        transcript.apply(toolStartEvent("t1", name: "bash"))
+        #expect(transcript.blocks[0].toolCalls[0].isRunning)
+        transcript.apply(turnEndEvent())
+        #expect(!transcript.blocks[0].toolCalls[0].isRunning)
+        transcript.prepend(
+            [userEvent([textBlock("earlier")], ts: timestamp(5))], reachesStart: false)
+        #expect(!transcript.blocks[1].toolCalls[0].isRunning)
+    }
+
+    @Test func aRunningToolStaysRunningAcrossARebuild() {
+        var transcript = Transcript(held: [
+            assistantEvent([toolUseBlock("t1", "bash")], ts: timestamp(10))
+        ])
+        transcript.apply(toolStartEvent("t1", name: "bash"))
+        #expect(transcript.blocks[0].toolCalls[0].isRunning)
+        transcript.prepend(
+            [userEvent([textBlock("earlier")], ts: timestamp(5))], reachesStart: false)
+        #expect(transcript.blocks[1].toolCalls[0].isRunning)
+        transcript.apply(childExitedEvent())
+        #expect(!transcript.blocks[1].toolCalls[0].isRunning)
+        transcript.prepend(
+            [userEvent([textBlock("earliest")], ts: timestamp(4))], reachesStart: false)
+        #expect(!transcript.blocks[2].toolCalls[0].isRunning)
+    }
+
+    @Test func aFinishedToolStaysFinishedAcrossARebuild() {
+        var transcript = Transcript(held: [
+            assistantEvent([toolUseBlock("t1", "bash")], ts: timestamp(10))
+        ])
+        transcript.apply(toolStartEvent("t1", name: "bash"))
+        transcript.apply(
+            toolEndEvent("t1", isError: true, duration: protoDuration(seconds: 2, nanos: 0)))
+        transcript.prepend(
+            [userEvent([textBlock("earlier")], ts: timestamp(5))], reachesStart: false)
+        let call = transcript.blocks[1].toolCalls[0]
+        #expect(!call.isRunning)
+        #expect(call.isError)
+        #expect(call.duration == .seconds(2))
     }
 
     @Test func aToolResultClearsARunningCall() {
@@ -535,6 +692,28 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
             compactionEvent(trigger: "clear", summary: "ignored")
         ])
         #expect(cleared.blocks[0].text == "Conversation cleared")
+    }
+
+    @Test func warningAndErrorTextsCarryTheirPrefix() {
+        var transcript = Transcript()
+        transcript.apply(warningEvent("careful"))
+        transcript.apply(errorEvent("boom"))
+        #expect(transcript.blocks.map(\.text) == ["Warning: careful", "Error: boom"])
+        #expect(transcript.blocks.map(\.kind) == [.system, .system])
+    }
+
+    @Test func aSystemBlockInjectedKindIsTheFirstNonEmpty() {
+        let mixed = Transcript(held: [
+            systemEvent(
+                [
+                    textBlock("plain"), textBlock("note", injectedKind: "jobs"),
+                    textBlock("other", injectedKind: "clock"),
+                ], ts: timestamp(1))
+        ])
+        #expect(mixed.blocks.count == 1)
+        #expect(mixed.blocks[0].injectedKind == "jobs")
+        let plain = Transcript(held: [systemEvent([textBlock("plain")], ts: timestamp(2))])
+        #expect(plain.blocks[0].injectedKind == nil)
     }
 
     @Test func restoringHeldEventsRedrawsTheSameBlocks() {

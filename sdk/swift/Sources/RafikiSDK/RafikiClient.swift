@@ -7,6 +7,10 @@ import Foundation
 public enum StreamItem<Message: Sendable>: Sendable {
     /// The daemon accepted the stream. `serverTime` is its own clock, to the
     /// second, if it sent one.
+    ///
+    /// URLSession delivers response headers only together with the first body
+    /// byte, so `.opened` arrives with the first message. A stream that stays
+    /// quiet yields no item until the idle error instead.
     case opened(serverTime: Date?)
     case message(Message)
 }
@@ -94,6 +98,10 @@ public final class RafikiClient: Sendable {
     /// drops. A stream the daemon closes deliberately finishes without an
     /// error. Releasing the stream cancels the request; a stream kept alive
     /// after the loop keeps the request open and buffers its events.
+    ///
+    /// `.opened` follows the first message rather than a quiet open: URLSession
+    /// delivers response headers only with the first body byte. A stream that
+    /// sends nothing yields no `.opened` before its idle error.
     public func stream<Input: Sendable, Output>(
         _ request: Input, idle: Duration,
         open: (Rafiki_V1_ControlClient) -> any ServerOnlyAsyncStreamInterface<Input, Output>

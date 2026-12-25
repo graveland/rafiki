@@ -83,11 +83,13 @@ struct LiveTests {
         paging.childID = child.childID
         paging.limit = 1
         var paged: [Rafiki_V1_Event] = []
+        var nonEmptyPages = 0
         while true {
             let page = try await client.call {
                 await $0.getHistory(request: paging)
             }.events
             guard let oldest = page.first else { break }
+            nonEmptyPages += 1
             let timestamp = try #require(
                 oldest.hasTs ? oldest.ts : nil, "a history event carries ts")
             paged = page + paged
@@ -98,6 +100,7 @@ struct LiveTests {
             }
             paging.before = timestamp
         }
+        #expect(nonEmptyPages > 1, "limit 1 returned \(nonEmptyPages) page(s) for \(whole.count) events")
         #expect(paged == whole)
     }
 

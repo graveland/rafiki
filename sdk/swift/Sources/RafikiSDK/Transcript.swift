@@ -47,6 +47,12 @@ public struct Transcript: Sendable {
         let content: Data
     }
 
+    private struct TimestampRole: Hashable, Sendable {
+        let seconds: Int64
+        let nanos: Int32
+        let role: String
+    }
+
     private struct ToolState: Sendable {
         var isRunning = false
         var isError = false
@@ -65,6 +71,8 @@ public struct Transcript: Sendable {
     private var settled: [TranscriptBlock] = []
     private var partial: TranscriptBlock?
     private var known: Set<MessageKey> = []
+    /// How many events with each timestamp and role have been folded already.
+    private var folded: [TimestampRole: Int] = [:]
     private var toolStates: [String: ToolState] = [:]
 
     /// The settled blocks, then the partial one if there is one.
@@ -137,7 +145,7 @@ public struct Transcript: Sendable {
             applyMessage(event)
         case .warning?, .error?:
             held.append(event)
-            fold(event, at: held.count - 1)
+            fold(event)
         case .contentBlockDelta(let delta)?:
             applyDelta(delta)
         case .toolExecutionStart(let start)?:
@@ -166,7 +174,7 @@ public struct Transcript: Sendable {
         if let key {
             known.insert(key)
         }
-        fold(event, at: held.count - 1)
+        fold(event)
     }
 
     private mutating func applyDelta(_ delta: Rafiki_V1_ContentBlockDelta) {
@@ -249,23 +257,21 @@ public struct Transcript: Sendable {
     private mutating func rebuild() {
         settled = []
         known = []
-        for (index, event) in held.enumerated() {
+        folded = [:]
+        for event in held {
             if let key = Self.messageKey(for: event) {
                 known.insert(key)
             }
-            fold(event, at: index)
+            fold(event)
         }
     }
 
-    private mutating func fold(_ event: Rafiki_V1_Event, at index: Int) {
+    private mutating func fold(_ event: Rafiki_V1_Event) {
         guard let role = Self.role(of: event) else { return }
         let ts = event.ts
-        let n = held[..<index].reduce(0) { count, prior in
-            guard let priorRole = Self.role(of: prior), priorRole == role,
-                prior.ts.seconds == ts.seconds, prior.ts.nanos == ts.nanos
-            else { return count }
-            return count + 1
-        }
+        let slot = TimestampRole(seconds: ts.seconds, nanos: ts.nanos, role: role)
+        let n = folded[slot, default: 0]
+        folded[slot] = n + 1
         switch event.payload {
         case .userMessage(let message)?:
             foldUser(message, ts: ts, role: role, n: n)
