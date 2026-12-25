@@ -1,7 +1,7 @@
 # Rust SDK
 
 `sdk/rust` is the Rust client for rafiki's Connect control plane — the same
-plane the Go CLI, the cockpit and the Python SDK reach
+plane the Go CLI, the cockpit, the Python SDK and the Swift SDK reach
 (`docs/reference/control-protocol.md` §2–2.3), over the **protobuf** codec
 rather than JSON (Python uses JSON; nothing here needs protojson).
 

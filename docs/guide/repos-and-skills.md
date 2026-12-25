@@ -198,3 +198,26 @@ from what it yields, re-opens silently on idle and after a backoff on
 ends on any error a retry cannot fix. See
 [sdk/rust/README.md](../../sdk/rust/README.md); `make check-sdk-rust` is its
 gate.
+
+## The Swift SDK
+
+`sdk/swift` is the same control plane from Swift: a protobuf Connect client over
+HTTP (`https`, or `http` to loopback only; no unix sockets) for iOS 18 and
+macOS 15 on the Swift 6 toolchain. Its message types and Connect stubs are
+generated from `control.proto` by `make proto-swift` (macOS only), and
+`make check-sdk-swift` fails when the committed output is stale. `RafikiClient`
+offers `call` for a unary Control call against the generated clients and
+`stream` for one raw server stream with an idle window; `RafikiError.Kind`
+names the failures a caller reacts to (`unavailable` is the one worth retrying,
+`idle` means re-open, while `epochMismatch`, `unauthenticated` and
+`invalidURL` are terminal). Nothing retries a unary call. `follow` is the event
+feed that re-opens itself: it keeps a cursor from what it yields and raises its
+replay floor at each connection, re-opens silently on idle and after a backoff
+on `unavailable`, yields `interrupted` so a caller can drop partial text, and
+ends on any error a retry cannot fix. `TranscriptSession` (`@MainActor
+@Observable`) is the transcript model for one child: it reads the child's
+latest ordinal, loads the newest history page, follows the child's events,
+re-reads on a compaction boundary, drops a partial block across a reconnect,
+and pages older history with `loadOlder()`. See
+[sdk/swift/README.md](../../sdk/swift/README.md); `make check-sdk-swift` is its
+gate and `make check-sdk-swift-live` runs its live suite.

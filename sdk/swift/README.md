@@ -1,0 +1,259 @@
+# Swift SDK
+
+`sdk/swift` is `RafikiSDK`, a Swift package for rafiki's Connect control
+plane: unary Control calls, server streams, an event feed that re-opens
+itself, and a transcript model that folds a child's history and live events
+into drawable blocks. It speaks the protobuf Connect codec that
+[control-protocol.md](../../docs/reference/control-protocol.md) defines, with
+the generated message types and Connect stubs under
+`Sources/RafikiSDK/Generated/`.
+
+## Requirements
+
+- Swift 6 (`swift-tools-version:6.0`), iOS 18 or macOS 15.
+- Xcode for the iOS build that `make check-sdk-swift` runs.
+- The two package dependencies pinned in `Package.resolved`: `connect-swift`
+  1.2.3 and `swift-protobuf` 1.44.0.
+
+## Depending on it
+
+Add the package by path. SwiftPM only fetches a git dependency whose
+`Package.swift` is at the repository root, and rafiki's is not, so a
+`.package(url:)` pointing at this repository does not work.
+
+```swift
+// Package.swift
+let package = Package(
+    name: "YourTarget",
+    platforms: [.iOS(.v18), .macOS(.v15)],
+    dependencies: [
+        .package(path: "../rafiki/sdk/swift"),
+    ],
+    targets: [
+        .target(
+            name: "YourTarget",
+            dependencies: [.product(name: "RafikiSDK", package: "swift")],
+        ),
+    ]
+)
+```
+
+A local package's identity is its directory name, so the product's `package:`
+is `swift`, not `RafikiSDK`. System versions below the package's own platforms
+cannot depend on it.
+
+## Addresses
+
+`RafikiClient(baseURL:token:unaryTimeout:)` accepts:
+
+- `https://host[:port][/prefix]`, to any host;
+- `http://` only when the host is `127.0.0.1`, `::1` or `localhost`.
+
+Cleartext to any other host would send the token in the open, so it is
+refused. An address with a query, a fragment or user info is refused too, and
+those are not supported at all. There is no unix socket transport: the
+control plane is reached over HTTP only. A refused address throws
+`RafikiError` with kind `.invalidURL`, and its message never includes the
+credential, query or fragment. A nil or empty token sends no `Authorization`
+header.
+
+## Calls and streams
+
+`call` makes one unary Control call and throws `RafikiError` on failure.
+`callLogin` does the same against the Login service, which needs no
+credential.
+
+```swift
+import RafikiSDK
+
+let client = try RafikiClient(baseURL: URL(string: "https://rafiki.example.com")!, token: token)
+
+let response = try await client.call {
+    await $0.getChild(request: .with { $0.childID = childID })
+}
+let child = response.child
+```
+
+`stream` opens one server stream and yields `StreamItem`: `.opened` when the
+daemon's response headers arrive (with the `Date` header parsed, when there is
+one), then `.message` for each message. It ends by throwing `RafikiError`:
+`.idle` after `idle` passed with nothing received, `.unavailable` when the
+connection drops. A stream the daemon closes deliberately finishes without an
+error. The idle clock is continuous, so a stream that died while the device
+slept is reported when it wakes. Releasing the returned stream cancels the
+request; keeping the stream value alive after breaking out of the loop keeps
+the request open and buffers its events.
+
+```swift
+var request = Rafiki_V1_StreamEventsRequest()
+request.subject.child = childID
+request.tier = .durable
+
+for try await item in client.stream(request, idle: .seconds(30), open: { $0.streamEvents() }) {
+    switch item {
+    case .opened(let serverTime):
+        print("opened at \(serverTime ?? Date())")
+    case .message(let event):
+        print(event.ordinal)
+    }
+}
+```
+
+## Following the event feed
+
+`follow` consumes a `StreamEvents` request and re-opens the stream across
+idle windows, dropped connections and daemon restarts. It yields `Followed`:
+
+- `.event` for one event, in the order the daemon sent it;
+- `.interrupted(attempt:cause:retryIn:)` when the stream broke and will
+  re-open after `retryIn`. Only retained durable events can be replayed.
+  `attempt` counts consecutive interruptions since the last event.
+
+```swift
+var policy = FollowPolicy()
+policy.maxRetries = 10
+
+for try await item in client.follow(request, policy: policy) {
+    switch item {
+    case .event(let event):
+        print(event.childID, event.ordinal)
+    case .interrupted(let attempt, let cause, let retryIn):
+        print("interrupted (\(attempt), \(cause.kind)); retrying in \(retryIn)")
+    }
+}
+```
+
+`FollowPolicy` defaults: `idle` 30 s, `initialBackoff` 500 ms, `maxBackoff`
+30 s, `maxRetries` nil (retry forever). Each consecutive interruption doubles
+the wait up to `maxBackoff`, with +/- 20% jitter; receiving an event resets the
+count. Only `.unavailable` is retried. A clean end from the daemon is treated
+as `.unavailable` and re-opened, since the daemon may be restarting. Any other
+`RafikiError` ends the stream with that error.
+
+The cursor is the follower's after the first open succeeds. Before that a
+caller-supplied `request.cursor` seeds the first open: its `ordinals` carry
+forward and its `floor` still applies until a connection time is known. With
+no cursor, a live `child` subject first reads the child's `latestOrdinal` from
+`GetChild` (unset means -1, and 0 is a real ordinal) and opens from there,
+because a child subject the cursor does not name replays from its oldest
+retained event. An `all` subject with no cursor opens live.
+After an open the cursor names every child yielded so far, with a replay floor
+at the latest server time the follower was known to be connected at: that
+open's `Date` header or a later event's `ts`.
+
+A quiet stream re-opens immediately with no `.interrupted` item. The follower
+and its stream live until the returned stream is released or the task
+iterating it is cancelled; holding the stream value while breaking out of the
+loop keeps the follower running and buffering events.
+
+Nothing in this package retries a unary call. `Send` has no idempotency key,
+so a caller never retries it on its own; only `follow` and `TranscriptSession`
+re-open.
+
+## TranscriptSession
+
+`TranscriptSession` is the `@MainActor @Observable` model for one child's
+transcript. It reads the child and its newest history page, follows the
+child's events from the `latestOrdinal` it just read, and pages older history
+on request. `Transcript` is the value it publishes: settled `TranscriptBlock`s
+(user, assistant, system) with partial assistant text folded in, tool calls
+with their results, and `held`, the events behind the blocks, which is what a
+cache stores and what `init(held:)` restores.
+
+```swift
+@MainActor
+func openTranscript(_ client: RafikiClient, childID: String) {
+    let session = TranscriptSession(client: client, childID: childID)
+    session.start()
+    // Draw session.phase and session.transcript.blocks.
+    // session.phase: .stopped, .refreshing, .live, .reconnecting(attempt:) or
+    // .failed(RafikiError).
+    //
+    // To prepend the next older page:
+    //   try await session.loadOlder()
+}
+```
+
+- `start()` opens the transcript, or brings it up to date. Safe to call at
+  any time; it replaces whatever is running. Call it when the scene returns
+  to the foreground and when the Mac wakes: a stream that slept re-opens by
+  itself, but replay cannot return events the daemon has expired.
+- `stop()` cancels the stream, drops the partial assistant block and moves
+  `phase` to `.stopped`.
+- `loadOlder()` loads one older page and does nothing when there is none or
+  one is already loading. It returns without prepending if a refresh moved the
+  oldest page bound while it loaded, and throws if the daemon returns an event
+  not older than the bound.
+- A compaction boundary re-reads history at once instead of folding the
+  event.
+- Partial streamed text is dropped on any interruption, because deltas are
+  not replayed. A reconnect that follows a stream which was live for 30 s or
+  more resets the backoff.
+- `.unavailable` and `.other(.deadlineExceeded)` are retried with the backoff
+  from `FollowPolicy`; any other error moves `phase` to `.failed`.
+
+## Errors
+
+Every failure from `call`, `stream` and `follow` is a `RafikiError` with
+`kind`, `message` and an optional `reason` (the daemon's machine-readable
+`ErrorInfo` reason, such as `question_stale`). A unary call whose task was
+cancelled throws `CancellationError` instead.
+
+| `Kind` | Meaning | Retry? |
+|---|---|---|
+| `.epochMismatch(daemon:)` | The daemon speaks another protocol epoch. `daemon` is nil when it sent no header, which means it is older than the epoch header. | No. Upgrade the daemon or the client. |
+| `.unauthenticated` | The token is missing, unknown or expired. | No. |
+| `.unavailable` | The daemon cannot be reached or is restarting. | Yes; the only kind worth retrying. |
+| `.idle` | A stream was quiet for its whole idle window. Not a failure. | Re-open it. |
+| `.invalidURL` | The server address is not one this client will use. | No. |
+| `.other(Code)` | Everything else, by Connect code. | Only when that code says so. |
+
+`follow` retries `.unavailable` only and gives up (throwing the error) on
+every other kind. Nothing retries a unary call.
+
+## Why it has its own HTTP transport
+
+The package ships `HTTPTransport` instead of using connect-swift's
+`URLSessionHTTPClient`, for reasons that matter to this control plane:
+
+- connect-swift's client delivers and decodes every response on the main
+  queue.
+- It leaves a server stream's request open when its reader goes away.
+- It sends the request body through a bound stream pair, which a server
+  stream does not need because its request is a single message.
+- Redirects are refused here, so the token can never follow a `Location` to
+  another host.
+- A non-200 response is mapped from its status code without passing its
+  headers on, so a proxy's HTML 502 reads as `.unavailable` rather than an
+  unexpected content type.
+- The idle window is applied with a continuous clock, and the URL session is
+  configured with no cache, no cookies and 32 connections per host so open
+  streams do not starve unary calls.
+
+Only unary and server-streaming calls are supported; rafiki's control plane
+has no client or bidirectional streaming. `RafikiClient.shutdown()` cancels
+every open call and stream and releases the session; the client is unusable
+afterwards.
+
+## Generated types and checks
+
+The generated sources are committed and never hand-edited. `RafikiProtocol`
+holds the wire epoch and header name, `epoch = 8` and `Rafiki-Protocol`, which
+`epochMatchesTheDaemonSource` compares against `pkg/protocol/epoch.go`.
+
+- `make proto-swift` regenerates `Sources/RafikiSDK/Generated/` from
+  `proto/rafiki/v1/control.proto`, `proto/rafiki/v1/event.proto` and
+  `proto/rafiki/daraja/v1/daraja.proto`. It needs Swift and `protoc` on macOS,
+  and is separate from `make proto` because that target also runs in Linux
+  sandboxes with no Swift toolchain.
+- `make check-sdk-swift` regenerates into a temporary directory and fails when
+  the committed output differs, runs `swift format lint --strict`, runs
+  `swift test --package-path sdk/swift --force-resolved-versions`, and builds
+  the package for `generic/platform=iOS` with `xcodebuild`. It needs Xcode and
+  `protoc`.
+- `make check-sdk-swift-live` runs `test/livefixture/run.sh --swift`: it builds
+  `rafikid`/`rafiki` from the tree, isolates HOME and XDG for a scratch daemon,
+  provisions a child with history, and runs the four live tests in
+  `Tests/RafikiSDKTests/LiveTests.swift`. It needs Go and `RAFIKI_TEST_DSN`.
+  Without `RAFIKI_SDK_TEST_URL` set (which `make check-sdk-swift` leaves
+  unset), the live suite is disabled and the unit suite needs no daemon.

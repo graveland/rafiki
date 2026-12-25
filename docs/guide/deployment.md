@@ -1198,8 +1198,9 @@ HEAD:
    in the runner and set `UV_OFFLINE=1`. The verbose `test-sdk-python` output
    inside `make check` must show `TestPythonSDKUnitTests` passing; a Python SDK
    skip is a **failed gate**, even if `make check` exits zero.
-3. Run `PNPM_CONFIG_OFFLINE=true CARGO_NET_OFFLINE=true make check-web check-sdk-rust`
+3. Run `PNPM_CONFIG_OFFLINE=true CARGO_NET_OFFLINE=true make check-web check-sdk-rust check-sdk-swift`
    on macOS at exactly that HEAD, using pre-populated dependency caches.
+   `check-sdk-swift` needs Xcode and already-resolved Swift packages.
 
 A bare `make check` with `RAFIKI_TEST_DSN` set on macOS or any other
 nonisolated host fails lifecycle isolation preflight by design; the tests do
