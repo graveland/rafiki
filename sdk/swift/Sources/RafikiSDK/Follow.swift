@@ -38,6 +38,11 @@ extension RafikiClient {
     /// live `child` subject first reads the child's `latestOrdinal` and opens
     /// from there because a child subject the cursor does not name replays
     /// from its oldest retained event.
+    ///
+    /// The returned stream and its follower live until the stream is released
+    /// or the task iterating it is cancelled. Breaking out of the iteration
+    /// while the stream value is still held keeps the follower running and
+    /// buffering events.
     public func follow(
         _ request: Rafiki_V1_StreamEventsRequest, policy: FollowPolicy = FollowPolicy()
     ) -> AsyncThrowingStream<Followed, Error> {

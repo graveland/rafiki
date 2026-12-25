@@ -33,16 +33,28 @@ private final class Counter: @unchecked Sendable {
     var value: Int { lock.withLock { count } }
 }
 
+/// Holds a stub answer in flight until the test opens the gate.
+private final class Gate: @unchecked Sendable {
+    private let release = DispatchSemaphore(value: 0)
+
+    func hold() { _ = release.wait(timeout: .now() + 5) }
+    func open() { release.signal() }
+}
+
+private func childAnswer(latestOrdinal: Int32?) throws -> StubServer.Answer {
+    var child = Rafiki_V1_ChildSummary()
+    if let latestOrdinal { child.latestOrdinal = latestOrdinal }
+    return try StubServer.Answer.unary(
+        Rafiki_V1_GetChildResponse.with { $0.child = child })
+}
+
 /// A stub that answers the Nth StreamEvents call with `answers[N]` (the last
 /// one repeats) and GetChild with `latestOrdinal`, recording every request.
 private func scripted(_ answers: [Answer], latestOrdinal: Int32? = nil) async throws -> StubServer {
     let script = Script(answers)
     return try await StubServer { request in
         if request.method == "GetChild" {
-            var child = Rafiki_V1_ChildSummary()
-            if let latestOrdinal { child.latestOrdinal = latestOrdinal }
-            return try StubServer.Answer.unary(
-                Rafiki_V1_GetChildResponse.with { $0.child = child })
+            return try childAnswer(latestOrdinal: latestOrdinal)
         }
         return try script.next()
     }
@@ -351,6 +363,71 @@ private func nanos(_ duration: Duration) -> Int64 {
         consumer.cancel()
     }
 
+    /// A caller's cursor floor lasts into a re-open when no server time was
+    /// seen: the first open carries no Date header and no event timestamp.
+    @Test func aCallerCursorFloorSurvivesAReopen() async throws {
+        let server = try await scripted([
+            {
+                var answer = try StubServer.Answer.stream([event("c_1", 1)], .eof)
+                answer.headers["Date"] = nil
+                return answer
+            },
+            { try .stream([event("c_1", 2)], .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var request = allEvents()
+        var cursor = Rafiki_V1_EventCursor()
+        cursor.ordinals = ["c_9": 4]
+        cursor.floor.seconds = 1_700_000_000
+        request.cursor = cursor
+        var iterator = client.follow(request, policy: quick()).makeAsyncIterator()
+
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 1)
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.cause.kind == .unavailable)
+        let second = try event(from: try await nextItem(&iterator))
+        #expect(second.ordinal == 2)
+
+        let firstRequest = try streamRequest(server, 0).cursor
+        #expect(firstRequest.ordinals == ["c_9": 4])
+        #expect(firstRequest.hasFloor)
+        #expect(firstRequest.floor.seconds == 1_700_000_000)
+        let reopened = try streamRequest(server, 1).cursor
+        #expect(reopened.ordinals == ["c_1": 1, "c_9": 4])
+        #expect(reopened.hasFloor)
+        #expect(reopened.floor.seconds == 1_700_000_000)
+        #expect(reopened.floor.nanos == 0)
+    }
+
+    /// A GetChild failure is an interruption: the retry reads latestOrdinal
+    /// and opens from it.
+    @Test func aGetChildFailureIsRetried() async throws {
+        let getChild = Script([
+            { .proxyError(503) },
+            { try childAnswer(latestOrdinal: 7) },
+        ])
+        let streams = Script([
+            { try .stream([event("c_1", 8)], .silent) }
+        ])
+        let server = try await StubServer { request in
+            if request.method == "GetChild" { return try getChild.next() }
+            return try streams.next()
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(childEvents("c_1"), policy: quick()).makeAsyncIterator()
+
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.attempt == 1)
+        #expect(interrupted.cause.kind == .unavailable)
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 8)
+        #expect(server.requests.filter { $0.method == "GetChild" }.count == 2)
+        let cursor = try streamRequest(server, 0).cursor
+        #expect(cursor.ordinals["c_1"] == 7)
+        #expect(!cursor.hasFloor)
+    }
+
     /// An all-subject stream opens with no cursor at all.
     @Test func anAllSubjectOpensWithoutACursor() async throws {
         let server = try await scripted([
@@ -378,6 +455,57 @@ private func nanos(_ duration: Duration) -> Int64 {
         }
         try await Task.sleep(for: .milliseconds(400))
         #expect(streamRequests(server).count == 1)
+    }
+
+    /// Shutting the client down during backoff ends the follower with a
+    /// canceled error and makes no further request.
+    @Test func shutdownDuringBackoffEndsTheFollower() async throws {
+        let server = try await scripted([
+            { .proxyError(503) }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        let policy = quick(
+            5_000, initial: .milliseconds(100), max: .milliseconds(100))
+        var iterator = client.follow(allEvents(), policy: policy).makeAsyncIterator()
+
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.attempt == 1)
+        client.shutdown()
+        do {
+            _ = try await nextItem(&iterator)
+            Issue.record("expected the follower to fail with a canceled error")
+        } catch let error as RafikiError {
+            #expect(error.kind == .other(.canceled))
+        }
+        #expect(streamRequests(server).count == 1)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(streamRequests(server).count == 1)
+    }
+
+    /// Shutting the client down while GetChild is in flight ends the follower
+    /// with a terminal canceled error rather than a silent clean finish.
+    @Test func shutdownDuringGetChildEndsTheFollower() async throws {
+        let gate = Gate()
+        let server = try await StubServer { request in
+            if request.method == "GetChild" {
+                gate.hold()
+                return try childAnswer(latestOrdinal: 7)
+            }
+            return try StubServer.Answer.stream([Rafiki_V1_Event](), .silent)
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(childEvents("c_1"), policy: quick()).makeAsyncIterator()
+
+        #expect(await eventually { server.requests.contains { $0.method == "GetChild" } })
+        defer { gate.open() }
+        client.shutdown()
+        do {
+            _ = try await nextItem(&iterator)
+            Issue.record("expected the follower to fail with a canceled error")
+        } catch let error as RafikiError {
+            #expect(error.kind == .other(.canceled))
+        }
+        #expect(streamRequests(server).isEmpty)
     }
 
     /// Leaving an open stream cancels its request.
