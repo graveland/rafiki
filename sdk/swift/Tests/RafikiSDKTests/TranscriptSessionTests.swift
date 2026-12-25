@@ -727,4 +727,196 @@ private func texts(_ session: TranscriptSession) -> [String] {
         #expect(!session.isLoadingOlder)
         #expect(session.phase == .stopped)
     }
+
+    @Test func aNotFoundAfterRefreshReconnectsAndRecovers() async throws {
+        let a = userEvent("A", ts: 1)
+        let childCalls = Counter()
+        let streamCalls = Counter()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild":
+                if childCalls.next() == 2 {
+                    return try StubServer.Answer.error(404, code: "not_found")
+                }
+                return try childAnswer(latest: 0)
+            case "GetHistory": return try historyAnswer([a])
+            default:
+                if streamCalls.next() == 1 {
+                    return try StubServer.Answer.stream([Rafiki_V1_Event](), .eof)
+                }
+                return silentOpen()
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                session.phase == .live && requests(server, "StreamEvents").count == 2
+            })
+        #expect(texts(session) == ["A"])
+        #expect(requests(server, "GetChild").count == 3)
+        #expect(requests(server, "GetHistory").count == 2)
+    }
+
+    @Test func notFoundFailuresAreBoundedAfterRefresh() async throws {
+        let childCalls = Counter()
+        let streamCalls = Counter()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild":
+                if childCalls.next() == 1 { return try childAnswer(latest: 0) }
+                return try StubServer.Answer.error(404, code: "not_found")
+            case "GetHistory": return try historyAnswer([userEvent("A", ts: 1)])
+            default:
+                if streamCalls.next() == 1 {
+                    return try StubServer.Answer.stream([Rafiki_V1_Event](), .eof)
+                }
+                return silentOpen()
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1",
+            policy: policy(initial: .milliseconds(5), max: .milliseconds(10)))
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                if case .failed = session.phase { return true }
+                return false
+            })
+        if case .failed(let error) = session.phase {
+            #expect(error.kind == .other(.notFound))
+        } else {
+            Issue.record("expected a failed phase")
+        }
+        #expect(requests(server, "GetChild").count == 7)
+        #expect(requests(server, "GetHistory").count == 1)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(requests(server, "GetChild").count == 7)
+    }
+
+    @Test func aFirstOpenNotFoundFailsAtOnce() async throws {
+        let server = try await StubServer { _ in
+            try StubServer.Answer.error(404, code: "not_found")
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1",
+            policy: policy(initial: .milliseconds(5), max: .milliseconds(10)))
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                if case .failed = session.phase { return true }
+                return false
+            })
+        if case .failed(let error) = session.phase {
+            #expect(error.kind == .other(.notFound))
+        } else {
+            Issue.record("expected a failed phase")
+        }
+        #expect(requests(server, "GetChild").count == 1)
+        #expect(requests(server, "GetHistory").isEmpty)
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(requests(server, "GetChild").count == 1)
+    }
+
+    @Test func aNotFoundFollowErrorReconnectsAfterARefresh() async throws {
+        let historyCalls = Counter()
+        let streamCalls = Counter()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: 0)
+            case "GetHistory":
+                return try historyAnswer(
+                    historyCalls.next() == 1
+                        ? [userEvent("A", ts: 1)]
+                        : [userEvent("A", ts: 1), userEvent("B", ts: 2)])
+            default:
+                if streamCalls.next() == 1 {
+                    var answer = StubServer.Answer()
+                    answer.headers["Content-Type"] = "application/connect+proto"
+                    answer.body = StubServer.Answer.envelope(
+                        2,
+                        Data("{\"error\":{\"code\":\"not_found\",\"message\":\"gone\"}}".utf8))
+                    return answer
+                }
+                return silentOpen()
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                session.phase == .live && texts(session) == ["A", "B"]
+                    && requests(server, "StreamEvents").count == 2
+            })
+        #expect(requests(server, "GetChild").count == 2)
+    }
+
+    @Test func anInvalidPolicyFailsTheSessionWithoutRequests() async throws {
+        let server = try await StubServer { _ in
+            try StubServer.Answer.error(500, code: "internal")
+        }
+        let sharedClient = try client(server)
+        let cases: [(String, (inout FollowPolicy) -> Void)] = [
+            ("idle zero", { $0.idle = .zero }),
+            ("idle negative", { $0.idle = .milliseconds(-1) }),
+            ("initialBackoff zero", { $0.initialBackoff = .zero }),
+            ("initialBackoff negative", { $0.initialBackoff = .milliseconds(-1) }),
+            ("maxBackoff zero", { $0.maxBackoff = .zero }),
+            ("maxBackoff negative", { $0.maxBackoff = .milliseconds(-1) }),
+        ]
+        for (name, configure) in cases {
+            var followPolicy = policy()
+            configure(&followPolicy)
+            let session = TranscriptSession(
+                client: sharedClient, childID: "c_1", policy: followPolicy)
+            defer { session.stop() }
+            session.start()
+            #expect(
+                await waitUntil {
+                    if case .failed = session.phase { return true }
+                    return false
+                })
+            if case .failed(let error) = session.phase {
+                #expect(error.kind == .other(.invalidArgument), "\(name)")
+            } else {
+                Issue.record("\(name): expected a failed phase")
+            }
+        }
+        #expect(server.requests.isEmpty)
+    }
+
+    @Test func anOlderReplayIsIgnoredWhenTheHeldPageHasOlder() async throws {
+        let page = (100...227).map { userEvent("e-\($0)", ts: Int64($0)) }
+        let older = [
+            userEvent("old-1", ts: 1, ordinal: 0),
+            userEvent("old-2", ts: 2, ordinal: 1),
+        ]
+        let settled = userEvent("new", ts: 300, ordinal: 2)
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: nil)
+            case "GetHistory": return try historyAnswer(page)
+            default: return try StubServer.Answer.stream(older + [settled], .silent)
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", held: page, policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(await waitUntil { session.phase == .live && texts(session).last == "new" })
+        try await Task.sleep(for: .milliseconds(100))
+        let shown = texts(session)
+        #expect(shown.count == 129)
+        #expect(shown.first == "e-100")
+        #expect(shown.last == "new")
+        #expect(!shown.contains("old-1"))
+        #expect(!shown.contains("old-2"))
+        #expect(session.transcript.hasOlder)
+    }
 }

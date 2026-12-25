@@ -12,6 +12,9 @@ public final class TranscriptSession {
         case stopped
         /// Reading history. What is held is drawn and may be out of date.
         case refreshing
+        /// The last open was not refused. A network path that silently drops
+        /// packets looks the same as a quiet stream, so an app should watch
+        /// the network path and call `start()` when it changes.
         case live
         case reconnecting(attempt: Int)
         case failed(RafikiError)
@@ -127,6 +130,11 @@ public final class TranscriptSession {
             boundaryOrdinal = event.ordinal
             return true
         }
+        if transcript.hasOlder, let oldest = transcript.oldest, event.hasTs,
+            SessionRunner.isStrictlyBefore(event.ts, oldest)
+        {
+            return false
+        }
         transcript.apply(event)
         return false
     }
@@ -190,6 +198,9 @@ private final class SessionLink {
 private enum SessionRunner {
     static let pageLimit: Int32 = 128
     private static let liveGrace: Duration = .seconds(30)
+    /// Consecutive `.notFound` or `.permissionDenied` errors retried after a
+    /// completed refresh before the session fails.
+    private static let missingRetryLimit = 5
 
     private enum Exit {
         case reconnect
@@ -199,6 +210,10 @@ private enum SessionRunner {
     static func run(
         link: SessionLink, client: RafikiClient, childID: String, policy: FollowPolicy
     ) async {
+        if let error = policy.invalidSetting() {
+            link.session?.markFailed(error)
+            return
+        }
         do {
             try await drive(link: link, client: client, childID: childID, policy: policy)
         } catch {
@@ -210,6 +225,8 @@ private enum SessionRunner {
         link: SessionLink, client: RafikiClient, childID: String, policy: FollowPolicy
     ) async throws {
         var liveSince: ContinuousClock.Instant?
+        var completedRefresh = false
+        var missingFailures = 0
         while true {
             try Task.checkCancellation()
             do {
@@ -221,7 +238,12 @@ private enum SessionRunner {
                 latest = try await refresh(link: link, client: client, childID: childID)
             } catch let error as RafikiError {
                 try Task.checkCancellation()
-                guard isRetryable(error) else {
+                var retry = isRetryable(error)
+                if !retry {
+                    retry = retryMissing(
+                        error, completedRefresh: completedRefresh, failures: &missingFailures)
+                }
+                if !retry {
                     link.session?.markFailed(error)
                     return
                 }
@@ -231,6 +253,8 @@ private enum SessionRunner {
                 try await Task.sleep(for: wait)
                 continue
             }
+            completedRefresh = true
+            missingFailures = 0
             try Task.checkCancellation()
             do {
                 guard let session = link.session else { return }
@@ -266,8 +290,12 @@ private enum SessionRunner {
                 return
             } catch let error as RafikiError {
                 try Task.checkCancellation()
-                link.session?.markFailed(error)
-                return
+                if !retryMissing(
+                    error, completedRefresh: completedRefresh, failures: &missingFailures)
+                {
+                    link.session?.markFailed(error)
+                    return
+                }
             } catch {
                 try Task.checkCancellation()
                 link.session?.markFailed(
@@ -358,6 +386,24 @@ private enum SessionRunner {
 
     private static func isRetryable(_ error: RafikiError) -> Bool {
         error.kind == .unavailable || error.kind == .other(.deadlineExceeded)
+    }
+
+    private static func isMissing(_ error: RafikiError) -> Bool {
+        error.kind == .other(.notFound) || error.kind == .other(.permissionDenied)
+    }
+
+    /// Counts a `.notFound` or `.permissionDenied` error against the bounded
+    /// retry budget. A first open fails at once; once a refresh has completed,
+    /// up to `missingRetryLimit` consecutive such errors go to `.reconnecting`
+    /// and the next one fails. A successful refresh resets the count.
+    private static func retryMissing(
+        _ error: RafikiError, completedRefresh: Bool, failures: inout Int
+    ) -> Bool {
+        guard completedRefresh, isMissing(error), failures < missingRetryLimit else {
+            return false
+        }
+        failures += 1
+        return true
     }
 
     static func isStrictlyBefore(

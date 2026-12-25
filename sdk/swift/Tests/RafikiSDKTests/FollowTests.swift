@@ -49,27 +49,20 @@ private func childAnswer(latestOrdinal: Int32?) throws -> StubServer.Answer {
 }
 
 /// A stub that answers the Nth StreamEvents call with `answers[N]` (the last
-/// one repeats) and GetChild with `latestOrdinal`, recording every request.
+/// one repeats), answers ListRoutes with an empty unary response carrying the
+/// stub's default Date header, and answers GetChild with `latestOrdinal`,
+/// recording every request.
 private func scripted(_ answers: [Answer], latestOrdinal: Int32? = nil) async throws -> StubServer {
     let script = Script(answers)
     return try await StubServer { request in
+        if request.method == "ListRoutes" {
+            return try StubServer.Answer.unary(Rafiki_V1_ListRoutesResponse())
+        }
         if request.method == "GetChild" {
             return try childAnswer(latestOrdinal: latestOrdinal)
         }
         return try script.next()
     }
-}
-
-/// A response that sends its headers and then holds the connection open with
-/// no complete message. One framing byte makes the network layer send the
-/// headers; a headers-only response is not flushed while the connection stays
-/// open, and no message is decoded from a partial frame.
-private func silentOpen() -> StubServer.Answer {
-    var answer = StubServer.Answer()
-    answer.headers["Content-Type"] = "application/connect+proto"
-    answer.body = Data([0])
-    answer.close = false
-    return answer
 }
 
 private func quick(
@@ -186,10 +179,13 @@ private func nanos(_ duration: Duration) -> Int64 {
         #expect(cursor.floor.nanos == secondTS.nanos)
     }
 
-    /// Re-opening after an idle window is silent.
+    /// Re-opening after an idle window is silent, and the re-open carries the
+    /// floor from the unary Date probe even though `.opened` never arrived: a
+    /// headers-only stream sends no body byte, so URLSession withholds its
+    /// response headers.
     @Test func anIdleWindowReopensSilently() async throws {
         let server = try await scripted([
-            { silentOpen() },
+            { try .stream([Rafiki_V1_Event](), .silent) },
             { try .stream([event("c_1", 5)], .silent) },
         ])
         let client = try RafikiClient(baseURL: server.url, token: nil)
@@ -200,10 +196,110 @@ private func nanos(_ duration: Duration) -> Int64 {
 
         let requests = streamRequests(server)
         #expect(requests.count == 2)
+        let firstRequest = try requests[0].message(Rafiki_V1_StreamEventsRequest.self)
+        #expect(!firstRequest.hasCursor)
         let cursor = try requests[1].message(Rafiki_V1_StreamEventsRequest.self).cursor
         #expect(cursor.hasFloor)
         #expect(cursor.floor.seconds == 1_798_113_600)
         #expect(cursor.floor.nanos == 0)
+    }
+
+    /// A first open that fails before any header still re-opens with the floor
+    /// from the unary Date probe and the ordinals yielded so far.
+    @Test func aFailedFirstOpenReopensWithTheUnaryFloor() async throws {
+        let server = try await scripted([
+            { .proxyError(503) },
+            { try .stream([event("c_1", 1)], .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.cause.kind == .unavailable)
+        let reopened = try event(from: try await nextItem(&iterator))
+        #expect(reopened.ordinal == 1)
+
+        let first = try streamRequest(server, 0)
+        #expect(!first.hasCursor)
+        let cursor = try streamRequest(server, 1).cursor
+        #expect(cursor.hasFloor)
+        #expect(cursor.floor.seconds == 1_798_113_600)
+        #expect(cursor.floor.nanos == 0)
+        #expect(cursor.ordinals.isEmpty)
+    }
+
+    /// A failed Date probe goes through the normal interruption path.
+    @Test func aFailedDateProbeIsRetried() async throws {
+        let routes = Script([
+            { .proxyError(503) },
+            { try StubServer.Answer.unary(Rafiki_V1_ListRoutesResponse()) },
+        ])
+        let streams = Script([{ try .stream([event("c_1", 1)], .silent) }])
+        let server = try await StubServer { request in
+            if request.method == "ListRoutes" { return try routes.next() }
+            return try streams.next()
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.attempt == 1)
+        #expect(interrupted.cause.kind == .unavailable)
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 1)
+        #expect(server.requests.filter { $0.method == "ListRoutes" }.count == 2)
+        #expect(try !streamRequest(server, 0).hasCursor)
+    }
+
+    /// A terminal Date probe error ends the stream with that error.
+    @Test func aTerminalDateProbeErrorEndsTheStream() async throws {
+        let server = try await StubServer { request in
+            if request.method == "ListRoutes" {
+                return try StubServer.Answer.error(401, code: "unauthenticated")
+            }
+            return try StubServer.Answer.stream([Rafiki_V1_Event](), .silent)
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        do {
+            _ = try await nextItem(&iterator)
+            Issue.record("expected an unauthenticated error")
+        } catch let error as RafikiError {
+            #expect(error.kind == .unauthenticated)
+        }
+        #expect(server.requests.filter { $0.method == "ListRoutes" }.count == 1)
+        #expect(streamRequests(server).isEmpty)
+    }
+
+    /// Settings that are not greater than zero end the stream before any
+    /// request.
+    @Test func nonpositivePolicyValuesAreRefused() async throws {
+        let server = try await scripted([{ try .stream([Rafiki_V1_Event](), .silent) }])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        let cases: [(String, (inout FollowPolicy) -> Void)] = [
+            ("idle zero", { $0.idle = .zero }),
+            ("idle negative", { $0.idle = .milliseconds(-1) }),
+            ("initialBackoff zero", { $0.initialBackoff = .zero }),
+            ("initialBackoff negative", { $0.initialBackoff = .milliseconds(-1) }),
+            ("maxBackoff zero", { $0.maxBackoff = .zero }),
+            ("maxBackoff negative", { $0.maxBackoff = .milliseconds(-1) }),
+        ]
+        for (name, configure) in cases {
+            var followPolicy = quick()
+            configure(&followPolicy)
+            do {
+                for try await _ in client.follow(allEvents(), policy: followPolicy) {
+                    Issue.record("\(name): expected an invalidArgument error")
+                }
+                Issue.record("\(name): expected an invalidArgument error")
+            } catch let error as RafikiError {
+                #expect(error.kind == .other(.invalidArgument), "\(name)")
+            } catch {
+                Issue.record("\(name): unexpected error \(error)")
+            }
+        }
+        #expect(server.requests.isEmpty)
     }
 
     /// A daemon shutting down ends its streams cleanly; the follower outlives it.
@@ -333,7 +429,8 @@ private func nanos(_ duration: Duration) -> Int64 {
         #expect(!cursor.hasFloor)
     }
 
-    /// A caller's cursor seeds the first open unchanged, with no GetChild.
+    /// A caller's cursor seeds the first open unchanged, with no GetChild or
+    /// ListRoutes.
     @Test func aCallerCursorSeedsTheFirstOpen() async throws {
         let server = try await scripted([
             { try .stream([Rafiki_V1_Event](), .silent) }
@@ -354,6 +451,7 @@ private func nanos(_ duration: Duration) -> Int64 {
         try await Task.sleep(for: .milliseconds(200))
         #expect(arrivals.value == 0)
         #expect(server.requests.allSatisfy { $0.method != "GetChild" })
+        #expect(server.requests.allSatisfy { $0.method != "ListRoutes" })
         let first = try streamRequest(server, 0)
         #expect(first.hasCursor)
         #expect(first.cursor.ordinals == ["c_9": 4])
@@ -439,6 +537,7 @@ private func nanos(_ duration: Duration) -> Int64 {
         _ = try await nextItem(&iterator)
         let first = try streamRequest(server, 0)
         #expect(!first.hasCursor)
+        #expect(server.requests.first?.method == "ListRoutes")
         #expect(server.requests.allSatisfy { $0.method != "GetChild" })
     }
 

@@ -74,9 +74,11 @@ let response = try await client.call {
 let child = response.child
 ```
 
-`stream` opens one server stream and yields `StreamItem`: `.opened` when the
-daemon's response headers arrive (with the `Date` header parsed, when there is
-one), then `.message` for each message. It ends by throwing `RafikiError`:
+`stream` opens one server stream and yields `StreamItem`: `.opened` with the
+`Date` header parsed when there is one, then `.message` for each message.
+URLSession delivers response headers only with the first body byte, so
+`.opened` arrives with the first message; a stream that stays quiet yields
+nothing before its idle error. It ends by throwing `RafikiError`:
 `.idle` after `idle` passed with nothing received, `.unavailable` when the
 connection drops. A stream the daemon closes deliberately finishes without an
 error. The idle clock is continuous, so a stream that died while the device
@@ -124,22 +126,29 @@ for try await item in client.follow(request, policy: policy) {
 ```
 
 `FollowPolicy` defaults: `idle` 30 s, `initialBackoff` 500 ms, `maxBackoff`
-30 s, `maxRetries` nil (retry forever). Each consecutive interruption doubles
+30 s, `maxRetries` nil (retry forever). `idle`, `initialBackoff` and
+`maxBackoff` must be greater than zero: a nonpositive value ends the stream
+with `.other(.invalidArgument)`. Each consecutive interruption doubles
 the wait up to `maxBackoff`, with +/- 20% jitter; receiving an event resets the
 count. Only `.unavailable` is retried. A clean end from the daemon is treated
 as `.unavailable` and re-opened, since the daemon may be restarting. Any other
 `RafikiError` ends the stream with that error.
 
-The cursor is the follower's after the first open succeeds. Before that a
-caller-supplied `request.cursor` seeds the first open: its `ordinals` carry
+The cursor is the follower's after its first open has been sent. Before that
+a caller-supplied `request.cursor` seeds the first open: its `ordinals` carry
 forward and its `floor` still applies until a connection time is known. With
 no cursor, a live `child` subject first reads the child's `latestOrdinal` from
 `GetChild` (unset means -1, and 0 is a real ordinal) and opens from there,
 because a child subject the cursor does not name replays from its oldest
-retained event. An `all` subject with no cursor opens live.
-After an open the cursor names every child yielded so far, with a replay floor
-at the latest server time the follower was known to be connected at: that
-open's `Date` header or a later event's `ts`.
+retained event. An `all` or subtree subject with no cursor makes one
+`ListRoutes` call before its first open to take a replay floor from the
+response's `Date` header, and its first open carries no cursor. A `GetChild`
+or `ListRoutes` failure is retried as an interruption; any other error ends
+the stream.
+Every re-open after the first open carries a cursor naming every child yielded
+so far and a replay floor at the latest server time the follower was known to
+be connected at: that open's `Date` header, the `ListRoutes` floor, or a
+later event's `ts`. It carries that floor even when `.opened` never arrived.
 
 A quiet stream re-opens immediately with no `.interrupted` item. The follower
 and its stream live until the returned stream is released or the task
@@ -185,12 +194,22 @@ func openTranscript(_ client: RafikiClient, childID: String) {
   oldest page bound while it loaded, and throws if the daemon returns an event
   not older than the bound.
 - A compaction boundary re-reads history at once instead of folding the
-  event.
+  event. While `hasOlder` is true, a live or replayed event whose `ts` is
+  strictly before the oldest held event is ignored: it belongs to an older
+  page.
 - Partial streamed text is dropped on any interruption, because deltas are
   not replayed. A reconnect that follows a stream which was live for 30 s or
   more resets the backoff.
 - `.unavailable` and `.other(.deadlineExceeded)` are retried with the backoff
-  from `FollowPolicy`; any other error moves `phase` to `.failed`.
+  from `FollowPolicy`; any other error moves `phase` to `.failed`. After a
+  refresh has completed, `.other(.notFound)` and `.other(.permissionDenied)`
+  are also retried, at most 5 consecutive times, and a successful refresh
+  resets the count; a first open with either code fails at once.
+  `.unauthenticated` stays terminal. A nonpositive `idle`, `initialBackoff` or
+  `maxBackoff` moves `phase` to `.failed` with `.other(.invalidArgument)`.
+- `phase == .live` means the last open was not refused. A network path that
+  silently drops packets looks the same as a quiet stream, so watch the
+  network path and call `start()` when it changes.
 
 ## Errors
 

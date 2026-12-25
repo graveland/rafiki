@@ -5,19 +5,45 @@ import Foundation
 import SwiftProtobuf
 
 /// How `RafikiClient.follow` waits and retries.
+///
+/// `idle`, `initialBackoff` and `maxBackoff` must be greater than zero. A
+/// nonpositive value ends the follow stream with `.other(.invalidArgument)`.
 public struct FollowPolicy: Sendable {
     /// The idle window of each open. A stream quiet for this long is re-opened
-    /// at once, without an `interrupted` item.
+    /// at once, without an `interrupted` item. Must be greater than zero.
     public var idle: Duration = .seconds(30)
     /// The first retry's delay after an interruption; each consecutive one
-    /// doubles it, up to `maxBackoff`, with +/- 20% jitter.
+    /// doubles it, up to `maxBackoff`, with +/- 20% jitter. Must be greater
+    /// than zero.
     public var initialBackoff: Duration = .milliseconds(500)
+    /// The cap on the retry delay. Must be greater than zero.
     public var maxBackoff: Duration = .seconds(30)
     /// Consecutive failures allowed before giving up. nil retries forever. An
     /// event received resets the count.
     public var maxRetries: Int? = nil
 
     public init() {}
+}
+
+extension FollowPolicy {
+    /// The first setting that is not greater than zero, if any.
+    func invalidSetting() -> RafikiError? {
+        if idle <= .zero {
+            return RafikiError(
+                .other(.invalidArgument), message: "FollowPolicy.idle must be greater than zero")
+        }
+        if initialBackoff <= .zero {
+            return RafikiError(
+                .other(.invalidArgument),
+                message: "FollowPolicy.initialBackoff must be greater than zero")
+        }
+        if maxBackoff <= .zero {
+            return RafikiError(
+                .other(.invalidArgument),
+                message: "FollowPolicy.maxBackoff must be greater than zero")
+        }
+        return nil
+    }
 }
 
 /// One item of a followed stream.
@@ -37,7 +63,12 @@ extension RafikiClient {
     /// `request.cursor` seeds the first open; leave it unset to start live. A
     /// live `child` subject first reads the child's `latestOrdinal` and opens
     /// from there because a child subject the cursor does not name replays
-    /// from its oldest retained event.
+    /// from its oldest retained event. Any other subject makes one `ListRoutes`
+    /// call before its first open to take a replay floor from the response's
+    /// `Date` header; the first open carries no cursor, and every re-open
+    /// carries that floor plus the ordinals yielded so far, even when
+    /// `.opened` never arrived. A nonpositive policy value ends the stream
+    /// with `.other(.invalidArgument)`.
     ///
     /// The returned stream and its follower live until the stream is released
     /// or the task iterating it is cancelled. Breaking out of the iteration
@@ -78,8 +109,13 @@ private struct FollowRunner {
     /// The latest server time this follower is known to have been connected
     /// at: its last open's `Date`, or a later event's `ts`.
     var connected: Google_Protobuf_Timestamp?
+    /// The replay floor from the pre-open `ListRoutes` call, for a subject
+    /// with no caller cursor and no single live child.
+    var unaryFloor: Google_Protobuf_Timestamp?
     /// An open has succeeded, so the cursor is this follower's from now on.
     var opened = false
+    /// The first open has been sent; every later open is a re-open.
+    var firstOpenSent = false
     var backoff: Backoff
     var delay: Duration?
 
@@ -99,10 +135,12 @@ private struct FollowRunner {
         }
         self.ordinals = cursor?.ordinals ?? [:]
         self.connected = nil
+        self.unaryFloor = nil
         self.backoff = Backoff(initial: policy.initialBackoff, max: policy.maxBackoff)
     }
 
     mutating func run(_ continuation: AsyncThrowingStream<Followed, Error>.Continuation) async throws {
+        if let error = policy.invalidSetting() { throw error }
         while true {
             if Task.isCancelled { throw CancellationError() }
             if let wait = delay {
@@ -119,6 +157,7 @@ private struct FollowRunner {
                 continuation.yield(item)
                 continue
             }
+            firstOpenSent = true
             var cause: RafikiError?
             var reopenNow = false
             do {
@@ -155,28 +194,44 @@ private struct FollowRunner {
     }
 
     /// The cursor for the next open. Before any open has succeeded it is the
-    /// caller's own; after one it names every child yielded so far and floors
-    /// replay at the last time this follower was connected.
+    /// caller's own, or derived from the child's latest ordinal; a subject
+    /// with neither starts live on its first open and floors later opens from
+    /// the unary `Date` probe. After one it names every child yielded so far
+    /// and floors replay at the last time this follower was connected.
     private mutating func cursor() async throws -> Rafiki_V1_EventCursor? {
         if !opened {
             if callerCursor { return initialCursor }
-            guard let child = liveChild else { return nil }
-            if ordinals[child] == nil {
-                let response = try await client.call {
-                    await $0.getChild(request: .with { $0.childID = child })
+            if let child = liveChild {
+                if ordinals[child] == nil {
+                    let response = try await client.call {
+                        await $0.getChild(request: .with { $0.childID = child })
+                    }
+                    let latest =
+                        response.hasChild && response.child.hasLatestOrdinal
+                        ? response.child.latestOrdinal : -1
+                    ordinals[child] = latest
                 }
-                let latest =
-                    response.hasChild && response.child.hasLatestOrdinal
-                    ? response.child.latestOrdinal : -1
-                ordinals[child] = latest
+            } else if !firstOpenSent {
+                unaryFloor = try await probeFloor()
+                return nil
             }
         }
         var cursor = Rafiki_V1_EventCursor()
         cursor.ordinals = ordinals
-        if let floor = connected ?? callerFloor {
+        if let floor = connected ?? callerFloor ?? unaryFloor {
             cursor.floor = floor
         }
         return cursor
+    }
+
+    /// One unary call for a subject with no cursor and no single child, whose
+    /// response `Date` header is the replay floor for later opens.
+    private mutating func probeFloor() async throws -> Google_Protobuf_Timestamp? {
+        let response = await client.control.listRoutes(
+            request: Rafiki_V1_ListRoutesRequest())
+        _ = try RafikiClient.unwrap(response)
+        guard let date = response.headers["date"]?.first.flatMap(httpDate) else { return nil }
+        return Self.timestamp(from: date)
     }
 
     private mutating func wireRequest() async throws -> Rafiki_V1_StreamEventsRequest {

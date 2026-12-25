@@ -53,6 +53,26 @@ public struct Transcript: Sendable {
         let role: String
     }
 
+    /// Numbers events that share a timestamp and role. It counts its own
+    /// lookups, so a test can assert a long history folds in linear time
+    /// without a clock: one lookup per foldable event.
+    private struct OccurrenceAllocator {
+        private var folded: [TimestampRole: Int] = [:]
+        private(set) var operations = 0
+
+        mutating func next(for slot: TimestampRole) -> Int {
+            operations += 1
+            let n = folded[slot, default: 0]
+            folded[slot] = n + 1
+            return n
+        }
+
+        mutating func reset() {
+            folded = [:]
+            operations = 0
+        }
+    }
+
     private struct ToolState: Sendable {
         var isRunning = false
         var isError = false
@@ -72,8 +92,12 @@ public struct Transcript: Sendable {
     private var partial: TranscriptBlock?
     private var known: Set<MessageKey> = []
     /// How many events with each timestamp and role have been folded already.
-    private var folded: [TimestampRole: Int] = [:]
+    private var occurrences = OccurrenceAllocator()
     private var toolStates: [String: ToolState] = [:]
+
+    /// Occurrence lookups made while folding the held events. A rebuild makes
+    /// one per foldable event.
+    var foldOperations: Int { occurrences.operations }
 
     /// The settled blocks, then the partial one if there is one.
     public var blocks: [TranscriptBlock] {
@@ -257,7 +281,7 @@ public struct Transcript: Sendable {
     private mutating func rebuild() {
         settled = []
         known = []
-        folded = [:]
+        occurrences.reset()
         for event in held {
             if let key = Self.messageKey(for: event) {
                 known.insert(key)
@@ -270,8 +294,7 @@ public struct Transcript: Sendable {
         guard let role = Self.role(of: event) else { return }
         let ts = event.ts
         let slot = TimestampRole(seconds: ts.seconds, nanos: ts.nanos, role: role)
-        let n = folded[slot, default: 0]
-        folded[slot] = n + 1
+        let n = occurrences.next(for: slot)
         switch event.payload {
         case .userMessage(let message)?:
             foldUser(message, ts: ts, role: role, n: n)

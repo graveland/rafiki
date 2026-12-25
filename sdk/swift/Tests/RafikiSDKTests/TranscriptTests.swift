@@ -259,6 +259,7 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(Set(transcript.blocks.map(\.id)).count == count)
         #expect(transcript.blocks.first?.text == "m0")
         #expect(transcript.blocks.last?.text == "m\(count - 1)")
+        #expect(transcript.foldOperations == count)
     }
 
     @Test func retractedTailIsReplaced() {
