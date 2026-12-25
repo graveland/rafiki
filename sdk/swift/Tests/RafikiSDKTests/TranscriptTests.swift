@@ -470,6 +470,51 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(!transcript.blocks[0].toolCalls[0].isRunning)
     }
 
+    @Test func aToolResultClearsARunningCall() {
+        var transcript = Transcript(held: [
+            assistantEvent([toolUseBlock("t1", "bash")], ts: timestamp(10))
+        ])
+        transcript.apply(toolStartEvent("t1", name: "bash"))
+        #expect(transcript.blocks[0].toolCalls[0].isRunning)
+        transcript.apply(
+            userEvent([toolResultBlock("t1", content: [textBlock("out")])], ts: timestamp(11)))
+        let call = transcript.blocks[0].toolCalls[0]
+        #expect(call.result?.toolUseID == "t1")
+        #expect(!call.isRunning)
+        #expect(!call.isError)
+        transcript.prepend(
+            [userEvent([textBlock("earlier")], ts: timestamp(5))], reachesStart: false)
+        let rebuilt = transcript.blocks[1].toolCalls[0]
+        #expect(rebuilt.result?.toolUseID == "t1")
+        #expect(!rebuilt.isRunning)
+    }
+
+    @Test func aToolResultSuppliedByAPageClearsARunningCall() {
+        var transcript = Transcript(held: [
+            assistantEvent([toolUseBlock("t1", "bash")], ts: timestamp(10))
+        ])
+        transcript.apply(toolStartEvent("t1", name: "bash"))
+        #expect(transcript.blocks[0].toolCalls[0].isRunning)
+        let page = [
+            assistantEvent([toolUseBlock("t1", "bash")], ts: timestamp(10)),
+            userEvent(
+                [toolResultBlock("t1", content: [textBlock("out")], isError: true)],
+                ts: timestamp(20)),
+        ]
+        let replaced = transcript.replaceTail(with: page, reachesStart: false)
+        #expect(replaced)
+        let call = transcript.blocks[0].toolCalls[0]
+        #expect(call.result?.toolUseID == "t1")
+        #expect(call.isError)
+        #expect(!call.isRunning)
+        transcript.prepend(
+            [userEvent([textBlock("earlier")], ts: timestamp(5))], reachesStart: false)
+        let rebuilt = transcript.blocks[1].toolCalls[0]
+        #expect(rebuilt.result?.toolUseID == "t1")
+        #expect(rebuilt.isError)
+        #expect(!rebuilt.isRunning)
+    }
+
     @Test func aLiveCompactionBoundaryIsIgnored() {
         var transcript = Transcript()
         transcript.apply(compactionEvent(trigger: "compact", summary: "summary"))

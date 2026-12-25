@@ -73,11 +73,69 @@ private func deltaEvent(_ text: String) -> Rafiki_V1_Event {
     }
 }
 
-private func compactionEvent() -> Rafiki_V1_Event {
+private func compactionEvent(ordinal: Int32? = nil) -> Rafiki_V1_Event {
     Rafiki_V1_Event.with { event in
         event.childID = "c_1"
+        if let ordinal { event.ordinal = ordinal }
         event.compactionBoundary = Rafiki_V1_CompactionBoundary.with { $0.trigger = "compact" }
     }
+}
+
+private func toolUseEvent(id: String, name: String, ts: Int64) -> Rafiki_V1_Event {
+    Rafiki_V1_Event.with { event in
+        event.childID = "c_1"
+        event.ts = timestamp(ts)
+        event.assistantMessage = Rafiki_V1_AssistantMessage.with { message in
+            message.content = [
+                Rafiki_V1_ContentBlock.with {
+                    $0.toolUse = Rafiki_V1_ToolUseBlock.with {
+                        $0.id = id
+                        $0.name = name
+                        $0.inputJson = "{}"
+                    }
+                }
+            ]
+        }
+    }
+}
+
+private func toolResultEvent(id: String, ts: Int64) -> Rafiki_V1_Event {
+    Rafiki_V1_Event.with { event in
+        event.childID = "c_1"
+        event.ts = timestamp(ts)
+        event.userMessage = Rafiki_V1_UserMessage.with { message in
+            message.content = [
+                Rafiki_V1_ContentBlock.with {
+                    $0.toolResult = Rafiki_V1_ToolResultBlock.with {
+                        $0.toolUseID = id
+                        $0.content = [textBlock("out")]
+                    }
+                }
+            ]
+        }
+    }
+}
+
+private func toolStartEvent(_ id: String, name: String = "bash") -> Rafiki_V1_Event {
+    Rafiki_V1_Event.with { event in
+        event.childID = "c_1"
+        event.toolExecutionStart = Rafiki_V1_ToolExecutionStart.with {
+            $0.toolUseID = id
+            $0.name = name
+        }
+    }
+}
+
+/// A stream answer that sends one content delta and then ends with a Connect
+/// error end-stream message.
+private func terminalErrorStream() throws -> StubServer.Answer {
+    var answer = StubServer.Answer()
+    answer.headers["Content-Type"] = "application/connect+proto"
+    let error = Data("{\"error\":{\"code\":\"unauthenticated\",\"message\":\"expired\"}}".utf8)
+    answer.body =
+        StubServer.Answer.envelope(0, try deltaEvent("half").serializedData())
+        + StubServer.Answer.envelope(2, error)
+    return answer
 }
 
 private func childAnswer(latest: Int32?) throws -> StubServer.Answer {
@@ -361,6 +419,116 @@ private func texts(_ session: TranscriptSession) -> [String] {
         #expect(requests(server, "GetHistory").count == 2)
         #expect(requests(server, "GetChild").count == 2)
         #expect(!texts(session).contains { $0.contains("compacted") })
+    }
+
+    @Test func aReplayedCompactionBoundaryStopsRestarting() async throws {
+        let a = userEvent("A", ts: 1)
+        let boundary = compactionEvent(ordinal: 3)
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: nil)
+            case "GetHistory": return try historyAnswer([a])
+            default: return try StubServer.Answer.stream([boundary], .silent)
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                session.phase == .live && requests(server, "StreamEvents").count == 2
+            })
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(requests(server, "GetHistory").count == 2)
+        #expect(requests(server, "StreamEvents").count == 2)
+        #expect(session.phase == .live)
+        #expect(texts(session) == ["A"])
+    }
+
+    @Test func aToolFinishedDuringAReconnectGapIsNotRunning() async throws {
+        let call = toolUseEvent(id: "t1", name: "bash", ts: 10)
+        let result = toolResultEvent(id: "t1", ts: 11)
+        let historyCalls = Counter()
+        let streamCalls = Counter()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: 0)
+            case "GetHistory":
+                return try historyAnswer(historyCalls.next() == 1 ? [call] : [call, result])
+            default:
+                if streamCalls.next() == 1 {
+                    return try StubServer.Answer.stream([toolStartEvent("t1")], .eof)
+                }
+                return silentOpen()
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                session.phase == .live && requests(server, "StreamEvents").count == 2
+            })
+        let toolCall = session.transcript.blocks.first?.toolCalls.first
+        #expect(toolCall?.id == "t1")
+        #expect(toolCall?.result?.toolUseID == "t1")
+        #expect(toolCall?.isRunning == false)
+    }
+
+    @Test func aMaxRetriesZeroPolicyStillReconnects() async throws {
+        let streamCalls = Counter()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: 0)
+            case "GetHistory": return try historyAnswer([])
+            default:
+                if streamCalls.next() == 1 {
+                    return try StubServer.Answer.stream([deltaEvent("part")], .eof)
+                }
+                return silentOpen()
+            }
+        }
+        var followPolicy = policy()
+        followPolicy.maxRetries = 0
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: followPolicy)
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                session.phase == .live && requests(server, "StreamEvents").count == 2
+            })
+        #expect(requests(server, "GetChild").count == 2)
+        #expect(requests(server, "GetHistory").count == 2)
+    }
+
+    @Test func aTerminalStreamErrorDropsThePartial() async throws {
+        let answer = try terminalErrorStream()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: 0)
+            case "GetHistory": return try historyAnswer([])
+            default: return answer
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(
+            await waitUntil {
+                if case .failed = session.phase { return true }
+                return false
+            })
+        if case .failed(let error) = session.phase {
+            #expect(error.kind == .unauthenticated)
+        } else {
+            Issue.record("expected a failed phase")
+        }
+        #expect(!session.transcript.blocks.contains { $0.isPartial })
+        #expect(session.transcript.blocks.isEmpty)
     }
 
     @Test func unauthenticatedFails() async throws {

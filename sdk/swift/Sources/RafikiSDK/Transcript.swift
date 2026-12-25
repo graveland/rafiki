@@ -426,6 +426,8 @@ public struct Transcript: Sendable {
                 }
                 settled[blockIndex].toolCalls[callIndex].result = result
                 settled[blockIndex].toolCalls[callIndex].isError = result.isError
+                settled[blockIndex].toolCalls[callIndex].isRunning = false
+                toolStates[result.toolUseID]?.isRunning = false
                 break
             }
         }

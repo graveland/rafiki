@@ -27,6 +27,9 @@ public final class TranscriptSession {
     private let policy: FollowPolicy
     private var backoff: Backoff
     private var task: Task<Void, Never>?
+    /// The highest compaction boundary ordinal already answered with a history
+    /// re-read. A replayed boundary at or below it is dropped: history has it.
+    private var boundaryOrdinal: Int32?
 
     public init(
         client: RafikiClient, childID: String, held: [Rafiki_V1_Event] = [],
@@ -100,7 +103,10 @@ public final class TranscriptSession {
 
     fileprivate func markLive() { phase = .live }
 
-    fileprivate func markFailed(_ error: RafikiError) { phase = .failed(error) }
+    fileprivate func markFailed(_ error: RafikiError) {
+        transcript.dropPartial()
+        phase = .failed(error)
+    }
 
     fileprivate func applyChild(_ response: Rafiki_V1_GetChildResponse) -> Int32 {
         let summary = response.hasChild ? response.child : nil
@@ -114,6 +120,11 @@ public final class TranscriptSession {
     fileprivate func receive(_ event: Rafiki_V1_Event) -> Bool {
         backoff.reset()
         if case .compactionBoundary? = event.payload {
+            guard event.hasOrdinal else { return true }
+            if let boundaryOrdinal, event.ordinal <= boundaryOrdinal {
+                return false
+            }
+            boundaryOrdinal = event.ordinal
             return true
         }
         transcript.apply(event)
@@ -227,9 +238,13 @@ private enum SessionRunner {
             }
             liveSince = ContinuousClock.now
             let request = followRequest(childID: childID, latest: latest)
+            // The session owns reconnect and backoff, so the follower must not
+            // end the session on a retry limit of its own.
+            var followPolicy = policy
+            followPolicy.maxRetries = nil
             var exit = Exit.reconnect
             do {
-                follow: for try await item in client.follow(request, policy: policy) {
+                follow: for try await item in client.follow(request, policy: followPolicy) {
                     try Task.checkCancellation()
                     switch item {
                     case .event(let event):
