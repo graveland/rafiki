@@ -465,7 +465,7 @@ private func nanos(_ duration: Duration) -> Int64 {
         ])
         let client = try RafikiClient(baseURL: server.url, token: nil)
         let policy = quick(
-            5_000, initial: .milliseconds(100), max: .milliseconds(100))
+            5_000, initial: .milliseconds(1000), max: .milliseconds(1000))
         var iterator = client.follow(allEvents(), policy: policy).makeAsyncIterator()
 
         let interrupted = try interruption(from: try await nextItem(&iterator))
@@ -499,6 +499,7 @@ private func nanos(_ duration: Duration) -> Int64 {
         #expect(await eventually { server.requests.contains { $0.method == "GetChild" } })
         defer { gate.open() }
         client.shutdown()
+        gate.open()
         do {
             _ = try await nextItem(&iterator)
             Issue.record("expected the follower to fail with a canceled error")

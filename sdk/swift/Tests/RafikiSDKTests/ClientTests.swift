@@ -202,7 +202,18 @@ import Testing
             for await result in source.results() { results.append(result) }
             box.set(results)
         }
-        source.cancel()
+        let cancelled = ResultBox<Bool>()
+        let canceller = Task {
+            do {
+                try await Task.sleep(for: .seconds(10))
+            } catch {
+                cancelled.set(Task.isCancelled)
+                source.cancel()
+            }
+        }
+        canceller.cancel()
+        await canceller.value
+        #expect(cancelled.value == true)
         let finished = await eventually(.seconds(2)) { box.value != nil }
         collector.cancel()
         #expect(finished)
@@ -248,6 +259,16 @@ import Testing
             "https://example.com?token=secret",
             "https://user:secret@example.com?token=secret",
             "http://user:secret@example.com",
+            "https://:secret@example.com",
+            "https://secret@example.com",
+            "https://user%3Asecret@example.com",
+            "https://user:secret%40example.com@example.com",
+            "user:secret@example.com",
+            "https:/user:secret@example.com",
+            "user:secret@example.com:8035",
+            "https:user:secret@example.com",
+            "user%3Asecret%40example.com",
+            "https:///user:secret@example.com",
         ]
         for address in addresses {
             do {

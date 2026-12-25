@@ -299,7 +299,8 @@ private final class PendingStream: @unchecked Sendable {
     }
 
     /// Cancels the stream. Before a task exists, the cancel is reported to the
-    /// response callbacks so the reader still completes.
+    /// response callbacks on a fresh task, so a caller whose own task is
+    /// cancelled still delivers the close.
     func cancel() {
         let outcome: (task: URLSessionDataTask?, deliver: Bool) = lock.withLock {
             if self.cancelled { return (self.task, false) }
@@ -308,8 +309,12 @@ private final class PendingStream: @unchecked Sendable {
             return (self.task, false)
         }
         if outcome.deliver {
-            callbacks.receiveClose(
-                .canceled, [:], ConnectError(code: .canceled, message: "the stream was cancelled"))
+            let callbacks = self.callbacks
+            Task.detached {
+                callbacks.receiveClose(
+                    .canceled, [:],
+                    ConnectError(code: .canceled, message: "the stream was cancelled"))
+            }
         }
         outcome.task?.cancel()
     }

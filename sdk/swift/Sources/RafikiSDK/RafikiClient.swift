@@ -51,13 +51,15 @@ public final class RafikiClient: Sendable {
     }
 
     /// The address without credentials, query or fragment, for error messages.
+    /// An address with no host has no safe part to show.
     private static func displayAddress(_ url: URL) -> String {
+        guard let host = url.host(), !host.isEmpty else { return "the address" }
         var components = URLComponents()
         components.scheme = url.scheme
-        components.host = url.host()
+        components.host = host
         components.port = url.port
         components.path = url.path()
-        return components.string ?? "the server address"
+        return components.string ?? "the address"
     }
 
     /// Cancels every open call and stream. The client is unusable afterwards.
