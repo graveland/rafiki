@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: Apache-2.0
+
+import Foundation
+import Testing
+
+@testable import RafikiSDK
+
+private typealias Answer = @Sendable () throws -> StubServer.Answer
+
+/// Answers each StreamEvents call with the next scripted answer, repeating the
+/// last one.
+private final class Script: @unchecked Sendable {
+    private let lock = NSLock()
+    private var index = 0
+    private let answers: [Answer]
+
+    init(_ answers: [Answer]) { self.answers = answers }
+
+    func next() throws -> StubServer.Answer {
+        let chosen = lock.withLock {
+            defer { index += 1 }
+            return index
+        }
+        return try answers[min(chosen, answers.count - 1)]()
+    }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func increment() { lock.withLock { count += 1 } }
+    var value: Int { lock.withLock { count } }
+}
+
+/// A stub that answers the Nth StreamEvents call with `answers[N]` (the last
+/// one repeats) and GetChild with `latestOrdinal`, recording every request.
+private func scripted(_ answers: [Answer], latestOrdinal: Int32? = nil) async throws -> StubServer {
+    let script = Script(answers)
+    return try await StubServer { request in
+        if request.method == "GetChild" {
+            var child = Rafiki_V1_ChildSummary()
+            if let latestOrdinal { child.latestOrdinal = latestOrdinal }
+            return try StubServer.Answer.unary(
+                Rafiki_V1_GetChildResponse.with { $0.child = child })
+        }
+        return try script.next()
+    }
+}
+
+/// A response that sends its headers and then holds the connection open with
+/// no complete message. One framing byte makes the network layer send the
+/// headers; a headers-only response is not flushed while the connection stays
+/// open, and no message is decoded from a partial frame.
+private func silentOpen() -> StubServer.Answer {
+    var answer = StubServer.Answer()
+    answer.headers["Content-Type"] = "application/connect+proto"
+    answer.body = Data([0])
+    answer.close = false
+    return answer
+}
+
+private func quick(
+    _ idleMilliseconds: Int = 5_000, initial: Duration = .milliseconds(10),
+    max: Duration = .milliseconds(40), maxRetries: Int? = nil
+) -> FollowPolicy {
+    var policy = FollowPolicy()
+    policy.idle = .milliseconds(idleMilliseconds)
+    policy.initialBackoff = initial
+    policy.maxBackoff = max
+    policy.maxRetries = maxRetries
+    return policy
+}
+
+private func allEvents() -> Rafiki_V1_StreamEventsRequest {
+    var request = Rafiki_V1_StreamEventsRequest()
+    var subject = Rafiki_V1_EventSubject()
+    subject.scope = .all(true)
+    request.subject = subject
+    return request
+}
+
+private func childEvents(_ childID: String) -> Rafiki_V1_StreamEventsRequest {
+    var request = Rafiki_V1_StreamEventsRequest()
+    var subject = Rafiki_V1_EventSubject()
+    subject.scope = .child(childID)
+    request.subject = subject
+    return request
+}
+
+private func event(_ childID: String, _ ordinal: Int32) -> Rafiki_V1_Event {
+    var event = Rafiki_V1_Event()
+    event.childID = childID
+    event.ordinal = ordinal
+    return event
+}
+
+/// An event an hour after the stub's Date, so its ts is later than the Date
+/// the stub sends and a test can tell which one set the floor.
+private func futureEvent(_ childID: String, _ ordinal: Int32) -> Rafiki_V1_Event {
+    var event = event(childID, ordinal)
+    event.ts.seconds = 1_798_113_600 + 3600 + Int64(ordinal)
+    event.ts.nanos = 0
+    return event
+}
+
+private func streamRequests(_ server: StubServer) -> [StubServer.Request] {
+    server.requests.filter { $0.method == "StreamEvents" }
+}
+
+private func streamRequest(_ server: StubServer, _ index: Int) throws -> Rafiki_V1_StreamEventsRequest {
+    try streamRequests(server)[index].message(Rafiki_V1_StreamEventsRequest.self)
+}
+
+private func nextItem(
+    _ iterator: inout AsyncThrowingStream<Followed, Error>.Iterator
+) async throws -> Followed {
+    guard let item = try await iterator.next() else {
+        throw RafikiError(.other(.unknown), message: "the follower ended")
+    }
+    return item
+}
+
+private func event(from item: Followed) throws -> Rafiki_V1_Event {
+    guard case .event(let event) = item else {
+        throw RafikiError(.other(.unknown), message: "expected an event")
+    }
+    return event
+}
+
+private func interruption(
+    from item: Followed
+) throws -> (attempt: Int, cause: RafikiError, retryIn: Duration) {
+    guard case .interrupted(let attempt, let cause, let retryIn) = item else {
+        throw RafikiError(.other(.unknown), message: "expected an interruption")
+    }
+    return (attempt, cause, retryIn)
+}
+
+private func nanos(_ duration: Duration) -> Int64 {
+    let (seconds, attoseconds) = duration.components
+    return seconds * 1_000_000_000 + attoseconds / 1_000_000_000
+}
+
+@Suite struct FollowTests {
+    /// A truncated stream is an interruption: the re-open carries a cursor
+    /// naming every child yielded and a floor at the newest server time seen.
+    @Test func aTruncatedStreamReopensFromItsCursor() async throws {
+        let server = try await scripted([
+            { try .stream([futureEvent("c_1", 1), futureEvent("c_1", 2)], .eof) },
+            { try .stream([futureEvent("c_1", 5)], .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 1)
+        let second = try event(from: try await nextItem(&iterator))
+        #expect(second.ordinal == 2)
+        let secondTS = second.ts
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.attempt == 1)
+        #expect(interrupted.cause.kind == .unavailable)
+        #expect(interrupted.retryIn <= .milliseconds(12))
+        let reopened = try event(from: try await nextItem(&iterator))
+        #expect(reopened.ordinal == 5)
+
+        let firstRequest = try streamRequest(server, 0)
+        #expect(!firstRequest.hasCursor)
+        let cursor = try streamRequest(server, 1).cursor
+        #expect(cursor.ordinals["c_1"] == 2)
+        #expect(cursor.hasFloor)
+        #expect(cursor.floor.seconds == secondTS.seconds)
+        #expect(cursor.floor.nanos == secondTS.nanos)
+    }
+
+    /// Re-opening after an idle window is silent.
+    @Test func anIdleWindowReopensSilently() async throws {
+        let server = try await scripted([
+            { silentOpen() },
+            { try .stream([event("c_1", 5)], .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick(150)).makeAsyncIterator()
+
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 5)
+
+        let requests = streamRequests(server)
+        #expect(requests.count == 2)
+        let cursor = try requests[1].message(Rafiki_V1_StreamEventsRequest.self).cursor
+        #expect(cursor.hasFloor)
+        #expect(cursor.floor.seconds == 1_798_113_600)
+        #expect(cursor.floor.nanos == 0)
+    }
+
+    /// A daemon shutting down ends its streams cleanly; the follower outlives it.
+    @Test func aCleanEndReopens() async throws {
+        let server = try await scripted([
+            { try .stream([event("c_1", 1)], .end) },
+            { try .stream([event("c_1", 2)], .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 1)
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.cause.kind == .unavailable)
+        #expect(interrupted.cause.message == "the daemon ended the stream")
+        let second = try event(from: try await nextItem(&iterator))
+        #expect(second.ordinal == 2)
+    }
+
+    /// A proxy's own error page is retried like any dropped connection.
+    @Test func aProxyErrorIsRetried() async throws {
+        let server = try await scripted([
+            { .proxyError(502) },
+            { try .stream([event("c_1", 1)], .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        let interrupted = try interruption(from: try await nextItem(&iterator))
+        #expect(interrupted.attempt == 1)
+        #expect(interrupted.cause.kind == .unavailable)
+        let next = try event(from: try await nextItem(&iterator))
+        #expect(next.ordinal == 1)
+        #expect(streamRequests(server).count == 2)
+    }
+
+    /// An error no retry can fix is yielded once and ends the stream.
+    @Test func aTerminalErrorEndsTheStream() async throws {
+        let server = try await scripted([
+            { try .error(401, code: "unauthenticated") }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        do {
+            _ = try await nextItem(&iterator)
+            Issue.record("expected an unauthenticated error")
+        } catch let error as RafikiError {
+            #expect(error.kind == .unauthenticated)
+        }
+        #expect(streamRequests(server).count == 1)
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(streamRequests(server).count == 1)
+    }
+
+    /// maxRetries bounds consecutive failures; the last one is thrown.
+    /// Backoff doubles per attempt.
+    @Test func retriesGiveUpAfterMaxRetries() async throws {
+        let server = try await scripted([
+            { .proxyError(503) }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick(maxRetries: 2)).makeAsyncIterator()
+
+        var delays: [Duration] = []
+        for attempt in 1...2 {
+            let interrupted = try interruption(from: try await nextItem(&iterator))
+            #expect(interrupted.attempt == attempt)
+            delays.append(interrupted.retryIn)
+        }
+        do {
+            _ = try await nextItem(&iterator)
+            Issue.record("expected the follower to give up")
+        } catch let error as RafikiError {
+            #expect(error.kind == .unavailable)
+        }
+        #expect(streamRequests(server).count == 3)
+        #expect(delays[1] > delays[0])
+    }
+
+    /// An event resets the failure count, so a later interruption starts over.
+    @Test func anEventResetsTheFailureCount() async throws {
+        let server = try await scripted([
+            { .proxyError(503) },
+            { try .stream([event("c_1", 1)], .eof) },
+            { try .stream([Rafiki_V1_Event](), .silent) },
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        var attempts: [Int?] = []
+        for _ in 0..<3 {
+            switch try await nextItem(&iterator) {
+            case .interrupted(let attempt, _, _): attempts.append(attempt)
+            case .event: attempts.append(nil)
+            }
+        }
+        #expect(attempts == [1, nil, 1])
+    }
+
+    /// A live child subject opens from the child's latest ordinal: an unnamed
+    /// child subject replays from its oldest retained event.
+    @Test func aLiveChildOpensFromItsLatestOrdinal() async throws {
+        let server = try await scripted(
+            [{ try .stream([event("c_1", 8)], .silent) }], latestOrdinal: 7)
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(childEvents("c_1"), policy: quick()).makeAsyncIterator()
+
+        let first = try event(from: try await nextItem(&iterator))
+        #expect(first.ordinal == 8)
+        let cursor = try streamRequest(server, 0).cursor
+        #expect(cursor.ordinals["c_1"] == 7)
+        #expect(!cursor.hasFloor)
+    }
+
+    /// An unset latest ordinal means -1, because 0 is a real ordinal.
+    @Test func aChildWithNoEventsOpensFromMinusOne() async throws {
+        let server = try await scripted(
+            [{ try .stream([event("c_1", 0)], .silent) }], latestOrdinal: nil)
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(childEvents("c_1"), policy: quick()).makeAsyncIterator()
+
+        _ = try await nextItem(&iterator)
+        let cursor = try streamRequest(server, 0).cursor
+        #expect(cursor.ordinals["c_1"] == -1)
+        #expect(!cursor.hasFloor)
+    }
+
+    /// A caller's cursor seeds the first open unchanged, with no GetChild.
+    @Test func aCallerCursorSeedsTheFirstOpen() async throws {
+        let server = try await scripted([
+            { try .stream([Rafiki_V1_Event](), .silent) }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var request = allEvents()
+        var cursor = Rafiki_V1_EventCursor()
+        cursor.ordinals = ["c_9": 4]
+        cursor.floor.seconds = 1_700_000_000
+        request.cursor = cursor
+
+        let stream = client.follow(request, policy: quick())
+        let arrivals = Counter()
+        let consumer = Task {
+            do { for try await _ in stream { arrivals.increment() } } catch {}
+        }
+        #expect(await eventually { !streamRequests(server).isEmpty })
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(arrivals.value == 0)
+        #expect(server.requests.allSatisfy { $0.method != "GetChild" })
+        let first = try streamRequest(server, 0)
+        #expect(first.hasCursor)
+        #expect(first.cursor.ordinals == ["c_9": 4])
+        #expect(first.cursor.hasFloor)
+        #expect(first.cursor.floor.seconds == 1_700_000_000)
+        #expect(first.cursor.floor.nanos == 0)
+        consumer.cancel()
+    }
+
+    /// An all-subject stream opens with no cursor at all.
+    @Test func anAllSubjectOpensWithoutACursor() async throws {
+        let server = try await scripted([
+            { try .stream([event("c_1", 1)], .silent) }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        var iterator = client.follow(allEvents(), policy: quick()).makeAsyncIterator()
+
+        _ = try await nextItem(&iterator)
+        let first = try streamRequest(server, 0)
+        #expect(!first.hasCursor)
+        #expect(server.requests.allSatisfy { $0.method != "GetChild" })
+    }
+
+    /// Leaving during the backoff sleep stops the follower.
+    @Test func leavingDuringBackoffStops() async throws {
+        let server = try await scripted([
+            { .proxyError(503) }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        let policy = quick(
+            5_000, initial: .milliseconds(100), max: .milliseconds(100))
+        for try await item in client.follow(allEvents(), policy: policy) {
+            if case .interrupted = item { break }
+        }
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(streamRequests(server).count == 1)
+    }
+
+    /// Leaving an open stream cancels its request.
+    @Test func leavingAnOpenStreamCancelsIt() async throws {
+        let server = try await scripted([
+            { try .stream([event("c_1", 1)], .silent) }
+        ])
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        for try await item in client.follow(allEvents(), policy: quick()) {
+            if case .event = item { break }
+        }
+        #expect(await eventually { server.abandoned == 1 })
+    }
+
+    /// `Backoff.next` doubles per failure, caps at `max`, and applies only
+    /// +/- 20% jitter, including deep into a failure run.
+    @Test func backoffGrowsAndIsCapped() {
+        let initial = Duration.milliseconds(1)
+        let max = Duration.milliseconds(50)
+        let initialNanos = nanos(initial)
+        let maxNanos = nanos(max)
+        var backoff = Backoff(initial: initial, max: max)
+        for index in 0..<1000 {
+            let value = nanos(backoff.next())
+            let expected = min(initialNanos << min(index, 16), maxNanos)
+            #expect(value >= expected * 8 / 10)
+            #expect(value <= expected * 12 / 10)
+            #expect(value <= maxNanos * 12 / 10)
+        }
+        backoff.reset()
+        #expect(backoff.failures == 0)
+        let restarted = nanos(backoff.next())
+        #expect(restarted >= initialNanos * 8 / 10)
+        #expect(restarted <= initialNanos * 12 / 10)
+    }
+}
