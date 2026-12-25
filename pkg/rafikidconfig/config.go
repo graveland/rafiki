@@ -68,8 +68,9 @@ type ControlConfig struct {
 }
 
 type ExecutorsConfig struct {
-	Enabled     *bool   `toml:"enabled"`
-	BinariesDir *string `toml:"binaries_dir"`
+	Enabled     *bool     `toml:"enabled"`
+	StartupWait *Duration `toml:"startup_wait"`
+	BinariesDir *string   `toml:"binaries_dir"`
 }
 
 type DebugConfig struct {

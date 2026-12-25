@@ -58,6 +58,14 @@ served on two listeners:
   composed through `cmd/rafikid`'s `connectControlRoute` so there is exactly
   one place that decides what guards the plane).
 
+**During startup** a call on any mount can wait. After a restart the daemon
+holds every Control call and stream, on this socket, the proxy port and the TLS
+listener alike, until the executors that were connected before it are back or
+`RAFIKI_EXECUTOR_STARTUP_WAIT` passes (default 40 s). A held call then runs
+normally. A client whose own deadline is shorter gets `deadline_exceeded` and
+may retry; a daemon stopped during the wait answers `unavailable`. `Login` is
+not held. See [Startup and readiness](../guide/deployment.md#startup-and-readiness).
+
 ### 2.2 Remote TCP/TLS (optional)
 
 - Address: `RAFIKI_CONTROL_LISTEN` (e.g. `tcp:8036`). Unset → TCP disabled;

@@ -32,6 +32,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/executorinstall"
 	"go.graveland.dev/rafiki/pkg/executorinstalldb"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
@@ -924,7 +925,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	if claudeCompactionAvailable {
 		captureReady = ctrl.claudeCaptureBoot.isDone
 	}
-	face, err := startProxyFace(baseCtx, faceOptions{
+	startup := newStartupGate(ctx)
+	face, err := bindProxyFace(baseCtx, faceOptions{
+		Startup:      startup,
 		Pool:         pool,
 		Logger:       slog.Default(),
 		Tracer:       tp,
@@ -1347,7 +1350,14 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		}
 	}
 
+	var expectedExecs map[string]string
 	if execPool != nil {
+		var installs executorinstall.Store
+		if ctrl.install != nil {
+			installs = ctrl.install.store
+		}
+		expectedExecs = loadExpectedExecutors(ctx, execStore, installs)
+
 		execSock := paths.ExecutorSocketPath()
 		if ln, err := serveExecutorUDS(ctx, execPool, darajaPool, execSock); err != nil {
 			// Not fatal. A daemon whose TLS listener serves a whole fleet must
@@ -1383,8 +1393,25 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// Recovery is done: release the WatchJobs hold so executors may subscribe.
 	close(recoveryDone)
 
+	// The child store is loaded, so the proxy face can answer. Control calls
+	// stay held until the executors are back; everything else is served now,
+	// because children on executors that are already here need it.
+	liveExecutors := func() []string {
+		if execPool == nil {
+			return nil
+		}
+		live := execPool.Live()
+		ids := make([]string, 0, len(live))
+		for _, e := range live {
+			ids = append(ids, e.Executor.ID)
+		}
+		return ids
+	}
+	openWhenExecutorsReturn(ctx, startup, expectedExecs, executorStartupWait(), liveExecutors)
+	face.serve()
+
 	if face != nil && face.Control != nil {
-		if ln, err := serveConnectUDS(ctx, face.Control, face.TokenAuth, streamRevoke, tel, socketPath); err != nil {
+		if ln, err := serveConnectUDS(ctx, face.Control, face.TokenAuth, streamRevoke, tel, socketPath, startup); err != nil {
 			// Fatal. This socket is how every local client reaches the daemon;
 			// a daemon serving no control plane looks alive and answers nothing.
 			slog.Error("cannot serve the local Connect control plane",

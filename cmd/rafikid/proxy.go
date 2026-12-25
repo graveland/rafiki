@@ -107,6 +107,7 @@ type proxyFace struct {
 	URL   string // http://127.0.0.1:<port>
 	Token string
 	srv   *http.Server
+	ln    net.Listener
 
 	// Handler is the face's routes, exposed so the TLS listener can serve them
 	// too.
@@ -186,6 +187,9 @@ const defaultProxyListen = ":8035"
 // rather than parameters because the fold (config, dev mode, listen override)
 // adds fields, and a seven-argument constructor is a bug waiting to happen.
 type faceOptions struct {
+	// Startup holds Control calls and fails /healthz until the daemon is
+	// ready; nil = ready from the start.
+	Startup     *startupGate
 	Pool        *pgxpool.Pool           // nil = route but do not capture
 	Logger      *slog.Logger            // required
 	Tracer      trace.TracerProvider    // nil = no-op
@@ -246,7 +250,14 @@ func captureStartupGate(ready func() bool, next http.Handler) http.Handler {
 	})
 }
 
-// startProxyFace binds the proxy face and serves it.
+// bindProxyFace builds the proxy face and binds its address without answering
+// on it; serve does that.
+//
+// The two are separate because the daemon needs the address long before it can
+// answer correctly. A busy port must be reported at once, and recovered
+// children are launched with the face's URL, but until recovery has loaded the
+// child store a control call would be told that existing children do not exist.
+// A client that connects in between waits in the kernel's accept queue.
 //
 // A busy address is a hard error, not a reason to pick another port. The
 // address is a contract: clients are configured to find it, and silently
@@ -281,7 +292,7 @@ func unroutedHandler(logger *slog.Logger, seen *sync.Map) http.HandlerFunc {
 	}
 }
 
-func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
+func bindProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	logger := opts.Logger
 	pool := opts.Pool
 	defaultModel := resolveDefaultModel(opts.Config)
@@ -456,7 +467,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	// per-child MCP secrets), and the policy table is what stops them at
 	// operator verbs; the registry is what lets a revocation cut an admitted
 	// stream.
-	h.ControlPath, h.Control = connectControlRoute(connectServer, opts.StreamRevoke, opts.ConnectTrace)
+	h.ControlPath, h.Control = connectControlRoute(connectServer, opts.StreamRevoke, opts.ConnectTrace, opts.Startup)
 	// Login mounts OUTSIDE the token middleware — Handler.Mount registers it
 	// without wrap, and here WITHOUT any interceptor either: Login is how a
 	// caller without a valid credential gets one, and wrap would 401 exactly
@@ -469,7 +480,7 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	h.Mount(mux, func(next http.Handler) http.Handler {
 		return captureStartupGate(opts.CaptureReady, tokenAuth.Middleware(traceMiddleware(next)))
 	})
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) })
+	mux.HandleFunc("/healthz", opts.Startup.serveHealthz)
 
 	// /api/hello is Claude Code's connectivity preflight probe (HEAD). Like
 	// /healthz and /metrics it sits outside the token middleware: the real
@@ -512,25 +523,20 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s (is a `rafiki serve` or another rafikid already there?): %w", addr, err)
 	}
-	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logger.Error("proxy face stopped", "error", err)
-		}
-	}()
-
 	// Children get a loopback URL with the real port, NOT ln.Addr(): binding
 	// every interface reports "[::]:8035", which is a valid bind address and a
 	// useless destination. Children are local by construction, so loopback is
 	// both correct and the shortest path.
 	_, port, err := net.SplitHostPort(ln.Addr().String())
 	if err != nil {
+		_ = ln.Close()
 		return nil, fmt.Errorf("resolve proxy port from %s: %w", ln.Addr(), err)
 	}
 	f := &proxyFace{
 		URL:          "http://127.0.0.1:" + port,
 		Token:        token,
-		srv:          srv,
+		srv:          &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second},
+		ln:           ln,
 		Handler:      mux,
 		Control:      connectServer,
 		MCP:          mcpFace,
@@ -543,6 +549,19 @@ func startProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 	logger.Info("proxy face listening",
 		"addr", ln.Addr().String(), "children_use", f.URL, "captured", pool != nil)
 	return f, nil
+}
+
+// serve starts answering on the address bindProxyFace took. Nil-safe, because
+// a face that failed to bind leaves the daemon running without one.
+func (f *proxyFace) serve() {
+	if f == nil {
+		return
+	}
+	go func() {
+		if err := f.srv.Serve(f.ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("proxy face stopped", "error", err)
+		}
+	}()
 }
 
 // Close stops the face. Children are shut down before this runs, so there is

@@ -412,7 +412,7 @@ func TestGrantDaemonCommandIsolatesEnvironment(t *testing.T) {
 		"HTTP_PROXY": "http://127.0.0.1:0", "HTTPS_PROXY": "http://127.0.0.1:0", "NO_PROXY": "localhost,127.0.0.1,::1",
 		"RAFIKI_DB": dsn, "RAFIKI_DAEMON_ID": "grant-fixture-id", "RAFIKI_EXECUTORS_ENABLED": "1",
 		"RAFIKI_CONTROL_LISTEN": "127.0.0.1:12345", "RAFIKI_CONTROL_TLS_CERT": certPath, "RAFIKI_CONTROL_TLS_KEY": keyPath,
-		"RAFIKI_PROXY_LISTEN": "127.0.0.1:0", "RAFIKI_PPROF_LISTEN": "off",
+		"RAFIKI_PROXY_LISTEN": "127.0.0.1:0", "RAFIKI_PPROF_LISTEN": "off", "RAFIKI_EXECUTOR_STARTUP_WAIT": "0",
 	}
 	got := testProcessEnvValues(cmd.Environ())
 	// Do not print values from a regressed environment: they may be secrets.

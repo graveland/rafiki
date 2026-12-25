@@ -38,6 +38,7 @@ var registrySamples = []registrySample{
 	{"control.tls_cert", "RAFIKI_CONTROL_TLS_CERT", "/root/site.crt", "/root/site.crt"},
 	{"control.tls_key", "RAFIKI_CONTROL_TLS_KEY", "/root/site.key", "/root/site.key"},
 	{"executors.enabled", "RAFIKI_EXECUTORS_ENABLED", false, "0"},
+	{"executors.startup_wait", "RAFIKI_EXECUTOR_STARTUP_WAIT", 15 * time.Second, "15s"},
 	{"executors.binaries_dir", "RAFIKI_EXECUTOR_BINARIES", "/srv/releases", "/srv/releases"},
 	{"debug.pprof_listen", "RAFIKI_PPROF_LISTEN", "off", "off"},
 	{"agents.heartbeat_interval", "RAFIKI_HEARTBEAT_INTERVAL", time.Duration(0), "0s"},

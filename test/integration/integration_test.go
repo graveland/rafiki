@@ -156,6 +156,9 @@ func daemonFixtureEnv(t *testing.T, homeDir string) []string {
 		"XDG_CONFIG_HOME="+homeDir,
 		"RAFIKI_PROVIDERS=",
 		"RAFIKI_CONFIG=",
+		// The test database is shared, so other tests' executors look like ones
+		// this daemon should wait for.
+		"RAFIKI_EXECUTOR_STARTUP_WAIT=0",
 		"HTTP_PROXY=http://127.0.0.1:0",
 		"HTTPS_PROXY=http://127.0.0.1:0",
 		"NO_PROXY=localhost,127.0.0.1,::1",

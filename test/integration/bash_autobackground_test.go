@@ -156,6 +156,9 @@ func startAutoBgDaemon(t *testing.T, p autoBgParams) *daemon {
 		// under the tests' waits instead of the 5s production default.
 		"RAFIKI_EVENTBUF_DEBOUNCE_MS=250",
 		"RAFIKI_EVENTBUF_MAX_WAIT_MS=1500",
+		// The test database is shared, so other tests' executors look like ones
+		// this daemon should wait for.
+		"RAFIKI_EXECUTOR_STARTUP_WAIT=0",
 	)
 	cmd.Env = append(cmd.Env, noRealProviderEnv()...)
 	c.NoError(cmd.Start(), "start daemon")

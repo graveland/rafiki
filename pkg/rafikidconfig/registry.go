@@ -56,6 +56,7 @@ var Registry = []Setting{
 	{"control.tls_cert", "RAFIKI_CONTROL_TLS_CERT", KindString, "none (required with control.listen)", "Path to the control listener's TLS certificate.", renderString},
 	{"control.tls_key", "RAFIKI_CONTROL_TLS_KEY", KindString, "none (required with control.listen)", "Path to the control listener's TLS private key file.", renderString},
 	{"executors.enabled", "RAFIKI_EXECUTORS_ENABLED", KindBool, "on unless control.listen is set", "Enable the executor plane when a database is configured.", renderBool},
+	{"executors.startup_wait", "RAFIKI_EXECUTOR_STARTUP_WAIT", KindDuration, "40s (0 disables)", "Longest time a starting daemon holds control calls for its executors to reconnect.", renderDuration},
 	{"executors.binaries_dir", "RAFIKI_EXECUTOR_BINARIES", KindString, "release download cache", "Directory supplying executor binaries.", renderString},
 	{"debug.pprof_listen", "RAFIKI_PPROF_LISTEN", KindString, "127.0.0.1:6060 (`off` disables)", "Loopback pprof bind address, or off.", renderString},
 	{"agents.heartbeat_interval", "RAFIKI_HEARTBEAT_INTERVAL", KindDuration, "4m (0 disables)", "Time before an agent heartbeat; zero disables it.", renderDuration},

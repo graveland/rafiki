@@ -484,6 +484,7 @@ ignored). `.env.example` documents each one in full.
 | `RAFIKI_LOG_LEVEL` | daemon log verbosity: `debug`, `info` (default), `warn`, `error`. The daemon's `--log-level` flag overrides it. `debug` exposes per-request housekeeping lines |
 | `RAFIKI_EXECUTOR_SELECTOR` | client-side default label selector for `rafiki create --executor-selector` |
 | `RAFIKI_EXECUTORS_ENABLED` | daemon-side: `0`/`false` refuses executors outright. Defaults ON when `RAFIKI_CONTROL_LISTEN` is unset (UDS-only trust boundary), OFF once it's set |
+| `RAFIKI_EXECUTOR_STARTUP_WAIT` | daemon-side: after a restart, the longest time control calls are held for the executors that were connected before it (default `40s`, `0` disables). See [Startup and readiness](deployment.md#startup-and-readiness) |
 
 **OpenTelemetry export** is configured in `rafikid.toml` (or the standard
 `OTEL_EXPORTER_OTLP_*` env vars, which win over the file):

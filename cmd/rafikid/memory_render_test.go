@@ -116,7 +116,7 @@ func TestRenderMemoryRejectsAnonymousUDSWithoutOwner(t *testing.T) {
 	s.SetRecallManager(connectRecall{c: c})
 
 	sock := filepath.Join(shortTempDir(t), "s")
-	ln, err := serveConnectUDS(t.Context(), s, nil, newStreamRegistry(), nil, sock)
+	ln, err := serveConnectUDS(t.Context(), s, nil, newStreamRegistry(), nil, sock, nil)
 	ck.NoError(err)
 	defer ln.Close()
 

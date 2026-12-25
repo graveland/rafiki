@@ -786,7 +786,7 @@ func TestMcpOAuthIsReachableOnBothControlMounts(t *testing.T) {
 
 	// Mount B — the local socket.
 	sock := filepath.Join(shortTempDir(t), "m")
-	ln, err := serveConnectUDS(ctx, srv, auth, reg, nil, sock)
+	ln, err := serveConnectUDS(ctx, srv, auth, reg, nil, sock, nil)
 	c.Require().NoError(err, "serveConnectUDS")
 	defer ln.Close()
 	udsClient := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")

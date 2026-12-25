@@ -313,7 +313,7 @@ func TestCompactionClaudeCloseCLIWithDisconnectedExecutor(t *testing.T) {
 	// The guarded CLI test peer executes the normal Cobra command on the
 	// real UDS mount; neither process runs a rafikid executable.
 	sock := filepath.Join(testSocketDir(t), "close.sock")
-	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock)
+	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock, nil)
 	a.NoError(err)
 	t.Cleanup(func() { _ = ln.Close() })
 	//nolint:staticcheck // SA1019: the test runs where it was built and needs that toolchain, not the one on PATH.

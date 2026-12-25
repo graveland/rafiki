@@ -4,6 +4,10 @@ metadata:
   name: {{ include "rafiki.fullname" . }}-control
   labels: {{- include "rafiki.labels" . | nindent 4 }}
 spec:
+  # Executors reconnect through this Service, and a restarted pod is not Ready
+  # until they have. Routing only to Ready pods would keep them out until the
+  # daemon's startup wait runs out.
+  publishNotReadyAddresses: true
   selector: {{- include "rafiki.selectorLabels" . | nindent 4 }}
   ports:
     - name: control

@@ -684,7 +684,7 @@ func TestServeConnectUDSRefusesChildCredentialsOnOperatorVerbs(t *testing.T) {
 	srv := connectapi.NewServer(nil)
 	srv.SetChildScopeSource(ctrl.childScopeFor)
 	sock := filepath.Join(shortTempDir(t), "s")
-	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock)
+	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock, nil)
 	c.Require().NoError(err, "serveConnectUDS")
 	defer ln.Close()
 
@@ -935,7 +935,7 @@ func TestServeConnectUDSRefusesSecretVerbsWithoutANamedUser(t *testing.T) {
 
 	srv := connectapi.NewServer(nil)
 	sock := filepath.Join(shortTempDir(t), "s")
-	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock)
+	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock, nil)
 	c.Require().NoError(err, "serveConnectUDS")
 	defer ln.Close()
 
@@ -1079,7 +1079,7 @@ func TestServeConnectUDSRefusesMcpDefinitionVerbsWithoutANamedUser(t *testing.T)
 
 	srv := connectapi.NewServer(nil)
 	sock := filepath.Join(shortTempDir(t), "s")
-	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock)
+	ln, err := serveConnectUDS(ctx, srv, auth, newStreamRegistry(), nil, sock, nil)
 	c.Require().NoError(err, "serveConnectUDS")
 	defer ln.Close()
 

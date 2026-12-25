@@ -82,7 +82,7 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	srv.SetEventLog(c.evlog)
 	srv.SetLineage(c)
 	sock := filepath.Join(shortTempDir(t), "warn.sock")
-	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock)
+	ln, err := serveConnectUDS(t.Context(), srv, nil, newStreamRegistry(), nil, sock, nil)
 	ck.NoError(err)
 	defer ln.Close()
 	client := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")

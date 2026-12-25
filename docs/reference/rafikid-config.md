@@ -163,6 +163,7 @@ size when the RAM probe fails.
 | Key | Environment | Default | Description |
 | --- | --- | --- | --- |
 | `executors.enabled` | `RAFIKI_EXECUTORS_ENABLED` | on unless control.listen is set | Enable the executor plane when a database is configured. |
+| `executors.startup_wait` | `RAFIKI_EXECUTOR_STARTUP_WAIT` | 40s (0 disables) | Longest time a starting daemon holds control calls for its executors to reconnect. |
 | `executors.binaries_dir` | `RAFIKI_EXECUTOR_BINARIES` | release download cache | Directory supplying executor binaries. |
 
 ## `[debug]`

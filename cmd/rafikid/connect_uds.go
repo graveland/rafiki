@@ -43,11 +43,14 @@ import (
 // trust-by-filesystem-permissions model for every other verb that never looks
 // at identity at all.
 //
+// gate holds Control calls until the daemon is ready, exactly as on the proxy
+// face; nil is open. The socket itself accepts at once.
+//
 // h2c rather than TLS: there is no TLS on a unix socket, and Connect's
 // server-streaming (StreamEvents) wants HTTP/2. HTTP/1.1 rides the same
 // listener for plain clients (see the Protocols setup below). The Go client
 // half is in cmd/rafiki/connectclient.go and must match.
-func serveConnectUDS(ctx context.Context, srv *connectapi.Server, auth *server.UserTokenAuth, reg *streamRegistry, tel connect.Interceptor, path string) (net.Listener, error) {
+func serveConnectUDS(ctx context.Context, srv *connectapi.Server, auth *server.UserTokenAuth, reg *streamRegistry, tel connect.Interceptor, path string, gate *startupGate) (net.Listener, error) {
 	// Refuse rather than clobber. Two daemons serving one path means the
 	// second bind silently wins and the first's clients connect into a void.
 	if c, err := net.DialTimeout("unix", path, 500*time.Millisecond); err == nil {
@@ -75,7 +78,7 @@ func serveConnectUDS(ctx context.Context, srv *connectapi.Server, auth *server.U
 	// proxy face serves, so a child credential presented to the local socket is
 	// refused on operator verbs exactly as it is remotely, and the refusal is
 	// traced the same way on both mounts.
-	routePath, handler := connectControlRoute(srv, reg, tel, connectapi.NewAuthInterceptor(""), optionalIdentityInterceptor(auth))
+	routePath, handler := connectControlRoute(srv, reg, tel, connectapi.NewAuthInterceptor(""), optionalIdentityInterceptor(auth), gate)
 	// RequireEpoch is the OUTERMOST layer of this mount too, before identity
 	// resolution and before the policy gate: the socket changes who can reach
 	// the daemon, never what wire it accepts. The proxy face applies the same

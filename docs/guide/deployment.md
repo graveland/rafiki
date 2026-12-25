@@ -991,9 +991,39 @@ nothing but `Notify`, and no database credential. Setup, the route config, the
 response codes and the deploy-order rule for notify tokens are in
 [Webhook gateway](webhooks.md).
 
+## Startup and readiness
+
+A starting daemon does not answer clients until its answers are correct:
+
+1. **Loading agents.** The proxy port is bound at once, so a port conflict is
+   reported immediately, but nothing on it is answered. The unix socket and the
+   TLS control port are not open yet.
+2. **Waiting for executors.** Every port is open. Control calls and event
+   streams are held, on all of them, until the executors that were connected
+   before the restart are back, or for `RAFIKI_EXECUTOR_STARTUP_WAIT` (default
+   40 s, `0` disables). `/healthz` answers 503. Executor links, `/v1/messages`,
+   `/mcp`, sign-in and `/metrics` are served normally. If the limit passes, the
+   daemon logs the missing executors and carries on; they can still join later.
+
+The daemon waits for enabled executors whose last-seen time is within 90 seconds
+of the most recent one and no more than 10 minutes old. It does not wait for
+executors installed over an ssh tunnel, which start on their next use. Another
+daemon on the same database also updates those times, so it can cause a wait up
+to the limit.
+
+Use `/healthz` as a readiness probe. As a liveness probe it needs a failure
+window longer than the limit, or the daemon is killed while it waits.
+
+Remote executors reach the daemon through the same port as clients, so whatever
+routes that port must not wait for `/healthz`. If it does, no executor can
+reconnect and every restart takes the full limit. The chart's control Service
+sets `publishNotReadyAddresses: true` for this reason; set it on your own
+Service too.
+
 ## Observability
 
-- `GET /healthz` answers `ok` on the daemon and on the gateway (the gateway's
+- `GET /healthz` answers `ok` on the daemon once it is ready (see
+  [Startup and readiness](#startup-and-readiness)) and on the gateway (the gateway's
   probe does not touch the daemon, so liveness and delivery are separate
   signals).
 - `GET /metrics` serves Prometheus metrics.

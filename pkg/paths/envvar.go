@@ -224,6 +224,11 @@ const (
 	// plane must not silently also open executor enrollment to it.
 	ExecutorsEnabled = "RAFIKI_EXECUTORS_ENABLED"
 
+	// ExecutorStartupWait limits how long a starting daemon holds control calls
+	// while the executors connected before the restart reconnect. A Go
+	// duration; 0 disables the wait.
+	ExecutorStartupWait = "RAFIKI_EXECUTOR_STARTUP_WAIT"
+
 	// ExecutorBinariesDir is where the daemon finds the `rafiki` binary it
 	// installs on another machine over ssh, laid out as
 	// <dir>/<goos>-<goarch>/rafiki. It is checked BEFORE the release host, and
