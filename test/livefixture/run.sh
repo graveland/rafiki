@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
 #
-# The one command behind `make check-sdk-rust-live`: reproduce the Rust SDK's
-# live-daemon tests from a clean checkout, with no tooling beyond cargo, Go and
+# The one command behind `make check-sdk-rust-live` and
+# `make check-sdk-swift-live`: reproduce an SDK's live-daemon tests from a clean
+# checkout, with no tooling beyond that SDK's toolchain (cargo or swift), Go and
 # a migrated database.
 #
 # What it starts, all of it scratch and all of it torn down on every exit path:
@@ -21,20 +22,31 @@
 # child history the follower tests need". Without it they fail on their missing
 # precondition, which this script refuses to call an outcome.
 #
-# Then it runs `cargo test --locked --all-features --test daemon -- --ignored`
-# and PROVES the outcome: every ignored test must pass. The passed set is
-# compared EXACTLY, the harness summary must agree with the per-test lines, no
-# test may fail, and cargo's exit status must be 0. An extra or missing test, a
-# harness that ran nothing, a build error and a regression all fail the run —
-# there is no allowlist and nothing is expected to fail.
+# Then it runs the SDK's own live suite: `cargo test --locked --all-features
+# --test daemon -- --ignored` for Rust, or `swift test --package-path sdk/swift
+# --force-resolved-versions --filter LiveTests` for Swift. Either mode PROVES
+# its outcome. The Rust mode requires every ignored test to pass: the passed set
+# is compared EXACTLY, the harness summary must agree with the per-test lines,
+# no test may fail, and cargo's exit status must be 0. The Swift mode requires
+# swift test to exit 0, a `Test <name>() passed` line for each of its four live
+# tests, and a summary saying four tests ran, so a run that skipped everything
+# fails. An extra or missing test, a harness that ran nothing, a build error and
+# a regression all fail the run; there is no allowlist and nothing is expected
+# to fail.
+#
+#   --swift
+#       Select the Swift SDK's live suite instead of the Rust SDK's. The Swift
+#       SDK cannot dial a unix socket, so it uses the daemon's HTTP listener.
 #
 #   --check-outcome <log> [exit-status]
-#       Run only that classification against a cargo log (no database, no
-#       daemon, no cargo), so the rule itself is testable. Exit 0 = the log
-#       shows every ignored test passing.
+#       Run only that mode's classification against a test log (no database, no
+#       daemon, no toolchain), so the rule itself is testable. Exit 0 = the log
+#       shows the expected tests passing.
 #
 # Requirements, each failing loudly rather than skipping:
-#   - cargo on PATH (the Rust crate and its lockfile are the thing under test)
+#   - cargo on PATH in the Rust mode (the Rust crate and its lockfile are the
+#     thing under test), or swift on PATH in the Swift mode (the Swift package
+#     is the thing under test)
 #   - Go (cmd/) to build the daemon, the CLI and the fixture
 #   - a migrated database: RAFIKI_TEST_DSN, or RAFIKI_SDK_LIVE_DSN to override.
 #     The repository's disposable one is the `pg-test` container; this script
@@ -183,11 +195,126 @@ classify_outcome() {
 	return 1
 }
 
-# --check-outcome runs the classification and nothing else: no database, no
-# daemon, no cargo. That is what makes the rule itself testable.
-if [ "${1:-}" = "--check-outcome" ]; then
-	[ -n "${2:-}" ] || die "usage: $0 --check-outcome <cargo-test-log> [cargo-exit-status]"
-	classify_outcome "$2" "${3:-}" || exit 1
+# The Swift SDK's live suite (sdk/swift/Tests/RafikiSDKTests/LiveTests.swift):
+# four tests, all disabled when RAFIKI_SDK_TEST_URL is unset, which is how
+# `make check-sdk-swift` skips them without a daemon.
+swift_expected_pass="aLiveDaemonListsTheHistoryChild
+aLiveDaemonRefusesABadToken
+aLiveHistoryPagesBackwards
+aLiveStreamOpensAndGoesIdle"
+
+# classify_swift_outcome <log> [swift-exit-status]
+#
+# Prints one line per check and a final VERDICT, and returns 0 only when swift
+# test exited 0, each of the four live tests has a `Test <name>() passed` line,
+# and the summary says four tests ran. A run in which the tests were skipped
+# prints `skipped` lines and still reports "4 tests in 1 suite passed", so the
+# per-test `passed` lines are what separate a real run from a skip.
+classify_swift_outcome() {
+	local log=$1 rc=${2:-}
+	local bad=0
+
+	if [ ! -r "$log" ]; then
+		printf '  readable log .................. FAIL (%s)\n' "$log"
+		printf 'VERDICT: UNEXPECTED\n'
+		return 1
+	fi
+
+	local summary
+	summary=$(grep -E 'Test run with [0-9]+ tests? ' "$log" | tail -n 1)
+	if [ -z "$summary" ]; then
+		printf '  harness summary ............... FAIL (no "Test run with N tests" line: nothing ran, or the binary died before finishing)\n'
+		printf 'VERDICT: UNEXPECTED\n'
+		return 1
+	fi
+	if printf '%s\n' "$summary" | grep -qE 'Test run with 4 tests .*passed'; then
+		printf '  harness summary ............... ok (4 tests ran)\n'
+	else
+		printf '  harness summary ............... FAIL (%s)\n' "$summary"
+		bad=1
+	fi
+
+	local name missing=""
+	for name in $swift_expected_pass; do
+		grep -Fq "Test $name() passed" "$log" || missing="$missing $name"
+	done
+	if [ -z "$missing" ]; then
+		printf '  passed set .................... ok (4 tests)\n'
+	else
+		printf '  passed set .................... FAIL (did not pass:%s)\n' "$missing"
+		bad=1
+	fi
+
+	local failed
+	failed=$(grep -oE 'Test [A-Za-z0-9_]+\(\) failed' "$log" | sort -u | tr '\n' ' ')
+	if [ -z "$failed" ]; then
+		printf '  no failures ................... ok (0 failed)\n'
+	else
+		printf '  no failures ................... FAIL (%s)\n' "${failed% }"
+		bad=1
+	fi
+
+	if [ -z "$rc" ]; then
+		printf '  exit status ................... skipped (judged from the summary)\n'
+	elif [ "$rc" -eq 0 ]; then
+		printf '  exit status ................... ok (0)\n'
+	else
+		printf '  exit status ................... FAIL (swift test exited %s)\n' "$rc"
+		bad=1
+	fi
+
+	if [ "$bad" -eq 0 ]; then
+		printf 'VERDICT: EXPECTED\n'
+		return 0
+	fi
+	printf 'VERDICT: UNEXPECTED\n'
+	return 1
+}
+
+# ─── arguments ──────────────────────────────────────────────────────────────
+
+# --swift selects the Swift SDK's live suite; no argument keeps the Rust SDK's
+# ignored tests. --check-outcome runs only the classification for the selected
+# mode: no database, no daemon, no toolchain. That is what makes the rule
+# itself testable.
+mode=rust
+check_log=""
+check_rc=""
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--swift)
+		mode=swift
+		shift
+		;;
+	--check-outcome)
+		[ -z "$check_log" ] || die "--check-outcome given more than once"
+		if [ -z "${2:-}" ]; then
+			if [ "$mode" = swift ]; then
+				die "usage: $0 --swift --check-outcome <swift-test-log> [swift-exit-status]"
+			fi
+			die "usage: $0 --check-outcome <cargo-test-log> [cargo-exit-status]"
+		fi
+		check_log=$2
+		shift 2
+		;;
+	*)
+		if [ -n "$check_log" ] && [ -z "$check_rc" ]; then
+			check_rc=$1
+			shift
+		else
+			die "unknown argument: $1
+usage: $0 [--swift] | $0 [--swift] --check-outcome <log> [exit-status]"
+		fi
+		;;
+	esac
+done
+
+if [ -n "$check_log" ]; then
+	if [ "$mode" = swift ]; then
+		classify_swift_outcome "$check_log" "$check_rc" || exit 1
+	else
+		classify_outcome "$check_log" "$check_rc" || exit 1
+	fi
 	exit 0
 fi
 
@@ -200,9 +327,15 @@ fi
 [ -n "$go_bin" ] || die "go is not on PATH and /usr/local/go/bin/go does not exist.
 This script builds rafikid, rafiki and the fixture from this tree."
 
-command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH.
+if [ "$mode" = swift ]; then
+	command -v swift >/dev/null 2>&1 || die "swift is not on PATH.
+The live tests ARE the Swift SDK's own test binary: install Xcode or the Swift
+toolchain and re-run."
+else
+	command -v cargo >/dev/null 2>&1 || die "cargo is not on PATH.
 The live tests ARE the Rust SDK's own test binary: install the Rust toolchain
 (https://rustup.rs) and re-run."
+fi
 
 command -v base64 >/dev/null 2>&1 || die "base64 is not on PATH (it mints the run's RAFIKI_SECRETS_KEY)."
 
@@ -339,6 +472,10 @@ cleanup() {
 		if [ -f "$tmp/cargo.log" ]; then
 			say "--- cargo test output (tail) ---" >&2
 			tail -n 40 "$tmp/cargo.log" >&2 || true
+		fi
+		if [ -f "$tmp/swift.log" ]; then
+			say "--- swift test output (tail) ---" >&2
+			tail -n 40 "$tmp/swift.log" >&2 || true
 		fi
 		if [ -f "$tmp/daemon.log" ]; then
 			say "--- rafikid log (tail) ---" >&2
@@ -635,6 +772,49 @@ wait_until "the history child never settled as 'exited' after the kill" child_ex
 say "history child ready: $child"
 
 # ─── the run ───────────────────────────────────────────────────────────────
+
+if [ "$mode" = swift ]; then
+	say "running the Swift SDK's live-daemon tests"
+	# The Swift SDK cannot dial a unix socket, so its tests use the daemon's
+	# HTTP listener. RAFIKI_PROXY_LISTEN=127.0.0.1:0 let the kernel pick the
+	# port, and the daemon logs it on its "proxy face listening" line.
+	proxy_addr=$(grep -F 'proxy face listening' "$tmp/daemon.log" |
+		sed -n 's/.*addr=\([^ ]*\).*/\1/p' | tail -n 1)
+	[ -n "$proxy_addr" ] || die "rafikid logged no 'proxy face listening' addr, so the Swift SDK has no HTTP endpoint to dial:
+$(tail -n 40 "$tmp/daemon.log")"
+
+	# swift test's exit code is a signal to classify, not to abort: pipefail
+	# plus -e would kill the run before the classification below.
+	set +e
+	(
+		cd "$root"
+		# This script moved HOME for the daemon; SwiftPM's caches did not
+		# move with it, so swift runs under the home the developer started in.
+		HOME="$original_home" \
+			RAFIKI_SDK_TEST_URL="http://$proxy_addr" \
+			RAFIKI_SDK_TEST_TOKEN="$token" \
+			RAFIKI_SDK_TEST_CHILD_NAME="$child" \
+			swift test --package-path sdk/swift --force-resolved-versions --filter LiveTests
+	) 2>&1 | tee "$tmp/swift.log"
+	swift_rc=${PIPESTATUS[0]}
+	set -e
+
+	say ""
+	say "== outcome =="
+	if ! classify_swift_outcome "$tmp/swift.log" "$swift_rc"; then
+		die "the live run did not produce the expected outcome (see the checks above).
+Every line marked FAIL is a regression or a broken harness, and the log is
+printed by the cleanup trap below."
+	fi
+
+	say ""
+	say "== passed (all of them) =="
+	for t in $swift_expected_pass; do say "PASS  $t"; done
+	say ""
+	say "reproduced: the Swift SDK's live tests against a real daemon's HTTP"
+	say "listener, over the child this driver spawned. No vendor account was involved."
+	exit 0
+fi
 
 say "running the Rust SDK's live-daemon tests"
 # The four history tests are EXPECTED to fail, so cargo's exit code is a signal

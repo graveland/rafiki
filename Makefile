@@ -340,6 +340,11 @@ check-sdk-swift: ## Check the Swift SDK: generated code is current, formatting, 
 	swift test --package-path $(SWIFT_SDK) --force-resolved-versions
 	cd $(SWIFT_SDK) && xcodebuild -quiet -scheme RafikiSDK -destination 'generic/platform=iOS' -derivedDataPath .build/xcode build
 
+# Opt-in, like check-sdk-rust-live: it starts a real daemon and needs a database.
+.PHONY: check-sdk-swift-live
+check-sdk-swift-live: ## Run the Swift SDK's live tests against a scratch daemon (macOS, needs Go and RAFIKI_TEST_DSN).
+	bash test/livefixture/run.sh --swift
+
 CHART_DIR := chart
 CHART_CI_VALUES := $(sort $(wildcard $(CHART_DIR)/ci/*-values.yaml))
 
