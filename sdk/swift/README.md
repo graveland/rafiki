@@ -207,6 +207,9 @@ func openTranscript(_ client: RafikiClient, childID: String) {
   resets the count; a first open with either code fails at once.
   `.unauthenticated` stays terminal. A nonpositive `idle`, `initialBackoff` or
   `maxBackoff` moves `phase` to `.failed` with `.other(.invalidArgument)`.
+- A child gets its conversation with its first message. Until then `GetHistory`
+  answers `not_found` for a child that `GetChild` knows: the transcript is
+  empty and `.live`, and follows every event the daemon has retained.
 - `phase == .live` means the last open was not refused. A network path that
   silently drops packets looks the same as a quiet stream, so watch the
   network path and call `start()` when it changes.

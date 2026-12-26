@@ -797,6 +797,33 @@ private func texts(_ session: TranscriptSession) -> [String] {
         #expect(requests(server, "GetChild").count == 7)
     }
 
+    @Test func aChildWithNoConversationIsFollowedFromItsFirstEvent() async throws {
+        let historyCalls = Counter()
+        let server = try await StubServer { request in
+            switch request.method {
+            case "GetChild": return try childAnswer(latest: 3)
+            case "GetHistory":
+                // The first message creates the conversation.
+                if historyCalls.next() == 1 {
+                    return try StubServer.Answer.error(404, code: "not_found")
+                }
+                return try historyAnswer([userEvent("first", ts: 5), assistantEvent("hello", ts: 6)])
+            default:
+                return try StubServer.Answer.stream(
+                    [userEvent("first", ts: 5, ordinal: 4)], .silent)
+            }
+        }
+        let session = TranscriptSession(
+            client: try client(server), childID: "c_1", policy: policy())
+        defer { session.stop() }
+        session.start()
+        #expect(await waitUntil { session.phase == .live && texts(session) == ["first"] })
+        #expect(!session.transcript.hasOlder)
+        #expect(try streamRequest(server, 0).cursor.ordinals["c_1"] == -1)
+        session.start()
+        #expect(await waitUntil { texts(session) == ["first", "hello"] })
+    }
+
     @Test func aFirstOpenNotFoundFailsAtOnce() async throws {
         let server = try await StubServer { _ in
             try StubServer.Answer.error(404, code: "not_found")

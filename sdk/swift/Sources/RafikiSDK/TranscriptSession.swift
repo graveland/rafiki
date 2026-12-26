@@ -322,7 +322,10 @@ private enum SessionRunner {
     }
 
     /// Reads the child, then its newest history page, paging backwards until
-    /// the transcript accepts a page. Returns the child's latest event ordinal.
+    /// the transcript accepts a page. Returns the ordinal to follow from: the
+    /// child's latest one, or -1 when the child has no conversation. It gets one
+    /// with its first message, so its transcript is empty until then, and every
+    /// event the daemon has retained is still to be drawn.
     private static func refresh(
         link: SessionLink, client: RafikiClient, childID: String
     ) async throws -> Int32 {
@@ -333,8 +336,15 @@ private enum SessionRunner {
             guard let session = link.session else { throw CancellationError() }
             latest = session.applyChild(childResponse)
         }
-        var page = try await SessionCalls.history(
-            client: client, childID: childID, limit: pageLimit, before: nil)
+        var page: [Rafiki_V1_Event]
+        do {
+            page = try await SessionCalls.history(
+                client: client, childID: childID, limit: pageLimit, before: nil)
+        } catch let error as RafikiError where error.kind == .other(.notFound) {
+            try Task.checkCancellation()
+            link.session?.replaceAll(with: [], reachesStart: true)
+            return -1
+        }
         try Task.checkCancellation()
         var reachesStart = pageReachesStart(page)
         var applied = false
