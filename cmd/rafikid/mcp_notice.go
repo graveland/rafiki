@@ -30,7 +30,7 @@ func (p *mcpBashPosts) noticeDecorator(childID string, source toolmeta.NoticeSou
 		if post.childID != childID || post.notices == nil {
 			return
 		}
-		block := result.Content[0].(*mcp.TextContent) // bridge constructs exactly one text block
+		block := result.Content[0].(*mcp.TextContent) // the bridge puts its one text block first
 		text, finish := toolmeta.PrepareNotice(post.ctx, block.Text, source, scrub)
 		if finish == nil {
 			return

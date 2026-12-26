@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -154,12 +155,28 @@ func handlerFor(t tools.Tool, resolve func(context.Context) (string, error), reg
 		if err != nil {
 			return errorResult(err), nil
 		}
-		result := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: res.Text}}}
+		result := &mcp.CallToolResult{Content: contentOf(res)}
 		if decorate != nil && !res.EndTurn {
 			decorate(ctx, req, result)
 		}
 		return result, nil
 	}
+}
+
+// contentOf renders a tool result as exactly one text block, then its images. The text block is
+// first even when it is empty, because a notice decorator writes into it.
+func contentOf(res tools.ToolResult) []mcp.Content {
+	var texts []string
+	images := []mcp.Content{}
+	for _, block := range res.ContentBlocks() {
+		switch b := block.(type) {
+		case tools.TextBlock:
+			texts = append(texts, b.Text)
+		case tools.ImageBlock:
+			images = append(images, &mcp.ImageContent{MIMEType: b.MediaType, Data: b.Data})
+		}
+	}
+	return append([]mcp.Content{&mcp.TextContent{Text: strings.Join(texts, "")}}, images...)
 }
 
 func errorResult(err error) *mcp.CallToolResult {

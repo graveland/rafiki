@@ -198,6 +198,30 @@ func TestBridgeToolFailureIsAnIsErrorResult(t *testing.T) {
 	c.StrContains(resultText(t, res), "boom", "result text")
 }
 
+func TestBridgeSendsImagesAfterOneTextBlock(t *testing.T) {
+	c := assert.NewCollecting(t)
+	png := []byte("\x89PNG raw bytes")
+	look := &fakeTool{name: "look", desc: "returns an image", schema: objSchema, exec: func(context.Context, tools.ToolInput) (tools.ToolResult, error) {
+		return tools.ToolResult{Blocks: []tools.ContentBlock{
+			tools.TextBlock{Text: "[host] "},
+			tools.ImageBlock{MediaType: "image/png", Data: png},
+			tools.TextBlock{Text: "Read image a.png"},
+		}}, nil
+	}}
+	cs := bridgeSession(t, Options{Tools: []tools.Tool{look}, Version: "test"})
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "look"})
+	c.Require().NoError(err, "call")
+	c.Require().Eq(2, len(res.Content), "content blocks")
+	text, ok := res.Content[0].(*mcp.TextContent)
+	c.Require().True(ok, "first block is %T, want text", res.Content[0])
+	c.Eq("[host] Read image a.png", text.Text, "text")
+	image, ok := res.Content[1].(*mcp.ImageContent)
+	c.Require().True(ok, "second block is %T, want an image", res.Content[1])
+	c.Eq("image/png", image.MIMEType, "media type")
+	c.EqDeep(png, image.Data, "image bytes")
+}
+
 func TestBridgeInjectsConversationID(t *testing.T) {
 	c := assert.NewCollecting(t)
 	probe := &fakeTool{name: "probe", desc: "reads the id", schema: objSchema, exec: func(ctx context.Context, _ tools.ToolInput) (tools.ToolResult, error) {
