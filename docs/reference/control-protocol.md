@@ -700,7 +700,9 @@ it.** Claude Code appends a message the user sent while a turn was running to
 the next content it returns — as the last text of a tool result's content, or as
 a top-level text block of its own — wrapped in `<system-reminder>` around a
 fixed opening ("The user sent a new message while you were working:") and a
-fixed trailer. That is a message a human typed, so
+fixed trailer. Some versions send the top-level block with no `<system-reminder>`
+around it; that form is recognised only when the whole block runs from the
+opening to the trailer. That is a message a human typed, so
 `claudecode.Harness.SplitRelays` (`pkg/harness/claudecode/relay.go`) strips the
 wrapper: a top-level block becomes the user's own text, and a relay found inside
 a tool result is taken out of that result and `eventconv.UserMessageFrom` adds
@@ -712,7 +714,8 @@ verbatim, in the block Claude Code put it in — and it is the one exception to
 is its only caller. A near miss (prose ahead of the relay in a top-level text, a
 relay that is not the last content entry of its tool result, a nested reminder) is left untouched rather
 than guessed at. Pinned by `TestSplitRelaysRecordedToolResult`,
-`TestSplitRelaysTopLevelBlock` and `TestSplitRelaysNearMissesUntouched`
+`TestSplitRelaysTopLevelBlock`, `TestSplitRelaysBareBlocks`,
+`TestSplitRelaysNearMissesUntouched` and `TestSplitRelaysBareNearMissesUntouched`
 (`pkg/harness/claudecode`) and
 `TestUserMessageFromSplitsARelayedMidTurnMessage` (`pkg/eventconv`), and the
 seam itself — the recorded relay split into the unit the linker names — by

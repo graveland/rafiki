@@ -9,12 +9,15 @@ import (
 	"go.graveland.dev/rafiki/pkg/msg"
 )
 
-// Claude Code relays a message the user sends mid-turn inside a reminder, either
-// appended to the next tool result's text or as a top-level block of its own.
-// This only decides how the cockpit draws it, so recognition is by the fixed
-// phrase alone: the reminder's exact framing, the trailer's wording and what
-// surrounds the relay are all tolerated, and only a relay with no words of the
-// user's in it is refused.
+// Claude Code relays a message the user sends mid-turn in one of two forms,
+// depending on its version: inside a reminder, either appended to the next tool
+// result's text or as a top-level block of its own, or as a top-level block with
+// no reminder around it. This only decides how a client draws it, so inside a
+// reminder recognition is by the fixed phrase alone: the reminder's exact
+// framing, the trailer's wording and what surrounds the relay are all tolerated,
+// and only a relay with no words of the user's in it is refused. Without a
+// reminder nothing else marks the text as Claude Code's, so bareRelayText wants
+// both the phrase and the trailer.
 const (
 	relayPhrase  = "The user sent a new message while you were working:"
 	relayTrailer = "This is how Claude Code surfaces messages the user sends mid-turn"
@@ -62,6 +65,21 @@ func relayText(s string) (before, user string, ok bool) {
 	return before, user, true
 }
 
+// bareRelayText returns the user's own message from a block that is nothing but a
+// relay with no reminder around it.
+func bareRelayText(s string) (user string, ok bool) {
+	body, ok := strings.CutPrefix(strings.TrimSpace(s), relayPhrase)
+	if !ok {
+		return "", false
+	}
+	j := strings.LastIndex(body, "\n"+relayTrailer)
+	if j < 0 || strings.Contains(body[j+1:], "\n") {
+		return "", false
+	}
+	user = strings.TrimSpace(body[:j])
+	return user, user != ""
+}
+
 // Relayed is a message the user sent mid-turn that Claude Code appended to the
 // next content it returned. Index is the top-level block it was found in.
 type Relayed struct {
@@ -82,6 +100,10 @@ func (Harness) SplitRelays(m msg.Message) (msg.Message, []Relayed) {
 	for i, b := range blocks {
 		switch t := b.(type) {
 		case msg.Text:
+			if user, ok := bareRelayText(t.Text); ok {
+				blocks[i] = msg.Text{Text: user}
+				continue
+			}
 			before, user, ok := relayText(t.Text)
 			if !ok {
 				continue

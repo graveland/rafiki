@@ -210,3 +210,45 @@ func TestSplitRelaysToleratesVariantFraming(t *testing.T) {
 	c.Eq("earlier line", got.Content[0].(msg.Text).Text, "top-level: the prose is left")
 	c.EqDeep([]claudecode.Relayed{{Index: 0, Text: relayedText}}, relays, "top-level: the relay comes out beside it")
 }
+
+// relayBare is the whole text of a top-level block in which Claude Code relayed
+// a mid-turn message with no reminder around it.
+const relayBare = "The user sent a new message while you were working:\nReply with exactly one word: also\n\nThis is how Claude Code surfaces messages the user sends mid-turn — within the running turn, often alongside the next tool result, rather than as a separate conversation turn. Address the message above as you continue this turn.\n"
+
+// TestSplitRelaysBareBlocks pins the form with no reminder: each block becomes
+// the user's own text in place, beside an untouched tool result.
+func TestSplitRelaysBareBlocks(t *testing.T) {
+	c := assert.NewAborting(t)
+	second := strings.TrimSpace(strings.Replace(relayBare, relayedText, "two\n\nparagraphs", 1))
+	result := msg.ToolResult{ToolUseID: "toolu_1", Content: []msg.Block{msg.Text{Text: "ok"}}}
+
+	got, relays := claudecode.Harness{}.SplitRelays(msg.Message{Role: msg.User, Content: []msg.Block{
+		result, msg.Text{Text: relayBare}, msg.Text{Text: second},
+	}})
+
+	c.Len(relays, 0, "nothing moves to another block")
+	c.EqDeep([]msg.Block{
+		result, msg.Text{Text: relayedText}, msg.Text{Text: "two\n\nparagraphs"},
+	}, got.Content, "each relay is the user's own text")
+}
+
+// TestSplitRelaysBareNearMissesUntouched: with no reminder, only a block that is
+// a relay from its first line to its last is one.
+func TestSplitRelaysBareNearMissesUntouched(t *testing.T) {
+	phrase, _, _ := strings.Cut(relayBare, "\n")
+	for name, in := range map[string]msg.Message{
+		"quoted in tool output": relayToolResult(relayBare),
+		"prose before":          {Role: msg.User, Content: []msg.Block{msg.Text{Text: "I got this: " + relayBare}}},
+		"prose after":           {Role: msg.User, Content: []msg.Block{msg.Text{Text: relayBare + "What is it?"}}},
+		"no trailer":            {Role: msg.User, Content: []msg.Block{msg.Text{Text: phrase + "\nhello"}}},
+		"no words":              {Role: msg.User, Content: []msg.Block{msg.Text{Text: strings.Replace(relayBare, relayedText, "", 1)}}},
+		"assistant":             {Role: msg.Assistant, Content: []msg.Block{msg.Text{Text: relayBare}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			got, relays := claudecode.Harness{}.SplitRelays(in)
+			c.EqDeep(in, got, "left as it is")
+			c.Len(relays, 0, "nothing is relayed")
+		})
+	}
+}

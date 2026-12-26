@@ -492,6 +492,27 @@ func TestUserMessageFromTopLevelRelayIsUserText(t *testing.T) {
 	c.Len(um.GetInjected(), 0, "nothing is injected")
 }
 
+// A relay with no reminder around it is the user's text, and one that carries an
+// agent's message is still injected.
+func TestUserMessageFromBareRelay(t *testing.T) {
+	c := assert.NewAborting(t)
+	bare := func(body string) msg.Block {
+		only := strings.TrimSuffix(strings.TrimPrefix(relayOnly, "<system-reminder>\n"), "\n</system-reminder>")
+		return msg.Text{Text: strings.Replace(only, "Reply with exactly one word: also", body, 1)}
+	}
+	note, err := inject.Render(inject.KindMessage, "from c_1: hello")
+	c.NoError(err)
+
+	um := eventconv.UserMessageFrom(conv.OriginClaudeCode,
+		msg.Message{Role: msg.User, Content: []msg.Block{bare("stop there"), bare(note)}})
+
+	c.Require().Len(um.GetContent(), 1, "the user's message")
+	c.Eq("stop there", um.GetContent()[0].GetText().GetText(), "the user's own words")
+	c.Require().Len(um.GetInjected(), 1, "the agent's message")
+	c.Eq("from c_1: hello", um.GetInjected()[0].GetText().GetText(), "its body")
+	c.Eq(string(inject.KindMessage), um.GetInjected()[0].GetInjectedKind(), "its kind")
+}
+
 // TestUserMessageFromOrdinaryReminderStillInjected is the regression guard for
 // the order of the split and the mark: an ordinary reminder is still a reminder.
 func TestUserMessageFromOrdinaryReminderStillInjected(t *testing.T) {
