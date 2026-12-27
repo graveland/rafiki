@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+<clipPath id="corners"><rect width="1024" height="1024" rx="230"/></clipPath>
+<g clip-path="url(#corners)">
+<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+  <stop offset="0" stop-color="#ffc861"/><stop offset="0.55" stop-color="#fb8a45"/><stop offset="1" stop-color="#e8505f"/>
+</linearGradient></defs>
+<rect width="1024" height="1024" fill="url(#sky)"/>
+<g fill="none" stroke="#1c1330" stroke-linecap="round">
+  <path stroke-width="60" d="M512 900 C512 780 500 735 508 670"/>
+  <path stroke-width="46" d="M506 705 C480 595 350 595 285 505"/>
+  <path stroke-width="46" d="M508 690 C540 580 680 580 742 485"/>
+  <path stroke-width="42" d="M508 670 C500 560 520 470 512 360"/>
+</g>
+<g fill="#1c1330" stroke="#1c1330" stroke-linejoin="round">
+  <path stroke-width="22" d="M100 512 C144 432 204 412 285 412 C366 412 426 432 470 512 C378 500 192 500 100 512 Z"/>
+  <path stroke-width="22" d="M557 492 C601 412 661 392 742 392 C823 392 883 412 927 492 C834 480 650 480 557 492 Z"/>
+  <path stroke-width="22" d="M207 358 C280 248 378 220 512 220 C646 220 744 248 817 358 C664 341 360 341 207 358 Z"/>
+</g>
+<path fill="#1c1330" d="M0 1024 V890 H1024 V1024 Z"/>
+</g>
+</svg>

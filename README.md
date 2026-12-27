@@ -1,3 +1,5 @@
+<img src="docs/images/icon.png" width="128" alt="">
+
 # rafiki
 
 An LLM proxy and conversation-capture store, an agent library built on it, and
