@@ -1,6 +1,6 @@
 import { toJson } from '@bufbuild/protobuf'
 import type { Client } from '@connectrpc/connect'
-import type { Duration } from '@bufbuild/protobuf/wkt'
+import type { Duration, Timestamp } from '@bufbuild/protobuf/wkt'
 import type { ChildSummary, Control } from '../gen/rafiki/v1/control_pb'
 import { EventTier } from '../gen/rafiki/v1/control_pb'
 import type {
@@ -74,6 +74,24 @@ export function toolDurationMs(duration: Duration | undefined): number | undefin
     return undefined
   }
   return Number(duration.seconds) * 1000 + duration.nanos / 1e6
+}
+
+/**
+ * The duration of a tool call from the startedAt and endedAt a stored
+ * tool_result block carries, or undefined when either time is unset or the
+ * end precedes the start. Used only when the live tool_execution_end event
+ * gave no duration.
+ */
+export function toolCallSpanMs(
+  startedAt: Timestamp | undefined,
+  endedAt: Timestamp | undefined,
+): number | undefined {
+  if (startedAt === undefined || endedAt === undefined) {
+    return undefined
+  }
+  const ms =
+    Number(endedAt.seconds - startedAt.seconds) * 1000 + (endedAt.nanos - startedAt.nanos) / 1e6
+  return ms >= 0 ? ms : undefined
 }
 
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
@@ -534,6 +552,14 @@ export class Conversation {
             .filter((block) => block.block.case === 'text')
             .map((block) => (block.block.case === 'text' ? block.block.value.text : ''))
             .join('')
+          // A stored result carries the call's times; they fill the duration
+          // only when no live tool_execution_end already gave one.
+          if (call.durationMs === undefined) {
+            const span = toolCallSpanMs(value.startedAt, value.endedAt)
+            if (span !== undefined) {
+              call.durationMs = span
+            }
+          }
           break
         }
       }
@@ -558,7 +584,12 @@ export class Conversation {
       call.running = false
       call.hasResult = true
       call.isError = end.isError
-      call.durationMs = toolDurationMs(end.duration)
+      // A live event without a non-zero duration leaves the duration alone, so
+      // a late batch end cannot undo one a stored result block supplied.
+      const duration = toolDurationMs(end.duration)
+      if (duration !== undefined) {
+        call.durationMs = duration
+      }
     })
   }
 

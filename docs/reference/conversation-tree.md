@@ -387,6 +387,56 @@ left untouched. Pinned by `TestSplitRelaysRecordedToolResult`,
 and `TestSplitRelaysNearMissesUntouched` (`pkg/harness/claudecode`) and
 `TestUserMessageFromSplitsARelayedMidTurnMessage` (`pkg/eventconv`).
 
+## Tool-call times
+
+`conversation_message.tool_times`, decoded as `conv.Node.ToolTimes`
+(`map[string]conv.ToolTime`), records when each tool call ran: keyed by
+`tool_use_id`, each entry a `started_at` and/or `ended_at` as RFC3339Nano UTC
+string (`toolTimeJSON`, `pkg/store/convbackend.go`). A member that is not known
+is left out, a call with neither time has no entry, and a message with no
+entries stores NULL. It is set on the row holding the `tool_result` blocks and
+is outside `path_hash`, exactly like `origin`: identity is unaffected, and a
+node an append matches by hash keeps the times already stored.
+
+Two writers fill it, each with the real start and end of the call:
+
+- **fundi**: the agent loop (`pkg/agentloop`) records each tool's start and end
+  where it emits `ToolExecutionStart`/`ToolExecutionEnd`, one slot per tool
+  goroutine, and persists the result row through
+  `llm.Conversation.AppendUserWithToolTimes` (`pkg/llm`). A compaction tail
+  copy carries its source node's times.
+- **Claude Code**: a row is written when the NEXT API call completes
+  (`pkg/capture`'s `planRequest`), long after the call ran, so `cmd/rafikid`'s
+  in-memory `toolTimes` registry holds the times until `CaptureStore.WithToolTimes`
+  looks a conversation's `tool_result` ids up by its session (the conversation's
+  `external_ref`: the child id for a root thread and `childID:threadID` for a
+  native subagent branch). The registry is fed from two places:
+  - the MCP endpoint (`mcpToolTimeMiddleware`, installed outermost on both the
+    MCP face and the per-server gateway) measures a `tools/call`'s arrival to
+    its return, keyed by the tool use id Claude Code sends in
+    `params._meta["claudecode/toolUseId"]` (a non-empty string of at most 128
+    bytes). These are an MCP call's exact times. A native subagent's MCP calls
+    arrive with the parent's credential and are recorded under the parent; a
+    `<childID>:<threadID>` lookup also searches `<childID>`, taking only
+    endpoint-measured entries.
+  - `Controller.publishEventWithSource` records `ToolExecutionStart`/`End`
+    events. Those are Claude Code's stream times: every call of a message batch
+    starts together although MCP calls run one after the other, so they are
+    exact only for Claude Code's built-in tools.
+  Endpoint-measured times are authoritative: they replace event times, and an
+  event never overwrites them. An event end never pairs with an endpoint start
+  (it is the batch end, not the call's own); among events the first start and
+  first end win. Entries survive a retried commit, and a child's entries are
+  dropped when it exits or closes.
+
+`pkg/eventconv` copies the times onto `ToolResultBlock.started_at`/`ended_at`
+in the one node conversion, so `GetHistory`, the live `UserMessage`, and a
+replayed event reference all carry them. A client must not mix a live time with
+a block time: when the result block has both times they replace the live
+`startedAt`/`endedAt`, with the duration taken from a live non-zero event
+duration when there was one and otherwise from the block's pair; a block
+without both times derives nothing.
+
 ## claude: the request names its parent
 
 A replaying client sends its whole history every turn. Within the conversation

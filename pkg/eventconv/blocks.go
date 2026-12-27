@@ -11,6 +11,9 @@ import (
 	"encoding/json"
 	"fmt"
 
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"go.graveland.dev/rafiki/pkg/conv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/msg"
 )
@@ -21,9 +24,16 @@ import (
 // is skipped and leaves a gap, so two messages with the same named blocks in the
 // same order always carry the same indices.
 func BlocksFromMsg(m msg.Message) []*rafikiv1.ContentBlock {
+	return blocksFromMsg(m, nil)
+}
+
+// blocksFromMsg is BlocksFromMsg with the tool-call times of the node the
+// message came from: a tool_result block whose tool_use id has times carries
+// them, and one without carries none.
+func blocksFromMsg(m msg.Message, toolTimes map[string]conv.ToolTime) []*rafikiv1.ContentBlock {
 	out := make([]*rafikiv1.ContentBlock, 0, len(m.Content))
 	for i, b := range m.Content {
-		cb, ok := protoBlock(b)
+		cb, ok := protoBlock(b, toolTimes)
 		if !ok {
 			continue
 		}
@@ -38,7 +48,7 @@ func BlocksFromMsg(m msg.Message) []*rafikiv1.ContentBlock {
 // declared type when the proto has a field for that type — being kept verbatim
 // for a field this model does not carry is not a reason to vanish from a
 // transcript — and is skipped only for a type the proto cannot name.
-func protoBlock(b msg.Block) (*rafikiv1.ContentBlock, bool) {
+func protoBlock(b msg.Block, toolTimes map[string]conv.ToolTime) (*rafikiv1.ContentBlock, bool) {
 	switch t := b.(type) {
 	case msg.Text:
 		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Text{
@@ -57,19 +67,19 @@ func protoBlock(b msg.Block) (*rafikiv1.ContentBlock, bool) {
 			},
 		}}, true
 	case msg.ToolResult:
-		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_ToolResult{
-			ToolResult: &rafikiv1.ToolResultBlock{
-				ToolUseId: t.ToolUseID,
-				IsError:   t.IsError,
-				Content:   toolResultContent(t.Content),
-			},
-		}}, true
+		tr := &rafikiv1.ToolResultBlock{
+			ToolUseId: t.ToolUseID,
+			IsError:   t.IsError,
+			Content:   toolResultContent(t.Content),
+		}
+		applyToolTimes(tr, t.ToolUseID, toolTimes)
+		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_ToolResult{ToolResult: tr}}, true
 	case msg.Image:
 		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_Image{
 			Image: &rafikiv1.ImageBlock{MediaType: t.MediaType, Data: t.Data},
 		}}, true
 	case msg.Opaque:
-		return opaqueBlock(t.Raw)
+		return opaqueBlock(t.Raw, toolTimes)
 	default:
 		panic(fmt.Sprintf("eventconv: unmapped block %T", b))
 	}
@@ -79,7 +89,7 @@ func protoBlock(b msg.Block) (*rafikiv1.ContentBlock, bool) {
 // vocabulary can name its declared type, reporting false otherwise. The decoded
 // shape is the provider's block JSON, and each type is mapped exactly as the
 // typed block of the same kind is.
-func opaqueBlock(raw json.RawMessage) (*rafikiv1.ContentBlock, bool) {
+func opaqueBlock(raw json.RawMessage, toolTimes map[string]conv.ToolTime) (*rafikiv1.ContentBlock, bool) {
 	var head struct {
 		Type string `json:"type"`
 	}
@@ -133,13 +143,13 @@ func opaqueBlock(raw json.RawMessage) (*rafikiv1.ContentBlock, bool) {
 		if err := json.Unmarshal(raw, &b); err != nil {
 			return nil, false
 		}
-		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_ToolResult{
-			ToolResult: &rafikiv1.ToolResultBlock{
-				ToolUseId: b.ToolUseID,
-				IsError:   b.IsError,
-				Content:   opaqueToolResultContent(b.Content),
-			},
-		}}, true
+		tr := &rafikiv1.ToolResultBlock{
+			ToolUseId: b.ToolUseID,
+			IsError:   b.IsError,
+			Content:   opaqueToolResultContent(b.Content),
+		}
+		applyToolTimes(tr, b.ToolUseID, toolTimes)
+		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_ToolResult{ToolResult: tr}}, true
 	case "image":
 		var b struct {
 			Source struct {
@@ -189,7 +199,7 @@ func opaqueToolResultContent(raw json.RawMessage) []*rafikiv1.ContentBlock {
 	}
 	out := make([]*rafikiv1.ContentBlock, 0, len(raws))
 	for i, raw := range raws {
-		cb, ok := opaqueBlock(raw)
+		cb, ok := opaqueBlock(raw, nil)
 		if !ok {
 			continue
 		}
@@ -224,6 +234,22 @@ func toolResultContent(blocks []msg.Block) []*rafikiv1.ContentBlock {
 		}
 	}
 	return out
+}
+
+// applyToolTimes copies a tool call's known times onto its result block. A
+// member that is not known is left unset, so an older daemon's event and a
+// stored row that never recorded a time are distinguishable from a zero time.
+func applyToolTimes(tr *rafikiv1.ToolResultBlock, toolUseID string, toolTimes map[string]conv.ToolTime) {
+	t, ok := toolTimes[toolUseID]
+	if !ok {
+		return
+	}
+	if !t.StartedAt.IsZero() {
+		tr.StartedAt = timestamppb.New(t.StartedAt)
+	}
+	if !t.EndedAt.IsZero() {
+		tr.EndedAt = timestamppb.New(t.EndedAt)
+	}
 }
 
 // inputJSON renders a tool use's arguments as compact JSON text. An absent input

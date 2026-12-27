@@ -204,7 +204,7 @@ func TestEventRefReplayEqualsLive(t *testing.T) {
 		ref := eventlog.MessageRef{ConversationID: fundiConv, NodeID: n.ID}
 		backend.Reset()
 		started := time.Now()
-		sink.PublishMessageRef(&pb.Event{Ts: timestamppb.New(n.CreatedAt), Payload: &pb.Event_UserMessage{UserMessage: eventconv.UserMessageFrom(conv.OriginFundi, msg.Message{Role: msg.User, Content: content})}}, ref)
+		sink.PublishMessageRef(&pb.Event{Ts: timestamppb.New(n.CreatedAt), Payload: &pb.Event_UserMessage{UserMessage: eventconv.UserMessageFrom(conv.OriginFundi, msg.Message{Role: msg.User, Content: content}, nil)}}, ref)
 		ck.Eq(1, backend.Counts()["Fetch"])
 		t.Logf("fundi publish (verification fetch plus event append): %s", time.Since(started))
 	}

@@ -213,6 +213,7 @@ func (h *Handle) appendAttempt(ctx context.Context, a Append, st State) (Result,
 			OutputTokens:      copyInt64(a.Nodes[i].OutputTokens),
 			ProviderMessageID: a.Nodes[i].ProviderMessageID,
 			Origin:            a.Nodes[i].Origin,
+			ToolTimes:         copyToolTimes(a.Nodes[i].ToolTimes),
 		})
 	}
 
@@ -462,16 +463,36 @@ func (h *Handle) retractTarget(ctx context.Context, id string, st State) (newHea
 	return node.ParentID, false, nil
 }
 
-// copyNode returns a node whose stored content, tool-use ids and token values
-// are its own. Msg is shared: a decoded message is never written to after it is
-// published.
+// copyNode returns a node whose stored content, tool-use ids, tool times and
+// token values are its own. Msg is shared: a decoded message is never written
+// to after it is published.
 func copyNode(n *Node) *Node {
 	cp := *n
 	cp.Content = append([]byte(nil), n.Content...)
 	cp.ToolUseIDs = append([]string(nil), n.ToolUseIDs...)
 	cp.InputTokens = copyInt64(n.InputTokens)
 	cp.OutputTokens = copyInt64(n.OutputTokens)
+	cp.ToolTimes = copyToolTimes(n.ToolTimes)
 	return &cp
+}
+
+// copyToolTimes returns a fresh map holding v's entries, or nil for an empty
+// map, so no two nodes ever share one.
+func copyToolTimes(v map[string]ToolTime) map[string]ToolTime {
+	if len(v) == 0 {
+		return nil
+	}
+	out := make(map[string]ToolTime, len(v))
+	for id, t := range v {
+		if id == "" || t.Empty() {
+			continue
+		}
+		out[id] = t
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // copyInt64 returns a fresh pointer to v's value.

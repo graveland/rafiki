@@ -3,7 +3,9 @@
 package store
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync/atomic"
@@ -45,7 +47,8 @@ const refColumns = `
 // from, not whatever bytes the writer happened to hand the append.
 const nodeColumns = refColumns + `,
 	role, content::text, coalesce(tool_use_ids, '{}'), coalesce(stop_reason, ''),
-	input_tokens, output_tokens, coalesce(provider_message_id, ''), coalesce(origin, '')`
+	input_tokens, output_tokens, coalesce(provider_message_id, ''), coalesce(origin, ''),
+	coalesce(tool_times::text, '')`
 
 // rowScanner is the half of pgx.Row and pgx.Rows a scan helper needs.
 type rowScanner interface {
@@ -336,21 +339,25 @@ func (b *ConvBackend) Commit(ctx context.Context, c conv.Commit) (time.Time, err
 	inserted := make([]string, 0, len(c.Rows))
 	var created time.Time
 	for i, row := range c.Rows {
+		toolTimes, err := encodeToolTimes(row.ToolTimes)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("conv commit: node %d: %w", i, err)
+		}
 		var at time.Time
-		err := tx.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			INSERT INTO conversations.conversation_message
 				(id, conversation_id, ordinal, role, content, tool_use_ids, input_tokens,
 				 output_tokens, stop_reason, kind, parent_id, derived_from_id, path_hash,
-				 hash_version, depth, provider_message_id, origin)
+				 hash_version, depth, provider_message_id, origin, tool_times)
 			VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10, $11::uuid, $12::uuid,
-			        $13, $14, $15, $16, $17)
+			        $13, $14, $15, $16, $17, $18)
 			ON CONFLICT (conversation_id, path_hash) DO NOTHING
 			RETURNING created_at`,
 			row.ID, c.ConversationID, row.Ordinal, row.Msg.Role.String(), row.Content,
 			row.ToolUseIDs, row.InputTokens, row.OutputTokens, nullString(row.StopReason),
 			nullString(row.Kind), nullString(row.ParentID), nullString(row.DerivedFromID),
 			row.PathHash[:], convtree.HashVersion, row.Depth, nullString(row.ProviderMessageID),
-			nullString(string(row.Origin)),
+			nullString(string(row.Origin)), toolTimes,
 		).Scan(&at)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return time.Time{}, fmt.Errorf("%w: node %d's path hash is already stored", conv.ErrConflict, i)
@@ -540,19 +547,24 @@ func scanRef(convID string, r rowScanner) (conv.Ref, error) {
 // path hash, which is computed from the canonical form and is unaffected.
 func scanNode(convID string, r rowScanner) (*conv.Node, error) {
 	var (
-		n       conv.Node
-		hash    []byte
-		role    string
-		content []byte
-		origin  string
+		n        conv.Node
+		hash     []byte
+		role     string
+		content  []byte
+		origin   string
+		toolTime string
+		err      error
 	)
 	if err := r.Scan(&n.ID, &n.ParentID, &n.DerivedFromID, &n.Ordinal, &n.Depth, &n.Kind,
 		&n.CreatedAt, &hash, &role, &content, &n.ToolUseIDs, &n.StopReason,
-		&n.InputTokens, &n.OutputTokens, &n.ProviderMessageID, &origin); err != nil {
+		&n.InputTokens, &n.OutputTokens, &n.ProviderMessageID, &origin, &toolTime); err != nil {
 		return nil, err
 	}
 	n.ConversationID = convID
 	n.Origin = conv.Origin(origin)
+	if n.ToolTimes, err = decodeToolTimes([]byte(toolTime)); err != nil {
+		return &n, fmt.Errorf("node %s: %w", n.ID, err)
+	}
 	h, err := decodeHash(n.ID, hash)
 	if err != nil {
 		return &n, err
@@ -578,4 +590,81 @@ func decodeHash(id string, raw []byte) (convtree.Hash, error) {
 	}
 	copy(h[:], raw)
 	return h, nil
+}
+
+// toolTimeJSON is the stored shape of one tool call's times: each member that
+// is known, as RFC3339Nano UTC.
+type toolTimeJSON struct {
+	StartedAt string `json:"started_at,omitempty"`
+	EndedAt   string `json:"ended_at,omitempty"`
+}
+
+// encodeToolTimes renders a node's tool times as the JSON the tool_times
+// column holds, or nil for a message with no timed call (SQL NULL). A call
+// with neither time known is left out, and an unknown member is omitted.
+func encodeToolTimes(v map[string]conv.ToolTime) ([]byte, error) {
+	if len(v) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]toolTimeJSON, len(v))
+	for id, t := range v {
+		if id == "" || t.Empty() {
+			continue
+		}
+		entry := toolTimeJSON{}
+		if !t.StartedAt.IsZero() {
+			entry.StartedAt = t.StartedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if !t.EndedAt.IsZero() {
+			entry.EndedAt = t.EndedAt.UTC().Format(time.RFC3339Nano)
+		}
+		out[id] = entry
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	raw, err := json.Marshal(out)
+	if err != nil {
+		return nil, fmt.Errorf("encode tool times: %w", err)
+	}
+	return raw, nil
+}
+
+// decodeToolTimes reads the tool_times column's text output back. Empty text
+// (NULL) is no times. A malformed document or time is an error on that row,
+// like a malformed path hash.
+func decodeToolTimes(raw []byte) (map[string]conv.ToolTime, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	var stored map[string]toolTimeJSON
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		return nil, fmt.Errorf("tool_times: %w", err)
+	}
+	out := make(map[string]conv.ToolTime, len(stored))
+	for id, entry := range stored {
+		var t conv.ToolTime
+		if entry.StartedAt != "" {
+			at, err := time.Parse(time.RFC3339Nano, entry.StartedAt)
+			if err != nil {
+				return nil, fmt.Errorf("tool_times %s started_at: %w", id, err)
+			}
+			t.StartedAt = at
+		}
+		if entry.EndedAt != "" {
+			at, err := time.Parse(time.RFC3339Nano, entry.EndedAt)
+			if err != nil {
+				return nil, fmt.Errorf("tool_times %s ended_at: %w", id, err)
+			}
+			t.EndedAt = at
+		}
+		if t.Empty() {
+			continue
+		}
+		out[id] = t
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }

@@ -138,20 +138,21 @@ type messageRefSink interface {
 // created_at. The content is rendered through eventconv.UserMessageFrom, the
 // same bridge the history read uses, so the live copy and a replayed one agree
 // on every block the proto vocabulary can name — including which blocks the
-// daemon injected rather than the user, and what kind each one is.
+// daemon injected rather than the user, and what kind each one is, and the
+// tool-call times a tool result carries (toolTimes, nil for every other row).
 //
 // A tool_result rides a UserMessage because that is the shape history has:
 // Anthropic puts tool_result in the user turn. ToolExecutionEnd carries a
 // duration and an error flag and no text, so this event is the only live
 // source of a tool's output.
-func (e *Emitter) publishUserRow(conversationID string, content []msg.Block, row store.Appended) {
+func (e *Emitter) publishUserRow(conversationID string, content []msg.Block, row store.Appended, toolTimes map[string]conv.ToolTime) {
 	if e.native == nil {
 		return
 	}
 	ev := &rafikiv1.Event{
 		Ts: timestamppb.New(row.CreatedAt),
 		Payload: &rafikiv1.Event_UserMessage{UserMessage: eventconv.UserMessageFrom(conv.OriginFundi,
-			msg.Message{Role: msg.User, Content: content})},
+			msg.Message{Role: msg.User, Content: content}, toolTimes)},
 	}
 	if sink, ok := e.native.(messageRefSink); ok && row.ID != "" && conversationID != "" {
 		sink.PublishMessageRef(ev, eventlog.MessageRef{ConversationID: conversationID, NodeID: row.ID})

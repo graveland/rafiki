@@ -235,6 +235,11 @@ type faceOptions struct {
 	// ProviderKeys is the daemon's per-user provider key resolver, shared with
 	// the Controller. Nil leaves the proxy on the fixed central keys.
 	ProviderKeys *providerKeys
+
+	// ToolTimes is the daemon's registry of live tool-call times, shared with
+	// the Controller so a capture row written on the next call carries them.
+	// Nil records no tool times (tests, or a fixture with no daemon).
+	ToolTimes *toolTimes
 }
 
 func captureStartupGate(ready func() bool, next http.Handler) http.Handler {
@@ -321,6 +326,9 @@ func bindProxyFace(ctx context.Context, opts faceOptions) (*proxyFace, error) {
 		captureStore = capture.NewCaptureStore(pool).WithUsageWriteHook(opts.UsageWrite)
 		if convs != nil {
 			captureStore = captureStore.WithConv(convs)
+		}
+		if opts.ToolTimes != nil {
+			captureStore = captureStore.WithToolTimes(opts.ToolTimes.lookup)
 		}
 	} else {
 		logger.Warn("no agent database; proxied turns will be routed but NOT captured", "env", paths.DB)

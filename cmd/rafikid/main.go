@@ -948,6 +948,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		SpanParent:   obs,
 		ConnectTrace: tel,
 		ProviderKeys: pk,
+		ToolTimes:    &ctrl.toolTimes,
 	})
 	if err != nil {
 		// Not fatal: agent children reach the library in-process and are

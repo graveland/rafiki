@@ -389,7 +389,7 @@ func seedBigHistory(t *testing.T, conv *Conversation, n int) {
 			role = msg.Assistant
 		}
 		_, aerr := conv.appendMessage(context.Background(),
-			msg.Message{Role: role, Content: []msg.Block{msg.Text{Text: big}}}, nil, "")
+			msg.Message{Role: role, Content: []msg.Block{msg.Text{Text: big}}}, nil, "", nil)
 		assert.NewAborting(t).NoError(aerr)
 	}
 }

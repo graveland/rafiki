@@ -161,6 +161,8 @@ class ToolResultBlock:
     tool_use_id: str = ""
     content: list[ContentBlock] = dataclasses.field(default_factory=list)
     is_error: bool = False
+    started_at: Optional[datetime.datetime] = None
+    ended_at: Optional[datetime.datetime] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -170,6 +172,10 @@ class ToolResultBlock:
             out["content"] = [x.to_dict() for x in self.content]
         if self.is_error != False:
             out["isError"] = self.is_error
+        if self.started_at is not None:
+            out["startedAt"] = _ts_out(self.started_at)
+        if self.ended_at is not None:
+            out["endedAt"] = _ts_out(self.ended_at)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ToolResultBlock":
@@ -183,6 +189,12 @@ class ToolResultBlock:
         _v = _d.get("isError")
         if _v is not None:
             obj.is_error = _v
+        _v = _d.get("startedAt")
+        if _v is not None:
+            obj.started_at = _ts_in(_v, "startedAt")
+        _v = _d.get("endedAt")
+        if _v is not None:
+            obj.ended_at = _ts_in(_v, "endedAt")
         return obj
 
 @dataclasses.dataclass

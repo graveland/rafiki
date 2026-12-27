@@ -171,6 +171,38 @@ func TestNativeToolResultTsIsRowCreatedAt(t *testing.T) {
 	assertSameTs(t, "tool results", live, hist)
 }
 
+// A fundi turn's tool call stores its real start and end on the tool_result
+// row, and both the live message and history carry them, with the end not
+// before the start.
+func TestNativeToolResultStoresToolTimes(t *testing.T) {
+	c := assert.NewAborting(t)
+	toolCfg := fakeToolSet{"bash": func(context.Context, json.RawMessage) (string, error) {
+		time.Sleep(20 * time.Millisecond)
+		return "file.txt", nil
+	}}
+	eng, sink, history := newRowEngine(t, toolCfg, sampleResp, sampleEndTurn)
+	eng.HandlePrompt("go")
+	eng.Wait()
+
+	hist := userEvents(history(), true)
+	c.Require().Len(hist, 1, "one tool result row")
+	tr := hist[0].GetUserMessage().GetContent()[0].GetToolResult()
+	c.Require().NotNil(tr, "tool_result block")
+	c.Require().NotNil(tr.StartedAt, "started_at on the history event")
+	c.Require().NotNil(tr.EndedAt, "ended_at on the history event")
+	start, end := tr.StartedAt.AsTime(), tr.EndedAt.AsTime()
+	c.False(end.Before(start), "ended_at %v precedes started_at %v", end, start)
+	c.True(end.Sub(start) >= 10*time.Millisecond, "the tool slept 20ms, measured %v", end.Sub(start))
+
+	live := userEvents(sink.snapshot(), true)
+	c.Require().Len(live, 1, "one live tool result event")
+	liveTr := live[0].GetUserMessage().GetContent()[0].GetToolResult()
+	c.Require().NotNil(liveTr.StartedAt, "started_at on the live event")
+	c.Require().NotNil(liveTr.EndedAt, "ended_at on the live event")
+	c.True(liveTr.StartedAt.AsTime().Equal(start), "live start %v != history start %v", liveTr.StartedAt.AsTime(), start)
+	c.True(liveTr.EndedAt.AsTime().Equal(end), "live end %v != history end %v", liveTr.EndedAt.AsTime(), end)
+}
+
 // A mixed steer batch shares one row, but each input keeps its own content
 // and attribution on both the live feed and independently loaded history.
 func TestSteerEventsMatchPersistedRows(t *testing.T) {
@@ -278,7 +310,7 @@ func TestPublishUserRowCarriesImages(t *testing.T) {
 		{MediaType: "image/png", Data: []byte{1, 2, 3}},
 		{MediaType: "image/png"},
 		{MediaType: "image/jpeg", Data: []byte{4}},
-	}), store.Appended{CreatedAt: time.Now()})
+	}), store.Appended{CreatedAt: time.Now()}, nil)
 
 	evs := sink.snapshot()
 	c.Require().Len(evs, 1, "native events")

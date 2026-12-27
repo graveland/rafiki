@@ -1231,3 +1231,78 @@ func TestBackfilledResultIsNotDuplicatedByItsReplay(t *testing.T) {
 	c.Require().Len(s.Blocks, 2, "a new result appends")
 	c.Eq("NEXT", s.Blocks[1].Text, "second verdict text")
 }
+
+// A stored tool_result carries the call's start and end, so a transcript read
+// from history still shows how long the call took. A live duration from
+// tool_execution_end outranks it, and a zero live duration (start never seen)
+// leaves the result's duration alone.
+func TestToolResultTimesFillDuration(t *testing.T) {
+	c := assert.NewAborting(t)
+	start := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	end := start.Add(1500 * time.Millisecond)
+	toolUse := &rafikiv1.ContentBlock{
+		Index: 0,
+		Block: &rafikiv1.ContentBlock_ToolUse{ToolUse: &rafikiv1.ToolUseBlock{Id: "tu_1", Name: "bash"}},
+	}
+	applyResult := func(s *session.Session) {
+		s.Apply(&rafikiv1.Event{ChildId: "c_test",
+			Payload: &rafikiv1.Event_UserMessage{UserMessage: &rafikiv1.UserMessage{
+				Content: []*rafikiv1.ContentBlock{{
+					Index: 0,
+					Block: &rafikiv1.ContentBlock_ToolResult{ToolResult: &rafikiv1.ToolResultBlock{
+						ToolUseId: "tu_1",
+						Content: []*rafikiv1.ContentBlock{{
+							Block: &rafikiv1.ContentBlock_Text{Text: &rafikiv1.TextBlock{Text: "out"}},
+						}},
+						StartedAt: timestamppb.New(start),
+						EndedAt:   timestamppb.New(end),
+					}},
+				}},
+			}}})
+	}
+	newSession := func() *session.Session {
+		s := session.New("c_test")
+		s.Apply(&rafikiv1.Event{ChildId: "c_test",
+			Payload: &rafikiv1.Event_AssistantMessage{AssistantMessage: &rafikiv1.AssistantMessage{
+				Content: []*rafikiv1.ContentBlock{toolUse},
+			}}})
+		return s
+	}
+
+	// History only: the duration comes from the result block's times.
+	s := newSession()
+	applyResult(s)
+	call := s.LastAssistant().ToolCalls[0]
+	c.True(call.HasResult, "has result")
+	c.Eq(int64(1500), call.DurationMs, "duration from the result times")
+
+	// A live duration already given wins over the result's times.
+	s = newSession()
+	s.Apply(&rafikiv1.Event{ChildId: "c_test",
+		Payload: &rafikiv1.Event_ToolExecutionEnd{ToolExecutionEnd: &rafikiv1.ToolExecutionEnd{
+			ToolUseId: "tu_1", Duration: durationpb.New(2 * time.Second),
+		}}})
+	applyResult(s)
+	c.Eq(int64(2000), s.LastAssistant().ToolCalls[0].DurationMs, "the live duration wins")
+
+	// A zero live duration is the start-never-seen sentinel and does not
+	// erase a duration the result block gave.
+	s = newSession()
+	applyResult(s)
+	s.Apply(&rafikiv1.Event{ChildId: "c_test",
+		Payload: &rafikiv1.Event_ToolExecutionEnd{ToolExecutionEnd: &rafikiv1.ToolExecutionEnd{
+			ToolUseId: "tu_1", Duration: durationpb.New(0),
+		}}})
+	c.Eq(int64(1500), s.LastAssistant().ToolCalls[0].DurationMs, "zero live duration leaves the result's duration")
+
+	// A live end event with no duration at all leaves it alone too.
+	s = newSession()
+	applyResult(s)
+	s.Apply(&rafikiv1.Event{ChildId: "c_test",
+		Payload: &rafikiv1.Event_ToolExecutionEnd{ToolExecutionEnd: &rafikiv1.ToolExecutionEnd{
+			ToolUseId: "tu_1",
+		}}})
+	call = s.LastAssistant().ToolCalls[0]
+	c.False(call.Running, "the live end still clears running")
+	c.Eq(int64(1500), call.DurationMs, "an end with no duration leaves the result's duration")
+}

@@ -227,7 +227,7 @@ func TestToolResultPublishesWithItsRow(t *testing.T) {
 			Content:   []msg.Block{msg.Text{Text: "cat: /nope: No such file"}},
 			IsError:   true,
 		},
-	}, store.Appended{CreatedAt: at})
+	}, store.Appended{CreatedAt: at}, nil)
 
 	ev := sink.events[len(sink.events)-1]
 	c.True(ev.GetTs().AsTime().Equal(at), "ts = %v, want the row's created_at %v", ev.GetTs().AsTime(), at)
@@ -256,7 +256,7 @@ func TestPublishUserRowNative(t *testing.T) {
 			Content:   []msg.Block{msg.Text{Text: "tool output"}},
 			IsError:   true,
 		},
-	}, store.Appended{CreatedAt: at})
+	}, store.Appended{CreatedAt: at}, nil)
 
 	c.Require().Len(sink.events, 1, "native events")
 	ev := sink.events[0]

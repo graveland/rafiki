@@ -1034,7 +1034,7 @@ func (e *Engine) runCompact(frame compactFrame) {
 	e.em.CompactBoundary(frame.OperationID, frame.HandoverBytes, frame.HandoverSource)
 	e.em.publishUserRow(handover.ConversationID, handover.Msg.Content, store.Appended{
 		ID: handover.ID, CreatedAt: handover.CreatedAt, Ordinal: handover.Ordinal, Depth: handover.Depth,
-	})
+	}, nil)
 	if e.baseCtx.Err() == nil {
 		e.compactDeadline = time.Time{}
 	}
@@ -1326,7 +1326,7 @@ func (e *Engine) runTurn(q queued) {
 	if stop, why := e.haltedNow(); stop {
 		var row store.Appended
 		if row, err = e.conv.AppendUser(ctx, content); err == nil {
-			e.em.publishUserRow(e.conv.ID, content, row)
+			e.em.publishUserRow(e.conv.ID, content, row, nil)
 			result = &agentloop.Result{LimitReached: true, LimitReason: why}
 		}
 	} else {
@@ -1595,8 +1595,8 @@ func (e *Engine) events() (*agentloop.Events, []llm.SendOption) {
 		OnAssistantRow: func(resp *msg.Response, row store.Appended) {
 			e.em.publishAssistant(resp, turnCost, row)
 		},
-		OnUserRow: func(content []msg.Block, row store.Appended) {
-			e.em.publishUserRow(e.conv.ID, content, row)
+		OnUserRow: func(content []msg.Block, row store.Appended, toolTimes map[string]conv.ToolTime) {
+			e.em.publishUserRow(e.conv.ID, content, row, toolTimes)
 		},
 		// OnToolStart/OnToolEnd are the only callbacks here that do NOT run on
 		// the turn goroutine: agentloop invokes them from inside its per-tool

@@ -438,7 +438,7 @@ func TestClaudeLinkWorksOnTheRecordedMidTurnRelay(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	m := recordedMidTurnRelay(t)
 
-	um := eventconv.UserMessageFrom(conv.OriginClaudeCode, m)
+	um := eventconv.UserMessageFrom(conv.OriginClaudeCode, m, nil)
 	unit, ok := linkUnitOf(um)
 	ck.Require().True(ok, "the split leaves a linkable unit")
 	ck.Eq("Reply with exactly one word: also", unit.text, "the unit is exactly the relayed user words")

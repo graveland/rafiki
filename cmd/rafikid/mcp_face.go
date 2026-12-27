@@ -753,6 +753,12 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	if opts.ClaudeShapedWorkspace || opts.PyModuleExecutor != nil {
 		srv.AddReceivingMiddleware(f.bashPosts.middleware(id.ChildID, mcpBashProgressInterval, ctrl.noteMCPLostBashHandoff))
 	}
+	// Added last, which makes it the outermost: a call's measured window is its
+	// arrival to its return, waits included. Only a child credential's calls
+	// have a child the times belong to.
+	if isChild {
+		srv.AddReceivingMiddleware(ctrl.mcpToolTimeMiddleware(id.ChildID))
+	}
 	return srv
 }
 

@@ -257,13 +257,20 @@ public struct Transcript: Sendable {
         var state = toolStates[end.toolUseID] ?? ToolState()
         state.isRunning = false
         state.isError = end.isError
-        state.duration = duration
+        if let duration { state.duration = duration }
         state.endedAt = date
         toolStates[end.toolUseID] = state
         updateCalls(end.toolUseID) { call in
             call.isRunning = false
             call.isError = end.isError
-            call.duration = duration
+            // A live event without a duration leaves the duration alone, so a
+            // late batch end cannot undo one the result block supplied.
+            if let duration { call.duration = duration }
+            // A result block carrying both times is the call's own record: the
+            // live batch time does not replace it.
+            if let result = call.result, result.hasStartedAt, result.hasEndedAt {
+                return
+            }
             call.endedAt = date
         }
     }
@@ -467,12 +474,30 @@ public struct Transcript: Sendable {
                 else {
                     continue
                 }
-                settled[blockIndex].toolCalls[callIndex].result = result
-                settled[blockIndex].toolCalls[callIndex].isError = result.isError
-                settled[blockIndex].toolCalls[callIndex].isRunning = false
+                Self.applyResult(&settled[blockIndex].toolCalls[callIndex], result)
                 toolStates[result.toolUseID]?.isRunning = false
                 break
             }
+        }
+    }
+
+    /// Folds one tool result into its call. When the result block carries BOTH
+    /// times they are the call's own and replace whatever the live events gave:
+    /// a Claude Code agent marks every call of a batch as started together, so
+    /// a live start is not this call's start. The duration is the live event's
+    /// own non-zero duration when there was one, otherwise the block's end
+    /// minus its start. A block with only one time derives nothing.
+    private static func applyResult(_ call: inout ToolCall, _ result: Rafiki_V1_ToolResultBlock) {
+        call.result = result
+        call.isError = result.isError
+        call.isRunning = false
+        guard result.hasStartedAt, result.hasEndedAt else { return }
+        let startedAt = result.startedAt.date
+        let endedAt = result.endedAt.date
+        call.startedAt = startedAt
+        call.endedAt = endedAt
+        if call.duration == nil, endedAt >= startedAt {
+            call.duration = .seconds(endedAt.timeIntervalSince(startedAt))
         }
     }
 

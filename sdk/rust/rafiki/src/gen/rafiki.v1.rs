@@ -63,6 +63,17 @@ pub struct ToolResultBlock {
     pub content: ::prost::alloc::vec::Vec<ContentBlock>,
     #[prost(bool, tag = "3")]
     pub is_error: bool,
+    /// started_at and ended_at bracket the tool call's execution. Both are unset
+    /// when the time is unknown. An MCP call's times are measured by the daemon's
+    /// MCP endpoint, so they are exact. A Claude Code built-in tool's times come
+    /// from Claude Code's stream events, where an agent marks every call of a
+    /// message batch as started together although it runs its MCP calls one
+    /// after the other, so a built-in tool's started_at is not an execution
+    /// order. Additive; no epoch bump.
+    #[prost(message, optional, tag = "4")]
+    pub started_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "5")]
+    pub ended_at: ::core::option::Option<::prost_types::Timestamp>,
 }
 /// ContentBlock.index is assigned by rafiki and is monotonic within a turn. It
 /// is NOT the provider's index: OpenAI puts tool_calls\[\].index in a separate

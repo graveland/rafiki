@@ -387,10 +387,19 @@ func (x *ImageBlock) GetData() []byte {
 // that returns an image (read on a PNG) is expressible. Flattening it to a
 // string would make multimodal tool output a breaking change later.
 type ToolResultBlock struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ToolUseId     string                 `protobuf:"bytes,1,opt,name=tool_use_id,json=toolUseId,proto3" json:"tool_use_id,omitempty"`
-	Content       []*ContentBlock        `protobuf:"bytes,2,rep,name=content,proto3" json:"content,omitempty"`
-	IsError       bool                   `protobuf:"varint,3,opt,name=is_error,json=isError,proto3" json:"is_error,omitempty"`
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	ToolUseId string                 `protobuf:"bytes,1,opt,name=tool_use_id,json=toolUseId,proto3" json:"tool_use_id,omitempty"`
+	Content   []*ContentBlock        `protobuf:"bytes,2,rep,name=content,proto3" json:"content,omitempty"`
+	IsError   bool                   `protobuf:"varint,3,opt,name=is_error,json=isError,proto3" json:"is_error,omitempty"`
+	// started_at and ended_at bracket the tool call's execution. Both are unset
+	// when the time is unknown. An MCP call's times are measured by the daemon's
+	// MCP endpoint, so they are exact. A Claude Code built-in tool's times come
+	// from Claude Code's stream events, where an agent marks every call of a
+	// message batch as started together although it runs its MCP calls one
+	// after the other, so a built-in tool's started_at is not an execution
+	// order. Additive; no epoch bump.
+	StartedAt     *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=started_at,json=startedAt,proto3" json:"started_at,omitempty"`
+	EndedAt       *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=ended_at,json=endedAt,proto3" json:"ended_at,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -444,6 +453,20 @@ func (x *ToolResultBlock) GetIsError() bool {
 		return x.IsError
 	}
 	return false
+}
+
+func (x *ToolResultBlock) GetStartedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.StartedAt
+	}
+	return nil
+}
+
+func (x *ToolResultBlock) GetEndedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.EndedAt
+	}
+	return nil
 }
 
 // ContentBlock.index is assigned by rafiki and is monotonic within a turn. It
@@ -2675,11 +2698,14 @@ const file_rafiki_v1_event_proto_rawDesc = "" +
 	"ImageBlock\x12\x1d\n" +
 	"\n" +
 	"media_type\x18\x01 \x01(\tR\tmediaType\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data\"\x7f\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\"\xf1\x01\n" +
 	"\x0fToolResultBlock\x12\x1e\n" +
 	"\vtool_use_id\x18\x01 \x01(\tR\ttoolUseId\x121\n" +
 	"\acontent\x18\x02 \x03(\v2\x17.rafiki.v1.ContentBlockR\acontent\x12\x19\n" +
-	"\bis_error\x18\x03 \x01(\bR\aisError\"\xda\x02\n" +
+	"\bis_error\x18\x03 \x01(\bR\aisError\x129\n" +
+	"\n" +
+	"started_at\x18\x04 \x01(\v2\x1a.google.protobuf.TimestampR\tstartedAt\x125\n" +
+	"\bended_at\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\aendedAt\"\xda\x02\n" +
 	"\fContentBlock\x12\x14\n" +
 	"\x05index\x18\x01 \x01(\x05R\x05index\x12*\n" +
 	"\x04text\x18\x02 \x01(\v2\x14.rafiki.v1.TextBlockH\x00R\x04text\x126\n" +
@@ -2896,55 +2922,57 @@ var file_rafiki_v1_event_proto_goTypes = []any{
 	(*MessageDelivered)(nil),      // 30: rafiki.v1.MessageDelivered
 	(*Event)(nil),                 // 31: rafiki.v1.Event
 	nil,                           // 32: rafiki.v1.ChildClosed.LabelsEntry
-	(*durationpb.Duration)(nil),   // 33: google.protobuf.Duration
-	(*timestamppb.Timestamp)(nil), // 34: google.protobuf.Timestamp
+	(*timestamppb.Timestamp)(nil), // 33: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),   // 34: google.protobuf.Duration
 }
 var file_rafiki_v1_event_proto_depIdxs = []int32{
 	7,  // 0: rafiki.v1.ToolResultBlock.content:type_name -> rafiki.v1.ContentBlock
-	2,  // 1: rafiki.v1.ContentBlock.text:type_name -> rafiki.v1.TextBlock
-	3,  // 2: rafiki.v1.ContentBlock.thinking:type_name -> rafiki.v1.ThinkingBlock
-	4,  // 3: rafiki.v1.ContentBlock.tool_use:type_name -> rafiki.v1.ToolUseBlock
-	5,  // 4: rafiki.v1.ContentBlock.image:type_name -> rafiki.v1.ImageBlock
-	6,  // 5: rafiki.v1.ContentBlock.tool_result:type_name -> rafiki.v1.ToolResultBlock
-	7,  // 6: rafiki.v1.UserMessage.content:type_name -> rafiki.v1.ContentBlock
-	7,  // 7: rafiki.v1.UserMessage.injected:type_name -> rafiki.v1.ContentBlock
-	7,  // 8: rafiki.v1.SystemMessage.content:type_name -> rafiki.v1.ContentBlock
-	7,  // 9: rafiki.v1.AssistantMessage.content:type_name -> rafiki.v1.ContentBlock
-	0,  // 10: rafiki.v1.AssistantMessage.stop_reason:type_name -> rafiki.v1.StopReason
-	0,  // 11: rafiki.v1.TurnEnd.stop_reason:type_name -> rafiki.v1.StopReason
-	1,  // 12: rafiki.v1.TurnEnd.usage:type_name -> rafiki.v1.Usage
-	16, // 13: rafiki.v1.TasksChanged.tasks:type_name -> rafiki.v1.TaskChange
-	33, // 14: rafiki.v1.ToolExecutionEnd.duration:type_name -> google.protobuf.Duration
-	34, // 15: rafiki.v1.Retry.resume_at:type_name -> google.protobuf.Timestamp
-	32, // 16: rafiki.v1.ChildClosed.labels:type_name -> rafiki.v1.ChildClosed.LabelsEntry
-	34, // 17: rafiki.v1.Event.ts:type_name -> google.protobuf.Timestamp
-	8,  // 18: rafiki.v1.Event.user_message:type_name -> rafiki.v1.UserMessage
-	10, // 19: rafiki.v1.Event.assistant_message:type_name -> rafiki.v1.AssistantMessage
-	11, // 20: rafiki.v1.Event.turn_start:type_name -> rafiki.v1.TurnStart
-	13, // 21: rafiki.v1.Event.content_block_delta:type_name -> rafiki.v1.ContentBlockDelta
-	12, // 22: rafiki.v1.Event.turn_end:type_name -> rafiki.v1.TurnEnd
-	14, // 23: rafiki.v1.Event.agent_status:type_name -> rafiki.v1.AgentStatus
-	19, // 24: rafiki.v1.Event.error:type_name -> rafiki.v1.ErrorEvent
-	20, // 25: rafiki.v1.Event.tool_execution_start:type_name -> rafiki.v1.ToolExecutionStart
-	21, // 26: rafiki.v1.Event.tool_execution_end:type_name -> rafiki.v1.ToolExecutionEnd
-	22, // 27: rafiki.v1.Event.retry:type_name -> rafiki.v1.Retry
-	23, // 28: rafiki.v1.Event.child_spawned:type_name -> rafiki.v1.ChildSpawned
-	24, // 29: rafiki.v1.Event.child_exited:type_name -> rafiki.v1.ChildExited
-	26, // 30: rafiki.v1.Event.compaction_boundary:type_name -> rafiki.v1.CompactionBoundary
-	27, // 31: rafiki.v1.Event.script_report:type_name -> rafiki.v1.ScriptReport
-	28, // 32: rafiki.v1.Event.script_output:type_name -> rafiki.v1.ScriptOutput
-	29, // 33: rafiki.v1.Event.operator_state:type_name -> rafiki.v1.OperatorState
-	15, // 34: rafiki.v1.Event.child_renamed:type_name -> rafiki.v1.ChildRenamed
-	17, // 35: rafiki.v1.Event.tasks_changed:type_name -> rafiki.v1.TasksChanged
-	25, // 36: rafiki.v1.Event.child_closed:type_name -> rafiki.v1.ChildClosed
-	9,  // 37: rafiki.v1.Event.system_message:type_name -> rafiki.v1.SystemMessage
-	30, // 38: rafiki.v1.Event.message_delivered:type_name -> rafiki.v1.MessageDelivered
-	18, // 39: rafiki.v1.Event.warning:type_name -> rafiki.v1.WarningEvent
-	40, // [40:40] is the sub-list for method output_type
-	40, // [40:40] is the sub-list for method input_type
-	40, // [40:40] is the sub-list for extension type_name
-	40, // [40:40] is the sub-list for extension extendee
-	0,  // [0:40] is the sub-list for field type_name
+	33, // 1: rafiki.v1.ToolResultBlock.started_at:type_name -> google.protobuf.Timestamp
+	33, // 2: rafiki.v1.ToolResultBlock.ended_at:type_name -> google.protobuf.Timestamp
+	2,  // 3: rafiki.v1.ContentBlock.text:type_name -> rafiki.v1.TextBlock
+	3,  // 4: rafiki.v1.ContentBlock.thinking:type_name -> rafiki.v1.ThinkingBlock
+	4,  // 5: rafiki.v1.ContentBlock.tool_use:type_name -> rafiki.v1.ToolUseBlock
+	5,  // 6: rafiki.v1.ContentBlock.image:type_name -> rafiki.v1.ImageBlock
+	6,  // 7: rafiki.v1.ContentBlock.tool_result:type_name -> rafiki.v1.ToolResultBlock
+	7,  // 8: rafiki.v1.UserMessage.content:type_name -> rafiki.v1.ContentBlock
+	7,  // 9: rafiki.v1.UserMessage.injected:type_name -> rafiki.v1.ContentBlock
+	7,  // 10: rafiki.v1.SystemMessage.content:type_name -> rafiki.v1.ContentBlock
+	7,  // 11: rafiki.v1.AssistantMessage.content:type_name -> rafiki.v1.ContentBlock
+	0,  // 12: rafiki.v1.AssistantMessage.stop_reason:type_name -> rafiki.v1.StopReason
+	0,  // 13: rafiki.v1.TurnEnd.stop_reason:type_name -> rafiki.v1.StopReason
+	1,  // 14: rafiki.v1.TurnEnd.usage:type_name -> rafiki.v1.Usage
+	16, // 15: rafiki.v1.TasksChanged.tasks:type_name -> rafiki.v1.TaskChange
+	34, // 16: rafiki.v1.ToolExecutionEnd.duration:type_name -> google.protobuf.Duration
+	33, // 17: rafiki.v1.Retry.resume_at:type_name -> google.protobuf.Timestamp
+	32, // 18: rafiki.v1.ChildClosed.labels:type_name -> rafiki.v1.ChildClosed.LabelsEntry
+	33, // 19: rafiki.v1.Event.ts:type_name -> google.protobuf.Timestamp
+	8,  // 20: rafiki.v1.Event.user_message:type_name -> rafiki.v1.UserMessage
+	10, // 21: rafiki.v1.Event.assistant_message:type_name -> rafiki.v1.AssistantMessage
+	11, // 22: rafiki.v1.Event.turn_start:type_name -> rafiki.v1.TurnStart
+	13, // 23: rafiki.v1.Event.content_block_delta:type_name -> rafiki.v1.ContentBlockDelta
+	12, // 24: rafiki.v1.Event.turn_end:type_name -> rafiki.v1.TurnEnd
+	14, // 25: rafiki.v1.Event.agent_status:type_name -> rafiki.v1.AgentStatus
+	19, // 26: rafiki.v1.Event.error:type_name -> rafiki.v1.ErrorEvent
+	20, // 27: rafiki.v1.Event.tool_execution_start:type_name -> rafiki.v1.ToolExecutionStart
+	21, // 28: rafiki.v1.Event.tool_execution_end:type_name -> rafiki.v1.ToolExecutionEnd
+	22, // 29: rafiki.v1.Event.retry:type_name -> rafiki.v1.Retry
+	23, // 30: rafiki.v1.Event.child_spawned:type_name -> rafiki.v1.ChildSpawned
+	24, // 31: rafiki.v1.Event.child_exited:type_name -> rafiki.v1.ChildExited
+	26, // 32: rafiki.v1.Event.compaction_boundary:type_name -> rafiki.v1.CompactionBoundary
+	27, // 33: rafiki.v1.Event.script_report:type_name -> rafiki.v1.ScriptReport
+	28, // 34: rafiki.v1.Event.script_output:type_name -> rafiki.v1.ScriptOutput
+	29, // 35: rafiki.v1.Event.operator_state:type_name -> rafiki.v1.OperatorState
+	15, // 36: rafiki.v1.Event.child_renamed:type_name -> rafiki.v1.ChildRenamed
+	17, // 37: rafiki.v1.Event.tasks_changed:type_name -> rafiki.v1.TasksChanged
+	25, // 38: rafiki.v1.Event.child_closed:type_name -> rafiki.v1.ChildClosed
+	9,  // 39: rafiki.v1.Event.system_message:type_name -> rafiki.v1.SystemMessage
+	30, // 40: rafiki.v1.Event.message_delivered:type_name -> rafiki.v1.MessageDelivered
+	18, // 41: rafiki.v1.Event.warning:type_name -> rafiki.v1.WarningEvent
+	42, // [42:42] is the sub-list for method output_type
+	42, // [42:42] is the sub-list for method input_type
+	42, // [42:42] is the sub-list for extension type_name
+	42, // [42:42] is the sub-list for extension extendee
+	0,  // [0:42] is the sub-list for field type_name
 }
 
 func init() { file_rafiki_v1_event_proto_init() }

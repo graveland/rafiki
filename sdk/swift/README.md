@@ -166,8 +166,9 @@ transcript. It reads the child and its newest history page, follows the
 child's events from the `latestOrdinal` it just read, and pages older history
 on request. `Transcript` is the value it publishes: settled `TranscriptBlock`s
 (user, assistant, system) with partial assistant text folded in, tool calls
-with their results, and `held`, the events behind the blocks, which is what a
-cache stores and what `init(held:)` restores.
+with their results (and each call's `startedAt`, `endedAt` and `duration` when
+the live events or the stored result block gave them), and `held`, the events
+behind the blocks, which is what a cache stores and what `init(held:)` restores.
 
 ```swift
 @MainActor

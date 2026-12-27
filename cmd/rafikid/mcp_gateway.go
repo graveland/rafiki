@@ -768,5 +768,9 @@ func (f *mcpFace) newGatewayServer(ctrl *Controller, p principal, gs *mcpGateway
 			return result, err
 		}
 	})
+	// Added last, which makes it the outermost: a call's measured window is its
+	// arrival to its return, the wait for the first tool list included.
+	// gatewayAllowed admits only a per-child credential.
+	srv.AddReceivingMiddleware(ctrl.mcpToolTimeMiddleware(p.ChildID))
 	return srv
 }

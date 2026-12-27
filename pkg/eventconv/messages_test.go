@@ -432,7 +432,7 @@ func TestUserMessageFromSplitsARelayedMidTurnMessage(t *testing.T) {
 		msg.ToolResult{ToolUseID: "toolu_1", Content: []msg.Block{msg.Text{Text: relayRecorded}}},
 	}}
 
-	um := eventconv.UserMessageFrom(conv.OriginClaudeCode, in)
+	um := eventconv.UserMessageFrom(conv.OriginClaudeCode, in, nil)
 
 	content := um.GetContent()
 	c.Require().Len(content, 2, "the tool result and the user's message")
@@ -448,7 +448,7 @@ func TestUserMessageFromSplitsARelayedMidTurnMessage(t *testing.T) {
 	um = eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: []msg.Block{
 		msg.ToolResult{ToolUseID: "toolu_1", Content: []msg.Block{msg.Text{Text: relayRecorded}}},
 		msg.Text{Text: "the user's next line"},
-	}})
+	}}, nil)
 	content = um.GetContent()
 	c.Require().Len(content, 3, "tool result, the relayed message, the user's next line")
 	c.Eq(int32(0), content[0].GetIndex(), "the tool result keeps index 0")
@@ -468,7 +468,7 @@ func TestUserMessageFromPutsAClaudeCompactionSummaryInInjected(t *testing.T) {
 	um := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: []msg.Block{
 		msg.Text{Text: "<system-reminder>\nctx\n</system-reminder>"},
 		msg.Text{Text: summary},
-	}})
+	}}, nil)
 
 	c.Len(um.GetContent(), 0, "nothing is the user's own text")
 	c.Require().Len(um.GetInjected(), 2, "the reminder and the summary")
@@ -483,7 +483,7 @@ func TestUserMessageFromTopLevelRelayIsUserText(t *testing.T) {
 	c := assert.NewAborting(t)
 
 	um := eventconv.UserMessageFrom(conv.OriginClaudeCode,
-		msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: relayOnly}}})
+		msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: relayOnly}}}, nil)
 
 	content := um.GetContent()
 	c.Require().Len(content, 1, "the block keeps its place")
@@ -504,7 +504,7 @@ func TestUserMessageFromBareRelay(t *testing.T) {
 	c.NoError(err)
 
 	um := eventconv.UserMessageFrom(conv.OriginClaudeCode,
-		msg.Message{Role: msg.User, Content: []msg.Block{bare("stop there"), bare(note)}})
+		msg.Message{Role: msg.User, Content: []msg.Block{bare("stop there"), bare(note)}}, nil)
 
 	c.Require().Len(um.GetContent(), 1, "the user's message")
 	c.Eq("stop there", um.GetContent()[0].GetText().GetText(), "the user's own words")
@@ -520,7 +520,7 @@ func TestUserMessageFromOrdinaryReminderStillInjected(t *testing.T) {
 
 	const ordinary = "<system-reminder>\nfoo\n</system-reminder>"
 	um := eventconv.UserMessageFrom(conv.OriginClaudeCode,
-		msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: ordinary}}})
+		msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: ordinary}}}, nil)
 
 	c.Len(um.GetContent(), 0, "a reminder is not the user's content")
 	injected := um.GetInjected()
@@ -589,7 +589,7 @@ func TestUserMessageFromClassifiesRelayedAgentMessage(t *testing.T) {
 				if shape == "tool-result" {
 					block = msg.ToolResult{ToolUseID: "toolu_fixture", Content: []msg.Block{msg.Text{Text: text}}}
 				}
-				um := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: []msg.Block{block}})
+				um := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: []msg.Block{block}}, nil)
 				content := um.GetContent()
 				if shape != "standalone-text" {
 					ck.True(len(content) > 0, "leading content survives")
@@ -636,7 +636,7 @@ func TestUserMessageFromMultipleClaudeRelayBlocks(t *testing.T) {
 		msg.Text{Text: relay("operator text")},
 		msg.Text{Text: relay(second)},
 	}
-	got := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: blocks})
+	got := eventconv.UserMessageFrom(conv.OriginClaudeCode, msg.Message{Role: msg.User, Content: blocks}, nil)
 	ck.Len(got.GetContent(), 2)
 	ck.Eq("output", got.GetContent()[0].GetToolResult().GetContent()[0].GetText().GetText())
 	ck.Eq(int32(1), got.GetContent()[1].GetIndex())

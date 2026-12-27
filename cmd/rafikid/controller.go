@@ -128,6 +128,12 @@ type Controller struct {
 	// daemon, which captures no turns and so never attributes a subagent.
 	captureStore *capture.CaptureStore
 
+	// toolTimes remembers when each tool call ran, fed by this controller's
+	// single publish path so the proxy's capture store can put the times on
+	// the row holding the call's tool_result (tool_times.go). The zero value
+	// is ready to use: a fixture has an empty registry, never a nil one.
+	toolTimes toolTimes
+
 	// convs is the daemon's one conversation store (newConvStore, built beside
 	// the pool in main.go), attached by setConvStore: the node cache this
 	// Controller's capture store writes through and every in-process fundi
@@ -1305,6 +1311,10 @@ func (c *Controller) publishEventWithSource(childID string, ev *rafikiv1.Event, 
 	// the event that ends a turn closes the span, and its own log append is
 	// still part of that turn.
 	turnSC := c.trace.TurnSpanContext(childID)
+	// Remember tool-call times from the one publication path: a captured
+	// conversation row is written when the next API call completes, long
+	// after these live events, and the row carries the times it finds here.
+	c.noteToolTimes(childID, ev)
 	// Spans are built from the same single path every consumer reads.
 	c.observeEvent(childID, ev)
 	promptSize, window := c.contextWarningSample(childID, ev)
@@ -5378,6 +5388,7 @@ func (c *Controller) Close(childID string) error {
 	// publishChildClosed).
 	c.publishChildClosed(childID)
 	c.st.Delete(childID)
+	c.toolTimes.dropChild(childID)
 	// Its span state goes with the row: a turn no exit event ever closed (for a
 	// child closed while another daemon owned its conversation) ends here.
 	c.trace.ChildGone(childID)
@@ -5613,6 +5624,7 @@ func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderTh
 	}
 	c.publishChildClosed(s.ChildID)
 	c.st.Delete(s.ChildID)
+	c.toolTimes.dropChild(s.ChildID)
 	// The row is gone for good; free whatever observer state a late event
 	// (or a send queued before the close) re-created for it.
 	c.trace.ChildGone(s.ChildID)
@@ -6596,6 +6608,9 @@ func (c *Controller) handleChildRenamed(childID, newName, previous string) {
 const renameCheckTimeout = 5 * time.Second
 
 func (c *Controller) handleChildExit(childID string, ch *child.Child) {
+	// A child that has exited cannot have its conversation captured again, so
+	// its tool-call times are no longer worth keeping.
+	c.toolTimes.dropChild(childID)
 	c.syncWorkerSilence(childID, ch, protocol.StatusExited)
 	res := ch.ExitResult()
 	c.notePinExit(childID, res.Abandoned)

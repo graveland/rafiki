@@ -65,6 +65,17 @@ type Ref struct {
 // the author and dedup is unaffected. The zero value is unclassified.
 type Origin string
 
+// ToolTime is when one tool call ran: its start and its end. A zero time is
+// unknown and is left out of what is stored. The zero ToolTime records
+// nothing.
+type ToolTime struct {
+	StartedAt time.Time
+	EndedAt   time.Time
+}
+
+// Empty reports whether neither time is known.
+func (t ToolTime) Empty() bool { return t.StartedAt.IsZero() && t.EndedAt.IsZero() }
+
 const (
 	OriginUnclassified Origin = ""
 	OriginClaudeCode   Origin = "claude-code"
@@ -84,6 +95,11 @@ type Node struct {
 	OutputTokens      *int64
 	ProviderMessageID string
 	Origin            Origin
+	// ToolTimes holds the execution times of the tool calls this node's
+	// tool_result blocks answer, keyed by tool_use id. It is stored beside
+	// the node, outside its content hash, exactly like Origin: identity must
+	// not change when a time is known.
+	ToolTimes map[string]ToolTime
 }
 
 // State is a conversation's mutable position: where its head is and which
@@ -273,6 +289,10 @@ type NewNode struct {
 	Kind              string // non-root rows only (KindCompactionTail)
 	ProviderMessageID string
 	Origin            Origin // "" = unclassified
+	// ToolTimes is the execution times of the tool calls this node's
+	// tool_result blocks answer, keyed by tool_use id. A call with neither
+	// time known has no entry. Not part of the node's path hash.
+	ToolTimes map[string]ToolTime
 }
 
 // Result is what an append did: the identity of every input node, in order,

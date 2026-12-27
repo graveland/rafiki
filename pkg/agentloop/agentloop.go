@@ -25,7 +25,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"go.graveland.dev/rafiki/pkg/conv"
+	convpkg "go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -77,11 +77,12 @@ type Events struct {
 	PendingUser func() []msg.Block
 	// OnUserRow fires once per user row the loop persists from caller-visible
 	// content — the run's prompt, a PendingUser steer, and each tool result —
-	// after the insert has committed, with the content that was stored and the
-	// committed row. Tool results fire in tool_use order, each after its own
-	// insert, from the loop's goroutine. Rows the loop fabricates (wrap-up
-	// notices, truncated-call errors) do not fire it.
-	OnUserRow func(content []msg.Block, row store.Appended)
+	// after the insert has committed, with the content that was stored, the
+	// committed row, and the tool call's execution times (nil unless the row
+	// answers a tool result). Tool results fire in tool_use order, each after
+	// its own insert, from the loop's goroutine. Rows the loop fabricates
+	// (wrap-up notices, truncated-call errors) do not fire it.
+	OnUserRow func(content []msg.Block, row store.Appended, toolTimes map[string]convpkg.ToolTime)
 	// OnAssistantRow fires after each successful LLM call, once OnTurn has run
 	// and the assistant row is committed.
 	OnAssistantRow func(resp *msg.Response, row store.Appended)
@@ -130,9 +131,9 @@ func (e *Events) toolEnd(id, name string, result toolmeta.Result, err error) {
 	}
 }
 
-func (e *Events) userRow(content []msg.Block, row store.Appended) {
+func (e *Events) userRow(content []msg.Block, row store.Appended, toolTimes map[string]convpkg.ToolTime) {
 	if e != nil && e.OnUserRow != nil {
-		e.OnUserRow(content, row)
+		e.OnUserRow(content, row, toolTimes)
 	}
 }
 
@@ -148,7 +149,7 @@ func appendUser(ctx context.Context, conv *llm.Conversation, ev *Events, content
 	if err != nil {
 		return store.Appended{}, err
 	}
-	ev.userRow(content, row)
+	ev.userRow(content, row, nil)
 	return row, nil
 }
 
@@ -343,7 +344,7 @@ type orphan struct {
 // assistant message is a clean end-of-conversation text (no tool_use, final
 // row, stop reason end_turn), its text is returned instead — a truncated or
 // unknown stop reason is never treated as completion.
-func analyzeOrphans(history []*conv.Node) ([]orphan, *string) {
+func analyzeOrphans(history []*convpkg.Node) ([]orphan, *string) {
 	lastAssistant := -1
 	for i := len(history) - 1; i >= 0; i-- {
 		if history[i].Msg.Role == msg.Assistant {
@@ -694,6 +695,7 @@ func exclusiveBatch(ev *Events, uses []toolUse) bool {
 func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *Events, uses []toolUse) (bool, error) {
 	results := make([]msg.ToolResult, len(uses))
 	terminal := make([]bool, len(uses))
+	toolTimes := make([]map[string]convpkg.ToolTime, len(uses))
 	done := make([]chan struct{}, len(uses))
 	for i := range done {
 		done[i] = make(chan struct{})
@@ -713,6 +715,7 @@ func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *
 				defer close(done[i])
 				emitMu.Lock()
 				ev.toolCall(use.name, use.input)
+				start := time.Now()
 				ev.toolStart(use.id, use.name, use.input)
 				emitMu.Unlock()
 
@@ -738,8 +741,13 @@ func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *
 				emitMu.Lock()
 				ev.toolResult(use.name, result, err)
 				ev.toolEnd(use.id, use.name, result, err)
+				end := time.Now()
 				emitMu.Unlock()
 
+				// The call's own window, taken where the live progress events
+				// are emitted: each goroutine writes its own slot and close(done)
+				// publishes it to the writer loop.
+				toolTimes[i] = map[string]convpkg.ToolTime{use.id: {StartedAt: start, EndedAt: end}}
 				results[i] = toolResultBlock(use.id, delivery, err != nil)
 				return nil // a failed tool is a marked result, never a group error
 			})
@@ -751,14 +759,14 @@ func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *
 	for i := range uses {
 		<-done[i]
 		endTurn = endTurn || terminal[i]
-		content, row, err := persistToolResult(ctx, conv, tools, results[i], !terminal[i])
+		content, row, err := persistToolResult(ctx, conv, tools, results[i], !terminal[i], toolTimes[i])
 		if err != nil {
 			persistErr = err
 			cancel()
 			break
 		}
 		emitMu.Lock()
-		ev.userRow(content, row)
+		ev.userRow(content, row, toolTimes[i])
 		emitMu.Unlock()
 	}
 	<-launched
@@ -768,11 +776,14 @@ func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *
 
 type userRowAppender interface {
 	AppendUser(context.Context, []msg.Block) (store.Appended, error)
+	// AppendUserWithToolTimes is AppendUser with the execution times of the
+	// tool calls the row answers, so the stored node carries them.
+	AppendUserWithToolTimes(context.Context, []msg.Block, map[string]convpkg.ToolTime) (store.Appended, error)
 }
 
 // Reserve at the ordered write boundary: no later batch member can hold a
 // claim when an earlier write fails. The observer gets the committed text.
-func persistToolResult(ctx context.Context, conv userRowAppender, tools ToolSet, result msg.ToolResult, nonterminal bool) ([]msg.Block, store.Appended, error) {
+func persistToolResult(ctx context.Context, conv userRowAppender, tools ToolSet, result msg.ToolResult, nonterminal bool, toolTimes map[string]convpkg.ToolTime) ([]msg.Block, store.Appended, error) {
 	last := len(result.Content) - 1 // toolResultBlock always adds a final text block
 	text := result.Content[last].(msg.Text)
 	var finish func(bool)
@@ -787,7 +798,13 @@ func persistToolResult(ctx context.Context, conv userRowAppender, tools ToolSet,
 	}
 	result.Content[last] = text
 	content := []msg.Block{result}
-	row, err := conv.AppendUser(ctx, content)
+	var row store.Appended
+	var err error
+	if len(toolTimes) > 0 {
+		row, err = conv.AppendUserWithToolTimes(ctx, content, toolTimes)
+	} else {
+		row, err = conv.AppendUser(ctx, content)
+	}
 	delivered = err == nil
 	return content, row, err
 }

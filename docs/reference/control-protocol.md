@@ -604,6 +604,27 @@ must not omit the row.
 Because several rows can share a `ts` (a transaction's rows share one), `ts`
 identifies a message together with its position and role, not alone.
 
+A `tool_result` block carries `started_at` and `ended_at` when the daemon knows
+when the call ran: both unset when unknown, one unset when only that half was
+seen. They are copied from the row's `tool_times` column (`conv.Node.ToolTimes`)
+in the one node conversion, so `GetHistory`, the live fundi `UserMessage` and a
+replayed event reference agree.
+
+An MCP call's times are exact: Claude Code sends each `tools/call` with the
+issuing tool_use id in `params._meta["claudecode/toolUseId"]` and the next call
+of a batch only after the previous one returned, so the daemon's MCP endpoint
+measures every call's own start and end (on both the MCP face and the
+per-server gateway). Claude Code's built-in tools carry the times of its stream
+events, where an agent marks every call of one message as started together
+although it runs its MCP calls one after the other, so a built-in tool's
+`started_at` is not an execution order.
+
+A client must not mix a live time with a block time. When the result block has
+BOTH times, they are the call's own and replace the live `startedAt`/`endedAt`;
+the duration is a live `ToolExecutionEnd` event's own non-zero duration when
+there was one, otherwise the block's end minus its start. When the block does
+not have both, derive nothing from it.
+
 **Fundi children.** A fundi child publishes a message event
 only after the row it describes has been inserted, and takes `ts` from that
 insert's `RETURNING created_at` (`conv.Handle.Append`; a node
@@ -4177,7 +4198,7 @@ Every event payload is classified into a tier:
 
 | Event | Tier | Purpose |
 |---|---|---|
-| `UserMessage` | durable | User prompt message (`ts` is its row's `created_at` — see "Message events"); attached images ride as `ImageBlock` content ahead of the text, live and in `GetHistory`. A `tool_result` rides a `UserMessage` too, and a tool's own images (a `read` of a PNG) ride inside its `ToolResultBlock` the same way. Text nobody typed — the harness's reminders and the daemon's own injected messages — rides `injected` instead of `content`, split out with its wrapper removed and carrying `injected_kind` (see "Injected text is split out"); every block in both lists keeps its `index` in the stored message. `message_id` names the inbox row the message delivered, set only on a claude main-thread capture the daemon linked and empty on every history read (see "`UserMessage.message_id`") |
+| `UserMessage` | durable | User prompt message (`ts` is its row's `created_at` — see "Message events"); attached images ride as `ImageBlock` content ahead of the text, live and in `GetHistory`. A `tool_result` rides a `UserMessage` too, with the call's `started_at`/`ended_at` when known (see "Message events"), and a tool's own images (a `read` of a PNG) ride inside its `ToolResultBlock` the same way. Text nobody typed — the harness's reminders and the daemon's own injected messages — rides `injected` instead of `content`, split out with its wrapper removed and carrying `injected_kind` (see "Injected text is split out"); every block in both lists keeps its `index` in the stored message. `message_id` names the inbox row the message delivered, set only on a claude main-thread capture the daemon linked and empty on every history read (see "`UserMessage.message_id`") |
 | `SystemMessage` | durable | A persisted `system`-role row: a message the child's harness injected (a heartbeat nudge, an environment update, a file-changed notice), not something the user typed. Same `ts` rule as the other message events. Clients may render it distinctly and hide it by default; it is real history and is never omitted from `GetHistory` |
 | `AssistantMessage` | durable | Assistant response message |
 | `TurnStart` | durable | Start of an agent turn, emitted once per turn by both model-backed kinds: a fundi turn opens at `Emitter.AgentStart` (`pkg/fundi/emit.go`) before its first request, so `model` is unset there; a claude turn opens at prompt delivery — its prompt echo (`OutboundEchoNative`, `pkg/child/provider_claude_state.go`), before the first model request reaches the proxy — so `model` is unset there too, and the first assistant frame (which names one) does not reopen it. A second prompt/steer inside the same turn publishes no second `TurnStart`. `turn_id` is unset on both, since no producer mints one and `TurnEnd` carries none either |

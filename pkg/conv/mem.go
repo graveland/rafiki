@@ -314,6 +314,7 @@ func (m *MemBackend) Commit(ctx context.Context, commit Commit) (time.Time, erro
 		n := *row
 		n.Content = append([]byte(nil), row.Content...)
 		n.ToolUseIDs = append([]string(nil), row.ToolUseIDs...)
+		n.ToolTimes = copyToolTimes(row.ToolTimes)
 		n.ConversationID = commit.ConversationID
 		n.CreatedAt = created
 		c.nodes = append(c.nodes, &n)

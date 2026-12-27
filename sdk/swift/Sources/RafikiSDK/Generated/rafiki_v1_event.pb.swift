@@ -225,9 +225,37 @@ public nonisolated struct Rafiki_V1_ToolResultBlock: Sendable {
 
   public var isError: Bool = false
 
+  /// started_at and ended_at bracket the tool call's execution. Both are unset
+  /// when the time is unknown. An MCP call's times are measured by the daemon's
+  /// MCP endpoint, so they are exact. A Claude Code built-in tool's times come
+  /// from Claude Code's stream events, where an agent marks every call of a
+  /// message batch as started together although it runs its MCP calls one
+  /// after the other, so a built-in tool's started_at is not an execution
+  /// order. Additive; no epoch bump.
+  public var startedAt: SwiftProtobuf.Google_Protobuf_Timestamp {
+    get {_startedAt ?? SwiftProtobuf.Google_Protobuf_Timestamp()}
+    set {_startedAt = newValue}
+  }
+  /// Returns true if `startedAt` has been explicitly set.
+  public var hasStartedAt: Bool {self._startedAt != nil}
+  /// Clears the value of `startedAt`. Subsequent reads from it will return its default value.
+  public mutating func clearStartedAt() {self._startedAt = nil}
+
+  public var endedAt: SwiftProtobuf.Google_Protobuf_Timestamp {
+    get {_endedAt ?? SwiftProtobuf.Google_Protobuf_Timestamp()}
+    set {_endedAt = newValue}
+  }
+  /// Returns true if `endedAt` has been explicitly set.
+  public var hasEndedAt: Bool {self._endedAt != nil}
+  /// Clears the value of `endedAt`. Subsequent reads from it will return its default value.
+  public mutating func clearEndedAt() {self._endedAt = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _startedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
+  fileprivate var _endedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
 }
 
 /// ContentBlock.index is assigned by rafiki and is monotonic within a turn. It
@@ -1418,7 +1446,7 @@ nonisolated extension Rafiki_V1_ImageBlock: SwiftProtobuf.Message, SwiftProtobuf
 
 nonisolated extension Rafiki_V1_ToolResultBlock: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ToolResultBlock"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_use_id\0\u{1}content\0\u{3}is_error\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}tool_use_id\0\u{1}content\0\u{3}is_error\0\u{3}started_at\0\u{3}ended_at\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1429,12 +1457,18 @@ nonisolated extension Rafiki_V1_ToolResultBlock: SwiftProtobuf.Message, SwiftPro
       case 1: try { try decoder.decodeSingularStringField(value: &self.toolUseID) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.content) }()
       case 3: try { try decoder.decodeSingularBoolField(value: &self.isError) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._startedAt) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._endedAt) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.toolUseID.isEmpty {
       try visitor.visitSingularStringField(value: self.toolUseID, fieldNumber: 1)
     }
@@ -1444,6 +1478,12 @@ nonisolated extension Rafiki_V1_ToolResultBlock: SwiftProtobuf.Message, SwiftPro
     if self.isError != false {
       try visitor.visitSingularBoolField(value: self.isError, fieldNumber: 3)
     }
+    try { if let v = self._startedAt {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
+    try { if let v = self._endedAt {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -1451,6 +1491,8 @@ nonisolated extension Rafiki_V1_ToolResultBlock: SwiftProtobuf.Message, SwiftPro
     if lhs.toolUseID != rhs.toolUseID {return false}
     if lhs.content != rhs.content {return false}
     if lhs.isError != rhs.isError {return false}
+    if lhs._startedAt != rhs._startedAt {return false}
+    if lhs._endedAt != rhs._endedAt {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

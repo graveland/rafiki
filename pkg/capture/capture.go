@@ -33,12 +33,34 @@ type CaptureStore struct {
 	convs      *conv.Store
 	memo       *captureMemo
 	usageWrite UsageWriteHook
+	// toolTimes answers the recorded execution times of a conversation's tool
+	// calls; nil stores none.
+	toolTimes ToolTimeLookup
 	// resolveThreadFn is a test seam; nil means resolveThread.
 	resolveThreadFn func(ctx context.Context, session, convID, turnID, prevMessageID string, isSubagent bool) (string, error)
 }
 
 func NewCaptureStore(pool *pgxpool.Pool) *CaptureStore {
 	return &CaptureStore{pool: pool, convs: conv.NewStore(store.NewConvBackend(pool), conv.Options{}), memo: newCaptureMemo()}
+}
+
+// ToolTimeLookup answers the recorded start and end of tool calls for the
+// child a conversation belongs to, keyed by tool_use id. The first argument is
+// the conversation's session (its external_ref, the X-Rafiki-Session the row
+// was created with): a claude child's root thread is the child id the tool
+// time registry is keyed by, and a native subagent thread's branch is its own
+// "<childID>:<threadID>" child, which the lookup answers from the parent
+// child's MCP endpoint measurements (an MCP call arrives on the parent's
+// credential). An id the lookup does not know is absent from the map; a
+// missing time is never an error.
+type ToolTimeLookup func(session string, toolUseIDs []string) map[string]conv.ToolTime
+
+// WithToolTimes returns a copy of s that records tool-call times from lookup
+// on the rows holding tool_result blocks. A nil lookup records none.
+func (s *CaptureStore) WithToolTimes(lookup ToolTimeLookup) *CaptureStore {
+	cp := *s
+	cp.toolTimes = lookup
+	return &cp
 }
 
 // UsageWriteHook starts an invalidation window for a conversation's usage.
@@ -730,7 +752,94 @@ func (s *CaptureStore) planRequest(ctx context.Context, h *conv.Handle, convID s
 		}
 		return conv.Append{ParentID: head}, nil
 	}
-	return s.planAttach(ctx, h, convID, createdAt, msgs, prevMessageID)
+	plan, err := s.planAttach(ctx, h, convID, createdAt, msgs, prevMessageID)
+	if err != nil {
+		return conv.Append{}, err
+	}
+	s.attachToolTimes(ctx, convID, plan.Nodes)
+	return plan, nil
+}
+
+// attachToolTimes sets the recorded execution times on the plan's nodes that
+// hold tool_result blocks, keyed by tool_use id. It is best-effort: a nil
+// lookup, a conversation with no session, a lookup miss or a read failure
+// stores nothing and never fails or delays the turn. An entry is never
+// consumed, so a retried commit finds it again.
+func (s *CaptureStore) attachToolTimes(ctx context.Context, convID string, nodes []conv.NewNode) {
+	if s.toolTimes == nil || len(nodes) == 0 {
+		return
+	}
+	byNode := make([][]string, len(nodes))
+	var all []string
+	for i := range nodes {
+		ids := toolResultIDs(nodes[i].Content)
+		if len(ids) == 0 {
+			continue
+		}
+		byNode[i] = ids
+		all = append(all, ids...)
+	}
+	if len(all) == 0 {
+		return
+	}
+	session := s.conversationSession(ctx, convID)
+	if session == "" {
+		return
+	}
+	times := s.toolTimes(session, all)
+	if len(times) == 0 {
+		return
+	}
+	for i, ids := range byNode {
+		for _, id := range ids {
+			t, ok := times[id]
+			if !ok || t.Empty() {
+				continue
+			}
+			if nodes[i].ToolTimes == nil {
+				nodes[i].ToolTimes = make(map[string]conv.ToolTime, len(ids))
+			}
+			nodes[i].ToolTimes[id] = t
+		}
+	}
+}
+
+// conversationSession returns the session a conversation is correlated to: its
+// external_ref, the X-Rafiki-Session the proxy created the row with. For a
+// claude child that is the child id the tool-time registry is keyed by; for a
+// native subagent thread's branch it is "<childID>:<threadID>", the thread's
+// own child id, and the registry's lookup decides what a thread may borrow
+// from its parent (only MCP endpoint-measured entries). "" when the
+// conversation carries none or the read fails.
+func (s *CaptureStore) conversationSession(ctx context.Context, convID string) string {
+	var ref string
+	if err := s.pool.QueryRow(ctx,
+		`SELECT coalesce(external_ref, '') FROM conversations.conversation WHERE id = $1::uuid`,
+		convID).Scan(&ref); err != nil {
+		slog.Debug("capture: read conversation session for tool times", "conversation", convID, "error", err)
+		return ""
+	}
+	return ref
+}
+
+// toolResultIDs returns the tool_use ids of a stored message content's
+// tool_result blocks, in order. Content of another shape (a plain string, a
+// non-Anthropic block list) has none. It never fails: tool times are optional.
+func toolResultIDs(content []byte) []string {
+	var blocks []struct {
+		Type      string `json:"type"`
+		ToolUseID string `json:"tool_use_id"`
+	}
+	if err := json.Unmarshal(content, &blocks); err != nil {
+		return nil
+	}
+	var ids []string
+	for _, b := range blocks {
+		if b.Type == "tool_result" && b.ToolUseID != "" {
+			ids = append(ids, b.ToolUseID)
+		}
+	}
+	return ids
 }
 
 // requestHead is the node a request carrying no messages hangs its reply under:

@@ -1,5 +1,5 @@
 import { create } from '@bufbuild/protobuf'
-import { DurationSchema } from '@bufbuild/protobuf/wkt'
+import { DurationSchema, TimestampSchema } from '@bufbuild/protobuf/wkt'
 import { Code, ConnectError } from '@connectrpc/connect'
 import { expect, it, vi } from 'vitest'
 import { ChildSummarySchema } from '../gen/rafiki/v1/control_pb'
@@ -12,7 +12,9 @@ import {
   MessageDeliveredSchema,
   SystemMessageSchema,
   TextBlockSchema,
+  ToolExecutionEndSchema,
   ToolResultBlockSchema,
+  ToolUseBlockSchema,
   UserMessageSchema,
 } from '../gen/rafiki/v1/event_pb'
 import { parseRoute, transcriptPanes } from './router'
@@ -517,6 +519,132 @@ it('tool duration folds nanos, and zero or unset is undefined (never 0ms)', () =
   expect(toolDurationMs(create(DurationSchema, { seconds: 2n, nanos: 0 }))).toBe(2000)
   expect(toolDurationMs(create(DurationSchema, { seconds: 0n, nanos: 500_000_000 }))).toBe(500)
   expect(toolDurationMs(create(DurationSchema, { seconds: 1n, nanos: 250_000_000 }))).toBe(1250)
+})
+
+it('a stored tool_result carries its call times into the duration', async () => {
+  const start = create(TimestampSchema, { seconds: 1_700_000_000n, nanos: 0 })
+  const end = create(TimestampSchema, { seconds: 1_700_000_003n, nanos: 500_000_000 })
+  const toolUse = create(ContentBlockSchema, {
+    block: { case: 'toolUse', value: create(ToolUseBlockSchema, { id: 't1', name: 'bash', inputJson: '{}' }) },
+  })
+  const result = create(ContentBlockSchema, {
+    block: {
+      case: 'toolResult',
+      value: create(ToolResultBlockSchema, { toolUseId: 't1', startedAt: start, endedAt: end }),
+    },
+  })
+  const events = [
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 0,
+      payload: {
+        case: 'assistantMessage',
+        value: create(AssistantMessageSchema, { content: [toolUse] }),
+      },
+    }),
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 1,
+      payload: { case: 'userMessage', value: create(UserMessageSchema, { content: [result] }) },
+    }),
+  ]
+  const { control } = fakeControl({ stream: (_i, o) => replay(events, o?.signal) })
+  const conversation = new Conversation('c', { control })
+  await conversation.open()
+  await flush()
+  const call = conversation.blocks[0].toolCalls[0]
+  expect(call.hasResult).toBe(true)
+  expect(call.durationMs).toBe(3500)
+  conversation.dispose()
+})
+
+it('a live tool duration outranks the stored result times', async () => {
+  const start = create(TimestampSchema, { seconds: 1_700_000_000n, nanos: 0 })
+  const end = create(TimestampSchema, { seconds: 1_700_000_003n, nanos: 500_000_000 })
+  const toolUse = create(ContentBlockSchema, {
+    block: { case: 'toolUse', value: create(ToolUseBlockSchema, { id: 't1', name: 'bash', inputJson: '{}' }) },
+  })
+  const result = create(ContentBlockSchema, {
+    block: {
+      case: 'toolResult',
+      value: create(ToolResultBlockSchema, { toolUseId: 't1', startedAt: start, endedAt: end }),
+    },
+  })
+  const events = [
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 0,
+      payload: {
+        case: 'assistantMessage',
+        value: create(AssistantMessageSchema, { content: [toolUse] }),
+      },
+    }),
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 1,
+      payload: {
+        case: 'toolExecutionEnd',
+        value: create(ToolExecutionEndSchema, {
+          toolUseId: 't1',
+          duration: create(DurationSchema, { seconds: 2n, nanos: 0 }),
+        }),
+      },
+    }),
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 2,
+      payload: { case: 'userMessage', value: create(UserMessageSchema, { content: [result] }) },
+    }),
+  ]
+  const { control } = fakeControl({ stream: (_i, o) => replay(events, o?.signal) })
+  const conversation = new Conversation('c', { control })
+  await conversation.open()
+  await flush()
+  expect(conversation.blocks[0].toolCalls[0].durationMs).toBe(2000)
+  conversation.dispose()
+})
+
+it('a late live tool event without a duration keeps the result block duration', async () => {
+  const start = create(TimestampSchema, { seconds: 1_700_000_000n, nanos: 0 })
+  const end = create(TimestampSchema, { seconds: 1_700_000_003n, nanos: 500_000_000 })
+  const toolUse = create(ContentBlockSchema, {
+    block: { case: 'toolUse', value: create(ToolUseBlockSchema, { id: 't1', name: 'bash', inputJson: '{}' }) },
+  })
+  const result = create(ContentBlockSchema, {
+    block: {
+      case: 'toolResult',
+      value: create(ToolResultBlockSchema, { toolUseId: 't1', startedAt: start, endedAt: end }),
+    },
+  })
+  const events = [
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 0,
+      payload: {
+        case: 'assistantMessage',
+        value: create(AssistantMessageSchema, { content: [toolUse] }),
+      },
+    }),
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 1,
+      payload: { case: 'userMessage', value: create(UserMessageSchema, { content: [result] }) },
+    }),
+    create(EventSchema, {
+      childId: 'c',
+      ordinal: 2,
+      payload: {
+        case: 'toolExecutionEnd',
+        value: create(ToolExecutionEndSchema, { toolUseId: 't1' }),
+      },
+    }),
+  ]
+  const { control } = fakeControl({ stream: (_i, o) => replay(events, o?.signal) })
+  const conversation = new Conversation('c', { control })
+  await conversation.open()
+  await flush()
+  expect(conversation.blocks[0].toolCalls[0].durationMs).toBe(3500)
+  conversation.dispose()
 })
 
 it('router dedupes repeated ids, preserving order, and drops garbage', () => {

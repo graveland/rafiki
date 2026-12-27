@@ -95,7 +95,7 @@ func EventFromNode(childID string, n *conv.Node) *rafikiv1.Event {
 		}
 	default:
 		ev.Payload = &rafikiv1.Event_UserMessage{
-			UserMessage: UserMessageFrom(n.Origin, n.Msg),
+			UserMessage: UserMessageFrom(n.Origin, n.Msg, n.ToolTimes),
 		}
 	}
 	return ev
@@ -164,7 +164,9 @@ func CompactionSummaryText(origin conv.Origin, m msg.Message) string {
 
 // UserMessageFrom builds the wire message for one user-role row: the user's own
 // blocks in content, the harness-injected ones in injected, wrapper removed and
-// kind recorded.
+// kind recorded. toolTimes, when non-nil, are the tool-call times of the node
+// the message came from; a tool_result block whose tool_use id has times
+// carries them.
 //
 // It is the ONE split. A live turn (the fundi emitter) and a history read
 // (EventsFromNodes) both call it, because they used to disagree: the live path
@@ -183,12 +185,12 @@ func CompactionSummaryText(origin conv.Origin, m msg.Message) string {
 // in content; a rafiki agent-message envelope goes in injected. This is a
 // display heuristic, not authenticated attribution: capture cannot distinguish
 // a reminder appended by Claude Code from identical text in tool output.
-func UserMessageFrom(origin conv.Origin, m msg.Message) *rafikiv1.UserMessage {
+func UserMessageFrom(origin conv.Origin, m msg.Message, toolTimes map[string]conv.ToolTime) *rafikiv1.UserMessage {
 	h := harness.For(origin)
 	m, relays := h.SplitRelays(m)
 	marked := h.Mark(m)
 	var content, injected []*rafikiv1.ContentBlock
-	for _, cb := range BlocksFromMsg(marked) {
+	for _, cb := range blocksFromMsg(marked, toolTimes) {
 		t, isText := marked.Content[int(cb.Index)].(msg.Text)
 		if isText && t.Injected {
 			// A clock line sits outside the envelope in the stored text; it

@@ -649,6 +649,7 @@ func (c *Controller) closeNativeChildClaimed(childID string) error {
 	// subscriber still drawing the row needs.
 	c.publishChildClosed(childID)
 	c.st.Delete(childID)
+	c.toolTimes.dropChild(childID)
 	// A thread child is gone with its session, so its observer state (a turn
 	// its sub-agent frames opened) goes too.
 	c.trace.ChildGone(childID)

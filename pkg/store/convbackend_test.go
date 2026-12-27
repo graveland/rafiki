@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/conv/convtest"
 	"go.graveland.dev/rafiki/pkg/convtree"
+	"go.graveland.dev/rafiki/pkg/eventconv"
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 )
@@ -423,6 +424,81 @@ func TestStoredResponsesSignatureSurvivesTheTreeRoundTrip(t *testing.T) {
 	reencoded, err := msganthropic.EncodeContent(stored[0].Msg)
 	c.NoError(err, "re-encode the loaded content")
 	c.StrContains(string(reencoded), signature, "the signature survives re-encoding")
+}
+
+// TestMessageToolTimesRoundTrip pins the tool_times column through a real
+// server: a tool_result node appended with times reads back with them from
+// history, the history event carries started_at and ended_at on the
+// tool_result block, and the same content without times hashes identically.
+func TestMessageToolTimesRoundTrip(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := leasePool(t)
+	ctx := context.Background()
+	convID := cleanConversation(t, pool)
+	convs := conv.NewStore(NewConvBackend(pool), conv.Options{})
+	handle := convs.Open(convID, conv.AsOwner())
+
+	start := time.Date(2026, 2, 3, 4, 5, 6, 700000000, time.UTC)
+	end := start.Add(1500 * time.Millisecond)
+	result := msg.Message{Role: msg.User, Content: []msg.Block{
+		msg.ToolResult{ToolUseID: "toolu_1", Content: []msg.Block{msg.Text{Text: "ok"}}},
+	}}
+	res, err := handle.Append(ctx, conv.Append{FromHead: true, Nodes: []conv.NewNode{{
+		Msg:       result,
+		ToolTimes: map[string]conv.ToolTime{"toolu_1": {StartedAt: start, EndedAt: end}},
+	}}})
+	c.NoError(err, "append with times")
+	c.Require().Len(res.Nodes, 1, "one node")
+
+	stored, err := convs.Transcript(ctx, convID)
+	c.Require().NoError(err, "Transcript")
+	c.Require().Len(stored, 1, "rows")
+	tt, ok := stored[0].ToolTimes["toolu_1"]
+	c.True(ok, "the stored node carries the call's times: %v", stored[0].ToolTimes)
+	c.True(tt.StartedAt.Equal(start), "started_at round-trips: %v", tt.StartedAt)
+	c.True(tt.EndedAt.Equal(end), "ended_at round-trips: %v", tt.EndedAt)
+
+	events := eventconv.EventsFromNodes("c_1", stored)
+	c.Require().Len(events, 1, "one history event")
+	blocks := events[0].GetUserMessage().GetContent()
+	c.Require().Len(blocks, 1, "one block")
+	tr := blocks[0].GetToolResult()
+	c.Require().NotNil(tr, "the block is a tool_result")
+	c.Require().NotNil(tr.StartedAt, "started_at on the history event")
+	c.Require().NotNil(tr.EndedAt, "ended_at on the history event")
+	c.True(tr.StartedAt.AsTime().Equal(start), "event started_at %v != %v", tr.StartedAt.AsTime(), start)
+	c.True(tr.EndedAt.AsTime().Equal(end), "event ended_at %v != %v", tr.EndedAt.AsTime(), end)
+
+	// The column holds the documented shape, and a message with no timed call
+	// stores SQL NULL.
+	var raw *string
+	c.NoError(pool.QueryRow(ctx,
+		`SELECT tool_times::text FROM conversations.conversation_message WHERE id = $1::uuid`,
+		res.Nodes[0].ID).Scan(&raw), "read tool_times of the timed node")
+	c.Require().NotNil(raw, "a node with times stores them")
+	var shape map[string]map[string]string
+	c.Require().NoError(json.Unmarshal([]byte(*raw), &shape), "tool_times is a JSON object: %s", *raw)
+	c.Len(shape, 1, "one call")
+	c.Eq(start.UTC().Format(time.RFC3339Nano), shape["toolu_1"]["started_at"], "stored started_at")
+	c.Eq(end.UTC().Format(time.RFC3339Nano), shape["toolu_1"]["ended_at"], "stored ended_at")
+
+	plain, err := handle.Append(ctx, conv.Append{FromHead: true, Nodes: []conv.NewNode{{
+		Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: "no tools"}}},
+	}}})
+	c.NoError(err, "append without times")
+	var none *string
+	c.NoError(pool.QueryRow(ctx,
+		`SELECT tool_times::text FROM conversations.conversation_message WHERE id = $1::uuid`,
+		plain.Nodes[0].ID).Scan(&none), "read tool_times of the untimed node")
+	c.Nil(none, "a message with no timed call stores NULL")
+
+	// The same message content without times in another conversation is the
+	// same node: times are outside the path hash.
+	otherID := cleanConversation(t, pool)
+	other, err := conv.NewStore(NewConvBackend(pool), conv.Options{}).Open(otherID, conv.AsOwner()).
+		Append(ctx, conv.Append{FromHead: true, Nodes: []conv.NewNode{{Msg: result}}})
+	c.NoError(err, "append without times")
+	c.EqDeep(res.Nodes[0].PathHash, other.Nodes[0].PathHash, "times are outside the path hash")
 }
 
 // TestConvBackendFetchReturnsTheStoredRendering pins Content to the column's

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/toolmeta"
@@ -16,6 +17,10 @@ import (
 type appendToolRow func(context.Context, []msg.Block) (store.Appended, error)
 
 func (f appendToolRow) AppendUser(ctx context.Context, b []msg.Block) (store.Appended, error) {
+	return f(ctx, b)
+}
+
+func (f appendToolRow) AppendUserWithToolTimes(ctx context.Context, b []msg.Block, _ map[string]conv.ToolTime) (store.Appended, error) {
 	return f(ctx, b)
 }
 

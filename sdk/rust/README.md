@@ -764,7 +764,10 @@ choice. Fundi children meet this today;
 a claude child's live `ts` is still the claude stream's time, not the row's.
 Rows written in one transaction share a `ts`, so match on `ts` plus position
 and role. A fundi tool result is its own `UserMessage` (a `tool_result` block),
-published in tool_use order; steers drained together are one merged event.
+published in tool_use order; steers drained together are one merged event. A
+`tool_result` block carries `started_at` and `ended_at` when the daemon recorded
+when the call ran (both unset when unknown), so a history read still knows each
+call's timing after a reload.
 
 `message_delivered` (`pb::event::Payload::MessageDelivered`) is a durable
 ACCEPTANCE RECEIPT, and it is not a message: `message_id` is the inbox row id

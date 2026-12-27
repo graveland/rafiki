@@ -884,6 +884,13 @@ func applyToolResult(call *ToolCall, tr *rafikiv1.ToolResultBlock) {
 	// tool_execution_end event.
 	call.IsError = call.IsError || tr.GetIsError()
 	call.Running = false
+	// A result block from history carries the call's start and end; a duration
+	// comes from them only when no live tool_execution_end already gave one.
+	if call.DurationMs == 0 && tr.GetStartedAt() != nil && tr.GetEndedAt() != nil {
+		if d := tr.GetEndedAt().AsTime().Sub(tr.GetStartedAt().AsTime()); d > 0 {
+			call.DurationMs = d.Milliseconds()
+		}
+	}
 }
 
 func (s *Session) applyAssistantMessage(am *rafikiv1.AssistantMessage) {
@@ -911,10 +918,7 @@ func (s *Session) applyAssistantMessage(am *rafikiv1.AssistantMessage) {
 		case *rafikiv1.ContentBlock_ToolResult:
 			for i := range block.ToolCalls {
 				if block.ToolCalls[i].ID == b.ToolResult.GetToolUseId() {
-					block.ToolCalls[i].IsError = b.ToolResult.GetIsError()
-					block.ToolCalls[i].Result = TextFromContent(b.ToolResult.GetContent())
-					block.ToolCalls[i].HasResult = true
-					block.ToolCalls[i].Images = imagesFrom(b.ToolResult.GetContent())
+					applyToolResult(&block.ToolCalls[i], b.ToolResult)
 				}
 			}
 		}
@@ -1048,7 +1052,11 @@ func (s *Session) applyToolEnd(te *rafikiv1.ToolExecutionEnd) {
 	for i := range last.ToolCalls {
 		if last.ToolCalls[i].ID == te.GetToolUseId() {
 			last.ToolCalls[i].Running = false
-			last.ToolCalls[i].DurationMs = te.GetDuration().AsDuration().Milliseconds()
+			// A zero duration means the start was never seen, so it is no
+			// duration to record: a duration taken from a result block stays.
+			if d := te.GetDuration().AsDuration(); d > 0 {
+				last.ToolCalls[i].DurationMs = d.Milliseconds()
+			}
 			last.ToolCalls[i].IsError = te.GetIsError()
 		}
 	}

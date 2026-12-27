@@ -521,7 +521,15 @@ func (conv *Conversation) Send(ctx context.Context, userContent []msg.Block, opt
 // identity (see store.Appended; a store-less conversation reports the
 // wall-clock time of the append).
 func (conv *Conversation) AppendUser(ctx context.Context, content []msg.Block) (store.Appended, error) {
-	row, err := conv.appendMessage(ctx, msg.Message{Role: msg.User, Content: content}, nil, "")
+	return conv.AppendUserWithToolTimes(ctx, content, nil)
+}
+
+// AppendUserWithToolTimes is AppendUser for a row answering tool calls: the
+// stored node carries the calls' execution times, keyed by tool_use id, so a
+// transcript read back later still knows when each call ran. A nil or empty
+// map stores none. The times are outside the node's path hash.
+func (conv *Conversation) AppendUserWithToolTimes(ctx context.Context, content []msg.Block, toolTimes map[string]convpkg.ToolTime) (store.Appended, error) {
+	row, err := conv.appendMessage(ctx, msg.Message{Role: msg.User, Content: content}, nil, "", toolTimes)
 	if err != nil {
 		return store.Appended{}, fmt.Errorf("llm: %w", err)
 	}
@@ -615,7 +623,7 @@ func (conv *Conversation) Continue(ctx context.Context, opts ...SendOption) (*ms
 
 	row, err := conv.appendMessage(ctx, msg.Message{Role: msg.Assistant, Content: resp.Content},
 		&store.AssistantMeta{Input: msg.Val(resp.Usage.Input), Output: msg.Val(resp.Usage.Output),
-			StopReason: resp.StopReasonWire()}, resp.ID)
+			StopReason: resp.StopReasonWire()}, resp.ID, nil)
 	if err != nil {
 		// The turn is already captured; a failed message append must be loud —
 		// resume protocol depends on message rows.
@@ -711,8 +719,8 @@ func (conv *Conversation) routeFor(history []*convpkg.Node) {
 // appendMessage writes one message as the next node under the conversation's
 // head. The tree decides identity, so a replayed node is matched by hash and
 // returns the existing row's identity instead of writing a second copy.
-func (conv *Conversation) appendMessage(ctx context.Context, message msg.Message, meta *store.AssistantMeta, providerID string) (store.Appended, error) {
-	node := convpkg.NewNode{Msg: message, ProviderMessageID: providerID, Origin: convpkg.OriginFundi}
+func (conv *Conversation) appendMessage(ctx context.Context, message msg.Message, meta *store.AssistantMeta, providerID string, toolTimes map[string]convpkg.ToolTime) (store.Appended, error) {
+	node := convpkg.NewNode{Msg: message, ProviderMessageID: providerID, Origin: convpkg.OriginFundi, ToolTimes: toolTimes}
 	if meta != nil {
 		node.StopReason = meta.StopReason
 		node.InputTokens = &meta.Input

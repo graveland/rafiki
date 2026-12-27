@@ -67,6 +67,15 @@ message ToolResultBlock {
   string tool_use_id = 1;
   repeated ContentBlock content = 2;
   bool is_error = 3;
+  // started_at and ended_at bracket the tool call's execution. Both are unset
+  // when the time is unknown. An MCP call's times are measured by the daemon's
+  // MCP endpoint, so they are exact. A Claude Code built-in tool's times come
+  // from Claude Code's stream events, where an agent marks every call of a
+  // message batch as started together although it runs its MCP calls one
+  // after the other, so a built-in tool's started_at is not an execution
+  // order. Additive; no epoch bump.
+  google.protobuf.Timestamp started_at = 4;
+  google.protobuf.Timestamp ended_at = 5;
 }
 
 // ContentBlock.index is assigned by rafiki and is monotonic within a turn. It

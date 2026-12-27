@@ -157,6 +157,7 @@ func (conv *Conversation) compact(ctx context.Context, span trace.Span, history 
 			StopReason: t.StopReason,
 			Kind:       convpkg.KindCompactionTail,
 			Origin:     t.Origin,
+			ToolTimes:  t.ToolTimes,
 		})
 	}
 	if _, err := conv.handle().Append(ctx, convpkg.Append{

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/multigres/testkit/assert"
@@ -265,6 +266,65 @@ func RunBackendSuite(t *testing.T, newBackend func(t *testing.T) (conv.Backend, 
 		c.NoError(err, "append in the second conversation")
 
 		c.EqDeep(first.Nodes[0].PathHash, second.Nodes[0].PathHash, "the same message has the same path hash whatever its origin")
+		c.NotEq(first.Nodes[0].ID, second.Nodes[0].ID, "the two nodes are distinct rows")
+	})
+
+	t.Run("ToolTimesRoundTrip", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		b, mine, other := setupTwo(t)
+		ctx := context.Background()
+		h := conv.NewStore(b, conv.Options{}).Open(mine, conv.AsOwner())
+
+		t1 := time.Date(2026, 1, 2, 3, 4, 5, 600000000, time.UTC)
+		t2 := t1.Add(2 * time.Second)
+		times := map[string]conv.ToolTime{
+			"toolu_a": {StartedAt: t1, EndedAt: t2},
+			"toolu_b": {EndedAt: t2},
+			"toolu_c": {},
+		}
+		first, err := h.Append(ctx, conv.Append{FromHead: true, Nodes: []conv.NewNode{
+			{Msg: text(msg.User, "with times"), ToolTimes: times},
+		}})
+		c.NoError(err, "append")
+
+		// A fresh store has an empty cache, so this read comes from the backend.
+		fresh := conv.NewStore(b, conv.Options{}).Open(mine)
+		path, err := fresh.Working(ctx)
+		c.NoError(err, "Working")
+		c.Len(path, 1, "one node")
+		got := path[0].ToolTimes
+		c.Len(got, 2, "two timed calls; a call with no time is not stored")
+		c.True(got["toolu_a"].StartedAt.Equal(t1), "started_at round-trips")
+		c.True(got["toolu_a"].EndedAt.Equal(t2), "ended_at round-trips")
+		c.True(got["toolu_b"].StartedAt.IsZero(), "an unknown start stays unknown")
+		c.True(got["toolu_b"].EndedAt.Equal(t2), "a known end round-trips")
+		_, hasC := got["toolu_c"]
+		c.False(hasC, "a call with neither time has no entry")
+
+		// The stored node does not alias the caller's map.
+		delete(times, "toolu_a")
+		again, err := conv.NewStore(b, conv.Options{}).Open(mine).Working(ctx)
+		c.NoError(err, "Working after mutation")
+		_, kept := again[0].ToolTimes["toolu_a"]
+		c.True(kept, "the stored node keeps its times when the caller's map changes")
+
+		// A node the conversation already holds keeps its times when a later
+		// append matches it by hash and carries none of its own.
+		matched, err := h.Append(ctx, conv.Append{Root: convtree.RootKindRoot, Nodes: []conv.NewNode{
+			{Msg: text(msg.User, "with times")},
+			{Msg: text(msg.User, "next")},
+		}})
+		c.NoError(err, "append matching the held node")
+		c.Eq(first.Nodes[0].ID, matched.Nodes[0].ID, "the held node is reused")
+		c.True(matched.Nodes[0].ToolTimes["toolu_a"].EndedAt.Equal(t2), "the held node keeps its times")
+		c.Empty(matched.Nodes[1].ToolTimes, "a message with no times stores none")
+
+		// Times are outside the path hash: the same message at the same
+		// position is one node with or without them.
+		second, err := conv.NewStore(b, conv.Options{}).Open(other, conv.AsOwner()).Append(ctx,
+			conv.Append{FromHead: true, Nodes: []conv.NewNode{{Msg: text(msg.User, "with times")}}})
+		c.NoError(err, "append in the second conversation")
+		c.EqDeep(first.Nodes[0].PathHash, second.Nodes[0].PathHash, "the same message has the same path hash with or without times")
 		c.NotEq(first.Nodes[0].ID, second.Nodes[0].ID, "the two nodes are distinct rows")
 	})
 
