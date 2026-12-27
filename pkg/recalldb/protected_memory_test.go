@@ -24,6 +24,19 @@ func pendingProof(p recall.PendingMemory) recall.ReviewProof {
 	return recall.ReviewProof{ID: p.ID, ExpectReviewGeneration: p.ReviewGeneration, ExpectLiveSHA256: recall.MemorySHA256(p.LiveBody), ExpectPendingSHA256: recall.MemorySHA256(p.PendingBody)}
 }
 
+// contentChanges collects the changes to live content, and checks that the
+// announcement of a proposal carries none of its text.
+func contentChanges(c *assert.C, changes *[]recall.Change) func(recall.Change) {
+	return func(change recall.Change) {
+		if change.Op == recall.OpProposal {
+			c.Eq("", change.FirstLine)
+			c.True(change.HumanOnly())
+			return
+		}
+		*changes = append(*changes, change)
+	}
+}
+
 func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, owner := memoryFixture(t)
@@ -31,7 +44,7 @@ func TestProtectedMemoryTransitionsAndVisibility(t *testing.T) {
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorChildAgent, OwnerUserID: owner, ChildID: "c_test"})
 	foreign := humanMemoryContext(t.Context(), insertUser(t, st.pool, "foreign-review"))
 	var changes []recall.Change
-	obs := recall.Observing(st, func(change recall.Change) { changes = append(changes, change) })
+	obs := recall.Observing(st, contentChanges(c, &changes))
 	review := obs.(recall.MemoryReviewStore)
 	rule := recall.Memory{Path: "user.auto-load.rules", Body: "publishedtext", Meta: []byte(`{"flag":true}`)}
 	put := func(ctx context.Context, m recall.Memory, o recall.PutOpts) recall.Memory {
@@ -334,7 +347,7 @@ func TestProtectedMemoryTransfersAndEmbeddingFence(t *testing.T) {
 	h := humanMemoryContext(t.Context(), owner)
 	a := recall.WithActor(t.Context(), recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: owner})
 	var changes []recall.Change
-	obs := recall.Observing(st, func(change recall.Change) { changes = append(changes, change) })
+	obs := recall.Observing(st, contentChanges(c, &changes))
 	p := recall.Memory{Path: "work.a", Body: "transfer", Meta: []byte(`{"custom":true}`)}
 	src, err := obs.PutMemory(h, owner, p, recall.PutOpts{})
 	c.NoError(err)

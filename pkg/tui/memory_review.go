@@ -131,8 +131,9 @@ type memoryPendingPage struct {
 	err     error
 }
 
-// Pending proposals deliberately cause no WatchTree event. Open, explicit r,
-// and completed/stale human decisions read the authorized list independently.
+// A WatchTree event only says that a proposal changed, never what it holds.
+// That event, open, explicit r, and completed/stale human decisions all read
+// the authorized list.
 func (c *Cockpit) refreshMemoryPending(more bool) tea.Cmd {
 	b, client := c.tree, c.client
 	token := ""

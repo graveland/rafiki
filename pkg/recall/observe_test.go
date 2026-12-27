@@ -119,6 +119,23 @@ func (f *reviewDeleteFixture) DeleteMemory(context.Context, string, string) erro
 	return f.err
 }
 
+func TestObservingAnnouncesAProposalWithoutItsText(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &observingFixture{out: Memory{Path: "user.auto-load.n", Body: "live text", ReviewDisposition: ReviewPending}}
+	var got []Change
+	st := Observing(f, func(ch Change) { got = append(got, ch) })
+	w := Writer{ChildID: "c_writer"}
+	_, err := st.PutMemory(t.Context(), "owner", f.out, PutOpts{Writer: w})
+	c.NoError(err)
+	_, err = st.MoveMemory(t.Context(), "owner", "source.old", "user.auto-load.n", w, nil)
+	c.NoError(err)
+	c.Len(got, 3)
+	for _, i := range []int{0, 2} {
+		c.Eq(Change{Kind: "memory", OwnerUserID: "owner", Path: "user.auto-load.n", Op: OpProposal, WriterChildID: "c_writer", At: got[i].At}, got[i])
+		c.True(got[i].HumanOnly())
+	}
+}
+
 func TestObservingDeleteUsesCommittedReceipt(t *testing.T) {
 	c := assert.NewAborting(t)
 	type deleteReceipt interface {
@@ -134,7 +151,10 @@ func TestObservingDeleteUsesCommittedReceipt(t *testing.T) {
 	outcome, err := store.DeleteMemoryWithReview(ctx, "owner", "ordinary.not-a-review-key")
 	c.NoError(err)
 	c.Eq(ReviewPending, outcome)
-	c.Len(events, 0)
+	c.Len(events, 1)
+	c.Eq(OpProposal, events[0].Op)
+	c.True(events[0].HumanOnly(), "a proposal is announced to the owner alone")
+	events = nil
 	f.outcome = ReviewNone
 	c.NoError(wrapped.DeleteMemory(ctx, "owner", "user.auto-load.live-change"))
 	c.Len(events, 1)

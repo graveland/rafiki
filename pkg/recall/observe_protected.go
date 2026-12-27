@@ -48,6 +48,7 @@ func (s *observingStore) ApproveMemory(ctx context.Context, p ReviewProof) (Revi
 		} else if prev.ID != "" {
 			s.report(a.OwnerUserID, prev.Path, "delete", "", "", time.Now())
 		}
+		s.reportProposal(a.OwnerUserID, result.Path, "")
 	}
 	return result, err
 }
@@ -58,7 +59,11 @@ func (s *observingStore) RejectMemory(ctx context.Context, p ReviewProof) (Revie
 		return ReviewResult{}, err
 	}
 	// Reject never changes live content, including when removing a placeholder.
-	return b.RejectMemory(ctx, p)
+	result, err := b.RejectMemory(ctx, p)
+	if err == nil {
+		s.reportProposal(ActorFromContext(ctx).OwnerUserID, result.Path, "")
+	}
+	return result, err
 }
 
 func (s *observingStore) PutProjectIdentity(ctx context.Context, id ProjectIdentity) (Memory, error) {

@@ -9,6 +9,11 @@ import (
 // OpDeleteTree identifies one deletion event at the root of a removed subtree.
 const OpDeleteTree = "delete_tree"
 
+// OpProposal says that the pending proposal at a path was made, replaced or
+// decided. It never carries the text: what an agent proposes must not reach
+// another agent before the owner approves it.
+const OpProposal = "proposal"
+
 // Change reports one committed change to an owner's tree.
 type Change struct {
 	Kind          string
@@ -26,6 +31,9 @@ type Change struct {
 func (ch Change) HumanOnly() bool {
 	if ch.Kind != "memory" {
 		return false
+	}
+	if ch.Op == OpProposal {
+		return true
 	}
 	if ch.Op == OpDeleteTree {
 		return TreeDeleteNeedsMemberNotices(ch.Path)
@@ -114,8 +122,16 @@ func (s *observingStore) report(owner, path, op, child, body string, at time.Tim
 	s.fn(Change{Kind: "memory", OwnerUserID: owner, Path: path, Op: op, WriterChildID: child, FirstLine: ChangeFirstLine(body), At: at})
 }
 
+func (s *observingStore) reportProposal(owner, path, child string) {
+	s.report(owner, path, OpProposal, child, "", time.Now())
+}
+
 func (s *observingStore) write(owner, op string, w Writer, m Memory, err error) (Memory, error) {
-	if err == nil && !m.Unchanged && m.WriteReviewDisposition() != ReviewPending {
+	switch {
+	case err != nil:
+	case m.WriteReviewDisposition() == ReviewPending:
+		s.reportProposal(owner, m.Path, w.ChildID)
+	case !m.Unchanged:
 		s.report(owner, m.Path, op, w.ChildID, m.Body, time.Now())
 	}
 	return m, err
@@ -143,6 +159,8 @@ func (s *observingStore) MoveMemory(ctx context.Context, owner, fromPath, toPath
 		s.report(owner, fromPath, "delete", w.ChildID, "", at)
 		if m.WriteReviewDisposition() != ReviewPending {
 			s.report(owner, m.Path, "move", w.ChildID, m.Body, at)
+		} else {
+			s.reportProposal(owner, m.Path, w.ChildID)
 		}
 	}
 	return m, err
@@ -178,6 +196,8 @@ func (s *observingStore) DeleteMemoryWithReview(ctx context.Context, owner, path
 	}
 	if outcome == ReviewNone {
 		s.report(owner, path, "delete", writerChildFrom(ctx), "", time.Now())
+	} else {
+		s.reportProposal(owner, path, writerChildFrom(ctx))
 	}
 	return outcome, nil
 }

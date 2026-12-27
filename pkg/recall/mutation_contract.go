@@ -145,6 +145,7 @@ type PendingMemoryPage struct {
 }
 
 type ReviewResult struct {
+	Path    string  // of the memory that was decided on
 	Memory  *Memory // nil when tombstoned
 	BatchID string
 }

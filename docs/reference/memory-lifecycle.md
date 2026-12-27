@@ -103,7 +103,9 @@ be marked exited without overwriting a newer row. Unclassified recovery errors
 retain restart eligibility. The sweep skips live children, executor-loss
 relaunches, pending or active resumes, and open rows owned by another daemon.
 The task transaction rechecks ownership, exit status and live leases.
-Refusals, rollbacks and pending proposals do not publish content notices.
+Refusals, rollbacks and pending proposals do not publish content notices. A
+proposal that is made, replaced or decided publishes a `proposal` change without
+text to the owner's own streams, and nothing to child watches.
 
 ### Assignments on remote exit and close
 

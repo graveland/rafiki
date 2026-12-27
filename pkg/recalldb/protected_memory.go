@@ -455,6 +455,7 @@ func (s *Store) decideMemory(ctx context.Context, p recall.ReviewProof, approve 
 			recall.MemorySHA256(row.Body) != p.ExpectLiveSHA256 || recall.MemorySHA256(*row.pending) != p.ExpectPendingSHA256 {
 			return recall.Memory{}, recall.ErrStaleReview
 		}
+		out.Path = row.Path
 		const match = ` WHERE owner_user_id=$1::uuid AND id=$2::uuid`
 		const approved = `,approved_at=now(),approved_by_user=$1::uuid`
 		if (!approve && row.Body == "") || (approve && *row.pending == "") {

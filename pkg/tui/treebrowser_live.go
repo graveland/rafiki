@@ -12,6 +12,7 @@ import (
 	"connectrpc.com/connect"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/recall"
 )
 
 const (
@@ -150,6 +151,13 @@ func (c *Cockpit) applyTreeWatchEvent(msg treeWatchEvent) tea.Cmd {
 	path := msg.change.GetPath()
 	switch msg.change.GetKind() {
 	case "memory":
+		if msg.change.GetOp() == recall.OpProposal {
+			// A review that is open keeps its list until the user reloads it.
+			if b.panel == nil || b.panel.mode != "review" {
+				refresh = c.refreshMemoryPending(false)
+			}
+			break
+		}
 		kind := treeMemoryChange
 		if msg.change.GetOp() == "delete_tree" {
 			kind = treeSubtreeDelete

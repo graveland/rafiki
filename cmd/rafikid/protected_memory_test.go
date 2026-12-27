@@ -349,6 +349,24 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 		}
 	}
 	checkEvent("before")
+	agent, stopAgent := f.ctrl.treeSubscriptions.subscribeActor(recall.Actor{Kind: recall.ActorTopLevelAgent, OwnerUserID: f.owner, ChildID: "c_other"}, protectedIngressPath)
+	defer stopAgent()
+	// The owner learns that the proposal changed and never what it holds, and
+	// another agent learns nothing.
+	checkProposal := func() {
+		t.Helper()
+		select {
+		case ch := <-sub.changes:
+			ck.Eq(recall.OpProposal, ch.Op)
+			ck.Eq(protectedIngressPath+".rule", ch.Path)
+			ck.Eq("", ch.FirstLine)
+		case <-time.After(time.Second):
+			t.Fatal("the proposal was not announced")
+		}
+		for len(agent.changes) > 0 {
+			ck.NotEq(recall.OpProposal, (<-agent.changes).Op)
+		}
+	}
 	wrong := int64(99)
 	_, err = client.PutMemoryGuarded(ctx, memoryBearer(proxyChildToken, &pb.PutMemoryRequest{Path: protectedIngressPath + ".rule", Body: "stale", ExpectVersion: &wrong}))
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
@@ -356,11 +374,7 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("before", proposed.Msg.GetMemory().GetBody())
 	ck.Eq(pb.MemoryReviewDisposition_MEMORY_REVIEW_DISPOSITION_PENDING, proposed.Msg.GetReviewDisposition())
-	select {
-	case ch := <-sub.changes:
-		t.Fatalf("proposal announced: %+v", ch)
-	default:
-	}
+	checkProposal()
 	_, err = put(proxyUserToken, "before")
 	ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err))
 	ck.StrContains(err.Error(), recall.ErrPendingLocked.Error())
@@ -374,8 +388,10 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq("after", done.Msg.GetMemory().GetBody())
 	checkEvent("after")
+	checkProposal()
 	_, err = put(proxyChildToken, "reject this")
 	ck.NoError(err)
+	checkProposal()
 	list, err = client.ListPendingMemories(ctx, memoryBearer(proxyUserToken, &pb.ListPendingMemoriesRequest{}))
 	ck.NoError(err)
 	ck.Eq(1, len(list.Msg.GetPending()))
@@ -385,11 +401,7 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	}))
 	ck.NoError(err)
 	ck.Eq("after", rejected.Msg.GetMemory().GetBody())
-	select {
-	case ch := <-sub.changes:
-		t.Fatalf("rejection of unchanged live row announced content: %+v", ch)
-	default:
-	}
+	checkProposal()
 	// Each row-returning mutation must report the real receipt. Seed distinct
 	// published keys so staging one cannot explain the next outcome.
 	for _, key := range []string{"edit", "append"} {
@@ -439,11 +451,14 @@ func TestProtectedMemoryRealReviewMount(t *testing.T) {
 	live, err := client.GetMemory(ctx, memoryBearer(proxyUserToken, &pb.GetMemoryRequest{Path: protectedIngressPath + ".rule"}))
 	ck.NoError(err)
 	ck.Eq("after", live.Msg.GetMemory().GetBody())
-	select {
-	case ch := <-sub.changes:
-		t.Fatalf("staged create or delete announced: %+v", ch)
-	default:
+	var staged []string
+	for len(sub.changes) > 0 {
+		ch := <-sub.changes
+		ck.Eq(recall.OpProposal, ch.Op)
+		ck.Eq("", ch.FirstLine)
+		staged = append(staged, recall.Leaf(ch.Path))
 	}
+	ck.EqDeep([]string{"edit", "append", "moved", "staged-copy", "other", "rule"}, staged)
 	_, err = client.PutMemory(ctx, memoryBearer(proxyUserToken, &pb.PutMemoryRequest{Path: protectedIngressPath + ".live-delete", Body: "live"}))
 	ck.NoError(err)
 	checkEvent("live")
