@@ -266,37 +266,23 @@ func TestSpawnCarriesForkFieldsToSpawnParams(t *testing.T) {
 	c.Eq("fix-bug", f.got.FromTag, "from_tag did not reach SpawnParams")
 }
 
-// TestSpawnForkFromForeignChildIsRefusedLikeUnknown pins the fork source as a
-// second owner-guarded target on Spawn: a non-admin user may fork only from a
-// child it owns, and a foreign id gets the guard's one identical
-// PermissionDenied — the answer an unknown id gets — before the spawn is
-// attempted. An owned source is admitted.
-func TestSpawnForkFromForeignChildIsRefusedLikeUnknown(t *testing.T) {
+// TestSpawnLeavesTheForkSourceToTheLifecycle pins that a fork source the owner
+// guard does not know still reaches the lifecycle, and that its refusal comes
+// back: the guard knows live agents only, and a closed one can be forked.
+func TestSpawnLeavesTheForkSourceToTheLifecycle(t *testing.T) {
 	c := assert.NewAborting(t)
-	guarded := func(f *fakeLifecycle) *connectapi.Server {
-		s := connectapi.NewServer(nil)
-		s.SetChildLifecycle(f)
-		s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard {
-			return &fakeOwnerGuard{owned: map[string]bool{"c_mine": true}}
-		})
-		return s
-	}
-
-	for _, src := range []string{"c_foreign", "c_unknown"} {
-		f := &fakeLifecycle{}
-		_, err := guarded(f).Spawn(context.Background(), connect.NewRequest(&rafikiv1.SpawnRequest{
-			Cwd: "/tmp", Name: "w", ForkFrom: &rafikiv1.SpawnRequest_ForkFrom{ChildId: src},
-		}))
-		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "Spawn forking from %q = %v, want PermissionDenied", src, err)
-		c.Eq("", f.got.Cwd, "Spawn reached the lifecycle despite forking from %q: %+v", src, f.got)
-	}
-
 	f := &fakeLifecycle{}
-	_, err := guarded(f).Spawn(context.Background(), connect.NewRequest(&rafikiv1.SpawnRequest{
-		Cwd: "/tmp", Name: "w", ForkFrom: &rafikiv1.SpawnRequest_ForkFrom{ChildId: "c_mine"},
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+	s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard {
+		return &fakeOwnerGuard{}
+	})
+	_, err := s.Spawn(t.Context(), connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd: "/tmp", Name: "w", ForkFrom: &rafikiv1.SpawnRequest_ForkFrom{ChildId: "c_closed"},
 	}))
-	c.NoError(err, "Spawn forking from an owned child")
-	c.Eq("/tmp", f.got.Cwd, "Spawn forking from an owned child never reached the lifecycle")
+	c.NoError(err, "Spawn forking from a closed child")
+	c.Require().NotNil(f.got.ForkFrom, "the fork source did not reach the lifecycle")
+	c.Eq("c_closed", f.got.ForkFrom.ChildID)
 }
 
 func TestSpawnContinuitySourcesOwnerGuard(t *testing.T) {

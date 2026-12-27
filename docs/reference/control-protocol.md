@@ -1881,8 +1881,9 @@ every Control procedure is classed in it:
   `GetChild`, `GetHistory`, `SetBudget`, `SetSettings`, `SetRouting`, `Rename`, `Resume`,
   `SetLabels`, `SendFrame`, `GetStreams`, `ListTasks`, `Tag`, and `StreamEvents`
   for a child or subtree subject. `Spawn` guards `parent_child_id`,
-  `fork_from.child_id`, `carry_schedules_from`, and `adopt_children_from` when named. The new child's
-  owner stamp comes from the credential.
+  `carry_schedules_from`, and `adopt_children_from` when named. `fork_from.child_id` may name a closed
+  child, which the guard does not know, so the daemon checks its owner on the stored row
+  (`Controller.resolveFork`). The new child's owner stamp comes from the credential.
 - **`ownerFiltered`** — the handler narrows its answer to children the caller
   owns: `ListChildren`, `Search`, `CloseAllExited`, `Status`, and
   `StreamEvents` with the `All` subject (a send-side wrapper drops every
@@ -3549,7 +3550,7 @@ The rules, in order:
   BRANCH conversation, so `fork_from=<native id>` forks the transcript the
   subagent actually ran, not the parent's main thread (`childstoredb.ForkSource`
   reads the row, closed or not);
-- a user may fork anything they own; a user who names `parent_child_id` forks
+- a user may fork anything they own, closed agents included; a user who names `parent_child_id` forks
   with that parent's authority;
 - only `kind=fundi` can be forked to;
 - a `fork_from` spawn that sets no `append_system_prompt` inherits the source's

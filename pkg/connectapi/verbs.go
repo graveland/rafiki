@@ -550,10 +550,14 @@ func (s *Server) Spawn(
 				return nil, err
 			}
 		}
-		// Fork and schedule sources must also belong to the caller.
-		// Foreign and unknown ids get the guard's one
-		// identical refusal, before the spawn is attempted.
-		for _, source := range []string{req.Msg.GetForkFrom().GetChildId(), sp.CarrySchedulesFrom, sp.AdoptChildrenFrom} {
+		// Schedule and adoption sources must also belong to the caller.
+		// Foreign and unknown ids get the guard's one identical refusal,
+		// before the spawn is attempted.
+		//
+		// A fork source is not checked here: a closed agent can be forked, and
+		// the guard knows live agents only. The lifecycle checks its owner on
+		// the stored row, with one refusal for foreign and unknown ids.
+		for _, source := range []string{sp.CarrySchedulesFrom, sp.AdoptChildrenFrom} {
 			if source == "" {
 				continue
 			}

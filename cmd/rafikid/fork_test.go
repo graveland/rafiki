@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/store"
 	"go.graveland.dev/rafiki/pkg/tags"
 	"go.graveland.dev/rafiki/pkg/tagsdb"
@@ -207,6 +208,36 @@ func TestForkFromClosedDescendantAllowed(t *testing.T) {
 		users.Identity{UserID: f.owner})
 	ck.Require().NoError(err, "a closed descendant's history outlives it")
 	ck.Eq(nodes[0].ID, node, "node")
+}
+
+// TestForkFromClosedAgentByItsUser covers the caller that has no place in the
+// agent tree: its owner id alone decides, on a row that outlives the agent.
+func TestForkFromClosedAgentByItsUser(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := newForkFixture(t)
+	ctx := context.Background()
+	other, _, err := usersdb.NewPostgresStore(f.pool).Create(ctx,
+		users.NewUser{Username: uniqueForkName("other")})
+	ck.Require().NoError(err, "create the other owner")
+	mine, foreign, unowned := uniqueForkName("mine"), uniqueForkName("foreign"), uniqueForkName("unowned")
+	_, nodes := f.forkableChild(t, mine, "", mine, f.owner, 1)
+	f.forkableChild(t, foreign, "", foreign, other.ID, 1)
+	f.forkableChild(t, unowned, "", unowned, "", 1)
+	for _, id := range []string{mine, foreign, unowned} {
+		ck.Require().NoError(f.store.Delete(ctx, id), "close %s", id)
+	}
+	// The identity of a non-admin user's connection.
+	user := users.Identity{UserID: f.owner}
+	ctx = server.WithIdentity(ctx, &server.Identity{UserID: f.owner, Via: server.ProvenanceUser})
+
+	node, _, err := f.ctrl.resolveFork(ctx, forkRequest("", &protocol.ForkFrom{ChildID: mine}, ""), user)
+	ck.Require().NoError(err, "a user may fork its own closed agent")
+	ck.Eq(nodes[0].ID, node, "node")
+	for _, id := range []string{foreign, unowned} {
+		_, _, err := f.ctrl.resolveFork(ctx, forkRequest("", &protocol.ForkFrom{ChildID: id}, ""), user)
+		requireExactControllerError(t, err, protocol.ErrPermissionDenied,
+			fmt.Sprintf("agent %s is not visible to you", id))
+	}
 }
 
 func TestForkFromSiblingRefused(t *testing.T) {
