@@ -329,17 +329,19 @@ closes under it. A refused upgrade is never hijacked: no HTTP/2 begins, no
 side effect of the exchange (a spent token, a rotated credential) has happened
 or needs undoing, and the socket closes after the response.
 
-**The epoch gate runs before `authorize`.** The dialing side sets
-`Rafiki-Protocol: 8` on the Upgrade request (`upgradeconn.Dial` sets it and
-callers cannot override it), and `upgradeconn.Handler` refuses a missing or
-different value with a **plain 400** whose body names both epochs, BEFORE any
-credential is touched. That ordering is what stops a stale peer from spending
-a one-shot `Enroll` token or ticket on an exchange the far side cannot finish;
-the 400 is terminal by the 400/401/403 rule below, so a mismatched executor
-fails at once rather than retrying forever. The 101 carries `Rafiki-Protocol: 8`,
-and the dialer reports a 101 without it (an old peer) or with another value
-as a 400 `Refused`, terminal the same way. See `control-protocol.md` "The
-protocol epoch" for the full rule.
+**The link-epoch gate runs before `authorize`.** The executor and daraja links
+compare `protocol.LinkEpoch` and ignore `Rafiki-Api-Level`. `protocol.LinkEpoch`
+is **8**. The dialing side sets `Rafiki-Protocol: 8` on the Upgrade request
+(`upgradeconn.Dial` sets it and callers cannot override it), and
+`upgradeconn.Handler` refuses a missing or different value with a **plain 400**
+whose body names both link epochs, BEFORE any credential is touched. That
+ordering is what stops a stale peer from spending a one-shot `Enroll` token or
+ticket on an exchange the far side cannot finish; the 400 is terminal by the
+400/401/403 rule below, so a mismatched executor fails at once rather than
+retrying forever. The 101 carries `Rafiki-Protocol: 8`, and the dialer reports a
+101 without it (an old peer) or with another value as a 400 `Refused`, terminal
+the same way. See `control-protocol.md` "The protocol epoch and the client API
+level" for the full rule.
 
 The scheme selects what the secret is:
 
@@ -379,7 +381,7 @@ be upgraded.
 | Status | Meaning | Peer behaviour |
 |---|---|---|
 | `401` | A decision about the credential — unknown, consumed, expired, disabled, no such row, or a `machine` name already claimed by another executor of the same owner. Also a missing or malformed Authorization header. | Stop. Retrying cannot un-revoke a row, nor free a taken name. `Connect` returns `ErrEnrollmentRejected` (daraja: `ErrRejected`). |
-| `400` | Malformed `Rafiki-Self-Reported`, or a missing/wrong `Rafiki-Protocol` epoch header (the gate runs before `authorize`). | Stop — terminal. |
+| `400` | Malformed `Rafiki-Self-Reported`, or a missing/wrong `Rafiki-Protocol` link-epoch header (the gate runs before `authorize`). | Stop — terminal. |
 | `503` | The store could not be reached or read. | Keep reconnecting with backoff. |
 | `409` | Another connection for this executor is already live and answering. | Retry shortly; if this machine is not sharing its credential with another, the incumbent is healthy and should be yielded to. |
 
@@ -435,7 +437,7 @@ installed (or `--lsp-config` names one), and never the parent-side
 
 The search tools are `Grep` and `Glob` (Claude Code's spelling). An executor
 older than that serves lowercase `grep`/`glob` and nothing under the new names,
-and there is no translation and no protocol epoch bump: the daemon logs a WARN
+and there is no translation and no link-epoch bump: the daemon logs a WARN
 naming the executor each time it binds that executor's served set
 (`tools.WarnPredatedSearchTools`), and the children bound to it have no search
 tools until it is upgraded. Upgrade every executor no later than the daemon.
@@ -497,7 +499,7 @@ before sending a provider request. The executor rejects cross-origin redirects
 for both TCP and Unix proxy bases, including foreign Locations on streamed
 requests it cannot replay, with a redacted failed-precondition error. Generic
 MCP and Docker requests do not opt into this provider policy. This is an
-optional Connect metadata capability, not a protobuf or epoch change. Check
+optional Connect metadata capability, not a protobuf, API-level or link-epoch change. Check
 and client selection use the same live connection; a replacement connection
 must advertise its own capability before it receives any provider data.
 
@@ -2025,7 +2027,7 @@ shape is refused with the raw output rather than half-parsed. `marker` is the
 first line of `<data dir>/installed-executor`, empty when absent. The launcher
 validates the supplied cache path and checks whether it is executable, not its
 hash; `RemoteInstall` verifies the hash before publishing the file. Relaunch
-sets `skip_reachability` to request only the four-line probe. Older same-epoch
+sets `skip_reachability` to request only the four-line probe. Older same-link-epoch
 launchers can ignore this flag and return reachability; relaunch never uses it.
 
 **`reach` is the target's own answer to "can I dial the daemon?"** — `yes`,
@@ -2207,9 +2209,9 @@ out of.
 
 ### The binary depot
 
-A remote install or relaunch starts exactly the **daemon's** version: the daemon is the epoch
-authority (`protocol.Epoch`), so a binary built from anything else could fail
-the epoch check on every connection — or pass it while behaving differently.
+A remote install or relaunch starts exactly the **daemon's** version: the daemon is the link-epoch
+authority (`protocol.LinkEpoch`), so a binary built from anything else could fail
+the link-epoch check on every connection — or pass it while behaving differently.
 The depot therefore never resolves "latest": its tag is this process's own
 `version.String()`, fixed at construction.
 

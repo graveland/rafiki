@@ -290,6 +290,11 @@ proto: bin/protoc-gen-go bin/protoc-gen-connect-go bin/protoc-gen-rafikipy ## Re
 	cargo run --quiet --locked --manifest-path sdk/rust/Cargo.toml -p rafiki-gen -- $(CURDIR)
 	$(MAKE) fmt
 
+.PHONY: proto-baseline
+proto-baseline: ## Refresh proto/client-baseline.binpb from the current client-facing protos.
+	$(PROTOC) --proto_path=proto --descriptor_set_out=proto/client-baseline.binpb \
+		rafiki/v1/control.proto rafiki/v1/event.proto
+
 ##@ Web
 
 .PHONY: web

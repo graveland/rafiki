@@ -9,6 +9,9 @@ public struct RafikiError: Error, Sendable, Equatable, LocalizedError {
         /// The daemon speaks another protocol epoch. `daemon` is nil when it
         /// sent none, which means it is older than the epoch header.
         case epochMismatch(daemon: Int?)
+        /// The daemon speaks an API level below this client's minimum.
+        /// `daemon` is its level, the base level when it sent no header.
+        case apiLevelTooOld(daemon: Int)
         /// The token is missing, unknown or expired.
         case unauthenticated
         /// The daemon cannot be reached or is restarting. The only kind worth
@@ -42,6 +45,8 @@ public struct RafikiError: Error, Sendable, Equatable, LocalizedError {
         let kind: Kind
         if let mismatch = error.exception as? EpochMismatch {
             kind = .epochMismatch(daemon: mismatch.daemon)
+        } else if let old = error.exception as? APILevelMismatch {
+            kind = .apiLevelTooOld(daemon: old.daemon)
         } else {
             switch error.code {
             case .unauthenticated: kind = .unauthenticated

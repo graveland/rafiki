@@ -114,11 +114,11 @@ func Handler[T any](proto Protocol,
 			return
 		}
 
-		// The epoch gate runs BEFORE authorize: it is pure (no side effects),
-		// and a mismatch is a plain 400 that never hijacks. Doing it after
+		// The link-epoch gate runs BEFORE authorize: it is pure (no side
+		// effects), and a mismatch is a plain 400 that never hijacks. Doing it after
 		// authorize would strand a peer that spent a one-shot ticket or enroll
 		// token on an exchange the far side cannot finish.
-		if got := r.Header.Get(protocol.EpochHeader); got != strconv.Itoa(protocol.Epoch) {
+		if got := r.Header.Get(protocol.EpochHeader); got != strconv.Itoa(protocol.LinkEpoch) {
 			http.Error(w, epochMismatchBody(got), http.StatusBadRequest)
 			return
 		}
@@ -173,7 +173,7 @@ func Handler[T any](proto Protocol,
 		if _, err := brw.WriteString("HTTP/1.1 101 Switching Protocols\r\n" +
 			"Upgrade: " + string(proto) + "\r\n" +
 			"Connection: Upgrade\r\n" +
-			protocol.EpochHeader + ": " + strconv.Itoa(protocol.Epoch) + "\r\n"); err != nil {
+			protocol.EpochHeader + ": " + strconv.Itoa(protocol.LinkEpoch) + "\r\n"); err != nil {
 			conn.Close()
 			return
 		}
@@ -227,7 +227,7 @@ func Dial(conn net.Conn, proto Protocol, host string, hdr http.Header) (*Conn, h
 	req.Header.Set("Connection", "Upgrade")
 	// Set here, not by the caller: no caller can forget the epoch, and the
 	// hdr it passes cannot override it.
-	req.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+	req.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.LinkEpoch))
 	for k, vs := range hdr {
 		// Not overridable: they identify the exchange itself.
 		switch http.CanonicalHeaderKey(k) {
@@ -257,21 +257,23 @@ func Dial(conn net.Conn, proto Protocol, host string, hdr http.Header) (*Conn, h
 	// same mismatch the server would have refused, only past the point where a
 	// status code could carry it. It is terminal: reported as a 400 *Refused so
 	// the reconnect loops treat it like any other 400, never retry forever.
-	if got := resp.Header.Get(protocol.EpochHeader); got != strconv.Itoa(protocol.Epoch) {
+	if got := resp.Header.Get(protocol.EpochHeader); got != strconv.Itoa(protocol.LinkEpoch) {
 		return nil, nil, &Refused{Status: http.StatusBadRequest, Reason: epochMismatchBody(got)}
 	}
 	return &Conn{Conn: conn, r: br}, resp.Header, nil
 }
 
 // epochMismatchBody is the plain-400 body for an upgrade whose Rafiki-Protocol
-// header is missing or wrong. A missing header reads as the epoch-1 peer it is.
+// header is missing or wrong. It names protocol.LinkEpoch, which is what the
+// upgrade links compare; the client API level is ignored here. A missing header
+// reads as the epoch-1 peer it is.
 func epochMismatchBody(sent string) string {
 	peer := sent
 	if peer == "" {
 		peer = "none"
 	}
 	return fmt.Sprintf("rafiki protocol mismatch: this side speaks %d, peer sent %s",
-		protocol.Epoch, peer)
+		protocol.LinkEpoch, peer)
 }
 
 // Header names carried on the upgrade exchange.

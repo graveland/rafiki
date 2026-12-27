@@ -58,7 +58,7 @@ func TestUpgradeEpochMismatchIsAPlain400AndNeverHijacks(t *testing.T) {
 		},
 		func(conn *Conn, _ struct{}) { conn.Close() })
 
-	wrongEpoch := strconv.Itoa(protocol.Epoch - 1)
+	wrongEpoch := strconv.Itoa(protocol.LinkEpoch - 1)
 	for _, tc := range []struct {
 		name  string
 		epoch string
@@ -75,7 +75,7 @@ func TestUpgradeEpochMismatchIsAPlain400AndNeverHijacks(t *testing.T) {
 			c.Eq(http.StatusBadRequest, resp.StatusCode, "status")
 			body, _ := io.ReadAll(resp.Body)
 			want := "rafiki protocol mismatch: this side speaks " +
-				strconv.Itoa(protocol.Epoch) + ", peer sent " + tc.peer
+				strconv.Itoa(protocol.LinkEpoch) + ", peer sent " + tc.peer
 			c.StrContains(string(body), want, "body")
 		})
 	}
@@ -120,7 +120,7 @@ func TestDialRejectsA101WithTheWrongEpoch(t *testing.T) {
 	var ref *Refused
 	c.Require().True(errors.As(err, &ref), "want *Refused, got %v", err)
 	c.Eq(http.StatusBadRequest, ref.Status, "status: 400 is terminal for the reconnect loops")
-	c.StrContains(ref.Reason, "rafiki protocol mismatch: this side speaks "+strconv.Itoa(protocol.Epoch)+", peer sent none", "reason")
+	c.StrContains(ref.Reason, "rafiki protocol mismatch: this side speaks "+strconv.Itoa(protocol.LinkEpoch)+", peer sent none", "reason")
 }
 
 // TestDialSendsTheEpoch pins that the epoch is set inside Dial, so no caller
@@ -138,8 +138,8 @@ func TestDialSendsTheEpoch(t *testing.T) {
 	conn, resp, err := dialToHdr(t, addr, Executor)
 	c.NoError(err, "Dial")
 	defer conn.Close()
-	c.Eq(strconv.Itoa(protocol.Epoch), <-got, "request header")
-	c.Eq(strconv.Itoa(protocol.Epoch), resp.Get(protocol.EpochHeader), "101 header")
+	c.Eq(strconv.Itoa(protocol.LinkEpoch), <-got, "request header")
+	c.Eq(strconv.Itoa(protocol.LinkEpoch), resp.Get(protocol.EpochHeader), "101 header")
 }
 
 func dialToHdr(t *testing.T, addr string, proto Protocol) (*Conn, http.Header, error) {
@@ -148,4 +148,25 @@ func dialToHdr(t *testing.T, addr string, proto Protocol) (*Conn, http.Header, e
 	assert.NewAborting(t).NoError(err, "dial")
 	t.Cleanup(func() { _ = raw.Close() })
 	return Dial(raw, proto, addr, nil)
+}
+
+// TestUpgradeLinksIgnoreAPILevel pins that the executor and daraja upgrade
+// links compare protocol.LinkEpoch alone: a bogus or missing Rafiki-Api-Level
+// header on either side of the handshake changes nothing.
+func TestUpgradeLinksIgnoreAPILevel(t *testing.T) {
+	c := assert.NewAborting(t)
+	got := make(chan [2]string, 1)
+	addr := serveAuth(t, Executor,
+		func(r *http.Request) (struct{}, http.Header, error) {
+			got <- [2]string{r.Header.Get(protocol.EpochHeader), r.Header.Get(protocol.APILevelHeader)}
+			return struct{}{}, http.Header{protocol.APILevelHeader: []string{"1"}}, nil
+		},
+		func(conn *Conn, _ struct{}) { conn.Close() })
+
+	conn, resp := dialHdr(t, addr, Executor, http.Header{protocol.APILevelHeader: []string{"abc"}})
+	defer conn.Close()
+	hdr := <-got
+	c.Eq(strconv.Itoa(protocol.LinkEpoch), hdr[0], "the link sends LinkEpoch")
+	c.Eq("abc", hdr[1], "the link forwards the API level header unchanged")
+	c.Eq("1", resp.Get(protocol.APILevelHeader), "the 101's API level header is passed through")
 }

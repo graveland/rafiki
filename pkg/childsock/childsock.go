@@ -163,6 +163,7 @@ func ServeTransport(ctx context.Context, dir string, target *url.URL, secret str
 			// epoch so a client's response-header check reads this proxy as
 			// current-wire, not as an old daemon.
 			w.Header().Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+			w.Header().Set(protocol.APILevelHeader, strconv.Itoa(protocol.APILevel))
 			w.WriteHeader(http.StatusServiceUnavailable)
 			fmt.Fprintf(w, `{"code":"unavailable","message":%q}`,
 				fmt.Sprintf("rafiki daemon unreachable: %v", err))
@@ -276,9 +277,10 @@ func serve(ctx context.Context, dir string, handler http.Handler) (*Server, erro
 // (X-Rafiki-Session on the per-boot credential) and must never survive a hop
 // through a per-child socket — the socket speaks with exactly one voice.
 //
-// Rafiki-Protocol is deliberately NOT stripped: it is the caller's protocol
-// epoch, the daemon's gate checks it, and rewriting it here would make a stale
-// child look current (or the reverse). The proxy forwards it untouched.
+// Rafiki-Protocol and Rafiki-Api-Level are deliberately NOT stripped: they are
+// the caller's protocol epoch and client API level, the daemon's gate checks
+// both, and rewriting them here would make a stale child look current (or the
+// reverse). The proxy forwards both untouched, in both directions.
 func stripCredentials(h http.Header) {
 	for k := range h {
 		kanon := http.CanonicalHeaderKey(k)

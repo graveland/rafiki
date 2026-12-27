@@ -215,86 +215,164 @@ The **per-child unix socket** (script children, and any child kind whose
 tools are hosted) is described under "Script children" below: the socket is
 the credential, and it reverse-proxies the daemon's whole proxy face.
 
-### The protocol epoch
+### The protocol epoch and the client API level
 
-The wire carries a version so a stale peer fails loudly instead of silently
-exchanging incompatible fields. `protocol.Epoch` is **8**, and a peer that
-sends no header is an epoch-1 peer (`pkg/protocol/epoch.go`; the constant is
-bumped on every wire-breaking change). It rides the HTTP header **`Rafiki-Protocol`** (`protocol.EpochHeader`).
-Epoch 8 adds private `AdminService.QueryLaunch(child_id, launch_id)`, the
-launch ID on `AdminService.Launch`, and exact `launch_id`/`reaped` evidence on
-Daraja `Shutdown`. Upgrade the daemon, executors, Daraja and clients/SDKs
-as a matched set. Drain unfinished Claude compactions before downgrading.
-There is no new public Control RPC. A guarded hosted Claude relaunch requires
-an exact `QueryLaunch` reply of `REAPED` from the pinned executor for the
-current `(child_id, launch_id)`, after that launch's Host slot retires. A
-matching reaped `Shutdown` ACK precedes slot retirement and is not sufficient
-on its own. Missing, mismatched, or unavailable evidence is treated as
-`UNKNOWN`; ordinary manual Resume uses a fresh launch ID and does not require
-this proof.
+The wire carries two version facts so a stale peer fails loudly instead of
+silently exchanging incompatible fields.
 
-Recovery for Daraja-hosted Claude compaction uses
-one durable hand-over row and at most one stdin attempt per exact replacement
-instance: a transport error is not proof the stdin write was missed. A quiet
-replacement may announce its UUID after stdin; the first request waits a
-bounded interval for durable adoption of that exact UUID. Only the exact
-completed main-thread request can witness the cut. Kill preserves a witnessed
-cut and retries stop proof for that replacement, not the retiring session. An
-unconfirmed stop after the reconciliation window leaves the capture fence
-closed and requires an explicit fresh-session Resume.
+**The client link.** `protocol.Epoch` is **8** (`pkg/protocol/epoch.go`), and a
+peer that sends no `Rafiki-Protocol` header is an epoch-1 peer. It is the last
+resort: an ordinary change to the client API is expressed as an API level and
+does not raise it. Raising `Epoch` means the API-level scheme could not express
+the change and every client has to be replaced.
 
-Epoch 7 removes the separate peer-message RPC and its request and response
-messages, and adds
-`SendResponse.effective_mode`: agents message each other through `Send` (see
-"Agent messages" below), and a client still calling the removed verb is
-refused by the epoch gate rather than by `unimplemented` on first use. Epoch 6
-made `SetBudgetRequest.max_cost` `optional`: an old client's explicit 0 (make
-the child unlimited) is not on the wire, so a new daemon cannot tell it from
-"leave the cap alone". Refusing a stale peer is the only safe answer, and a
-same-epoch peer always sends its intent.
+**The executor and daraja links.** `protocol.LinkEpoch` is **8** and is raised
+on every breaking change to those links; executors and daraja are upgraded with
+the daemon. Those links compare `LinkEpoch` alone and ignore `Rafiki-Api-Level`.
 
-**Connect (control plane).** Every client request carries `Rafiki-Protocol: 8`:
-the Go client transport sets it in `bearerTransport` (`cmd/rafiki/connectclient.go`),
-unconditionally, token or not, and `rafiki-py` sets it in its own transport.
-The daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`,
-applied at the OUTERMOST layer of BOTH mounts (before authentication, so the
-authentication-exempt `Login` service is gated too — the `Login` route carries
+**The client API level.** `protocol.APILevel` is **9**. `protocol.MinClientLevel`
+is **8** (the oldest client the daemon serves) and `protocol.MinDaemonLevel` is
+**8** (the oldest daemon clients work with). `protocol.BaseAPILevel` is **8**,
+the level a peer that sends no `Rafiki-Api-Level` header speaks. A client sends
+`Rafiki-Api-Level: 9` on every request and the daemon sends its own on every
+response that carries `Rafiki-Protocol`, refusals included. Each side compares
+the other's level with its own minimum and refuses only a lower one; a higher
+level is never a reason to refuse, and no minimum is sent because the side that
+has it is the side that checks it. A malformed level (empty, zero, negative,
+non-decimal, out of range) is refused like one below the minimum. An absent
+level header is `BaseAPILevel`, never malformed.
+
+The daemon refuses a client below `MinClientLevel` with the same
+`failed_precondition` and `protocol_mismatch` reason it uses for a wrong epoch,
+naming the client's level, the minimum and the side to upgrade: "this daemon
+requires rafiki API level 8 or higher; your client speaks 7; upgrade your
+rafiki client". A client refuses a daemon below `MinDaemonLevel` with the error
+kind it uses for an epoch mismatch today and a message saying to upgrade the
+daemon: "daemon speaks rafiki API level 7; this client requires at least 8;
+upgrade the daemon".
+
+There is no promise about how long an old level is served. A minimum is raised
+when a break needs it, and not before.
+
+**What may change without raising a minimum.** A new RPC, message, field or
+enum value. An RPC or field that is no longer used stays in the proto, marked
+deprecated, and keeps working while the minimum admits a client that uses it.
+Not allowed while a peer at the minimum could notice: removing or renaming an
+RPC, reusing a field number, changing a field's type, cardinality or presence,
+or changing what a value means. Add a new field or RPC instead.
+
+`APILevel` is raised in the change that adds something a client has to ask
+about first. An older daemon ignores a field it does not know without saying
+so, so a client must not offer a feature that depends on one. A field a client
+only reads needs no raise: unset already says it is missing.
+
+**Enforcement.** A Go test (`pkg/protocompat`) compares the current descriptors
+of `control.proto` and `event.proto` with a committed descriptor set,
+`proto/client-baseline.binpb`, taken from the last release. It fails, naming
+the element, on a removed service, RPC, message, field, enum or enum value; on
+a changed RPC request type, response type or streaming; and on a field's
+changed number, type, message or enum type, cardinality, presence, oneof
+membership, map-ness or JSON name. Additions pass, and so does a field newly
+marked deprecated. Raising `MinClientLevel` is the only way to accept a
+breaking change, and `make proto-baseline` rewrites the baseline at a release.
+Both mounts are tested with no level header, the minimum, below it, far above
+it and malformed values, and `Login` is covered with them; each SDK tests a
+daemon with no level, below its minimum and above its own level. Before a
+release, run the previous release's CLI against the new daemon (list, spawn
+with a scripted model, send, history, stream).
+
+**Clients can ask.** Every SDK exposes the daemon's level from the latest
+response (nil/None before the first one), and the Swift SDK publishes it on
+`RafikiClient.daemonAPILevel`. An app hides or explains a feature below its
+level. An unknown RPC answers `unimplemented`, which costs that feature and
+nothing else.
+
+**History of the single epoch.** Before the API-level split every
+wire-breaking change raised the one epoch. Epoch 8 is the client-link epoch
+released clients still send; it adds private
+`AdminService.QueryLaunch(child_id, launch_id)`, the launch ID on
+`AdminService.Launch`, and exact `launch_id`/`reaped` evidence on Daraja
+`Shutdown`. There is no new public Control RPC. A guarded hosted Claude
+relaunch requires an exact `QueryLaunch` reply of `REAPED` from the pinned
+executor for the current `(child_id, launch_id)`, after that launch's Host slot
+retires. A matching reaped `Shutdown` ACK precedes slot retirement and is not
+sufficient on its own. Missing, mismatched, or unavailable evidence is treated
+as `UNKNOWN`; ordinary manual Resume uses a fresh launch ID and does not require
+this proof. Recovery for Daraja-hosted Claude compaction uses one durable
+hand-over row and at most one stdin attempt per exact replacement instance: a
+transport error is not proof the stdin write was missed. A quiet replacement
+may announce its UUID after stdin; the first request waits a bounded interval
+for durable adoption of that exact UUID. Only the exact completed main-thread
+request can witness the cut. Kill preserves a witnessed cut and retries stop
+proof for that replacement, not the retiring session. An unconfirmed stop after
+the reconciliation window leaves the capture fence closed and requires an
+explicit fresh-session Resume.
+
+Epoch 7 removed the separate peer-message RPC and its request and response
+messages, and added `SendResponse.effective_mode`: agents message each other
+through `Send` (see "Agent messages" below), and a client still calling the
+removed verb is refused by the epoch gate rather than by `unimplemented` on
+first use. Epoch 6 made `SetBudgetRequest.max_cost` `optional`: an old client's
+explicit 0 (make the child unlimited) is not on the wire, so a new daemon cannot
+tell it from "leave the cap alone". Refusing a stale peer is the only safe
+answer, and a same-epoch peer always sends its intent.
+
+**Connect (control plane).** Every client request carries `Rafiki-Protocol: 8`
+and `Rafiki-Api-Level: 9`: the Go client transport sets both in
+`bearerTransport` (`cmd/rafiki/connectclient.go`), unconditionally, token or
+not, and the Python, Rust and Swift SDKs set both in their own transports. The
+daemon gates every `/rafiki.v1.` request with `pkg/server.RequireEpoch`, applied
+at the OUTERMOST layer of BOTH mounts (before authentication, so the
+authentication-exempt `Login` service is gated too; the `Login` route carries
 no interceptors but still speaks the current wire). The gate sets
-`Rafiki-Protocol: 8` on the response unconditionally (refusals included, so a
-client can always read the daemon's epoch) and passes a request through only
-when its header is exactly the daemon's epoch. A missing or different value is
-a Connect error: code `failed_precondition` (HTTP 400), `ErrorInfo` reason
-`protocol_mismatch`, message "this daemon speaks rafiki protocol 8; upgrade
-your rafiki client (peer sent none)". A stream is refused with the SAME code,
-message and reason, but in the form the caller's protocol expects: a Connect
-streaming request (`Content-Type: application/connect+`) gets the enveloped
-HTTP-200 end-of-stream error, so a connect-go streaming client surfaces the
-`failed_precondition` and the message instead of a bare `internal: HTTP status
-400 Bad Request` (its streaming client ignores the body of a non-200 response);
-a unary request keeps the HTTP-400 JSON form. Every refusal, stream or unary,
-still carries `Rafiki-Protocol: 8`.
+`Rafiki-Protocol: 8` and `Rafiki-Api-Level: 9` on the response unconditionally
+(refusals included, so a client can always read the daemon's versions) and
+passes a request through only when its epoch is exactly the daemon's and its
+API level is at least `MinClientLevel`. A missing or different epoch, or a
+level below the minimum or malformed, is a Connect error: code
+`failed_precondition` (HTTP 400), `ErrorInfo` reason `protocol_mismatch`,
+message "this daemon speaks rafiki protocol 8; upgrade your rafiki client (peer
+sent none)" for the epoch or "this daemon requires rafiki API level 8 or higher;
+your client speaks 7; upgrade your rafiki client" for the level. A stream is
+refused with the SAME code, message and reason, but in the form the caller's
+protocol expects: a Connect streaming request (`Content-Type:
+application/connect+`) gets the enveloped HTTP-200 end-of-stream error, so a
+connect-go streaming client surfaces the `failed_precondition` and the message
+instead of a bare `internal: HTTP status 400 Bad Request` (its streaming client
+ignores the body of a non-200 response); a unary request keeps the HTTP-400
+JSON form. Every refusal, stream or unary, still carries `Rafiki-Protocol: 8`
+and `Rafiki-Api-Level: 9`.
 
 **Executor provider relay capability.** `Rafiki-Provider-Relay: 1` is optional
 Connect metadata on the executor’s existing `Describe` response and a marker
 on provider-only `Proxy` requests. It does not change any protobuf message,
-Control RPC or epoch. A same-epoch executor without that capability may still
-connect and provide generic tools/MCP, but receives no provider credentials
-or prompts. Upgrade both ends when using `via_executor` providers. See
-[the executor protocol](executor-protocol.md#describe).
+Control RPC, epoch or API level. A same-link-epoch executor without that capability
+may still connect and provide generic tools/MCP, but receives no provider
+credentials or prompts. Upgrade both ends when using `via_executor` providers.
+See [the executor protocol](executor-protocol.md#describe).
 
-**Connect (client side).** The Go transport (`checkDaemonEpoch`) and the
-Python SDK both check the response's `Rafiki-Protocol`: a response without it
+**Connect (client side).** The Go transport (`checkDaemonEpoch` and
+`checkDaemonAPILevel`) and the Python, Rust and Swift SDKs check the response's
+`Rafiki-Protocol` and `Rafiki-Api-Level`: a response without the epoch header
 (an old daemon) or with another value fails with a **terminal**
 `failed_precondition` (reason `protocol_mismatch`): "daemon speaks rafiki
-protocol N; this client speaks 8, upgrade the daemon". It is never surfaced as
-`unavailable`, which would read as "is rafikid running?" and make an
-Unavailable-retrying caller (the cockpit's stream loop included) retry an old
-daemon forever. The daemon's own `protocol_mismatch` refusal is never masked —
-the client surfaces that more specific message as-is.
+protocol N; this client speaks 8, upgrade the daemon". A daemon whose API level
+is below `MinDaemonLevel` fails the same way: "daemon speaks rafiki API level
+7; this client requires at least 8; upgrade the daemon". An absent level header
+is `BaseAPILevel` and is never malformed; a higher level is never refused. It
+is never surfaced as `unavailable`, which would read as "is rafikid running?"
+and make an Unavailable-retrying caller (the cockpit's stream loop included)
+retry an old daemon forever. The daemon's own `protocol_mismatch` refusal is
+never masked: the client surfaces that more specific message as-is. Each SDK
+exposes the daemon's level from the latest response (nil/None before the first
+one; `RafikiClient.daemonAPILevel` in Swift). A response that did not come from
+the daemon (a proxy's 502 with no headers) keeps that status's error where the
+client's existing epoch rule does.
 
-**Executor and daraja upgrade links.** The dialing side sets the header on the
-HTTP Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a
-mismatch with a **plain 400** and a body naming both epochs ("rafiki protocol
+**Executor and daraja upgrade links.** These compare `protocol.LinkEpoch` and
+ignore `Rafiki-Api-Level`. The dialing side sets `Rafiki-Protocol` on the HTTP
+Upgrade request (`upgradeconn.Dial`); `upgradeconn.Handler` refuses a mismatch
+with a **plain 400** and a body naming both link epochs ("rafiki protocol
 mismatch: this side speaks 8, peer sent none"). It runs BEFORE `authorize`:
 pure, no side effects, and a plain status that never hijacks, so a peer never
 spends a one-shot ticket or enroll token on an exchange the far side cannot
@@ -318,8 +396,8 @@ workflow/eval/review-swarm repos; restart agents (sessions resume from the
 database; script children cannot resume). Run `rafikid migrate` on each daemon
 before starting it — rafikid applies migrations on startup only with `--dev`,
 so a production deploy needs the explicit command — and confirm prod migration
-max is ≤ 44 first. The protocol epoch makes a forgotten binary fail with a
-clear message instead of misbehaving.
+max is ≤ 44 first. The protocol epoch and API level make a forgotten binary
+fail with a clear message instead of misbehaving.
 
 ### Two event tiers
 
@@ -400,7 +478,7 @@ turn. It is a receipt, not a result:
   exactly as it would have been: nothing about delivery, retries, or the
   capture message gate consults this event, and it is never fed through the
   gate.
-- **Additive.** No new RPC, no `SendResponse` field, no protocol-epoch bump: a
+- **Additive.** No new RPC, no `SendResponse` field, no API-level or epoch change: a
   daemon that predates it publishes nothing, and a client that predates it
   drops the payload it does not know.
 
@@ -666,7 +744,7 @@ an agent message, `question` is the operator's reply, answer or withdrawal on
 a question the agent asked, and the legacy `note` kind still appears in stored
 transcripts though nothing writes it), which
 is what lets a client draw a restart differently from a job exit. The split is
-additive — new fields, no protocol epoch bump — so a client that ignores them
+additive — new fields, no API-level or epoch change — so a client that ignores them
 shows the user's own text without the reminders. Every block in both lists keeps
 its `index` in the stored message, so a client can put them back in order.
 
@@ -815,8 +893,8 @@ not walk it again. A cold page — the first read of a conversation since the
 cache last dropped it — walks the whole head→root chain once, and the page is
 then bounded in memory rather than in SQL.
 
-Both fields are additive optional proto fields, so `protocol.Epoch` is
-unchanged.
+Both fields are additive optional proto fields, so `protocol.Epoch` and the API
+level are unchanged.
 
 **History is the transcript along the conversation head's history, not every
 stored row.** A page is the head→root walk across compaction and `/clear`
@@ -1007,11 +1085,12 @@ marked delivered, FIFO (`SendQueue.markDelivered`).
 **The `rafiki web` proxy stamps the epoch and the bearer itself.** The browser
 never holds a daemon credential: it presents only its per-tab `X-Rafiki-Web`
 session secret, which the proxy strips along with `Authorization` and `Cookie`
-before forwarding, and the outbound `Authorization` and `Rafiki-Protocol` epoch
-come from the proxy's own `*http.Client` (`cmd/rafiki`'s `bearerTransport`, held on
-`pkg/webui.Upstream.Client`). So the epoch gate (§"The protocol epoch") is
-satisfied on the browser's behalf — the browser neither sets nor reads
-`Rafiki-Protocol`.
+before forwarding, and the outbound `Authorization`, `Rafiki-Protocol` epoch and
+`Rafiki-Api-Level` come from the proxy's own `*http.Client` (`cmd/rafiki`'s
+`bearerTransport`, held on `pkg/webui.Upstream.Client`). So the epoch and API-level
+gates (§"The protocol epoch and the client API level") are satisfied on the
+browser's behalf — the browser neither sets nor reads `Rafiki-Protocol` or
+`Rafiki-Api-Level`.
 
 ### Verbs
 
@@ -1023,7 +1102,7 @@ call at all — and is described under "Owner isolation between users" below.
 
 | RPC | Kind | Owner isolation | Purpose |
 |---|---|---|---|
-| `GetHistory` | unary · childScoped | ownerGuarded | Durable events for one child: the conversation transcript (the head's history, so a row the head no longer reaches is omitted) converted to events, each carrying `ts` (its row's `created_at` — transaction time; unset only when the row's `created_at` is unknown, which the loader never produces), filterable by `after_ordinal`, and pageable BACKWARDS by `before` (a `Timestamp`, strictly earlier) with an optional `limit` of the newest N events. The cut never splits events that share a timestamp — see "`GetHistory`: ts, `limit` and `before`" below. These are additive OPTIONAL fields, so no protocol epoch bump. A per-child credential reads a target `ChildScope.AuthorizeRead` admits — its own subtree OR another agent of the same non-empty owner — never the act verbs' strict subtree; foreign, unknown and unowned ids answer one identical `CodePermissionDenied` |
+| `GetHistory` | unary · childScoped | ownerGuarded | Durable events for one child: the conversation transcript (the head's history, so a row the head no longer reaches is omitted) converted to events, each carrying `ts` (its row's `created_at` — transaction time; unset only when the row's `created_at` is unknown, which the loader never produces), filterable by `after_ordinal`, and pageable BACKWARDS by `before` (a `Timestamp`, strictly earlier) with an optional `limit` of the newest N events. The cut never splits events that share a timestamp — see "`GetHistory`: ts, `limit` and `before`" below. These are additive OPTIONAL fields, so no API-level or epoch change. A per-child credential reads a target `ChildScope.AuthorizeRead` admits — its own subtree OR another agent of the same non-empty owner — never the act verbs' strict subtree; foreign, unknown and unowned ids answer one identical `CodePermissionDenied` |
 | `StreamEvents` | server-streaming · childScoped | ownerGuarded | Follows events matching an `EventSubject` predicate (child; subtree with `max_depth` and optional `include_self`; or all) and `EventTier` (`DURABLE` or `ALL`), with optional replay from `EventCursor` |
 | `Send` | unary · childScoped | ownerGuarded | Submit a prompt, steer, or abort to a child via the inbox seam. The behaviour is chosen by the CALLER: a user credential or UDS local trust sends a plain row with the mode as sent (the owner guard bounds a non-admin user); a `script` child (`pkg/childsock`) sends a plain `PROMPT`, `STEER` or `ABORT` to its descendants only; a child whose stored kind is `fundi` or `claude` sends an attributed agent message to any agent it can read except itself, `PROMPT` and `STEER` both applied as `STEER` and `ABORT` refused (see "Agent messages" below). Any other sender (no stored row, a native subagent row, another kind) is refused `PermissionDenied`, "sender is not a registered agent or script". `message_id` is the durable row id, and is **empty** for an abort to a `claude` child or a handled `/exit` or `/model` slash command; `effective_mode` is the mode applied (see "`SendResponse.effective_mode`", "`Send` and the durable inbox" and "Slash commands in a prompt"). Optional `steps` run at send time and their rendered output is appended to the text; refused with `ABORT` (see "`Send` steps" below). An image block is resized on ingest to at most 1568px on either edge and 1.15MP (PNG stays PNG, JPEG stays JPEG, EXIF orientation applied; GIF/WebP pass through); a PNG/JPEG source above 50 megapixels (`imagefit.MaxSourcePixels`) is refused `InvalidArgument` before decoding; what is stored, echoed and sent to the model is the resized image. An image block whose bytes claim PNG/JPEG but do not decode is refused `InvalidArgument`. A Claude Code Task subagent's own child row is refused `invalid_argument` (reason `native_subagent`): it has no stdin of its own, so address its parent |
 | `ListChildren` | unary · childScoped | ownerFiltered | List children, optionally filtered by status (reports `started_at`/`last_activity` as `Timestamp`s, `latest_ordinal`, `cost_usd`, `max_cost` and `max_children` per child (`max_children` is always set; 0 means may not spawn), plus the server-derived display fields `display_state`/`waiting_on`/`display_msg`; see "Operator display state"). `scope` (`ListScope`) picks a child credential's view: `LIST_SCOPE_UNSPECIFIED` (0, the unset sentinel) resolves to today's answer (the caller's own subtree), and `LIST_SCOPE_SUBTREE` asks for the same; `LIST_SCOPE_OWNER` adds every other live agent of the caller's owner, the subtree rows first. On an `OWNER` list made by a child credential each row carries `ChildSummary.in_subtree` (`true` for the caller's own subtree, `false` for its owner's other agents, which fundi and claude callers can read and message but not manage); it is `optional` and absent on every other list, because `false` would be a claim about a caller with no position in the tree. Every value is a no-op for the unix socket, admin and user credentials: they have no position in the tree, so their root is already everything they may see; and an unrecognised enum value is `CodeInvalidArgument` |
@@ -4266,7 +4345,7 @@ without a second child RPC, all read from the snapshot the list already holds
 Ids rather than machine names, because `snapshotToSummary` is a free function
 with no executor store; a client (the cockpit) resolves ids through the
 `ListExecutors` call it already makes. These five fields are additive and do
-not bump `protocol.Epoch`.
+not raise `protocol.Epoch` or the API level.
 
 ### Child workspace tools
 
@@ -4462,7 +4541,7 @@ every `ChildSummary`, and a change in them is published as a durable
 operator's point of view" — a question the machine status (`Status`, the
 recovery resume signal) deliberately does not answer. The machinery is
 additive to the wire (three new fields, one new event payload) and needs no
-epoch bump.
+API-level or epoch change.
 
 | Field | Meaning |
 |---|---|
@@ -4972,7 +5051,7 @@ user id and the handler enforces that itself
 (`pkg/connectapi/mcp_login.go`, behind `Server.SetMcpLoginBackend`).
 
 The addition is backward-compatible: no existing message or field changed, so
-the protocol epoch is unchanged.
+the protocol epoch and API level are unchanged.
 
 **Messages** (field numbers are part of the contract):
 
@@ -5639,7 +5718,7 @@ rafiki's reasons, so the precise reason also rides the error.
 | `no_agent_db` | `unavailable` | The conversation/recall/pymodule backend is unwired (`RAFIKI_DB` unset). |
 | `unavailable` | `unavailable` | The daemon cannot take the request RIGHT NOW, and the same request may succeed later: `Notify`'s unwired notifier, missing durable child store, name-resolve failure or failed durable accept; `ModelRoutes` with no endpoint catalog. Retryable — the webhook gateway's `503` rests on it (`docs/guide/webhooks.md`). |
 | `payload_too_large` | `invalid_argument` | A transcript or report exceeds its size cap, or a `Send` prompt/steer whose frame would exceed the target child's per-message limit (`protocol.MaxFrameBytes`, 16 MiB, for a fundi child; any other claude or script send imposes none). A single peer agent message is checked against the same 16 MiB for every target kind, with its trailing newline counted; a peer batch is never refused, because delivery splits it at a row boundary into frames that fit. Refused BEFORE anything is persisted, exactly like `budget_exhausted`: the message names the size and the limit, and nothing was queued. A row that reaches delivery over the limit anyway (a coalesced batch, or one queued by a daemon predating the check) is dropped with reason `inbox_too_large` on the child's event stream rather than written: writing it is what used to kill the child, and leaving it pending replays it into the next resume. |
-| `protocol_mismatch` | `failed_precondition` | A Connect request's `Rafiki-Protocol` header is missing or names a different epoch (`pkg/server.RequireEpoch`). Attached by the epoch gate, not the domain error table — see "The protocol epoch" above. |
+| `protocol_mismatch` | `failed_precondition` | A Connect request's `Rafiki-Protocol` header is missing or names a different epoch, or its `Rafiki-Api-Level` is below `MinClientLevel` or malformed (`pkg/server.RequireEpoch`). Attached by the epoch gate, not the domain error table — see "The protocol epoch and the client API level" above. |
 
 **Reasons ride `google.rpc.ErrorInfo`** (`pkg/rpcreason`): `Attach` puts the
 reason on a Connect error, `Reason` reads it back; the client reads the

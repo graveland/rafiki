@@ -82,7 +82,7 @@ func TestServeConnSecondUseRefused(t *testing.T) {
 	c.Require().NoError(err)
 	req.Header.Set("Upgrade", string(upgradeconn.Executor))
 	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+	req.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.LinkEpoch))
 	req.Header.Set("Authorization", string(upgradeconn.SchemeTicket)+" "+ticket)
 	c.Require().NoError(req.Write(secondConn))
 

@@ -16,15 +16,53 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// TestEpochIsEightAndHeaderName pins the epoch value and header name: the wire
-// is epoch 8, and both the daemon and the clients key the gate on this exact
-// header spelling. A change here is a wire-breaking change and must be
-// deliberate.
+// TestEpochIsEightAndHeaderName pins the epoch values and header names: the
+// client link is epoch 8, the executor and daraja links are link epoch 8, and
+// both the daemon and the clients key the gates on these exact spellings.
 func TestEpochIsEightAndHeaderName(t *testing.T) {
 	c := assert.NewAborting(t)
 	c.Eq(8, protocol.Epoch, "protocol.Epoch")
+	c.Eq(8, protocol.LinkEpoch, "protocol.LinkEpoch")
 	c.Eq("Rafiki-Protocol", protocol.EpochHeader, "protocol.EpochHeader")
+	c.Eq("Rafiki-Api-Level", protocol.APILevelHeader, "protocol.APILevelHeader")
+	c.Eq(9, protocol.APILevel, "protocol.APILevel")
+	c.Eq(8, protocol.MinClientLevel, "protocol.MinClientLevel")
+	c.Eq(8, protocol.MinDaemonLevel, "protocol.MinDaemonLevel")
+	c.Eq(8, protocol.BaseAPILevel, "protocol.BaseAPILevel")
 	c.Eq("protocol_mismatch", protocol.ErrProtocolMismatch, "protocol.ErrProtocolMismatch")
+}
+
+// TestParseAPILevel pins the one parser every Go caller and SDK mirrors: no
+// header is the base level, a positive decimal integer is itself, and
+// everything else is 0.
+func TestParseAPILevel(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, tc := range []struct {
+		name   string
+		values []string
+		want   int
+	}{
+		{"absent is the base level", nil, protocol.BaseAPILevel},
+		{"empty values slice", []string{}, protocol.BaseAPILevel},
+		{"minimum", []string{strconv.Itoa(protocol.MinClientLevel)}, protocol.MinClientLevel},
+		{"current level", []string{strconv.Itoa(protocol.APILevel)}, protocol.APILevel},
+		{"far above", []string{strconv.Itoa(protocol.APILevel + 1000)}, protocol.APILevel + 1000},
+		{"largest accepted", []string{"2147483647"}, 2147483647},
+		{"empty value is malformed", []string{""}, 0},
+		{"zero is malformed", []string{"0"}, 0},
+		{"negative is malformed", []string{"-1"}, 0},
+		{"plus sign is malformed", []string{"+9"}, 0},
+		{"non-decimal is malformed", []string{"abc"}, 0},
+		{"fractional is malformed", []string{"9.5"}, 0},
+		{"whitespace is malformed", []string{" 9"}, 0},
+		{"huge is malformed", []string{"999999999999999999999999999999"}, 0},
+		{"just past the bound is malformed", []string{"2147483648"}, 0},
+		{"more than one value is malformed", []string{"9", "9"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c.Eq(tc.want, protocol.ParseAPILevel(tc.values), "ParseAPILevel(%q)", tc.values)
+		})
+	}
 }
 
 // TestProtocolImportsOnlyEncodingJSON pins the package's zero-dependency

@@ -31,7 +31,7 @@ type depotBinary struct {
 // installs on a remote machine.
 //
 // A remote executor runs exactly the DAEMON's version: the daemon is the epoch
-// authority (protocol.Epoch), so a remote built from anything else could fail
+// authority (protocol.LinkEpoch), so a remote built from anything else could fail
 // the epoch check on every connection, or — worse — pass it while behaving
 // differently. The depot therefore never resolves "latest": Tag is this
 // process's own version, fixed at construction.

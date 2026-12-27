@@ -199,7 +199,7 @@ func TestServeStdioWritesMarkerAfterUpgrade(t *testing.T) {
 			"HTTP/1.1 101 Switching Protocols\r\n"+
 				"Upgrade: executor\r\n"+
 				"Connection: Upgrade\r\n"+
-				protocol.EpochHeader+": "+strconv.Itoa(protocol.Epoch)+"\r\n\r\n"); err != nil {
+				protocol.EpochHeader+": "+strconv.Itoa(protocol.LinkEpoch)+"\r\n\r\n"); err != nil {
 			daemonErr <- err
 			return
 		}

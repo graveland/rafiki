@@ -25,6 +25,11 @@ public final class RafikiClient: Sendable {
     public let control: Rafiki_V1_ControlClient
     public let login: Rafiki_V1_LoginClient
     private let transport: HTTPTransport
+    private let apiLevels: APILevelBox
+
+    /// The daemon's API level from the latest response, or nil before the
+    /// first one. Safe to read while calls and streams run.
+    public var daemonAPILevel: Int? { apiLevels.value }
 
     /// `baseURL` is `https://host[:port][/prefix]`, or `http://` to a loopback
     /// host. Cleartext to anywhere else would send the token in the open, so
@@ -45,11 +50,15 @@ public final class RafikiClient: Sendable {
         self.baseURL = baseURL
         let token = token.flatMap { $0.isEmpty ? nil : $0 }
         transport = HTTPTransport(unaryTimeout: unaryTimeout)
+        let levels = APILevelBox()
+        apiLevels = levels
         let client = ProtocolClient(
             httpClient: transport,
             config: ProtocolClientConfig(
                 host: baseURL.absoluteString, networkProtocol: .connect, codec: ProtoCodec(),
-                interceptors: [InterceptorFactory { _ in ProtocolInterceptor(token: token) }]))
+                interceptors: [
+                    InterceptorFactory { _ in ProtocolInterceptor(token: token, levels: levels) }
+                ]))
         control = Rafiki_V1_ControlClient(client: client)
         login = Rafiki_V1_LoginClient(client: client)
     }

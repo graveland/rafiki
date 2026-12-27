@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import struct
+import threading
 import time
 from typing import Callable, Iterator
 
@@ -53,6 +54,49 @@ PROTOCOL_HEADER = {"Connect-Protocol-Version": "1"}
 # EPOCH_HEADER: EPOCH; every response must too, or the daemon is stale.
 EPOCH = "8"
 EPOCH_HEADER = "Rafiki-Protocol"
+
+# The client API level, mirroring pkg/protocol (Go). Every request carries
+# API_LEVEL_HEADER: API_LEVEL. A response whose daemon level is below
+# MIN_DAEMON_LEVEL is refused; a response with no level header is
+# BASE_API_LEVEL, never malformed. A higher daemon level is never refused.
+API_LEVEL = "9"
+API_LEVEL_HEADER = "Rafiki-Api-Level"
+MIN_DAEMON_LEVEL = 8
+BASE_API_LEVEL = 8
+
+# The largest level parse_api_level accepts, mirroring pkg/protocol.maxAPILevel.
+# A larger value is malformed, the same as a negative or non-decimal one.
+MAX_API_LEVEL = 2**31 - 1
+
+
+def parse_api_level(values: list[str]) -> int:
+    """Turn a Rafiki-Api-Level header's values into a level.
+
+    No values means the header was absent, which is BASE_API_LEVEL. Exactly
+    one value must be a positive decimal integer no greater than MAX_API_LEVEL
+    and parses to itself. Anything else is 0, which is below every minimum.
+    """
+    if len(values) == 0:
+        return BASE_API_LEVEL
+    if len(values) != 1:
+        return 0
+    raw = values[0]
+    if not raw or not raw.isascii() or not raw.isdigit():
+        return 0
+    level = int(raw)
+    if level <= 0 or level > MAX_API_LEVEL:
+        return 0
+    return level
+
+
+def describe_api_level(values: list[str], level: int) -> str:
+    """Render the daemon's level for a refusal: the parsed number, or the raw
+    header when it was absent or malformed."""
+    if len(values) == 0:
+        return "none (level %d)" % level
+    if level == 0:
+        return "%r (level %d, malformed)" % (", ".join(values), level)
+    return str(level)
 
 # Reserved invalid host for unix-socket endpoints, matching the Go client's
 # connectUDSBaseURL: a misconfiguration that bypasses the dialer fails loudly
@@ -145,6 +189,10 @@ class ConnectClient:
         self._stream_idle = stream_idle
         self._max_attempts = max(1, max_attempts)
         self._backoff = backoff or Backoff()
+        # The daemon's API level from the latest response: None until one
+        # arrives. Guarded by a lock so concurrent calls and streams are safe.
+        self._daemon_api_level: "int | None" = None
+        self._level_lock = threading.Lock()
         if uds_path is not None:
             self._http = httpx.Client(
                 transport=httpx.HTTPTransport(uds=uds_path),
@@ -155,6 +203,17 @@ class ConnectClient:
 
     def close(self) -> None:
         self._http.close()
+
+    @property
+    def daemon_api_level(self) -> "int | None":
+        """The daemon's API level from the latest response, or None before the
+        first one."""
+        with self._level_lock:
+            return self._daemon_api_level
+
+    def _record_daemon_level(self, level: int) -> None:
+        with self._level_lock:
+            self._daemon_api_level = level
 
     # ── unary ────────────────────────────────────────────────────────────────
 
@@ -202,6 +261,7 @@ class ConnectClient:
     def _headers(self, content_type: str) -> dict:
         headers = dict(PROTOCOL_HEADER)
         headers[EPOCH_HEADER] = EPOCH
+        headers[API_LEVEL_HEADER] = API_LEVEL
         headers["Content-Type"] = content_type
         # A child-credential socket is the credential: the proxy strips any
         # inbound Authorization and injects the child's own secret, so
@@ -213,8 +273,12 @@ class ConnectClient:
 
     def _check_epoch(self, resp: httpx.Response, body: "bytes | None" = None) -> None:
         """Refuse a response whose Rafiki-Protocol is missing (an old daemon)
-        or different. The daemon's OWN protocol_mismatch error is not masked:
-        when the body carries that reason the caller surfaces it instead.
+        or different, or whose daemon API level is below MIN_DAEMON_LEVEL. The
+        daemon's OWN protocol_mismatch error is not masked: when the body
+        carries that reason the caller surfaces it instead. An absent level
+        header is BASE_API_LEVEL, never malformed, and a higher level is never
+        a reason to refuse. The daemon's level from the latest response is
+        recorded here.
 
         ``body`` is the already-read error body for a streamed non-200; for a
         unary response it is read here. A 200 stream is checked on its
@@ -223,7 +287,32 @@ class ConnectClient:
         never leaked.
         """
         got = resp.headers.get(EPOCH_HEADER)
-        if got == EPOCH:
+        if got != EPOCH:
+            if body is None and resp.status_code >= 400:
+                try:
+                    body = resp.content
+                except Exception:  # pragma: no cover - defensive
+                    body = b""
+            if body and b"protocol_mismatch" in body:
+                return
+            peer = got if got else "none"
+            # Release the response BEFORE raising: on the streaming path this
+            # resp still holds the connection open, and raising without closing
+            # it would leak it. close() is idempotent, so the non-200 stream
+            # branch — which already read and closed — is unaffected, as is a
+            # consumed unary resp.
+            resp.close()
+            raise ConnectError(
+                CODE_FAILED_PRECONDITION,
+                "daemon speaks rafiki protocol %s; this client speaks %s — upgrade the daemon"
+                % (peer, EPOCH),
+                resp.status_code,
+                "protocol_mismatch",
+            )
+        values = resp.headers.get_list(API_LEVEL_HEADER)
+        level = parse_api_level(values)
+        self._record_daemon_level(level)
+        if level >= MIN_DAEMON_LEVEL:
             return
         if body is None and resp.status_code >= 400:
             try:
@@ -232,17 +321,13 @@ class ConnectClient:
                 body = b""
         if body and b"protocol_mismatch" in body:
             return
-        peer = got if got else "none"
-        # Release the response BEFORE raising: on the streaming path this resp
-        # still holds the connection open, and raising without closing it would
-        # leak it. close() is idempotent, so the non-200 stream branch — which
-        # already read and closed — is unaffected, as is a consumed unary resp.
         resp.close()
         raise ConnectError(
             CODE_FAILED_PRECONDITION,
-            "daemon speaks rafiki protocol %s; this client speaks %s — upgrade the daemon"
-            % (peer, EPOCH),
+            "daemon speaks rafiki API level %s; this client requires at least %d; upgrade the daemon"
+            % (describe_api_level(values, level), MIN_DAEMON_LEVEL),
             resp.status_code,
+            "protocol_mismatch",
         )
 
     def _unary_once(self, method: str, payload: dict, timeout: "float | None" = None) -> dict:

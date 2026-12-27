@@ -71,7 +71,7 @@ the URL. For `http://` it is plain TCP to `addr`. A unix-socket endpoint is
 ## The token is attached in the transport
 
 Every request — unary and streaming alike — carries `Connect-Protocol-Version:
-1`, `Rafiki-Protocol: 8` and, when a token was given, `Authorization: Bearer
+1`, `Rafiki-Protocol: 8`, `Rafiki-Api-Level: 9` and, when a token was given, `Authorization: Bearer
 <token>`. That happens in ONE place, the request builder both codecs go
 through, and never at an individual call site: a token attached per call is a
 token some call forgets, and the stream the cockpit holds would be the one
@@ -689,7 +689,16 @@ A daemon speaking another wire epoch is refused on EVERY response, unary or
 stream (the stream's response headers included): a different
 `Rafiki-Protocol` is `failed_precondition` with reason `protocol_mismatch`:
 "daemon speaks rafiki protocol N; this client speaks 8, upgrade the daemon",
-or "upgrade this client" when N is the newer one. A MISSING header is a
+or "upgrade this client" when N is the newer one. A daemon whose API level
+(`Rafiki-Api-Level`) is below `MIN_DAEMON_LEVEL` (8) is refused the same way:
+"daemon speaks rafiki API level N; this client requires at least 8; upgrade the
+daemon". An absent level header is `BASE_API_LEVEL` (8) and is never malformed,
+and a higher level is never refused. `Client::daemon_api_level()` returns the
+daemon's level from the latest response (`None` before the first one). The
+constants `API_LEVEL`, `API_LEVEL_HEADER`, `MIN_DAEMON_LEVEL` and
+`BASE_API_LEVEL` are pinned against `pkg/protocol/epoch.go` by
+`epoch_matches_go`; see "The protocol epoch and the client API level" in
+`docs/reference/control-protocol.md`. A MISSING epoch header is a
 mismatch only when a Connect server answered (a 200, or an error body naming a
 Connect code: a daemon from before the epoch). A non-200 that is neither came
 from something in front of the daemon — a reverse proxy's 502 while rafikid

@@ -75,11 +75,28 @@ pub const EPOCH: &str = "8";
 /// The HTTP header carrying [`EPOCH`] (`protocol.EpochHeader` in Go).
 pub const EPOCH_HEADER: &str = "Rafiki-Protocol";
 
+/// The client API level this crate speaks, mirroring `pkg/protocol.APILevel`.
+/// Every request carries it in [`API_LEVEL_HEADER`]; a daemon whose level is
+/// below [`MIN_DAEMON_LEVEL`] is refused with a terminal
+/// [`Error::is_protocol_mismatch`].
+pub const API_LEVEL: &str = "9";
+
+/// The HTTP header carrying [`API_LEVEL`] (`protocol.APILevelHeader` in Go).
+pub const API_LEVEL_HEADER: &str = "Rafiki-Api-Level";
+
+/// The oldest daemon API level this client works with, mirroring
+/// `pkg/protocol.MinDaemonLevel`.
+pub const MIN_DAEMON_LEVEL: u32 = 8;
+
+/// The level a daemon that sends no [`API_LEVEL_HEADER`] speaks, mirroring
+/// `pkg/protocol.BaseAPILevel`.
+pub const BASE_API_LEVEL: u32 = 8;
+
 #[cfg(test)]
 mod tests {
-    /// `pkg/protocol.Epoch` and [`EPOCH`](super::EPOCH) are the same fact
-    /// written twice, so a bump in one place and not the other fails here
-    /// instead of on the wire.
+    /// `pkg/protocol` and the constants here are the same facts written twice,
+    /// so a change in one place and not the other fails here instead of on the
+    /// wire.
     #[test]
     fn epoch_matches_go() {
         let path = concat!(
@@ -88,10 +105,33 @@ mod tests {
         );
         let source =
             std::fs::read_to_string(path).unwrap_or_else(|err| panic!("read {path}: {err}"));
-        let wanted = format!("const Epoch = {}", super::EPOCH);
-        assert!(
-            source.lines().any(|line| line.trim() == wanted),
-            "{path} has no `{wanted}` line: the Rust EPOCH and pkg/protocol.Epoch have drifted"
-        );
+        for (name, wanted) in [
+            ("EPOCH", format!("const Epoch = {}", super::EPOCH)),
+            (
+                "EPOCH_HEADER",
+                format!("const EpochHeader = \"{}\"", super::EPOCH_HEADER),
+            ),
+            (
+                "API_LEVEL",
+                format!("const APILevel = {}", super::API_LEVEL),
+            ),
+            (
+                "API_LEVEL_HEADER",
+                format!("const APILevelHeader = \"{}\"", super::API_LEVEL_HEADER),
+            ),
+            (
+                "MIN_DAEMON_LEVEL",
+                format!("const MinDaemonLevel = {}", super::MIN_DAEMON_LEVEL),
+            ),
+            (
+                "BASE_API_LEVEL",
+                format!("const BaseAPILevel = {}", super::BASE_API_LEVEL),
+            ),
+        ] {
+            assert!(
+                source.lines().any(|line| line.trim() == wanted),
+                "{path} has no `{wanted}` line: the Rust {name} and pkg/protocol have drifted"
+            );
+        }
     }
 }

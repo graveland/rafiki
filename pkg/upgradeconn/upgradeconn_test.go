@@ -156,7 +156,7 @@ func TestUpgradeAuthBytesPipelinedBehindThe101AreNotLost(t *testing.T) {
 		"Host: " + addr + "\r\n" +
 		"Upgrade: " + string(Daraja) + "\r\n" +
 		"Connection: Upgrade\r\n" +
-		protocol.EpochHeader + ": " + strconv.Itoa(protocol.Epoch) + "\r\n\r\n" +
+		protocol.EpochHeader + ": " + strconv.Itoa(protocol.LinkEpoch) + "\r\n\r\n" +
 		"{\"type\":\"daraja_first\"}\n" +
 		"{\"type\":\"daraja_more\"}\n"
 	if _, err := raw.Write([]byte(req)); err != nil {

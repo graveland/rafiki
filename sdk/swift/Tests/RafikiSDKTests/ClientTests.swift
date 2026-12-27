@@ -36,6 +36,10 @@ import Testing
         let text = try String(contentsOf: source.standardizedFileURL, encoding: .utf8)
         #expect(text.contains("const Epoch = \(RafikiProtocol.epoch)\n"))
         #expect(text.contains("const EpochHeader = \"\(RafikiProtocol.header)\"\n"))
+        #expect(text.contains("const APILevel = \(RafikiProtocol.apiLevel)\n"))
+        #expect(text.contains("const APILevelHeader = \"\(RafikiProtocol.apiLevelHeader)\"\n"))
+        #expect(text.contains("const MinDaemonLevel = \(RafikiProtocol.minDaemonLevel)\n"))
+        #expect(text.contains("const BaseAPILevel = \(RafikiProtocol.baseAPILevel)\n"))
     }
 
     @Test func unaryAndStreamCarryTheTokenAndEpoch() async throws {
@@ -54,8 +58,10 @@ import Testing
         for request in server.requests {
             #expect(request.headers["authorization"] == "Bearer tok")
             #expect(request.headers["rafiki-protocol"] == String(RafikiProtocol.epoch))
+            #expect(request.headers["rafiki-api-level"] == String(RafikiProtocol.apiLevel))
         }
         #expect(try server.requests[0].message(Rafiki_V1_GetChildRequest.self).childID == "c_1")
+        #expect(client.daemonAPILevel == RafikiProtocol.apiLevel)
     }
 
     @Test func noTokenSendsNoAuthorization() async throws {
@@ -100,6 +106,72 @@ import Testing
         await #expect { _ = try await drain(client) } throws: {
             ($0 as? RafikiError)?.kind == .unavailable
         }
+        #expect(client.daemonAPILevel == nil, "a proxy response records no daemon level")
+    }
+
+    @Test func daemonAPILevelIsNilBeforeTheFirstResponse() async throws {
+        let server = try await StubServer { _ in try .unary(Rafiki_V1_GetChildResponse()) }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        #expect(client.daemonAPILevel == nil)
+        _ = try await client.call { await $0.getChild(request: .init()) }
+        #expect(client.daemonAPILevel == RafikiProtocol.apiLevel)
+    }
+
+    @Test func aDaemonWithNoAPILevelHeaderIsTheBaseLevel() async throws {
+        let server = try await StubServer { _ in
+            var answer = try StubServer.Answer.unary(Rafiki_V1_GetChildResponse())
+            answer.headers["Rafiki-Api-Level"] = nil
+            return answer
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        _ = try await client.call { await $0.getChild(request: .init()) }
+        #expect(client.daemonAPILevel == RafikiProtocol.baseAPILevel)
+    }
+
+    @Test func aDaemonFarAboveTheMinimumAPILevelIsServed() async throws {
+        let server = try await StubServer { _ in
+            var answer = try StubServer.Answer.unary(Rafiki_V1_GetChildResponse())
+            answer.headers["Rafiki-Api-Level"] = "2147483647"
+            return answer
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        _ = try await client.call { await $0.getChild(request: .init()) }
+        #expect(client.daemonAPILevel == 2_147_483_647)
+    }
+
+    @Test func aDaemonBelowTheMinimumAPILevelIsRefusedOnBothCodecs() async throws {
+        let server = try await StubServer { request in
+            var answer: StubServer.Answer =
+                request.method == "GetChild"
+                ? try .unary(Rafiki_V1_GetChildResponse())
+                : try .stream([Rafiki_V1_Event](), .end)
+            answer.headers["Rafiki-Api-Level"] = "7"
+            return answer
+        }
+        let client = try RafikiClient(baseURL: server.url, token: nil)
+        await #expect {
+            _ = try await client.call { await $0.getChild(request: .init()) }
+        } throws: {
+            guard let error = $0 as? RafikiError else { return false }
+            return error.kind == .apiLevelTooOld(daemon: 7)
+                && error.message.contains("upgrade the daemon")
+                && error.message.contains(String(RafikiProtocol.minDaemonLevel))
+        }
+        #expect(client.daemonAPILevel == 7)
+        await #expect { _ = try await drain(client) } throws: {
+            ($0 as? RafikiError)?.kind == .apiLevelTooOld(daemon: 7)
+        }
+    }
+
+    @Test func aMalformedAPILevelIsRefused() async throws {
+        let server = try await StubServer { _ in
+            var answer = try StubServer.Answer.unary(Rafiki_V1_GetChildResponse())
+            answer.headers["Rafiki-Api-Level"] = "abc"
+            return answer
+        }
+        let error = try await failure(server)
+        #expect(error.kind == .apiLevelTooOld(daemon: 0))
+        #expect(error.message.contains("upgrade the daemon"))
     }
 
     @Test func aRefusalKeepsItsCodeAndReason() async throws {

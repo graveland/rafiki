@@ -585,13 +585,20 @@ an unset field is `None`, which is the sentinel callers pass to mean
 "unbounded" (`since=None`, `until=None`). Timestamps cross the boundary as
 stored protos, so no epoch-int arithmetic is needed on either side.
 
-The client also carries the **protocol epoch** (8, for private managed-Claude launch evidence): every request sends the
-`Rafiki-Protocol: 8` header and every response is checked for it, so a stale daemon
-or a stale client fails with a clear "upgrade" message instead of silently
-exchanging fields the two sides no longer agree on. The epoch is bumped on any
-wire-breaking change (see "The protocol epoch" in
-`docs/reference/control-protocol.md`); this SDK's build pins the current value.
-Epoch 7 removes the `Control.Note` RPC. Epoch 6 made `SetBudgetRequest.max_cost`
+The client also carries the **protocol epoch** (8, for private managed-Claude
+launch evidence) and the **client API level** (`Rafiki-Api-Level: 9`): every
+request sends both headers and every response is checked for both, so a stale
+daemon or a stale client fails with a clear "upgrade" message instead of
+silently exchanging fields the two sides no longer agree on. The epoch is the
+last resort and is not raised for an ordinary client API change; the API level
+is. A daemon that sends no level header speaks the base level (8), never a
+malformed one, and a higher level is never refused. The client refuses a daemon
+below `MIN_DAEMON_LEVEL` (8) with `failed_precondition`, and
+`Client.daemon_api_level` exposes the daemon's level from the latest response
+(`None` before the first one). The constants are pinned against
+`pkg/protocol/epoch.go` by `tests/test_api_level.py`; see "The protocol epoch
+and the client API level" in `docs/reference/control-protocol.md`. Epoch 7
+removes the `Control.Note` RPC. Epoch 6 made `SetBudgetRequest.max_cost`
 `optional`: an omitted field is left unchanged, and an explicit 0 still means
 unlimited, so an old client's explicit 0 cannot be told from "leave the cap
 alone". The same request carries an optional `max_children` (0 means the child

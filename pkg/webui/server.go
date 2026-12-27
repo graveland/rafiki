@@ -14,8 +14,8 @@ import (
 
 // Upstream is the resolved daemon the proxy forwards Control traffic to.
 type Upstream struct {
-	// Client carries the bearer and the protocol epoch (cmd/rafiki's
-	// bearerTransport); the proxy uses its Transport.
+	// Client carries the bearer, the protocol epoch and the client API level
+	// (cmd/rafiki's bearerTransport); the proxy uses its Transport.
 	Client *http.Client
 	// BaseURL is the daemon base URL, e.g. "http://connect.rafiki.invalid"
 	// (a UDS profile) or "https://host:port".

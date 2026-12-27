@@ -33,7 +33,7 @@ Same discipline as CLAUDE.md: rule + where it's enforced, no incident narration.
   (host-scoped, not port-scoped), no `Access-Control-*` header on any response.
   The proxy forwards `/rafiki.v1.Control/*` with no allowlist and no message
   parsing; it strips `Authorization`/`Cookie`/`X-Rafiki-Web`/`Origin`, and the
-  bearer + protocol epoch come from `Upstream.Client` (`bearerTransport`).
+  bearer + protocol epoch + client API level come from `Upstream.Client` (`bearerTransport`).
   `/rafiki.v1.Login/*` is never proxied.
 - **One login trigger.** A Connect `Unauthenticated` on a call WITHOUT the gate
   header (`client.ts` `authInterceptor`) → `needs-login`; a `Rafiki-Web-Gate:

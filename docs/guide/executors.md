@@ -295,7 +295,7 @@ its down installed executors in the background. It attempts to bring one back
 on its own if the target does not already have the new build. If the target
 already has that build, the executor stays down until a call needs it. Live
 executors are never restarted: an executor that stays connected across a
-same-epoch upgrade keeps its old binary until its next relaunch. See **last
+same-link-epoch upgrade keeps its old binary until its next relaunch. See **last
 launch** in `rafiki executor list` for the most recent attempt by this daemon,
 including staging or launch failures.
 
@@ -303,7 +303,7 @@ including staging or launch failures.
   part). `--root` defaults to the target's home directory, `--label k=v` is
   repeatable, and `--admits` takes the usual executor-side selector.
 - The installed or relaunched executor starts with **exactly this daemon's version** — the daemon is the
-  epoch authority, so it ships its own binary. Source order: an operator build
+  link-epoch authority, so it ships its own binary. Source order: an operator build
   at `$RAFIKI_EXECUTOR_BINARIES/<goos>-<goarch>/rafiki`, else the signed GitHub
   release for the daemon's own tag, verified against the embedded trusted keys
   before the archive is fetched. An untagged (dev) daemon with no override

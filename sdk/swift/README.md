@@ -19,7 +19,8 @@ the generated message types and Connect stubs under
 
 The manifest is `Package.swift` at the root of the repository, the only place
 SwiftPM fetches a git dependency from. The SDK has rafiki's own version: take
-the release of the `rafikid` you talk to, or any other with the same epoch.
+the release of the `rafikid` you talk to, or any other with the same client
+epoch and a daemon API level at least the SDK's minimum.
 
 ```swift
 // Package.swift
@@ -225,6 +226,7 @@ cancelled throws `CancellationError` instead.
 | `Kind` | Meaning | Retry? |
 |---|---|---|
 | `.epochMismatch(daemon:)` | The daemon speaks another protocol epoch. `daemon` is nil when it sent no header, which means it is older than the epoch header. | No. Upgrade the daemon or the client. |
+| `.apiLevelTooOld(daemon:)` | The daemon speaks an API level below the SDK's minimum. `daemon` is its level, the base level when it sent no header. | No. Upgrade the daemon. |
 | `.unauthenticated` | The token is missing, unknown or expired. | No. |
 | `.unavailable` | The daemon cannot be reached or is restarting. | Yes; the only kind worth retrying. |
 | `.idle` | A stream was quiet for its whole idle window. Not a failure. | Re-open it. |
@@ -261,8 +263,12 @@ afterwards.
 ## Generated types and checks
 
 The generated sources are committed and never hand-edited. `RafikiProtocol`
-holds the wire epoch and header name, `epoch = 8` and `Rafiki-Protocol`, which
-`epochMatchesTheDaemonSource` compares against `pkg/protocol/epoch.go`.
+holds the client epoch and header name (`epoch = 8`, `Rafiki-Protocol`), the
+client API level and its header (`apiLevel = 9`, `Rafiki-Api-Level`), and the
+minimum and base daemon levels (`minDaemonLevel = 8`, `baseAPILevel = 8`), all
+compared against `pkg/protocol/epoch.go` by `epochMatchesTheDaemonSource`.
+`RafikiClient.daemonAPILevel` is the daemon's level from the latest response,
+nil before the first one.
 
 - `make proto-swift` regenerates `Sources/RafikiSDK/Generated/` from
   `proto/rafiki/v1/control.proto`, `proto/rafiki/v1/event.proto` and

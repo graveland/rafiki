@@ -362,6 +362,12 @@ class Client:
         # transcript the prompt has not reached. See _settle_one.
         self._prompt_floor: dict = {}
 
+    @property
+    def daemon_api_level(self) -> "int | None":
+        """The daemon's API level from the latest response, or None before the
+        first one."""
+        return self._conn.daemon_api_level
+
     # ── constructors ─────────────────────────────────────────────────────────
 
     @classmethod

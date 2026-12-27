@@ -115,7 +115,8 @@ func run(configPath string) error {
 }
 
 // daemonClient is the HTTP client the control plane is reached with: every
-// request carries the gateway's token and the protocol epoch.
+// request carries the gateway's token, the protocol epoch and the client API
+// level.
 //
 // Both ride the transport rather than a per-call header, for the reason
 // cmd/rafiki's bearerTransport does: the *http.Client is handed to the
@@ -141,8 +142,9 @@ func daemonClient(cfg *Config) (*http.Client, error) {
 	return &http.Client{Transport: &daemonTransport{base: transport, token: cfg.token, epoch: strconv.Itoa(protocol.Epoch)}}, nil
 }
 
-// daemonTransport attaches the gateway's credential and the protocol epoch to
-// every request.
+// daemonTransport attaches the gateway's credential, the protocol epoch and
+// the client API level to every request, and refuses a daemon whose API level
+// is below this client's minimum.
 type daemonTransport struct {
 	base  http.RoundTripper
 	token string
@@ -154,5 +156,14 @@ func (t *daemonTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.Header.Set("Authorization", "Bearer "+t.token)
 	r.Header.Set(protocol.EpochHeader, t.epoch)
-	return t.base.RoundTrip(r)
+	r.Header.Set(protocol.APILevelHeader, strconv.Itoa(protocol.APILevel))
+	resp, err := t.base.RoundTrip(r)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDaemonAPILevel(resp); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	return resp, nil
 }

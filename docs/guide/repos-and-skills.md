@@ -210,7 +210,7 @@ generated from `control.proto` by `make proto-swift` (macOS only), and
 offers `call` for a unary Control call against the generated clients and
 `stream` for one raw server stream with an idle window; `RafikiError.Kind`
 names the failures a caller reacts to (`unavailable` is the one worth retrying,
-`idle` means re-open, while `epochMismatch`, `unauthenticated` and
+`idle` means re-open, while `epochMismatch`, `apiLevelTooOld`, `unauthenticated` and
 `invalidURL` are terminal). Nothing retries a unary call. `follow` is the event
 feed that re-opens itself: it keeps a cursor from what it yields and raises its
 replay floor at each connection, re-opens silently on idle and after a backoff

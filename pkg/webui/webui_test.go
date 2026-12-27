@@ -558,3 +558,41 @@ func TestWebuiHasUI(t *testing.T) {
 	ck.True(hasUI(testAssets()), "a tree with index.html reports a UI")
 	ck.False(hasUI(fstest.MapFS{}), "a tree without index.html reports no UI")
 }
+
+// TestWebuiProxyPassesProtocolHeadersThrough pins that the Control proxy
+// forwards both version headers unchanged: the browser's request headers reach
+// the upstream and the daemon's response headers come back, because the
+// real upstream transport stamps them and the proxy strips neither.
+func TestWebuiProxyPassesProtocolHeadersThrough(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	var mu sync.Mutex
+	var gotEpoch, gotLevel string
+	up := fakeUpstream(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		gotEpoch = r.Header.Get("Rafiki-Protocol")
+		gotLevel = r.Header.Get("Rafiki-Api-Level")
+		mu.Unlock()
+		w.Header().Set("Rafiki-Protocol", "8")
+		w.Header().Set("Rafiki-Api-Level", "9")
+		_, _ = io.WriteString(w, "ok")
+	})
+	s := New(Config{
+		Port:    testPort,
+		Assets:  testAssets(),
+		Resolve: staticResolver(Upstream{Client: &http.Client{}, BaseURL: up.URL}),
+	})
+	secret := addSecret(s, "protocol-secret")
+
+	r := controlReq(http.MethodPost, "/rafiki.v1.Control/Echo", secret, loopbackOrigin(testPort))
+	r.Header.Set("Rafiki-Protocol", "8")
+	r.Header.Set("Rafiki-Api-Level", "9")
+	w := serve(s, r)
+
+	ck.Eq(http.StatusOK, w.Code, "proxy status")
+	mu.Lock()
+	ck.Eq("8", gotEpoch, "Rafiki-Protocol forwarded to the upstream")
+	ck.Eq("9", gotLevel, "Rafiki-Api-Level forwarded to the upstream")
+	mu.Unlock()
+	ck.Eq("8", w.Header().Get("Rafiki-Protocol"), "Rafiki-Protocol returned to the browser")
+	ck.Eq("9", w.Header().Get("Rafiki-Api-Level"), "Rafiki-Api-Level returned to the browser")
+}

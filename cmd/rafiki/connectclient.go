@@ -34,9 +34,9 @@ const connectUDSBaseURL = "http://connect.rafiki.invalid"
 
 // connectHTTPClient speaks h2c over the given unix socket. It must match
 // cmd/rafikid/connect_uds.go, which serves h2c on the same socket. It carries
-// the protocol epoch (token-less) so even a local, credential-less profile
-// speaks the current wire; newConnectEndpoint adds the bearer on top when the
-// profile has one.
+// the protocol epoch and client API level (token-less) so even a local,
+// credential-less profile speaks the current wire; newConnectEndpoint adds the
+// bearer on top when the profile has one.
 func connectHTTPClient(socketPath string) *http.Client {
 	return &http.Client{Transport: &bearerTransport{base: h2conn.Transport(func(ctx context.Context) (net.Conn, error) {
 		var d net.Dialer
@@ -44,20 +44,21 @@ func connectHTTPClient(socketPath string) *http.Client {
 	})}}
 }
 
-// bearerTransport attaches the control-plane credential AND the protocol epoch
-// to every request, and verifies the epoch the daemon answers with.
+// bearerTransport attaches the control-plane credential, the protocol epoch
+// and the client API level to every request, and verifies the epoch and API
+// level the daemon answers with.
 //
 // In the transport rather than at each call site so that the cockpit's own
 // client — which this package hands to pkg/tui and never sees again — carries
 // the same credential as the pre-flight calls. A per-call header would
 // authenticate the pre-flight and leave the TUI's stream unauthenticated,
-// which fails only once the alt screen is already up. The epoch rides the same
-// transport for the same reason: a stream the TUI opens must be gated on the
-// wire too, and the response-header check has to see the stream's own response
-// headers, not a later message.
+// which fails only once the alt screen is already up. The epoch and API level
+// ride the same transport for the same reason: a stream the TUI opens must be
+// gated on the wire too, and the response-header check has to see the stream's
+// own response headers, not a later message.
 //
 // token may be empty (a tokenless local profile, or the Login endpoint): the
-// epoch is still sent, and the response is still checked.
+// epoch and API level are still sent, and the response is still checked.
 type bearerTransport struct {
 	base  http.RoundTripper
 	token string
@@ -71,11 +72,16 @@ func (t *bearerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		r.Header.Set("Authorization", "Bearer "+t.token)
 	}
 	r.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+	r.Header.Set(protocol.APILevelHeader, strconv.Itoa(protocol.APILevel))
 	resp, err := t.base.RoundTrip(r)
 	if err != nil {
 		return nil, err
 	}
 	if err := checkDaemonEpoch(resp); err != nil {
+		_ = resp.Body.Close()
+		return nil, err
+	}
+	if err := checkDaemonAPILevel(resp); err != nil {
 		_ = resp.Body.Close()
 		return nil, err
 	}
@@ -110,6 +116,40 @@ func checkDaemonEpoch(resp *http.Response) error {
 			fmt.Errorf("daemon speaks rafiki protocol %s; this client speaks %d — upgrade the daemon",
 				got, protocol.Epoch)),
 		protocol.ErrProtocolMismatch)
+}
+
+// checkDaemonAPILevel refuses a response whose daemon API level is below this
+// client's minimum, naming the daemon's level and the minimum. An absent header
+// is BaseAPILevel, never an error by itself. It uses the same
+// terminal failed_precondition and protocol_mismatch reason as the epoch check
+// and never masks the daemon's own protocol_mismatch refusal. A level above
+// this client's own is never a reason to refuse.
+func checkDaemonAPILevel(resp *http.Response) error {
+	values := resp.Header.Values(protocol.APILevelHeader)
+	level := protocol.ParseAPILevel(values)
+	if level >= protocol.MinDaemonLevel {
+		return nil
+	}
+	if daemonRefusedEpoch(resp) {
+		return nil
+	}
+	return rpcreason.Attach(
+		connect.NewError(connect.CodeFailedPrecondition,
+			fmt.Errorf("daemon speaks rafiki API level %s; this client requires at least %d; upgrade the daemon",
+				describeDaemonAPILevel(values, level), protocol.MinDaemonLevel)),
+		protocol.ErrProtocolMismatch)
+}
+
+// describeDaemonAPILevel renders the daemon's level for a refusal: the parsed
+// number, or the raw header when it was absent or malformed.
+func describeDaemonAPILevel(values []string, level int) string {
+	if len(values) == 0 {
+		return fmt.Sprintf("none (level %d)", level)
+	}
+	if level == 0 {
+		return fmt.Sprintf("%q (level %d, malformed)", strings.Join(values, ", "), level)
+	}
+	return strconv.Itoa(level)
 }
 
 // daemonRefusedEpoch reports whether resp is a Connect error whose ErrorInfo

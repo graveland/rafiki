@@ -1043,11 +1043,13 @@ Service too.
    Setting `RAFIKI_SECRETS_KEY` and logging into a
    server does not change which destinations your other MCP servers may reach -
    only an entry with a stored grant dials through the guarded client.
-2. Then upgrade executors and clients. The wire protocol carries an epoch that
-   is bumped on every breaking change; a mismatched peer is refused loudly
-   rather than misbehaving, so a client or executor left behind shows up as an
-   error naming the epoch, not as corrupt data. `rafiki upgrade` upgrades a
-   self-managed install (verifying the release signature against keys built
+2. Then upgrade executors and clients. The client link carries a protocol epoch
+   (frozen at 8, raised only when the API-level scheme cannot express a change)
+   and a client API level (`Rafiki-Api-Level`); the executor and daraja links
+   carry their own link epoch. A peer below a minimum is refused loudly rather
+   than misbehaving, so a client or executor left behind shows up as an error
+   naming the epoch or API level, not as corrupt data. `rafiki upgrade` upgrades
+   a self-managed install (verifying the release signature against keys built
    into the binary); Homebrew users use `brew upgrade`.
 3. Restarting a daemon interrupts live agents. They recover on restart: leases
    are reclaimed by `RAFIKI_DAEMON_ID`, undelivered inbox messages replay, and
@@ -1060,6 +1062,11 @@ Service too.
    that billing is acceptable.
 5. Before adding a migration while another branch is deployed, check the
    highest version in the target database: the chain must stay contiguous.
+6. At a release, refresh the client proto baseline with `make proto-baseline`,
+   which rewrites `proto/client-baseline.binpb` from the released
+   `control.proto` and `event.proto`. The compatibility check (`pkg/protocompat`)
+   compares the tree against that file, so the baseline must start from what was
+   released.
 
 ### Upgrading across a backfill
 

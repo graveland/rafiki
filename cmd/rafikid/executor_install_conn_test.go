@@ -142,7 +142,7 @@ func TestServeConnAnswersAnAcceptedTunnelUpgrade(t *testing.T) {
 		"Authorization: Ticket " + ticket + "\r\n" +
 		"Connection: Upgrade\r\n" +
 		"Upgrade: " + string(upgradeconn.Executor) + "\r\n" +
-		protocol.EpochHeader + ": " + strconv.Itoa(protocol.Epoch) + "\r\n" +
+		protocol.EpochHeader + ": " + strconv.Itoa(protocol.LinkEpoch) + "\r\n" +
 		"\r\n")
 
 	deadline := time.Now().Add(5 * time.Second)

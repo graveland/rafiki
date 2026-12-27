@@ -68,6 +68,13 @@ pub fn with_epoch(mut response: Response<TestBody>) -> Response<TestBody> {
     response
 }
 
+pub fn with_api_level(mut response: Response<TestBody>, level: &'static str) -> Response<TestBody> {
+    response
+        .headers_mut()
+        .insert("rafiki-api-level", HeaderValue::from_static(level));
+    response
+}
+
 pub fn header_of(req: &Request<Incoming>, name: &str) -> Option<String> {
     req.headers()
         .get(name)

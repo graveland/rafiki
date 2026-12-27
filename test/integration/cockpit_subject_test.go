@@ -21,13 +21,14 @@ import (
 	"github.com/multigres/testkit/assert"
 )
 
-// epochTransport adds the protocol epoch every Connect client must carry now
-// that the daemon's mounts gate on it.
+// epochTransport adds the protocol epoch and client API level every Connect
+// client must carry now that the daemon's mounts gate on both.
 type epochTransport struct{ base http.RoundTripper }
 
 func (t epochTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	r := req.Clone(req.Context())
 	r.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+	r.Header.Set(protocol.APILevelHeader, strconv.Itoa(protocol.APILevel))
 	return t.base.RoundTrip(r)
 }
 

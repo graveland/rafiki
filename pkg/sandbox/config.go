@@ -29,7 +29,7 @@ const (
 const (
 	// DefaultImage is the published sandbox image (the Dockerfile's sandbox
 	// target, built by .github/workflows/images.yml). It also serves as the
-	// launcher's foothold image. protocol.Epoch refuses a mismatched build
+	// launcher's foothold image. protocol.LinkEpoch refuses a mismatched build
 	// loudly, so a floating tag is safe.
 	DefaultImage = "ghcr.io/graveland/rafiki-sandbox:latest"
 

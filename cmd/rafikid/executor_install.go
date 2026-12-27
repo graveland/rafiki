@@ -11,7 +11,7 @@ package main
 //     through the Remote* RPCs, and the launcher is trusted with the target's
 //     traffic exactly as far as it is already trusted with the ssh keys to it.
 //   - The remote runs exactly the DAEMON's version: the daemon is the epoch
-//     authority (protocol.Epoch), so the binary comes from this process's own
+//     authority (protocol.LinkEpoch), so the binary comes from this process's own
 //     depot (executor_depot.go) and nowhere else.
 //   - The remote's credential is a ONE-SHOT TICKET bound to its durable row,
 //     minted per launch and written as the first line of the relayed stdin. It

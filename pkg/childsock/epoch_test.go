@@ -16,15 +16,19 @@ import (
 )
 
 // TestChildSocketForwardsTheEpochHeader pins that the per-child proxy does not
-// strip Rafiki-Protocol: the daemon's gate sits behind this socket, so the
-// child's own epoch must reach it untouched.
+// strip Rafiki-Protocol or Rafiki-Api-Level: the daemon's gate sits behind
+// this socket, so the child's own epoch and API level must reach it untouched,
+// and both response headers come back unchanged.
 func TestChildSocketForwardsTheEpochHeader(t *testing.T) {
 	t.Parallel()
 	c := assert.NewAborting(t)
 
-	var seen string
+	var seen, seenLevel string
 	inner := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = r.Header.Get(protocol.EpochHeader)
+		seenLevel = r.Header.Get(protocol.APILevelHeader)
+		w.Header().Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+		w.Header().Set(protocol.APILevelHeader, strconv.Itoa(protocol.APILevel))
 		w.WriteHeader(http.StatusOK)
 	})
 
@@ -36,10 +40,14 @@ func TestChildSocketForwardsTheEpochHeader(t *testing.T) {
 
 	resp := dial(t, srv.Path(), func(req *http.Request) {
 		req.Header.Set(protocol.EpochHeader, strconv.Itoa(protocol.Epoch))
+		req.Header.Set(protocol.APILevelHeader, strconv.Itoa(protocol.APILevel))
 	}, "/rafiki.v1.Control/ListModels")
 	defer resp.Body.Close()
 	c.Eq(http.StatusOK, resp.StatusCode, "proxy status")
 	c.Eq(strconv.Itoa(protocol.Epoch), seen, "the child's epoch must reach the daemon")
+	c.Eq(strconv.Itoa(protocol.APILevel), seenLevel, "the child's API level must reach the daemon")
+	c.Eq(strconv.Itoa(protocol.Epoch), resp.Header.Get(protocol.EpochHeader), "the daemon's epoch must reach the child")
+	c.Eq(strconv.Itoa(protocol.APILevel), resp.Header.Get(protocol.APILevelHeader), "the daemon's API level must reach the child")
 }
 
 // TestChildSocketSynthesizedErrorCarriesTheEpoch pins that the proxy's own
@@ -67,5 +75,7 @@ func TestChildSocketSynthesizedErrorCarriesTheEpoch(t *testing.T) {
 	c.Eq(http.StatusServiceUnavailable, resp.StatusCode, "proxy status")
 	c.Eq(strconv.Itoa(protocol.Epoch), resp.Header.Get(protocol.EpochHeader),
 		"the synthesized error must carry the epoch")
+	c.Eq(strconv.Itoa(protocol.APILevel), resp.Header.Get(protocol.APILevelHeader),
+		"the synthesized error must carry the API level")
 	c.StrContains(string(body), "unavailable", "the body must still name the Connect code")
 }

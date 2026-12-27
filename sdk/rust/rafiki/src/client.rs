@@ -25,6 +25,7 @@ use std::marker::PhantomData;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
@@ -41,7 +42,9 @@ use tower_service::Service;
 
 use crate::envelope::{self, Envelope, EnvelopeDecoder, FLAG_COMPRESSED, FLAG_END, MAX_PAYLOAD};
 use crate::error;
-use crate::{Code, Error, EPOCH, EPOCH_HEADER};
+use crate::{
+    Code, Error, API_LEVEL, API_LEVEL_HEADER, BASE_API_LEVEL, EPOCH, EPOCH_HEADER, MIN_DAEMON_LEVEL,
+};
 
 /// The Connect service every verb addresses.
 const SERVICE: &str = "rafiki.v1.Control";
@@ -59,6 +62,16 @@ const CONNECT_PROTOCOL_VERSION: &str = "1";
 /// to write them. [`EPOCH_HEADER`]'s `Rafiki-Protocol` is the same header.
 const CONNECT_PROTOCOL_VERSION_HEADER: &str = "connect-protocol-version";
 const EPOCH_HEADER_LOWER: &str = "rafiki-protocol";
+const API_LEVEL_HEADER_LOWER: &str = "rafiki-api-level";
+
+/// The largest API level `parse_api_level` accepts, mirroring
+/// `pkg/protocol.maxAPILevel`. A larger value is malformed, the same as a
+/// negative or non-decimal one.
+const MAX_API_LEVEL: u64 = 2_147_483_647;
+
+/// `api_level`'s "no response yet" sentinel. Every valid level is below
+/// `u32::MAX`, including 0 for a malformed header.
+const API_LEVEL_UNSET: u32 = u32::MAX;
 
 /// The reserved invalid host a unix-socket endpoint addresses, matching the
 /// Python SDK and the Go client's `connectUDSBaseURL`: a misconfigured dial
@@ -230,6 +243,10 @@ pub struct Client {
     /// The epoch sent in `Rafiki-Protocol`: always [`EPOCH`] outside the
     /// `test-hooks` feature.
     wire_epoch: &'static str,
+    /// The daemon's API level from the latest response, or [`API_LEVEL_UNSET`]
+    /// before the first one. Shared across clones so every clone sees the
+    /// latest level.
+    api_level: Arc<AtomicU32>,
 }
 
 impl fmt::Debug for Client {
@@ -272,6 +289,7 @@ impl Client {
             token,
             timeout: DEFAULT_TIMEOUT,
             wire_epoch: EPOCH,
+            api_level: Arc::new(AtomicU32::new(API_LEVEL_UNSET)),
         })
     }
 
@@ -336,7 +354,19 @@ impl Client {
             token,
             timeout: DEFAULT_TIMEOUT,
             wire_epoch: EPOCH,
+            api_level: Arc::new(AtomicU32::new(API_LEVEL_UNSET)),
         })
+    }
+
+    /// The daemon's API level from the latest response, or `None` before the
+    /// first one. Safe to call from any task.
+    pub fn daemon_api_level(&self) -> Option<u32> {
+        let level = self.api_level.load(Ordering::Relaxed);
+        (level != API_LEVEL_UNSET).then_some(level)
+    }
+
+    fn record_daemon_api_level(&self, level: u32) {
+        self.api_level.store(level, Ordering::Relaxed);
     }
 
     /// Send `epoch` instead of [`EPOCH`], so a live-daemon test can provoke
@@ -376,6 +406,7 @@ impl Client {
                 .map_err(|err| self.unavailable(method, &err))?;
             let status = response.status().as_u16();
             let peer = peer_epoch(response.headers());
+            let (api_level, api_present) = api_level_of(response.headers());
             let body = Limited::new(response.into_body(), MAX_PAYLOAD)
                 .collect()
                 .await
@@ -384,7 +415,17 @@ impl Client {
             let failure = (status != 200).then(|| error::from_body(status, &body));
             let from_connect = failure.as_ref().is_none_or(|(_, connect)| *connect);
             let failure = failure.map(|(err, _)| err);
+            if api_present || from_connect {
+                self.record_daemon_api_level(api_level);
+            }
             check_epoch(peer.as_deref(), failure.as_ref(), from_connect, status)?;
+            check_api_level(
+                api_level,
+                api_present,
+                failure.as_ref(),
+                from_connect,
+                status,
+            )?;
             match failure {
                 Some(err) => Err(err),
                 // An empty 200 body is the empty message, as Connect defines.
@@ -438,6 +479,7 @@ impl Client {
         };
         let status = response.status().as_u16();
         let peer = peer_epoch(response.headers());
+        let (api_level, api_present) = api_level_of(response.headers());
         if status != 200 {
             let collect = Limited::new(response.into_body(), MAX_PAYLOAD).collect();
             let body = match tokio::time::timeout(idle, collect).await {
@@ -446,10 +488,16 @@ impl Client {
                 Err(_) => return Err(Error::stream_idle()),
             };
             let (err, from_connect) = error::from_body(status, &body);
+            if api_present || from_connect {
+                self.record_daemon_api_level(api_level);
+            }
             check_epoch(peer.as_deref(), Some(&err), from_connect, status)?;
+            check_api_level(api_level, api_present, Some(&err), from_connect, status)?;
             return Err(err);
         }
+        self.record_daemon_api_level(api_level);
         check_epoch(peer.as_deref(), None, true, status)?;
+        check_api_level(api_level, api_present, None, true, status)?;
         let opened_at = response
             .headers()
             .get(header::DATE)
@@ -491,6 +539,11 @@ impl Client {
             HeaderName::from_static(EPOCH_HEADER_LOWER),
             // `EPOCH_HEADER`'s value is this client's epoch.
             HeaderValue::from_static(self.wire_epoch),
+        );
+        headers.insert(
+            HeaderName::from_static(API_LEVEL_HEADER_LOWER),
+            // `API_LEVEL_HEADER`'s value is this client's API level.
+            HeaderValue::from_static(API_LEVEL),
         );
         if let Some(token) = &self.token {
             let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
@@ -587,6 +640,73 @@ fn peer_epoch(headers: &http::HeaderMap) -> Option<String> {
         .get(EPOCH_HEADER)
         .and_then(|value| value.to_str().ok())
         .map(str::to_string)
+}
+
+/// Turn a response's `Rafiki-Api-Level` header into (level, present). No
+/// header is [`BASE_API_LEVEL`] and not present. Exactly one value must be a
+/// positive decimal integer no greater than 2^31-1 and parses to itself;
+/// anything else (an empty value, more than one value, or an out-of-range
+/// value) is 0, below every minimum.
+fn api_level_of(headers: &http::HeaderMap) -> (u32, bool) {
+    let mut values = headers.get_all(API_LEVEL_HEADER).iter();
+    let Some(first) = values.next() else {
+        return (BASE_API_LEVEL, false);
+    };
+    if values.next().is_some() {
+        return (0, true);
+    }
+    (parse_api_level(first), true)
+}
+
+fn parse_api_level(value: &HeaderValue) -> u32 {
+    let Ok(raw) = value.to_str() else {
+        return 0;
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return 0;
+    }
+    match raw.parse::<u64>() {
+        Ok(n) if n > 0 && n <= MAX_API_LEVEL => n as u32,
+        _ => 0,
+    }
+}
+
+/// Refuse a response from a daemon whose API level is below
+/// [`MIN_DAEMON_LEVEL`]. A higher level is never a reason to refuse. The
+/// daemon's OWN `protocol_mismatch` refusal is never masked. A response that
+/// did not come from the daemon (a proxy's 502, no header and not a Connect
+/// body) stays that status's error, mirroring the epoch rule.
+fn check_api_level(
+    level: u32,
+    present: bool,
+    daemon_error: Option<&Error>,
+    from_connect: bool,
+    status: u16,
+) -> Result<(), Error> {
+    if level >= MIN_DAEMON_LEVEL {
+        return Ok(());
+    }
+    if let Some(err) = daemon_error {
+        if err.is_protocol_mismatch() {
+            return Err(err.clone());
+        }
+    }
+    if !present && !from_connect {
+        return Ok(());
+    }
+    let text = if present {
+        level.to_string()
+    } else {
+        format!("none (level {level})")
+    };
+    Err(Error::new(
+        Code::FailedPrecondition,
+        format!(
+            "daemon speaks rafiki API level {text}; this client requires at least {MIN_DAEMON_LEVEL}; upgrade the daemon"
+        ),
+    )
+    .with_reason(error::PROTOCOL_MISMATCH_REASON)
+    .with_status(status))
 }
 
 /// Refuse a response from a daemon that speaks another epoch.

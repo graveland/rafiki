@@ -30,7 +30,9 @@ final class StubServer: @unchecked Sendable {
     struct Answer: Sendable {
         var status = 200
         var headers: [String: String] = [
-            "Rafiki-Protocol": String(RafikiProtocol.epoch), "Date": "Thu, 24 Dec 2026 12:00:00 GMT",
+            "Rafiki-Protocol": String(RafikiProtocol.epoch),
+            "Rafiki-Api-Level": String(RafikiProtocol.apiLevel),
+            "Date": "Thu, 24 Dec 2026 12:00:00 GMT",
         ]
         var body = Data()
         var close = true

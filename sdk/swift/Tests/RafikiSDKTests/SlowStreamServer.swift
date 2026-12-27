@@ -90,6 +90,7 @@ final class SlowStreamServer: @unchecked Sendable {
         var head = "HTTP/1.1 200 OK\r\nConnection: close\r\n"
         head += "Content-Type: application/connect+proto\r\n"
         head += "Rafiki-Protocol: \(RafikiProtocol.epoch)\r\n"
+        head += "Rafiki-Api-Level: \(RafikiProtocol.apiLevel)\r\n"
         head += "Date: Thu, 24 Dec 2026 12:00:00 GMT\r\n\r\n"
         let pieces = max(1, self.pieces)
         var chunks: [Data] = []

@@ -13,7 +13,7 @@ use http::{HeaderValue, Request, Response};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use prost::Message as _;
-use rafiki::{pb, Client, EPOCH};
+use rafiki::{pb, Client, API_LEVEL, BASE_API_LEVEL, EPOCH, MIN_DAEMON_LEVEL};
 
 mod common;
 use common::*;
@@ -570,6 +570,11 @@ async fn a_proxy_502_without_the_epoch_header_is_unavailable() {
         .expect_err("a proxy outage");
     assert!(err.is_unavailable(), "stream: {err}");
     assert!(!err.is_protocol_mismatch(), "stream: {err}");
+    assert_eq!(
+        client.daemon_api_level(),
+        None,
+        "a proxy response with no rafiki header records no daemon level"
+    );
 }
 
 /// A Connect error body with no rafiki header is a daemon from before the
@@ -1228,4 +1233,145 @@ async fn secret_definition_verbs_address_their_procedures() {
         })),
         "the patterns must arrive in order"
     );
+}
+
+/// Every request carries `Rafiki-Api-Level`, and a daemon that sends no level
+/// header is the base level: its response is served and its level exposed.
+#[tokio::test]
+async fn api_level_header_is_sent_on_unary_and_stream_and_an_absent_level_is_the_base() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let recorded = seen.clone();
+    let stub: Stub = Arc::new(move |req: Request<Incoming>| {
+        let recorded = recorded.clone();
+        Box::pin(async move {
+            let path = req.uri().path().to_string();
+            let level = header_of(&req, "rafiki-api-level");
+            let streaming =
+                header_of(&req, "content-type").as_deref() == Some("application/connect+proto");
+            recorded.lock().expect("lock").push((path, level));
+            if streaming {
+                read_stream_request(req).await;
+                Ok(with_epoch(Response::new(frames(vec![end_of_stream(
+                    r#"{"error": null}"#,
+                )]))))
+            } else {
+                let _ = req.into_body().collect().await;
+                Ok(with_epoch(Response::new(full(
+                    pb::ListModelsResponse::default().encode_to_vec(),
+                ))))
+            }
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+    assert_eq!(client.daemon_api_level(), None);
+    call_both(&client).await;
+    let seen = seen.lock().expect("lock");
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for (path, level) in seen.iter() {
+        assert_eq!(level.as_deref(), Some(API_LEVEL), "{path}");
+    }
+    assert_eq!(client.daemon_api_level(), Some(BASE_API_LEVEL));
+}
+
+/// A daemon below the minimum API level is refused on unary and stream with a
+/// terminal protocol mismatch saying to upgrade the daemon, and its level is
+/// still exposed.
+#[tokio::test]
+async fn a_daemon_below_the_minimum_api_level_is_refused() {
+    let stub: Stub = Arc::new(|req: Request<Incoming>| {
+        Box::pin(async move {
+            let streaming =
+                header_of(&req, "content-type").as_deref() == Some("application/connect+proto");
+            if streaming {
+                read_stream_request(req).await;
+                Ok(with_api_level(
+                    with_epoch(Response::new(frames(vec![end_of_stream(
+                        r#"{"error": null}"#,
+                    )]))),
+                    "7",
+                ))
+            } else {
+                let _ = req.into_body().collect().await;
+                Ok(with_api_level(
+                    with_epoch(Response::new(full(
+                        pb::ListModelsResponse::default().encode_to_vec(),
+                    ))),
+                    "7",
+                ))
+            }
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+
+    let err = client
+        .list_models(&pb::ListModelsRequest::default())
+        .await
+        .expect_err("an old daemon");
+    assert!(err.is_protocol_mismatch(), "unary: {err}");
+    assert_eq!(err.code, rafiki::Code::FailedPrecondition, "unary: {err}");
+    assert!(err.message.contains("upgrade the daemon"), "unary: {err}");
+    assert!(err.message.contains("7"), "unary: {err}");
+    assert!(
+        err.message.contains(&MIN_DAEMON_LEVEL.to_string()),
+        "unary: {err}"
+    );
+    assert_eq!(client.daemon_api_level(), Some(7));
+
+    let err = client
+        .stream_events(&pb::StreamEventsRequest::default(), Duration::from_secs(5))
+        .await
+        .expect_err("an old daemon");
+    assert!(err.is_protocol_mismatch(), "stream: {err}");
+    assert!(err.message.contains("upgrade the daemon"), "stream: {err}");
+    assert_eq!(client.daemon_api_level(), Some(7));
+}
+
+/// A daemon far above the minimum is served, and its level is exposed.
+#[tokio::test]
+async fn a_daemon_far_above_the_minimum_api_level_is_served() {
+    let stub: Stub = Arc::new(|req: Request<Incoming>| {
+        Box::pin(async move {
+            let _ = req.into_body().collect().await;
+            Ok(with_api_level(
+                with_epoch(Response::new(full(
+                    pb::ListModelsResponse::default().encode_to_vec(),
+                ))),
+                "2147483647",
+            ))
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+    client
+        .list_models(&pb::ListModelsRequest::default())
+        .await
+        .expect("a newer daemon is served");
+    assert_eq!(client.daemon_api_level(), Some(2_147_483_647));
+}
+
+/// A malformed API level is refused like one below the minimum.
+#[tokio::test]
+async fn a_malformed_api_level_is_refused() {
+    let stub: Stub = Arc::new(|req: Request<Incoming>| {
+        Box::pin(async move {
+            let _ = req.into_body().collect().await;
+            Ok(with_api_level(
+                with_epoch(Response::new(full(
+                    pb::ListModelsResponse::default().encode_to_vec(),
+                ))),
+                "abc",
+            ))
+        })
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+    let err = client
+        .list_models(&pb::ListModelsRequest::default())
+        .await
+        .expect_err("a malformed level");
+    assert!(err.is_protocol_mismatch(), "{err}");
+    assert!(err.message.contains("upgrade the daemon"), "{err}");
+    assert_eq!(client.daemon_api_level(), Some(0));
 }
