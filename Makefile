@@ -307,18 +307,18 @@ check-sdk-rust: ## Test, lint and format-check the Rust SDK (needs cargo).
 
 SWIFT_SDK := sdk/swift
 SWIFT_GEN_OUT ?= $(SWIFT_SDK)/Sources/RafikiSDK/Generated
-SWIFT_HAND_WRITTEN = $(filter-out $(SWIFT_SDK)/Sources/RafikiSDK/Generated,$(wildcard $(SWIFT_SDK)/Sources/RafikiSDK/*)) $(SWIFT_SDK)/Tests $(SWIFT_SDK)/Package.swift
+SWIFT_HAND_WRITTEN = $(filter-out $(SWIFT_SDK)/Sources/RafikiSDK/Generated,$(wildcard $(SWIFT_SDK)/Sources/RafikiSDK/*)) $(SWIFT_SDK)/Tests Package.swift
 
 .PHONY: proto-swift
 proto-swift: ## Regenerate the Swift SDK's message types and Connect stubs (macOS, needs Swift and protoc).
 	@# Separate from `proto` because that target also runs in Linux sandboxes,
 	@# which have no Swift toolchain. The plugins are products of the SDK's own
 	@# dependencies, so Package.resolved pins them.
-	swift build --package-path $(SWIFT_SDK) --force-resolved-versions -c release --product protoc-gen-swift
-	swift build --package-path $(SWIFT_SDK) --force-resolved-versions -c release --product protoc-gen-connect-swift
+	swift build --force-resolved-versions -c release --product protoc-gen-swift
+	swift build --force-resolved-versions -c release --product protoc-gen-connect-swift
 	rm -rf $(SWIFT_GEN_OUT)
 	mkdir -p $(SWIFT_GEN_OUT)
-	@set -e; bin=$$(swift build --package-path $(SWIFT_SDK) -c release --show-bin-path); set -x; \
+	@set -e; bin=$$(swift build -c release --show-bin-path); set -x; \
 	$(PROTOC) --plugin=protoc-gen-swift=$$bin/protoc-gen-swift --proto_path=proto \
 		--swift_out=$(SWIFT_GEN_OUT) --swift_opt=Visibility=Public --swift_opt=FileNaming=PathToUnderscores \
 		rafiki/v1/control.proto rafiki/v1/event.proto rafiki/daraja/v1/daraja.proto; \
@@ -336,9 +336,9 @@ check-sdk-swift: ## Check the Swift SDK: generated code is current, formatting, 
 	$(MAKE) --no-print-directory proto-swift SWIFT_GEN_OUT="$$d/gen"; \
 	diff -r "$$d/gen" $(SWIFT_SDK)/Sources/RafikiSDK/Generated || { \
 		echo "the Swift SDK's generated code is stale: run make proto-swift" >&2; exit 1; }
-	swift format lint --strict --recursive $(SWIFT_HAND_WRITTEN)
-	swift test --package-path $(SWIFT_SDK) --force-resolved-versions
-	cd $(SWIFT_SDK) && xcodebuild -quiet -scheme RafikiSDK -destination 'generic/platform=iOS' -derivedDataPath .build/xcode build
+	swift format lint --strict --configuration $(SWIFT_SDK)/.swift-format --recursive $(SWIFT_HAND_WRITTEN)
+	swift test --force-resolved-versions
+	xcodebuild -quiet -scheme RafikiSDK -destination 'generic/platform=iOS' -derivedDataPath .build/xcode build
 
 # Opt-in, like check-sdk-rust-live: it starts a real daemon and needs a database.
 .PHONY: check-sdk-swift-live

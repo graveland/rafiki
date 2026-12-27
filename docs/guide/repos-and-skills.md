@@ -203,7 +203,8 @@ gate.
 
 `sdk/swift` is the same control plane from Swift: a protobuf Connect client over
 HTTP (`https`, or `http` to loopback only; no unix sockets) for iOS 18 and
-macOS 15 on the Swift 6 toolchain. Its message types and Connect stubs are
+macOS 15 on the Swift 6 toolchain. SwiftPM fetches it from this repository by
+release tag: its `Package.swift` is at the repository root. Its message types and Connect stubs are
 generated from `control.proto` by `make proto-swift` (macOS only), and
 `make check-sdk-swift` fails when the committed output is stale. `RafikiClient`
 offers `call` for a unary Control call against the generated clients and

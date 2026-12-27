@@ -59,8 +59,8 @@ __pycache__/
 /web/node_modules/
 /web/src/gen/
 # Swift SDK build output
-/sdk/swift/.build/
-/sdk/swift/.swiftpm/
+/.build/
+/.swiftpm/
 /pkg/webui/dist/*
 !/pkg/webui/dist/.gitkeep
 

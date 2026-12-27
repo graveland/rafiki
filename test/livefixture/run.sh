@@ -23,7 +23,7 @@
 # precondition, which this script refuses to call an outcome.
 #
 # Then it runs the SDK's own live suite: `cargo test --locked --all-features
-# --test daemon -- --ignored` for Rust, or `swift test --package-path sdk/swift
+# --test daemon -- --ignored` for Rust, or `swift test
 # --force-resolved-versions --filter LiveTests` for Swift. Either mode PROVES
 # its outcome. The Rust mode requires every ignored test to pass: the passed set
 # is compared EXACTLY, the harness summary must agree with the per-test lines,
@@ -794,7 +794,7 @@ $(tail -n 40 "$tmp/daemon.log")"
 			RAFIKI_SDK_TEST_URL="http://$proxy_addr" \
 			RAFIKI_SDK_TEST_TOKEN="$token" \
 			RAFIKI_SDK_TEST_CHILD_NAME="$child" \
-			swift test --package-path sdk/swift --force-resolved-versions --filter LiveTests
+			swift test --force-resolved-versions --filter LiveTests
 	) 2>&1 | tee "$tmp/swift.log"
 	swift_rc=${PIPESTATUS[0]}
 	set -e

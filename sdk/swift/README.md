@@ -12,14 +12,14 @@ the generated message types and Connect stubs under
 
 - Swift 6 (`swift-tools-version:6.0`), iOS 18 or macOS 15.
 - Xcode for the iOS build that `make check-sdk-swift` runs.
-- The two package dependencies pinned in `Package.resolved`: `connect-swift`
+- The two package dependencies pinned in the repository's `Package.resolved`: `connect-swift`
   1.2.3 and `swift-protobuf` 1.44.0.
 
 ## Depending on it
 
-Add the package by path. SwiftPM only fetches a git dependency whose
-`Package.swift` is at the repository root, and rafiki's is not, so a
-`.package(url:)` pointing at this repository does not work.
+The manifest is `Package.swift` at the root of the repository, the only place
+SwiftPM fetches a git dependency from. The SDK has rafiki's own version: take
+the release of the `rafikid` you talk to, or any other with the same epoch.
 
 ```swift
 // Package.swift
@@ -27,19 +27,19 @@ let package = Package(
     name: "YourTarget",
     platforms: [.iOS(.v18), .macOS(.v15)],
     dependencies: [
-        .package(path: "../rafiki/sdk/swift"),
+        .package(url: "https://github.com/graveland/rafiki.git", exact: "0.9.20"),
     ],
     targets: [
         .target(
             name: "YourTarget",
-            dependencies: [.product(name: "RafikiSDK", package: "swift")],
+            dependencies: [.product(name: "RafikiSDK", package: "rafiki")],
         ),
     ]
 )
 ```
 
-A local package's identity is its directory name, so the product's `package:`
-is `swift`, not `RafikiSDK`. System versions below the package's own platforms
+The product's `package:` is the repository's name, `rafiki`, not `RafikiSDK`.
+A checkout works too, with `.package(path: "../rafiki")`. System versions below the package's own platforms
 cannot depend on it.
 
 ## Addresses
@@ -270,7 +270,7 @@ holds the wire epoch and header name, `epoch = 8` and `Rafiki-Protocol`, which
   sandboxes with no Swift toolchain.
 - `make check-sdk-swift` regenerates into a temporary directory and fails when
   the committed output differs, runs `swift format lint --strict`, runs
-  `swift test --package-path sdk/swift --force-resolved-versions`, and builds
+  `swift test --force-resolved-versions`, and builds
   the package for `generic/platform=iOS` with `xcodebuild`. It needs Xcode and
   `protoc`.
 - `make check-sdk-swift-live` runs `test/livefixture/run.sh --swift`: it builds
