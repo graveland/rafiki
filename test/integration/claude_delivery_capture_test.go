@@ -368,17 +368,21 @@ func TestClaudeDeliveryCapturePublishesOnlyAfterTheReceipt(t *testing.T) {
 	c.StrContains(secondBody, second, "the wrapper keeps the user's original words")
 
 	close(secondGate)
-	wrapped := stream.waitEvent(t, userMessageMatching(childID, func(s string) bool {
-		return strings.Contains(s, "while you were working")
+	// A relayed mid-turn message is published UNWRAPPED, as the user's own
+	// words (pkg/harness/claudecode/relay.go): the wrapper is Claude Code's
+	// framing of the REQUEST, never part of the message the user sent.
+	published := stream.waitEvent(t, userMessageMatching(childID, func(s string) bool {
+		return strings.Contains(s, second)
 	}), 90*time.Second)
-	c.StrContains(eventText(wrapped), second, "the published row keeps the original text inside the wrapper")
-	c.NotEq(second, strings.TrimSpace(eventText(wrapped)),
-		"the published row is the user's text verbatim; the wrapper is the reason a text match fails")
+	c.NotStrContains(eventText(published), "while you were working",
+		"the published row must not carry Claude Code's request wrapper")
+	c.Eq(second, strings.TrimSpace(eventText(published)),
+		"the published row is the user's text verbatim")
 
 	// The receipt for message two still preceded the row that carries it.
-	c.Less(wrapped.GetOrdinal(), secondReceipt.GetOrdinal(),
+	c.Less(published.GetOrdinal(), secondReceipt.GetOrdinal(),
 		"the mid-turn receipt (ordinal %d) must precede its captured row (ordinal %d)",
-		secondReceipt.GetOrdinal(), wrapped.GetOrdinal())
+		secondReceipt.GetOrdinal(), published.GetOrdinal())
 }
 
 // ─── the link ────────────────────────────────────────────────────────────────
