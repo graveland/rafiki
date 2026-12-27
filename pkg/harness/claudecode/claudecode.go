@@ -48,7 +48,10 @@ type Harness struct{}
 
 // body returns s's reminder body and whether s is exactly a reminder:
 // open + body + closeTag, optionally followed by one "\n". A body that itself
-// carries a tag is a near-miss, never a reminder.
+// carries a closing tag, or an opening tag on a line of its own, is a near-miss,
+// never a reminder: text the user wrote could sit between two reminders. An
+// opening tag inside a line is prose, because the project instructions a
+// reminder carries may name the tag.
 func body(s string) (string, bool) {
 	if strings.HasSuffix(s, "\n") && strings.HasSuffix(strings.TrimSuffix(s, "\n"), closeTag) {
 		s = strings.TrimSuffix(s, "\n")
@@ -60,7 +63,7 @@ func body(s string) (string, bool) {
 		return "", false
 	}
 	b := s[len(open) : len(s)-len(closeTag)]
-	if strings.Contains(b, "<system-reminder>") || strings.Contains(b, "</system-reminder>") {
+	if strings.HasPrefix(b, open) || strings.Contains(b, "\n"+open) || strings.Contains(b, "</system-reminder>") {
 		return "", false
 	}
 	return b, true

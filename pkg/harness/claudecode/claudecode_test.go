@@ -23,7 +23,7 @@ const (
 func harness() claudecode.Harness { return claudecode.Harness{} }
 
 // TestMarkExactForms pins the recognition rule: only the exact wrapper with a
-// body that carries no tag of its own is a reminder. A near-miss is shown as
+// body that could not hide a second reminder is one. A near-miss is shown as
 // user text, never lost.
 func TestMarkExactForms(t *testing.T) {
 	c := assert.NewAborting(t)
@@ -40,6 +40,9 @@ func TestMarkExactForms(t *testing.T) {
 		{name: "missing open", text: "x\n</system-reminder>"},
 		{name: "missing close", text: "<system-reminder>\nx"},
 		{name: "nested open tag in body", text: "<system-reminder>\n<system-reminder>\nx\n</system-reminder>"},
+		{name: "open tag on a later line of the body", text: "<system-reminder>\nA\n<system-reminder>\nx\n</system-reminder>"},
+		{name: "body names the open tag inside a line", text: "<system-reminder>\nshaped like `<system-reminder>`, so\n</system-reminder>", want: true},
+		{name: "body names the close tag inside a line", text: "<system-reminder>\nends with `</system-reminder>`, so\n</system-reminder>"},
 		{name: "nested close tag in body", text: "<system-reminder>\nx</system-reminder>\n</system-reminder>"},
 		{
 			name: "reminder, user text, reminder",
