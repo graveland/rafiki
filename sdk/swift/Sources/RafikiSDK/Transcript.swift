@@ -14,6 +14,12 @@ public struct ToolCall: Identifiable, Sendable, Equatable {
     public var isError: Bool
     /// How long execution took. Nil when unset or zero: the start was never seen.
     public var duration: Duration?
+    /// When the call was started and ended, from the live events. Nil for one that was not seen.
+    /// The end comes before `result`: an agent can return the results of several calls together,
+    /// after the last one. A Claude Code agent starts all calls of a message at once and then runs
+    /// its MCP calls one after the other.
+    public var startedAt: Date?
+    public var endedAt: Date?
 }
 
 /// One drawable unit in a transcript.
@@ -77,6 +83,8 @@ public struct Transcript: Sendable {
         var isRunning = false
         var isError = false
         var duration: Duration?
+        var startedAt: Date?
+        var endedAt: Date?
     }
 
     private struct Projected {
@@ -173,9 +181,9 @@ public struct Transcript: Sendable {
         case .contentBlockDelta(let delta)?:
             applyDelta(delta)
         case .toolExecutionStart(let start)?:
-            applyToolStart(start)
+            applyToolStart(start, at: event.hasTs ? event.ts.date : nil)
         case .toolExecutionEnd(let end)?:
-            applyToolEnd(end)
+            applyToolEnd(end, at: event.hasTs ? event.ts.date : nil)
         case .turnEnd?, .childExited?:
             partial = nil
             stopRunningTools()
@@ -230,29 +238,33 @@ public struct Transcript: Sendable {
         partial = block
     }
 
-    private mutating func applyToolStart(_ start: Rafiki_V1_ToolExecutionStart) {
+    private mutating func applyToolStart(_ start: Rafiki_V1_ToolExecutionStart, at date: Date?) {
         var state = toolStates[start.toolUseID] ?? ToolState()
         state.isRunning = true
+        state.startedAt = date
         toolStates[start.toolUseID] = state
         updateCalls(start.toolUseID) { call in
             call.isRunning = true
+            call.startedAt = date
             if !start.name.isEmpty {
                 call.name = start.name
             }
         }
     }
 
-    private mutating func applyToolEnd(_ end: Rafiki_V1_ToolExecutionEnd) {
+    private mutating func applyToolEnd(_ end: Rafiki_V1_ToolExecutionEnd, at date: Date?) {
         let duration = end.hasDuration ? Self.duration(from: end.duration) : nil
         var state = toolStates[end.toolUseID] ?? ToolState()
         state.isRunning = false
         state.isError = end.isError
         state.duration = duration
+        state.endedAt = date
         toolStates[end.toolUseID] = state
         updateCalls(end.toolUseID) { call in
             call.isRunning = false
             call.isError = end.isError
             call.duration = duration
+            call.endedAt = date
         }
     }
 
@@ -369,6 +381,8 @@ public struct Transcript: Sendable {
             projected.toolCalls[index].isRunning = state.isRunning
             projected.toolCalls[index].isError = state.isError
             projected.toolCalls[index].duration = state.duration
+            projected.toolCalls[index].startedAt = state.startedAt
+            projected.toolCalls[index].endedAt = state.endedAt
         }
         settled.append(
             TranscriptBlock(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import Foundation
 import SwiftProtobuf
 import Testing
 
@@ -572,6 +573,29 @@ private func texts(_ events: [Rafiki_V1_Event]) -> [String] {
         #expect(calls[2].duration == Duration.seconds(1) + Duration.milliseconds(500))
         #expect(!calls[0].isRunning)
         #expect(!calls[2].isRunning)
+    }
+
+    @Test func aCallEndsBeforeItsResultComes() {
+        var transcript = Transcript(held: [
+            assistantEvent([toolUseBlock("t1"), toolUseBlock("t2")], ts: timestamp(1))
+        ])
+        func at(_ seconds: Int64, _ event: Rafiki_V1_Event) -> Rafiki_V1_Event {
+            var event = event
+            event.ts = timestamp(seconds)
+            return event
+        }
+        #expect(transcript.blocks[0].toolCalls[0].startedAt == nil)
+        transcript.apply(at(2, toolStartEvent("t1")))
+        transcript.apply(at(2, toolStartEvent("t2")))
+        transcript.apply(at(9, toolEndEvent("t1", isError: true)))
+        // A page of older history rebuilds every block.
+        transcript.prepend(
+            [userEvent([textBlock("earlier")], ts: timestamp(0))], reachesStart: false)
+        let calls = transcript.blocks[1].toolCalls
+        #expect(calls[0].startedAt == Date(timeIntervalSince1970: 2))
+        #expect(calls[0].endedAt == Date(timeIntervalSince1970: 9))
+        #expect(calls[0].result == nil && calls[0].isError && !calls[0].isRunning)
+        #expect(calls[1].isRunning && calls[1].endedAt == nil)
     }
 
     @Test func childExitStopsRunningTools() {
