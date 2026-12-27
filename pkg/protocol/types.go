@@ -767,6 +767,8 @@ type ChildSummary struct {
 	// key name. nil (a row from before user keys) is absent from JSON; a
 	// non-nil empty map stays present as {}, distinct from nil.
 	ProviderKeys map[string]string `json:"providerKeys,omitzero"`
+	// ClosedAt is when the child was closed, nil for one that is not.
+	ClosedAt *time.Time `json:"closedAt,omitempty"`
 }
 
 // SpawnResponseData is the data payload of a Spawn/Resume answer (§6.3).

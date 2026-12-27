@@ -62,6 +62,9 @@ type ChildRecord struct {
 	ExitCode     *int
 	ExitSignal   string
 
+	// ClosedAt is when the child was closed, zero for a live row. It is read
+	// from the row and never written from here.
+	ClosedAt time.Time
 	// UpdatedAt is when this row was last written, maintained by the database
 	// itself (DEFAULT now() on insert, updated_at = now() on every upsert). It
 	// is the one liveness signal a reader can trust without trusting the

@@ -717,6 +717,7 @@ class ChildSummary:
     notify: str = ""
     context_warning: str = ""
     provider_keys: Optional[ProviderKeys] = None
+    closed_at: Optional[datetime.datetime] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -788,6 +789,8 @@ class ChildSummary:
             out["contextWarning"] = self.context_warning
         if self.provider_keys is not None:
             out["providerKeys"] = self.provider_keys.to_dict()
+        if self.closed_at is not None:
+            out["closedAt"] = _ts_out(self.closed_at)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -894,6 +897,9 @@ class ChildSummary:
         _v = _d.get("providerKeys")
         if _v is not None:
             obj.provider_keys = ProviderKeys.from_dict(_v)
+        _v = _d.get("closedAt")
+        if _v is not None:
+            obj.closed_at = _ts_in(_v, "closedAt")
         return obj
 
 @dataclasses.dataclass
@@ -975,11 +981,14 @@ class ListChildrenResponse:
 @dataclasses.dataclass
 class GetChildRequest:
     child_id: str = ""
+    include_closed: bool = False
 
     def to_dict(self) -> dict:
         out = {}
         if self.child_id != "":
             out["childId"] = self.child_id
+        if self.include_closed != False:
+            out["includeClosed"] = self.include_closed
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "GetChildRequest":
@@ -987,6 +996,9 @@ class GetChildRequest:
         _v = _d.get("childId")
         if _v is not None:
             obj.child_id = _v
+        _v = _d.get("includeClosed")
+        if _v is not None:
+            obj.include_closed = _v
         return obj
 
 @dataclasses.dataclass

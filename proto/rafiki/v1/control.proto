@@ -394,6 +394,9 @@ message ChildSummary {
   // name. Omitted for a child credential's reads; present-empty is an explicit
   // empty selection, distinct from absent.
   ProviderKeys provider_keys = 36;
+  // closed_at is when the child was closed. Set only on a closed child, which
+  // only GetChild with include_closed returns.
+  google.protobuf.Timestamp closed_at = 37;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -436,6 +439,10 @@ message ListChildrenResponse {
 
 message GetChildRequest {
   string child_id = 1;
+  // include_closed also answers for a closed child, whose record the daemon
+  // keeps. Without it a closed child is refused like an unknown one, which is
+  // how a client learns that a child is gone.
+  bool include_closed = 2;
 }
 
 message GetChildResponse {
@@ -2481,6 +2488,10 @@ message WatchTreeRequest {
 message TreeChange {
   string kind = 1;
   string path = 2;
+  // op is what was done. "proposal" says that the pending proposal of the
+  // memory at path was made, replaced or decided: it carries no text, and only
+  // the owner's own streams get it, never an agent's. The proposals themselves
+  // are read with ListPendingMemories.
   string op = 4;
   string writer_child_id = 5;
   string first_line = 6;

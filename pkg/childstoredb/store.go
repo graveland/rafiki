@@ -602,7 +602,7 @@ func (s *Store) MarkRecoveryExited(ctx context.Context, rec childstore.ChildReco
 	return true, false, nil
 }
 
-const listSQL = `
+const recordsSQL = `
 SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::text, ''),
        kind, COALESCE(name,''), COALESCE(cwd,''), COALESCE(config_dir,''),
        COALESCE(pid, 0), COALESCE(daemon_id,''), COALESCE(ns_token,''),
@@ -613,9 +613,9 @@ SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::te
        COALESCE(executor_selector,''), COALESCE(workspace_mode,''), executor_set, skip_derived_index,
        max_depth, max_cost, max_children, config, labels, COALESCE(result, ''),
        COALESCE(last_turn_error, ''), notify_policy, coalesce(context_warning, 0), workspace_tools, updated_at,
-       workspace_project, secret_set, provider_keys
+       workspace_project, secret_set, provider_keys, closed_at
   FROM conversations.child
- WHERE closed_at IS NULL`
+ WHERE `
 
 // List returns every live child row.
 //
@@ -627,7 +627,21 @@ SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::te
 // the in-memory store (so rafiki list shows the same set it always did) and
 // applies the recovery predicate itself.
 func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
-	rows, err := s.pool.Query(ctx, listSQL)
+	return s.records(ctx, `closed_at IS NULL`)
+}
+
+// Closed returns the row of one closed child, or false when the child is not
+// closed or does not exist.
+func (s *Store) Closed(ctx context.Context, childID string) (childstore.ChildRecord, bool, error) {
+	recs, err := s.records(ctx, `closed_at IS NOT NULL AND child_id = $1`, childID)
+	if err != nil || len(recs) == 0 {
+		return childstore.ChildRecord{}, false, err
+	}
+	return recs[0], true, nil
+}
+
+func (s *Store) records(ctx context.Context, where string, args ...any) ([]childstore.ChildRecord, error) {
+	rows, err := s.pool.Query(ctx, recordsSQL+where, args...)
 	if err != nil {
 		return nil, fmt.Errorf("childstoredb: list: %w", err)
 	}
@@ -639,6 +653,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			rec          childstore.ChildRecord
 			lastActivity *time.Time
 			exitedAt     *time.Time
+			closedAt     *time.Time
 			configJSON   []byte
 			labelsJSON   []byte
 			projectJSON  []byte
@@ -655,7 +670,7 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 			&rec.ExecutorSelector, &rec.WorkspaceMode, &rec.ExecutorSet, &rec.SkipDerivedIndex,
 			&rec.MaxDepth, &rec.MaxCost, &rec.MaxChildren,
 			&configJSON, &labelsJSON, &rec.Result,
-			&rec.LastTurnError, &rec.NotifyPolicy, &rec.ContextWarning, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet, &keysJSON,
+			&rec.LastTurnError, &rec.NotifyPolicy, &rec.ContextWarning, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet, &keysJSON, &closedAt,
 		); err != nil {
 			return nil, fmt.Errorf("childstoredb: scan: %w", err)
 		}
@@ -664,6 +679,9 @@ func (s *Store) List(ctx context.Context) ([]childstore.ChildRecord, error) {
 		}
 		if exitedAt != nil {
 			rec.ExitedAt = *exitedAt
+		}
+		if closedAt != nil {
+			rec.ClosedAt = *closedAt
 		}
 		if err := json.Unmarshal(configJSON, &rec.Config); err != nil {
 			return nil, fmt.Errorf("childstoredb: decode config for %s: %w", rec.ChildID, err)

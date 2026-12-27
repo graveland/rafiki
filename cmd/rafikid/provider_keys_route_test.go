@@ -103,6 +103,10 @@ func (routeChildren) ListChildren([]string) []protocol.ChildSummary {
 	}}
 }
 
+func (routeChildren) GetClosedChild(context.Context, string) (protocol.ChildSummary, bool, error) {
+	return protocol.ChildSummary{}, false, nil
+}
+
 func (routeChildren) GetChild(childID string) (protocol.ChildSummary, bool) {
 	if childID != "c_child" {
 		return protocol.ChildSummary{}, false

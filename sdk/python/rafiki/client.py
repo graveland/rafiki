@@ -755,13 +755,18 @@ class Client:
             req.context_warning = context_warning
         return self._call("SetSettings", req, _gen.control_pb.SetSettingsResponse)
 
-    def get(self, child_id: str) -> _gen.control_pb.ChildSummary:
+    def get(self, child_id: str, *, include_closed: bool = False) -> _gen.control_pb.ChildSummary:
         """One child's summary: status, cost, labels, latest_ordinal, and —
         for a script child that called result() — its stored result JSON.
         ``result`` is a script-child field only: it is empty for fundi and
         claude children, whose answer is the last assistant turn of
-        :meth:`export`."""
-        return self._call("GetChild", _gen.control_pb.GetChildRequest(child_id=child_id), _gen.control_pb.GetChildResponse).child
+        :meth:`export`.
+
+        A closed child is refused like an unknown one, unless
+        ``include_closed`` asks for the record it left; ``closed_at`` is then
+        set."""
+        req = _gen.control_pb.GetChildRequest(child_id=child_id, include_closed=include_closed)
+        return self._call("GetChild", req, _gen.control_pb.GetChildResponse).child
 
     def list(
         self,

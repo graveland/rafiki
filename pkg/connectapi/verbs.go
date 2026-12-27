@@ -336,7 +336,7 @@ func (s *Server) ListChildren(
 	return connect.NewResponse(&rafikiv1.ListChildrenResponse{Children: out}), nil
 }
 
-// GetChild returns one child by id.
+// GetChild returns one child by id, a closed one only when asked to.
 func (s *Server) GetChild(
 	ctx context.Context,
 	req *connect.Request[rafikiv1.GetChildRequest],
@@ -345,6 +345,20 @@ func (s *Server) GetChild(
 	if childID == "" {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("child_id is required"))
+	}
+	// The live rules below refuse a closed child like an unknown one, so it is
+	// looked up first. One the caller may not read is not found here, and gets
+	// their refusal.
+	if req.Msg.GetIncludeClosed() {
+		if p := s.children.Load(); p != nil {
+			summary, ok, err := (*p).GetClosedChild(ctx, childID)
+			if err != nil {
+				return nil, ConnectErr(err)
+			}
+			if ok {
+				return connect.NewResponse(&rafikiv1.GetChildResponse{Child: toProtoChild(summary, s.eventLog(), ctx)}), nil
+			}
+		}
 	}
 	// childScoped: the READ boundary runs before the lookup, so a caller
 	// cannot even confirm an agent it may not read exists. AuthorizeRead — not

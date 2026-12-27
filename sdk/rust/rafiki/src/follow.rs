@@ -215,6 +215,7 @@ impl Follow {
                         .client
                         .get_child(&pb::GetChildRequest {
                             child_id: child.clone(),
+                            ..Default::default()
                         })
                         .await?
                         .child

@@ -1079,6 +1079,10 @@ pub struct ChildSummary {
     /// empty selection, distinct from absent.
     #[prost(message, optional, tag = "36")]
     pub provider_keys: ::core::option::Option<ProviderKeys>,
+    /// closed_at is when the child was closed. Set only on a closed child, which
+    /// only GetChild with include_closed returns.
+    #[prost(message, optional, tag = "37")]
+    pub closed_at: ::core::option::Option<::prost_types::Timestamp>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1121,6 +1125,11 @@ pub struct ListChildrenResponse {
 pub struct GetChildRequest {
     #[prost(string, tag = "1")]
     pub child_id: ::prost::alloc::string::String,
+    /// include_closed also answers for a closed child, whose record the daemon
+    /// keeps. Without it a closed child is refused like an unknown one, which is
+    /// how a client learns that a child is gone.
+    #[prost(bool, tag = "2")]
+    pub include_closed: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetChildResponse {
@@ -3611,6 +3620,10 @@ pub struct TreeChange {
     pub kind: ::prost::alloc::string::String,
     #[prost(string, tag = "2")]
     pub path: ::prost::alloc::string::String,
+    /// op is what was done. "proposal" says that the pending proposal of the
+    /// memory at path was made, replaced or decided: it carries no text, and only
+    /// the owner's own streams get it, never an agent's. The proposals themselves
+    /// are read with ListPendingMemories.
     #[prost(string, tag = "4")]
     pub op: ::prost::alloc::string::String,
     #[prost(string, tag = "5")]

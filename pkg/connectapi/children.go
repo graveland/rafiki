@@ -27,6 +27,10 @@ type ChildLister interface {
 	ListChildren(statuses []string) []protocol.ChildSummary
 	// GetChild returns one child; false means unknown.
 	GetChild(childID string) (protocol.ChildSummary, bool)
+	// GetClosedChild returns a closed child that the caller of ctx may read.
+	// False covers a child that is not closed, an unknown one and one the
+	// caller may not read, so the answer reveals nothing about the last two.
+	GetClosedChild(ctx context.Context, childID string) (protocol.ChildSummary, bool, error)
 }
 
 // SetChildLister attaches the child source. Post-construction setter for the
@@ -104,6 +108,9 @@ func toProtoChild(c protocol.ChildSummary, elog eventlog.Store, ctx context.Cont
 	// withheld.
 	if ctx == nil || !childCredential(ctx) {
 		out.ProviderKeys = providerKeysToProto(c.ProviderKeys)
+	}
+	if c.ClosedAt != nil {
+		out.ClosedAt = timestamppb.New(*c.ClosedAt)
 	}
 	if elog != nil && ctx != nil {
 		if latest, err := elog.Latest(ctx, c.ChildID); err == nil {

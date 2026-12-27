@@ -1512,6 +1512,17 @@ public nonisolated struct Rafiki_V1_ChildSummary: @unchecked Sendable {
   /// Clears the value of `providerKeys`. Subsequent reads from it will return its default value.
   public mutating func clearProviderKeys() {_uniqueStorage()._providerKeys = nil}
 
+  /// closed_at is when the child was closed. Set only on a closed child, which
+  /// only GetChild with include_closed returns.
+  public var closedAt: SwiftProtobuf.Google_Protobuf_Timestamp {
+    get {_storage._closedAt ?? SwiftProtobuf.Google_Protobuf_Timestamp()}
+    set {_uniqueStorage()._closedAt = newValue}
+  }
+  /// Returns true if `closedAt` has been explicitly set.
+  public var hasClosedAt: Bool {_storage._closedAt != nil}
+  /// Clears the value of `closedAt`. Subsequent reads from it will return its default value.
+  public mutating func clearClosedAt() {_uniqueStorage()._closedAt = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1582,6 +1593,11 @@ public nonisolated struct Rafiki_V1_GetChildRequest: Sendable {
   // methods supported on all messages.
 
   public var childID: String = String()
+
+  /// include_closed also answers for a closed child, whose record the daemon
+  /// keeps. Without it a closed child is refused like an unknown one, which is
+  /// how a client learns that a child is gone.
+  public var includeClosed: Bool = false
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -6706,6 +6722,10 @@ public nonisolated struct Rafiki_V1_TreeChange: Sendable {
 
   public var path: String = String()
 
+  /// op is what was done. "proposal" says that the pending proposal of the
+  /// memory at path was made, replaced or decided: it carries no text, and only
+  /// the owner's own streams get it, never an agent's. The proposals themselves
+  /// are read with ListPendingMemories.
   public var op: String = String()
 
   public var writerChildID: String = String()
@@ -12342,7 +12362,7 @@ nonisolated extension Rafiki_V1_SetResultResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ChildSummary"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}name\0\u{1}kind\0\u{1}status\0\u{1}model\0\u{1}cwd\0\u{1}pid\0\u{4}\u{3}exit_code\0\u{1}labels\0\u{3}session_id\0\u{3}context_window\0\u{3}latest_ordinal\0\u{3}cost_usd\0\u{3}max_cost\0\u{1}result\0\u{3}session_file\0\u{3}exit_signal\0\u{3}slash_commands\0\u{3}max_completion_tokens\0\u{1}routing\0\u{3}started_at\0\u{3}last_activity\0\u{3}display_state\0\u{3}waiting_on\0\u{3}display_msg\0\u{3}parent_child_id\0\u{3}in_subtree\0\u{3}workspace_tools\0\u{3}max_children\0\u{3}executor_set\0\u{3}secret_set\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{c}\u{8}\u{1}\u{c}\u{9}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}name\0\u{1}kind\0\u{1}status\0\u{1}model\0\u{1}cwd\0\u{1}pid\0\u{4}\u{3}exit_code\0\u{1}labels\0\u{3}session_id\0\u{3}context_window\0\u{3}latest_ordinal\0\u{3}cost_usd\0\u{3}max_cost\0\u{1}result\0\u{3}session_file\0\u{3}exit_signal\0\u{3}slash_commands\0\u{3}max_completion_tokens\0\u{1}routing\0\u{3}started_at\0\u{3}last_activity\0\u{3}display_state\0\u{3}waiting_on\0\u{3}display_msg\0\u{3}parent_child_id\0\u{3}in_subtree\0\u{3}workspace_tools\0\u{3}max_children\0\u{3}executor_set\0\u{3}secret_set\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}closed_at\0\u{c}\u{8}\u{1}\u{c}\u{9}\u{1}")
 
   fileprivate class _StorageClass {
     var _childID: String = String()
@@ -12379,6 +12399,7 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
     var _notify: String = String()
     var _contextWarning: String = String()
     var _providerKeys: Rafiki_V1_ProviderKeys? = nil
+    var _closedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -12423,6 +12444,7 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
       _notify = source._notify
       _contextWarning = source._contextWarning
       _providerKeys = source._providerKeys
+      _closedAt = source._closedAt
     }
   }
 
@@ -12475,6 +12497,7 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
         case 34: try { try decoder.decodeSingularStringField(value: &_storage._notify) }()
         case 35: try { try decoder.decodeSingularStringField(value: &_storage._contextWarning) }()
         case 36: try { try decoder.decodeSingularMessageField(value: &_storage._providerKeys) }()
+        case 37: try { try decoder.decodeSingularMessageField(value: &_storage._closedAt) }()
         default: break
         }
       }
@@ -12589,6 +12612,9 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
       try { if let v = _storage._providerKeys {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 36)
       } }()
+      try { if let v = _storage._closedAt {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 37)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -12632,6 +12658,7 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
         if _storage._notify != rhs_storage._notify {return false}
         if _storage._contextWarning != rhs_storage._contextWarning {return false}
         if _storage._providerKeys != rhs_storage._providerKeys {return false}
+        if _storage._closedAt != rhs_storage._closedAt {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -12742,7 +12769,7 @@ nonisolated extension Rafiki_V1_ListChildrenResponse: SwiftProtobuf.Message, Swi
 
 nonisolated extension Rafiki_V1_GetChildRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GetChildRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{3}include_closed\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -12751,6 +12778,7 @@ nonisolated extension Rafiki_V1_GetChildRequest: SwiftProtobuf.Message, SwiftPro
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.childID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.includeClosed) }()
       default: break
       }
     }
@@ -12760,11 +12788,15 @@ nonisolated extension Rafiki_V1_GetChildRequest: SwiftProtobuf.Message, SwiftPro
     if !self.childID.isEmpty {
       try visitor.visitSingularStringField(value: self.childID, fieldNumber: 1)
     }
+    if self.includeClosed != false {
+      try visitor.visitSingularBoolField(value: self.includeClosed, fieldNumber: 2)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Rafiki_V1_GetChildRequest, rhs: Rafiki_V1_GetChildRequest) -> Bool {
     if lhs.childID != rhs.childID {return false}
+    if lhs.includeClosed != rhs.includeClosed {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

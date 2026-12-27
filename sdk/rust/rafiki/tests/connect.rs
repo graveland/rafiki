@@ -262,6 +262,7 @@ async fn a_non_200_becomes_the_connect_error_it_names() {
     let err = client
         .get_child(&pb::GetChildRequest {
             child_id: "c_9".to_string(),
+            ..Default::default()
         })
         .await
         .expect_err("no such child");

@@ -33,6 +33,10 @@ func (f *verbsRecordingLister) ListChildren([]string) []protocol.ChildSummary {
 	return f.all
 }
 
+func (f *verbsRecordingLister) GetClosedChild(context.Context, string) (protocol.ChildSummary, bool, error) {
+	return protocol.ChildSummary{}, false, nil
+}
+
 func (f *verbsRecordingLister) GetChild(childID string) (protocol.ChildSummary, bool) {
 	f.getCalls = append(f.getCalls, childID)
 	for _, c := range f.all {

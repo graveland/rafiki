@@ -4,6 +4,7 @@ package connectapi_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ type fakeLister struct {
 	all        []protocol.ChildSummary
 	gotStatus  []string
 	lookupMiss bool
+	closed     map[string]protocol.ChildSummary
+	closedErr  error
 }
 
 func (f *fakeLister) ListChildren(statuses []string) []protocol.ChildSummary {
@@ -40,6 +43,13 @@ func (f *fakeLister) GetChild(childID string) (protocol.ChildSummary, bool) {
 		}
 	}
 	return protocol.ChildSummary{}, false
+}
+
+// GetClosedChild answers for the ids in closed, as the daemon does for the
+// ones the caller may read.
+func (f *fakeLister) GetClosedChild(_ context.Context, childID string) (protocol.ChildSummary, bool, error) {
+	c, ok := f.closed[childID]
+	return c, ok, f.closedErr
 }
 
 func sampleChildren() []protocol.ChildSummary {
@@ -145,6 +155,35 @@ func TestGetChildReturnsOne(t *testing.T) {
 		connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: "c_1"}))
 	c.Require().NoError(err, "GetChild")
 	c.Eq("c_1", resp.Msg.GetChild().GetChildId(), "ChildId")
+}
+
+func TestGetChildAnswersForAClosedChildOnlyWhenAsked(t *testing.T) {
+	c := assert.NewCollecting(t)
+	at := time.Unix(1_800_000_000, 0)
+	l := &fakeLister{lookupMiss: true, closed: map[string]protocol.ChildSummary{
+		"c_closed": {ChildID: "c_closed", Cwd: "/work", ClosedAt: &at},
+	}}
+	s := connectapi.NewServer(nil)
+	s.SetChildLister(l)
+	s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard { return &fakeOwnerGuard{} })
+	get := func(id string, closed bool) (*rafikiv1.ChildSummary, error) {
+		resp, err := s.GetChild(t.Context(), connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: id, IncludeClosed: closed}))
+		if err != nil {
+			return nil, err
+		}
+		return resp.Msg.GetChild(), nil
+	}
+	got, err := get("c_closed", true)
+	c.Require().NoError(err)
+	c.Eq("/work", got.GetCwd())
+	c.True(got.GetClosedAt().AsTime().Equal(at), "closed_at")
+	_, err = get("c_closed", false)
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "without include_closed the live rules refuse it")
+	_, err = get("c_unknown", true)
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "an id that is not found gets the refusal of the live rules")
+	l.closedErr = errors.New("down")
+	_, err = get("c_closed", true)
+	c.Eq(connect.CodeInternal, connect.CodeOf(err))
 }
 
 func TestGetChildUnknownIsNotFound(t *testing.T) {
