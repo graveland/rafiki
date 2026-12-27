@@ -195,6 +195,9 @@ threshold or for pending workers, jobs, or questions; record them in the
 handover. Agents about to finish the assignment can finish instead. Long-lived
 coordinators assume work remains.
 
+An agent that keeps working is warned again each time its prompt has grown by a
+further 10% of the window since the last warning, until its context root changes.
+
 The warning does not initiate compaction. Built-in prompts for fundi and
 managed Claude agents with the `compact` tool give the same guidance without
 requiring context usage polling or an auto-loaded memory.

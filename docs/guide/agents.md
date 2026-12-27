@@ -320,7 +320,8 @@ displayed state is unchanged: a launcher of a quiet child still shows
 
 `rafiki settings --context-warning` sets a child's own context warning level:
 `default` restores the adaptive default, or a fraction of the model window from
-0.3 to 0.9 warns the child at that fill level. Like the other operator edits,
+0.3 to 0.9 warns the child at that fill level, and again after each further 10%
+of the window until it compacts. Like the other operator edits,
 an omitted flag leaves the level unchanged, a change sends no notice, and it
 takes effect on resume for an exited child.
 

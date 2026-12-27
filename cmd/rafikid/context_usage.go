@@ -4,12 +4,15 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"os"
 	"strconv"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/eventlog"
@@ -186,9 +189,12 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 	defer cancel()
 	// One indexed conditional write provides both the durable dedup and the
 	// daemon fence. A stale daemon must not reset the new daemon's warning.
-	query := `UPDATE conversations.child SET context_warned=$2
- WHERE child_id=$1 AND closed_at IS NULL AND daemon_id=$3 AND context_warned<>$2`
-	args := []any{childID, !boundary, c.daemonID}
+	query := `UPDATE conversations.child SET context_warned=$2, context_warned_tokens=$4
+  FROM (SELECT child_id AS prev_id, context_warned AS prev_warned, context_warned_tokens AS prev_tokens
+          FROM conversations.child WHERE child_id=$1 FOR UPDATE) prev
+ WHERE child_id=prev_id AND closed_at IS NULL AND daemon_id=$3
+   AND CASE WHEN $2 THEN NOT prev_warned OR $4 >= prev_tokens + $5 ELSE prev_warned END`
+	args := []any{childID, !boundary, c.daemonID, n, int64(contextWarningRepeat * float64(w))}
 	if claudeSession != nil {
 		// Adoption uses the same publication stripe. Compare the live root
 		// even if persisting the clear failed, then require that same root,
@@ -197,26 +203,37 @@ func (c *Controller) contextWarningAfterAppend(childID string, ev *rafikiv1.Even
 		if !ok || snap.Kind != protocol.KindClaude || snap.SessionID != *claudeSession {
 			return
 		}
-		query += ` AND kind='claude' AND coalesce(session_id,'')=$4
-   AND coalesce(owner_user_id::text,'')=$5 AND coalesce(labels->>($6::text),'')=$7`
+		query += ` AND kind='claude' AND coalesce(session_id,'')=$6
+   AND coalesce(owner_user_id::text,'')=$7 AND coalesce(labels->>($8::text),'')=$9`
 		args = append(args, *claudeSession, snap.OwnerUserID, childstore.DarajaLaunchLabel, snap.Labels[childstore.DarajaLaunchLabel])
 	}
-	tag, err := c.pool.Exec(ctx, query, args...)
+	var (
+		repeat bool
+		last   int64
+	)
+	err := c.pool.QueryRow(ctx, query+` RETURNING prev_warned, prev_tokens`, args...).Scan(&repeat, &last)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return
+	}
 	if err != nil {
 		warnDBFailure("context warning update", err, "childId", childID)
 		return // do not manufacture a new dedup cycle on a failed reset
 	}
-	if !boundary && tag.RowsAffected() == 1 {
-		guidance := inject.CompactionCheckpoint("compact")
-		if ctx.Err() == nil {
-			if f, ferr := c.contextFloorFor(ctx, childID); ferr == nil {
-				if text := floorNotice(n, w, f); text != "" {
-					guidance = text
-				}
+	if boundary {
+		return
+	}
+	guidance := inject.CompactionCheckpoint("compact")
+	if ctx.Err() == nil {
+		if f, ferr := c.contextFloorFor(ctx, childID); ferr == nil {
+			if text := floorNotice(n, w, f); text != "" {
+				guidance = text
 			}
 		}
-		c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). %s", 100*float64(n)/float64(w), n, w, guidance))
 	}
+	if repeat && last > 0 {
+		guidance = fmt.Sprintf("You were already warned at %d tokens and have not compacted since. %s", last, guidance)
+	}
+	c.queueToolNotice(childID, inject.KindContextUsage, fmt.Sprintf("Your context is %.1f%% full (%d of %d tokens). %s", 100*float64(n)/float64(w), n, w, guidance))
 }
 
 // persistClaudeClear records the new session and resets durable warning dedup

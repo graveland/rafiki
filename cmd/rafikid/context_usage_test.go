@@ -100,6 +100,39 @@ func TestContextWarningThresholdResetAndDisabled(t *testing.T) {
 	a.Len(pending, 0)
 }
 
+// An agent that keeps working past a warning is told again after each further
+// tenth of the window, and a compaction starts the count over.
+func TestContextWarningRepeatsAsThePromptGrows(t *testing.T) {
+	a := assert.NewAborting(t)
+	f, id := usageFixture(t)
+	c := f.ctrl
+	c.contextWarning = 0.5
+	source := c.toolNoticesFor(id)
+	// usageTurn's prompt is 30 tokens above its input, in a window of 100.
+	step := func(input int64, want string, repeat bool) {
+		t.Helper()
+		c.publishEvent(id, usageTurn(id, input))
+		text, finish := source(t.Context(), 2048)
+		if finish != nil {
+			finish(true)
+		}
+		if want == "" {
+			a.Eq("", text)
+			return
+		}
+		a.StrContains(text, "Your context is "+want+"% full")
+		a.Eq(repeat, strings.Contains(text, "You were already warned at"))
+	}
+	step(20, "50.0", false)
+	step(29, "", false)
+	step(32, "62.0", true)
+	step(41, "", false) // ten points past the first warning, nine past the second
+	step(42, "72.0", true)
+	c.publishEvent(id, usageBoundary(id))
+	step(25, "55.0", false)
+	step(34, "", false)
+}
+
 func TestContextWarningClearDropsQueuedUsage(t *testing.T) {
 	a := assert.NewAborting(t)
 	f, id := usageFixture(t)

@@ -19,6 +19,10 @@ const (
 	// contextWarningHeadroom is how far past the floor a compaction left, as a
 	// fraction of the window, a prompt must grow before the agent is warned again.
 	contextWarningHeadroom = 0.15
+	// contextWarningRepeat is how far past the last warning, as a fraction of the
+	// window, a prompt must grow before an agent that has not compacted is warned
+	// again. One notice is easy to miss among tool output.
+	contextWarningRepeat = 0.10
 	// compactMinGrowth is the growth since that floor, as a fraction of the
 	// window, below which a further compaction is refused as unable to free space.
 	compactMinGrowth = 0.10
