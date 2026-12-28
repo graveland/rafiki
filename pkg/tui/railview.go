@@ -179,7 +179,7 @@ func renderRail(nodes []rail.Node, focused, selected string, width int, paneFocu
 		switch {
 		case n.ChildID == focused:
 			sb.WriteString(styleRailFocused.Render(row))
-		case n.Attention > 0:
+		case n.Attention > 0 || n.OverheadWarning != "":
 			sb.WriteString(styleRailBadge.Render(row))
 		case n.Exited:
 			sb.WriteString(styleRailDim.Render(row))

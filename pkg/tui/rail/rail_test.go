@@ -981,3 +981,40 @@ func TestApplyResultReportFoldsIntoResult(t *testing.T) {
 	n, _ = r.Get("c_top")
 	c.Eq(`"DONE"`, n.Result, "progress report must not replace the verdict")
 }
+
+// Seed copies ChildSummary.context_overhead_tokens and
+// context_overhead_warning on both paths. A measured zero keeps
+// HasCtxOverhead, an absent field clears it, and a later summary without the
+// fields clears the values it used to carry.
+func TestRailSeedCopiesContextOverhead(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+
+	zero := int64(0)
+	measuredZero := summary("c_1", "worker", "", "idle", 1)
+	measuredZero.ContextOverheadTokens = &zero
+	measuredZero.ContextOverheadWarning = "overhead is high"
+	r.Seed([]*rafikiv1.ChildSummary{measuredZero})
+	n, ok := r.Get("c_1")
+	ck.Require().True(ok, "c_1 missing after create seed")
+	ck.True(n.HasCtxOverhead, "a measured zero must be distinguishable from unmeasured")
+	ck.Eq(int64(0), n.CtxOverhead, "CtxOverhead on create path")
+	ck.Eq("overhead is high", n.OverheadWarning, "OverheadWarning on create path")
+
+	value := int64(270_000)
+	measured := summary("c_1", "worker", "", "idle", 2)
+	measured.ContextOverheadTokens = &value
+	measured.ContextOverheadWarning = ""
+	r.Seed([]*rafikiv1.ChildSummary{measured})
+	n, _ = r.Get("c_1")
+	ck.True(n.HasCtxOverhead, "HasCtxOverhead on update path")
+	ck.Eq(int64(270_000), n.CtxOverhead, "CtxOverhead on update path")
+	ck.Eq("", n.OverheadWarning, "OverheadWarning cleared on update path")
+
+	unmeasured := summary("c_1", "worker", "", "idle", 3)
+	r.Seed([]*rafikiv1.ChildSummary{unmeasured})
+	n, _ = r.Get("c_1")
+	ck.False(n.HasCtxOverhead, "HasCtxOverhead cleared when a later summary has no overhead")
+	ck.Eq(int64(0), n.CtxOverhead, "CtxOverhead cleared when a later summary has no overhead")
+	ck.Eq("", n.OverheadWarning, "OverheadWarning stays empty")
+}

@@ -204,6 +204,15 @@ type Node struct {
 	// merges a delta and does not return the updated rail row.
 	Routing string
 
+	// CtxOverhead is the estimate of what every request carries before any
+	// conversation, from ChildSummary.context_overhead_tokens. HasCtxOverhead
+	// keeps an unmeasured agent distinct from a measured zero.
+	CtxOverhead    int64
+	HasCtxOverhead bool
+	// OverheadWarning says why the overhead needs attention, empty when it
+	// does not.
+	OverheadWarning string
+
 	// CtxTokens is the context size implied by the last completed turn --
 	// InputTokens + CacheReadTokens + CacheWriteTokens, the prompt size the
 	// NEXT call will carry, same semantics as the compaction boundary's
@@ -754,6 +763,14 @@ func applySummarySettings(n *Node, s *rafikiv1.ChildSummary) {
 	n.Notify = s.GetNotify()
 	n.ContextWarning = s.GetContextWarning()
 	n.Routing = s.GetRouting()
+	if s.ContextOverheadTokens != nil {
+		n.CtxOverhead = s.GetContextOverheadTokens()
+		n.HasCtxOverhead = true
+	} else {
+		n.CtxOverhead = 0
+		n.HasCtxOverhead = false
+	}
+	n.OverheadWarning = s.GetContextOverheadWarning()
 }
 
 // SetSettings assigns childID's displayed operator-set fields directly from a

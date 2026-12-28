@@ -116,6 +116,27 @@ func TestRailAppearsWithTheSecondChild(t *testing.T) {
 	}
 }
 
+// An agent with an overhead warning draws in the rail's attention marker style
+// without earning an unread badge: the warning is not an event count.
+func TestRailRowWithOverheadWarningUsesAttentionStyleWithoutUnreadCount(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	s := summaryFor("c_warn", "watcher", 0)
+	s.ContextOverheadWarning = "overhead is high"
+	r.Seed([]*rafikiv1.ChildSummary{s})
+
+	nodes := r.Nodes()
+	ck.Require().Len(nodes, 1, "seeded node")
+	n := nodes[0]
+	ck.Eq(0, n.Attention, "a warning must not change the unread count")
+	ck.Eq("overhead is high", n.OverheadWarning, "OverheadWarning")
+
+	got := renderRail(nodes, "", "", 40, false, nil, 0)
+	row := "  " + "  " + rail.AnimatedGlyph(n, 0) + " " + n.Name
+	ck.Eq(styleRailBadge.Render(row)+"\n", got, "a warning row uses the attention marker style")
+	ck.NotStrContains(got, "●", "a warning must not render an attention badge")
+}
+
 // ── status line identity & working spinner ──────────────────────────────────
 
 func TestStatusLineShowsFocusedAgentIdentity(t *testing.T) {
@@ -259,6 +280,54 @@ func TestContextReadoutRoundsThePercent(t *testing.T) {
 
 	got := c.contextReadout()
 	assert.NewCollecting(t).True(strings.HasSuffix(got, "(1%)"), "contextReadout() = %q, want a rounded 1%%", got)
+}
+
+// Every overhead form of the readout: inside the bracket when the window is
+// known, its own parenthetical without one, and the warning marker after it.
+func TestContextReadoutOverheadForms(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		window   int32
+		overhead *int64
+		warning  string
+		want     string
+	}{
+		{
+			name:   "window without overhead",
+			window: 1_000_000, overhead: nil,
+			want: "ctx:310k/1000k (31%)",
+		},
+		{
+			name:   "window with overhead",
+			window: 1_000_000, overhead: ptr64(270_000),
+			want: "ctx:310k/1000k (31%, ~270k overhead)",
+		},
+		{
+			name:   "window with overhead and warning",
+			window: 1_000_000, overhead: ptr64(270_000), warning: "overhead is high",
+			want: "ctx:310k/1000k (31%, ~270k overhead) !",
+		},
+		{
+			name:   "no window with overhead",
+			window: 0, overhead: ptr64(270_000),
+			want: "ctx:310k (~270k overhead)",
+		},
+		{
+			name:   "no window with overhead and warning",
+			window: 0, overhead: ptr64(270_000), warning: "overhead is high",
+			want: "ctx:310k (~270k overhead) !",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &rafikiv1.ChildSummary{ChildId: "c_1", Name: "scout", Status: "idle",
+				ContextWindow: tc.window, ContextOverheadTokens: tc.overhead,
+				ContextOverheadWarning: tc.warning}
+			c := newTestCockpit("c_1")
+			c.rail.Seed([]*rafikiv1.ChildSummary{s})
+			c.rail.Apply(turnEndWithUsageFor("c_1", 1, 310_000, 0, 0))
+			assert.NewCollecting(t).Eq(tc.want, c.contextReadout(), "contextReadout()")
+		})
+	}
 }
 
 // The identity must clip rather than overflow -- a long cwd on a narrow

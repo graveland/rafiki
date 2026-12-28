@@ -105,9 +105,13 @@ type keyMap struct {
 	// key while it has focus, so this costs the textarea nothing and needs no
 	// textareaKeys collision check.
 	EditSettings key.Binding
-	Rename       key.Binding
-	Fork         key.Binding
-	Tag          key.Binding
+	// ContextPane opens the context breakdown for the selected agent. A
+	// rail-local bare letter like EditSettings: the rail swallows every
+	// unmatched key while it has focus, so this costs the textarea nothing.
+	ContextPane key.Binding
+	Rename      key.Binding
+	Fork        key.Binding
+	Tag         key.Binding
 	// SecretsPane opens the secret-definitions pane. A rail-local bare letter
 	// like the other management verbs: a global ctrl chord would be a
 	// character you can no longer type in the prompt.
@@ -298,6 +302,10 @@ func defaultKeyMap() keyMap {
 		// unmatched key while it holds focus, so this costs the textarea
 		// nothing and needs no textareaKeys collision check.
 		EditSettings: key.NewBinding(key.WithKeys("e"), key.WithHelp("e", "settings")),
+		// c for context: the rail swallows every unmatched key while it holds
+		// focus, so this costs the textarea nothing and needs no textareaKeys
+		// collision check.
+		ContextPane: key.NewBinding(key.WithKeys("c"), key.WithHelp("c", "context")),
 
 		// Capital R: lowercase r is Resume.
 		Rename: key.NewBinding(key.WithKeys("R"), key.WithHelp("R", "rename")),

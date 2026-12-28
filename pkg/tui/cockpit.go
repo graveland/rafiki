@@ -614,6 +614,9 @@ type Cockpit struct {
 	// its own screen, because a definitions list beside a transcript is a list
 	// of daemon-wide records that belongs to no agent.
 	secrets *secretsPane
+	// context is the open context breakdown pane, nil when none. It is a
+	// full-screen modal like the secrets pane and owns every key while up.
+	context *contextPane
 	// secretDefs is the last ListSecretDefinitions answer, kept for the spawn
 	// form's tab completion whether or not the pane is open; secretDefsErr is
 	// why a listing failed, shown by the pane and never by the form.
@@ -1223,6 +1226,9 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case secretMutationMsg:
 		return c, c.applySecretMutation(msg)
+
+	case contextBreakdownMsg:
+		return c, c.applyContextBreakdown(msg)
 
 	case seedMsg:
 		c.reseedInFlight = false
@@ -1982,6 +1988,10 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if c.secrets != nil {
 		return c, c.handleSecretsKey(msg)
 	}
+	// The context breakdown pane draws its own screen and owns every key too.
+	if c.context != nil {
+		return c, c.handleContextKey(msg)
+	}
 
 	// A modal owns EVERY key, checked before the globals rather than after.
 	// The globals list holds ⇥, esc, ^R and the arrow keys, all of which the
@@ -2173,6 +2183,10 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				return c, nil
 			}
 			return c, c.openSettingsCmd(id)
+		case key.Matches(msg, k.ContextPane):
+			// The breakdown belongs to the agent under the rail cursor, like
+			// the settings modal beside it.
+			return c, c.openContextPane(c.selected)
 		case key.Matches(msg, k.Rename):
 			node, ok := c.rail.Get(c.selected)
 			if !ok {
@@ -3609,6 +3623,10 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return nil, true
 	case c.secrets != nil:
 		return c.secrets.paste(content), true
+	case c.context != nil:
+		// The context pane has no text field: swallow the paste rather than
+		// let it land in the input behind the modal.
+		return nil, true
 	case c.query != nil, c.execPicker != nil:
 		return nil, true
 	case c.picker != nil:
@@ -4399,7 +4417,7 @@ func (c *Cockpit) transcriptHeight() int {
 // wins over both, and no peek can outlive the last row: a zero-row rail is an
 // empty column costing the transcript width for nothing.
 func (c *Cockpit) railCols() int {
-	if c.tree != nil || c.secrets != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
+	if c.tree != nil || c.secrets != nil || c.context != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
 		c.tagForm != nil {
 		return 0
 	}
@@ -4663,8 +4681,10 @@ func modelReadoutFor(kind, model string) string {
 
 // contextReadout is the footer's context-window usage for the focused agent:
 // the prompt size implied by its last completed turn (Node.CtxTokens), against
-// the model's context window when the daemon reported one. Empty until a turn
-// has completed -- there is nothing to size before that -- and the percent is
+// the model's context window when the daemon reported one. A measured overhead
+// (Node.HasCtxOverhead) is named inside the bracket and a warning adds " !"
+// after it; without overhead the text is unchanged. Empty until a turn has
+// completed -- there is nothing to size before that -- and the percent is
 // omitted rather than guessed when the window is unknown (every locally-served
 // model has none), the same show-nothing-rather-than-guess rule quotaReadout
 // follows.
@@ -4684,11 +4704,26 @@ func (c *Cockpit) contextReadout() string {
 		return ""
 	}
 	cur := fmtTok(n.CtxTokens)
+	warn := ""
+	if n.OverheadWarning != "" {
+		warn = " !"
+	}
+	overhead := ""
+	if n.HasCtxOverhead {
+		overhead = "~" + fmtTok(n.CtxOverhead) + " overhead"
+	}
 	if n.ContextWindow <= 0 {
-		return "ctx:" + cur
+		if overhead == "" {
+			return "ctx:" + cur + warn
+		}
+		return "ctx:" + cur + " (" + overhead + ")" + warn
 	}
 	pct := int(math.Round(100 * float64(n.CtxTokens) / float64(n.ContextWindow)))
-	return "ctx:" + cur + "/" + fmtTok(int64(n.ContextWindow)) + " (" + itoa(int64(pct)) + "%)"
+	inner := itoa(int64(pct)) + "%"
+	if overhead != "" {
+		inner += ", " + overhead
+	}
+	return "ctx:" + cur + "/" + fmtTok(int64(n.ContextWindow)) + " (" + inner + ")" + warn
 }
 
 // fmtTok formats a token count the way modelpicker's tokCell does: >=1000
@@ -4886,6 +4921,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.MarkAllRead, "Mark every agent as read."},
 		entry{k.EditBudget, "Set the agent's cost budget and live-agent cap."},
 		entry{k.EditSettings, "Edit the agent's executors, secrets, notify policy and routing."},
+		entry{k.ContextPane, "Show what fills the agent's context."},
 		entry{k.Rename, "Rename the agent."},
 		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running. Works on a search row too, closed or exited agents included."},
 		entry{k.Tag, "Tag the agent's last completed turn, making the point forkable by name."},
@@ -4959,6 +4995,11 @@ func (c *Cockpit) View() tea.View {
 	}
 	if c.secrets != nil {
 		v := tea.NewView(c.secrets.view(max(1, c.width), max(1, c.height), c.secretDefsErr))
+		v.AltScreen = true
+		return v
+	}
+	if c.context != nil {
+		v := tea.NewView(c.context.view(max(1, c.width), max(1, c.height)))
 		v.AltScreen = true
 		return v
 	}
