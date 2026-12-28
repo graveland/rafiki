@@ -58,19 +58,41 @@ builds:
       - arm64
     ldflags:
       - -s -w -X go.graveland.dev/rafiki/pkg/version.Version={{.Tag}}
+  # Only for whoever runs a demonstration server (cmd/rafiki-demo/README.md).
+  - id: rafiki-demo
+    main: ./cmd/rafiki-demo
+    binary: rafiki-demo
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X go.graveland.dev/rafiki/pkg/version.Version={{.Tag}}
 
 archives:
   # rafiki and rafikid ride ONE tarball per platform. rafiki-hooks is
   # deliberately not here: it ships as the Dockerfile's `hooks` image, and a
   # tarball entry would also have to be wired into install.sh and the upgrade
   # staging by whoever deploys it.
-  - ids: [rafiki, rafikid]
+  - id: rafiki
+    ids: [rafiki, rafikid]
     formats: [tar.gz]
     name_template: "rafiki_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     files:
       - LICENSE
       - NOTICE
       - README.md
+  # An archive of its own, so that no ordinary install gets it.
+  - id: demo
+    ids: [rafiki-demo]
+    formats: [tar.gz]
+    name_template: "rafiki-demo_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - NOTICE
 
 checksum:
   name_template: checksums.txt
@@ -110,6 +132,7 @@ signs:
 
 homebrew_casks:
   - name: rafiki
+    ids: [rafiki]
     repository:
       owner: graveland
       name: homebrew-tap

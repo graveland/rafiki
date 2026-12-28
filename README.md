@@ -110,6 +110,7 @@ Three Swahili words, three roles:
 | `rafikid` | the daemon. Runs `fundi` children as goroutines inside itself; `claude` children route through daraja on an executor when one is configured for it, else run as local subprocesses |
 | `rafiki` | the CLI client, the cockpit, the web UI (`rafiki web`), and the executor (`rafiki executor serve`). Links no Postgres driver |
 | `rafiki-hooks` | the webhook gateway, the one process meant to face the internet. Holds no database credential. See [Webhook gateway](docs/guide/webhooks.md) |
+| `rafiki-demo` | a scripted model provider and sample agents for a demonstration server. Not in the ordinary download. See [its README](cmd/rafiki-demo/README.md) |
 
 ## Documentation
 
