@@ -140,12 +140,14 @@ func contextShareCell(part, total int64) string {
 }
 
 // formatTokenK abbreviates a token count the way the context views write it
-// (310k, 1000k, ~145k); a count below one thousand stays exact.
+// (310k, 1000k, ~145k); a count below one thousand stays exact. Thousands are
+// truncated, not rounded, so the CLI prints the same number as the cockpit's
+// fmtTok and the daemon's warning text.
 func formatTokenK(tokens int64) string {
 	if tokens < 1000 {
 		return strconv.FormatInt(tokens, 10)
 	}
-	return fmt.Sprintf("%dk", (tokens+500)/1000)
+	return strconv.FormatInt(tokens/1000, 10) + "k"
 }
 
 // contextShare is part as a whole-number percentage of total, and 0 when the

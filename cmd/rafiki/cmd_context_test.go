@@ -149,6 +149,7 @@ func TestContextTokenFormatting(t *testing.T) {
 		{999, "999"},
 		{1000, "1k"},
 		{145000, "145k"},
+		{145600, "145k"},
 		{310000, "310k"},
 		{1000000, "1000k"},
 	}
@@ -216,6 +217,30 @@ func TestContextTable(t *testing.T) {
 	noteAt := strings.Index(out, contextEstimateNote)
 	c.True(warnAt >= 0, "warning line is missing:\n%s", out)
 	c.True(noteAt > warnAt, "the estimate note must follow the warning:\n%s", out)
+}
+
+// Token counts truncate to whole thousands so the table matches the cockpit
+// and the daemon's warning text: 145,600 is ~145k everywhere, never ~146k.
+func TestContextTableTruncatesTokens(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens:   145600,
+		OverheadTokens: 145600,
+		ContextWindow:  1000000,
+		Groups: []*rafikiv1.ContextGroup{
+			{Section: "overhead", Kind: "tools", Name: "built-in", Count: 120, Bytes: 400000, Tokens: 145600},
+		},
+		Warning: "overhead is 15% of the context window (145k tokens)",
+	}}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+	c.StrContains(out, "Context: 145k of 1000k tokens (15%)\n", "headline truncates")
+	toolsLine := contextLineContaining(out, "built-in")
+	c.StrContains(toolsLine, "~145k", "table tokens truncate")
+	c.NotStrContains(toolsLine, "~146k", "table tokens must not round up")
+	c.StrContains(out, "overhead is 15% of the context window (145k tokens)", "warning line")
 }
 
 func TestContextItems(t *testing.T) {
