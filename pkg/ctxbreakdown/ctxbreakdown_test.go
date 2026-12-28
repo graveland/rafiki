@@ -824,7 +824,7 @@ func TestEmptyGroupsOmitted(t *testing.T) {
 			),
 			node(2, msg.User, msg.ToolResult{ToolUseID: "t0", Content: nil}),
 			node(3, msg.System, msg.Text{Text: ""}),
-			&conv.Node{
+			{
 				Ref: conv.Ref{Ordinal: 4, Kind: conv.KindCompactionSummary},
 				Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: ""}}},
 			},
