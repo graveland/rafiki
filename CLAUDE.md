@@ -14,6 +14,7 @@
   - `.claude/skills/model-catalog-and-routing/` — `ModelCatalog`/`EndpointCatalog`, the provider cache guard, routing-spec steering, `agent_models`/`agent_route`, model aliasing, sender/failover behavior.
   - `.claude/skills/claude-code-integration/` — the Claude Code binary's own quirks: OAuth gate, stream watchdog, tool search, argv/env launch contract, coordination prompt.
   - `.claude/skills/web-ui/` — the web UI (`web/`, `pkg/webui`, `rafiki web`): stack, stream budget, join rules, dev loop.
+  - `.claude/skills/releasing/`: releases of rafiki, the app and the push relay, and updates of the public demo server.
   - When you learn something new that fits one of these, add it there, not here — and check first whether an existing entry already covers it.
 
 **Keep documentation in sync with code, always.** Any change to the wire protocol, CLI commands, config/env vars, or public behavior must update the relevant doc in the same change: `docs/reference/control-protocol.md` (wire protocol), `docs/agent-cli.md` (`rafikid agent` verbs), `README.md` and `docs/guide/` (architecture, setup, deployment, per-subsystem guides), `.env.example` (env vars). Documentation that drifts from code is worse than no documentation — don't defer doc updates to "later."
