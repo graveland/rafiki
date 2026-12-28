@@ -69,7 +69,7 @@ func (t userTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return http.DefaultTransport.RoundTrip(r)
 }
 
-// Reset removes what visitors left: all agents, open questions and memories. The
+// Reset removes what visitors left: all agents, notices, open questions and memories. The
 // login and the phones stay.
 func (s *Server) Reset(ctx context.Context) error {
 	children, err := s.children(ctx)
@@ -82,6 +82,9 @@ func (s *Server) Reset(ctx context.Context) error {
 				return err
 			}
 		}
+	}
+	if err := s.closeNotices(ctx, ""); err != nil {
+		return err
 	}
 	for {
 		open, err := s.client.ListQuestions(ctx, connect.NewRequest(&rafikiv1.ListQuestionsRequest{State: "open"}))
@@ -117,6 +120,53 @@ func (s *Server) Reset(ctx context.Context) error {
 		}
 	}
 	return s.removeMemories(ctx)
+}
+
+// closeNotices closes the open notices, results and failures of an agent, or of all
+// with an empty agent. They outlive the agent.
+func (s *Server) closeNotices(ctx context.Context, agent string) error {
+	for after := "n_"; after != ""; {
+		ids, last, err := s.openNotices(ctx, after, agent)
+		if err != nil {
+			return fmt.Errorf("list notices: %w", err)
+		}
+		for _, id := range ids {
+			if _, err := s.client.SeeNotice(ctx, connect.NewRequest(&rafikiv1.SeeNoticeRequest{Id: id})); err != nil {
+				return fmt.Errorf("close notice %s: %w", id, err)
+			}
+		}
+		after = last
+	}
+	return nil
+}
+
+// openNotices returns the agent's notices from one page of the open ones, and the last
+// ID of that page, which is empty for an empty page.
+func (s *Server) openNotices(ctx context.Context, after, agent string) (ids []string, last string, err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := s.client.WatchNotices(ctx, connect.NewRequest(&rafikiv1.WatchNoticesRequest{
+		AfterId: after, Kinds: []string{"notice", "trouble", "result"},
+	}))
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = stream.Close() }()
+	for stream.Receive() {
+		if stream.Msg().GetHeartbeat() {
+			return ids, last, nil
+		}
+		if n := stream.Msg().GetNotice(); n != nil {
+			last = n.GetId()
+			if agent == "" || n.GetAgentId() == agent {
+				ids = append(ids, last)
+			}
+		}
+	}
+	if err := stream.Err(); err != nil {
+		return nil, "", err
+	}
+	return nil, "", errors.New("the server ended the stream")
 }
 
 func (s *Server) removeMemories(ctx context.Context) error {
@@ -277,7 +327,7 @@ func (s *Server) Check(ctx context.Context) (err error) {
 	defer func() {
 		clean, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		err = errors.Join(err, s.remove(clean, id))
+		err = errors.Join(err, s.remove(clean, id), s.closeNotices(clean, id))
 	}()
 	for _, step := range []struct {
 		prompt string

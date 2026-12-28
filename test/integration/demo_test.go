@@ -71,6 +71,7 @@ context_window = 100000
 	if err := s.Check(ctx); err != nil {
 		t.Fatalf("%v\nstderr:\n%s", err, d.stderr.tail(4000))
 	}
+	c.EqDeep([]string(nil), openResults(ctx, t, d, token), "results after the check")
 	for range 2 {
 		c.NoError(s.Reset(ctx))
 		c.NoError(s.Seed(ctx))
@@ -87,4 +88,26 @@ context_window = 100000
 	pending, err := d.connectClient().ListPendingMemories(ctx, questionCall(connect.NewRequest(&rafikiv1.ListPendingMemoriesRequest{}), token))
 	c.NoError(err)
 	c.Eq(1, len(pending.Msg.GetPending()))
+	c.EqDeep([]string{"price-check"}, openResults(ctx, t, d, token), "results after two resets")
+}
+
+// openResults returns the names of the agents with an open notice of any kind.
+func openResults(ctx context.Context, t *testing.T, d *daemon, token string) []string {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream, err := d.connectClient().WatchNotices(ctx, questionCall(connect.NewRequest(&rafikiv1.WatchNoticesRequest{
+		AfterId: "n_", Kinds: []string{"notice", "trouble", "result"},
+	}), token))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = stream.Close() }()
+	var names []string
+	for stream.Receive() && !stream.Msg().GetHeartbeat() {
+		if n := stream.Msg().GetNotice(); n != nil {
+			names = append(names, n.GetAgentName())
+		}
+	}
+	return names
 }

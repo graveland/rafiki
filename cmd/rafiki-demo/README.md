@@ -9,6 +9,7 @@ The server is an ordinary `rafikid`. This program is the rest:
 |---|---|
 | `rafiki-demo provider` | a model provider that answers from a script, on 127.0.0.1:18036 |
 | `rafiki-demo files <dir>` | writes the small project that the agents look at |
+| `rafiki-demo download <dir>` | puts the three programs of the latest release into `<dir>/<tag>`, after checking the signature |
 | `rafiki-demo reset` | removes what visitors left and makes the sample agents again |
 | `rafiki-demo check` | plays every scene as a visitor and fails if something did not happen |
 

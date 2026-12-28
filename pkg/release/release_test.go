@@ -30,6 +30,7 @@ type testReleaseOpts struct {
 	MaxVersion   string            // set as Keys[0].MaxVersion
 	ExtraMembers map[string]string // extra tar members, name -> body (names may contain "../")
 	OmitRafikid  bool
+	Binary       string // the one binary of an archive of its own, named after it
 }
 
 type testRelease struct {
@@ -124,6 +125,10 @@ func newTestRelease(t *testing.T, tag, goos, goarch string, o testReleaseOpts) *
 
 	archive := buildArchive(t, tag, o)
 	asset := AssetName(tag, goos, goarch)
+	if o.Binary != "" {
+		archive = releaseTarGz(t, []releaseTarMember{{Name: o.Binary, Body: o.Binary + " " + tag}})
+		asset = o.Binary + "_" + strings.TrimPrefix(tag, "v") + "_" + goos + "_" + goarch + ".tar.gz"
+	}
 	sum := sha256.Sum256(archive)
 	if o.ChecksumLies {
 		sum = sha256.Sum256([]byte("not the archive"))
@@ -415,6 +420,18 @@ func TestStageBinaryExtractsOnlyTheNamedMember(t *testing.T) {
 		"only the named member may be written, and no temp file may remain")
 	_, err = os.Stat(filepath.Join(dir, "rafiki"))
 	c.True(errors.Is(err, os.ErrNotExist), "the other member must not be extracted")
+}
+
+func TestStageBinaryTakesTheDemoFromItsOwnArchive(t *testing.T) {
+	c := assert.NewCollecting(t)
+	tr := newTestRelease(t, "v0.2.0", "linux", "amd64", testReleaseOpts{Binary: "rafiki-demo"})
+	dest := filepath.Join(t.TempDir(), "rafiki-demo")
+
+	_, err := tr.Client.StageBinary(context.Background(), tr.Keys, "v0.2.0", "linux", "amd64", "rafiki-demo", dest)
+	c.Require().NoError(err, "StageBinary")
+	got, err := os.ReadFile(dest)
+	c.Require().NoError(err, "read the binary")
+	c.Eq("rafiki-demo v0.2.0", string(got), "the binary")
 }
 
 func TestStageBinaryMissingMember(t *testing.T) {

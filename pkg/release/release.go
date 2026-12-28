@@ -42,6 +42,9 @@ const (
 	maxChecksumsBytes = 1 << 20
 	maxSigBytes       = 4 << 10
 	maxBinaryBytes    = 256 << 20
+
+	// demoBinary has an archive of its own, so that no ordinary install gets it.
+	demoBinary = "rafiki-demo"
 )
 
 // Client resolves a release tag and fetches its assets.
@@ -298,7 +301,8 @@ func (c *Client) StageRelease(ctx context.Context, keys []relsign.Key, tag, goos
 		return Staged{}, err
 	}
 
-	name, want, err := c.verifyChecksums(ctx, keys, tag, goos, goarch)
+	name := AssetName(tag, goos, goarch)
+	want, err := c.verifyChecksums(ctx, keys, tag, name)
 	if err != nil {
 		return Staged{}, err
 	}
@@ -324,7 +328,11 @@ func (c *Client) StageBinary(ctx context.Context, keys []relsign.Key, tag, goos,
 		return "", err
 	}
 
-	asset, want, err := c.verifyChecksums(ctx, keys, tag, goos, goarch)
+	asset := AssetName(tag, goos, goarch)
+	if name == demoBinary {
+		asset = name + strings.TrimPrefix(asset, "rafiki")
+	}
+	want, err := c.verifyChecksums(ctx, keys, tag, asset)
 	if err != nil {
 		return "", err
 	}
@@ -346,32 +354,26 @@ func (c *Client) StageBinary(ctx context.Context, keys []relsign.Key, tag, goos,
 }
 
 // verifyChecksums fetches checksums.txt and its signature and verifies the
-// signature against keys for tag. It returns the platform archive's name and
-// the sha256 the signed checksums list for it. Nothing else is requested until
-// this succeeds.
-func (c *Client) verifyChecksums(ctx context.Context, keys []relsign.Key, tag, goos, goarch string) (name, want string, err error) {
+// signature against keys for tag. It returns the sha256 that the signed checksums
+// list for asset. Nothing else is requested until this succeeds.
+func (c *Client) verifyChecksums(ctx context.Context, keys []relsign.Key, tag, asset string) (string, error) {
 	checksums, err := c.FetchSmall(ctx, tag, "checksums.txt", maxChecksumsBytes)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 	sig, err := c.FetchSmall(ctx, tag, "checksums.txt.sig", maxSigBytes)
 	if err != nil {
 		var missing ErrAssetMissing
 		if errors.As(err, &missing) {
-			return "", "", errors.New("this release has no checksums.txt.sig; it predates signed releases, so install it manually (see docs/guide/install.md)")
+			return "", errors.New("this release has no checksums.txt.sig; it predates signed releases, so install it manually (see docs/guide/install.md)")
 		}
-		return "", "", err
+		return "", err
 	}
 	if err := relsign.Verify(keys, checksums, sig, tag); err != nil {
-		return "", "", fmt.Errorf("verify checksums.txt: %w", err)
+		return "", fmt.Errorf("verify checksums.txt: %w", err)
 	}
 
-	name = AssetName(tag, goos, goarch)
-	want, err = ChecksumFor(checksums, name)
-	if err != nil {
-		return "", "", err
-	}
-	return name, want, nil
+	return ChecksumFor(checksums, asset)
 }
 
 // fetchArchive downloads the verified release asset into a temp file in dir and

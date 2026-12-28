@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +20,8 @@ import (
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/demo"
+	"go.graveland.dev/rafiki/pkg/release"
+	"go.graveland.dev/rafiki/pkg/relsign"
 	"go.graveland.dev/rafiki/pkg/version"
 )
 
@@ -35,7 +39,7 @@ func root() *cobra.Command {
 		Use: "rafiki-demo", Short: "Scripted model provider and sample agents for a demonstration server",
 		Version: version.Version, SilenceUsage: true, SilenceErrors: true,
 	}
-	cmd.AddCommand(provider(), files(),
+	cmd.AddCommand(provider(), files(), download(),
 		upkeep("reset", "Remove what visitors left and make the sample agents again", 5*time.Minute, func(ctx context.Context, s *demo.Server) error {
 			if err := s.Reset(ctx); err != nil {
 				return err
@@ -78,6 +82,60 @@ func files() *cobra.Command {
 		Use: "files <directory>", Short: "Write the sample project that the agents look at", Args: cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error { return demo.WriteSample(args[0]) },
 	}
+}
+
+func download() *cobra.Command {
+	var tag string
+	cmd := &cobra.Command{
+		Use: "download <directory>", Short: "Put the programs of a release into <directory>/<tag> and print the tag",
+		Long: "Put rafiki, rafikid and rafiki-demo of a release into <directory>/<tag> and print the tag.\n" +
+			"A release whose signature is wrong is refused. One that is there already is not downloaded again.",
+		Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			ctx, client := cmd.Context(), release.NewClient("")
+			if tag == "" {
+				latest, err := client.LatestTag(ctx)
+				if err != nil {
+					return err
+				}
+				tag = latest
+			}
+			if _, err := relsign.ParseTag(tag); err != nil {
+				return err
+			}
+			dir := filepath.Join(args[0], tag)
+			if _, err := os.Stat(dir); errors.Is(err, os.ErrNotExist) {
+				if err := fetch(ctx, client, tag, dir); err != nil {
+					return err
+				}
+			} else if err != nil {
+				return err
+			}
+			fmt.Println(tag)
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&tag, "version", "", "tag of the release (default: the latest)")
+	return cmd
+}
+
+// fetch makes dir with the programs of a release. dir appears only when it is complete.
+func fetch(ctx context.Context, client *release.Client, tag, dir string) error {
+	tmp, err := os.MkdirTemp(filepath.Dir(dir), ".download-*")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	for _, name := range []string{"rafiki", "rafikid", "rafiki-demo"} {
+		_, err := client.StageBinary(ctx, relsign.TrustedKeys, tag, runtime.GOOS, runtime.GOARCH, name, filepath.Join(tmp, name))
+		if err != nil {
+			return fmt.Errorf("download %s of %s: %w", name, tag, err)
+		}
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dir)
 }
 
 func upkeep(use, short string, limit time.Duration, do func(context.Context, *demo.Server) error) *cobra.Command {
