@@ -5921,6 +5921,11 @@ pub struct WatchNoticesRequest {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NoticeEvent {
+    /// start_id is set on the first heartbeat of a stream: the after_id it began
+    /// with, or the newest notice there was. A caller that has got no notice yet
+    /// reconnects with it.
+    #[prost(string, tag = "3")]
+    pub start_id: ::prost::alloc::string::String,
     #[prost(oneof = "notice_event::Event", tags = "1, 2")]
     pub event: ::core::option::Option<notice_event::Event>,
 }
@@ -5931,7 +5936,7 @@ pub mod notice_event {
         #[prost(message, tag = "1")]
         Notice(super::Notice),
         /// heartbeat follows the notices the stream starts with, and then comes every
-        /// 15 seconds. It carries nothing.
+        /// 15 seconds.
         #[prost(bool, tag = "2")]
         Heartbeat(bool),
     }

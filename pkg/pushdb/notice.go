@@ -95,6 +95,17 @@ func (s *Store) Notices(ctx context.Context, owner, after string) ([]push.Notice
 	return out, nil
 }
 
+// LastNotice returns the ID of the newest notice of owner, or an ID before all
+// others.
+func (s *Store) LastNotice(ctx context.Context, owner string) (string, error) {
+	var id string
+	if err := s.pool.QueryRow(ctx, `SELECT coalesce(max(id), 'n_') FROM conversations.operator_notice WHERE owner = $1`, owner).
+		Scan(&id); err != nil {
+		return "", fmt.Errorf("pushdb: last notice: %w", err)
+	}
+	return id, nil
+}
+
 // UnseenNotice returns one notice of owner. ok is false when it was seen at a
 // computer or is no longer kept.
 func (s *Store) UnseenNotice(ctx context.Context, owner, id string) (n push.Notice, ok bool, err error) {

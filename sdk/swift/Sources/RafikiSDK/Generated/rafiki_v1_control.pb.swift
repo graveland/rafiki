@@ -11767,7 +11767,7 @@ public nonisolated struct Rafiki_V1_NoticeEvent: Sendable {
   }
 
   /// heartbeat follows the notices the stream starts with, and then comes every
-  /// 15 seconds. It carries nothing.
+  /// 15 seconds.
   public var heartbeat: Bool {
     get {
       if case .heartbeat(let v)? = event {return v}
@@ -11776,12 +11776,17 @@ public nonisolated struct Rafiki_V1_NoticeEvent: Sendable {
     set {event = .heartbeat(newValue)}
   }
 
+  /// start_id is set on the first heartbeat of a stream: the after_id it began
+  /// with, or the newest notice there was. A caller that has got no notice yet
+  /// reconnects with it.
+  public var startID: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public nonisolated enum OneOf_Event: Equatable, Sendable {
     case notice(Rafiki_V1_Notice)
     /// heartbeat follows the notices the stream starts with, and then comes every
-    /// 15 seconds. It carries nothing.
+    /// 15 seconds.
     case heartbeat(Bool)
 
   }
@@ -30490,7 +30495,7 @@ nonisolated extension Rafiki_V1_WatchNoticesRequest: SwiftProtobuf.Message, Swif
 
 nonisolated extension Rafiki_V1_NoticeEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NoticeEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}notice\0\u{1}heartbeat\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}notice\0\u{1}heartbeat\0\u{3}start_id\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -30519,6 +30524,7 @@ nonisolated extension Rafiki_V1_NoticeEvent: SwiftProtobuf.Message, SwiftProtobu
           self.event = .heartbeat(v)
         }
       }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.startID) }()
       default: break
       }
     }
@@ -30540,11 +30546,15 @@ nonisolated extension Rafiki_V1_NoticeEvent: SwiftProtobuf.Message, SwiftProtobu
     }()
     case nil: break
     }
+    if !self.startID.isEmpty {
+      try visitor.visitSingularStringField(value: self.startID, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Rafiki_V1_NoticeEvent, rhs: Rafiki_V1_NoticeEvent) -> Bool {
     if lhs.event != rhs.event {return false}
+    if lhs.startID != rhs.startID {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

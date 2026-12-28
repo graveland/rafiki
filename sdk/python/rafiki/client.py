@@ -1441,7 +1441,8 @@ class Client:
         With ``after_id``, the last notice you have, the stream starts with the
         later ones that were not seen, at most 50. A ``heartbeat`` follows them
         and comes every 15 seconds; ignore it. The iterator ends when the stream
-        does: open it again with the last ``notice.id``."""
+        does: open it again with the last ``notice.id``, or, when none came yet,
+        with ``start_id`` of the first heartbeat."""
         req = _gen.control_pb.WatchNoticesRequest(after_id=after_id)
         try:
             for payload in self._conn.stream("WatchNotices", req.to_dict(), read_timeout=0.0):

@@ -841,7 +841,8 @@ impl Client {
     /// later ones that were not seen, at most 50. A heartbeat follows them and
     /// comes every 15 seconds, so an `idle` window of 45 seconds or more ends the
     /// stream only when the daemon or the path to it has stopped. Nothing re-opens
-    /// it.
+    /// it; the caller does with the last notice, or before the first one with
+    /// `start_id` of the first heartbeat.
     pub async fn watch_notices(
         &self,
         req: &pb::WatchNoticesRequest,

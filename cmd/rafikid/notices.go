@@ -81,6 +81,10 @@ func (s *pushService) Notices(ctx context.Context, owner, after string) ([]push.
 	return s.store.Notices(ctx, owner, after)
 }
 
+func (s *pushService) LastNotice(ctx context.Context, owner string) (string, error) {
+	return s.store.LastNotice(ctx, owner)
+}
+
 func (s *pushService) SeeNotice(ctx context.Context, owner, id string) error {
 	return pushNotFound(s.store.SeeNotice(ctx, owner, id), "no such notice")
 }

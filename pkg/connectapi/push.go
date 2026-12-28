@@ -34,6 +34,8 @@ type PushManager interface {
 	WatchNotices(owner string) NoticeSubscription
 	// Notices are the unseen ones after the one with ID after, oldest first.
 	Notices(ctx context.Context, owner, after string) ([]push.Notice, error)
+	// LastNotice is the ID of the newest one, or an ID before all others.
+	LastNotice(ctx context.Context, owner string) (string, error)
 	SeeNotice(ctx context.Context, owner, id string) error
 }
 
@@ -177,6 +179,13 @@ func (s *Server) WatchNotices(
 	if err != nil {
 		return err
 	}
+	// Read before the subscription, so that nothing falls between the two.
+	after := req.Msg.GetAfterId()
+	if after == "" {
+		if after, err = m.LastNotice(ctx, caller.Owner); err != nil {
+			return pushError(err)
+		}
+	}
 	sub := m.WatchNotices(caller.Owner)
 	defer sub.Cancel()
 	send := func(n push.Notice) error {
@@ -184,22 +193,21 @@ func (s *Server) WatchNotices(
 	}
 	// What is stored between the subscription and this read comes both ways.
 	sent := map[string]bool{}
-	if after := req.Msg.GetAfterId(); after != "" {
-		missed, err := m.Notices(ctx, caller.Owner, after)
-		if err != nil {
-			return pushError(err)
-		}
-		for _, n := range missed {
-			sent[n.ID] = true
-			if err := send(n); err != nil {
-				return err
-			}
+	missed, err := m.Notices(ctx, caller.Owner, after)
+	if err != nil {
+		return pushError(err)
+	}
+	for _, n := range missed {
+		sent[n.ID] = true
+		if err := send(n); err != nil {
+			return err
 		}
 	}
-	beat := &rafikiv1.NoticeEvent{Event: &rafikiv1.NoticeEvent_Heartbeat{Heartbeat: true}}
+	beat := &rafikiv1.NoticeEvent{Event: &rafikiv1.NoticeEvent_Heartbeat{Heartbeat: true}, StartId: after}
 	if err := stream.Send(beat); err != nil {
 		return err
 	}
+	beat.StartId = ""
 	heartbeat := time.NewTicker(questionHeartbeatInterval)
 	defer heartbeat.Stop()
 	for {

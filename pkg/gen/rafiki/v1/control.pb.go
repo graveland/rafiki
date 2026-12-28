@@ -27266,7 +27266,11 @@ type NoticeEvent struct {
 	//
 	//	*NoticeEvent_Notice
 	//	*NoticeEvent_Heartbeat
-	Event         isNoticeEvent_Event `protobuf_oneof:"event"`
+	Event isNoticeEvent_Event `protobuf_oneof:"event"`
+	// start_id is set on the first heartbeat of a stream: the after_id it began
+	// with, or the newest notice there was. A caller that has got no notice yet
+	// reconnects with it.
+	StartId       string `protobuf:"bytes,3,opt,name=start_id,json=startId,proto3" json:"start_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -27326,6 +27330,13 @@ func (x *NoticeEvent) GetHeartbeat() bool {
 	return false
 }
 
+func (x *NoticeEvent) GetStartId() string {
+	if x != nil {
+		return x.StartId
+	}
+	return ""
+}
+
 type isNoticeEvent_Event interface {
 	isNoticeEvent_Event()
 }
@@ -27336,7 +27347,7 @@ type NoticeEvent_Notice struct {
 
 type NoticeEvent_Heartbeat struct {
 	// heartbeat follows the notices the stream starts with, and then comes every
-	// 15 seconds. It carries nothing.
+	// 15 seconds.
 	Heartbeat bool `protobuf:"varint,2,opt,name=heartbeat,proto3,oneof"`
 }
 
@@ -30156,10 +30167,11 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\n" +
 	"created_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"0\n" +
 	"\x13WatchNoticesRequest\x12\x19\n" +
-	"\bafter_id\x18\x01 \x01(\tR\aafterId\"c\n" +
+	"\bafter_id\x18\x01 \x01(\tR\aafterId\"~\n" +
 	"\vNoticeEvent\x12+\n" +
 	"\x06notice\x18\x01 \x01(\v2\x11.rafiki.v1.NoticeH\x00R\x06notice\x12\x1e\n" +
-	"\theartbeat\x18\x02 \x01(\bH\x00R\theartbeatB\a\n" +
+	"\theartbeat\x18\x02 \x01(\bH\x00R\theartbeat\x12\x19\n" +
+	"\bstart_id\x18\x03 \x01(\tR\astartIdB\a\n" +
 	"\x05event\"\"\n" +
 	"\x10SeeNoticeRequest\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\"\x13\n" +

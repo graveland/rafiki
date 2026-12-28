@@ -12817,9 +12817,12 @@ class WatchNoticesRequest:
 class NoticeEvent:
     notice: Optional[Notice] = None
     heartbeat: Optional[bool] = None
+    start_id: str = ""
 
     def to_dict(self) -> dict:
         out = {}
+        if self.start_id != "":
+            out["startId"] = self.start_id
         _set_event = [x for x in (self.notice, self.heartbeat) if x is not None]
         if len(_set_event) > 1:
             raise ValueError("NoticeEvent: at most one arm of oneof 'event' may be set")
@@ -12837,6 +12840,9 @@ class NoticeEvent:
         _v = _d.get("heartbeat")
         if _v is not None:
             obj.heartbeat = _v
+        _v = _d.get("startId")
+        if _v is not None:
+            obj.start_id = _v
         return obj
 
 @dataclasses.dataclass
