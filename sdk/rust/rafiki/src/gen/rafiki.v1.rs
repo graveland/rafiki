@@ -1083,6 +1083,14 @@ pub struct ChildSummary {
     /// only GetChild with include_closed returns.
     #[prost(message, optional, tag = "37")]
     pub closed_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// context_overhead_tokens estimates what the agent's requests carry before
+    /// any conversation. Absent until it has been measured.
+    #[prost(int64, optional, tag = "38")]
+    pub context_overhead_tokens: ::core::option::Option<i64>,
+    /// context_overhead_warning says why the overhead needs attention, empty when
+    /// it does not.
+    #[prost(string, tag = "39")]
+    pub context_overhead_warning: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1135,6 +1143,79 @@ pub struct GetChildRequest {
 pub struct GetChildResponse {
     #[prost(message, optional, tag = "1")]
     pub child: ::core::option::Option<ChildSummary>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetContextBreakdownRequest {
+    #[prost(string, tag = "1")]
+    pub child_id: ::prost::alloc::string::String,
+}
+/// ContextItem is one named part of a group: a tool, a skill or a file.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextItem {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int32, tag = "2")]
+    pub count: i32,
+    #[prost(int64, tag = "3")]
+    pub bytes: i64,
+    /// tokens is an estimate, as on ContextGroup.
+    #[prost(int64, tag = "4")]
+    pub tokens: i64,
+}
+/// ContextGroup is one kind of content in the last request.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextGroup {
+    /// section is "overhead" (sent before any conversation) or "conversation".
+    #[prost(string, tag = "1")]
+    pub section: ::prost::alloc::string::String,
+    /// kind is what the group holds: tools, system, skills, instructions, user,
+    /// agent, thinking, tool-results and so on. The set may grow.
+    #[prost(string, tag = "2")]
+    pub kind: ::prost::alloc::string::String,
+    /// name is the MCP server of a tools group, or "built-in". Empty otherwise.
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int32, tag = "4")]
+    pub count: i32,
+    #[prost(int64, tag = "5")]
+    pub bytes: i64,
+    /// tokens is an estimate: the request's reported total shared out by size.
+    #[prost(int64, tag = "6")]
+    pub tokens: i64,
+    #[prost(message, repeated, tag = "7")]
+    pub items: ::prost::alloc::vec::Vec<ContextItem>,
+}
+/// ContextLargest is one of the largest single blocks of the conversation.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ContextLargest {
+    /// ordinal is the message's ordinal as GetHistory numbers it.
+    #[prost(int32, tag = "1")]
+    pub ordinal: i32,
+    #[prost(string, tag = "2")]
+    pub label: ::prost::alloc::string::String,
+    #[prost(int64, tag = "3")]
+    pub bytes: i64,
+    #[prost(int64, tag = "4")]
+    pub tokens: i64,
+}
+/// GetContextBreakdownResponse describes the agent's last completed request.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetContextBreakdownResponse {
+    /// prompt_tokens is what the provider reported; 0 means it reported nothing.
+    #[prost(int64, tag = "1")]
+    pub prompt_tokens: i64,
+    #[prost(int64, tag = "2")]
+    pub overhead_tokens: i64,
+    /// context_window is 0 when the model's window is not known.
+    #[prost(int32, tag = "3")]
+    pub context_window: i32,
+    #[prost(message, repeated, tag = "4")]
+    pub groups: ::prost::alloc::vec::Vec<ContextGroup>,
+    #[prost(message, repeated, tag = "5")]
+    pub largest: ::prost::alloc::vec::Vec<ContextLargest>,
+    /// warning is the current overhead warning, empty when there is none.
+    #[prost(string, tag = "6")]
+    pub warning: ::prost::alloc::string::String,
 }
 /// PrefillRead is one pre-fill entry; start/end are 1-based inclusive
 /// line numbers, 0 = open. See protocol.PrefillRead.

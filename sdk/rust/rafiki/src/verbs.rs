@@ -336,6 +336,18 @@ impl Client {
         self.unary("GetChild", req).await
     }
 
+    /// One agent's last completed request, broken down by section and kind:
+    /// what its prompt carried before any conversation, how the reported
+    /// total splits into groups, and the largest single blocks of the
+    /// conversation. An agent with no completed request yet is
+    /// `failed_precondition`; an older daemon answers `unimplemented`.
+    pub async fn get_context_breakdown(
+        &self,
+        req: &pb::GetContextBreakdownRequest,
+    ) -> Result<pb::GetContextBreakdownResponse, Error> {
+        self.unary("GetContextBreakdown", req).await
+    }
+
     pub async fn list_children(
         &self,
         req: &pb::ListChildrenRequest,

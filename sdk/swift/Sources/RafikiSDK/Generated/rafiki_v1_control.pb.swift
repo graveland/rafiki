@@ -1570,6 +1570,24 @@ public nonisolated struct Rafiki_V1_ChildSummary: @unchecked Sendable {
   /// Clears the value of `closedAt`. Subsequent reads from it will return its default value.
   public mutating func clearClosedAt() {_uniqueStorage()._closedAt = nil}
 
+  /// context_overhead_tokens estimates what the agent's requests carry before
+  /// any conversation. Absent until it has been measured.
+  public var contextOverheadTokens: Int64 {
+    get {_storage._contextOverheadTokens ?? 0}
+    set {_uniqueStorage()._contextOverheadTokens = newValue}
+  }
+  /// Returns true if `contextOverheadTokens` has been explicitly set.
+  public var hasContextOverheadTokens: Bool {_storage._contextOverheadTokens != nil}
+  /// Clears the value of `contextOverheadTokens`. Subsequent reads from it will return its default value.
+  public mutating func clearContextOverheadTokens() {_uniqueStorage()._contextOverheadTokens = nil}
+
+  /// context_overhead_warning says why the overhead needs attention, empty when
+  /// it does not.
+  public var contextOverheadWarning: String {
+    get {_storage._contextOverheadWarning}
+    set {_uniqueStorage()._contextOverheadWarning = newValue}
+  }
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1670,6 +1688,114 @@ public nonisolated struct Rafiki_V1_GetChildResponse: Sendable {
   public init() {}
 
   fileprivate var _child: Rafiki_V1_ChildSummary? = nil
+}
+
+public nonisolated struct Rafiki_V1_GetContextBreakdownRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var childID: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// ContextItem is one named part of a group: a tool, a skill or a file.
+public nonisolated struct Rafiki_V1_ContextItem: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String = String()
+
+  public var count: Int32 = 0
+
+  public var bytes: Int64 = 0
+
+  /// tokens is an estimate, as on ContextGroup.
+  public var tokens: Int64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// ContextGroup is one kind of content in the last request.
+public nonisolated struct Rafiki_V1_ContextGroup: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// section is "overhead" (sent before any conversation) or "conversation".
+  public var section: String = String()
+
+  /// kind is what the group holds: tools, system, skills, instructions, user,
+  /// agent, thinking, tool-results and so on. The set may grow.
+  public var kind: String = String()
+
+  /// name is the MCP server of a tools group, or "built-in". Empty otherwise.
+  public var name: String = String()
+
+  public var count: Int32 = 0
+
+  public var bytes: Int64 = 0
+
+  /// tokens is an estimate: the request's reported total shared out by size.
+  public var tokens: Int64 = 0
+
+  public var items: [Rafiki_V1_ContextItem] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// ContextLargest is one of the largest single blocks of the conversation.
+public nonisolated struct Rafiki_V1_ContextLargest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// ordinal is the message's ordinal as GetHistory numbers it.
+  public var ordinal: Int32 = 0
+
+  public var label: String = String()
+
+  public var bytes: Int64 = 0
+
+  public var tokens: Int64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// GetContextBreakdownResponse describes the agent's last completed request.
+public nonisolated struct Rafiki_V1_GetContextBreakdownResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// prompt_tokens is what the provider reported; 0 means it reported nothing.
+  public var promptTokens: Int64 = 0
+
+  public var overheadTokens: Int64 = 0
+
+  /// context_window is 0 when the model's window is not known.
+  public var contextWindow: Int32 = 0
+
+  public var groups: [Rafiki_V1_ContextGroup] = []
+
+  public var largest: [Rafiki_V1_ContextLargest] = []
+
+  /// warning is the current overhead warning, empty when there is none.
+  public var warning: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
 }
 
 /// PrefillRead is one pre-fill entry; start/end are 1-based inclusive
@@ -12816,7 +12942,7 @@ nonisolated extension Rafiki_V1_SetResultResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ChildSummary"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}name\0\u{1}kind\0\u{1}status\0\u{1}model\0\u{1}cwd\0\u{1}pid\0\u{4}\u{3}exit_code\0\u{1}labels\0\u{3}session_id\0\u{3}context_window\0\u{3}latest_ordinal\0\u{3}cost_usd\0\u{3}max_cost\0\u{1}result\0\u{3}session_file\0\u{3}exit_signal\0\u{3}slash_commands\0\u{3}max_completion_tokens\0\u{1}routing\0\u{3}started_at\0\u{3}last_activity\0\u{3}display_state\0\u{3}waiting_on\0\u{3}display_msg\0\u{3}parent_child_id\0\u{3}in_subtree\0\u{3}workspace_tools\0\u{3}max_children\0\u{3}executor_set\0\u{3}secret_set\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}closed_at\0\u{c}\u{8}\u{1}\u{c}\u{9}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}name\0\u{1}kind\0\u{1}status\0\u{1}model\0\u{1}cwd\0\u{1}pid\0\u{4}\u{3}exit_code\0\u{1}labels\0\u{3}session_id\0\u{3}context_window\0\u{3}latest_ordinal\0\u{3}cost_usd\0\u{3}max_cost\0\u{1}result\0\u{3}session_file\0\u{3}exit_signal\0\u{3}slash_commands\0\u{3}max_completion_tokens\0\u{1}routing\0\u{3}started_at\0\u{3}last_activity\0\u{3}display_state\0\u{3}waiting_on\0\u{3}display_msg\0\u{3}parent_child_id\0\u{3}in_subtree\0\u{3}workspace_tools\0\u{3}max_children\0\u{3}executor_set\0\u{3}secret_set\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}closed_at\0\u{3}context_overhead_tokens\0\u{3}context_overhead_warning\0\u{c}\u{8}\u{1}\u{c}\u{9}\u{1}")
 
   fileprivate class _StorageClass {
     var _childID: String = String()
@@ -12854,6 +12980,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
     var _contextWarning: String = String()
     var _providerKeys: Rafiki_V1_ProviderKeys? = nil
     var _closedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
+    var _contextOverheadTokens: Int64? = nil
+    var _contextOverheadWarning: String = String()
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -12899,6 +13027,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
       _contextWarning = source._contextWarning
       _providerKeys = source._providerKeys
       _closedAt = source._closedAt
+      _contextOverheadTokens = source._contextOverheadTokens
+      _contextOverheadWarning = source._contextOverheadWarning
     }
   }
 
@@ -12952,6 +13082,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
         case 35: try { try decoder.decodeSingularStringField(value: &_storage._contextWarning) }()
         case 36: try { try decoder.decodeSingularMessageField(value: &_storage._providerKeys) }()
         case 37: try { try decoder.decodeSingularMessageField(value: &_storage._closedAt) }()
+        case 38: try { try decoder.decodeSingularInt64Field(value: &_storage._contextOverheadTokens) }()
+        case 39: try { try decoder.decodeSingularStringField(value: &_storage._contextOverheadWarning) }()
         default: break
         }
       }
@@ -13069,6 +13201,12 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
       try { if let v = _storage._closedAt {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 37)
       } }()
+      try { if let v = _storage._contextOverheadTokens {
+        try visitor.visitSingularInt64Field(value: v, fieldNumber: 38)
+      } }()
+      if !_storage._contextOverheadWarning.isEmpty {
+        try visitor.visitSingularStringField(value: _storage._contextOverheadWarning, fieldNumber: 39)
+      }
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -13113,6 +13251,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
         if _storage._contextWarning != rhs_storage._contextWarning {return false}
         if _storage._providerKeys != rhs_storage._providerKeys {return false}
         if _storage._closedAt != rhs_storage._closedAt {return false}
+        if _storage._contextOverheadTokens != rhs_storage._contextOverheadTokens {return false}
+        if _storage._contextOverheadWarning != rhs_storage._contextOverheadWarning {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -13285,6 +13425,241 @@ nonisolated extension Rafiki_V1_GetChildResponse: SwiftProtobuf.Message, SwiftPr
 
   public static func ==(lhs: Rafiki_V1_GetChildResponse, rhs: Rafiki_V1_GetChildResponse) -> Bool {
     if lhs._child != rhs._child {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_GetContextBreakdownRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GetContextBreakdownRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.childID) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.childID.isEmpty {
+      try visitor.visitSingularStringField(value: self.childID, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_GetContextBreakdownRequest, rhs: Rafiki_V1_GetContextBreakdownRequest) -> Bool {
+    if lhs.childID != rhs.childID {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ContextItem: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ContextItem"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}count\0\u{1}bytes\0\u{1}tokens\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularInt32Field(value: &self.count) }()
+      case 3: try { try decoder.decodeSingularInt64Field(value: &self.bytes) }()
+      case 4: try { try decoder.decodeSingularInt64Field(value: &self.tokens) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if self.count != 0 {
+      try visitor.visitSingularInt32Field(value: self.count, fieldNumber: 2)
+    }
+    if self.bytes != 0 {
+      try visitor.visitSingularInt64Field(value: self.bytes, fieldNumber: 3)
+    }
+    if self.tokens != 0 {
+      try visitor.visitSingularInt64Field(value: self.tokens, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ContextItem, rhs: Rafiki_V1_ContextItem) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.count != rhs.count {return false}
+    if lhs.bytes != rhs.bytes {return false}
+    if lhs.tokens != rhs.tokens {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ContextGroup: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ContextGroup"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}section\0\u{1}kind\0\u{1}name\0\u{1}count\0\u{1}bytes\0\u{1}tokens\0\u{1}items\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.section) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.kind) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 4: try { try decoder.decodeSingularInt32Field(value: &self.count) }()
+      case 5: try { try decoder.decodeSingularInt64Field(value: &self.bytes) }()
+      case 6: try { try decoder.decodeSingularInt64Field(value: &self.tokens) }()
+      case 7: try { try decoder.decodeRepeatedMessageField(value: &self.items) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.section.isEmpty {
+      try visitor.visitSingularStringField(value: self.section, fieldNumber: 1)
+    }
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 2)
+    }
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 3)
+    }
+    if self.count != 0 {
+      try visitor.visitSingularInt32Field(value: self.count, fieldNumber: 4)
+    }
+    if self.bytes != 0 {
+      try visitor.visitSingularInt64Field(value: self.bytes, fieldNumber: 5)
+    }
+    if self.tokens != 0 {
+      try visitor.visitSingularInt64Field(value: self.tokens, fieldNumber: 6)
+    }
+    if !self.items.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.items, fieldNumber: 7)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ContextGroup, rhs: Rafiki_V1_ContextGroup) -> Bool {
+    if lhs.section != rhs.section {return false}
+    if lhs.kind != rhs.kind {return false}
+    if lhs.name != rhs.name {return false}
+    if lhs.count != rhs.count {return false}
+    if lhs.bytes != rhs.bytes {return false}
+    if lhs.tokens != rhs.tokens {return false}
+    if lhs.items != rhs.items {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ContextLargest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ContextLargest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}ordinal\0\u{1}label\0\u{1}bytes\0\u{1}tokens\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt32Field(value: &self.ordinal) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.label) }()
+      case 3: try { try decoder.decodeSingularInt64Field(value: &self.bytes) }()
+      case 4: try { try decoder.decodeSingularInt64Field(value: &self.tokens) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.ordinal != 0 {
+      try visitor.visitSingularInt32Field(value: self.ordinal, fieldNumber: 1)
+    }
+    if !self.label.isEmpty {
+      try visitor.visitSingularStringField(value: self.label, fieldNumber: 2)
+    }
+    if self.bytes != 0 {
+      try visitor.visitSingularInt64Field(value: self.bytes, fieldNumber: 3)
+    }
+    if self.tokens != 0 {
+      try visitor.visitSingularInt64Field(value: self.tokens, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ContextLargest, rhs: Rafiki_V1_ContextLargest) -> Bool {
+    if lhs.ordinal != rhs.ordinal {return false}
+    if lhs.label != rhs.label {return false}
+    if lhs.bytes != rhs.bytes {return false}
+    if lhs.tokens != rhs.tokens {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_GetContextBreakdownResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".GetContextBreakdownResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}prompt_tokens\0\u{3}overhead_tokens\0\u{3}context_window\0\u{1}groups\0\u{1}largest\0\u{1}warning\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularInt64Field(value: &self.promptTokens) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.overheadTokens) }()
+      case 3: try { try decoder.decodeSingularInt32Field(value: &self.contextWindow) }()
+      case 4: try { try decoder.decodeRepeatedMessageField(value: &self.groups) }()
+      case 5: try { try decoder.decodeRepeatedMessageField(value: &self.largest) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.warning) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if self.promptTokens != 0 {
+      try visitor.visitSingularInt64Field(value: self.promptTokens, fieldNumber: 1)
+    }
+    if self.overheadTokens != 0 {
+      try visitor.visitSingularInt64Field(value: self.overheadTokens, fieldNumber: 2)
+    }
+    if self.contextWindow != 0 {
+      try visitor.visitSingularInt32Field(value: self.contextWindow, fieldNumber: 3)
+    }
+    if !self.groups.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.groups, fieldNumber: 4)
+    }
+    if !self.largest.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.largest, fieldNumber: 5)
+    }
+    if !self.warning.isEmpty {
+      try visitor.visitSingularStringField(value: self.warning, fieldNumber: 6)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_GetContextBreakdownResponse, rhs: Rafiki_V1_GetContextBreakdownResponse) -> Bool {
+    if lhs.promptTokens != rhs.promptTokens {return false}
+    if lhs.overheadTokens != rhs.overheadTokens {return false}
+    if lhs.contextWindow != rhs.contextWindow {return false}
+    if lhs.groups != rhs.groups {return false}
+    if lhs.largest != rhs.largest {return false}
+    if lhs.warning != rhs.warning {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

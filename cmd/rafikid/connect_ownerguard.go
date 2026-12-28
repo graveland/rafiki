@@ -146,7 +146,8 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	// childConversationScope to insights.ScopeOwner for a non-admin user (the
 	// conversation verbs' boundary), with a scope miss reading exactly like an
 	// unknown id.
-	"GetHistory": ownerGuarded,
+	"GetHistory":          ownerGuarded,
+	"GetContextBreakdown": ownerGuarded,
 	// Spawn guards parent_child_id, carry_schedules_from, and adopt_children_from.
 	// fork_from.child_id may name a closed child, which the guard does not know:
 	// Controller.resolveFork checks its owner on the stored row (mayRead).

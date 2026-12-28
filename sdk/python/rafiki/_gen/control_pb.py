@@ -724,6 +724,8 @@ class ChildSummary:
     context_warning: str = ""
     provider_keys: Optional[ProviderKeys] = None
     closed_at: Optional[datetime.datetime] = None
+    context_overhead_tokens: Optional[int] = None
+    context_overhead_warning: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -797,6 +799,10 @@ class ChildSummary:
             out["providerKeys"] = self.provider_keys.to_dict()
         if self.closed_at is not None:
             out["closedAt"] = _ts_out(self.closed_at)
+        if self.context_overhead_tokens is not None:
+            out["contextOverheadTokens"] = str(self.context_overhead_tokens)
+        if self.context_overhead_warning != "":
+            out["contextOverheadWarning"] = self.context_overhead_warning
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -906,6 +912,12 @@ class ChildSummary:
         _v = _d.get("closedAt")
         if _v is not None:
             obj.closed_at = _ts_in(_v, "closedAt")
+        _v = _d.get("contextOverheadTokens")
+        if _v is not None:
+            obj.context_overhead_tokens = _int_in(_v)
+        _v = _d.get("contextOverheadWarning")
+        if _v is not None:
+            obj.context_overhead_warning = _v
         return obj
 
 @dataclasses.dataclass
@@ -1022,6 +1034,193 @@ class GetChildResponse:
         _v = _d.get("child")
         if _v is not None:
             obj.child = ChildSummary.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class GetContextBreakdownRequest:
+    child_id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.child_id != "":
+            out["childId"] = self.child_id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "GetContextBreakdownRequest":
+        obj = cls()
+        _v = _d.get("childId")
+        if _v is not None:
+            obj.child_id = _v
+        return obj
+
+@dataclasses.dataclass
+class ContextItem:
+    name: str = ""
+    count: int = 0
+    bytes: int = 0
+    tokens: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.count != 0:
+            out["count"] = self.count
+        if self.bytes != 0:
+            out["bytes"] = str(self.bytes)
+        if self.tokens != 0:
+            out["tokens"] = str(self.tokens)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ContextItem":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("count")
+        if _v is not None:
+            obj.count = _int_in(_v)
+        _v = _d.get("bytes")
+        if _v is not None:
+            obj.bytes = _int_in(_v)
+        _v = _d.get("tokens")
+        if _v is not None:
+            obj.tokens = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class ContextGroup:
+    section: str = ""
+    kind: str = ""
+    name: str = ""
+    count: int = 0
+    bytes: int = 0
+    tokens: int = 0
+    items: list[ContextItem] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.section != "":
+            out["section"] = self.section
+        if self.kind != "":
+            out["kind"] = self.kind
+        if self.name != "":
+            out["name"] = self.name
+        if self.count != 0:
+            out["count"] = self.count
+        if self.bytes != 0:
+            out["bytes"] = str(self.bytes)
+        if self.tokens != 0:
+            out["tokens"] = str(self.tokens)
+        if self.items:
+            out["items"] = [x.to_dict() for x in self.items]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ContextGroup":
+        obj = cls()
+        _v = _d.get("section")
+        if _v is not None:
+            obj.section = _v
+        _v = _d.get("kind")
+        if _v is not None:
+            obj.kind = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("count")
+        if _v is not None:
+            obj.count = _int_in(_v)
+        _v = _d.get("bytes")
+        if _v is not None:
+            obj.bytes = _int_in(_v)
+        _v = _d.get("tokens")
+        if _v is not None:
+            obj.tokens = _int_in(_v)
+        _v = _d.get("items")
+        if _v is not None:
+            obj.items = [ContextItem.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ContextLargest:
+    ordinal: int = 0
+    label: str = ""
+    bytes: int = 0
+    tokens: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.ordinal != 0:
+            out["ordinal"] = self.ordinal
+        if self.label != "":
+            out["label"] = self.label
+        if self.bytes != 0:
+            out["bytes"] = str(self.bytes)
+        if self.tokens != 0:
+            out["tokens"] = str(self.tokens)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ContextLargest":
+        obj = cls()
+        _v = _d.get("ordinal")
+        if _v is not None:
+            obj.ordinal = _int_in(_v)
+        _v = _d.get("label")
+        if _v is not None:
+            obj.label = _v
+        _v = _d.get("bytes")
+        if _v is not None:
+            obj.bytes = _int_in(_v)
+        _v = _d.get("tokens")
+        if _v is not None:
+            obj.tokens = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class GetContextBreakdownResponse:
+    prompt_tokens: int = 0
+    overhead_tokens: int = 0
+    context_window: int = 0
+    groups: list[ContextGroup] = dataclasses.field(default_factory=list)
+    largest: list[ContextLargest] = dataclasses.field(default_factory=list)
+    warning: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.prompt_tokens != 0:
+            out["promptTokens"] = str(self.prompt_tokens)
+        if self.overhead_tokens != 0:
+            out["overheadTokens"] = str(self.overhead_tokens)
+        if self.context_window != 0:
+            out["contextWindow"] = self.context_window
+        if self.groups:
+            out["groups"] = [x.to_dict() for x in self.groups]
+        if self.largest:
+            out["largest"] = [x.to_dict() for x in self.largest]
+        if self.warning != "":
+            out["warning"] = self.warning
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "GetContextBreakdownResponse":
+        obj = cls()
+        _v = _d.get("promptTokens")
+        if _v is not None:
+            obj.prompt_tokens = _int_in(_v)
+        _v = _d.get("overheadTokens")
+        if _v is not None:
+            obj.overhead_tokens = _int_in(_v)
+        _v = _d.get("contextWindow")
+        if _v is not None:
+            obj.context_window = _int_in(_v)
+        _v = _d.get("groups")
+        if _v is not None:
+            obj.groups = [ContextGroup.from_dict(x) for x in _v]
+        _v = _d.get("largest")
+        if _v is not None:
+            obj.largest = [ContextLargest.from_dict(x) for x in _v]
+        _v = _d.get("warning")
+        if _v is not None:
+            obj.warning = _v
         return obj
 
 @dataclasses.dataclass

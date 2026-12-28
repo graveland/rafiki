@@ -139,15 +139,16 @@ var controlPolicyTable = map[string]controlPolicy{
 	// childScoped: a per-child credential may call these on its own subtree;
 	// the per-verb subtree check lives in the handler behind
 	// connectapi.Server.SetChildScopeSource. See policyChildScoped.
-	"GetHistory":   policyChildScoped,
-	"StreamEvents": policyChildScoped,
-	"Send":         policyChildScoped,
-	"ListChildren": policyChildScoped,
-	"GetChild":     policyChildScoped,
-	"Spawn":        policyChildScoped,
-	"Kill":         policyChildScoped,
-	"Close":        policyChildScoped,
-	"ListTasks":    policyChildScoped,
+	"GetHistory":          policyChildScoped,
+	"StreamEvents":        policyChildScoped,
+	"Send":                policyChildScoped,
+	"ListChildren":        policyChildScoped,
+	"GetChild":            policyChildScoped,
+	"GetContextBreakdown": policyChildScoped,
+	"Spawn":               policyChildScoped,
+	"Kill":                policyChildScoped,
+	"Close":               policyChildScoped,
+	"ListTasks":           policyChildScoped,
 	// SetBudget from a child is NOT operator authority: connectLifecycle
 	// routes it to SetChildBudget (direct parentage, bounded by the caller's
 	// own remaining grant) — the agent_set_budget tool's rule.

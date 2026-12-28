@@ -768,6 +768,25 @@ class Client:
         req = _gen.control_pb.GetChildRequest(child_id=child_id, include_closed=include_closed)
         return self._call("GetChild", req, _gen.control_pb.GetChildResponse).child
 
+    def get_context_breakdown(
+        self, child_id: str
+    ) -> _gen.control_pb.GetContextBreakdownResponse:
+        """One agent's last completed request, broken down by section and kind.
+
+        ``prompt_tokens`` is what the provider reported (0 when it reported
+        nothing), ``overhead_tokens`` is what the request carried before any
+        conversation, and each group's ``tokens`` is an estimate sharing the
+        reported total out by size. ``warning`` is the current overhead
+        warning, empty when there is none.
+
+        An agent that has not completed a request yet raises ``ConnectError``
+        with code failed_precondition; an older daemon that does not serve the
+        verb raises unimplemented."""
+        req = _gen.control_pb.GetContextBreakdownRequest(child_id=child_id)
+        return self._call(
+            "GetContextBreakdown", req, _gen.control_pb.GetContextBreakdownResponse
+        )
+
     def list(
         self,
         *,

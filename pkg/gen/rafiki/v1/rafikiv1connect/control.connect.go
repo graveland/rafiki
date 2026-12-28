@@ -50,6 +50,9 @@ const (
 	ControlListChildrenProcedure = "/rafiki.v1.Control/ListChildren"
 	// ControlGetChildProcedure is the fully-qualified name of the Control's GetChild RPC.
 	ControlGetChildProcedure = "/rafiki.v1.Control/GetChild"
+	// ControlGetContextBreakdownProcedure is the fully-qualified name of the Control's
+	// GetContextBreakdown RPC.
+	ControlGetContextBreakdownProcedure = "/rafiki.v1.Control/GetContextBreakdown"
 	// ControlSpawnProcedure is the fully-qualified name of the Control's Spawn RPC.
 	ControlSpawnProcedure = "/rafiki.v1.Control/Spawn"
 	// ControlKillProcedure is the fully-qualified name of the Control's Kill RPC.
@@ -415,6 +418,7 @@ type ControlClient interface {
 	Send(context.Context, *connect.Request[v1.SendRequest]) (*connect.Response[v1.SendResponse], error)
 	ListChildren(context.Context, *connect.Request[v1.ListChildrenRequest]) (*connect.Response[v1.ListChildrenResponse], error)
 	GetChild(context.Context, *connect.Request[v1.GetChildRequest]) (*connect.Response[v1.GetChildResponse], error)
+	GetContextBreakdown(context.Context, *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error)
 	Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error)
 	Kill(context.Context, *connect.Request[v1.KillRequest]) (*connect.Response[v1.KillResponse], error)
 	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
@@ -660,16 +664,16 @@ type ControlClient interface {
 	// foreign id and a missing one get the same refusal, and each is classified
 	// in connectPolicyTable:
 	//
-	//	ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
-	//	WithdrawQuestion, ReplyQuestion
-	//	    a named user credential, or the per-child secret of an
-	//	    asking-capable child: registered, not native, kind fundi or claude,
-	//	    no parent, with an owner. CreateQuestion and UpdateQuestion are the
-	//	    asking child's own verbs, so a named user has no asker and is
-	//	    refused.
-	//	AnswerQuestion, AnswerGroup, WatchQuestions
-	//	    a named user credential ONLY. A child credential can never answer
-	//	    or watch.
+	//   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+	//   WithdrawQuestion, ReplyQuestion
+	//       a named user credential, or the per-child secret of an
+	//       asking-capable child: registered, not native, kind fundi or claude,
+	//       no parent, with an owner. CreateQuestion and UpdateQuestion are the
+	//       asking child's own verbs, so a named user has no asker and is
+	//       refused.
+	//   AnswerQuestion, AnswerGroup, WatchQuestions
+	//       a named user credential ONLY. A child credential can never answer
+	//       or watch.
 	//
 	// The anonymous local socket is refused on all nine: a question is addressed
 	// to a person, and the socket is nobody.
@@ -726,6 +730,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlGetChildProcedure,
 			connect.WithSchema(controlMethods.ByName("GetChild")),
+			connect.WithClientOptions(opts...),
+		),
+		getContextBreakdown: connect.NewClient[v1.GetContextBreakdownRequest, v1.GetContextBreakdownResponse](
+			httpClient,
+			baseURL+ControlGetContextBreakdownProcedure,
+			connect.WithSchema(controlMethods.ByName("GetContextBreakdown")),
 			connect.WithClientOptions(opts...),
 		),
 		spawn: connect.NewClient[v1.SpawnRequest, v1.SpawnResponse](
@@ -1686,6 +1696,7 @@ type controlClient struct {
 	send                     *connect.Client[v1.SendRequest, v1.SendResponse]
 	listChildren             *connect.Client[v1.ListChildrenRequest, v1.ListChildrenResponse]
 	getChild                 *connect.Client[v1.GetChildRequest, v1.GetChildResponse]
+	getContextBreakdown      *connect.Client[v1.GetContextBreakdownRequest, v1.GetContextBreakdownResponse]
 	spawn                    *connect.Client[v1.SpawnRequest, v1.SpawnResponse]
 	kill                     *connect.Client[v1.KillRequest, v1.KillResponse]
 	close                    *connect.Client[v1.CloseRequest, v1.CloseResponse]
@@ -1869,6 +1880,11 @@ func (c *controlClient) ListChildren(ctx context.Context, req *connect.Request[v
 // GetChild calls rafiki.v1.Control.GetChild.
 func (c *controlClient) GetChild(ctx context.Context, req *connect.Request[v1.GetChildRequest]) (*connect.Response[v1.GetChildResponse], error) {
 	return c.getChild.CallUnary(ctx, req)
+}
+
+// GetContextBreakdown calls rafiki.v1.Control.GetContextBreakdown.
+func (c *controlClient) GetContextBreakdown(ctx context.Context, req *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error) {
+	return c.getContextBreakdown.CallUnary(ctx, req)
 }
 
 // Spawn calls rafiki.v1.Control.Spawn.
@@ -2668,6 +2684,7 @@ type ControlHandler interface {
 	Send(context.Context, *connect.Request[v1.SendRequest]) (*connect.Response[v1.SendResponse], error)
 	ListChildren(context.Context, *connect.Request[v1.ListChildrenRequest]) (*connect.Response[v1.ListChildrenResponse], error)
 	GetChild(context.Context, *connect.Request[v1.GetChildRequest]) (*connect.Response[v1.GetChildResponse], error)
+	GetContextBreakdown(context.Context, *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error)
 	Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error)
 	Kill(context.Context, *connect.Request[v1.KillRequest]) (*connect.Response[v1.KillResponse], error)
 	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
@@ -2913,16 +2930,16 @@ type ControlHandler interface {
 	// foreign id and a missing one get the same refusal, and each is classified
 	// in connectPolicyTable:
 	//
-	//	ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
-	//	WithdrawQuestion, ReplyQuestion
-	//	    a named user credential, or the per-child secret of an
-	//	    asking-capable child: registered, not native, kind fundi or claude,
-	//	    no parent, with an owner. CreateQuestion and UpdateQuestion are the
-	//	    asking child's own verbs, so a named user has no asker and is
-	//	    refused.
-	//	AnswerQuestion, AnswerGroup, WatchQuestions
-	//	    a named user credential ONLY. A child credential can never answer
-	//	    or watch.
+	//   ListQuestions, GetQuestion, CreateQuestion, UpdateQuestion,
+	//   WithdrawQuestion, ReplyQuestion
+	//       a named user credential, or the per-child secret of an
+	//       asking-capable child: registered, not native, kind fundi or claude,
+	//       no parent, with an owner. CreateQuestion and UpdateQuestion are the
+	//       asking child's own verbs, so a named user has no asker and is
+	//       refused.
+	//   AnswerQuestion, AnswerGroup, WatchQuestions
+	//       a named user credential ONLY. A child credential can never answer
+	//       or watch.
 	//
 	// The anonymous local socket is refused on all nine: a question is addressed
 	// to a person, and the socket is nobody.
@@ -2975,6 +2992,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlGetChildProcedure,
 		svc.GetChild,
 		connect.WithSchema(controlMethods.ByName("GetChild")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlGetContextBreakdownHandler := connect.NewUnaryHandler(
+		ControlGetContextBreakdownProcedure,
+		svc.GetContextBreakdown,
+		connect.WithSchema(controlMethods.ByName("GetContextBreakdown")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlSpawnHandler := connect.NewUnaryHandler(
@@ -3937,6 +3960,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlListChildrenHandler.ServeHTTP(w, r)
 		case ControlGetChildProcedure:
 			controlGetChildHandler.ServeHTTP(w, r)
+		case ControlGetContextBreakdownProcedure:
+			controlGetContextBreakdownHandler.ServeHTTP(w, r)
 		case ControlSpawnProcedure:
 			controlSpawnHandler.ServeHTTP(w, r)
 		case ControlKillProcedure:
@@ -4280,6 +4305,10 @@ func (UnimplementedControlHandler) ListChildren(context.Context, *connect.Reques
 
 func (UnimplementedControlHandler) GetChild(context.Context, *connect.Request[v1.GetChildRequest]) (*connect.Response[v1.GetChildResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.GetChild is not implemented"))
+}
+
+func (UnimplementedControlHandler) GetContextBreakdown(context.Context, *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.GetContextBreakdown is not implemented"))
 }
 
 func (UnimplementedControlHandler) Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error) {

@@ -397,6 +397,12 @@ message ChildSummary {
   // closed_at is when the child was closed. Set only on a closed child, which
   // only GetChild with include_closed returns.
   google.protobuf.Timestamp closed_at = 37;
+  // context_overhead_tokens estimates what the agent's requests carry before
+  // any conversation. Absent until it has been measured.
+  optional int64 context_overhead_tokens = 38;
+  // context_overhead_warning says why the overhead needs attention, empty when
+  // it does not.
+  string context_overhead_warning = 39;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -447,6 +453,55 @@ message GetChildRequest {
 
 message GetChildResponse {
   ChildSummary child = 1;
+}
+
+message GetContextBreakdownRequest { string child_id = 1; }
+
+// ContextItem is one named part of a group: a tool, a skill or a file.
+message ContextItem {
+  string name = 1;
+  int32 count = 2;
+  int64 bytes = 3;
+  // tokens is an estimate, as on ContextGroup.
+  int64 tokens = 4;
+}
+
+// ContextGroup is one kind of content in the last request.
+message ContextGroup {
+  // section is "overhead" (sent before any conversation) or "conversation".
+  string section = 1;
+  // kind is what the group holds: tools, system, skills, instructions, user,
+  // agent, thinking, tool-results and so on. The set may grow.
+  string kind = 2;
+  // name is the MCP server of a tools group, or "built-in". Empty otherwise.
+  string name = 3;
+  int32 count = 4;
+  int64 bytes = 5;
+  // tokens is an estimate: the request's reported total shared out by size.
+  int64 tokens = 6;
+  repeated ContextItem items = 7;
+}
+
+// ContextLargest is one of the largest single blocks of the conversation.
+message ContextLargest {
+  // ordinal is the message's ordinal as GetHistory numbers it.
+  int32 ordinal = 1;
+  string label = 2;
+  int64 bytes = 3;
+  int64 tokens = 4;
+}
+
+// GetContextBreakdownResponse describes the agent's last completed request.
+message GetContextBreakdownResponse {
+  // prompt_tokens is what the provider reported; 0 means it reported nothing.
+  int64 prompt_tokens = 1;
+  int64 overhead_tokens = 2;
+  // context_window is 0 when the model's window is not known.
+  int32 context_window = 3;
+  repeated ContextGroup groups = 4;
+  repeated ContextLargest largest = 5;
+  // warning is the current overhead warning, empty when there is none.
+  string warning = 6;
 }
 
 // PrefillRead is one pre-fill entry; start/end are 1-based inclusive
@@ -1776,6 +1831,7 @@ service Control {
   rpc Send(SendRequest) returns (SendResponse);
   rpc ListChildren(ListChildrenRequest) returns (ListChildrenResponse);
   rpc GetChild(GetChildRequest) returns (GetChildResponse);
+  rpc GetContextBreakdown(GetContextBreakdownRequest) returns (GetContextBreakdownResponse);
   rpc Spawn(SpawnRequest) returns (SpawnResponse);
   rpc Kill(KillRequest) returns (KillResponse);
   rpc Close(CloseRequest) returns (CloseResponse);

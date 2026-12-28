@@ -91,7 +91,7 @@ child started without one.
 
 Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
-idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `get_child`, `list_children`, `kill`, `close`,
+idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `get_child`, `get_context_breakdown`, `list_children`, `kill`, `close`,
 `resume`, `rename`, `set_budget`, `set_settings`, `list_presets`, `list_models`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,

@@ -69,6 +69,16 @@ with `context_warning` echoed as `"default"` or the stored fraction.
 Every method maps to one Connect RPC of `rafiki.v1.Control` — see
 `docs/reference/control-protocol.md` for the wire contract each one rides.
 
+`client.get_context_breakdown(child_id)` describes an agent's last completed
+request: `prompt_tokens` (what the provider reported; 0 means it reported
+nothing), `overhead_tokens` (what the request carried before any
+conversation), `context_window`, the `groups` it splits into, the `largest`
+single blocks of the conversation, and the current overhead `warning`. An
+agent that has not completed a request yet raises `ConnectError` with code
+`failed_precondition`, and an older daemon that does not serve the verb raises
+`unimplemented`. A child credential reads what `AuthorizeRead` admits and a
+non-admin user reads only its own agents, exactly as `get` does.
+
 ```python
 child = c.spawn("one turn, please", kind="fundi", labels={"team": "infra"})
 #                 └ prompt: spawn alone starts no work; this is sent

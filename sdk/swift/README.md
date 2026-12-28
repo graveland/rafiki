@@ -75,6 +75,19 @@ let response = try await client.call {
 let child = response.child
 ```
 
+`getContextBreakdown` describes an agent's last completed request: what its
+prompt carried before any conversation (`overheadTokens`), how the provider's
+reported total splits into groups, and the largest single blocks of the
+conversation. An agent that has not completed a request yet fails
+`failed_precondition`; an older daemon that does not serve the verb fails
+`unimplemented`.
+
+```swift
+let breakdown = try await client.call {
+    await $0.getContextBreakdown(request: .with { $0.childID = childID })
+}
+```
+
 `stream` opens one server stream and yields `StreamItem`: `.opened` with the
 `Date` header parsed when there is one, then `.message` for each message.
 URLSession delivers response headers only with the first body byte, so

@@ -763,6 +763,13 @@ type ChildSummary struct {
 	// ContextWarning is the child's stored warning level: "" for the adaptive
 	// default, or a fraction of the window such as "0.6".
 	ContextWarning string `json:"contextWarning,omitempty"`
+	// ContextOverheadTokens estimates what the child's requests carry before
+	// any conversation. Nil until it has been measured, so an absent value
+	// stays distinguishable from a measured zero.
+	ContextOverheadTokens *int64 `json:"contextOverheadTokens,omitempty"`
+	// ContextOverheadWarning says why the overhead needs attention, empty when
+	// it does not.
+	ContextOverheadWarning string `json:"contextOverheadWarning,omitempty"`
 	// ProviderKeys is the child's provider key selection: provider name to
 	// key name. nil (a row from before user keys) is absent from JSON; a
 	// non-nil empty map stays present as {}, distinct from nil.

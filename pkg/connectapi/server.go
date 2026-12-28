@@ -66,6 +66,7 @@ type Server struct {
 	notifier        atomic.Pointer[Notifier]
 	sendSteps       atomic.Pointer[SendStepRunner]
 	pymodules       atomic.Pointer[PymoduleManager]
+	breakdown       atomic.Pointer[ContextBreakdowner]
 	presets         atomic.Pointer[PresetManager]
 	modelAliases    atomic.Pointer[ModelAliasManager]
 	recall          atomic.Pointer[RecallManager]

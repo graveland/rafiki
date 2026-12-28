@@ -103,6 +103,11 @@ func toProtoChild(c protocol.ChildSummary, elog eventlog.Store, ctx context.Cont
 	out.SecretSet = c.SecretSet
 	out.Notify = c.Notify
 	out.ContextWarning = c.ContextWarning
+	out.ContextOverheadWarning = c.ContextOverheadWarning
+	if c.ContextOverheadTokens != nil {
+		tokens := *c.ContextOverheadTokens
+		out.ContextOverheadTokens = &tokens
+	}
 	// A child credential never sees its owner's provider key names. The
 	// child's own selection still governs its requests; only the wire field is
 	// withheld.
