@@ -717,6 +717,9 @@ released workspace kills **its own** background jobs — a job in a released
 workspace is not a job, and reporting it as running is worse than reporting it
 gone. It must not touch any other workspace's jobs.
 
+A daemon that is stopping does not release a workspace in which a job runs. The
+job goes on, and the next daemon learns of its exit from the `WatchJobs` replay.
+
 ### ProjectContext
 
 ```

@@ -6986,7 +6986,8 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 		wID = snap.Labels["rafiki/workspace"]
 		eID = snap.Labels["rafiki/executor"]
 	}
-	if wID != "" || be != nil {
+	leftover := c.jobWorkspacesOf(childID)
+	if wID != "" || be != nil || len(leftover) > 0 {
 		go func() {
 			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer rcancel()
@@ -6995,6 +6996,13 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 			}
 			if be != nil {
 				be.ReleaseOthers(rctx, eID, wID)
+			}
+			// What the two above did not end: jobs from before a daemon
+			// restart, in workspaces that no binding names any more.
+			for _, ws := range leftover {
+				if c.workspaceHasJob(ws.executorID, ws.workspaceID) {
+					c.releaseWorkspace(rctx, ws.executorID, ws.workspaceID)
+				}
 			}
 		}()
 	}

@@ -227,6 +227,15 @@ func (c *Controller) releaseWorkspace(ctx context.Context, executorID, workspace
 	if c.execPool == nil || workspaceID == "" {
 		return
 	}
+	// Releasing kills the workspace's jobs. A daemon that is stopping leaves
+	// its children to be resumed by the next one, and what they were waiting
+	// for has to survive that: the executor keeps the jobs and replays their
+	// exits to the next daemon.
+	if c.stopping.Load() && c.workspaceHasJob(executorID, workspaceID) {
+		slog.Info("workspace kept across the daemon restart; a background job runs in it",
+			"workspaceId", workspaceID, "executorId", shortID(executorID))
+		return
+	}
 	if err := c.execPool.Release(ctx, executorID, workspaceID); err != nil {
 		// shortID, never executorID[:12]: an executor id shorter than twelve
 		// characters is legal (a test id, a hand-registered row), and slicing it

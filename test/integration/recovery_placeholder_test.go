@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -51,7 +52,7 @@ func TestRecoveryPlaceholderRetainsJobExit(t *testing.T) {
 	es := openChildEventsAll(t, g.grantDaemon, child)
 	promptAutoBgChild(t, g.grantDaemon, child)
 	es.waitEvent(t, userTextContains(child, "moved to the background as job"), 20*time.Second)
-	g.kill(t)
+	g.stop(t, syscall.SIGKILL)
 	var state, owner string
 	must(db.QueryRow(ctx, `SELECT status, daemon_id FROM conversations.child WHERE child_id=$1 AND closed_at IS NULL`, child).Scan(&state, &owner))
 	if state == "exited" || owner != g.daemonID {

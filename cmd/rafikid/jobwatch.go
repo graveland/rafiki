@@ -554,6 +554,41 @@ func (c *Controller) forgetWorkspaceJobs(executorID, workspaceID string) {
 	}
 }
 
+// workspaceHasJob reports whether a job is believed to run in a workspace.
+func (c *Controller) workspaceHasJob(executorID, workspaceID string) bool {
+	c.jobRunningMu.Lock()
+	defer c.jobRunningMu.Unlock()
+	for _, ref := range c.jobRunning[executorID] {
+		if ref.workspaceID == workspaceID {
+			return true
+		}
+	}
+	return false
+}
+
+type jobWorkspace struct{ executorID, workspaceID string }
+
+// jobWorkspacesOf lists the workspaces in which jobs of owner run. After a
+// daemon restart they are not all among the child's bindings: a job keeps the
+// workspace it was started in, and the resumed child gets a new one.
+func (c *Controller) jobWorkspacesOf(owner string) []jobWorkspace {
+	c.jobRunningMu.Lock()
+	defer c.jobRunningMu.Unlock()
+	seen := map[jobWorkspace]bool{}
+	var out []jobWorkspace
+	for executorID, jobs := range c.jobRunning {
+		for _, ref := range jobs {
+			ws := jobWorkspace{executorID, ref.workspaceID}
+			if ref.owner != owner || ref.workspaceID == "" || seen[ws] {
+				continue
+			}
+			seen[ws] = true
+			out = append(out, ws)
+		}
+	}
+	return out
+}
+
 // jobDeliverable reports whether owner can still receive an injected frame:
 // the same rule the settle path uses. A child that exited (its workspace — and
 // its jobs — were released with it) or was closed ends its watches silently:

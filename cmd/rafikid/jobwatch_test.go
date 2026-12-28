@@ -627,6 +627,32 @@ func TestJobEventReleasedWorkspaceIsNotReportedGone(t *testing.T) {
 	assert.NewAborting(t).Empty(cap.batches(), "a job the daemon released must never be reported gone")
 }
 
+// A stopping daemon leaves its children to the next one, so it must not kill
+// what they wait for. A workspace without a job is released as ever, and once
+// the child really ends the workspace of its job can be found and released.
+func TestStoppingDaemonKeepsAWorkspaceWithARunningJob(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, _, _ := jobEventFixture(t)
+	pool := &fakePool{}
+	c.execPool = pool
+	running := jobRunningEvent("exec-1", "h1", "c_coord", "make check")
+	running.WorkspaceID = "ws-1"
+	c.handleJobEvent(running)
+
+	c.stopping.Store(true)
+	c.releaseWorkspace(t.Context(), "exec-1", "ws-1")
+	ck.Empty(pool.released, "the job's workspace must survive the daemon")
+	ck.Eq(1, c.runningJobsFor("c_coord"))
+	c.releaseWorkspace(t.Context(), "exec-1", "ws-2")
+	ck.EqDeep([]wsRelease{{"exec-1", "ws-2"}}, pool.released, "nothing runs in it")
+
+	c.stopping.Store(false)
+	ck.EqDeep([]jobWorkspace{{"exec-1", "ws-1"}}, c.jobWorkspacesOf("c_coord"))
+	ck.Empty(c.jobWorkspacesOf("c_other"))
+	c.releaseWorkspace(t.Context(), "exec-1", "ws-1")
+	ck.Eq(0, c.runningJobsFor("c_coord"))
+}
+
 // A job started LIVE (after a subscription's ReplayComplete) that is missing
 // from the NEXT replay is gone. This is F2's scenario: without an explicit
 // replay phase the live Running leaks into the seen-set, so the next replay

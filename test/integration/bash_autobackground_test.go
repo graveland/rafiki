@@ -18,15 +18,10 @@ package integration_test
 //     child's inbox (durable user-message event) within the run.
 //
 //   - TestAutoBackgroundExitDuringDaemonRestartIsDelivered: the daemon is
-//     SIGKILLed before the job exits, so nothing tears the job down and nothing
-//     acks its exit; the job finishes against a dead daemon, and the successor
-//     daemon delivers the replayed (unacked) exit after restart.
-//
-// SIGKILL, not SIGTERM, is load-bearing for the restart test: a graceful stop
-// runs handleChildExit, which releases the child's workspace, and the executor
-// kills and ACKS that workspace's jobs on release (pkg/executor's
-// jobRegistry.releaseWorkspace) — so a graceful stop would destroy the very
-// unacked exit this test needs.
+//     stopped before the job exits, by SIGTERM and by SIGKILL; the job finishes
+//     without a daemon, and the successor delivers the replayed (unacked) exit
+//     after restart. SIGTERM is the harder half: it runs handleChildExit, whose
+//     workspace release would kill the job and ack its exit.
 
 import (
 	"context"
@@ -174,11 +169,10 @@ func startAutoBgDaemon(t *testing.T, p autoBgParams) *daemon {
 	return d
 }
 
-// kill SIGKILLs the running daemon: no handleChildExit, so no workspace
-// release and no job teardown, and no ack of the job's exit.
-func (h *autoBgDaemon) kill(t *testing.T) {
+// stop ends the running daemon with sig and waits for it.
+func (h *autoBgDaemon) stop(t *testing.T, sig syscall.Signal) {
 	t.Helper()
-	_ = h.proc.Process.Signal(syscall.SIGKILL)
+	_ = h.proc.Process.Signal(sig)
 	_ = h.proc.Wait()
 }
 
@@ -428,11 +422,20 @@ func TestAutoBackgroundLongBashBecomesAJobAndNotifies(t *testing.T) {
 }
 
 // TestAutoBackgroundExitDuringDaemonRestartIsDelivered pins the no-loss half of
-// the push contract across a daemon restart: the job outlives the SIGKILLed
+// the push contract across a daemon restart: the job outlives the stopped
 // daemon, its exit is never acked (the daemon was gone when it happened), and
 // the successor delivers the replayed exit after recovery.
 func TestAutoBackgroundExitDuringDaemonRestartIsDelivered(t *testing.T) {
 	t.Parallel()
+	for name, sig := range map[string]syscall.Signal{"crash": syscall.SIGKILL, "clean stop": syscall.SIGTERM} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			testAutoBackgroundExitAcrossRestart(t, sig)
+		})
+	}
+}
+
+func testAutoBackgroundExitAcrossRestart(t *testing.T, sig syscall.Signal) {
 	dsn := requireExecutorDB(t)
 	g := bootAutoBgDaemon(t, dsn)
 	g.enrollExecutorExtra(t, map[string]string{"env": "home"}, "--bash-promote-after", "1s")
@@ -440,7 +443,7 @@ func TestAutoBackgroundExitDuringDaemonRestartIsDelivered(t *testing.T) {
 
 	marker := "autobg-" + uniqueSuffix()
 	// The job runs comfortably longer than the ~1s handoff below, so the exit
-	// cannot happen before the SIGKILL even on a stalled host: the delivery
+	// cannot happen before the stop even on a stalled host: the delivery
 	// after restart is a genuine REPLAY, never a live push the old daemon made
 	// and the first stream happened to miss.
 	done := filepath.Join(t.TempDir(), "job-done")
@@ -464,10 +467,9 @@ func TestAutoBackgroundExitDuringDaemonRestartIsDelivered(t *testing.T) {
 	// the test would pass without exercising the no-loss property at all.
 	es.noEventWithin(t, userTextContainsAll(childID, "finished with exit code 0", marker), time.Second)
 
-	// SIGKILL the daemon before the job (sleep 4, promoted at ~1s) can exit:
-	// no handleChildExit, no workspace release, no job teardown, and no ack,
-	// so the executor keeps the exit unacked.
-	g.kill(t)
+	// Stop the daemon before the job (sleep 4, promoted at ~1s) can exit, so
+	// the executor keeps the exit unacked.
+	g.stop(t, sig)
 
 	// Let the job finish while the daemon is down: this is what makes the
 	// delivery below a REPLAY of an unacked exit rather than a live push. The
@@ -580,7 +582,7 @@ func TestAutoBackgroundExitDuringDaemonRestartOverUnixSocketIsDelivered(t *testi
 	// TLS variant's comment for why this guards the no-loss claim.
 	es.noEventWithin(t, userTextContainsAll(childID, "finished with exit code 0", marker), time.Second)
 
-	g.kill(t)
+	g.stop(t, syscall.SIGKILL)
 	// The job (sleep 4, promoted at ~1s) finishes while the daemon is down.
 	waitForMarker(t, done, 30*time.Second)
 
