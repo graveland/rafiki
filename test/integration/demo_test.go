@@ -72,6 +72,9 @@ context_window = 100000
 		t.Fatalf("%v\nstderr:\n%s", err, d.stderr.tail(4000))
 	}
 	c.EqDeep([]string(nil), openResults(ctx, t, d, token), "results after the check")
+	left, err := os.ReadDir(dir)
+	c.NoError(err)
+	c.Eq(3, len(left), "files in the project; the executor adds none")
 	for range 2 {
 		c.NoError(s.Reset(ctx))
 		c.NoError(s.Seed(ctx))

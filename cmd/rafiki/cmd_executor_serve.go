@@ -1075,10 +1075,13 @@ every existing install already has; any other name lives under profiles/<name>.`
 			// must not sit in the world-readable temp dir: on a multi-user
 			// executor host any local user could connect and read the
 			// conversation's stdout or write its stdin. 0700 under the
-			// executor's root keeps it to this process's owner.
+			// executor's root keeps it to this process's owner. An executor that
+			// launches nothing leaves its root alone, which can be read-only.
 			darajaSockets := filepath.Join(wd, "daraja-sockets")
-			if err := os.MkdirAll(darajaSockets, 0o700); err != nil {
-				return fmt.Errorf("create daraja socket dir: %w", err)
+			if len(launchKinds) > 0 {
+				if err := os.MkdirAll(darajaSockets, 0o700); err != nil {
+					return fmt.Errorf("create daraja socket dir: %w", err)
+				}
 			}
 			admin := executor.NewAdminServer(executor.AdminOptions{
 				SelfBinary:    self,
