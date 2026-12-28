@@ -283,6 +283,17 @@ five-minute estimate.
 | --- | --- | --- | --- |
 | `providers.chatgpt_client_version` | `RAFIKI_CHATGPT_CLIENT_VERSION` | 0.165.0 | Client version sent when fetching ChatGPT model entitlements. |
 
+## `[push]`
+
+A phone brings its own relay, and the daemon posts to it only when it is in this
+list. An address is `https://` without a path; plain `http://` is accepted for a
+loopback address only, for testing a relay. Push also needs `RAFIKI_SECRETS_KEY`.
+See [Push notifications](../guide/push.md).
+
+| Key | Environment | Default | Description |
+| --- | --- | --- | --- |
+| `push.relays` | `RAFIKI_PUSH_RELAYS` | https://rafiki-relay.graveland.dev | Relays that phones may use for push notifications; an empty list turns push off. |
+
 ## `[vault]`
 
 Unset `addr` disables the Vault secret source: a `vault` definition is then

@@ -771,6 +771,62 @@ impl Client {
         self.unary("SetBackgroundSpend", req).await
     }
 
+    // ── push notifications ───────────────────────────────────────────────────
+    //
+    // The caller's own phones. All six need a user credential.
+
+    /// Whether the daemon pushes (`off` says why not), its key, and the relays
+    /// and kinds a phone can use.
+    pub async fn get_push_setup(
+        &self,
+        req: &pb::GetPushSetupRequest,
+    ) -> Result<pb::GetPushSetupResponse, Error> {
+        self.unary("GetPushSetup", req).await
+    }
+
+    /// Add a phone, or replace the one with the same `install_id`. It belongs to
+    /// the login of this call and gets nothing more when that ends.
+    pub async fn put_push_device(
+        &self,
+        req: &pb::PutPushDeviceRequest,
+    ) -> Result<pb::PutPushDeviceResponse, Error> {
+        self.unary("PutPushDevice", req).await
+    }
+
+    /// The caller's phones, with whether they still get notifications.
+    pub async fn list_push_devices(
+        &self,
+        req: &pb::ListPushDevicesRequest,
+    ) -> Result<pb::ListPushDevicesResponse, Error> {
+        self.unary("ListPushDevices", req).await
+    }
+
+    /// Remove one phone. An unknown one is `not_found`.
+    pub async fn delete_push_device(
+        &self,
+        req: &pb::DeletePushDeviceRequest,
+    ) -> Result<pb::DeletePushDeviceResponse, Error> {
+        self.unary("DeletePushDevice", req).await
+    }
+
+    /// Send a test notification and wait until Apple took it. A phone that gets
+    /// none is `failed_precondition`, a relay that is down is `unavailable`.
+    pub async fn test_push(
+        &self,
+        req: &pb::TestPushRequest,
+    ) -> Result<pb::TestPushResponse, Error> {
+        self.unary("TestPush", req).await
+    }
+
+    /// Say that the caller is at a computer with the app open, once a minute, so
+    /// that notifications wait 45 seconds for an answer there.
+    pub async fn report_activity(
+        &self,
+        req: &pb::ReportActivityRequest,
+    ) -> Result<pb::ReportActivityResponse, Error> {
+        self.unary("ReportActivity", req).await
+    }
+
     // ── operator questions ───────────────────────────────────────────────────
     //
     // A question is a record the operator opens, never a retelling: every

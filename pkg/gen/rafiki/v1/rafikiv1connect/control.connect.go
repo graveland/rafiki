@@ -366,6 +366,19 @@ const (
 	// ControlSetBackgroundSpendProcedure is the fully-qualified name of the Control's
 	// SetBackgroundSpend RPC.
 	ControlSetBackgroundSpendProcedure = "/rafiki.v1.Control/SetBackgroundSpend"
+	// ControlGetPushSetupProcedure is the fully-qualified name of the Control's GetPushSetup RPC.
+	ControlGetPushSetupProcedure = "/rafiki.v1.Control/GetPushSetup"
+	// ControlPutPushDeviceProcedure is the fully-qualified name of the Control's PutPushDevice RPC.
+	ControlPutPushDeviceProcedure = "/rafiki.v1.Control/PutPushDevice"
+	// ControlListPushDevicesProcedure is the fully-qualified name of the Control's ListPushDevices RPC.
+	ControlListPushDevicesProcedure = "/rafiki.v1.Control/ListPushDevices"
+	// ControlDeletePushDeviceProcedure is the fully-qualified name of the Control's DeletePushDevice
+	// RPC.
+	ControlDeletePushDeviceProcedure = "/rafiki.v1.Control/DeletePushDevice"
+	// ControlTestPushProcedure is the fully-qualified name of the Control's TestPush RPC.
+	ControlTestPushProcedure = "/rafiki.v1.Control/TestPush"
+	// ControlReportActivityProcedure is the fully-qualified name of the Control's ReportActivity RPC.
+	ControlReportActivityProcedure = "/rafiki.v1.Control/ReportActivity"
 	// ControlListQuestionsProcedure is the fully-qualified name of the Control's ListQuestions RPC.
 	ControlListQuestionsProcedure = "/rafiki.v1.Control/ListQuestions"
 	// ControlGetQuestionProcedure is the fully-qualified name of the Control's GetQuestion RPC.
@@ -608,6 +621,28 @@ type ControlClient interface {
 	SetDefaultProviderKey(context.Context, *connect.Request[v1.SetDefaultProviderKeyRequest]) (*connect.Response[v1.SetDefaultProviderKeyResponse], error)
 	DeleteProviderKey(context.Context, *connect.Request[v1.DeleteProviderKeyRequest]) (*connect.Response[v1.DeleteProviderKeyResponse], error)
 	SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error)
+	// Push notifications to the caller's phones, through a relay that holds
+	// Apple's push key and cannot read the text. The owner is never a request
+	// field: it is the caller's own durable user id. All six are namedUser in the
+	// policy table, so the unix socket's local trust and every child credential
+	// are refused. docs/guide/push.md describes the whole.
+	//
+	// GetPushSetup says whether this daemon pushes, and what an app needs to ask
+	// the relay for a permit.
+	GetPushSetup(context.Context, *connect.Request[v1.GetPushSetupRequest]) (*connect.Response[v1.GetPushSetupResponse], error)
+	// PutPushDevice adds the caller's phone or replaces what is known of it. It
+	// belongs to the login token of the call: when that is revoked or expires, the
+	// phone gets nothing more.
+	PutPushDevice(context.Context, *connect.Request[v1.PutPushDeviceRequest]) (*connect.Response[v1.PutPushDeviceResponse], error)
+	ListPushDevices(context.Context, *connect.Request[v1.ListPushDevicesRequest]) (*connect.Response[v1.ListPushDevicesResponse], error)
+	DeletePushDevice(context.Context, *connect.Request[v1.DeletePushDeviceRequest]) (*connect.Response[v1.DeletePushDeviceResponse], error)
+	// TestPush sends a test notification to one phone and answers when Apple took
+	// it, or with the reason why not.
+	TestPush(context.Context, *connect.Request[v1.TestPushRequest]) (*connect.Response[v1.TestPushResponse], error)
+	// ReportActivity says that the caller is at a computer with the app open. An
+	// app repeats it every minute; notifications then wait 45 seconds, and a
+	// question answered in that time never reaches the phone.
+	ReportActivity(context.Context, *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error)
 	// ─── Operator questions ─────────────────────────────────────────────────
 	// A question is a record the operator opens, never a retelling: every client
 	// shows the record as it now stands, and an answer binds to the revision the
@@ -1529,6 +1564,42 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("SetBackgroundSpend")),
 			connect.WithClientOptions(opts...),
 		),
+		getPushSetup: connect.NewClient[v1.GetPushSetupRequest, v1.GetPushSetupResponse](
+			httpClient,
+			baseURL+ControlGetPushSetupProcedure,
+			connect.WithSchema(controlMethods.ByName("GetPushSetup")),
+			connect.WithClientOptions(opts...),
+		),
+		putPushDevice: connect.NewClient[v1.PutPushDeviceRequest, v1.PutPushDeviceResponse](
+			httpClient,
+			baseURL+ControlPutPushDeviceProcedure,
+			connect.WithSchema(controlMethods.ByName("PutPushDevice")),
+			connect.WithClientOptions(opts...),
+		),
+		listPushDevices: connect.NewClient[v1.ListPushDevicesRequest, v1.ListPushDevicesResponse](
+			httpClient,
+			baseURL+ControlListPushDevicesProcedure,
+			connect.WithSchema(controlMethods.ByName("ListPushDevices")),
+			connect.WithClientOptions(opts...),
+		),
+		deletePushDevice: connect.NewClient[v1.DeletePushDeviceRequest, v1.DeletePushDeviceResponse](
+			httpClient,
+			baseURL+ControlDeletePushDeviceProcedure,
+			connect.WithSchema(controlMethods.ByName("DeletePushDevice")),
+			connect.WithClientOptions(opts...),
+		),
+		testPush: connect.NewClient[v1.TestPushRequest, v1.TestPushResponse](
+			httpClient,
+			baseURL+ControlTestPushProcedure,
+			connect.WithSchema(controlMethods.ByName("TestPush")),
+			connect.WithClientOptions(opts...),
+		),
+		reportActivity: connect.NewClient[v1.ReportActivityRequest, v1.ReportActivityResponse](
+			httpClient,
+			baseURL+ControlReportActivityProcedure,
+			connect.WithSchema(controlMethods.ByName("ReportActivity")),
+			connect.WithClientOptions(opts...),
+		),
 		listQuestions: connect.NewClient[v1.ListQuestionsRequest, v1.ListQuestionsResponse](
 			httpClient,
 			baseURL+ControlListQuestionsProcedure,
@@ -1734,6 +1805,12 @@ type controlClient struct {
 	setDefaultProviderKey    *connect.Client[v1.SetDefaultProviderKeyRequest, v1.SetDefaultProviderKeyResponse]
 	deleteProviderKey        *connect.Client[v1.DeleteProviderKeyRequest, v1.DeleteProviderKeyResponse]
 	setBackgroundSpend       *connect.Client[v1.SetBackgroundSpendRequest, v1.SetBackgroundSpendResponse]
+	getPushSetup             *connect.Client[v1.GetPushSetupRequest, v1.GetPushSetupResponse]
+	putPushDevice            *connect.Client[v1.PutPushDeviceRequest, v1.PutPushDeviceResponse]
+	listPushDevices          *connect.Client[v1.ListPushDevicesRequest, v1.ListPushDevicesResponse]
+	deletePushDevice         *connect.Client[v1.DeletePushDeviceRequest, v1.DeletePushDeviceResponse]
+	testPush                 *connect.Client[v1.TestPushRequest, v1.TestPushResponse]
+	reportActivity           *connect.Client[v1.ReportActivityRequest, v1.ReportActivityResponse]
 	listQuestions            *connect.Client[v1.ListQuestionsRequest, v1.ListQuestionsResponse]
 	getQuestion              *connect.Client[v1.GetQuestionRequest, v1.GetQuestionResponse]
 	createQuestion           *connect.Client[v1.CreateQuestionRequest, v1.CreateQuestionResponse]
@@ -2475,6 +2552,36 @@ func (c *controlClient) SetBackgroundSpend(ctx context.Context, req *connect.Req
 	return c.setBackgroundSpend.CallUnary(ctx, req)
 }
 
+// GetPushSetup calls rafiki.v1.Control.GetPushSetup.
+func (c *controlClient) GetPushSetup(ctx context.Context, req *connect.Request[v1.GetPushSetupRequest]) (*connect.Response[v1.GetPushSetupResponse], error) {
+	return c.getPushSetup.CallUnary(ctx, req)
+}
+
+// PutPushDevice calls rafiki.v1.Control.PutPushDevice.
+func (c *controlClient) PutPushDevice(ctx context.Context, req *connect.Request[v1.PutPushDeviceRequest]) (*connect.Response[v1.PutPushDeviceResponse], error) {
+	return c.putPushDevice.CallUnary(ctx, req)
+}
+
+// ListPushDevices calls rafiki.v1.Control.ListPushDevices.
+func (c *controlClient) ListPushDevices(ctx context.Context, req *connect.Request[v1.ListPushDevicesRequest]) (*connect.Response[v1.ListPushDevicesResponse], error) {
+	return c.listPushDevices.CallUnary(ctx, req)
+}
+
+// DeletePushDevice calls rafiki.v1.Control.DeletePushDevice.
+func (c *controlClient) DeletePushDevice(ctx context.Context, req *connect.Request[v1.DeletePushDeviceRequest]) (*connect.Response[v1.DeletePushDeviceResponse], error) {
+	return c.deletePushDevice.CallUnary(ctx, req)
+}
+
+// TestPush calls rafiki.v1.Control.TestPush.
+func (c *controlClient) TestPush(ctx context.Context, req *connect.Request[v1.TestPushRequest]) (*connect.Response[v1.TestPushResponse], error) {
+	return c.testPush.CallUnary(ctx, req)
+}
+
+// ReportActivity calls rafiki.v1.Control.ReportActivity.
+func (c *controlClient) ReportActivity(ctx context.Context, req *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error) {
+	return c.reportActivity.CallUnary(ctx, req)
+}
+
 // ListQuestions calls rafiki.v1.Control.ListQuestions.
 func (c *controlClient) ListQuestions(ctx context.Context, req *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
 	return c.listQuestions.CallUnary(ctx, req)
@@ -2737,6 +2844,28 @@ type ControlHandler interface {
 	SetDefaultProviderKey(context.Context, *connect.Request[v1.SetDefaultProviderKeyRequest]) (*connect.Response[v1.SetDefaultProviderKeyResponse], error)
 	DeleteProviderKey(context.Context, *connect.Request[v1.DeleteProviderKeyRequest]) (*connect.Response[v1.DeleteProviderKeyResponse], error)
 	SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error)
+	// Push notifications to the caller's phones, through a relay that holds
+	// Apple's push key and cannot read the text. The owner is never a request
+	// field: it is the caller's own durable user id. All six are namedUser in the
+	// policy table, so the unix socket's local trust and every child credential
+	// are refused. docs/guide/push.md describes the whole.
+	//
+	// GetPushSetup says whether this daemon pushes, and what an app needs to ask
+	// the relay for a permit.
+	GetPushSetup(context.Context, *connect.Request[v1.GetPushSetupRequest]) (*connect.Response[v1.GetPushSetupResponse], error)
+	// PutPushDevice adds the caller's phone or replaces what is known of it. It
+	// belongs to the login token of the call: when that is revoked or expires, the
+	// phone gets nothing more.
+	PutPushDevice(context.Context, *connect.Request[v1.PutPushDeviceRequest]) (*connect.Response[v1.PutPushDeviceResponse], error)
+	ListPushDevices(context.Context, *connect.Request[v1.ListPushDevicesRequest]) (*connect.Response[v1.ListPushDevicesResponse], error)
+	DeletePushDevice(context.Context, *connect.Request[v1.DeletePushDeviceRequest]) (*connect.Response[v1.DeletePushDeviceResponse], error)
+	// TestPush sends a test notification to one phone and answers when Apple took
+	// it, or with the reason why not.
+	TestPush(context.Context, *connect.Request[v1.TestPushRequest]) (*connect.Response[v1.TestPushResponse], error)
+	// ReportActivity says that the caller is at a computer with the app open. An
+	// app repeats it every minute; notifications then wait 45 seconds, and a
+	// question answered in that time never reaches the phone.
+	ReportActivity(context.Context, *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error)
 	// ─── Operator questions ─────────────────────────────────────────────────
 	// A question is a record the operator opens, never a retelling: every client
 	// shows the record as it now stands, and an answer binds to the revision the
@@ -3654,6 +3783,42 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("SetBackgroundSpend")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlGetPushSetupHandler := connect.NewUnaryHandler(
+		ControlGetPushSetupProcedure,
+		svc.GetPushSetup,
+		connect.WithSchema(controlMethods.ByName("GetPushSetup")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlPutPushDeviceHandler := connect.NewUnaryHandler(
+		ControlPutPushDeviceProcedure,
+		svc.PutPushDevice,
+		connect.WithSchema(controlMethods.ByName("PutPushDevice")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListPushDevicesHandler := connect.NewUnaryHandler(
+		ControlListPushDevicesProcedure,
+		svc.ListPushDevices,
+		connect.WithSchema(controlMethods.ByName("ListPushDevices")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlDeletePushDeviceHandler := connect.NewUnaryHandler(
+		ControlDeletePushDeviceProcedure,
+		svc.DeletePushDevice,
+		connect.WithSchema(controlMethods.ByName("DeletePushDevice")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlTestPushHandler := connect.NewUnaryHandler(
+		ControlTestPushProcedure,
+		svc.TestPush,
+		connect.WithSchema(controlMethods.ByName("TestPush")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlReportActivityHandler := connect.NewUnaryHandler(
+		ControlReportActivityProcedure,
+		svc.ReportActivity,
+		connect.WithSchema(controlMethods.ByName("ReportActivity")),
+		connect.WithHandlerOptions(opts...),
+	)
 	controlListQuestionsHandler := connect.NewUnaryHandler(
 		ControlListQuestionsProcedure,
 		svc.ListQuestions,
@@ -4002,6 +4167,18 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlDeleteProviderKeyHandler.ServeHTTP(w, r)
 		case ControlSetBackgroundSpendProcedure:
 			controlSetBackgroundSpendHandler.ServeHTTP(w, r)
+		case ControlGetPushSetupProcedure:
+			controlGetPushSetupHandler.ServeHTTP(w, r)
+		case ControlPutPushDeviceProcedure:
+			controlPutPushDeviceHandler.ServeHTTP(w, r)
+		case ControlListPushDevicesProcedure:
+			controlListPushDevicesHandler.ServeHTTP(w, r)
+		case ControlDeletePushDeviceProcedure:
+			controlDeletePushDeviceHandler.ServeHTTP(w, r)
+		case ControlTestPushProcedure:
+			controlTestPushHandler.ServeHTTP(w, r)
+		case ControlReportActivityProcedure:
+			controlReportActivityHandler.ServeHTTP(w, r)
 		case ControlListQuestionsProcedure:
 			controlListQuestionsHandler.ServeHTTP(w, r)
 		case ControlGetQuestionProcedure:
@@ -4611,6 +4788,30 @@ func (UnimplementedControlHandler) DeleteProviderKey(context.Context, *connect.R
 
 func (UnimplementedControlHandler) SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SetBackgroundSpend is not implemented"))
+}
+
+func (UnimplementedControlHandler) GetPushSetup(context.Context, *connect.Request[v1.GetPushSetupRequest]) (*connect.Response[v1.GetPushSetupResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.GetPushSetup is not implemented"))
+}
+
+func (UnimplementedControlHandler) PutPushDevice(context.Context, *connect.Request[v1.PutPushDeviceRequest]) (*connect.Response[v1.PutPushDeviceResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.PutPushDevice is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListPushDevices(context.Context, *connect.Request[v1.ListPushDevicesRequest]) (*connect.Response[v1.ListPushDevicesResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListPushDevices is not implemented"))
+}
+
+func (UnimplementedControlHandler) DeletePushDevice(context.Context, *connect.Request[v1.DeletePushDeviceRequest]) (*connect.Response[v1.DeletePushDeviceResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.DeletePushDevice is not implemented"))
+}
+
+func (UnimplementedControlHandler) TestPush(context.Context, *connect.Request[v1.TestPushRequest]) (*connect.Response[v1.TestPushResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.TestPush is not implemented"))
+}
+
+func (UnimplementedControlHandler) ReportActivity(context.Context, *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ReportActivity is not implemented"))
 }
 
 func (UnimplementedControlHandler) ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {

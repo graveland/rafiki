@@ -1990,6 +1990,29 @@ service Control {
   rpc DeleteProviderKey(DeleteProviderKeyRequest) returns (DeleteProviderKeyResponse);
   rpc SetBackgroundSpend(SetBackgroundSpendRequest) returns (SetBackgroundSpendResponse);
 
+  // Push notifications to the caller's phones, through a relay that holds
+  // Apple's push key and cannot read the text. The owner is never a request
+  // field: it is the caller's own durable user id. All six are namedUser in the
+  // policy table, so the unix socket's local trust and every child credential
+  // are refused. docs/guide/push.md describes the whole.
+  //
+  // GetPushSetup says whether this daemon pushes, and what an app needs to ask
+  // the relay for a permit.
+  rpc GetPushSetup(GetPushSetupRequest) returns (GetPushSetupResponse);
+  // PutPushDevice adds the caller's phone or replaces what is known of it. It
+  // belongs to the login token of the call: when that is revoked or expires, the
+  // phone gets nothing more.
+  rpc PutPushDevice(PutPushDeviceRequest) returns (PutPushDeviceResponse);
+  rpc ListPushDevices(ListPushDevicesRequest) returns (ListPushDevicesResponse);
+  rpc DeletePushDevice(DeletePushDeviceRequest) returns (DeletePushDeviceResponse);
+  // TestPush sends a test notification to one phone and answers when Apple took
+  // it, or with the reason why not.
+  rpc TestPush(TestPushRequest) returns (TestPushResponse);
+  // ReportActivity says that the caller is at a computer with the app open. An
+  // app repeats it every minute; notifications then wait 45 seconds, and a
+  // question answered in that time never reaches the phone.
+  rpc ReportActivity(ReportActivityRequest) returns (ReportActivityResponse);
+
   // ─── Operator questions ─────────────────────────────────────────────────
   // A question is a record the operator opens, never a retelling: every client
   // shows the record as it now stands, and an answer binds to the revision the
@@ -3898,5 +3921,70 @@ message DeleteProviderKeyResponse {
 }
 message SetBackgroundSpendRequest { bool enabled = 1; }
 message SetBackgroundSpendResponse {}
+
+message GetPushSetupRequest {}
+message GetPushSetupResponse {
+  // off is why this daemon does not push. Empty when it does.
+  string off = 1;
+  // server_key is the Ed25519 public key that a permit of the relay is for. Daemons
+  // on one database share it.
+  bytes server_key = 2;
+  // relays are the addresses this daemon pushes to.
+  repeated string relays = 3;
+  // kinds are what a phone can choose to be told about, for example "question".
+  // An app leaves out kinds it does not know.
+  repeated string kinds = 4;
+}
+enum PushDeviceState {
+  PUSH_DEVICE_STATE_UNSPECIFIED = 0;
+  PUSH_DEVICE_STATE_ACTIVE = 1;
+  // The relay no longer has the permit. The phone gets nothing until the app is
+  // opened on it.
+  PUSH_DEVICE_STATE_GONE = 2;
+  // The login the phone was added with has expired.
+  PUSH_DEVICE_STATE_SIGNED_OUT = 3;
+}
+message PushDevice {
+  string id = 1;
+  string install_id = 2;
+  string name = 3;
+  string relay = 4;
+  string permit = 5;
+  repeated string kinds = 6;
+  bool badge = 7;
+  PushDeviceState state = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+  google.protobuf.Timestamp last_success_at = 11;
+  // last_error is why the latest push failed. Empty when it did not.
+  string last_error = 12;
+  google.protobuf.Timestamp last_error_at = 13;
+}
+message PutPushDeviceRequest {
+  // install_id is chosen by the app and stays the same when the permit changes:
+  // 1 to 64 letters, digits and dashes.
+  string install_id = 1;
+  string name = 2;
+  // relay is one of GetPushSetupResponse.relays.
+  string relay = 3;
+  string permit = 4;
+  // message_key is an X25519 public key. The texts are encrypted for it.
+  bytes message_key = 5;
+  repeated string kinds = 6;
+  // badge says whether the app shows how many things wait on its icon.
+  bool badge = 7;
+}
+message PutPushDeviceResponse { PushDevice device = 1; }
+message ListPushDevicesRequest {}
+message ListPushDevicesResponse { repeated PushDevice devices = 1; }
+message DeletePushDeviceRequest { string id = 1; }
+message DeletePushDeviceResponse {}
+message TestPushRequest { string id = 1; }
+message TestPushResponse {}
+message ReportActivityRequest {
+  // active is false when the caller has just left the computer.
+  bool active = 1;
+}
+message ReportActivityResponse {}
 // ProviderKeys maps a provider name to a key name, or "central".
 message ProviderKeys { map<string, string> keys = 1; }

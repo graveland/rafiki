@@ -48,6 +48,7 @@ var daemonOnlyPackages = []string{
 	"go.graveland.dev/rafiki/pkg/compactopsdb",
 	"go.graveland.dev/rafiki/pkg/mcpdefsdb",
 	"go.graveland.dev/rafiki/pkg/pinsdb",
+	"go.graveland.dev/rafiki/pkg/pushdb",
 	"go.graveland.dev/rafiki/pkg/convlist",
 	"go.graveland.dev/rafiki/pkg/inbox",
 	"go.graveland.dev/rafiki/pkg/inboxdb",

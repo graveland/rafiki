@@ -813,7 +813,14 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		sandboxStore = sandboxdb.NewPostgresStore(pool)
 	}
 
+	pushes, err := newPushService(pool, credBox, credsWhy)
+	if err != nil {
+		slog.Error("invalid push configuration", "error", err)
+		os.Exit(1)
+	}
+
 	ctrl := NewController(st, stateDir, logsDir, socketPath, dumper, pool, rawTrace, rawTraceAll, baseCtx, execStore, userStore, skillStore, prov)
+	ctrl.setPush(pushes)
 	ctrl.contextWarning = resolveContextWarning()
 	ctrl.contextWarningMinTokens = resolveContextWarningMinTokens()
 	if pool != nil {
@@ -1265,6 +1272,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			// the in-process watch hub every committed write publishes into. A
 			// daemon with no database leaves all nine Unavailable rather than
 			// half-working, since a question is a durable record.
+			if ctrl.push != nil {
+				face.Control.SetPushManager(ctrl.push)
+			}
 			if ctrl.questionStore != nil {
 				face.Control.SetQuestionManager(&questionService{c: ctrl, store: ctrl.questionStore})
 			}
@@ -1425,6 +1435,11 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	}
 
 	ctrl.startPeriodicSweeps(ctx)
+	pushDone := make(chan struct{})
+	go func() {
+		defer close(pushDone)
+		ctrl.push.run(ctx)
+	}()
 	ctrl.startLeaseRenewal(ctx)
 	ctrl.startSandboxSweeper(ctx)
 
@@ -1601,6 +1616,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// the database has stopped answering; then it logs the rotations it could
 	// not save and shutdown continues.
 	creds.Wait()
+	// A push that has gone out is written down before the pool closes, or another
+	// daemon would send it again.
+	<-pushDone
 	// Same rule for MCP logins: closing the engine terminates every pending flow
 	// and waits for its task, so no flow is mid-exchange when the pool goes. A
 	// flow that outlived it would write through a closed database and lose a

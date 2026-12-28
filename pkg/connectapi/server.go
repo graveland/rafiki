@@ -101,6 +101,7 @@ type Server struct {
 	providerKeys    atomic.Pointer[ProviderKeyManager]
 	mcpDefs         atomic.Pointer[McpDefinitionManager]
 	questions       atomic.Pointer[QuestionManager]
+	push            atomic.Pointer[PushManager]
 
 	taskLedgers atomic.Pointer[TaskLedgerSource]
 

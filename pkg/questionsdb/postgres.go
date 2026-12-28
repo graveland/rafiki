@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -48,13 +49,14 @@ const (
 const questionColumns = `q.id, q.owner, q.ledger, coalesce(q.group_id, ''), q.asked_by, q.asked_by_name,
        q.title, q.body, q.options, q.recommended, q.reason, q.rev, q.seq, q.delivered_seq, q.state,
        q.answer_key, q.answer_text, q.answered_rev, q.answered_at, coalesce(q.answered_by, ''),
-       q.created_at, q.updated_at, ` + turnSQL
+       q.created_at, q.updated_at, ` + TurnSQL
 
-// turnSQL derives the turn in SQL, from the same rule pkg/questions.DeriveTurn
+// TurnSQL derives the turn in SQL, from the same rule pkg/questions.DeriveTurn
 // applies in Go: the highest-seq reply or edit decides, and a final question
 // has no turn. Deriving it here rather than filtering a page in Go is what lets
 // the turn filter and the page limit mean the same thing.
-const turnSQL = `CASE
+// It reads the question as q, and pkg/pushdb uses it for the same reason.
+const TurnSQL = `CASE
        WHEN q.state <> 'open' THEN 'operator'
        WHEN coalesce((SELECT e.author_kind FROM conversations.question_event e
                        WHERE e.question_id = q.id AND e.kind IN ('reply', 'edit')
@@ -80,6 +82,28 @@ type Store struct {
 	pool     *pgxpool.Pool
 	inbox    questionInbox
 	daemonID string
+	changes  ChangeQueue
+}
+
+// ChangeQueue takes a changed question in the transaction that changed it, so
+// that what it queues commits with the change.
+type ChangeQueue interface {
+	QuestionChangedTx(ctx context.Context, tx pgx.Tx, q questions.Question) error
+}
+
+// SetChangeQueue installs the queue every later change goes to. Call it before
+// the store is used.
+func (s *Store) SetChangeQueue(c ChangeQueue) { s.changes = c }
+
+// queueChange hands a changed question to the queue. It works in a savepoint: a
+// notification that cannot be queued must not cost the question.
+func (s *Store) queueChange(ctx context.Context, tx pgx.Tx, q questions.Question) {
+	if s.changes == nil {
+		return
+	}
+	if err := pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error { return s.changes.QuestionChangedTx(ctx, tx, q) }); err != nil {
+		slog.Warn("questions: queue notifications", "question", q.ID, "error", err)
+	}
 }
 
 var _ questions.Store = (*Store)(nil)
@@ -234,7 +258,7 @@ func (s *Store) List(ctx context.Context, owner string, f questions.ListFilter) 
 		add("q.state = $%d", string(f.State))
 	}
 	if f.Turn != "" {
-		add("("+turnSQL+") = $%d", string(f.Turn))
+		add("("+TurnSQL+") = $%d", string(f.Turn))
 	}
 	if f.Ledger != "" {
 		add("q.ledger = $%d", f.Ledger)
@@ -317,7 +341,7 @@ func (s *Store) HasOpenOperatorTurn(ctx context.Context, askedBy string) (bool, 
 	var title string
 	err := s.pool.QueryRow(ctx, `SELECT q.title
 	  FROM conversations.question q
-	 WHERE q.asked_by = $1 AND q.state = 'open' AND (`+turnSQL+`) = 'operator'
+	 WHERE q.asked_by = $1 AND q.state = 'open' AND (`+TurnSQL+`) = 'operator'
 	 ORDER BY q.created_at DESC, q.id DESC
 	 LIMIT 1`, askedBy).Scan(&title)
 	if errors.Is(err, pgx.ErrNoRows) {

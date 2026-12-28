@@ -410,6 +410,9 @@ type Controller struct {
 	// the agent tools) and by catchUpQuestions.
 	questionStore questions.Store
 
+	// push sends notifications to phones; nil without a database.
+	push *pushService
+
 	// questionWatch fans committed question changes out to WatchQuestions
 	// subscribers. In memory and daemon-local: a restart drops the streams and
 	// every reconnect resnapshots. Built in NewController so a fixture that

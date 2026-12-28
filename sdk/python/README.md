@@ -253,6 +253,14 @@ out = c.delete_provider_key("openrouter", "acme")  # not deleted while in use;
 c.delete_provider_key("openrouter", "acme", force=True)
 c.set_background_spend(False)              # never spend these keys on summaries/embeddings
 
+# Push notifications to the caller's own phones. An app does this; a script can
+# list and remove phones and test them.
+setup = c.push_setup()                     # setup.off says why the daemon does not push
+for phone in c.list_push_devices():        # phone.state: PUSH_DEVICE_STATE_ACTIVE, _GONE or _SIGNED_OUT
+    c.test_push(phone.id)
+c.delete_push_device(phone.id)
+c.report_activity()                        # at a computer: notifications wait 45 seconds
+
 # `provider_keys` on a spawn maps provider name to key name (or "central"):
 # None leaves it absent (parent, source, preset, default and central still
 # apply) and {} is an explicit empty selection. A child credential may not

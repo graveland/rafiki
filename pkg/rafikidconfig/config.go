@@ -34,6 +34,7 @@ type File struct {
 	Pymodule      PymoduleConfig        `toml:"pymodule"`
 	Conversations ConversationsConfig   `toml:"conversations"`
 	Providers     ProvidersConfig       `toml:"providers"`
+	Push          PushConfig            `toml:"push"`
 	Vault         VaultConfig           `toml:"vault"`
 }
 
@@ -153,6 +154,10 @@ type ConversationsConfig struct {
 
 type ProvidersConfig struct {
 	ChatGPTClientVersion *string `toml:"chatgpt_client_version"`
+}
+
+type PushConfig struct {
+	Relays *[]string `toml:"relays"`
 }
 
 type VaultConfig struct {

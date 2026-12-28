@@ -519,6 +519,40 @@ public protocol Rafiki_V1_ControlClientInterface: Sendable {
     @available(iOS 13, *)
     func `setBackgroundSpend`(request: Rafiki_V1_SetBackgroundSpendRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_SetBackgroundSpendResponse>
 
+    /// Push notifications to the caller's phones, through a relay that holds
+    /// Apple's push key and cannot read the text. The owner is never a request
+    /// field: it is the caller's own durable user id. All six are namedUser in the
+    /// policy table, so the unix socket's local trust and every child credential
+    /// are refused. docs/guide/push.md describes the whole.
+    ///
+    /// GetPushSetup says whether this daemon pushes, and what an app needs to ask
+    /// the relay for a permit.
+    @available(iOS 13, *)
+    func `getPushSetup`(request: Rafiki_V1_GetPushSetupRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_GetPushSetupResponse>
+
+    /// PutPushDevice adds the caller's phone or replaces what is known of it. It
+    /// belongs to the login token of the call: when that is revoked or expires, the
+    /// phone gets nothing more.
+    @available(iOS 13, *)
+    func `putPushDevice`(request: Rafiki_V1_PutPushDeviceRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_PutPushDeviceResponse>
+
+    @available(iOS 13, *)
+    func `listPushDevices`(request: Rafiki_V1_ListPushDevicesRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_ListPushDevicesResponse>
+
+    @available(iOS 13, *)
+    func `deletePushDevice`(request: Rafiki_V1_DeletePushDeviceRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_DeletePushDeviceResponse>
+
+    /// TestPush sends a test notification to one phone and answers when Apple took
+    /// it, or with the reason why not.
+    @available(iOS 13, *)
+    func `testPush`(request: Rafiki_V1_TestPushRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_TestPushResponse>
+
+    /// ReportActivity says that the caller is at a computer with the app open. An
+    /// app repeats it every minute; notifications then wait 45 seconds, and a
+    /// question answered in that time never reaches the phone.
+    @available(iOS 13, *)
+    func `reportActivity`(request: Rafiki_V1_ReportActivityRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_ReportActivityResponse>
+
     /// ─── Operator questions ─────────────────────────────────────────────────
     /// A question is a record the operator opens, never a retelling: every client
     /// shows the record as it now stands, and an answer binds to the revision the
@@ -1309,6 +1343,36 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
     }
 
     @available(iOS 13, *)
+    public func `getPushSetup`(request: Rafiki_V1_GetPushSetupRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_GetPushSetupResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/GetPushSetup", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `putPushDevice`(request: Rafiki_V1_PutPushDeviceRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_PutPushDeviceResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/PutPushDevice", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `listPushDevices`(request: Rafiki_V1_ListPushDevicesRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ListPushDevicesResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/ListPushDevices", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `deletePushDevice`(request: Rafiki_V1_DeletePushDeviceRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_DeletePushDeviceResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/DeletePushDevice", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `testPush`(request: Rafiki_V1_TestPushRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_TestPushResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/TestPush", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `reportActivity`(request: Rafiki_V1_ReportActivityRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ReportActivityResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/ReportActivity", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
     public func `listQuestions`(request: Rafiki_V1_ListQuestionsRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ListQuestionsResponse> {
         return await self.client.unary(path: "/rafiki.v1.Control/ListQuestions", idempotencyLevel: .unknown, request: request, headers: headers)
     }
@@ -1501,6 +1565,12 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
             public static let setDefaultProviderKey = Connect.MethodSpec(name: "SetDefaultProviderKey", service: "rafiki.v1.Control", type: .unary)
             public static let deleteProviderKey = Connect.MethodSpec(name: "DeleteProviderKey", service: "rafiki.v1.Control", type: .unary)
             public static let setBackgroundSpend = Connect.MethodSpec(name: "SetBackgroundSpend", service: "rafiki.v1.Control", type: .unary)
+            public static let getPushSetup = Connect.MethodSpec(name: "GetPushSetup", service: "rafiki.v1.Control", type: .unary)
+            public static let putPushDevice = Connect.MethodSpec(name: "PutPushDevice", service: "rafiki.v1.Control", type: .unary)
+            public static let listPushDevices = Connect.MethodSpec(name: "ListPushDevices", service: "rafiki.v1.Control", type: .unary)
+            public static let deletePushDevice = Connect.MethodSpec(name: "DeletePushDevice", service: "rafiki.v1.Control", type: .unary)
+            public static let testPush = Connect.MethodSpec(name: "TestPush", service: "rafiki.v1.Control", type: .unary)
+            public static let reportActivity = Connect.MethodSpec(name: "ReportActivity", service: "rafiki.v1.Control", type: .unary)
             public static let listQuestions = Connect.MethodSpec(name: "ListQuestions", service: "rafiki.v1.Control", type: .unary)
             public static let getQuestion = Connect.MethodSpec(name: "GetQuestion", service: "rafiki.v1.Control", type: .unary)
             public static let createQuestion = Connect.MethodSpec(name: "CreateQuestion", service: "rafiki.v1.Control", type: .unary)

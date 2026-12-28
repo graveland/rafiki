@@ -5788,6 +5788,111 @@ pub struct SetBackgroundSpendRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct SetBackgroundSpendResponse {}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct GetPushSetupRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct GetPushSetupResponse {
+    /// off is why this daemon does not push. Empty when it does.
+    #[prost(string, tag = "1")]
+    pub off: ::prost::alloc::string::String,
+    /// server_key is the Ed25519 public key that a permit of the relay is for. Daemons
+    /// on one database share it.
+    #[prost(bytes = "vec", tag = "2")]
+    pub server_key: ::prost::alloc::vec::Vec<u8>,
+    /// relays are the addresses this daemon pushes to.
+    #[prost(string, repeated, tag = "3")]
+    pub relays: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// kinds are what a phone can choose to be told about, for example "question".
+    /// An app leaves out kinds it does not know.
+    #[prost(string, repeated, tag = "4")]
+    pub kinds: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PushDevice {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub install_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub relay: ::prost::alloc::string::String,
+    #[prost(string, tag = "5")]
+    pub permit: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "6")]
+    pub kinds: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(bool, tag = "7")]
+    pub badge: bool,
+    #[prost(enumeration = "PushDeviceState", tag = "8")]
+    pub state: i32,
+    #[prost(message, optional, tag = "9")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "10")]
+    pub updated_at: ::core::option::Option<::prost_types::Timestamp>,
+    #[prost(message, optional, tag = "11")]
+    pub last_success_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// last_error is why the latest push failed. Empty when it did not.
+    #[prost(string, tag = "12")]
+    pub last_error: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "13")]
+    pub last_error_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutPushDeviceRequest {
+    /// install_id is chosen by the app and stays the same when the permit changes:
+    /// 1 to 64 letters, digits and dashes.
+    #[prost(string, tag = "1")]
+    pub install_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    /// relay is one of GetPushSetupResponse.relays.
+    #[prost(string, tag = "3")]
+    pub relay: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub permit: ::prost::alloc::string::String,
+    /// message_key is an X25519 public key. The texts are encrypted for it.
+    #[prost(bytes = "vec", tag = "5")]
+    pub message_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, repeated, tag = "6")]
+    pub kinds: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// badge says whether the app shows how many things wait on its icon.
+    #[prost(bool, tag = "7")]
+    pub badge: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct PutPushDeviceResponse {
+    #[prost(message, optional, tag = "1")]
+    pub device: ::core::option::Option<PushDevice>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListPushDevicesRequest {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListPushDevicesResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub devices: ::prost::alloc::vec::Vec<PushDevice>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DeletePushDeviceRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct DeletePushDeviceResponse {}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TestPushRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct TestPushResponse {}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ReportActivityRequest {
+    /// active is false when the caller has just left the computer.
+    #[prost(bool, tag = "1")]
+    pub active: bool,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ReportActivityResponse {}
 /// ProviderKeys maps a provider name to a key name, or "central".
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderKeys {
@@ -6281,6 +6386,41 @@ impl TagScope {
             "TAG_SCOPE_LINEAGE" => Some(Self::Lineage),
             "TAG_SCOPE_TREE" => Some(Self::Tree),
             "TAG_SCOPE_OWNER" => Some(Self::Owner),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum PushDeviceState {
+    Unspecified = 0,
+    Active = 1,
+    /// The relay no longer has the permit. The phone gets nothing until the app is
+    /// opened on it.
+    Gone = 2,
+    /// The login the phone was added with has expired.
+    SignedOut = 3,
+}
+impl PushDeviceState {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "PUSH_DEVICE_STATE_UNSPECIFIED",
+            Self::Active => "PUSH_DEVICE_STATE_ACTIVE",
+            Self::Gone => "PUSH_DEVICE_STATE_GONE",
+            Self::SignedOut => "PUSH_DEVICE_STATE_SIGNED_OUT",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "PUSH_DEVICE_STATE_UNSPECIFIED" => Some(Self::Unspecified),
+            "PUSH_DEVICE_STATE_ACTIVE" => Some(Self::Active),
+            "PUSH_DEVICE_STATE_GONE" => Some(Self::Gone),
+            "PUSH_DEVICE_STATE_SIGNED_OUT" => Some(Self::SignedOut),
             _ => None,
         }
     }

@@ -93,6 +93,7 @@ var Registry = []Setting{
 	{"pymodule.python", "RAFIKI_PYMODULE_PYTHON", KindString, "python3", "Command for running Python.", renderString},
 	{"conversations.cache_bytes", "RAFIKI_CONV_CACHE_BYTES", KindInt, "268435456", "Conversation node cache budget in bytes.", renderInt},
 	{"providers.chatgpt_client_version", "RAFIKI_CHATGPT_CLIENT_VERSION", KindString, "0.165.0", "Client version sent when fetching ChatGPT model entitlements.", renderString},
+	{"push.relays", "RAFIKI_PUSH_RELAYS", KindStringList, "https://rafiki-relay.graveland.dev", "Relays that phones may use for push notifications; an empty list turns push off.", renderList},
 	{"vault.addr", "RAFIKI_VAULT_ADDR", KindString, "none: Vault disabled", "Vault server URL; unset disables the Vault secret source.", renderString},
 	{"vault.auth_mount", "RAFIKI_VAULT_AUTH_MOUNT", KindString, "jwt", "Mount path of Vault's JWT auth method.", renderString},
 	{"vault.role", "RAFIKI_VAULT_ROLE", KindString, "rafiki", "JWT auth role rafikid logs in with.", renderString},

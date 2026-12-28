@@ -398,6 +398,15 @@ var controlPolicyTable = map[string]controlPolicy{
 	"DeleteProviderKey":     policyNamedUser,
 	"SetBackgroundSpend":    policyNamedUser,
 
+	// Push devices are namedUser: a phone belongs to the person whose login it
+	// uses, and an agent must not add one that then receives its owner's questions.
+	"GetPushSetup":     policyNamedUser,
+	"PutPushDevice":    policyNamedUser,
+	"ListPushDevices":  policyNamedUser,
+	"DeletePushDevice": policyNamedUser,
+	"TestPush":         policyNamedUser,
+	"ReportActivity":   policyNamedUser,
+
 	// Operator questions. AnswerQuestion, AnswerGroup and WatchQuestions are
 	// namedUser: an answer is the person's decision and a child credential can
 	// never answer or watch. The other six are namedUserOrChildToken, because

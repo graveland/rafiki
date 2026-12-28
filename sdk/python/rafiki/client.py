@@ -1375,6 +1375,67 @@ class Client:
         req = _gen.control_pb.SetBackgroundSpendRequest(enabled=bool(enabled))
         self._call("SetBackgroundSpend", req, _gen.control_pb.SetBackgroundSpendResponse)
 
+    # ── push notifications ───────────────────────────────────────────────────
+
+    def push_setup(self) -> _gen.control_pb.GetPushSetupResponse:
+        """Whether the daemon pushes to phones (``off`` says why not), its key,
+        and the relays and kinds a phone can use. Needs a user credential, as
+        do the other push verbs."""
+        return self._call(
+            "GetPushSetup", _gen.control_pb.GetPushSetupRequest(), _gen.control_pb.GetPushSetupResponse
+        )
+
+    def put_push_device(
+        self,
+        install_id: str,
+        name: str,
+        *,
+        relay: str,
+        permit: str,
+        message_key: bytes,
+        kinds: "Iterable[str]" = ("question",),
+        badge: bool = True,
+    ) -> _gen.control_pb.PushDevice:
+        """Add a phone, or replace the one with the same ``install_id``. It
+        belongs to the login of this call and gets nothing more when that
+        ends."""
+        req = _gen.control_pb.PutPushDeviceRequest(
+            install_id=install_id,
+            name=name,
+            relay=relay,
+            permit=permit,
+            message_key=message_key,
+            kinds=list(kinds),
+            badge=badge,
+        )
+        return self._call("PutPushDevice", req, _gen.control_pb.PutPushDeviceResponse).device
+
+    def list_push_devices(self) -> "list[_gen.control_pb.PushDevice]":
+        """The calling user's phones, with whether they still get
+        notifications."""
+        resp = self._call(
+            "ListPushDevices",
+            _gen.control_pb.ListPushDevicesRequest(),
+            _gen.control_pb.ListPushDevicesResponse,
+        )
+        return list(resp.devices)
+
+    def delete_push_device(self, device_id: str) -> None:
+        """Remove one phone. An unknown one is ``not_found``."""
+        req = _gen.control_pb.DeletePushDeviceRequest(id=device_id)
+        self._call("DeletePushDevice", req, _gen.control_pb.DeletePushDeviceResponse)
+
+    def test_push(self, device_id: str) -> None:
+        """Send a test notification and wait until Apple took it."""
+        req = _gen.control_pb.TestPushRequest(id=device_id)
+        self._call("TestPush", req, _gen.control_pb.TestPushResponse)
+
+    def report_activity(self, active: bool = True) -> None:
+        """Say that the user is at a computer with the app open, once a minute,
+        so that notifications wait 45 seconds for an answer there."""
+        req = _gen.control_pb.ReportActivityRequest(active=bool(active))
+        self._call("ReportActivity", req, _gen.control_pb.ReportActivityResponse)
+
     # ── recall and memories ──────────────────────────────────────────────────
 
     def recall(

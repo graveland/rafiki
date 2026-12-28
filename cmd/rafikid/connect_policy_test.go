@@ -370,6 +370,15 @@ func TestProviderKeyRPCsAreNamedUser(t *testing.T) {
 	}
 }
 
+// TestPushRPCsAreNamedUser pins that an agent and the unix socket cannot add a
+// phone, which would then receive the questions of the user.
+func TestPushRPCsAreNamedUser(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, name := range []string{"GetPushSetup", "PutPushDevice", "ListPushDevices", "DeletePushDevice", "TestPush", "ReportActivity"} {
+		c.Eq(policyNamedUser, policyFor(controlProcedurePrefix+name), "policyFor(%q)", name)
+	}
+}
+
 // TestPolicyForDefaultsClosed pins the fail-closed resolution: a procedure
 // outside the service and an unknown Control RPC are both userOnly, so a
 // gap in the table can only over-refuse, never admit.

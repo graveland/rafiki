@@ -311,6 +311,15 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"DeleteProviderKey":     ownerExempt,
 	"SetBackgroundSpend":    ownerExempt,
 
+	// Push devices: the owner is the caller's own user id, and the store looks a
+	// device id up under that owner.
+	"GetPushSetup":     ownerExempt,
+	"PutPushDevice":    ownerExempt,
+	"ListPushDevices":  ownerExempt,
+	"DeletePushDevice": ownerExempt,
+	"TestPush":         ownerExempt,
+	"ReportActivity":   ownerExempt,
+
 	// MCP definitions: the owner is the caller's own user id, resolved from the
 	// connection, and no request field names one.
 	"PutMcpDefinition":    ownerExempt,
@@ -422,6 +431,13 @@ var ownerExemptReasons = map[string]string{
 	"SetDefaultProviderKey": "owner is the caller's own user id; no request field names an owner",
 	"DeleteProviderKey":     "owner is the caller's own user id; no request field names an owner; in_use_by lists only that owner's agents",
 	"SetBackgroundSpend":    "owner is the caller's own user id; no request field names an owner",
+
+	"GetPushSetup":     "owner is the caller's own user id; no request field names an owner",
+	"PutPushDevice":    "owner is the caller's own user id; no request field names an owner",
+	"ListPushDevices":  "owner is the caller's own user id; no request field names an owner",
+	"DeletePushDevice": "owner is the caller's own user id; no request field names an owner; a device id is looked up under that owner",
+	"TestPush":         "owner is the caller's own user id; no request field names an owner; a device id is looked up under that owner",
+	"ReportActivity":   "owner is the caller's own user id; no request field names an owner",
 
 	"PutMcpDefinition":    "owner is the caller's own user id; no request field names an owner",
 	"ListMcpDefinitions":  "owner is the caller's own user id; no request field names an owner",

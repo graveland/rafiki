@@ -122,6 +122,7 @@ Three Swahili words, three roles:
 | [Agents and subagents](docs/guide/agents.md) | child kinds, script children, subagent trees, limits, presets |
 | [Agent secrets](docs/guide/secrets.md) | named credentials for agents: definitions, the `secrets` set, the Vault source and metadata import, scrubbing, the threat model |
 | [Per-user provider API keys](docs/guide/provider-keys.md) | named keys per user and provider, selection, the child-token proof, background spend |
+| [Push notifications](docs/guide/push.md) | what a phone is told, the relay, phones and logins |
 | [MCP servers](docs/guide/mcp.md) | per-user definitions, selection, offline servers, the claude gateway |
 | [Executors, daraja and sandboxes](docs/guide/executors.md) | where agents run and what they can touch |
 | [Repos, skills and the Python SDK](docs/guide/repos-and-skills.md) | shared code and skills; scripting rafiki |

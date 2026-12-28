@@ -102,6 +102,12 @@ class TagScope:
     TAG_SCOPE_TREE = "TAG_SCOPE_TREE"
     TAG_SCOPE_OWNER = "TAG_SCOPE_OWNER"
 
+class PushDeviceState:
+    PUSH_DEVICE_STATE_UNSPECIFIED = "PUSH_DEVICE_STATE_UNSPECIFIED"
+    PUSH_DEVICE_STATE_ACTIVE = "PUSH_DEVICE_STATE_ACTIVE"
+    PUSH_DEVICE_STATE_GONE = "PUSH_DEVICE_STATE_GONE"
+    PUSH_DEVICE_STATE_SIGNED_OUT = "PUSH_DEVICE_STATE_SIGNED_OUT"
+
 @dataclasses.dataclass
 class GetHistoryRequest:
     child_id: str = ""
@@ -12418,6 +12424,328 @@ class SetBackgroundSpendResponse:
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetBackgroundSpendResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class GetPushSetupRequest:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "GetPushSetupRequest":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class GetPushSetupResponse:
+    off: str = ""
+    server_key: bytes = b""
+    relays: list[str] = dataclasses.field(default_factory=list)
+    kinds: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.off != "":
+            out["off"] = self.off
+        if self.server_key != b"":
+            out["serverKey"] = _b64_out(self.server_key)
+        if self.relays:
+            out["relays"] = [x for x in self.relays]
+        if self.kinds:
+            out["kinds"] = [x for x in self.kinds]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "GetPushSetupResponse":
+        obj = cls()
+        _v = _d.get("off")
+        if _v is not None:
+            obj.off = _v
+        _v = _d.get("serverKey")
+        if _v is not None:
+            obj.server_key = _b64_in(_v)
+        _v = _d.get("relays")
+        if _v is not None:
+            obj.relays = [x for x in _v]
+        _v = _d.get("kinds")
+        if _v is not None:
+            obj.kinds = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class PushDevice:
+    id: str = ""
+    install_id: str = ""
+    name: str = ""
+    relay: str = ""
+    permit: str = ""
+    kinds: list[str] = dataclasses.field(default_factory=list)
+    badge: bool = False
+    state: str = "PUSH_DEVICE_STATE_UNSPECIFIED"
+    created_at: Optional[datetime.datetime] = None
+    updated_at: Optional[datetime.datetime] = None
+    last_success_at: Optional[datetime.datetime] = None
+    last_error: str = ""
+    last_error_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.install_id != "":
+            out["installId"] = self.install_id
+        if self.name != "":
+            out["name"] = self.name
+        if self.relay != "":
+            out["relay"] = self.relay
+        if self.permit != "":
+            out["permit"] = self.permit
+        if self.kinds:
+            out["kinds"] = [x for x in self.kinds]
+        if self.badge != False:
+            out["badge"] = self.badge
+        if self.state != "PUSH_DEVICE_STATE_UNSPECIFIED":
+            out["state"] = self.state
+        if self.created_at is not None:
+            out["createdAt"] = _ts_out(self.created_at)
+        if self.updated_at is not None:
+            out["updatedAt"] = _ts_out(self.updated_at)
+        if self.last_success_at is not None:
+            out["lastSuccessAt"] = _ts_out(self.last_success_at)
+        if self.last_error != "":
+            out["lastError"] = self.last_error
+        if self.last_error_at is not None:
+            out["lastErrorAt"] = _ts_out(self.last_error_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PushDevice":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("installId")
+        if _v is not None:
+            obj.install_id = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("relay")
+        if _v is not None:
+            obj.relay = _v
+        _v = _d.get("permit")
+        if _v is not None:
+            obj.permit = _v
+        _v = _d.get("kinds")
+        if _v is not None:
+            obj.kinds = [x for x in _v]
+        _v = _d.get("badge")
+        if _v is not None:
+            obj.badge = _v
+        _v = _d.get("state")
+        if _v is not None:
+            obj.state = _v
+        _v = _d.get("createdAt")
+        if _v is not None:
+            obj.created_at = _ts_in(_v, "createdAt")
+        _v = _d.get("updatedAt")
+        if _v is not None:
+            obj.updated_at = _ts_in(_v, "updatedAt")
+        _v = _d.get("lastSuccessAt")
+        if _v is not None:
+            obj.last_success_at = _ts_in(_v, "lastSuccessAt")
+        _v = _d.get("lastError")
+        if _v is not None:
+            obj.last_error = _v
+        _v = _d.get("lastErrorAt")
+        if _v is not None:
+            obj.last_error_at = _ts_in(_v, "lastErrorAt")
+        return obj
+
+@dataclasses.dataclass
+class PutPushDeviceRequest:
+    install_id: str = ""
+    name: str = ""
+    relay: str = ""
+    permit: str = ""
+    message_key: bytes = b""
+    kinds: list[str] = dataclasses.field(default_factory=list)
+    badge: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.install_id != "":
+            out["installId"] = self.install_id
+        if self.name != "":
+            out["name"] = self.name
+        if self.relay != "":
+            out["relay"] = self.relay
+        if self.permit != "":
+            out["permit"] = self.permit
+        if self.message_key != b"":
+            out["messageKey"] = _b64_out(self.message_key)
+        if self.kinds:
+            out["kinds"] = [x for x in self.kinds]
+        if self.badge != False:
+            out["badge"] = self.badge
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutPushDeviceRequest":
+        obj = cls()
+        _v = _d.get("installId")
+        if _v is not None:
+            obj.install_id = _v
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("relay")
+        if _v is not None:
+            obj.relay = _v
+        _v = _d.get("permit")
+        if _v is not None:
+            obj.permit = _v
+        _v = _d.get("messageKey")
+        if _v is not None:
+            obj.message_key = _b64_in(_v)
+        _v = _d.get("kinds")
+        if _v is not None:
+            obj.kinds = [x for x in _v]
+        _v = _d.get("badge")
+        if _v is not None:
+            obj.badge = _v
+        return obj
+
+@dataclasses.dataclass
+class PutPushDeviceResponse:
+    device: Optional[PushDevice] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.device is not None:
+            out["device"] = self.device.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "PutPushDeviceResponse":
+        obj = cls()
+        _v = _d.get("device")
+        if _v is not None:
+            obj.device = PushDevice.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class ListPushDevicesRequest:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListPushDevicesRequest":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ListPushDevicesResponse:
+    devices: list[PushDevice] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.devices:
+            out["devices"] = [x.to_dict() for x in self.devices]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListPushDevicesResponse":
+        obj = cls()
+        _v = _d.get("devices")
+        if _v is not None:
+            obj.devices = [PushDevice.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class DeletePushDeviceRequest:
+    id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeletePushDeviceRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        return obj
+
+@dataclasses.dataclass
+class DeletePushDeviceResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "DeletePushDeviceResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class TestPushRequest:
+    id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TestPushRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        return obj
+
+@dataclasses.dataclass
+class TestPushResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "TestPushResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class ReportActivityRequest:
+    active: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.active != False:
+            out["active"] = self.active
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ReportActivityRequest":
+        obj = cls()
+        _v = _d.get("active")
+        if _v is not None:
+            obj.active = _v
+        return obj
+
+@dataclasses.dataclass
+class ReportActivityResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ReportActivityResponse":
         obj = cls()
         return obj
 

@@ -387,6 +387,7 @@ func (s *questionService) committedWithDelivery(ctx context.Context, q questions
 // final state is published as a removal: it leaves the open view, and a client
 // holding a later seq still ignores it.
 func (s *questionService) publishRow(row connectapi.QuestionRow) {
+	s.c.push.kick()
 	if s.c.questionWatch == nil || row.Owner == "" {
 		return
 	}

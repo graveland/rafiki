@@ -68,7 +68,11 @@ func (s *Store) Create(ctx context.Context, owner, asker, askerName string, in q
 			return err
 		}
 		out, err = s.get(ctx, tx, owner, id)
-		return err
+		if err != nil {
+			return err
+		}
+		s.queueChange(ctx, tx, out)
+		return nil
 	})
 	return out, err
 }
@@ -106,7 +110,11 @@ func (s *Store) Update(ctx context.Context, owner, asker, id string, expectRev i
 			return err
 		}
 		out, err = s.get(ctx, tx, owner, id)
-		return err
+		if err != nil {
+			return err
+		}
+		s.queueChange(ctx, tx, out)
+		return nil
 	})
 	return out, err
 }
@@ -157,6 +165,7 @@ func (s *Store) Reply(ctx context.Context, owner string, actor questions.Actor, 
 		if err != nil {
 			return err
 		}
+		s.queueChange(ctx, tx, out)
 		if actor.Kind == questions.AuthorOperator {
 			inserted, err = s.deliver(ctx, tx, out, newSeq)
 			if inserted {
@@ -207,6 +216,7 @@ func (s *Store) Answer(ctx context.Context, owner, user, id string, rev int64, k
 		if err != nil {
 			return err
 		}
+		s.queueChange(ctx, tx, out)
 		inserted, err = s.deliver(ctx, tx, out, newSeq)
 		if inserted {
 			out.DeliveredSeq = newSeq
@@ -316,6 +326,7 @@ func (s *Store) AnswerGroup(ctx context.Context, owner, user, groupID string, it
 			if err != nil {
 				return err
 			}
+			s.queueChange(ctx, tx, q)
 			ok, err := s.deliver(ctx, tx, q, q.Seq)
 			if err != nil {
 				return err
@@ -365,6 +376,7 @@ func (s *Store) Withdraw(ctx context.Context, owner string, actor questions.Acto
 		if err != nil {
 			return err
 		}
+		s.queueChange(ctx, tx, out)
 		// The asker withdrew its own question: there is nothing to tell it.
 		if actor.Kind == questions.AuthorOperator {
 			inserted, err = s.deliver(ctx, tx, out, newSeq)
