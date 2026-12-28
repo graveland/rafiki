@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 
 	"github.com/google/uuid"
@@ -218,10 +219,10 @@ func (s *Store) PutMemoryTx(ctx context.Context, tx pgx.Tx, owner string, m reca
 		}
 	}
 	m.Version = 1
-	return saveMemory(ctx, tx, owner, m, current, query, opts.Writer)
+	return s.saveMemory(ctx, tx, owner, m, current, query, opts.Writer)
 }
 
-func saveMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, current lockedMemory, query string, w recall.Writer) (recall.Memory, error) {
+func (s *Store) saveMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, current lockedMemory, query string, w recall.Writer) (recall.Memory, error) {
 	class := memoryClass(m.Path)
 	switch class {
 	case recall.KeyAnchor:
@@ -245,13 +246,13 @@ func saveMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, c
 					return recall.Memory{}, recall.ErrInvalidInstruction
 				}
 			}
-			return proposeMemory(ctx, tx, owner, m, current.ID)
+			return s.proposeMemory(ctx, tx, owner, m, current.ID)
 		}
 	}
 	return writeMemory(ctx, tx, query, owner, m, w)
 }
 
-func proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, id string) (recall.Memory, error) {
+func (s *Store) proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory, id string) (recall.Memory, error) {
 	if err := checkMemorySize(len(m.Body)); err != nil {
 		return recall.Memory{}, err
 	}
@@ -273,7 +274,38 @@ func proposeMemory(ctx context.Context, tx pgx.Tx, owner string, m recall.Memory
 		return recall.Memory{}, mapMemoryWriteError(err)
 	}
 	out.ReviewDisposition = recall.ReviewPending
+	s.queueProposal(ctx, tx, Proposal{Owner: owner, MemoryID: out.ID, AgentID: actor.ChildID, Waits: true})
 	return out, nil
+}
+
+// Proposal is a proposed change of an instruction that was made or decided.
+type Proposal struct {
+	Owner, MemoryID string
+	// AgentID is the agent that made it.
+	AgentID string
+	// Waits says whether it waits for a decision.
+	Waits bool
+}
+
+// ProposalQueue takes a proposal in the transaction that made or decided it, so
+// that what it queues commits with the change.
+type ProposalQueue interface {
+	ProposalChangedTx(ctx context.Context, tx pgx.Tx, p Proposal) error
+}
+
+// SetProposalQueue installs the queue every later proposal goes to. Call it
+// before the store is used.
+func (s *Store) SetProposalQueue(q ProposalQueue) { s.proposals = q }
+
+// queueProposal hands p to the queue. It works in a savepoint: a notification
+// that cannot be queued must not cost the change.
+func (s *Store) queueProposal(ctx context.Context, tx pgx.Tx, p Proposal) {
+	if s.proposals == nil {
+		return
+	}
+	if err := pgx.BeginFunc(ctx, tx, func(tx pgx.Tx) error { return s.proposals.ProposalChangedTx(ctx, tx, p) }); err != nil {
+		slog.Warn("memory: queue notifications", "memory", p.MemoryID, "error", err)
+	}
 }
 
 // EditMemory replaces one exact match in the locked live memory.
@@ -341,7 +373,7 @@ func (s *Store) mutateMemory(ctx context.Context, owner, path string, w recall.W
 		if err := edit(&m, missing); err != nil {
 			return recall.Memory{}, err
 		}
-		return saveMemory(ctx, tx, owner, m, cur, memoryUpsert, w)
+		return s.saveMemory(ctx, tx, owner, m, cur, memoryUpsert, w)
 	})
 }
 
@@ -456,6 +488,7 @@ func (s *Store) decideMemory(ctx context.Context, p recall.ReviewProof, approve 
 			return recall.Memory{}, recall.ErrStaleReview
 		}
 		out.Path = row.Path
+		s.queueProposal(ctx, tx, Proposal{Owner: a.OwnerUserID, MemoryID: row.ID})
 		const match = ` WHERE owner_user_id=$1::uuid AND id=$2::uuid`
 		const approved = `,approved_at=now(),approved_by_user=$1::uuid`
 		if (!approve && row.Body == "") || (approve && *row.pending == "") {

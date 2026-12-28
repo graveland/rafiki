@@ -93,6 +93,25 @@ func TestPushReachesThePhoneOfTheUser(t *testing.T) {
 	c.NoError(err)
 	c.True(m.ID == asked.Msg.GetQuestion().GetId() && m.Title == "Merge?" && m.AgentID == child && m.Agent == "push-asker", "%+v", m)
 
+	// The agent proposes a change of an instruction.
+	session := mcpConnect(t, d.proxyURL, agent)
+	mcpOK(t, session, "memory_put", map[string]any{"path": "user.auto-load.style", "body": "Be terse."})
+	for m.Kind != push.KindMemory {
+		select {
+		case got = <-requests:
+		case <-ctx.Done():
+			t.Fatalf("the relay got no proposal; stderr: %s", d.stderr.String())
+		}
+		sent.Sealed = nil
+		c.NoError(json.Unmarshal(got.body, &sent))
+		if len(sent.Sealed) == 0 {
+			continue // a number
+		}
+		m, err = push.Open(server, key, sent.Permit, sent.Sealed)
+		c.NoError(err)
+	}
+	c.True(m.Title == "user.auto-load.style" && m.Body == "Be terse." && m.AgentID == child && m.Agent == "push-asker", "%+v", m)
+
 	_, err = client.ReportActivity(ctx, questionCall(connect.NewRequest(&rafikiv1.ReportActivityRequest{Active: true}), user))
 	c.NoError(err)
 	_, err = client.TestPush(ctx, questionCall(connect.NewRequest(&rafikiv1.TestPushRequest{Id: put.Msg.GetDevice().GetId()}), user))
@@ -107,7 +126,6 @@ func TestPushReachesThePhoneOfTheUser(t *testing.T) {
 	c.NoError(err)
 	c.True(watch.Receive() && watch.Msg().GetHeartbeat(), "%v", watch.Err())
 	start := watch.Msg().GetStartId()
-	session := mcpConnect(t, d.proxyURL, agent)
 	mcpOK(t, session, "notify_operator", map[string]any{"title": "Deployed", "body": "It runs."})
 	c.True(watch.Receive(), "%v", watch.Err())
 	first := watch.Msg().GetNotice()

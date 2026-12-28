@@ -28,6 +28,9 @@ const (
 	KindQuestion Kind = "question"
 	// KindNotice is something an agent tells the operator without a question.
 	KindNotice Kind = "notice"
+	// KindMemory is a change of a standing instruction that an agent proposes and
+	// the operator approves or rejects.
+	KindMemory Kind = "memory"
 	// KindTest is the text of the test button. It is not a choice of a phone.
 	KindTest Kind = "test"
 	// KindClosed carries only IDs that no longer wait, for the app to take their
@@ -36,7 +39,7 @@ const (
 )
 
 // Kinds are the kinds a phone can choose, in the order an app shows them.
-var Kinds = []Kind{KindQuestion, KindNotice}
+var Kinds = []Kind{KindQuestion, KindNotice, KindMemory}
 
 // ValidKind reports whether a phone can choose k.
 func ValidKind(k Kind) bool { return slices.Contains(Kinds, k) }

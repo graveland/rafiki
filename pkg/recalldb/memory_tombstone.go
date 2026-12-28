@@ -81,7 +81,7 @@ func (s *Store) transferMemory(ctx context.Context, owner, fromPath, toPath stri
 			// The source mapping is vacated by this same move.
 			current.ID = src.ID
 		}
-		out, err := saveMemory(ctx, tx, owner, next, current, memoryInsert, w)
+		out, err := s.saveMemory(ctx, tx, owner, next, current, memoryInsert, w)
 		if err != nil {
 			return recall.Memory{}, err
 		}
@@ -139,7 +139,7 @@ func (s *Store) DeleteMemoryWithReview(ctx context.Context, owner, path string) 
 		}
 		if agentInstruction(ctx, path) {
 			m.Body = ""
-			return proposeMemory(ctx, tx, owner, m.Memory, m.ID)
+			return s.proposeMemory(ctx, tx, owner, m.Memory, m.ID)
 		}
 		return recall.Memory{}, StampMemoryTombstone(ctx, tx, owner, m.ID, uuid.NewString(), "")
 	})

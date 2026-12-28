@@ -126,6 +126,9 @@ func (c *Controller) startMemoryWatches(ctx context.Context, st memwatch.Store) 
 func (c *Controller) publishTreeChange(ch recall.Change) {
 	c.treeSubscriptions.publish(ch)
 	c.queueMemoryWatch(ch)
+	if ch.Op == recall.OpProposal {
+		c.push.kick()
+	}
 }
 
 func (c *Controller) publishLifecycleChanges(changes []recall.Change, durable bool) {

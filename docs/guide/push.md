@@ -33,13 +33,15 @@ phone accepts when its app is opened.
 - A **notice**: what a top-level agent says with `notify_operator`, which needs no
   answer. A tap opens the agent. An agent can send five in ten minutes. The Mac
   app shows notices too, and one that you saw there does not reach the phone.
+- A **memory proposal**: a change of your standing instructions that an agent wants and
+  you approve or reject. Several of one agent within five seconds are one notification.
 - The **number** on the icon: how many questions wait.
-- Which questions **no longer wait**, so that their notifications go away. iOS
+- Which questions and proposals **no longer wait**, so that their notifications go away. iOS
   allows this two or three times an hour, so it can take a while.
 
-The daemon reads a question again when it sends, and one that was answered in the
-meantime is not announced. A phone chooses between questions and notices. While the Mac app is in use, notifications wait 45
-seconds for an answer there. What could not be sent for an hour is dropped.
+The daemon reads a record again when it sends, and one that was answered or decided in
+the meantime is not announced. A phone chooses which of the three kinds it wants. While
+the Mac app is in use, notifications wait 45 seconds for an answer there. What could not be sent for an hour is dropped.
 
 ## Phones and logins
 

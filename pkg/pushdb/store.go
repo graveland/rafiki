@@ -3,10 +3,10 @@
 // Package pushdb keeps the phones that get push notifications and what is due to
 // be sent to them.
 //
-// The outbox is filled in the transaction that changes a record (QuestionChangedTx),
-// so a change and its notification commit together. A row holds no text: whoever
-// sends it reads the record again, and a question answered in the meantime is not
-// announced.
+// The outbox is filled in the transaction that changes a record (QuestionChangedTx,
+// ProposalChangedTx), so a change and its notification commit together. A row holds
+// no text: whoever sends it reads the record again, and a question answered in the
+// meantime is not announced.
 package pushdb
 
 import (
@@ -24,6 +24,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/push"
 	"go.graveland.dev/rafiki/pkg/questions"
 	"go.graveland.dev/rafiki/pkg/questionsdb"
+	"go.graveland.dev/rafiki/pkg/recalldb"
 	"go.graveland.dev/rafiki/pkg/secretbox"
 )
 
@@ -52,17 +53,18 @@ const (
 	claimLock = 0x70757368 // "push"
 )
 
-// The kinds of outbox rows. Rows of kind question and notice can lead to a notification;
+// The kinds of outbox rows. Rows of kind question, notice and memory can lead to a notification;
 // the others say that a number or a closed record is to be told.
 const (
 	rowQuestion = string(push.KindQuestion)
 	rowNotice   = string(push.KindNotice)
+	rowMemory   = string(push.KindMemory)
 	rowClosed   = string(push.KindClosed)
 	rowCount    = "count"
 )
 
 // rowKinds are the kinds this version sends.
-var rowKinds = []string{rowQuestion, rowNotice, rowClosed, rowCount}
+var rowKinds = []string{rowQuestion, rowNotice, rowMemory, rowClosed, rowCount}
 
 // ErrNotFound means that the user has no such phone.
 var ErrNotFound = errors.New("pushdb: no such device")
@@ -255,30 +257,49 @@ func (s *Store) ReportActivity(ctx context.Context, owner string, active bool) e
 // the phone.
 func (s *Store) QuestionChangedTx(ctx context.Context, tx pgx.Tx, q questions.Question) error {
 	if q.AwaitingOperator() {
-		// The number is due after the notification, which carries it as well.
-		_, err := tx.Exec(ctx, `WITH due AS (
-			SELECT now() + CASE WHEN EXISTS (SELECT 1 FROM conversations.push_activity a
-			                                  WHERE a.owner = $1 AND a.active_until > now())
-			                    THEN $5::interval ELSE $6::interval END AS at
-			)
-			INSERT INTO conversations.push_outbox (device_id, kind, record_id, agent_id, due_at)
-			SELECT d.id, $4, $2, $3, due.at FROM conversations.push_device_live d, due
-			 WHERE d.owner = $1 AND $4 = ANY (d.kinds)
-			UNION ALL
-			SELECT d.id, $7, '', '', due.at + interval '1 second' FROM conversations.push_device_live d, due
-			 WHERE d.owner = $1 AND d.badge
-			ON CONFLICT (device_id, kind, record_id) DO UPDATE
-			   SET version = push_outbox.version + 1, created_at = now(),
-			       due_at = CASE WHEN push_outbox.attempts > 0 THEN greatest(push_outbox.due_at, excluded.due_at)
-			                     ELSE excluded.due_at END`,
-			q.Owner, q.ID, q.AskedBy, rowQuestion, activeDelay, settle, rowCount)
-		if err != nil {
-			return fmt.Errorf("pushdb: queue question: %w", err)
-		}
-		return nil
+		return waitsTx(ctx, tx, rowQuestion, q.Owner, q.ID, q.AskedBy)
 	}
+	return closedTx(ctx, tx, rowQuestion, q.Owner, q.ID)
+}
+
+// ProposalChangedTx does the same for a proposed change of an instruction. The
+// number on the icon counts questions only.
+func (s *Store) ProposalChangedTx(ctx context.Context, tx pgx.Tx, p recalldb.Proposal) error {
+	if p.Waits {
+		return waitsTx(ctx, tx, rowMemory, p.Owner, p.MemoryID, p.AgentID)
+	}
+	return closedTx(ctx, tx, rowMemory, p.Owner, p.MemoryID)
+}
+
+// waitsTx queues a record that began to wait for owner, or changed while it does.
+func waitsTx(ctx context.Context, tx pgx.Tx, kind, owner, id, agentID string) error {
+	// The number is due after the notification, which carries it as well.
+	_, err := tx.Exec(ctx, `WITH due AS (
+		SELECT now() + CASE WHEN EXISTS (SELECT 1 FROM conversations.push_activity a
+		                                  WHERE a.owner = $1 AND a.active_until > now())
+		                    THEN $5::interval ELSE $6::interval END AS at
+		)
+		INSERT INTO conversations.push_outbox (device_id, kind, record_id, agent_id, due_at)
+		SELECT d.id, $4, $2, $3, due.at FROM conversations.push_device_live d, due
+		 WHERE d.owner = $1 AND $4 = ANY (d.kinds)
+		UNION ALL
+		SELECT d.id, $7, '', '', due.at + interval '1 second' FROM conversations.push_device_live d, due
+		 WHERE d.owner = $1 AND d.badge AND $8
+		ON CONFLICT (device_id, kind, record_id) DO UPDATE
+		   SET version = push_outbox.version + 1, created_at = now(),
+		       due_at = CASE WHEN push_outbox.attempts > 0 THEN greatest(push_outbox.due_at, excluded.due_at)
+		                     ELSE excluded.due_at END`,
+		owner, id, agentID, kind, activeDelay, settle, rowCount, kind == rowQuestion)
+	if err != nil {
+		return fmt.Errorf("pushdb: queue %s: %w", kind, err)
+	}
+	return nil
+}
+
+// closedTx queues that a record no longer waits.
+func closedTx(ctx context.Context, tx pgx.Tx, kind, owner, id string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO conversations.push_outbox (device_id, kind, due_at)
-		SELECT d.id, $3, now() + $5::interval FROM conversations.push_device_live d WHERE d.owner = $1 AND d.badge
+		SELECT d.id, $3, now() + $5::interval FROM conversations.push_device_live d WHERE d.owner = $1 AND d.badge AND $7
 		UNION ALL
 		SELECT d.id, $4, greatest(now() + $5::interval, d.last_background_at + $6::interval)
 		  FROM conversations.push_device_live d
@@ -287,15 +308,24 @@ func (s *Store) QuestionChangedTx(ctx context.Context, tx pgx.Tx, q questions.Qu
 		ON CONFLICT (device_id, kind, record_id) DO UPDATE
 		   SET version = push_outbox.version + 1, created_at = now(),
 		       due_at = greatest(push_outbox.due_at, excluded.due_at)`,
-		q.Owner, q.ID, rowCount, rowClosed, settle, backgroundEvery)
+		owner, id, rowCount, rowClosed, settle, backgroundEvery, kind == rowQuestion)
 	if err != nil {
-		return fmt.Errorf("pushdb: queue closed question: %w", err)
+		return fmt.Errorf("pushdb: queue closed %s: %w", kind, err)
 	}
 	return nil
 }
 
 // waitingSQL says whether question q waits for the operator.
 const waitingSQL = `(q.state = 'open' AND (` + questionsdb.TurnSQL + `) = 'operator')`
+
+// proposedSQL says whether memory m has a proposal that waits for the operator.
+const proposedSQL = `(m.pending_body IS NOT NULL AND m.deleted_at IS NULL)`
+
+// shownWaitsSQL says whether the record of push_shown row s still waits. The ID of
+// a memory is a UUID, and that of a question is not.
+const shownWaitsSQL = `(EXISTS (SELECT 1 FROM conversations.question q WHERE q.id = s.record_id AND ` + waitingSQL + `)
+	OR EXISTS (SELECT 1 FROM conversations.memory m
+	            WHERE m.id = CASE WHEN length(s.record_id) = 36 THEN s.record_id::uuid END AND ` + proposedSQL + `))`
 
 func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, fn)

@@ -21,6 +21,8 @@ const (
 	JobAlert JobKind = iota
 	// JobNotice announces the one notice of the job.
 	JobNotice
+	// JobProposal announces the proposals of the job.
+	JobProposal
 	// JobCount brings the number on the icon up to date.
 	JobCount
 	// JobClosed tells which records no longer wait.
@@ -32,8 +34,8 @@ const (
 type Job struct {
 	Kind   JobKind
 	Device push.Device
-	// Records are the changed records of a JobAlert, all of one agent, or the notice
-	// of a JobNotice.
+	// Records are the changed records of a JobAlert or a JobProposal, all of one agent,
+	// or the notice of a JobNotice.
 	Records []string
 	// Attempts is how often this was tried before.
 	Attempts int
@@ -71,7 +73,7 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 		if err != nil {
 			return err
 		}
-		// What the same agent asked meanwhile goes along, unless a relay said when
+		// What the same agent asked or proposed meanwhile goes along, unless a relay said when
 		// to try it again. A notice goes alone, because its text is all there is to
 		// see of it on the phone.
 		rows, err := tx.Query(ctx, `UPDATE conversations.push_outbox SET claimed_until = now() + $4::interval
@@ -102,6 +104,8 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 			job.Kind = JobAlert
 		case rowNotice:
 			job.Kind = JobNotice
+		case rowMemory:
+			job.Kind = JobProposal
 		case rowClosed:
 			job.Kind = JobClosed
 		case rowCount:
@@ -136,7 +140,7 @@ func (s *Store) NextDue(ctx context.Context, relays []string) (time.Duration, bo
 	return max(0, time.Duration(*seconds*float64(time.Second))), true, nil
 }
 
-// Waiting is a question that waits for the operator.
+// Waiting is a question or a proposal that waits for the operator.
 type Waiting struct {
 	ID, Title, Body, Agent, AgentID string
 }
@@ -155,7 +159,24 @@ func (s *Store) Questions(ctx context.Context, owner string, ids []string) ([]Wa
 	return out, nil
 }
 
-// Count returns how many things wait behind the permit of d. Two users of this
+// Proposals returns those of the memories ids that have a proposal waiting for
+// owner, oldest first. The title is the name of the memory, and the body the
+// proposed text, which is empty when the agent wants to delete the memory.
+func (s *Store) Proposals(ctx context.Context, owner string, ids []string) ([]Waiting, error) {
+	rows, err := s.pool.Query(ctx, `SELECT m.id::text, m.path::text, m.pending_body, coalesce(c.name, ''), coalesce(m.pending_by_child, '')
+		  FROM conversations.memory m LEFT JOIN conversations.child c ON c.child_id = m.pending_by_child
+		 WHERE m.owner_user_id = $1::uuid AND m.id = ANY ($2::text[]::uuid[]) AND `+proposedSQL+` ORDER BY m.pending_at, m.id`, owner, ids)
+	if err != nil {
+		return nil, fmt.Errorf("pushdb: read proposals: %w", err)
+	}
+	out, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Waiting])
+	if err != nil {
+		return nil, fmt.Errorf("pushdb: read proposals: %w", err)
+	}
+	return out, nil
+}
+
+// Count returns how many questions wait behind the permit of d. Two users of this
 // server can share a phone, and the relay keeps one number for each permit.
 // Users who turned the number off are left out.
 func (s *Store) Count(ctx context.Context, d push.Device) (int, error) {
@@ -172,8 +193,7 @@ func (s *Store) Count(ctx context.Context, d push.Device) (int, error) {
 // the latest first.
 func (s *Store) Closed(ctx context.Context, d push.Device) ([]string, error) {
 	rows, err := s.pool.Query(ctx, `SELECT s.record_id FROM conversations.push_shown s
-		LEFT JOIN conversations.question q ON q.id = s.record_id
-		WHERE s.device_id = $1::uuid AND (q.id IS NULL OR NOT `+waitingSQL+`)
+		WHERE s.device_id = $1::uuid AND NOT `+shownWaitsSQL+`
 		ORDER BY s.shown_at DESC, s.record_id LIMIT $2`, d.ID, push.MaxIDs)
 	if err != nil {
 		return nil, fmt.Errorf("pushdb: closed records: %w", err)
@@ -209,14 +229,13 @@ func (s *Store) Sent(ctx context.Context, job Job, r Result) error {
 			WHERE id = $1::uuid`, job.Device.ID, r.Count, job.Kind == JobClosed); err != nil {
 			return err
 		}
-		// A question can be closed while its notification was on the way, and one
+		// A record can be closed while its notification was on the way, and one
 		// push may not have had room for every closed record.
 		_, err := tx.Exec(ctx, `INSERT INTO conversations.push_outbox (device_id, kind, due_at)
 			SELECT d.id, $2, greatest(now() + $3::interval, d.last_background_at + $4::interval)
 			  FROM conversations.push_device d
 			 WHERE d.id = $1::uuid AND EXISTS (
-			       SELECT 1 FROM conversations.push_shown s LEFT JOIN conversations.question q ON q.id = s.record_id
-			        WHERE s.device_id = d.id AND (q.id IS NULL OR NOT `+waitingSQL+`))
+			       SELECT 1 FROM conversations.push_shown s WHERE s.device_id = d.id AND NOT `+shownWaitsSQL+`)
 			ON CONFLICT (device_id, kind, record_id) DO NOTHING`, job.Device.ID, rowClosed, settle, backgroundEvery)
 		return err
 	})

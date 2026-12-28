@@ -240,7 +240,7 @@ func (s *pushService) compose(ctx context.Context, job pushdb.Job) (*push.Reques
 	var none pushdb.Result
 	// Old news is not announced. The number and closed records are never old,
 	// so for them age only ends the attempts.
-	news := job.Kind == pushdb.JobAlert || job.Kind == pushdb.JobNotice
+	news := job.Kind == pushdb.JobAlert || job.Kind == pushdb.JobNotice || job.Kind == pushdb.JobProposal
 	if d.State != push.DeviceActive || job.Stale && (news || job.Attempts > 0) {
 		return nil, none, nil
 	}
@@ -278,12 +278,17 @@ func (s *pushService) compose(ctx context.Context, job pushdb.Job) (*push.Reques
 		m.Kind, m.ID, m.Title, m.Body, m.Agent, m.AgentID = push.KindNotice, n.ID, n.Title, n.Body, n.Agent, n.AgentID
 		return s.alert(ctx, d, m, result)
 	}
-	waiting, err := s.store.Questions(ctx, d.Owner, job.Records)
+	m.Kind = push.KindQuestion
+	read := s.store.Questions
+	if job.Kind == pushdb.JobProposal {
+		m.Kind, read = push.KindMemory, s.store.Proposals
+	}
+	waiting, err := read(ctx, d.Owner, job.Records)
 	if err != nil || len(waiting) == 0 {
 		return nil, none, err
 	}
 	first := waiting[0]
-	m.Kind, m.ID, m.Title, m.Body, m.Agent, m.AgentID = push.KindQuestion, first.ID, first.Title, first.Body, first.Agent, first.AgentID
+	m.ID, m.Title, m.Body, m.Agent, m.AgentID = first.ID, first.Title, first.Body, first.Agent, first.AgentID
 	result.Shown = []string{first.ID}
 	for _, w := range waiting[1:min(len(waiting), push.MaxIDs+1)] {
 		m.Also, result.Shown = append(m.Also, w.ID), append(result.Shown, w.ID)

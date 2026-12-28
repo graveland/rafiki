@@ -111,7 +111,7 @@ func (f *pushFixture) phone() push.Device {
 // step makes everything due, sends it, and returns what reached the relay.
 func (f *pushFixture) step() []pushSeen {
 	f.t.Helper()
-	_, err := f.pool.Exec(f.t.Context(), `UPDATE conversations.push_outbox SET due_at = CASE kind WHEN 'question' THEN now() - interval '1 minute' ELSE now() END
+	_, err := f.pool.Exec(f.t.Context(), `UPDATE conversations.push_outbox SET due_at = CASE WHEN kind IN ('question', 'memory') THEN now() - interval '1 minute' ELSE now() END
 		WHERE device_id = $1::uuid`, f.device.ID)
 	f.c.NoError(err)
 	for {

@@ -1075,6 +1075,9 @@ func startRecall(ctx context.Context, c *Controller, pool *pgxpool.Pool, prov *p
 	// The store is assigned in EVERY case: memories are plain SQL and keep
 	// working on a database that can search nothing.
 	c.startMemoryWatches(ctx, memwatchdb.New(pool))
+	if c.push != nil {
+		rt.render.SetProposalQueue(c.push.store)
+	}
 	rt.st = recall.ObservingWithBatch(rt.st, c.publishTreeChange, c.publishLifecycleChanges)
 	c.recall = rt
 	if rt.searchOff {

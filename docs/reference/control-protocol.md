@@ -3448,7 +3448,7 @@ spending the caller's keys on or off.
 
 ### Push notifications (`GetPushSetup`, `PutPushDevice`, `ListPushDevices`, `DeletePushDevice`, `TestPush`, `ReportActivity`, `WatchNotices`, `SeeNotice`)
 
-The daemon tells phones of questions and notices through a relay that holds Apple's push key
+The daemon tells phones of questions, notices and memory proposals through a relay that holds Apple's push key
 ([Push notifications](../guide/push.md)). An app calls `GetPushSetup`, asks the
 relay for a permit for `server_key`, and hands the permit to the daemon with
 `PutPushDevice`, together with the X25519 key that messages are encrypted for.

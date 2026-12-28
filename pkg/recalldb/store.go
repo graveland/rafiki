@@ -31,7 +31,8 @@ import (
 // row (deleted_at IS NOT NULL) is never returned and its live-key slot is
 // freed for a fresh Put.
 type Store struct {
-	pool *pgxpool.Pool
+	pool      *pgxpool.Pool
+	proposals ProposalQueue
 }
 
 // New returns a recall.Store backed by pool, which must point at a database
