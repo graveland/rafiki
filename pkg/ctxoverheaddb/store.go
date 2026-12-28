@@ -62,23 +62,41 @@ func (s *Store) LastTurn(ctx context.Context, conversationID string) (Turn, bool
 // Envelope returns the request envelope that turn t was sent with, and false
 // when none is stored. An equal prefix key means equal content, so the newest
 // row carrying content for that key answers.
+//
+// The keyed and NULL-key cases are separate statements, as in
+// pkg/insights/export.go: a keyed row must satisfy the partial index predicate
+// of conversation_turn_prefix_content_idx, and a NULL key matches no keyed row.
 func (s *Store) Envelope(ctx context.Context, conversationID string, t Turn) ([]byte, bool, error) {
 	var content []byte
-	err := s.pool.QueryRow(ctx, `
-		SELECT prefix_content
-		  FROM conversations.conversation_turn
-		 WHERE conversation_id = $1::uuid
-		   AND prefix_content IS NOT NULL
-		   AND prefix_key IS NOT DISTINCT FROM nullif($2, '')
-		 ORDER BY created_at DESC, id DESC
-		 LIMIT 1`, conversationID, t.PrefixKey).Scan(&content)
+	var split bool
+	var err error
+	if t.PrefixKey == "" {
+		err = s.pool.QueryRow(ctx, `
+			SELECT prefix_content
+			  FROM conversations.conversation_turn
+			 WHERE conversation_id = $1::uuid
+			   AND prefix_content IS NOT NULL
+			   AND prefix_key IS NULL
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT 1`, conversationID).Scan(&content)
+	} else {
+		err = s.pool.QueryRow(ctx, `
+			SELECT prefix_content
+			  FROM conversations.conversation_turn
+			 WHERE conversation_id = $1::uuid
+			   AND prefix_content IS NOT NULL
+			   AND prefix_key = $2
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT 1`, conversationID, t.PrefixKey).Scan(&content)
+		split = true
+	}
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
 	if err != nil {
 		return nil, false, fmt.Errorf("ctxoverheaddb: envelope: %w", err)
 	}
-	expanded, err := prefixpart.ExpandPrefix(ctx, s.pool, content, t.PrefixKey != "")
+	expanded, err := prefixpart.ExpandPrefix(ctx, s.pool, content, split)
 	if err != nil {
 		return nil, false, fmt.Errorf("ctxoverheaddb: expand envelope: %w", err)
 	}

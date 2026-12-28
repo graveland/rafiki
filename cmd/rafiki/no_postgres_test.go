@@ -64,16 +64,19 @@ func TestClientDoesNotLinkPostgres(t *testing.T) {
 // rather than imported for the reason above: importing one to name it would be
 // the violation the test exists to catch.
 const (
-	embedpgImportPath   = "go.graveland.dev/rafiki/pkg/embedpg"
-	mcpdefsdbImportPath = "go.graveland.dev/rafiki/pkg/mcpdefsdb"
-	secretsdbImportPath = "go.graveland.dev/rafiki/pkg/secretsdb"
-	vaultdbImportPath   = "go.graveland.dev/rafiki/pkg/vaultdb"
+	embedpgImportPath       = "go.graveland.dev/rafiki/pkg/embedpg"
+	ctxoverheaddbImportPath = "go.graveland.dev/rafiki/pkg/ctxoverheaddb"
+	mcpdefsdbImportPath     = "go.graveland.dev/rafiki/pkg/mcpdefsdb"
+	secretsdbImportPath     = "go.graveland.dev/rafiki/pkg/secretsdb"
+	vaultdbImportPath       = "go.graveland.dev/rafiki/pkg/vaultdb"
 )
 
 var daemonOnlyImports = []struct{ path, reason string }{
 	{embedpgImportPath, "pkg/embedpg runs the daemon's private PostgreSQL and is " +
 		"daemon-only: setup reaches the database by exec'ing rafikid with RAFIKI_DB in its " +
 		"environment, never by importing the server"},
+	{ctxoverheaddbImportPath, "pkg/ctxoverheaddb owns the context overhead store and its pool; " +
+		"the client reads breakdowns over Control RPCs and never opens the store"},
 	{mcpdefsdbImportPath, "pkg/mcpdefsdb owns the MCP definition store and its pool; the " +
 		"client reads and writes definitions over Control RPCs and never opens the store"},
 	{secretsdbImportPath, "pkg/secretsdb owns the secrets pool and seals values with " +

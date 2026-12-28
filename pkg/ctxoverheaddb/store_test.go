@@ -236,7 +236,11 @@ func TestEnvelopeUnkeyed(t *testing.T) {
 	conv := newConversation(t, pool)
 	now := time.Now()
 
-	raw := []byte(`{"model":"m","tools":[{"name":"read"}]}`)
+	// The marker-shaped value is a valid part reference pointing at no stored
+	// part: expanding the envelope as split would fail, so the key-presence
+	// flag Envelope passes to ExpandPrefix is observable here.
+	marker := strings.Repeat("ab", 32)
+	raw := []byte(`{"model":"m","tools":[{"name":"read"}],"system":{"$part":"` + marker + `"}}`)
 	insertTurn(t, pool, conv, 0, turnSeed{
 		prefixKey: nil, prefixContent: raw, createdAt: now,
 	})
@@ -251,6 +255,9 @@ func TestEnvelopeUnkeyed(t *testing.T) {
 	canonical, err := prefixpart.Canonical(raw)
 	c.NoError(err, "canonical envelope")
 	c.Eq(string(canonical), string(got), "an unkeyed envelope is canonicalized without expanding markers")
+	c.StrContains(string(got), `"$part":"`+marker+`"`, "the literal marker survives unexpanded")
+	_, err = prefixpart.ExpandPrefix(ctx, pool, raw, true)
+	c.Error(err, "the fixture marker has no stored part, so split expansion must fail")
 
 	keyedOnly := newConversation(t, pool)
 	insertTurn(t, pool, keyedOnly, 0, turnSeed{
