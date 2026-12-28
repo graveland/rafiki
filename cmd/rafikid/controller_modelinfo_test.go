@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
 
@@ -139,4 +141,73 @@ func seedTestCatalog(t *testing.T, entries map[string]int) *routing.ModelCatalog
 	}
 	c.SeedForTest(es)
 	return c
+}
+
+const qualifiedWindowProvidersTOML = `
+default_provider = "openrouter"
+
+[providers.openrouter]
+kind = "anthropic-openrouter"
+
+[providers.openrouter.models."flash@pinned"]
+id = "z-ai/glm-5.3-flash"
+
+[providers.oa]
+kind = "openai-responses"
+
+[providers.vmlx]
+kind = "anthropic"
+base_url = "http://localhost:8005"
+`
+
+// A child's model is stored provider-qualified ("openrouter/~deepseek/..."),
+// while the catalog indexes OpenRouter's own ids. The window must be found
+// through the provider, and only for providers whose models the catalog lists.
+func TestContextWindowOfAProviderQualifiedModel(t *testing.T) {
+	c := &Controller{providers: mustParseProviders(t, qualifiedWindowProvidersTOML)}
+	c.SetCatalog(seedTestCatalog(t, map[string]int{
+		"~deepseek/deepseek-flash-latest": 1048576,
+		"z-ai/glm-5.3-flash":              202752,
+		"openai/gpt-6.1-sol":              131072,
+		"openrouter/auto":                 2000000,
+		"qwen/qwen3":                      262144,
+	}))
+
+	for _, tc := range []struct {
+		model, resolved string
+		window          int
+	}{
+		{"openrouter/~deepseek/deepseek-flash-latest", "~deepseek/deepseek-flash-latest", 1048576},
+		{"openrouter/deepseek/deepseek-flash-latest", "~deepseek/deepseek-flash-latest", 1048576},
+		{"~deepseek/deepseek-flash-latest", "~deepseek/deepseek-flash-latest", 1048576},
+		{"openrouter/flash@pinned", "z-ai/glm-5.3-flash", 202752},
+		{"oa/gpt-6.1-sol", "openai/gpt-6.1-sol", 131072},
+		{"openrouter/auto", "openrouter/auto", 2000000},
+		// The same name on a local server says nothing about that server's window.
+		{"vmlx/qwen/qwen3", "", 0},
+		{"openrouter/who/knows", "", 0},
+	} {
+		t.Run(tc.model, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			window, _, ok := c.ContextWindow(tc.model)
+			ck.Eq(tc.window, window, "ContextWindow")
+			ck.Eq(tc.window > 0, ok, "ContextWindow ok")
+
+			info := c.ModelInfo(tc.model)
+			ck.Eq(tc.window, info.ContextWindow, "ModelInfo.ContextWindow")
+			ck.Eq(tc.window > 0, info.Known, "ModelInfo.Known")
+			ck.Eq(tc.resolved, info.ResolvedID, "ModelInfo.ResolvedID")
+		})
+	}
+}
+
+func TestSummaryCarriesTheWindowOfAnOpenRouterChild(t *testing.T) {
+	c := &Controller{providers: mustParseProviders(t, qualifiedWindowProvidersTOML)}
+	c.SetCatalog(seedTestCatalog(t, map[string]int{"~deepseek/deepseek-flash-latest": 1048576}))
+
+	sum := snapshotToSummary(childstore.Snapshot{
+		ChildID: "c_1", Kind: protocol.KindFundi,
+		Provider: "openrouter", Model: "~deepseek/deepseek-flash-latest",
+	}, c.ContextWindow, nil)
+	assert.NewAborting(t).Eq(1048576, sum.ContextWindow, "the app draws the context ring from this field")
 }

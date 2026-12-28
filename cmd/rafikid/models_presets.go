@@ -22,10 +22,37 @@ func (c *Controller) ContextWindow(model string) (contextLen, maxCompletion int,
 	if ctxLen, maxComp, _, declOK := c.declContextWindow(model); declOK {
 		return ctxLen, maxComp, true
 	}
+	contextLen, maxCompletion, _, ok = c.catalogContextWindow(model)
+	return contextLen, maxCompletion, ok
+}
+
+// catalogContextWindow looks model up in the OpenRouter catalog and returns the
+// catalog id that answered. The model as given is tried first, since it may
+// already be a catalog id. A child's stored model is provider-qualified
+// ("openrouter/~deepseek/deepseek-flash-latest"), which the catalog does not
+// index, so the provider's own id is tried next. That second lookup is limited
+// to the kinds whose models the catalog describes: a local server's model may
+// share its name with a catalog entry and still have a much smaller window.
+func (c *Controller) catalogContextWindow(model string) (contextLen, maxCompletion int, resolvedID string, ok bool) {
 	if c.catalog == nil {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
-	return c.catalog.ContextWindow(model)
+	ids := []string{model}
+	if set := providersOrDefault(c.providers); set != nil {
+		if p, id, err := set.Split(model); err == nil {
+			switch p.Kind {
+			case providers.KindAnthropicOpenRouter, providers.KindOpenAIResponses, providers.KindOpenAIResponsesChatGPT:
+				ids = append(ids, providers.CatalogModelID(p.Kind, id))
+			}
+		}
+	}
+	for _, id := range ids {
+		if contextLen, maxCompletion, ok = c.catalog.ContextWindow(id); ok {
+			resolvedID, _ = c.catalog.ResolveID(id)
+			return contextLen, maxCompletion, resolvedID, true
+		}
+	}
+	return 0, 0, "", false
 }
 
 // declContextWindow looks up model against the provider registry's declared
@@ -68,10 +95,7 @@ func (c *Controller) ModelInfo(model string) protocol.ModelInfoResponseData {
 		out.ResolvedID = resolvedID
 		return out
 	}
-	if c.catalog == nil {
-		return out
-	}
-	ctxLen, maxComp, ok := c.catalog.ContextWindow(model)
+	ctxLen, maxComp, resolvedID, ok := c.catalogContextWindow(model)
 	if !ok {
 		return out
 	}
@@ -79,9 +103,7 @@ func (c *Controller) ModelInfo(model string) protocol.ModelInfoResponseData {
 	out.ContextWindow = ctxLen
 	out.MaxCompletionTokens = maxComp
 	out.AutoCompactWindow = routing.AutoCompactWindow(ctxLen, maxComp)
-	if id, ok := c.catalog.ResolveID(model); ok {
-		out.ResolvedID = id
-	}
+	out.ResolvedID = resolvedID
 	return out
 }
 
