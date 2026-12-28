@@ -64,6 +64,7 @@ var Registry = []Setting{
 	{"agents.disable_memory_autoload", "RAFIKI_DISABLE_MEMORY_AUTOLOAD", KindBool, "off", "Disable memory autoload for agent sessions.", renderEnable},
 	{"agents.context_warning", "RAFIKI_CONTEXT_WARNING", KindFloat, "adaptive (0 disables)", "Override the adaptive context warning with a fixed fraction of the model window.", renderFloat},
 	{"agents.context_warning_min_tokens", "RAFIKI_CONTEXT_WARNING_MIN_TOKENS", KindInt, "400000", "Minimum prompt tokens for the adaptive warning, subject to the 80% backstop.", renderInt},
+	{"agents.context_overhead_warning", "RAFIKI_CONTEXT_OVERHEAD_WARNING", KindFloat, "0.15 (0 disables)", "Fraction of the model window above which request overhead raises a warning; 0 turns both overhead warnings off.", renderFloat},
 	{"tools.bash_rtk", "RAFIKI_BASH_RTK", KindString, "auto", "Shell output compression: auto, on, or off.", renderString},
 	{"tools.web", "RAFIKI_TOOLS_WEB", KindBool, "off", "Enable web search and fetch tools.", renderEnable},
 	{"tools.lsp_disable", "RAFIKI_LSP_DISABLE", KindBool, "off", "Disable language-server tools.", renderEnable},

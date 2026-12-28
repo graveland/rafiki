@@ -111,6 +111,7 @@ func (c *Controller) summariesFor(kept []childstore.Snapshot) []protocol.ChildSu
 	for _, s := range kept {
 		s.Status = c.publishedChildStatus(s.ChildID, s.Status)
 		sum := snapshotToSummary(s, c.ContextWindow, displayState)
+		c.applyContextOverhead(&sum, s.ChildID)
 		if s.Kind == protocol.KindScript {
 			if spend, ok := scriptCosts[s.ChildID]; ok {
 				sum.CostUSD = &spend
@@ -131,6 +132,7 @@ func (c *Controller) GetChild(childID string) (protocol.ChildSummary, bool) {
 	}
 	snap.Status = c.publishedChildStatus(snap.ChildID, snap.Status)
 	sum := snapshotToSummary(snap, c.ContextWindow, c.displayStateFor)
+	c.applyContextOverhead(&sum, childID)
 	if snap.Kind != protocol.KindScript {
 		ctx, cancel := context.WithTimeout(context.Background(), costRollupTimeout)
 		defer cancel()

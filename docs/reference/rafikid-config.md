@@ -181,6 +181,7 @@ size when the RAM probe fails.
 | `agents.disable_memory_autoload` | `RAFIKI_DISABLE_MEMORY_AUTOLOAD` | off | Disable memory autoload for agent sessions. |
 | `agents.context_warning` | `RAFIKI_CONTEXT_WARNING` | adaptive (0 disables) | Override the adaptive context warning with a fixed fraction of the model window. |
 | `agents.context_warning_min_tokens` | `RAFIKI_CONTEXT_WARNING_MIN_TOKENS` | 400000 | Minimum prompt tokens for the adaptive warning, subject to the 80% backstop. |
+| `agents.context_overhead_warning` | `RAFIKI_CONTEXT_OVERHEAD_WARNING` | 0.15 (0 disables) | Fraction of the model window above which request overhead raises a warning; 0 turns both overhead warnings off. |
 
 When `agents.context_warning` is omitted, the warning threshold is
 `min(0.8 × window, max(0.5 × window, context_warning_min_tokens))`.
@@ -213,6 +214,13 @@ Parented fundi agents keep the five-minute policy. The daemon does not change
 Claude Code's caching. Rafiki's spend estimates and budget checks price provider-reported one-hour
 writes separately. Older records without the breakdown keep their original
 five-minute estimate.
+
+The overhead warning fires in two cases: `Large` when the request overhead is over
+the `agents.context_overhead_warning` fraction of the model window, and `Grew`
+when an overhead group has grown at least 25% and 20,000 bytes over the same
+conversation's earlier settled rows or the previous launch with the same
+settings. The fraction takes 0 to 1; `0` turns both overhead warnings off and an
+invalid value falls back to 0.15.
 
 ## `[tools]`
 

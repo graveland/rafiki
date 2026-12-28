@@ -28,6 +28,9 @@ const (
 	HeartbeatInterval       = "RAFIKI_HEARTBEAT_INTERVAL"
 	ContextWarning          = "RAFIKI_CONTEXT_WARNING"
 	ContextWarningMinTokens = "RAFIKI_CONTEXT_WARNING_MIN_TOKENS"
+	// ContextOverheadWarning is a fraction from 0 to 1; 0 turns both overhead
+	// warnings off and an invalid value uses the 0.15 default.
+	ContextOverheadWarning = "RAFIKI_CONTEXT_OVERHEAD_WARNING"
 
 	// EventRetention controls the age limit of the durable event catch-up buffer.
 	EventRetention = "RAFIKI_EVENT_RETENTION"

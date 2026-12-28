@@ -46,6 +46,7 @@ var registrySamples = []registrySample{
 	{"agents.disable_memory_autoload", "RAFIKI_DISABLE_MEMORY_AUTOLOAD", true, "1"},
 	{"agents.context_warning", "RAFIKI_CONTEXT_WARNING", float64(0), "0"},
 	{"agents.context_warning_min_tokens", "RAFIKI_CONTEXT_WARNING_MIN_TOKENS", int64(400000), "400000"},
+	{"agents.context_overhead_warning", "RAFIKI_CONTEXT_OVERHEAD_WARNING", 0.15, "0.15"},
 	{"tools.bash_rtk", "RAFIKI_BASH_RTK", "on", "on"},
 	{"tools.web", "RAFIKI_TOOLS_WEB", true, "1"},
 	{"tools.lsp_disable", "RAFIKI_LSP_DISABLE", true, "1"},

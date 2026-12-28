@@ -823,6 +823,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	ctrl.setPush(pushes)
 	ctrl.contextWarning = resolveContextWarning()
 	ctrl.contextWarningMinTokens = resolveContextWarningMinTokens()
+	ctrl.contextOverheadWarning = resolveContextOverheadWarning()
 	if pool != nil {
 		ctrl.pins = pinsdb.New(pool)
 		ctrl.compactions = compactopsdb.New(pool)
@@ -1159,6 +1160,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			ctrl.wireEventReplay(face.Control)
 			face.Control.SetInbox(ctrl.connectInbox())
 			face.Control.SetChildLister(ctrl)
+			if pool != nil {
+				face.Control.SetContextBreakdowner(ctrl)
+			}
 			face.Control.SetTaskLister(ctrl)
 			face.Control.SetTaskLedgerSource(ctrl.connectTaskLedger)
 			face.Control.SetChildLifecycle(connectLifecycle{c: ctrl})
@@ -1401,6 +1405,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	ctrl.loadChildren(baseCtx)
+	// One stored lookup fills each live child's overhead state so summaries
+	// carry the last overhead total and warning before any turn runs.
+	ctrl.seedContextOverhead(baseCtx)
 	// Recovery is done: release the WatchJobs hold so executors may subscribe.
 	close(recoveryDone)
 

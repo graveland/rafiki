@@ -98,14 +98,17 @@ type Controller struct {
 	toolNotices             toolNoticeQueues
 	contextWarning          float64
 	contextWarningMinTokens int
-	st                      *childstore.Store
-	cm                      *ChildManager
-	dumper                  *persist.LogDumper
-	startedAt               time.Time
-	socketPath              string
-	logsDir                 string
-	stateDir                string
-	sweeperWg               sync.WaitGroup
+	// contextOverheadWarning is the fraction of the model window above which
+	// a request's overhead raises a warning; 0 turns both overhead warnings off.
+	contextOverheadWarning float64
+	st                     *childstore.Store
+	cm                     *ChildManager
+	dumper                 *persist.LogDumper
+	startedAt              time.Time
+	socketPath             string
+	logsDir                string
+	stateDir               string
+	sweeperWg              sync.WaitGroup
 
 	disableMemoryAutoload bool // startup-only: governs fresh rendering, not saved artifacts
 
@@ -511,6 +514,9 @@ type Controller struct {
 	// publishLocks serializes append+publish per child, so a child's durable
 	// events reach subscribers in ordinal order (see publishEvent).
 	publishLocks publishLocks
+	// overhead measures each agent's request overhead after a turn ends and
+	// holds the per-child state behind ChildSummary's context_overhead_* fields.
+	overhead *overheadObserver
 	// Serialize snapshot + Upsert per child, independently of event publication.
 	childRowWrites keyedMutex
 
@@ -1136,6 +1142,7 @@ func NewController(st *childstore.Store, stateDir, logsDir, socketPath string, d
 	}
 	// After the literal: the queue's Validate and Deliver are methods on c.
 	c.inbox = c.newInboxQueue(inboxStore(pool))
+	c.overhead = newOverheadObserver(c)
 	// Pool-gated like taskStore: a nil pool must leave captureStore nil, not a
 	// store over a nil pool, because HandleSubagentObservation's nil check is
 	// the only thing between a supervisor hook and a panic.
@@ -1328,7 +1335,15 @@ func (c *Controller) publishEventWithSource(childID string, ev *rafikiv1.Event, 
 	// cursor-based consumer as an already-delivered duplicate.
 	// See publishLocks.
 	unlock := c.publishLocks.lock(childID)
-	defer unlock()
+	defer func() {
+		unlock()
+		// Observation runs after the publish lock is released: it returns
+		// immediately and measures on its own goroutine, so a slow database
+		// never holds a child's publication stream.
+		if ev.GetTurnEnd() != nil {
+			c.overhead.observe(childID)
+		}
+	}()
 	if ev.GetCompactionBoundary() != nil {
 		// The runtime already changed roots. Drop local advice even if the
 		// event append or the daemon-fenced dedup update cannot be written.
@@ -5220,6 +5235,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	// credential would stay live until a later mint triggered sweepMCPTokens.
 	c.forgetMCPToken(childID)
 	c.forgetMCPServers(childID)
+	c.overhead.drop(childID)
 	// An MCP definition's secret resolution during the failed build may have
 	// stored a Vault token for this child that will never exist.
 	c.endVaultForAbortedSpawn(childID)
@@ -5392,6 +5408,7 @@ func (c *Controller) Close(childID string) error {
 	c.publishChildClosed(childID)
 	c.st.Delete(childID)
 	c.toolTimes.dropChild(childID)
+	c.overhead.drop(childID)
 	// Its span state goes with the row: a turn no exit event ever closed (for a
 	// child closed while another daemon owned its conversation) ends here.
 	c.trace.ChildGone(childID)
@@ -5628,6 +5645,7 @@ func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderTh
 	c.publishChildClosed(s.ChildID)
 	c.st.Delete(s.ChildID)
 	c.toolTimes.dropChild(s.ChildID)
+	c.overhead.drop(s.ChildID)
 	// The row is gone for good; free whatever observer state a late event
 	// (or a send queued before the close) re-created for it.
 	c.trace.ChildGone(s.ChildID)
