@@ -29,7 +29,7 @@ phone accepts when its app is opened.
 ## What a phone is told
 
 - A **question** that waits for you: a new one, a changed one, or a reply of the
-  agent. Several of one agent within five seconds are one notification.
+  agent. When you replied in its thread, the text is what the agent wrote back. Several of one agent within five seconds are one notification.
 - A **notice**: what a top-level agent says with `notify_operator`, which needs no
   answer. A tap opens the agent. An agent can send five in ten minutes. The Mac
   app shows notices too, and one that you saw there does not reach the phone.

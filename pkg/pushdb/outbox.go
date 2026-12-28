@@ -145,9 +145,18 @@ type Waiting struct {
 	ID, Title, Body, Agent, AgentID string
 }
 
-// Questions returns those of ids that still wait for owner, oldest first.
+// replySQL is what the agent of question q wrote since the operator last replied in
+// its thread, and NULL when there is no such reply. The operator knows the question
+// by then, so this is the news.
+const replySQL = `(SELECT string_agg(e.text, E'\n' ORDER BY e.seq) FROM conversations.question_event e
+	WHERE e.question_id = q.id AND e.author_kind = 'asker' AND e.kind = 'reply'
+	  AND e.seq > (SELECT max(o.seq) FROM conversations.question_event o
+	                WHERE o.question_id = q.id AND o.author_kind = 'operator' AND o.kind = 'reply'))`
+
+// Questions returns those of ids that still wait for owner, oldest first. The body
+// is that of the question, or the agent's answer to what the operator replied.
 func (s *Store) Questions(ctx context.Context, owner string, ids []string) ([]Waiting, error) {
-	rows, err := s.pool.Query(ctx, `SELECT q.id, q.title, q.body, q.asked_by_name, q.asked_by FROM conversations.question q
+	rows, err := s.pool.Query(ctx, `SELECT q.id, q.title, coalesce(`+replySQL+`, q.body), q.asked_by_name, q.asked_by FROM conversations.question q
 		WHERE q.owner = $1 AND q.id = ANY ($2) AND `+waitingSQL+` ORDER BY q.created_at, q.id`, owner, ids)
 	if err != nil {
 		return nil, fmt.Errorf("pushdb: read questions: %w", err)

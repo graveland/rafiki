@@ -314,6 +314,40 @@ func TestRetryWaitsAndOldNewsIsStale(t *testing.T) {
 	w.c.True(job.Stale && job.Attempts == 1, "stale: %+v", job)
 }
 
+func TestAReplyIsToldInPlaceOfTheQuestion(t *testing.T) {
+	w := newWorld(t)
+	q := w.ask("a", "one")
+	asker, operator := questions.Actor{Kind: questions.AuthorAsker, ID: "a"}, questions.Actor{Kind: questions.AuthorOperator, ID: w.owner}
+	reply := func(by questions.Actor, text string) {
+		t.Helper()
+		next, _, err := w.questions.Reply(t.Context(), w.owner, by, q.ID, q.Rev, text)
+		w.c.NoError(err)
+		q = next
+	}
+	body := func() string {
+		t.Helper()
+		got, err := w.push.Questions(t.Context(), w.owner, []string{q.ID})
+		w.c.NoError(err)
+		w.c.Require().Eq(1, len(got))
+		w.c.Eq("one", got[0].Title)
+		return got[0].Body
+	}
+	reply(asker, "an addition")
+	w.c.Eq("b", body(), "the operator may not have seen the question yet")
+	reply(operator, "how long?")
+	reply(asker, "4 minutes")
+	reply(asker, "with a lock")
+	w.c.Eq("4 minutes\nwith a lock", body())
+	reply(operator, "and without?")
+	next, err := w.questions.Update(t.Context(), w.owner, "a", q.ID, q.Rev, questions.UpdateInput{Title: "one", Body: "changed"})
+	w.c.NoError(err)
+	q = next
+	w.c.Eq("changed", body(), "answered with a change, not with a reply")
+	reply(operator, "sure?")
+	reply(asker, "yes")
+	w.c.Eq("yes", body())
+}
+
 func TestClosedRecordsAreToldOnceAndNotTooOften(t *testing.T) {
 	w := newWorld(t)
 	d := w.phone(nil)
