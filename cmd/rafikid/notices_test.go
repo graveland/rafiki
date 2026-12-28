@@ -7,11 +7,14 @@ import (
 	"crypto/ed25519"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"connectrpc.com/connect"
 	"github.com/multigres/testkit/assert"
 	"github.com/oklog/ulid/v2"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/push"
@@ -83,9 +86,9 @@ func TestANoticeSeenAtTheComputerStaysOffThePhone(t *testing.T) {
 	said, err := n.NotifyOperator(t.Context(), "Deployed", "")
 	f.c.NoError(err)
 	f.c.StrContains(said, "open app")
-	notice := <-sub.Notices
+	notice := (<-sub.Changes).Notice
 	f.c.Eq("Deployed", notice.Title)
-	f.c.Eq(0, len(other.Notices))
+	f.c.Eq(0, len(other.Changes))
 	var in float64
 	f.c.NoError(f.pool.QueryRow(t.Context(), `SELECT extract(epoch FROM due_at - now())::float8 FROM conversations.push_outbox
 		WHERE record_id = $1`, notice.ID).Scan(&in))
@@ -93,16 +96,18 @@ func TestANoticeSeenAtTheComputerStaysOffThePhone(t *testing.T) {
 
 	f.c.Eq(connect.CodeNotFound, connect.CodeOf(f.service.SeeNotice(t.Context(), "someone else", notice.ID)))
 	f.c.NoError(f.service.SeeNotice(t.Context(), f.caller.Owner, notice.ID))
+	f.c.Eq(notice.ID, (<-sub.Changes).Closed)
 	f.c.NoError(f.service.SeeNotice(t.Context(), f.caller.Owner, notice.ID), "a second Mac")
+	<-sub.Changes
 	f.c.Eq(0, len(f.step()))
 
 	_, err = n.NotifyOperator(t.Context(), "Nobody looked", "")
 	f.c.NoError(err)
 	f.c.Eq(1, len(f.step()), "the phone is told when nobody saw it")
-	missed, err := f.service.Notices(t.Context(), f.caller.Owner, "n_0")
+	missed, err := f.service.Notices(t.Context(), f.caller.Owner, "n_0", push.NoticeKinds)
 	f.c.NoError(err)
 	f.c.True(len(missed) == 1 && missed[0].Title == "Nobody looked", "%+v", missed)
-	missed, err = f.service.Notices(t.Context(), f.caller.Owner, missed[0].ID)
+	missed, err = f.service.Notices(t.Context(), f.caller.Owner, missed[0].ID, push.NoticeKinds)
 	f.c.NoError(err)
 	f.c.Eq(0, len(missed))
 }
@@ -139,13 +144,108 @@ func TestNoticeWatcherThatFallsBehindIsEnded(t *testing.T) {
 	var h noticeHub
 	sub := h.subscribe("u")
 	for range noticeWatchBuffer {
-		c.Eq(1, h.publish(push.Notice{Owner: "u"}))
+		c.Eq(1, h.publish("u", connectapi.NoticeChange{Closed: "n"}))
 	}
-	c.Eq(0, h.publish(push.Notice{Owner: "u"}))
+	c.Eq(0, h.publish("u", connectapi.NoticeChange{Closed: "n"}))
 	for range noticeWatchBuffer {
-		<-sub.Notices
+		<-sub.Changes
 	}
-	_, ok := <-sub.Notices
+	_, ok := <-sub.Changes
 	c.False(ok)
 	sub.Cancel()
+}
+
+// told opens the one push the relay got.
+func (f *pushFixture) told() push.Message {
+	f.t.Helper()
+	got := f.step()
+	f.c.Eq(1, len(got), "%+v", got)
+	return f.open(got[0])
+}
+
+func TestTroubleIsToldOnceAndEnds(t *testing.T) {
+	f := newPushFixture(t)
+	c, agent, _ := f.notifier()
+	c.baseCtx, c.displayLast = t.Context(), map[string]displayValue{}
+	f.wantNotices()
+	sub := f.service.WatchNotices(f.caller.Owner)
+	defer sub.Cancel()
+	state := func(status protocol.Status, failure string) {
+		t.Helper()
+		f.c.NoError(c.st.Update(agent, func(s *childstore.Session) { s.Status, s.LastTurnError = status, failure }))
+		c.publishOneDisplayState(agent)
+	}
+
+	state(protocol.StatusStreaming, "")
+	f.c.Eq(0, len(f.step()))
+	state(protocol.StatusIdle, "credit is used up")
+	m := f.told()
+	f.c.True(m.Kind == push.KindTrouble && m.Title == "Stopped by an error" && m.Body == "credit is used up" && m.AgentID == agent, "%+v", m)
+	f.c.Eq(m.ID, (<-sub.Changes).Notice.ID)
+
+	// The next daemon knows no earlier state and finds the same.
+	c.displayLast = map[string]displayValue{}
+	c.publishOneDisplayState(agent)
+	f.c.Eq(0, len(f.step()))
+	f.c.Eq(0, len(sub.Changes))
+
+	state(protocol.StatusStreaming, "")
+	f.c.EqDeep([]string{m.ID}, f.told().Closed)
+	f.c.Eq(m.ID, (<-sub.Changes).Closed)
+
+	// An agent on a schedule fails every few minutes: an open app shows it, and the
+	// phone has heard of it.
+	state(protocol.StatusIdle, "credit is used up")
+	f.c.Eq("Stopped by an error", (<-sub.Changes).Notice.Title)
+	f.c.Eq(0, len(f.step()))
+
+	f.c.NoError(c.st.Update("c_parented", func(s *childstore.Session) {
+		s.Status, s.LastTurnError, s.OwnerUserID = protocol.StatusIdle, "x", f.caller.Owner
+	}))
+	c.publishOneDisplayState("c_parented")
+	f.c.Eq(0, len(sub.Changes), "a worker's trouble is its parent's")
+}
+
+func TestUsedUpBudgetIsTrouble(t *testing.T) {
+	f := newPushFixture(t)
+	c, agent, _ := f.notifier()
+	c.baseCtx, c.displayLast = t.Context(), map[string]displayValue{}
+	f.wantNotices()
+	f.c.NoError(c.st.Update(agent, func(s *childstore.Session) { s.Status, s.MaxCost = protocol.StatusIdle, 1 }))
+	c.breaches.mark(agent)
+	c.publishOneDisplayState(agent)
+	m := f.told()
+	f.c.Eq("Used up its budget", m.Title)
+	c.breaches.clear(agent)
+	c.publishOneDisplayState(agent)
+	f.c.EqDeep([]string{m.ID}, f.told().Closed)
+}
+
+func TestTheLastResultStaysOpenUntilItIsSeen(t *testing.T) {
+	f := newPushFixture(t)
+	c, agent, _ := f.notifier()
+	f.wantNotices()
+	hub := scriptHub{c}
+	f.c.NoError(hub.SetResult(t.Context(), agent, `"DONE_WITH_CONCERNS\n- one"`))
+	f.c.NoError(hub.SetResult(t.Context(), agent, `"DONE\n\n- all of it"`))
+	m := f.told()
+	f.c.True(m.Kind == push.KindResult && m.Title == "DONE" && m.Body == "- all of it", "%+v", m)
+	open, err := f.service.Notices(t.Context(), f.caller.Owner, "n_", push.NoticeKinds)
+	f.c.NoError(err)
+	f.c.True(len(open) == 1 && open[0].ID == m.ID, "%+v", open)
+	open, err = f.service.Notices(t.Context(), f.caller.Owner, "n_", []push.Kind{push.KindNotice})
+	f.c.NoError(err)
+	f.c.Eq(0, len(open), "an app that does not know results")
+
+	f.c.Eq(1, m.Open)
+	f.c.NoError(f.service.SeeNotice(t.Context(), f.caller.Owner, m.ID))
+	f.ended(0, m.ID)
+
+	long := strings.Repeat("word ", 1000)
+	f.c.NoError(hub.SetResult(t.Context(), agent, `"`+long+`"`))
+	m = f.told()
+	f.c.True(utf8.RuneCountInString(m.Title) == noticeMaxTitle && strings.HasPrefix(m.Body, "word word"), "%+v", m)
+
+	f.c.NoError(hub.SetResult(t.Context(), "c_parented", `"DONE"`))
+	f.c.Eq(0, len(f.step()), "a worker's result is its parent's")
 }

@@ -5,6 +5,7 @@ package connectapi
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"connectrpc.com/connect"
@@ -32,17 +33,23 @@ type PushManager interface {
 	Test(ctx context.Context, owner, id string) error
 	ReportActivity(ctx context.Context, owner string, active bool) error
 	WatchNotices(owner string) NoticeSubscription
-	// Notices are the unseen ones after the one with ID after, oldest first.
-	Notices(ctx context.Context, owner, after string) ([]push.Notice, error)
+	// Notices are the open ones of these kinds after the one with ID after, oldest first.
+	Notices(ctx context.Context, owner, after string, kinds []push.Kind) ([]push.Notice, error)
 	// LastNotice is the ID of the newest one, or an ID before all others.
 	LastNotice(ctx context.Context, owner string) (string, error)
 	SeeNotice(ctx context.Context, owner, id string) error
 }
 
-// NoticeSubscription is one WatchNotices stream. Notices is closed when the
+// NoticeChange is a new notice, or the ID of one that is no longer open.
+type NoticeChange struct {
+	Notice push.Notice
+	Closed string
+}
+
+// NoticeSubscription is one WatchNotices stream. Changes is closed when the
 // stream fell behind. Cancel must be called once.
 type NoticeSubscription struct {
-	Notices <-chan push.Notice
+	Changes <-chan NoticeChange
 	Cancel  func()
 }
 
@@ -179,6 +186,14 @@ func (s *Server) WatchNotices(
 	if err != nil {
 		return err
 	}
+	kinds := make([]push.Kind, 0, len(req.Msg.GetKinds()))
+	for _, k := range req.Msg.GetKinds() {
+		kinds = append(kinds, push.Kind(k))
+	}
+	tellsClosed := len(kinds) > 0
+	if !tellsClosed {
+		kinds = append(kinds, push.KindNotice)
+	}
 	// Read before the subscription, so that nothing falls between the two.
 	after := req.Msg.GetAfterId()
 	if after == "" {
@@ -193,7 +208,7 @@ func (s *Server) WatchNotices(
 	}
 	// What is stored between the subscription and this read comes both ways.
 	sent := map[string]bool{}
-	missed, err := m.Notices(ctx, caller.Owner, after)
+	missed, err := m.Notices(ctx, caller.Owner, after, kinds)
 	if err != nil {
 		return pushError(err)
 	}
@@ -218,14 +233,18 @@ func (s *Server) WatchNotices(
 			if err := stream.Send(beat); err != nil {
 				return err
 			}
-		case n, ok := <-sub.Notices:
+		case change, ok := <-sub.Changes:
 			if !ok {
 				return connect.NewError(connect.CodeResourceExhausted, errors.New("watch fell behind; reconnect"))
 			}
-			if sent[n.ID] {
-				continue
+			n := change.Notice
+			switch {
+			case change.Closed != "" && tellsClosed:
+				err = stream.Send(&rafikiv1.NoticeEvent{Event: &rafikiv1.NoticeEvent_Closed{Closed: change.Closed}})
+			case change.Closed == "" && !sent[n.ID] && slices.Contains(kinds, n.Kind):
+				err = send(n)
 			}
-			if err := send(n); err != nil {
+			if err != nil {
 				return err
 			}
 		}
@@ -247,7 +266,7 @@ func (s *Server) SeeNotice(
 
 func toProtoNotice(n push.Notice) *rafikiv1.Notice {
 	return &rafikiv1.Notice{
-		Id: n.ID, AgentId: n.AgentID, AgentName: n.Agent, Title: n.Title, Body: n.Body,
+		Id: n.ID, AgentId: n.AgentID, AgentName: n.Agent, Title: n.Title, Body: n.Body, Kind: string(n.Kind),
 		CreatedAt: timestamppb.New(n.CreatedAt),
 	}
 }

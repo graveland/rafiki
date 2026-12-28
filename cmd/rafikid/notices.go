@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"unicode"
 	"unicode/utf8"
 
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -25,7 +27,7 @@ const (
 	noticeWatchBuffer = 64
 )
 
-// noticeHub hands new notices to the WatchNotices streams of their owner. Like
+// noticeHub hands new and closed notices to the WatchNotices streams of their owner. Like
 // questionHub it knows only what this daemon stored, and ends a stream that
 // cannot keep up, whose client then asks for what it missed.
 type noticeHub struct {
@@ -35,38 +37,38 @@ type noticeHub struct {
 
 type noticeSub struct {
 	owner   string
-	notices chan push.Notice
+	changes chan connectapi.NoticeChange
 }
 
 func (h *noticeHub) subscribe(owner string) connectapi.NoticeSubscription {
-	sub := &noticeSub{owner: owner, notices: make(chan push.Notice, noticeWatchBuffer)}
+	sub := &noticeSub{owner: owner, changes: make(chan connectapi.NoticeChange, noticeWatchBuffer)}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.subs == nil {
 		h.subs = make(map[*noticeSub]struct{})
 	}
 	h.subs[sub] = struct{}{}
-	return connectapi.NoticeSubscription{Notices: sub.notices, Cancel: func() {
+	return connectapi.NoticeSubscription{Changes: sub.changes, Cancel: func() {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		delete(h.subs, sub)
 	}}
 }
 
-// publish returns how many streams got n.
-func (h *noticeHub) publish(n push.Notice) int {
+// publish returns how many streams of owner got change.
+func (h *noticeHub) publish(owner string, change connectapi.NoticeChange) int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	reached := 0
 	for sub := range h.subs {
-		if sub.owner != n.Owner {
+		if sub.owner != owner {
 			continue
 		}
 		select {
-		case sub.notices <- n:
+		case sub.changes <- change:
 			reached++
 		default:
-			close(sub.notices)
+			close(sub.changes)
 			delete(h.subs, sub)
 		}
 	}
@@ -77,8 +79,8 @@ func (s *pushService) WatchNotices(owner string) connectapi.NoticeSubscription {
 	return s.hub.subscribe(owner)
 }
 
-func (s *pushService) Notices(ctx context.Context, owner, after string) ([]push.Notice, error) {
-	return s.store.Notices(ctx, owner, after)
+func (s *pushService) Notices(ctx context.Context, owner, after string, kinds []push.Kind) ([]push.Notice, error) {
+	return s.store.Notices(ctx, owner, after, kinds)
 }
 
 func (s *pushService) LastNotice(ctx context.Context, owner string) (string, error) {
@@ -86,7 +88,104 @@ func (s *pushService) LastNotice(ctx context.Context, owner string) (string, err
 }
 
 func (s *pushService) SeeNotice(ctx context.Context, owner, id string) error {
-	return pushNotFound(s.store.SeeNotice(ctx, owner, id), "no such notice")
+	if err := s.store.SeeNotice(ctx, owner, id); err != nil {
+		return pushNotFound(err, "no such notice")
+	}
+	s.closed(owner, []string{id})
+	return nil
+}
+
+// closed tells apps and phones of notices that are no longer open.
+func (s *pushService) closed(owner string, ids []string) {
+	for _, id := range ids {
+		s.hub.publish(owner, connectapi.NoticeChange{Closed: id})
+	}
+	if len(ids) > 0 {
+		s.kick()
+	}
+}
+
+// open stores the trouble or the result of an agent and tells of it.
+func (s *pushService) open(ctx context.Context, n push.Notice) error {
+	n, added, closed, err := s.store.OpenState(ctx, n)
+	if err != nil {
+		return err
+	}
+	s.closed(n.Owner, closed)
+	if added {
+		s.hub.publish(n.Owner, connectapi.NoticeChange{Notice: n})
+		s.kick()
+	}
+	return nil
+}
+
+// tellTrouble keeps the trouble of a top-level agent in step with its display
+// state: it opens when the agent failed or used up its budget, and closes when the
+// agent works again. It runs on the display-state worker, which sees the states in
+// order.
+func (c *Controller) tellTrouble(childID string, prev, now displayValue) {
+	snap, ok := c.st.Get(childID)
+	if !ok || c.push == nil || !askingCapable(snap) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.baseCtx, displayStateScheduleTimeout)
+	defer cancel()
+	n := push.Notice{Kind: push.KindTrouble, Owner: snap.OwnerUserID, AgentID: childID, Agent: snap.Name}
+	switch {
+	case now.state == protocol.DisplayFailed:
+		n.Title, n.Body = "Stopped by an error", now.msg
+	case now.state == protocol.DisplayWaiting && now.on == protocol.WaitingOnOperator:
+		n.Title, n.Body = "Used up its budget", "Raise the budget to let it continue."
+	case now.state == protocol.DisplayWorking || isTrouble(prev):
+		closed, err := c.push.store.CloseState(ctx, n.Owner, childID, push.KindTrouble)
+		if err != nil {
+			slog.Warn("notices: close trouble", "childId", childID, "error", err)
+		}
+		c.push.closed(n.Owner, closed)
+		return
+	default:
+		return
+	}
+	if err := c.push.open(ctx, n); err != nil {
+		slog.Warn("notices: tell trouble", "childId", childID, "error", err)
+	}
+}
+
+func isTrouble(v displayValue) bool {
+	return v.state == protocol.DisplayFailed || v.state == protocol.DisplayWaiting && v.on == protocol.WaitingOnOperator
+}
+
+// tellResult tells the operator what a top-level agent recorded with agent_result.
+// It stays open until the operator has seen it or the agent records another one,
+// so it outlives the result on the row of the agent, which the next turn clears.
+func (c *Controller) tellResult(ctx context.Context, snap childstore.Snapshot, resultJSON string) {
+	if c.push == nil || !askingCapable(snap) {
+		return
+	}
+	text := strings.TrimSpace(strings.ToValidUTF8(strings.ReplaceAll(renderJSONPayload(resultJSON), "\x00", ""), ""))
+	title, body, _ := strings.Cut(text, "\n")
+	title = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, title))
+	if title == "" {
+		return
+	}
+	if utf8.RuneCountInString(title) > noticeMaxTitle {
+		// The whole text, because the title has only a part of its first line.
+		title, body = string([]rune(title)[:noticeMaxTitle-1])+"…", text
+	}
+	body = strings.TrimSpace(body)
+	if len(body) > noticeMaxBody {
+		body = strings.ToValidUTF8(body[:noticeMaxBody], "") + "…"
+	}
+	if err := c.push.open(ctx, push.Notice{
+		Kind: push.KindResult, Owner: snap.OwnerUserID, AgentID: snap.ChildID, Agent: snap.Name, Title: title, Body: body,
+	}); err != nil {
+		slog.Warn("notices: tell result", "childId", snap.ChildID, "error", err)
+	}
 }
 
 // childNotifier is notify_operator for one agent. Like childQuestionBinding it
@@ -140,7 +239,7 @@ func (n childNotifier) NotifyOperator(ctx context.Context, title, body string) (
 	if err != nil {
 		return "", err
 	}
-	apps := s.hub.publish(notice)
+	apps := s.hub.publish(notice.Owner, connectapi.NoticeChange{Notice: notice})
 	s.kick()
 	if s.off != "" {
 		phones = 0

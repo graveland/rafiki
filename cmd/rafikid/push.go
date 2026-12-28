@@ -271,11 +271,12 @@ func (s *pushService) compose(ctx context.Context, job pushdb.Job) (*push.Reques
 	m := push.Message{Open: count, Closed: closed}
 	result := pushdb.Result{Closed: closed}
 	if job.Kind == pushdb.JobNotice {
-		n, ok, err := s.store.UnseenNotice(ctx, d.Owner, job.Records[0])
+		n, ok, err := s.store.OpenNotice(ctx, d.Owner, job.Records[0])
 		if err != nil || !ok {
 			return nil, none, err
 		}
-		m.Kind, m.ID, m.Title, m.Body, m.Agent, m.AgentID = push.KindNotice, n.ID, n.Title, n.Body, n.Agent, n.AgentID
+		m.Kind, m.ID, m.Title, m.Body, m.Agent, m.AgentID = n.Kind, n.ID, n.Title, n.Body, n.Agent, n.AgentID
+		result.Shown = []string{n.ID}
 		return s.alert(ctx, d, m, result)
 	}
 	m.Kind = push.KindQuestion

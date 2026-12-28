@@ -836,9 +836,13 @@ impl Client {
         self.unary("SeeNotice", req).await
     }
 
-    /// What the caller's agents tell them with `notify_operator`. With
-    /// `after_id`, the last notice the caller has, the stream starts with the
-    /// later ones that were not seen, at most 50. A heartbeat follows them and
+    /// What the caller should know and need not answer. `kinds` can name "notice"
+    /// (what agents say with `notify_operator`), "trouble" (an agent failed or used
+    /// up its budget) and "result" (what it recorded with `agent_result`). Without
+    /// it only notices come, and with it also events whose `closed` is the ID of a
+    /// notice that is no longer open. With `after_id`, the last notice the caller
+    /// has, the stream starts with the later ones that are open, at most 50, and
+    /// with "n_" with all. A heartbeat follows them and
     /// comes every 15 seconds, so an `idle` window of 45 seconds or more ends the
     /// stream only when the daemon or the path to it has stopped. Nothing re-opens
     /// it; the caller does with the last notice, or before the first one with

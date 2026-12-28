@@ -5893,7 +5893,7 @@ pub struct ReportActivityRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReportActivityResponse {}
-/// Notice is something an agent tells its operator without a question. The daemon
+/// Notice is something the operator should know and need not answer. The daemon
 /// keeps it for a week.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Notice {
@@ -5911,13 +5911,24 @@ pub struct Notice {
     pub body: ::prost::alloc::string::String,
     #[prost(message, optional, tag = "6")]
     pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// kind is "notice" for what the agent said with notify_operator, "trouble" when
+    /// it failed or its budget stopped it, and "result" for what it recorded with
+    /// agent_result. New kinds can come.
+    #[prost(string, tag = "7")]
+    pub kind: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct WatchNoticesRequest {
     /// after_id is the last notice the caller has. The stream starts with the later
-    /// ones that were not seen, at most 50. Empty starts with the next new one.
+    /// ones that are open, at most 50. Empty starts with the next new one, and "n_"
+    /// with all that are open. A notice is open until it is seen (SeeNotice), its
+    /// trouble is over, or a newer result of the agent replaces it.
     #[prost(string, tag = "1")]
     pub after_id: ::prost::alloc::string::String,
+    /// kinds are the kinds the caller wants. Empty means "notice", without closed
+    /// events.
+    #[prost(string, repeated, tag = "2")]
+    pub kinds: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct NoticeEvent {
@@ -5926,7 +5937,7 @@ pub struct NoticeEvent {
     /// reconnects with it.
     #[prost(string, tag = "3")]
     pub start_id: ::prost::alloc::string::String,
-    #[prost(oneof = "notice_event::Event", tags = "1, 2")]
+    #[prost(oneof = "notice_event::Event", tags = "1, 2, 4")]
     pub event: ::core::option::Option<notice_event::Event>,
 }
 /// Nested message and enum types in `NoticeEvent`.
@@ -5939,6 +5950,9 @@ pub mod notice_event {
         /// 15 seconds.
         #[prost(bool, tag = "2")]
         Heartbeat(bool),
+        /// closed is the id of a notice that is no longer open.
+        #[prost(string, tag = "4")]
+        Closed(::prost::alloc::string::String),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

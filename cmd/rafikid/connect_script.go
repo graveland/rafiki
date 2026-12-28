@@ -216,6 +216,9 @@ func (h scriptHub) SetResult(ctx context.Context, callerID, resultJSON string) e
 		slog.Warn("persist script result", "childId", callerID, "error", err)
 	}
 	if parent, hasParent := h.c.st.ParentOf(callerID); !hasParent || parent == "" {
+		if snap, ok := h.c.st.Get(callerID); ok {
+			h.c.tellResult(ctx, snap, resultJSON)
+		}
 		h.c.publishEvent(callerID, &rafikiv1.Event{
 			ChildId: callerID,
 			Ts:      timestamppb.Now(),

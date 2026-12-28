@@ -1436,14 +1436,18 @@ class Client:
         req = _gen.control_pb.ReportActivityRequest(active=bool(active))
         self._call("ReportActivity", req, _gen.control_pb.ReportActivityResponse)
 
-    def watch_notices(self, after_id: str = "") -> "Iterator[_gen.control_pb.NoticeEvent]":
-        """Yield what the caller's agents tell them with ``notify_operator``.
+    def watch_notices(self, after_id: str = "", kinds: Iterable[str] = ()) -> "Iterator[_gen.control_pb.NoticeEvent]":
+        """Yield what the caller should know and need not answer. ``kinds`` can name
+        ``notice`` (what agents say with ``notify_operator``), ``trouble`` (an agent
+        failed or used up its budget) and ``result`` (what it recorded with
+        ``agent_result``). Without it only notices come, and with it also events
+        whose ``closed`` is the ID of a notice that is no longer open.
         With ``after_id``, the last notice you have, the stream starts with the
-        later ones that were not seen, at most 50. A ``heartbeat`` follows them
+        later ones that are open, at most 50, and with ``"n_"`` with all. A ``heartbeat`` follows them
         and comes every 15 seconds; ignore it. The iterator ends when the stream
         does: open it again with the last ``notice.id``, or, when none came yet,
         with ``start_id`` of the first heartbeat."""
-        req = _gen.control_pb.WatchNoticesRequest(after_id=after_id)
+        req = _gen.control_pb.WatchNoticesRequest(after_id=after_id, kinds=list(kinds))
         try:
             for payload in self._conn.stream("WatchNotices", req.to_dict(), read_timeout=0.0):
                 yield _gen.control_pb.NoticeEvent.from_dict(payload)
@@ -1451,8 +1455,8 @@ class Client:
             return
 
     def see_notice(self, notice_id: str) -> None:
-        """Say that the user saw a notice at a computer, so that a phone that was
-        not told of it yet stays silent."""
+        """Say that the user saw a notice. A phone that was not told of it yet stays
+        silent, and the others take it away."""
         req = _gen.control_pb.SeeNoticeRequest(id=notice_id)
         self._call("SeeNotice", req, _gen.control_pb.SeeNoticeResponse)
 

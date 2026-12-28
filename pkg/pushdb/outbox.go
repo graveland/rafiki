@@ -19,7 +19,7 @@ type JobKind int
 const (
 	// JobAlert announces the questions of the job.
 	JobAlert JobKind = iota
-	// JobNotice announces the one notice of the job.
+	// JobNotice announces the one notice of the job, of any kind.
 	JobNotice
 	// JobProposal announces the proposals of the job.
 	JobProposal
@@ -74,14 +74,14 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 			return err
 		}
 		// What the same agent asked or proposed meanwhile goes along, unless a relay said when
-		// to try it again. A notice goes alone, because its text is all there is to
+		// to try it again. Each notice goes alone, because its text is all there is to
 		// see of it on the phone.
 		rows, err := tx.Query(ctx, `UPDATE conversations.push_outbox SET claimed_until = now() + $4::interval
 			WHERE device_id = $1::uuid AND kind = $2 AND agent_id = $3
-			  AND ($2 <> $6 OR record_id = $7)
+			  AND ($2 <> ALL ($6) OR record_id = $7)
 			  AND (due_at <= now() OR attempts = 0) AND (claimed_until IS NULL OR claimed_until < now())
 			RETURNING id, version, record_id, attempts, created_at < now() - $5::interval`,
-			deviceID, kind, agentID, claimFor, maxAge, rowNotice, recordID)
+			deviceID, kind, agentID, claimFor, maxAge, push.NoticeKinds, recordID)
 		if err != nil {
 			return err
 		}
@@ -102,7 +102,7 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 		switch kind {
 		case rowQuestion:
 			job.Kind = JobAlert
-		case rowNotice:
+		case rowNotice, rowTrouble, rowResult:
 			job.Kind = JobNotice
 		case rowMemory:
 			job.Kind = JobProposal
@@ -176,14 +176,20 @@ func (s *Store) Proposals(ctx context.Context, owner string, ids []string) ([]Wa
 	return out, nil
 }
 
-// Count returns how many questions wait behind the permit of d. Two users of this
-// server can share a phone, and the relay keeps one number for each permit.
-// Users who turned the number off are left out.
+// Count returns how many things wait behind the permit of d: questions, and the
+// proposals and results of phones that are told of them. Two users of this server
+// can share a phone, and the relay keeps one number for each permit. Users who
+// turned the number off are left out.
 func (s *Store) Count(ctx context.Context, d push.Device) (int, error) {
 	var n int
-	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM conversations.question q
-		WHERE q.owner IN (SELECT owner FROM conversations.push_device_live WHERE relay = $1 AND permit = $2 AND badge)
-		  AND `+waitingSQL, d.Relay, d.Permit).Scan(&n); err != nil {
+	if err := s.pool.QueryRow(ctx, `SELECT coalesce(sum(
+		       (SELECT count(*) FROM conversations.question q WHERE q.owner = d.owner AND `+waitingSQL+`)
+		     + CASE WHEN $3 = ANY (d.kinds) THEN (SELECT count(*) FROM conversations.memory m
+		          WHERE m.owner_user_id = d.owner::uuid AND `+proposedSQL+`) ELSE 0 END
+		     + CASE WHEN $4 = ANY (d.kinds) THEN (SELECT count(*) FROM conversations.operator_notice n
+		          WHERE n.owner = d.owner AND n.kind = $4 AND `+openNoticeSQL+`) ELSE 0 END), 0)::int
+		  FROM conversations.push_device_live d WHERE d.relay = $1 AND d.permit = $2 AND d.badge`,
+		d.Relay, d.Permit, rowMemory, rowResult).Scan(&n); err != nil {
 		return 0, fmt.Errorf("pushdb: count: %w", err)
 	}
 	return n, nil

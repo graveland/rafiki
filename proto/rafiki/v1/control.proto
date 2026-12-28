@@ -3992,7 +3992,7 @@ message ReportActivityRequest {
   bool active = 1;
 }
 message ReportActivityResponse {}
-// Notice is something an agent tells its operator without a question. The daemon
+// Notice is something the operator should know and need not answer. The daemon
 // keeps it for a week.
 message Notice {
   string id = 1;
@@ -4003,11 +4003,20 @@ message Notice {
   // body is markdown and can be empty.
   string body = 5;
   google.protobuf.Timestamp created_at = 6;
+  // kind is "notice" for what the agent said with notify_operator, "trouble" when
+  // it failed or its budget stopped it, and "result" for what it recorded with
+  // agent_result. New kinds can come.
+  string kind = 7;
 }
 message WatchNoticesRequest {
   // after_id is the last notice the caller has. The stream starts with the later
-  // ones that were not seen, at most 50. Empty starts with the next new one.
+  // ones that are open, at most 50. Empty starts with the next new one, and "n_"
+  // with all that are open. A notice is open until it is seen (SeeNotice), its
+  // trouble is over, or a newer result of the agent replaces it.
   string after_id = 1;
+  // kinds are the kinds the caller wants. Empty means "notice", without closed
+  // events.
+  repeated string kinds = 2;
 }
 message NoticeEvent {
   oneof event {
@@ -4015,6 +4024,8 @@ message NoticeEvent {
     // heartbeat follows the notices the stream starts with, and then comes every
     // 15 seconds.
     bool heartbeat = 2;
+    // closed is the id of a notice that is no longer open.
+    string closed = 4;
   }
   // start_id is set on the first heartbeat of a stream: the after_id it began
   // with, or the newest notice there was. A caller that has got no notice yet

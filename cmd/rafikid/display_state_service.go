@@ -335,6 +335,7 @@ func (c *Controller) publishOneDisplayState(childID string) {
 	c.displayLast[childID] = v
 	c.displayMu.Unlock()
 
+	c.tellTrouble(childID, prev, v)
 	c.publishEvent(childID, &rafikiv1.Event{
 		ChildId: childID,
 		Ts:      timestamppb.Now(),

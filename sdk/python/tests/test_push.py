@@ -73,3 +73,5 @@ def test_watch_notices_asks_for_the_later_ones_and_yields_events():
     assert asked == [("WatchNotices", {"afterId": "n_1"})]
     assert events[0].notice.title == "Deployed"
     assert events[1].heartbeat is True
+    list(client.watch_notices("n_", kinds=["result"]))
+    assert asked[1] == ("WatchNotices", {"afterId": "n_", "kinds": ["result"]})

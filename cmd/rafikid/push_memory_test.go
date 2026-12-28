@@ -54,6 +54,20 @@ func (f *pushFixture) decide(store *recalldb.Store, human context.Context, path 
 	f.t.Fatalf("no proposal for %s", path)
 }
 
+// ended checks that the phone gets the number count and hears that id is closed.
+func (f *pushFixture) ended(count int, id string) {
+	f.t.Helper()
+	got := f.step()
+	f.c.Eq(2, len(got))
+	for _, seen := range got {
+		if seen.Kind == "count" {
+			f.c.Eq(count, *seen.Count)
+		} else {
+			f.c.EqDeep([]string{id}, f.open(seen).Closed)
+		}
+	}
+}
+
 func TestPushTellsOfProposalsAndTheirEnd(t *testing.T) {
 	f := newPushFixture(t)
 	store, agent, human := f.memories()
@@ -71,16 +85,13 @@ func TestPushTellsOfProposalsAndTheirEnd(t *testing.T) {
 	m := f.open(got[0])
 	f.c.True(m.Kind == push.KindMemory && m.ID == style.ID && m.Title == "user.auto-load.style" && m.Body == "Be terse." && m.AgentID == "c_push", "%+v", m)
 	f.c.EqDeep([]string{deploy.ID}, m.Also)
-	f.c.True(*got[0].Count == 1, "the number counts questions")
+	f.c.Eq(3, *got[0].Count)
 
 	// A rejected new memory leaves a tombstone, and an approved one stays.
 	f.decide(store, human, "user.auto-load.deploy", false)
-	got = f.step()
-	f.c.True(len(got) == 1 && got[0].Kind == "background", "%+v", got)
-	f.c.EqDeep([]string{deploy.ID}, f.open(got[0]).Closed)
+	f.ended(2, deploy.ID)
 	f.decide(store, human, "user.auto-load.style", true)
-	got = f.step()
-	f.c.EqDeep([]string{style.ID}, f.open(got[0]).Closed)
+	f.ended(1, style.ID)
 
 	f.c.NoError(store.DeleteMemory(agent, f.caller.Owner, "user.auto-load.style"))
 	got = f.step()

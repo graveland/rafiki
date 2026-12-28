@@ -31,6 +31,10 @@ const (
 	// KindMemory is a change of a standing instruction that an agent proposes and
 	// the operator approves or rejects.
 	KindMemory Kind = "memory"
+	// KindTrouble says that a top-level agent failed or that its budget stopped it.
+	KindTrouble Kind = "trouble"
+	// KindResult is what a top-level agent recorded with agent_result.
+	KindResult Kind = "result"
 	// KindTest is the text of the test button. It is not a choice of a phone.
 	KindTest Kind = "test"
 	// KindClosed carries only IDs that no longer wait, for the app to take their
@@ -39,7 +43,10 @@ const (
 )
 
 // Kinds are the kinds a phone can choose, in the order an app shows them.
-var Kinds = []Kind{KindQuestion, KindNotice, KindMemory}
+var Kinds = []Kind{KindQuestion, KindNotice, KindMemory, KindTrouble, KindResult}
+
+// NoticeKinds are the kinds that a Notice can have.
+var NoticeKinds = []Kind{KindNotice, KindTrouble, KindResult}
 
 // ValidKind reports whether a phone can choose k.
 func ValidKind(k Kind) bool { return slices.Contains(Kinds, k) }
@@ -116,9 +123,11 @@ type Device struct {
 	LastErrorAt   *time.Time
 }
 
-// Notice is what an agent tells its operator with notify_operator.
+// Notice is something the operator should know and need not answer: what an agent
+// says with notify_operator, its trouble, or its result.
 type Notice struct {
 	ID      string
+	Kind    Kind
 	Owner   string
 	AgentID string
 	// Agent is the name the agent had.

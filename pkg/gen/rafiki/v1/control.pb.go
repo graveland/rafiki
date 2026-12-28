@@ -27126,7 +27126,7 @@ func (*ReportActivityResponse) Descriptor() ([]byte, []int) {
 	return file_rafiki_v1_control_proto_rawDescGZIP(), []int{396}
 }
 
-// Notice is something an agent tells its operator without a question. The daemon
+// Notice is something the operator should know and need not answer. The daemon
 // keeps it for a week.
 type Notice struct {
 	state   protoimpl.MessageState `protogen:"open.v1"`
@@ -27136,8 +27136,12 @@ type Notice struct {
 	AgentName string `protobuf:"bytes,3,opt,name=agent_name,json=agentName,proto3" json:"agent_name,omitempty"`
 	Title     string `protobuf:"bytes,4,opt,name=title,proto3" json:"title,omitempty"`
 	// body is markdown and can be empty.
-	Body          string                 `protobuf:"bytes,5,opt,name=body,proto3" json:"body,omitempty"`
-	CreatedAt     *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	Body      string                 `protobuf:"bytes,5,opt,name=body,proto3" json:"body,omitempty"`
+	CreatedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=created_at,json=createdAt,proto3" json:"created_at,omitempty"`
+	// kind is "notice" for what the agent said with notify_operator, "trouble" when
+	// it failed or its budget stopped it, and "result" for what it recorded with
+	// agent_result. New kinds can come.
+	Kind          string `protobuf:"bytes,7,opt,name=kind,proto3" json:"kind,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -27214,11 +27218,23 @@ func (x *Notice) GetCreatedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+func (x *Notice) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
 type WatchNoticesRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// after_id is the last notice the caller has. The stream starts with the later
-	// ones that were not seen, at most 50. Empty starts with the next new one.
-	AfterId       string `protobuf:"bytes,1,opt,name=after_id,json=afterId,proto3" json:"after_id,omitempty"`
+	// ones that are open, at most 50. Empty starts with the next new one, and "n_"
+	// with all that are open. A notice is open until it is seen (SeeNotice), its
+	// trouble is over, or a newer result of the agent replaces it.
+	AfterId string `protobuf:"bytes,1,opt,name=after_id,json=afterId,proto3" json:"after_id,omitempty"`
+	// kinds are the kinds the caller wants. Empty means "notice", without closed
+	// events.
+	Kinds         []string `protobuf:"bytes,2,rep,name=kinds,proto3" json:"kinds,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -27260,12 +27276,20 @@ func (x *WatchNoticesRequest) GetAfterId() string {
 	return ""
 }
 
+func (x *WatchNoticesRequest) GetKinds() []string {
+	if x != nil {
+		return x.Kinds
+	}
+	return nil
+}
+
 type NoticeEvent struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// Types that are valid to be assigned to Event:
 	//
 	//	*NoticeEvent_Notice
 	//	*NoticeEvent_Heartbeat
+	//	*NoticeEvent_Closed
 	Event isNoticeEvent_Event `protobuf_oneof:"event"`
 	// start_id is set on the first heartbeat of a stream: the after_id it began
 	// with, or the newest notice there was. A caller that has got no notice yet
@@ -27330,6 +27354,15 @@ func (x *NoticeEvent) GetHeartbeat() bool {
 	return false
 }
 
+func (x *NoticeEvent) GetClosed() string {
+	if x != nil {
+		if x, ok := x.Event.(*NoticeEvent_Closed); ok {
+			return x.Closed
+		}
+	}
+	return ""
+}
+
 func (x *NoticeEvent) GetStartId() string {
 	if x != nil {
 		return x.StartId
@@ -27351,9 +27384,16 @@ type NoticeEvent_Heartbeat struct {
 	Heartbeat bool `protobuf:"varint,2,opt,name=heartbeat,proto3,oneof"`
 }
 
+type NoticeEvent_Closed struct {
+	// closed is the id of a notice that is no longer open.
+	Closed string `protobuf:"bytes,4,opt,name=closed,proto3,oneof"`
+}
+
 func (*NoticeEvent_Notice) isNoticeEvent_Event() {}
 
 func (*NoticeEvent_Heartbeat) isNoticeEvent_Event() {}
+
+func (*NoticeEvent_Closed) isNoticeEvent_Event() {}
 
 type SeeNoticeRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -30156,7 +30196,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x10TestPushResponse\"/\n" +
 	"\x15ReportActivityRequest\x12\x16\n" +
 	"\x06active\x18\x01 \x01(\bR\x06active\"\x18\n" +
-	"\x16ReportActivityResponse\"\xb7\x01\n" +
+	"\x16ReportActivityResponse\"\xcb\x01\n" +
 	"\x06Notice\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x19\n" +
 	"\bagent_id\x18\x02 \x01(\tR\aagentId\x12\x1d\n" +
@@ -30165,12 +30205,15 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x05title\x18\x04 \x01(\tR\x05title\x12\x12\n" +
 	"\x04body\x18\x05 \x01(\tR\x04body\x129\n" +
 	"\n" +
-	"created_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\"0\n" +
+	"created_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\tcreatedAt\x12\x12\n" +
+	"\x04kind\x18\a \x01(\tR\x04kind\"F\n" +
 	"\x13WatchNoticesRequest\x12\x19\n" +
-	"\bafter_id\x18\x01 \x01(\tR\aafterId\"~\n" +
+	"\bafter_id\x18\x01 \x01(\tR\aafterId\x12\x14\n" +
+	"\x05kinds\x18\x02 \x03(\tR\x05kinds\"\x98\x01\n" +
 	"\vNoticeEvent\x12+\n" +
 	"\x06notice\x18\x01 \x01(\v2\x11.rafiki.v1.NoticeH\x00R\x06notice\x12\x1e\n" +
-	"\theartbeat\x18\x02 \x01(\bH\x00R\theartbeat\x12\x19\n" +
+	"\theartbeat\x18\x02 \x01(\bH\x00R\theartbeat\x12\x18\n" +
+	"\x06closed\x18\x04 \x01(\tH\x00R\x06closed\x12\x19\n" +
 	"\bstart_id\x18\x03 \x01(\tR\astartIdB\a\n" +
 	"\x05event\"\"\n" +
 	"\x10SeeNoticeRequest\x12\x0e\n" +
@@ -31657,6 +31700,7 @@ func file_rafiki_v1_control_proto_init() {
 	file_rafiki_v1_control_proto_msgTypes[399].OneofWrappers = []any{
 		(*NoticeEvent_Notice)(nil),
 		(*NoticeEvent_Heartbeat)(nil),
+		(*NoticeEvent_Closed)(nil),
 	}
 	type x struct{}
 	out := protoimpl.TypeBuilder{

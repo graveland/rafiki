@@ -12757,6 +12757,7 @@ class Notice:
     title: str = ""
     body: str = ""
     created_at: Optional[datetime.datetime] = None
+    kind: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -12772,6 +12773,8 @@ class Notice:
             out["body"] = self.body
         if self.created_at is not None:
             out["createdAt"] = _ts_out(self.created_at)
+        if self.kind != "":
+            out["kind"] = self.kind
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "Notice":
@@ -12794,16 +12797,22 @@ class Notice:
         _v = _d.get("createdAt")
         if _v is not None:
             obj.created_at = _ts_in(_v, "createdAt")
+        _v = _d.get("kind")
+        if _v is not None:
+            obj.kind = _v
         return obj
 
 @dataclasses.dataclass
 class WatchNoticesRequest:
     after_id: str = ""
+    kinds: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
         if self.after_id != "":
             out["afterId"] = self.after_id
+        if self.kinds:
+            out["kinds"] = [x for x in self.kinds]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "WatchNoticesRequest":
@@ -12811,25 +12820,31 @@ class WatchNoticesRequest:
         _v = _d.get("afterId")
         if _v is not None:
             obj.after_id = _v
+        _v = _d.get("kinds")
+        if _v is not None:
+            obj.kinds = [x for x in _v]
         return obj
 
 @dataclasses.dataclass
 class NoticeEvent:
     notice: Optional[Notice] = None
     heartbeat: Optional[bool] = None
+    closed: Optional[str] = None
     start_id: str = ""
 
     def to_dict(self) -> dict:
         out = {}
         if self.start_id != "":
             out["startId"] = self.start_id
-        _set_event = [x for x in (self.notice, self.heartbeat) if x is not None]
+        _set_event = [x for x in (self.notice, self.heartbeat, self.closed) if x is not None]
         if len(_set_event) > 1:
             raise ValueError("NoticeEvent: at most one arm of oneof 'event' may be set")
         if self.notice is not None:
             out["notice"] = self.notice.to_dict()
         if self.heartbeat is not None:
             out["heartbeat"] = self.heartbeat
+        if self.closed is not None:
+            out["closed"] = self.closed
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "NoticeEvent":
@@ -12840,6 +12855,9 @@ class NoticeEvent:
         _v = _d.get("heartbeat")
         if _v is not None:
             obj.heartbeat = _v
+        _v = _d.get("closed")
+        if _v is not None:
+            obj.closed = _v
         _v = _d.get("startId")
         if _v is not None:
             obj.start_id = _v

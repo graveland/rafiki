@@ -1248,8 +1248,8 @@ call at all — and is described under "Owner isolation between users" below.
 | `DeletePushDevice` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner; a device id is looked up under that owner | Remove one of the caller's phones; an unknown id is `CodeNotFound` |
 | `TestPush` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner; a device id is looked up under that owner | Send a test notification to one phone and answer when Apple took it. `CodeFailedPrecondition` when the phone gets no notifications or the relay refused, `CodeUnavailable` when the relay or Apple did not answer |
 | `ReportActivity` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | The caller is at a computer with the app open (`active`), or has just left it. An app repeats it every minute, and one report counts for 90 seconds |
-| `WatchNotices` | server-streaming · namedUser | exempt: owner is the caller's own user id; no request field names an owner | What the caller's agents say with `notify_operator`. With `after_id` the stream starts with the later notices that were not seen, at most 50, oldest first; without it, with the next new one. A `heartbeat` follows, with `start_id`, the `after_id` for a reconnect before the first notice, and then comes every 15 seconds. Daemon-local, like `WatchQuestions`: a notice stored through another daemon arrives on the next reconnect with `after_id`. A subscriber that falls behind gets `CodeResourceExhausted` |
-| `SeeNotice` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner; a notice id is looked up under that owner | The caller saw a notice at a computer. It leaves later `WatchNotices` backlogs, and a phone that was not told of it yet is not told; an unknown id is `CodeNotFound` |
+| `WatchNotices` | server-streaming · namedUser | exempt: owner is the caller's own user id; no request field names an owner | What the caller should know and need not answer, of the given `kinds` (default `notice`). With `after_id` the stream starts with the later notices that are open, at most 50, oldest first (`n_` for all); without it, with the next new one. With `kinds`, `closed` is the id of a notice that is no longer open. A `heartbeat` follows, with `start_id`, the `after_id` for a reconnect before the first notice, and then comes every 15 seconds. Daemon-local, like `WatchQuestions`: a notice stored through another daemon arrives on the next reconnect with `after_id`. A subscriber that falls behind gets `CodeResourceExhausted` |
+| `SeeNotice` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner; a notice id is looked up under that owner | The caller saw a notice. It leaves later `WatchNotices` backlogs, a phone that was not told of it yet is not told, and the others take it away; an unknown id is `CodeNotFound` |
 | `PutMcpDefinition` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Create or update one of the CALLER's MCP server definitions (an upsert by `name`; the daemon assigns `version` and bumps it on every edit). `method` is `http` or `stdio`; `url`, `argv`, `executor` (machine name or id when writing), `headers` and `env` carry the rest, with `{secret:<name>.<field>}` references allowed in header and env values only. Invalid input is `CodeInvalidArgument` before the store is touched, and no error quotes a header or env value. A child credential is refused. See §"Per-user MCP definitions" |
 | `ListMcpDefinitions` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | The caller's live definitions plus the daemon host's central mcp.json entries. Each row carries its definition (the executor is the resolved machine name when reading), `version`, `updated_at` and cached connection state (`tool_count` unset until a connection succeeded, `tools_at`, `executor_connected` set only with an executor); a central entry carries `name`, `method` and `replaced` |
 | `DeleteMcpDefinition` | unary · namedUser | exempt: owner is the caller's own user id; no request field names an owner | Tombstone one of the caller's definitions by `name`; an unknown name is `CodeNotFound`. A child credential is refused |
@@ -3448,7 +3448,7 @@ spending the caller's keys on or off.
 
 ### Push notifications (`GetPushSetup`, `PutPushDevice`, `ListPushDevices`, `DeletePushDevice`, `TestPush`, `ReportActivity`, `WatchNotices`, `SeeNotice`)
 
-The daemon tells phones of questions, notices and memory proposals through a relay that holds Apple's push key
+The daemon tells phones of questions, memory proposals and notices through a relay that holds Apple's push key
 ([Push notifications](../guide/push.md)). An app calls `GetPushSetup`, asks the
 relay for a permit for `server_key`, and hands the permit to the daemon with
 `PutPushDevice`, together with the X25519 key that messages are encrypted for.
@@ -3465,8 +3465,12 @@ revoked anywhere ends the notifications at once.
 does not have these verbs answers `CodeUnimplemented`, which means the same as
 `off`.
 
-A **notice** is made by the `notify_operator` tool only; no RPC makes one. It is
-kept in `conversations.operator_notice` for a week. An app on a computer reads
+A **notice** is something the operator need not answer. Its `kind` is `notice` for
+what an agent said with `notify_operator`, `trouble` when a top-level agent failed or
+its budget stopped it, and `result` for what it recorded with `agent_result`; no RPC
+makes one. It is open until `SeeNotice`. Trouble also closes when the agent works
+again, and a result when the agent records another one. A caller of `WatchNotices`
+that names no `kinds` gets the first kind only and no `closed` events. A notice is kept in `conversations.operator_notice` for a week. An app on a computer reads
 `WatchNotices`, shows each notice, and calls `SeeNotice` when somebody is there to
 see it. While `ReportActivity` is current the phone waits 45 seconds for that.
 

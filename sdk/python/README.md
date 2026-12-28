@@ -260,7 +260,7 @@ for phone in c.list_push_devices():        # phone.state: PUSH_DEVICE_STATE_ACTI
     c.test_push(phone.id)
 c.delete_push_device(phone.id)
 c.report_activity()                        # at a computer: notifications wait 45 seconds
-for event in c.watch_notices():            # what agents tell you with notify_operator
+for event in c.watch_notices():            # what agents tell you; kinds=["trouble", "result"] for more
     if event.notice.id:
         print(event.notice.agent_name, event.notice.title)
         c.see_notice(event.notice.id)      # seen here: the phone stays silent

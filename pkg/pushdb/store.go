@@ -53,18 +53,20 @@ const (
 	claimLock = 0x70757368 // "push"
 )
 
-// The kinds of outbox rows. Rows of kind question, notice and memory can lead to a notification;
-// the others say that a number or a closed record is to be told.
+// The kinds of outbox rows. Each kind a phone can choose leads to a notification; the
+// others say that a number or a closed record is to be told.
 const (
 	rowQuestion = string(push.KindQuestion)
 	rowNotice   = string(push.KindNotice)
 	rowMemory   = string(push.KindMemory)
+	rowTrouble  = string(push.KindTrouble)
+	rowResult   = string(push.KindResult)
 	rowClosed   = string(push.KindClosed)
 	rowCount    = "count"
 )
 
 // rowKinds are the kinds this version sends.
-var rowKinds = []string{rowQuestion, rowNotice, rowMemory, rowClosed, rowCount}
+var rowKinds = []string{rowQuestion, rowNotice, rowMemory, rowTrouble, rowResult, rowClosed, rowCount}
 
 // ErrNotFound means that the user has no such phone.
 var ErrNotFound = errors.New("pushdb: no such device")
@@ -259,21 +261,22 @@ func (s *Store) QuestionChangedTx(ctx context.Context, tx pgx.Tx, q questions.Qu
 	if q.AwaitingOperator() {
 		return waitsTx(ctx, tx, rowQuestion, q.Owner, q.ID, q.AskedBy)
 	}
-	return closedTx(ctx, tx, rowQuestion, q.Owner, q.ID)
+	return closedTx(ctx, tx, rowQuestion, true, q.Owner, q.ID)
 }
 
-// ProposalChangedTx does the same for a proposed change of an instruction. The
-// number on the icon counts questions only.
+// ProposalChangedTx does the same for a proposed change of an instruction.
 func (s *Store) ProposalChangedTx(ctx context.Context, tx pgx.Tx, p recalldb.Proposal) error {
 	if p.Waits {
 		return waitsTx(ctx, tx, rowMemory, p.Owner, p.MemoryID, p.AgentID)
 	}
-	return closedTx(ctx, tx, rowMemory, p.Owner, p.MemoryID)
+	return closedTx(ctx, tx, rowMemory, true, p.Owner, p.MemoryID)
 }
 
 // waitsTx queues a record that began to wait for owner, or changed while it does.
 func waitsTx(ctx context.Context, tx pgx.Tx, kind, owner, id, agentID string) error {
-	// The number is due after the notification, which carries it as well.
+	// The number is due after the notification, which carries it as well. It has a row
+	// of its own for phones that are not told of questions. The other kinds count only
+	// for phones that are told of them.
 	_, err := tx.Exec(ctx, `WITH due AS (
 		SELECT now() + CASE WHEN EXISTS (SELECT 1 FROM conversations.push_activity a
 		                                  WHERE a.owner = $1 AND a.active_until > now())
@@ -296,10 +299,12 @@ func waitsTx(ctx context.Context, tx pgx.Tx, kind, owner, id, agentID string) er
 	return nil
 }
 
-// closedTx queues that a record no longer waits.
-func closedTx(ctx context.Context, tx pgx.Tx, kind, owner, id string) error {
+// closedTx queues that a record no longer waits. counts says whether that changes the
+// number on the icon.
+func closedTx(ctx context.Context, tx pgx.Tx, kind string, counts bool, owner, id string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO conversations.push_outbox (device_id, kind, due_at)
-		SELECT d.id, $3, now() + $5::interval FROM conversations.push_device_live d WHERE d.owner = $1 AND d.badge AND $7
+		SELECT d.id, $3, now() + $5::interval FROM conversations.push_device_live d 
+		 WHERE d.owner = $1 AND d.badge AND $7 AND ($8 = ANY (d.kinds) OR $8 = $9)
 		UNION ALL
 		SELECT d.id, $4, greatest(now() + $5::interval, d.last_background_at + $6::interval)
 		  FROM conversations.push_device_live d
@@ -308,7 +313,7 @@ func closedTx(ctx context.Context, tx pgx.Tx, kind, owner, id string) error {
 		ON CONFLICT (device_id, kind, record_id) DO UPDATE
 		   SET version = push_outbox.version + 1, created_at = now(),
 		       due_at = greatest(push_outbox.due_at, excluded.due_at)`,
-		owner, id, rowCount, rowClosed, settle, backgroundEvery, kind == rowQuestion)
+		owner, id, rowCount, rowClosed, settle, backgroundEvery, counts, kind, rowQuestion)
 	if err != nil {
 		return fmt.Errorf("pushdb: queue closed %s: %w", kind, err)
 	}
@@ -325,7 +330,8 @@ const proposedSQL = `(m.pending_body IS NOT NULL AND m.deleted_at IS NULL)`
 // a memory is a UUID, and that of a question is not.
 const shownWaitsSQL = `(EXISTS (SELECT 1 FROM conversations.question q WHERE q.id = s.record_id AND ` + waitingSQL + `)
 	OR EXISTS (SELECT 1 FROM conversations.memory m
-	            WHERE m.id = CASE WHEN length(s.record_id) = 36 THEN s.record_id::uuid END AND ` + proposedSQL + `))`
+	            WHERE m.id = CASE WHEN length(s.record_id) = 36 THEN s.record_id::uuid END AND ` + proposedSQL + `)
+	OR EXISTS (SELECT 1 FROM conversations.operator_notice n WHERE n.id = s.record_id AND ` + openNoticeSQL + `))`
 
 func (s *Store) inTx(ctx context.Context, fn func(pgx.Tx) error) error {
 	return pgx.BeginFunc(ctx, s.pool, fn)

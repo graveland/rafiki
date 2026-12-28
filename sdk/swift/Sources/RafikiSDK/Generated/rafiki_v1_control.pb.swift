@@ -11702,7 +11702,7 @@ public nonisolated struct Rafiki_V1_ReportActivityResponse: Sendable {
   public init() {}
 }
 
-/// Notice is something an agent tells its operator without a question. The daemon
+/// Notice is something the operator should know and need not answer. The daemon
 /// keeps it for a week.
 public nonisolated struct Rafiki_V1_Notice: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
@@ -11730,6 +11730,11 @@ public nonisolated struct Rafiki_V1_Notice: Sendable {
   /// Clears the value of `createdAt`. Subsequent reads from it will return its default value.
   public mutating func clearCreatedAt() {self._createdAt = nil}
 
+  /// kind is "notice" for what the agent said with notify_operator, "trouble" when
+  /// it failed or its budget stopped it, and "result" for what it recorded with
+  /// agent_result. New kinds can come.
+  public var kind: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -11743,8 +11748,14 @@ public nonisolated struct Rafiki_V1_WatchNoticesRequest: Sendable {
   // methods supported on all messages.
 
   /// after_id is the last notice the caller has. The stream starts with the later
-  /// ones that were not seen, at most 50. Empty starts with the next new one.
+  /// ones that are open, at most 50. Empty starts with the next new one, and "n_"
+  /// with all that are open. A notice is open until it is seen (SeeNotice), its
+  /// trouble is over, or a newer result of the agent replaces it.
   public var afterID: String = String()
+
+  /// kinds are the kinds the caller wants. Empty means "notice", without closed
+  /// events.
+  public var kinds: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -11776,6 +11787,15 @@ public nonisolated struct Rafiki_V1_NoticeEvent: Sendable {
     set {event = .heartbeat(newValue)}
   }
 
+  /// closed is the id of a notice that is no longer open.
+  public var closed: String {
+    get {
+      if case .closed(let v)? = event {return v}
+      return String()
+    }
+    set {event = .closed(newValue)}
+  }
+
   /// start_id is set on the first heartbeat of a stream: the after_id it began
   /// with, or the newest notice there was. A caller that has got no notice yet
   /// reconnects with it.
@@ -11788,6 +11808,8 @@ public nonisolated struct Rafiki_V1_NoticeEvent: Sendable {
     /// heartbeat follows the notices the stream starts with, and then comes every
     /// 15 seconds.
     case heartbeat(Bool)
+    /// closed is the id of a notice that is no longer open.
+    case closed(String)
 
   }
 
@@ -30406,7 +30428,7 @@ nonisolated extension Rafiki_V1_ReportActivityResponse: SwiftProtobuf.Message, S
 
 nonisolated extension Rafiki_V1_Notice: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".Notice"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}agent_id\0\u{3}agent_name\0\u{1}title\0\u{1}body\0\u{3}created_at\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}id\0\u{3}agent_id\0\u{3}agent_name\0\u{1}title\0\u{1}body\0\u{3}created_at\0\u{1}kind\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -30420,6 +30442,7 @@ nonisolated extension Rafiki_V1_Notice: SwiftProtobuf.Message, SwiftProtobuf._Me
       case 4: try { try decoder.decodeSingularStringField(value: &self.title) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self.body) }()
       case 6: try { try decoder.decodeSingularMessageField(value: &self._createdAt) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.kind) }()
       default: break
       }
     }
@@ -30448,6 +30471,9 @@ nonisolated extension Rafiki_V1_Notice: SwiftProtobuf.Message, SwiftProtobuf._Me
     try { if let v = self._createdAt {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
     } }()
+    if !self.kind.isEmpty {
+      try visitor.visitSingularStringField(value: self.kind, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -30458,6 +30484,7 @@ nonisolated extension Rafiki_V1_Notice: SwiftProtobuf.Message, SwiftProtobuf._Me
     if lhs.title != rhs.title {return false}
     if lhs.body != rhs.body {return false}
     if lhs._createdAt != rhs._createdAt {return false}
+    if lhs.kind != rhs.kind {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -30465,7 +30492,7 @@ nonisolated extension Rafiki_V1_Notice: SwiftProtobuf.Message, SwiftProtobuf._Me
 
 nonisolated extension Rafiki_V1_WatchNoticesRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".WatchNoticesRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}after_id\0\u{1}kinds\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -30474,6 +30501,7 @@ nonisolated extension Rafiki_V1_WatchNoticesRequest: SwiftProtobuf.Message, Swif
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.afterID) }()
+      case 2: try { try decoder.decodeRepeatedStringField(value: &self.kinds) }()
       default: break
       }
     }
@@ -30483,11 +30511,15 @@ nonisolated extension Rafiki_V1_WatchNoticesRequest: SwiftProtobuf.Message, Swif
     if !self.afterID.isEmpty {
       try visitor.visitSingularStringField(value: self.afterID, fieldNumber: 1)
     }
+    if !self.kinds.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.kinds, fieldNumber: 2)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Rafiki_V1_WatchNoticesRequest, rhs: Rafiki_V1_WatchNoticesRequest) -> Bool {
     if lhs.afterID != rhs.afterID {return false}
+    if lhs.kinds != rhs.kinds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -30495,7 +30527,7 @@ nonisolated extension Rafiki_V1_WatchNoticesRequest: SwiftProtobuf.Message, Swif
 
 nonisolated extension Rafiki_V1_NoticeEvent: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".NoticeEvent"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}notice\0\u{1}heartbeat\0\u{3}start_id\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}notice\0\u{1}heartbeat\0\u{3}start_id\0\u{1}closed\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -30525,6 +30557,14 @@ nonisolated extension Rafiki_V1_NoticeEvent: SwiftProtobuf.Message, SwiftProtobu
         }
       }()
       case 3: try { try decoder.decodeSingularStringField(value: &self.startID) }()
+      case 4: try {
+        var v: String?
+        try decoder.decodeSingularStringField(value: &v)
+        if let v = v {
+          if self.event != nil {try decoder.handleConflictingOneOf()}
+          self.event = .closed(v)
+        }
+      }()
       default: break
       }
     }
@@ -30544,11 +30584,14 @@ nonisolated extension Rafiki_V1_NoticeEvent: SwiftProtobuf.Message, SwiftProtobu
       guard case .heartbeat(let v)? = self.event else { preconditionFailure() }
       try visitor.visitSingularBoolField(value: v, fieldNumber: 2)
     }()
-    case nil: break
+    default: break
     }
     if !self.startID.isEmpty {
       try visitor.visitSingularStringField(value: self.startID, fieldNumber: 3)
     }
+    try { if case .closed(let v)? = self.event {
+      try visitor.visitSingularStringField(value: v, fieldNumber: 4)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
