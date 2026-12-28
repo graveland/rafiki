@@ -65,7 +65,8 @@ func Fuse(lists [][]Hit, limit int) []Hit {
 // search of memories alone puts the path matches first: whoever types a part of a
 // path looks for those. Among conversations they are one list of several, because a
 // common word is in many paths. Embedding failures degrade to
-// BM25-only; they surface in the returned error only when BM25 fails too.
+// BM25-only, as does an endpoint that takes longer than SearchEmbedWait; they
+// surface in the returned error only when BM25 fails too.
 func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit int) ([]Hit, error) {
 	// Validate before embedding or skipping sources for a caller without a memory owner.
 	if q.Under != "" {
@@ -85,7 +86,9 @@ func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit in
 	var embErr error
 	if emb != nil {
 		ec := providerkeys.WithSelection(ctx, searchOwner(q), searchEmbedSelection(embedProvider(emb)))
+		ec, cancel := context.WithTimeout(ec, SearchEmbedWait)
 		vecs, err := emb.Embed(ec, []string{q.Text})
+		cancel()
 		if err != nil {
 			// A query embedding that cannot use the searching user's key falls
 			// back to keyword search and never blocks the key.

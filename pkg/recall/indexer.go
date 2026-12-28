@@ -56,6 +56,10 @@ type Indexer struct {
 	ownerlessMu    sync.Mutex
 	ownerlessUntil time.Time
 
+	// embedRows is how many rows the next embeddings request carries. Only the
+	// embed pass uses it, and passes do not overlap.
+	embedRows int
+
 	stats indexerCounters
 }
 
@@ -115,6 +119,7 @@ func NewIndexer(o IndexerOptions) *Indexer {
 		nudge:       make(chan struct{}, 1),
 		marked:      make(chan struct{}, 1),
 		dirty:       make(map[string]struct{}),
+		embedRows:   EmbedBatchSize,
 	}
 }
 
@@ -414,10 +419,10 @@ func embedSelectionContext(ctx context.Context, provider, owner, keyName string)
 	return providerkeys.WithSelection(ctx, owner, sel)
 }
 
-// embedPass embeds pending rows in EmbedBatchSize chunks, at most
-// embedBatchesPerTick chunks per pass so extraction and summaries are not
+// embedPass embeds pending rows in batches of EmbedBatchSize, at most
+// embedBatchesPerTick batches per pass so extraction and summaries are not
 // starved. A fetched batch is grouped by (owner, key name) and each group is
-// one request carrying its selection. With a provider configured, a group
+// sent in requests carrying its selection, usually one (see embedGroup). With a provider configured, a group
 // whose request fails is deferred out of the pending query (not dropped or
 // marked done) and the pass CONTINUES with the other groups, so one owner's
 // failing key can never starve another owner's work: a key failure
@@ -450,7 +455,10 @@ func (ix *Indexer) embedPass(ctx context.Context) error {
 				return nil
 			}
 			gctx := embedSelectionContext(ctx, provider, g.owner, g.keyName)
-			vecs, err := ix.embedder.Embed(gctx, g.texts)
+			err, storeErr := ix.embedGroup(gctx, model, g)
+			if storeErr != nil {
+				return storeErr
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					return err
@@ -480,13 +488,42 @@ func (ix *Indexer) embedPass(ctx context.Context) error {
 				}
 				return err
 			}
-			if err := ix.store.SetEmbeddings(ctx, model, g.items, vecs); err != nil {
-				return err
-			}
-			ix.stats.rowsEmbedded.Add(uint64(len(g.items)))
 		}
 	}
 	return nil
+}
+
+// embedGroup embeds g in requests of ix.embedRows rows and stores each answer
+// before it sends the next, so what a failure leaves pending is only the rest.
+func (ix *Indexer) embedGroup(ctx context.Context, model string, g embedGroup) (embedErr, storeErr error) {
+	for from := 0; from < len(g.items); {
+		to := min(from+ix.embedRows, len(g.items))
+		began := time.Now()
+		vecs, err := ix.embedder.Embed(ctx, g.texts[from:to])
+		if err != nil {
+			return err, nil
+		}
+		ix.embedRows = nextEmbedRows(ix.embedRows, to-from, time.Since(began))
+		if err := ix.store.SetEmbeddings(ctx, model, g.items[from:to], vecs); err != nil {
+			return nil, err
+		}
+		ix.stats.rowsEmbedded.Add(uint64(to - from))
+		from = to
+	}
+	return nil, nil
+}
+
+// nextEmbedRows returns how many rows the next request carries after one of sent
+// rows took took. It grows only after a full request that was well below the
+// target: a short one says little about a longer one.
+func nextEmbedRows(rows, sent int, took time.Duration) int {
+	switch {
+	case took > EmbedRequestTarget:
+		return max(1, int(float64(sent)*float64(EmbedRequestTarget)/float64(took)))
+	case sent >= rows && took <= EmbedRequestTarget/2:
+		return min(EmbedBatchSize, rows*2)
+	}
+	return rows
 }
 
 // embedGroupDefer is how long a group whose embedding request failed with a

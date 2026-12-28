@@ -31,8 +31,16 @@ const (
 	// steady stream of commits.
 	IndexerDebounce    = 3 * time.Second
 	IndexerMaxDebounce = 30 * time.Second
-	EmbedBatchSize     = 64
-	SummaryEntrypoint  = "recall-summary"
+	// EmbedBatchSize is the most rows one embeddings request carries.
+	EmbedBatchSize = 64
+	// EmbedRequestTarget is how long a background embeddings request should take
+	// at most. A search embeds its query at the same endpoint and waits behind the
+	// request that is running, so a slow endpoint gets fewer rows at a time.
+	EmbedRequestTarget = time.Second
+	// SearchEmbedWait is how long a search waits for the embedding of its query.
+	// After it the search answers from words and paths alone.
+	SearchEmbedWait   = 1500 * time.Millisecond
+	SummaryEntrypoint = "recall-summary"
 )
 
 // ExcludedEntrypoints are conversation.origin_entrypoint values the indexer

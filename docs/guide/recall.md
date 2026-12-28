@@ -17,7 +17,10 @@ conversation, and once commits have paused for 3 seconds (30 at most under a
 steady stream) the daemon windows exactly the marked conversations, then embeds
 and summarises what became pending. A full pass over everything runs once a
 minute for work no commit announces: time-gated summaries and embeddings,
-backfill, and rebuilds after an extractor upgrade. The embedding
+backfill, and rebuilds after an extractor upgrade. A search embeds its query at
+the same endpoint, so background requests are kept to about a second each when the
+endpoint is slow, and a search that waits longer than 1.5 seconds answers from
+words and paths alone. The embedding
 backfill takes the newest pending rows first, so a backlog is embedded after
 new work. Which conversations are
 pending is decided by `conversation.extracted_ordinal`, the highest message
