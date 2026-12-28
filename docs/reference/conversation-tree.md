@@ -318,7 +318,9 @@ Origin decides how a stored node is read. `pkg/harness` dispatches by origin
 - **Its own wrapper**, known only to that harness's package — today
   `pkg/harness/claudecode`: exactly `<system-reminder>\n` + body +
   `\n</system-reminder>`, optionally followed by one `\n`, with the body free of
-  either tag (kind `claude-reminder`); and its compaction summary, a top-level
+  either tag (kind `claude-reminder`); the text of a skill it loads, a block
+  opening with "Base directory for this skill: ", an absolute directory and an
+  empty line (kind `skill`); and its compaction summary, a top-level
   text block opening with "This session is being continued from a previous
   conversation" (kind `compaction-summary`, nothing to unwrap). The summary is
   marked whether or not capture stored it as a `compaction_summary` root, so a

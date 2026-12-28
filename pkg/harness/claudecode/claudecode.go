@@ -29,6 +29,10 @@ const (
 // after any reminders Claude Code puts ahead of it in the same message.
 const compactionSummaryOpening = "This session is being continued from a previous conversation"
 
+// skillOpening is how the text of a skill begins that Claude Code puts into a user
+// message after the Skill tool ran. The skill's directory and an empty line follow.
+const skillOpening = "Base directory for this skill: "
+
 // IsReminder reports whether s is exactly one Claude Code reminder: open + body
 // + closeTag, optionally followed by one "\n".
 func IsReminder(s string) bool {
@@ -41,6 +45,17 @@ func IsReminder(s string) bool {
 // phrase mid-sentence is not a summary.
 func IsCompactionSummary(s string) bool {
 	return strings.HasPrefix(strings.TrimLeft(s, " \t\r\n"), compactionSummaryOpening)
+}
+
+// IsSkill reports whether s is the text of a skill as Claude Code loads it: the
+// opening, an absolute directory, and an empty line.
+func IsSkill(s string) bool {
+	rest, ok := strings.CutPrefix(s, skillOpening)
+	if !ok {
+		return false
+	}
+	dir, _, ok := strings.Cut(rest, "\n\n")
+	return ok && strings.HasPrefix(dir, "/") && !strings.Contains(dir, "\n")
 }
 
 // Harness is Claude Code's view of its own content.
@@ -70,7 +85,7 @@ func body(s string) (string, bool) {
 }
 
 // Mark marks every top-level text block of a user message that is exactly a
-// reminder, and the compaction summary. Nothing is dropped, no block is
+// reminder, the compaction summary, and the text of a skill. Nothing is dropped, no block is
 // reordered, and m is not written to: the returned message carries a new
 // Content slice.
 //
@@ -95,6 +110,10 @@ func (Harness) Mark(m msg.Message) msg.Message {
 		case IsCompactionSummary(t.Text):
 			t.Injected = true
 			t.InjectedKind = string(inject.KindCompactionSummary)
+			blocks[i] = t
+		case IsSkill(t.Text):
+			t.Injected = true
+			t.InjectedKind = string(inject.KindSkill)
 			blocks[i] = t
 		}
 	}

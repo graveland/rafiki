@@ -734,11 +734,11 @@ deltas, tool events, errors) keeps its emit-time `ts`. Behaviour this implies:
 **Injected text is split out, not merged in, and it says WHAT it is.** A
 `UserMessage` carries `repeated ContentBlock injected` beside `content`: the
 text blocks nobody typed — Claude Code's `<system-reminder>` context and its
-compaction summary, and the messages rafiki's own daemon injects. They are
+compaction summary, the text of a skill it loads, and the messages rafiki's own daemon injects. They are
 split out of `content` with the wrapper removed, and each carries
 `injected_kind` (pkg/inject's vocabulary: `jobs`, `daemon-restart`,
 `subagents`, `budget`, `memory`, `message`, `question`, `worker-silence`,
-`claude-reminder`, `compaction-summary`, `pins`, `handover`, `context-usage`,
+`claude-reminder`, `compaction-summary`, `skill`, `pins`, `handover`, `context-usage`,
 `clock`, `notify:<source>`, ...; `message` is
 an agent message, `question` is the operator's reply, answer or withdrawal on
 a question the agent asked, and the legacy `note` kind still appears in stored

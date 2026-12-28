@@ -85,6 +85,28 @@ func TestMarkKeepsOrderAndText(t *testing.T) {
 	c.False(got.Content[1].(msg.Text).Injected, "user text is not injected")
 }
 
+// TestMarkSkill pins that the text of a loaded skill is Claude Code's and not the
+// user's, that a replay keeps it, and that a user's mention of the opening stays theirs.
+func TestMarkSkill(t *testing.T) {
+	c := assert.NewAborting(t)
+	skill := "Base directory for this skill: /home/me/.claude/skills/x y\n\n# X\n\nDo it."
+	m := msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: skill}}}
+	got := harness().Mark(m).Content[0].(msg.Text)
+	c.True(got.Injected, "a skill is injected")
+	c.Eq("skill", got.InjectedKind, "its kind")
+	c.Eq(skill, harness().Unwrap(got), "a skill has no wrapper to remove")
+	c.Len(harness().ForeignReplay(m).Content, 1, "replay keeps the skill")
+
+	for name, text := range map[string]string{
+		"mid-sentence": "why do I see Base directory for this skill: /x\n\n# X",
+		"no text":      "Base directory for this skill: /home/me/x",
+		"no directory": "Base directory for this skill: is it shown?\n\nI think so",
+	} {
+		user := msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}}
+		c.False(harness().Mark(user).Content[0].(msg.Text).Injected, "%s is the user's text", name)
+	}
+}
+
 // TestMarkCompactionSummary pins that Claude Code's compaction summary is its
 // own words: marked injected with its own kind, behind reminders or alone, and
 // only when the block opens with the summary's phrase. Replay keeps it: the

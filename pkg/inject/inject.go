@@ -93,6 +93,9 @@ const (
 	// is the harness's words, not the user's, and is long enough that a client
 	// shows it collapsed.
 	KindCompactionSummary Kind = "compaction-summary"
+	// KindSkill is the text of a skill that Claude Code puts into the
+	// conversation as a user message when the agent loads it.
+	KindSkill Kind = "skill"
 	// KindClock is the wall-clock line the daemon prepends outside an envelope
 	// on a wake frame or a compaction hand-over. It is a line, not an envelope,
 	// and the split gives it its own injected block.
@@ -370,6 +373,8 @@ func Label(k Kind) string {
 		return "harness reminder"
 	case KindCompactionSummary:
 		return "compaction summary"
+	case KindSkill:
+		return "skill"
 	case KindClock:
 		return "clock"
 	case KindQuestion:
