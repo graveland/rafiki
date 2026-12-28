@@ -162,6 +162,7 @@ unaffected — it still stops the turn.
 | `r` | Resume an exited agent (a live one is left alone) |
 | `b` | Set the agent's cost budget and live-agent cap |
 | `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta |
+| `c` | Show what fills the agent's context: overhead and conversation groups, an expanded group's items, and the largest blocks of the last request (estimates; `r` reloads, `⏎` expands a group) |
 | `R` | Rename the agent |
 | `f` | Fork the agent into a new conversation that borrows its history |
 | `t` | Tag the agent's last completed turn, making that point forkable by name |
@@ -711,7 +712,10 @@ A child that spawned unbound, or without a home, therefore says so where you
 spawned it rather than leaving you to wonder why its tools are missing.
 
 The footer's right edge is, in order: scroll position, context usage, spend,
-and the focused agent's model. The model is disambiguated by KIND, because a
+and the focused agent's model. Context usage reads `ctx:310k/1000k (31%)`,
+appends `, ~270k overhead` inside the brackets when a measurement exists, and
+adds ` !` after them while there is an overhead warning; with no known window
+it reads `ctx:310k (~270k overhead)`. The model is disambiguated by KIND, because a
 model id alone does not name the runtime — `anthropic/claude-opus-5-5` is a
 fundi child the daemon routes to that provider *and* a claude-kind child
 running the Claude Code binary against your subscription, and those bill and

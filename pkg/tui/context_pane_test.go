@@ -5,11 +5,13 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"connectrpc.com/connect"
@@ -25,20 +27,30 @@ import (
 type fakeContext struct {
 	rafikiv1connect.UnimplementedControlHandler
 
-	mu   sync.Mutex
-	resp *rafikiv1.GetContextBreakdownResponse
-	err  error
-	asks []string
+	mu    sync.Mutex
+	resp  *rafikiv1.GetContextBreakdownResponse
+	err   error
+	block bool
+	asks  []string
 }
 
-func (f *fakeContext) GetContextBreakdown(_ context.Context, req *connect.Request[rafikiv1.GetContextBreakdownRequest]) (*connect.Response[rafikiv1.GetContextBreakdownResponse], error) {
+func (f *fakeContext) GetContextBreakdown(ctx context.Context, req *connect.Request[rafikiv1.GetContextBreakdownRequest]) (*connect.Response[rafikiv1.GetContextBreakdownResponse], error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.asks = append(f.asks, req.Msg.GetChildId())
-	if f.err != nil {
-		return nil, f.err
+	block, resp, err := f.block, f.resp, f.err
+	f.mu.Unlock()
+	if block {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			return connect.NewResponse(resp), nil
+		}
 	}
-	return connect.NewResponse(f.resp), nil
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(resp), nil
 }
 
 func (f *fakeContext) asked() []string {
@@ -307,6 +319,118 @@ func TestContextPaneScrollsWhenTallerThanTheScreen(t *testing.T) {
 	ck.StrContains(bottom, "↑", "the scroll marker says rows are above")
 }
 
+// The reviewer's case: a short screen, one long expanded group, a second
+// expandable group last, and largest blocks below them. Walking the cursor
+// through every stop must show every item and every largest row.
+func TestContextPaneScrollsThroughExpandedItemsAndLargest(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	items := make([]*rafikiv1.ContextItem, 0, 40)
+	for i := 0; i < 40; i++ {
+		items = append(items, &rafikiv1.ContextItem{
+			Name: fmt.Sprintf("item%02d", i), Count: 1, Bytes: 100, Tokens: 10,
+		})
+	}
+	secondItems := []*rafikiv1.ContextItem{
+		{Name: "second-item0", Count: 1, Tokens: 10},
+		{Name: "second-item1", Count: 1, Tokens: 10},
+	}
+	largest := make([]*rafikiv1.ContextLargest, 0, 12)
+	for i := 0; i < 12; i++ {
+		largest = append(largest, &rafikiv1.ContextLargest{
+			Ordinal: int32(100 + i),
+			Label:   fmt.Sprintf("largest%02d", i),
+			Bytes:   1_000, Tokens: 100,
+		})
+	}
+	f := &fakeContext{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens: 10_000,
+		Groups: []*rafikiv1.ContextGroup{
+			{Section: "conversation", Kind: "tools", Name: "alpha", Count: 40, Tokens: 4_000, Items: items},
+			{Section: "conversation", Kind: "tools", Name: "beta", Count: 2, Tokens: 20, Items: secondItems},
+		},
+		Largest: largest,
+	}}
+	c := contextCockpit(t, f)
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 16})
+	delivered(t, c, openTheContextPane(t, c))
+	c.Update(tea.KeyPressMsg{Code: tea.KeyEnter}) // expand alpha
+
+	targets := []string{"alpha", "beta", "Largest items"}
+	for i := 0; i < 40; i++ {
+		targets = append(targets, fmt.Sprintf("item%02d", i))
+	}
+	targets = append(targets, "second-item0", "second-item1")
+	for i := 0; i < 12; i++ {
+		targets = append(targets, fmt.Sprintf("largest%02d", i))
+	}
+	seen := map[string]bool{}
+	collect := func() {
+		out := paneScreen(c)
+		for _, want := range targets {
+			if strings.Contains(out, want) {
+				seen[want] = true
+			}
+		}
+	}
+	for step := 0; step < 200; step++ {
+		_, stops := c.context.layout(120)
+		if c.context.cur >= 0 && c.context.cur < len(stops) {
+			if g := stops[c.context.cur].group; g != nil && g.GetName() == "beta" &&
+				!c.context.expanded[contextGroupKey(g)] {
+				c.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+			}
+		}
+		collect()
+		before := c.context.cur
+		c.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+		if c.context.cur == before {
+			collect()
+			break
+		}
+	}
+	for _, want := range targets {
+		ck.True(seen[want], "the cursor never scrolled %q into view", want)
+	}
+}
+
+// The daemon joins the overhead and growth sentences into one warning. At an
+// ordinary width the pane wraps it instead of clipping the second half away.
+func TestContextPaneWrapsTheWarning(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	warning := "overhead is 27% of the context window (270k tokens); linear grew from 40k to 145k tokens (+120 tools)"
+	f := &fakeContext{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens: 1_000_000,
+		Warning:      warning,
+	}}
+	c := contextCockpit(t, f)
+	c.Update(tea.WindowSizeMsg{Width: 60, Height: 30})
+	delivered(t, c, openTheContextPane(t, c))
+
+	out := paneScreen(c)
+	norm := strings.Join(strings.Fields(out), " ")
+	ck.StrContains(norm, "overhead is 27% of the context window", "the first half of the warning is drawn")
+	ck.StrContains(norm, "linear grew from 40k to 145k tokens (+120 tools)", "the wrapped second half is drawn")
+}
+
+// The fetch deadline is ten seconds and the RPC uses it.
+func TestContextPaneFetchTimeoutIsPinned(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ck.Eq(10*time.Second, contextPaneTimeout, "contextPaneTimeout")
+	old := contextPaneTimeout
+	contextPaneTimeout = 25 * time.Millisecond
+	t.Cleanup(func() { contextPaneTimeout = old })
+
+	f := &fakeContext{block: true, resp: sampleContextBreakdown()}
+	c := contextCockpit(t, f)
+	start := time.Now()
+	delivered(t, c, openTheContextPane(t, c))
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("fetch took %v; the context timeout did not fire", d)
+	}
+	ck.EqDeep([]string{"c_1"}, f.asked(), "the fetch was attempted")
+	ck.StrContains(paneScreen(c), "deadline", "the timeout failure is shown")
+}
+
 func TestContextPanePasteIsSwallowedAndModalOwnsKeys(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	f := &fakeContext{resp: sampleContextBreakdown()}
@@ -338,6 +462,11 @@ func TestContextPaneErrorTexts(t *testing.T) {
 			name: "failed precondition",
 			err:  connect.NewError(connect.CodeFailedPrecondition, errors.New("this agent has not completed a request yet")),
 			want: "this agent has not completed a request yet",
+		},
+		{
+			name: "failed precondition keeps a colon in the server message",
+			err:  connect.NewError(connect.CodeFailedPrecondition, errors.New("cannot read this agent: not ready yet")),
+			want: "cannot read this agent: not ready yet",
 		},
 		{
 			name: "other",

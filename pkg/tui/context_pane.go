@@ -21,8 +21,9 @@ import (
 // the RPC can be slow or fail, and it is fenced by the child id it was opened
 // for so a late answer cannot paint a different agent's numbers.
 
-// contextPaneTimeout bounds one GetContextBreakdown call.
-const contextPaneTimeout = 10 * time.Second
+// contextPaneTimeout bounds one GetContextBreakdown call. It is a variable so
+// a test can shorten it to pin the deadline.
+var contextPaneTimeout = 10 * time.Second
 
 // contextPane is the modal shown by `c` on the agents pane.
 type contextPane struct {
@@ -31,14 +32,23 @@ type contextPane struct {
 	err     string
 	data    *rafikiv1.GetContextBreakdownResponse
 
-	// cur is the highlighted group across both sections, -1 when there are
-	// no groups. expanded holds the group keys whose items are shown, so a
-	// reload of the same groups keeps what the reader opened.
+	// cur is the selected stop: a group header, one of an expanded group's
+	// items, or a largest-block row. Headings and blank lines are static text
+	// the window scrolls past, so every actionable line is reachable. expanded
+	// holds the group keys whose items are shown, so a reload keeps what the
+	// reader opened.
 	cur      int
 	expanded map[string]bool
 	// top is the first visible content line, so a taller breakdown scrolls
 	// with the cursor.
 	top int
+}
+
+// contextStop is one content line the cursor can land on.
+type contextStop struct {
+	line  int
+	key   string
+	group *rafikiv1.ContextGroup
 }
 
 // contextBreakdownMsg is one answer. childID fences it: the pane ignores an
@@ -90,27 +100,38 @@ func (c *Cockpit) applyContextBreakdown(m contextBreakdownMsg) tea.Cmd {
 		return nil
 	}
 	p.err = ""
-	p.applyData(m.resp)
+	p.applyData(m.resp, max(1, c.width))
 	return nil
 }
 
-func (p *contextPane) applyData(resp *rafikiv1.GetContextBreakdownResponse) {
+func (p *contextPane) applyData(resp *rafikiv1.GetContextBreakdownResponse, width int) {
 	oldKey := ""
-	if groups := p.groupList(); p.cur >= 0 && p.cur < len(groups) {
-		oldKey = contextGroupKey(groups[p.cur])
+	if _, stops := p.layout(width); p.cur >= 0 && p.cur < len(stops) {
+		oldKey = stops[p.cur].key
 	}
 	p.data = resp
 	p.top = 0
-	groups := p.groupList()
-	if len(groups) == 0 {
+	_, stops := p.layout(width)
+	if len(stops) == 0 {
 		p.cur = -1
 		return
 	}
-	p.cur = 0
-	for i, g := range groups {
-		if oldKey != "" && contextGroupKey(g) == oldKey {
+	p.cur = -1
+	for i, s := range stops {
+		if oldKey != "" && s.key == oldKey {
 			p.cur = i
 			break
+		}
+	}
+	if p.cur < 0 {
+		// Start on the first group header when there is one, so enter opens
+		// the group the reader is looking at.
+		p.cur = 0
+		for i, s := range stops {
+			if s.group != nil {
+				p.cur = i
+				break
+			}
 		}
 	}
 }
@@ -176,9 +197,10 @@ func (p *contextPane) bodyLines(width, bodyHeight int) []string {
 	if bodyHeight <= 0 {
 		return nil
 	}
-	all, cursorLine := p.contentLines(width)
-	if p.cur < 0 {
-		cursorLine = -1
+	all, stops := p.layout(width)
+	cursorLine := -1
+	if p.cur >= 0 && p.cur < len(stops) {
+		cursorLine = stops[p.cur].line
 	}
 	if bodyHeight < 3 {
 		start := 0
@@ -209,53 +231,66 @@ func contextScrollMarker(arrow string, n int) string {
 	return styleRailDim.Render(arrow + " " + itoa(int64(n)) + " more")
 }
 
-// contentLines draws the breakdown body and reports which line holds the
-// cursor, so the scrolling window can keep that group on screen.
-func (p *contextPane) contentLines(width int) ([]string, int) {
+// layout draws the breakdown body and reports every cursor stop with the line
+// it sits on. Every line the reader can act on is a stop, so the cursor reaches
+// the largest items and every item of a long expanded group.
+func (p *contextPane) layout(width int) ([]string, []contextStop) {
 	d := p.data
 	if d == nil {
-		return nil, -1
+		return nil, nil
 	}
-	var out []string
-	cursorLine := -1
+	var lines []string
+	var stops []contextStop
+	addLine := func(s string) int {
+		lines = append(lines, s)
+		return len(lines) - 1
+	}
 	if w := d.GetWarning(); w != "" {
-		out = append(out, styleWarn.Render(clip(sanitizeControlChars("⚠ "+w), width)))
-		out = append(out, "")
+		for _, row := range foldToWidth(sanitizeControlChars("⚠ "+w), max(1, width)) {
+			addLine(styleWarn.Render(row))
+		}
+		addLine("")
 	}
 	prompt := d.GetPromptTokens()
 	overhead, conversation := p.sectionGroups()
-	addSection := func(title string, list []*rafikiv1.ContextGroup, base int) {
-		out = append(out, styleRailFocused.Render(title))
+	addSection := func(title string, list []*rafikiv1.ContextGroup) {
+		addLine(styleRailFocused.Render(title))
 		if len(list) == 0 {
-			out = append(out, dim("  none"))
+			addLine(dim("  none"))
 			return
 		}
-		for i, g := range list {
-			idx := base + i
-			cursor := idx == p.cur
-			if cursor {
-				cursorLine = len(out)
-			}
-			out = append(out, clip(p.groupRow(g, cursor, prompt), width))
-			if p.expanded[contextGroupKey(g)] {
-				for _, it := range g.GetItems() {
-					out = append(out, clip("    "+contextItemRow(it), width))
+		for _, g := range list {
+			key := contextGroupKey(g)
+			cursor := len(stops) == p.cur
+			line := addLine(clip(p.groupRow(g, cursor, prompt), width))
+			stops = append(stops, contextStop{line: line, key: "g\x00" + key, group: g})
+			if p.expanded[key] {
+				for i, it := range g.GetItems() {
+					cursor := len(stops) == p.cur
+					line := addLine(clip(contextItemRow(it, cursor), width))
+					stops = append(stops, contextStop{
+						line: line,
+						key:  "i\x00" + key + "\x00" + strconv.Itoa(i),
+					})
 				}
 			}
 		}
 	}
-	addSection("Overhead", overhead, 0)
-	addSection("Conversation", conversation, len(overhead))
+	addSection("Overhead", overhead)
+	addSection("Conversation", conversation)
 
-	out = append(out, "")
-	out = append(out, styleRailFocused.Render("Largest items"))
-	if len(d.GetLargest()) == 0 {
-		out = append(out, dim("  none"))
+	addLine("")
+	addLine(styleRailFocused.Render("Largest items"))
+	largest := d.GetLargest()
+	if len(largest) == 0 {
+		addLine(dim("  none"))
 	}
-	for _, l := range d.GetLargest() {
-		out = append(out, clip(contextLargestRow(l), width))
+	for i, l := range largest {
+		cursor := len(stops) == p.cur
+		line := addLine(clip(contextLargestRow(l, cursor), width))
+		stops = append(stops, contextStop{line: line, key: "l\x00" + strconv.Itoa(i)})
 	}
-	return out, cursorLine
+	return lines, stops
 }
 
 func (p *contextPane) groupRow(g *rafikiv1.ContextGroup, cursor bool, prompt int64) string {
@@ -277,21 +312,31 @@ func (p *contextPane) groupRow(g *rafikiv1.ContextGroup, cursor bool, prompt int
 	return lead + mark + padTo(title, 26) + padTo(count, 5) + padTo(tokens, 9) + contextShare(g.GetTokens(), prompt)
 }
 
-func contextItemRow(it *rafikiv1.ContextItem) string {
+func contextItemRow(it *rafikiv1.ContextItem, cursor bool) string {
+	lead := "    "
 	name := sanitizeControlChars(it.GetName())
 	if name == "" {
 		name = "(unnamed)"
 	}
-	return padTo(name, 30) + padTo(strconv.Itoa(int(it.GetCount())), 5) +
+	if cursor {
+		lead = "  " + styleFocusEdge.Render("▌ ")
+		name = styleRailFocused.Render(name)
+	}
+	return lead + padTo(name, 30) + padTo(strconv.Itoa(int(it.GetCount())), 5) +
 		padTo("~"+fmtTok(it.GetTokens()), 9) + itoa(it.GetBytes()) + " bytes"
 }
 
-func contextLargestRow(l *rafikiv1.ContextLargest) string {
+func contextLargestRow(l *rafikiv1.ContextLargest, cursor bool) string {
+	lead := "  "
 	label := sanitizeControlChars(l.GetLabel())
 	if label == "" {
 		label = "(unnamed)"
 	}
-	return "  " + padTo("#"+itoa(int64(l.GetOrdinal())), 7) + padTo(label, 34) +
+	if cursor {
+		lead = styleFocusEdge.Render("▌ ")
+		label = styleRailFocused.Render(label)
+	}
+	return lead + padTo("#"+itoa(int64(l.GetOrdinal())), 7) + padTo(label, 34) +
 		padTo("~"+fmtTok(l.GetTokens()), 9) + itoa(l.GetBytes()) + " bytes"
 }
 
@@ -361,20 +406,15 @@ func (p *contextPane) sectionGroups() (overhead, conversation []*rafikiv1.Contex
 	return overhead, conversation
 }
 
-func (p *contextPane) groupList() []*rafikiv1.ContextGroup {
-	overhead, conversation := p.sectionGroups()
-	return append(append([]*rafikiv1.ContextGroup{}, overhead...), conversation...)
-}
-
 func contextGroupKey(g *rafikiv1.ContextGroup) string {
 	return g.GetSection() + "\x00" + g.GetKind() + "\x00" + g.GetName()
 }
 
 // ── keys ────────────────────────────────────────────────────────────────────
 
-func (p *contextPane) move(delta int) {
-	groups := p.groupList()
-	if len(groups) == 0 {
+func (p *contextPane) move(width, delta int) {
+	_, stops := p.layout(width)
+	if len(stops) == 0 {
 		p.cur = -1
 		return
 	}
@@ -382,16 +422,16 @@ func (p *contextPane) move(delta int) {
 		p.cur = 0
 		return
 	}
-	p.cur = min(max(p.cur+delta, 0), len(groups)-1)
+	p.cur = min(max(p.cur+delta, 0), len(stops)-1)
 }
 
-func (p *contextPane) toggle() {
-	groups := p.groupList()
-	if p.cur < 0 || p.cur >= len(groups) {
+func (p *contextPane) toggle(width int) {
+	_, stops := p.layout(width)
+	if p.cur < 0 || p.cur >= len(stops) {
 		return
 	}
-	g := groups[p.cur]
-	if len(g.GetItems()) == 0 {
+	g := stops[p.cur].group
+	if g == nil || len(g.GetItems()) == 0 {
 		return
 	}
 	key := contextGroupKey(g)
@@ -403,16 +443,17 @@ func (p *contextPane) toggle() {
 // only reached by closing it.
 func (c *Cockpit) handleContextKey(msg tea.KeyPressMsg) tea.Cmd {
 	p := c.context
+	width := max(1, c.width)
 	switch msg.String() {
 	case "esc", "ctrl+c", "q":
 		c.context = nil
 		return nil
 	case "up", "k":
-		p.move(-1)
+		p.move(width, -1)
 	case "down", "j":
-		p.move(+1)
+		p.move(width, +1)
 	case "enter", "space":
-		p.toggle()
+		p.toggle(width)
 	case "r":
 		p.loading = true
 		p.err = ""
