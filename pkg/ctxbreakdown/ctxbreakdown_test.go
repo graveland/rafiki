@@ -255,7 +255,14 @@ func TestTokensAddUp(t *testing.T) {
 			c := assert.NewAborting(t)
 			rep, err := ctxbreakdown.Measure(envelope, tc.path, promptTokens)
 			c.NoError(err, "Measure")
-			c.True(findGroup(rep, "conversation", "images", "") != nil == tc.image, "images group presence")
+			images := findGroup(rep, "conversation", "images", "")
+			if tc.image {
+				c.NotNil(images, "images group")
+				c.Eq(2, images.Count, "image count")
+				c.Eq(int64(3200), images.Tokens, "two uncapped images keep 1600 tokens each")
+			} else {
+				c.Nil(images, "no images group without images")
+			}
 			c.Eq(promptTokens, sumTokens(rep), "group tokens add up to the reported prompt")
 		})
 	}
