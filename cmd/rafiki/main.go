@@ -142,6 +142,7 @@ func newRootCmd() *cobra.Command {
 	root.AddCommand(
 		newListCmd(),
 		newGetCmd(),
+		newContextCmd(),
 		newStatusCmd(),
 		newAttachCmd(),
 		newCreateCmd(),

@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"strconv"
+
+	"connectrpc.com/connect"
+	"github.com/spf13/cobra"
+
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/table"
+)
+
+// contextEstimateNote is the footer every breakdown view ends with: token
+// counts are shared out from the provider's reported prompt size, so they are
+// estimates of the last completed request, not exact per-block counts.
+const contextEstimateNote = "Sizes are estimates, as of the last request."
+
+func newContextCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "context <id|name>",
+		Short: "Show what fills an agent's context",
+		Args:  cobra.ExactArgs(1),
+		RunE:  runContext,
+	}
+	cmd.Flags().Bool("items", false, "Show each group's items as indented rows")
+	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
+		return completeChildren(cmd, toComplete), cobra.ShellCompDirectiveNoFileComp
+	}
+	return cmd
+}
+
+// runContext is a separate verb rather than a `get` flag because `get`'s JSON
+// output is a fixed contract.
+func runContext(cmd *cobra.Command, args []string) error {
+	ep, err := newConnectEndpoint(cmd)
+	if err != nil {
+		return err
+	}
+	mode, useColor, err := outputOpts(cmd)
+	if err != nil {
+		return err
+	}
+	ctrl := ep.control()
+	ctx := cmdCtx(cmd)
+	childID, err := resolveTargetConnect(ctx, ctrl, mustProfile(cmd).Name, args[0], ep.describe)
+	if err != nil {
+		return fmt.Errorf("resolve %q: %w", args[0], err)
+	}
+	resp, err := ctrl.GetContextBreakdown(ctx, connect.NewRequest(&rafikiv1.GetContextBreakdownRequest{ChildId: childID}))
+	if err != nil {
+		return contextError(err)
+	}
+	showItems, _ := cmd.Flags().GetBool("items")
+	return emitContext(cmd.OutOrStdout(), resp.Msg, mode, useColor, showItems)
+}
+
+// contextError turns the two failure shapes this verb meets into text: an old
+// daemon answers Unimplemented, which needs an upgrade hint; everything else
+// renders through the shared formatter so a daemon reason survives.
+func contextError(err error) error {
+	if connect.CodeOf(err) == connect.CodeUnimplemented {
+		return errors.New("this daemon does not report context details; upgrade it")
+	}
+	return errors.New(formatConnectErr(err))
+}
+
+// emitContext writes the breakdown in the resolved output mode. JSON and JSONL
+// are the response's canonical protojson, so a script reads the same fields
+// the cockpit does; the table is the human view.
+func emitContext(w io.Writer, resp *rafikiv1.GetContextBreakdownResponse, mode outputMode, useColor, showItems bool) error {
+	if mode == outputJSON || mode == outputJSONL {
+		return emitProto(w, resp, mode)
+	}
+	if _, err := fmt.Fprintln(w, contextHeadline(resp)); err != nil {
+		return err
+	}
+	if err := renderContextTable(w, resp, useColor, showItems); err != nil {
+		return err
+	}
+	if warning := resp.GetWarning(); warning != "" {
+		if _, err := fmt.Fprintln(w, warning); err != nil {
+			return err
+		}
+	}
+	_, err := fmt.Fprintln(w, contextEstimateNote)
+	return err
+}
+
+// contextHeadline is the line above the table: the prompt's report size and,
+// when the model's window is known, the share of it the request filled.
+func contextHeadline(resp *rafikiv1.GetContextBreakdownResponse) string {
+	prompt := formatTokenK(resp.GetPromptTokens())
+	if window := int64(resp.GetContextWindow()); window > 0 {
+		return fmt.Sprintf("Context: %s of %s tokens (%d%%)",
+			prompt, formatTokenK(window), contextShare(resp.GetPromptTokens(), window))
+	}
+	return fmt.Sprintf("Context: %s tokens", prompt)
+}
+
+func renderContextTable(w io.Writer, resp *rafikiv1.GetContextBreakdownResponse, useColor, showItems bool) error {
+	tb := table.New(w, table.Options{Color: useColor})
+	tb.Header(dimHeader(useColor, "SECTION", "GROUP", "COUNT", "TOKENS", "SHARE")...)
+	prompt := resp.GetPromptTokens()
+	for _, g := range resp.GetGroups() {
+		title := g.GetName()
+		if title == "" {
+			title = g.GetKind()
+		}
+		tb.Row(g.GetSection(), title,
+			strconv.Itoa(int(g.GetCount())),
+			tokenEstimateCell(g.GetTokens()),
+			contextShareCell(g.GetTokens(), prompt))
+		if !showItems {
+			continue
+		}
+		for _, it := range g.GetItems() {
+			// An item sits under its group: an empty section and an indented
+			// name keep the nesting legible without a second table.
+			tb.Row("", "  "+it.GetName(),
+				strconv.Itoa(int(it.GetCount())),
+				tokenEstimateCell(it.GetTokens()),
+				contextShareCell(it.GetTokens(), prompt))
+		}
+	}
+	return tb.Render()
+}
+
+func tokenEstimateCell(tokens int64) string {
+	return "~" + formatTokenK(tokens)
+}
+
+func contextShareCell(part, total int64) string {
+	return fmt.Sprintf("%d%%", contextShare(part, total))
+}
+
+// formatTokenK abbreviates a token count the way the context views write it
+// (310k, 1000k, ~145k); a count below one thousand stays exact.
+func formatTokenK(tokens int64) string {
+	if tokens < 1000 {
+		return strconv.FormatInt(tokens, 10)
+	}
+	return fmt.Sprintf("%dk", (tokens+500)/1000)
+}
+
+// contextShare is part as a whole-number percentage of total, and 0 when the
+// total is unknown. The counts are estimates themselves, so a decimal share
+// would claim precision they do not have.
+func contextShare(part, total int64) int64 {
+	if total <= 0 || part <= 0 {
+		return 0
+	}
+	return int64(math.Round(float64(part) * 100 / float64(total)))
+}

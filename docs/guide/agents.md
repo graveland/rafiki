@@ -438,6 +438,37 @@ whatever machine happened to launch it. Pinning `native` in a preset keeps the
 built-ins on every daemon; the resolved mode is on the child
 (`workspace_tools` in `rafiki list -J`), so it is never a guess afterwards.
 
+## Context breakdown
+
+`rafiki context <id|name>` prints what the agent's last completed request
+carried: the overhead sent before any conversation (tool schemas grouped by
+MCP server or `built-in`, the system prompt, the skills listing, instruction
+files) and the conversation itself (messages, thinking, tool calls and
+results, images, the last compaction's summary). Each group shows its count,
+estimated tokens and share of the prompt; `--items` lists each group's tools,
+skills or files as indented rows, and `-j`/`-J` print the breakdown as JSON.
+Token counts are estimates, as of the last request, shared out from the
+provider's reported prompt size.
+
+In the cockpit, pressing `c` opens the same breakdown for the selected agent,
+including the largest single items by transcript ordinal.
+
+Two warnings can appear in the breakdown (the line `rafiki context` prints
+below its table, and the top of the cockpit view) and as a marker on the
+agent's row in the cockpit rail:
+
+- **Large**, when the overhead is over a fraction of the model's context
+  window: `overhead is 27% of the context window (270k tokens)`.
+- **Grew**, when an overhead group grew by at least 25% and at least 20,000
+  bytes from its baseline in the same conversation (or, for a claude agent,
+  the previous launch with the same owner, machine and tool settings):
+  `linear grew from 40k to 145k tokens (+120 tools)`.
+
+When both apply they are joined with `; `. `agents.context_overhead_warning`
+(`RAFIKI_CONTEXT_OVERHEAD_WARNING`) sets the Large fraction from 0 to 1
+(default 0.15); `0` turns both warnings off, and an invalid value falls back to
+the default. A warning is for the operator and is not sent to the agent.
+
 ## MCP servers and OAuth
 
 A child's MCP servers come from your per-user **definitions** (`rafiki mcp add`,
