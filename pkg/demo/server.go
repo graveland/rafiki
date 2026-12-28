@@ -284,6 +284,24 @@ func (s *Server) settled(ctx context.Context, id string, before int) error {
 	})
 }
 
+// ready waits for the executor, which connects a moment after the server or itself
+// started.
+func (s *Server) ready(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	err := poll(ctx, func() (bool, error) {
+		r, err := s.client.ListExecutors(ctx, connect.NewRequest(&rafikiv1.ListExecutorsRequest{}))
+		if err != nil {
+			return false, err
+		}
+		return slices.ContainsFunc(r.Msg.GetRows(), (*rafikiv1.ExecutorRow).GetConnected), nil
+	})
+	if err != nil {
+		return fmt.Errorf("wait for the executor: %w", err)
+	}
+	return nil
+}
+
 func poll(ctx context.Context, done func() (bool, error)) error {
 	for {
 		ok, err := done()
@@ -300,6 +318,9 @@ func poll(ctx context.Context, done func() (bool, error)) error {
 
 // Seed makes the agents a visitor finds, one for each thing the app shows.
 func (s *Server) Seed(ctx context.Context) error {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
 	for _, a := range []struct {
 		name    string
 		prompts []string
@@ -320,6 +341,9 @@ func (s *Server) Seed(ctx context.Context) error {
 // Check plays every scene as a visitor would and says what did not happen. It leaves
 // nothing behind.
 func (s *Server) Check(ctx context.Context) (err error) {
+	if err := s.ready(ctx); err != nil {
+		return err
+	}
 	id, err := s.start(ctx, "self-check", "Hello")
 	if err != nil {
 		return err

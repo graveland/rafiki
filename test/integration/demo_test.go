@@ -10,7 +10,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 	"time"
 
@@ -59,14 +58,6 @@ context_window = 100000
 		_ = executor.Process.Kill()
 		_ = executor.Wait()
 	})
-	for {
-		rows, err := d.connectClient().ListExecutors(ctx, questionCall(connect.NewRequest(&rafikiv1.ListExecutorsRequest{}), token))
-		c.NoError(err)
-		if slices.ContainsFunc(rows.Msg.GetRows(), (*rafikiv1.ExecutorRow).GetConnected) {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
 	s := demo.Connect(d.proxyURL, token, dir)
 	if err := s.Check(ctx); err != nil {
 		t.Fatalf("%v\nstderr:\n%s", err, d.stderr.tail(4000))
