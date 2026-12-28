@@ -42,6 +42,7 @@ def test_the_other_push_verbs_address_their_procedures():
     client.test_push("d2")
     client.report_activity()
     client.report_activity(False)
+    client.see_notice("n_1")
     assert [m for m, _ in seen] == [
         "GetPushSetup",
         "ListPushDevices",
@@ -49,7 +50,26 @@ def test_the_other_push_verbs_address_their_procedures():
         "TestPush",
         "ReportActivity",
         "ReportActivity",
+        "SeeNotice",
     ]
     assert seen[2][1].id == "d1"
     assert seen[3][1].id == "d2"
     assert [seen[4][1].active, seen[5][1].active] == [True, False]
+    assert seen[6][1].id == "n_1"
+
+
+def test_watch_notices_asks_for_the_later_ones_and_yields_events():
+    client, _ = _client()
+    asked = []
+
+    class Conn:
+        def stream(self, method, body, read_timeout=None):
+            asked.append((method, body))
+            yield {"notice": {"id": "n_2", "title": "Deployed"}}
+            yield {"heartbeat": True}
+
+    client._conn = Conn()
+    events = list(client.watch_notices("n_1"))
+    assert asked == [("WatchNotices", {"afterId": "n_1"})]
+    assert events[0].notice.title == "Deployed"
+    assert events[1].heartbeat is True

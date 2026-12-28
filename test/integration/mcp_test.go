@@ -105,7 +105,7 @@ var mcpToolNames = append(slices.Clone(mcpSharedToolNames), "memory_move_tree")
 // offered none either: a question is asked by an agent, never by the operator.
 var mcpQuestionToolNames = []string{
 	"question_create", "question_update", "question_withdraw",
-	"question_reply", "question_list", "question_get",
+	"question_reply", "question_list", "question_get", "notify_operator",
 }
 
 // mcpChildToolNames is a TOP-LEVEL Claude child's inventory on the DB-backed

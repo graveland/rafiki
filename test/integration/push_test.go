@@ -100,4 +100,23 @@ func TestPushReachesThePhoneOfTheUser(t *testing.T) {
 	list, err := client.ListPushDevices(ctx, questionCall(connect.NewRequest(&rafikiv1.ListPushDevicesRequest{}), user))
 	c.NoError(err)
 	c.True(len(list.Msg.GetDevices()) == 1 && list.Msg.GetDevices()[0].GetLastError() == "", "%v", list.Msg)
+
+	// An agent tells something: the open app gets it, and what it missed after a
+	// reconnect.
+	watch, err := client.WatchNotices(ctx, questionCall(connect.NewRequest(&rafikiv1.WatchNoticesRequest{}), user))
+	c.NoError(err)
+	c.True(watch.Receive() && watch.Msg().GetHeartbeat(), "%v", watch.Err())
+	session := mcpConnect(t, d.proxyURL, agent)
+	mcpOK(t, session, "notify_operator", map[string]any{"title": "Deployed", "body": "It runs."})
+	c.True(watch.Receive(), "%v", watch.Err())
+	first := watch.Msg().GetNotice()
+	c.True(first.GetTitle() == "Deployed" && first.GetAgentId() == child && first.GetAgentName() == "push-asker", "%v", first)
+	c.NoError(watch.Close())
+	mcpOK(t, session, "notify_operator", map[string]any{"title": "While away"})
+	watch, err = client.WatchNotices(ctx, questionCall(connect.NewRequest(&rafikiv1.WatchNoticesRequest{AfterId: first.GetId()}), user))
+	c.NoError(err)
+	c.True(watch.Receive() && watch.Msg().GetNotice().GetTitle() == "While away", "%v", watch.Err())
+	_, err = client.SeeNotice(ctx, questionCall(connect.NewRequest(&rafikiv1.SeeNoticeRequest{Id: watch.Msg().GetNotice().GetId()}), user))
+	c.NoError(err)
+	c.NoError(watch.Close())
 }

@@ -12750,6 +12750,125 @@ class ReportActivityResponse:
         return obj
 
 @dataclasses.dataclass
+class Notice:
+    id: str = ""
+    agent_id: str = ""
+    agent_name: str = ""
+    title: str = ""
+    body: str = ""
+    created_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        if self.agent_id != "":
+            out["agentId"] = self.agent_id
+        if self.agent_name != "":
+            out["agentName"] = self.agent_name
+        if self.title != "":
+            out["title"] = self.title
+        if self.body != "":
+            out["body"] = self.body
+        if self.created_at is not None:
+            out["createdAt"] = _ts_out(self.created_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "Notice":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        _v = _d.get("agentId")
+        if _v is not None:
+            obj.agent_id = _v
+        _v = _d.get("agentName")
+        if _v is not None:
+            obj.agent_name = _v
+        _v = _d.get("title")
+        if _v is not None:
+            obj.title = _v
+        _v = _d.get("body")
+        if _v is not None:
+            obj.body = _v
+        _v = _d.get("createdAt")
+        if _v is not None:
+            obj.created_at = _ts_in(_v, "createdAt")
+        return obj
+
+@dataclasses.dataclass
+class WatchNoticesRequest:
+    after_id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.after_id != "":
+            out["afterId"] = self.after_id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "WatchNoticesRequest":
+        obj = cls()
+        _v = _d.get("afterId")
+        if _v is not None:
+            obj.after_id = _v
+        return obj
+
+@dataclasses.dataclass
+class NoticeEvent:
+    notice: Optional[Notice] = None
+    heartbeat: Optional[bool] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        _set_event = [x for x in (self.notice, self.heartbeat) if x is not None]
+        if len(_set_event) > 1:
+            raise ValueError("NoticeEvent: at most one arm of oneof 'event' may be set")
+        if self.notice is not None:
+            out["notice"] = self.notice.to_dict()
+        if self.heartbeat is not None:
+            out["heartbeat"] = self.heartbeat
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "NoticeEvent":
+        obj = cls()
+        _v = _d.get("notice")
+        if _v is not None:
+            obj.notice = Notice.from_dict(_v)
+        _v = _d.get("heartbeat")
+        if _v is not None:
+            obj.heartbeat = _v
+        return obj
+
+@dataclasses.dataclass
+class SeeNoticeRequest:
+    id: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.id != "":
+            out["id"] = self.id
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SeeNoticeRequest":
+        obj = cls()
+        _v = _d.get("id")
+        if _v is not None:
+            obj.id = _v
+        return obj
+
+@dataclasses.dataclass
+class SeeNoticeResponse:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "SeeNoticeResponse":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
 class ProviderKeys:
     keys: dict[str, str] = dataclasses.field(default_factory=dict)
 

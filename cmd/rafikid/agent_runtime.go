@@ -1135,6 +1135,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	// the fundi half of "a child credential on Connect gets exactly what the MCP
 	// face gives it", whose other half is mcp_face.go.
 	ro.Questions = c.questionServiceForSpawn(req, childID, ownerUserID)
+	ro.Operator = c.notifierForSpawn(req, childID, ownerUserID)
 	// Recall: same nil-means-decline family. The decline is daemon-wide
 	// (c.recall == nil), but newRecallBinding itself returns a nil INTERFACE on
 	// it, so the guard lives HERE: assigning that typed-nil to ro.Recall would

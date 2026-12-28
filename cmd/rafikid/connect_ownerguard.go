@@ -319,6 +319,8 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"DeletePushDevice": ownerExempt,
 	"TestPush":         ownerExempt,
 	"ReportActivity":   ownerExempt,
+	"WatchNotices":     ownerExempt,
+	"SeeNotice":        ownerExempt,
 
 	// MCP definitions: the owner is the caller's own user id, resolved from the
 	// connection, and no request field names one.
@@ -438,6 +440,8 @@ var ownerExemptReasons = map[string]string{
 	"DeletePushDevice": "owner is the caller's own user id; no request field names an owner; a device id is looked up under that owner",
 	"TestPush":         "owner is the caller's own user id; no request field names an owner; a device id is looked up under that owner",
 	"ReportActivity":   "owner is the caller's own user id; no request field names an owner",
+	"WatchNotices":     "owner is the caller's own user id; no request field names an owner",
+	"SeeNotice":        "owner is the caller's own user id; no request field names an owner; a notice id is looked up under that owner",
 
 	"PutMcpDefinition":    "owner is the caller's own user id; no request field names an owner",
 	"ListMcpDefinitions":  "owner is the caller's own user id; no request field names an owner",

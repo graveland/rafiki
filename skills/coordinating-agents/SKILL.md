@@ -68,6 +68,9 @@ or in the TUI, and the answer binds to the version they read.
   settles it.
 - **End your turn after asking.** The answer arrives as a new turn. Do not poll
   `question_list` in a loop.
+- **News that needs no answer goes through `notify_operator`**: what the operator
+  waits for is ready, or something went wrong that you are handling. It
+  interrupts them on their phone, so never use it for routine progress.
 - **If the question tools are unavailable or refuse** (an ownerless agent has
   none), state the question in your reply instead.
 

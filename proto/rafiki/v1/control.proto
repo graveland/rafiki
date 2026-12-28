@@ -1992,7 +1992,7 @@ service Control {
 
   // Push notifications to the caller's phones, through a relay that holds
   // Apple's push key and cannot read the text. The owner is never a request
-  // field: it is the caller's own durable user id. All six are namedUser in the
+  // field: it is the caller's own durable user id. All of them are namedUser in the
   // policy table, so the unix socket's local trust and every child credential
   // are refused. docs/guide/push.md describes the whole.
   //
@@ -2012,6 +2012,12 @@ service Control {
   // app repeats it every minute; notifications then wait 45 seconds, and a
   // question answered in that time never reaches the phone.
   rpc ReportActivity(ReportActivityRequest) returns (ReportActivityResponse);
+  // WatchNotices streams what the caller's agents tell them with
+  // notify_operator, for an app that shows it on a computer.
+  rpc WatchNotices(WatchNoticesRequest) returns (stream NoticeEvent);
+  // SeeNotice says that the caller has seen a notice at a computer. A phone that
+  // has not been told of it yet then stays silent.
+  rpc SeeNotice(SeeNoticeRequest) returns (SeeNoticeResponse);
 
   // ─── Operator questions ─────────────────────────────────────────────────
   // A question is a record the operator opens, never a retelling: every client
@@ -3986,5 +3992,32 @@ message ReportActivityRequest {
   bool active = 1;
 }
 message ReportActivityResponse {}
+// Notice is something an agent tells its operator without a question. The daemon
+// keeps it for a week.
+message Notice {
+  string id = 1;
+  string agent_id = 2;
+  // agent_name is the name the agent had.
+  string agent_name = 3;
+  string title = 4;
+  // body is markdown and can be empty.
+  string body = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+message WatchNoticesRequest {
+  // after_id is the last notice the caller has. The stream starts with the later
+  // ones that were not seen, at most 50. Empty starts with the next new one.
+  string after_id = 1;
+}
+message NoticeEvent {
+  oneof event {
+    Notice notice = 1;
+    // heartbeat follows the notices the stream starts with, and then comes every
+    // 15 seconds. It carries nothing.
+    bool heartbeat = 2;
+  }
+}
+message SeeNoticeRequest { string id = 1; }
+message SeeNoticeResponse {}
 // ProviderKeys maps a provider name to a key name, or "central".
 message ProviderKeys { map<string, string> keys = 1; }

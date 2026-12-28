@@ -102,7 +102,7 @@ idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `
 `put_provider_key`, `list_provider_keys`, `set_default_provider_key`,
 `delete_provider_key`, `set_background_spend`,
 `get_push_setup`, `put_push_device`, `list_push_devices`, `delete_push_device`,
-`test_push`, `report_activity`,
+`test_push`, `report_activity`, `watch_notices`, `see_notice`,
 `list_questions`, `get_question`, `watch_questions(req, idle)`,
 `create_question`, `update_question`, `withdraw_question`, `reply_question`,
 `answer_question`, `answer_group`.

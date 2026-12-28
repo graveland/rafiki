@@ -10,7 +10,8 @@ import (
 )
 
 // budgetGateExempt are the tools a halted child may still call: how a
-// subagent hands back its results, and how it asks the operator what to do next.
+// subagent hands back its results, and how it asks the operator what to do next
+// or tells them that it stopped.
 // The six question tools are here for the second reason: a child that stopped
 // because its budget ran out is exactly the child whose operator needs to be
 // asked whether to raise it, and a question is refused before anything is
@@ -25,6 +26,7 @@ var budgetGateExempt = map[string]bool{
 	"question_reply":    true,
 	"question_list":     true,
 	"question_get":      true,
+	"notify_operator":   true,
 }
 
 // budgetGated wraps t so Execute refuses while halted reports true.

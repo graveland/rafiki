@@ -453,6 +453,10 @@ type RuntimeOptions struct {
 	// `rafikid fundi` process, which has no question store behind it.
 	Questions tools.QuestionService
 
+	// Operator, when non-nil, gives this child the notify_operator tool, by the
+	// same rule as Questions.
+	Operator tools.OperatorNotifier
+
 	// Executor, when non-nil, runs the filesystem and shell tools in a
 	// separate process. nil means no workspace tier at all: the workspace
 	// tools are not registered, so the child reasons over the daemon tier
@@ -974,6 +978,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		Presets:            opts.Presets,
 		HideProviderKeys:   true,
 		Questions:          opts.Questions,
+		Operator:           opts.Operator,
 		Recall:             opts.Recall,
 		Watches:            opts.Watches,
 		Executor:           opts.Executor,

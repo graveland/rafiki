@@ -30,12 +30,15 @@ phone accepts when its app is opened.
 
 - A **question** that waits for you: a new one, a changed one, or a reply of the
   agent. Several of one agent within five seconds are one notification.
+- A **notice**: what a top-level agent says with `notify_operator`, which needs no
+  answer. A tap opens the agent. An agent can send five in ten minutes. The Mac
+  app shows notices too, and one that you saw there does not reach the phone.
 - The **number** on the icon: how many questions wait.
 - Which questions **no longer wait**, so that their notifications go away. iOS
   allows this two or three times an hour, so it can take a while.
 
 The daemon reads a question again when it sends, and one that was answered in the
-meantime is not announced. While the Mac app is in use, notifications wait 45
+meantime is not announced. A phone chooses between questions and notices. While the Mac app is in use, notifications wait 45
 seconds for an answer there. What could not be sent for an hour is dropped.
 
 ## Phones and logins
@@ -56,4 +59,4 @@ permit and the text. Every message has the same size, so a long text is cut; the
 app loads the whole question when it is opened.
 
 The calls are in
-[the control protocol](../reference/control-protocol.md#push-notifications-getpushsetup-putpushdevice-listpushdevices-deletepushdevice-testpush-reportactivity).
+[the control protocol](../reference/control-protocol.md#push-notifications-getpushsetup-putpushdevice-listpushdevices-deletepushdevice-testpush-reportactivity-watchnotices-seenotice).

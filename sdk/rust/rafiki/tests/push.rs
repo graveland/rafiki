@@ -48,6 +48,18 @@ async fn push_verbs_address_their_procedures() {
         .report_activity(&pb::ReportActivityRequest { active: true })
         .await
         .expect("report_activity");
+    client
+        .see_notice(&pb::SeeNoticeRequest::default())
+        .await
+        .expect("see_notice");
+    drop(
+        client
+            .watch_notices(
+                &pb::WatchNoticesRequest::default(),
+                std::time::Duration::from_secs(45),
+            )
+            .await,
+    );
 
     let want: Vec<String> = [
         "GetPushSetup",
@@ -56,6 +68,8 @@ async fn push_verbs_address_their_procedures() {
         "DeletePushDevice",
         "TestPush",
         "ReportActivity",
+        "SeeNotice",
+        "WatchNotices",
     ]
     .iter()
     .map(|name| format!("/rafiki.v1.Control/{name}"))

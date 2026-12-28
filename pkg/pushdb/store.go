@@ -52,16 +52,17 @@ const (
 	claimLock = 0x70757368 // "push"
 )
 
-// The kinds of outbox rows. A row of kind question can lead to a notification;
+// The kinds of outbox rows. Rows of kind question and notice can lead to a notification;
 // the others say that a number or a closed record is to be told.
 const (
 	rowQuestion = string(push.KindQuestion)
+	rowNotice   = string(push.KindNotice)
 	rowClosed   = string(push.KindClosed)
 	rowCount    = "count"
 )
 
 // rowKinds are the kinds this version sends.
-var rowKinds = []string{rowQuestion, rowClosed, rowCount}
+var rowKinds = []string{rowQuestion, rowNotice, rowClosed, rowCount}
 
 // ErrNotFound means that the user has no such phone.
 var ErrNotFound = errors.New("pushdb: no such device")

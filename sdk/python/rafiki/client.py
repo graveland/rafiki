@@ -1436,6 +1436,25 @@ class Client:
         req = _gen.control_pb.ReportActivityRequest(active=bool(active))
         self._call("ReportActivity", req, _gen.control_pb.ReportActivityResponse)
 
+    def watch_notices(self, after_id: str = "") -> "Iterator[_gen.control_pb.NoticeEvent]":
+        """Yield what the caller's agents tell them with ``notify_operator``.
+        With ``after_id``, the last notice you have, the stream starts with the
+        later ones that were not seen, at most 50. A ``heartbeat`` follows them
+        and comes every 15 seconds; ignore it. The iterator ends when the stream
+        does: open it again with the last ``notice.id``."""
+        req = _gen.control_pb.WatchNoticesRequest(after_id=after_id)
+        try:
+            for payload in self._conn.stream("WatchNotices", req.to_dict(), read_timeout=0.0):
+                yield _gen.control_pb.NoticeEvent.from_dict(payload)
+        except StreamEnded:
+            return
+
+    def see_notice(self, notice_id: str) -> None:
+        """Say that the user saw a notice at a computer, so that a phone that was
+        not told of it yet stays silent."""
+        req = _gen.control_pb.SeeNoticeRequest(id=notice_id)
+        self._call("SeeNotice", req, _gen.control_pb.SeeNoticeResponse)
+
     # ── recall and memories ──────────────────────────────────────────────────
 
     def recall(

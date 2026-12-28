@@ -374,7 +374,7 @@ func TestProviderKeyRPCsAreNamedUser(t *testing.T) {
 // phone, which would then receive the questions of the user.
 func TestPushRPCsAreNamedUser(t *testing.T) {
 	c := assert.NewCollecting(t)
-	for _, name := range []string{"GetPushSetup", "PutPushDevice", "ListPushDevices", "DeletePushDevice", "TestPush", "ReportActivity"} {
+	for _, name := range []string{"GetPushSetup", "PutPushDevice", "ListPushDevices", "DeletePushDevice", "TestPush", "ReportActivity", "WatchNotices", "SeeNotice"} {
 		c.Eq(policyNamedUser, policyFor(controlProcedurePrefix+name), "policyFor(%q)", name)
 	}
 }

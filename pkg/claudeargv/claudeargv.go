@@ -141,7 +141,9 @@ const coordinationQuestions = " If the question tools are listed (mcp__rafiki__q
 	"plus a recommendation are what make it answerable in one tap. Read the record with " +
 	"question_get before acting on an answer whose detail is no longer in your context. An " +
 	"operator reply on the thread is addressed to you and leaves the question open: answer it " +
-	"with question_reply. If they are not listed, or the call is refused, state the question " +
+	"with question_reply. For something the operator should know now and need not answer, use " +
+	"mcp__rafiki__notify_operator, and rarely. If the question tools are not listed, or the call is " +
+	"refused, state the question " +
 	"in your reply instead."
 
 // ReplayUserMessages makes claude echo every user message it ACCEPTS back onto

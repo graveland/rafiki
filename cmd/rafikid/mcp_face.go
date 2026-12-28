@@ -570,6 +570,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		// user credential is offered none either (a question is asked by an
 		// agent, never by the operator).
 		opts.Questions = ctrl.questionServiceForChild(id.ChildID)
+		opts.Operator = ctrl.notifierForChild(id.ChildID)
 	}
 	opts.Tasks = ctrl.tasksFor(opts.ChildID)
 	opts.TaskUserAssignee = taskUserAssignee(id)
@@ -938,6 +939,7 @@ var mcpBlueprints = append(append(append([]tools.Tool{
 	&tools.QuestionReplyBlueprint{},
 	&tools.QuestionListBlueprint{},
 	&tools.QuestionGetBlueprint{},
+	&tools.NotifyOperatorBlueprint{},
 	// The ssh pair: a claude child's native tools run on the host it launched
 	// on, while executor-routed tools reach an installed executor, so installing
 	// a machine is how a claude child gains one to address. Both decline when the daemon has no

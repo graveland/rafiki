@@ -77,7 +77,8 @@ const questionsSection = "## Asking the operator\n\n" +
 	"answer is a choice, and a recommendation with its reason. Read the record with " +
 	"question_get before acting on an answer whose detail is no longer in your context. An " +
 	"operator reply on the thread is addressed to you and leaves the question open: answer it " +
-	"with question_reply. If the question tools are unavailable or refuse, state the question " +
+	"with question_reply. For something the operator should know now and need not answer, use " +
+	"notify_operator, and rarely. If the question tools are unavailable or refuse, state the question " +
 	"in your reply instead."
 
 // WorkspaceInfo describes where a child actually landed. Every field is

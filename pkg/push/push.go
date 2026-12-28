@@ -26,6 +26,8 @@ type Kind string
 const (
 	// KindQuestion is a question that waits for the operator.
 	KindQuestion Kind = "question"
+	// KindNotice is something an agent tells the operator without a question.
+	KindNotice Kind = "notice"
 	// KindTest is the text of the test button. It is not a choice of a phone.
 	KindTest Kind = "test"
 	// KindClosed carries only IDs that no longer wait, for the app to take their
@@ -34,7 +36,7 @@ const (
 )
 
 // Kinds are the kinds a phone can choose, in the order an app shows them.
-var Kinds = []Kind{KindQuestion}
+var Kinds = []Kind{KindQuestion, KindNotice}
 
 // ValidKind reports whether a phone can choose k.
 func ValidKind(k Kind) bool { return slices.Contains(Kinds, k) }
@@ -109,6 +111,18 @@ type Device struct {
 	LastSuccessAt *time.Time
 	LastError     string
 	LastErrorAt   *time.Time
+}
+
+// Notice is what an agent tells its operator with notify_operator.
+type Notice struct {
+	ID      string
+	Owner   string
+	AgentID string
+	// Agent is the name the agent had.
+	Agent     string
+	Title     string
+	Body      string
+	CreatedAt time.Time
 }
 
 // Setup is what an app needs to know before it adds its phone.

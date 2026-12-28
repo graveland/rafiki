@@ -406,6 +406,8 @@ var controlPolicyTable = map[string]controlPolicy{
 	"DeletePushDevice": policyNamedUser,
 	"TestPush":         policyNamedUser,
 	"ReportActivity":   policyNamedUser,
+	"WatchNotices":     policyNamedUser,
+	"SeeNotice":        policyNamedUser,
 
 	// Operator questions. AnswerQuestion, AnswerGroup and WatchQuestions are
 	// namedUser: an answer is the person's decision and a child credential can

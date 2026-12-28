@@ -17,8 +17,10 @@ import (
 type JobKind int
 
 const (
-	// JobAlert announces the records of the job.
+	// JobAlert announces the questions of the job.
 	JobAlert JobKind = iota
+	// JobNotice announces the one notice of the job.
+	JobNotice
 	// JobCount brings the number on the icon up to date.
 	JobCount
 	// JobClosed tells which records no longer wait.
@@ -30,7 +32,8 @@ const (
 type Job struct {
 	Kind   JobKind
 	Device push.Device
-	// Records are the changed records of a JobAlert, all of one agent.
+	// Records are the changed records of a JobAlert, all of one agent, or the notice
+	// of a JobNotice.
 	Records []string
 	// Attempts is how often this was tried before.
 	Attempts int
@@ -58,10 +61,10 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, claimLock); err != nil {
 			return err
 		}
-		var deviceID, kind, agentID string
-		err := tx.QueryRow(ctx, `SELECT o.device_id::text, o.kind, o.agent_id FROM `+ownRows+`
+		var deviceID, kind, agentID, recordID string
+		err := tx.QueryRow(ctx, `SELECT o.device_id::text, o.kind, o.agent_id, o.record_id FROM `+ownRows+`
 			  AND o.due_at <= now() AND (o.claimed_until IS NULL OR o.claimed_until < now())
-			ORDER BY o.due_at, o.id LIMIT 1`, relays, rowKinds).Scan(&deviceID, &kind, &agentID)
+			ORDER BY o.due_at, o.id LIMIT 1`, relays, rowKinds).Scan(&deviceID, &kind, &agentID, &recordID)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -69,12 +72,14 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 			return err
 		}
 		// What the same agent asked meanwhile goes along, unless a relay said when
-		// to try it again.
+		// to try it again. A notice goes alone, because its text is all there is to
+		// see of it on the phone.
 		rows, err := tx.Query(ctx, `UPDATE conversations.push_outbox SET claimed_until = now() + $4::interval
 			WHERE device_id = $1::uuid AND kind = $2 AND agent_id = $3
+			  AND ($2 <> $6 OR record_id = $7)
 			  AND (due_at <= now() OR attempts = 0) AND (claimed_until IS NULL OR claimed_until < now())
 			RETURNING id, version, record_id, attempts, created_at < now() - $5::interval`,
-			deviceID, kind, agentID, claimFor, maxAge)
+			deviceID, kind, agentID, claimFor, maxAge, rowNotice, recordID)
 		if err != nil {
 			return err
 		}
@@ -95,6 +100,8 @@ func (s *Store) Claim(ctx context.Context, relays []string) (job Job, ok bool, e
 		switch kind {
 		case rowQuestion:
 			job.Kind = JobAlert
+		case rowNotice:
+			job.Kind = JobNotice
 		case rowClosed:
 			job.Kind = JobClosed
 		case rowCount:

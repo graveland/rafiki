@@ -379,6 +379,10 @@ const (
 	ControlTestPushProcedure = "/rafiki.v1.Control/TestPush"
 	// ControlReportActivityProcedure is the fully-qualified name of the Control's ReportActivity RPC.
 	ControlReportActivityProcedure = "/rafiki.v1.Control/ReportActivity"
+	// ControlWatchNoticesProcedure is the fully-qualified name of the Control's WatchNotices RPC.
+	ControlWatchNoticesProcedure = "/rafiki.v1.Control/WatchNotices"
+	// ControlSeeNoticeProcedure is the fully-qualified name of the Control's SeeNotice RPC.
+	ControlSeeNoticeProcedure = "/rafiki.v1.Control/SeeNotice"
 	// ControlListQuestionsProcedure is the fully-qualified name of the Control's ListQuestions RPC.
 	ControlListQuestionsProcedure = "/rafiki.v1.Control/ListQuestions"
 	// ControlGetQuestionProcedure is the fully-qualified name of the Control's GetQuestion RPC.
@@ -623,7 +627,7 @@ type ControlClient interface {
 	SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error)
 	// Push notifications to the caller's phones, through a relay that holds
 	// Apple's push key and cannot read the text. The owner is never a request
-	// field: it is the caller's own durable user id. All six are namedUser in the
+	// field: it is the caller's own durable user id. All of them are namedUser in the
 	// policy table, so the unix socket's local trust and every child credential
 	// are refused. docs/guide/push.md describes the whole.
 	//
@@ -643,6 +647,12 @@ type ControlClient interface {
 	// app repeats it every minute; notifications then wait 45 seconds, and a
 	// question answered in that time never reaches the phone.
 	ReportActivity(context.Context, *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error)
+	// WatchNotices streams what the caller's agents tell them with
+	// notify_operator, for an app that shows it on a computer.
+	WatchNotices(context.Context, *connect.Request[v1.WatchNoticesRequest]) (*connect.ServerStreamForClient[v1.NoticeEvent], error)
+	// SeeNotice says that the caller has seen a notice at a computer. A phone that
+	// has not been told of it yet then stays silent.
+	SeeNotice(context.Context, *connect.Request[v1.SeeNoticeRequest]) (*connect.Response[v1.SeeNoticeResponse], error)
 	// ─── Operator questions ─────────────────────────────────────────────────
 	// A question is a record the operator opens, never a retelling: every client
 	// shows the record as it now stands, and an answer binds to the revision the
@@ -1600,6 +1610,18 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			connect.WithSchema(controlMethods.ByName("ReportActivity")),
 			connect.WithClientOptions(opts...),
 		),
+		watchNotices: connect.NewClient[v1.WatchNoticesRequest, v1.NoticeEvent](
+			httpClient,
+			baseURL+ControlWatchNoticesProcedure,
+			connect.WithSchema(controlMethods.ByName("WatchNotices")),
+			connect.WithClientOptions(opts...),
+		),
+		seeNotice: connect.NewClient[v1.SeeNoticeRequest, v1.SeeNoticeResponse](
+			httpClient,
+			baseURL+ControlSeeNoticeProcedure,
+			connect.WithSchema(controlMethods.ByName("SeeNotice")),
+			connect.WithClientOptions(opts...),
+		),
 		listQuestions: connect.NewClient[v1.ListQuestionsRequest, v1.ListQuestionsResponse](
 			httpClient,
 			baseURL+ControlListQuestionsProcedure,
@@ -1811,6 +1833,8 @@ type controlClient struct {
 	deletePushDevice         *connect.Client[v1.DeletePushDeviceRequest, v1.DeletePushDeviceResponse]
 	testPush                 *connect.Client[v1.TestPushRequest, v1.TestPushResponse]
 	reportActivity           *connect.Client[v1.ReportActivityRequest, v1.ReportActivityResponse]
+	watchNotices             *connect.Client[v1.WatchNoticesRequest, v1.NoticeEvent]
+	seeNotice                *connect.Client[v1.SeeNoticeRequest, v1.SeeNoticeResponse]
 	listQuestions            *connect.Client[v1.ListQuestionsRequest, v1.ListQuestionsResponse]
 	getQuestion              *connect.Client[v1.GetQuestionRequest, v1.GetQuestionResponse]
 	createQuestion           *connect.Client[v1.CreateQuestionRequest, v1.CreateQuestionResponse]
@@ -2582,6 +2606,16 @@ func (c *controlClient) ReportActivity(ctx context.Context, req *connect.Request
 	return c.reportActivity.CallUnary(ctx, req)
 }
 
+// WatchNotices calls rafiki.v1.Control.WatchNotices.
+func (c *controlClient) WatchNotices(ctx context.Context, req *connect.Request[v1.WatchNoticesRequest]) (*connect.ServerStreamForClient[v1.NoticeEvent], error) {
+	return c.watchNotices.CallServerStream(ctx, req)
+}
+
+// SeeNotice calls rafiki.v1.Control.SeeNotice.
+func (c *controlClient) SeeNotice(ctx context.Context, req *connect.Request[v1.SeeNoticeRequest]) (*connect.Response[v1.SeeNoticeResponse], error) {
+	return c.seeNotice.CallUnary(ctx, req)
+}
+
 // ListQuestions calls rafiki.v1.Control.ListQuestions.
 func (c *controlClient) ListQuestions(ctx context.Context, req *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {
 	return c.listQuestions.CallUnary(ctx, req)
@@ -2846,7 +2880,7 @@ type ControlHandler interface {
 	SetBackgroundSpend(context.Context, *connect.Request[v1.SetBackgroundSpendRequest]) (*connect.Response[v1.SetBackgroundSpendResponse], error)
 	// Push notifications to the caller's phones, through a relay that holds
 	// Apple's push key and cannot read the text. The owner is never a request
-	// field: it is the caller's own durable user id. All six are namedUser in the
+	// field: it is the caller's own durable user id. All of them are namedUser in the
 	// policy table, so the unix socket's local trust and every child credential
 	// are refused. docs/guide/push.md describes the whole.
 	//
@@ -2866,6 +2900,12 @@ type ControlHandler interface {
 	// app repeats it every minute; notifications then wait 45 seconds, and a
 	// question answered in that time never reaches the phone.
 	ReportActivity(context.Context, *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error)
+	// WatchNotices streams what the caller's agents tell them with
+	// notify_operator, for an app that shows it on a computer.
+	WatchNotices(context.Context, *connect.Request[v1.WatchNoticesRequest], *connect.ServerStream[v1.NoticeEvent]) error
+	// SeeNotice says that the caller has seen a notice at a computer. A phone that
+	// has not been told of it yet then stays silent.
+	SeeNotice(context.Context, *connect.Request[v1.SeeNoticeRequest]) (*connect.Response[v1.SeeNoticeResponse], error)
 	// ─── Operator questions ─────────────────────────────────────────────────
 	// A question is a record the operator opens, never a retelling: every client
 	// shows the record as it now stands, and an answer binds to the revision the
@@ -3819,6 +3859,18 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		connect.WithSchema(controlMethods.ByName("ReportActivity")),
 		connect.WithHandlerOptions(opts...),
 	)
+	controlWatchNoticesHandler := connect.NewServerStreamHandler(
+		ControlWatchNoticesProcedure,
+		svc.WatchNotices,
+		connect.WithSchema(controlMethods.ByName("WatchNotices")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlSeeNoticeHandler := connect.NewUnaryHandler(
+		ControlSeeNoticeProcedure,
+		svc.SeeNotice,
+		connect.WithSchema(controlMethods.ByName("SeeNotice")),
+		connect.WithHandlerOptions(opts...),
+	)
 	controlListQuestionsHandler := connect.NewUnaryHandler(
 		ControlListQuestionsProcedure,
 		svc.ListQuestions,
@@ -4179,6 +4231,10 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlTestPushHandler.ServeHTTP(w, r)
 		case ControlReportActivityProcedure:
 			controlReportActivityHandler.ServeHTTP(w, r)
+		case ControlWatchNoticesProcedure:
+			controlWatchNoticesHandler.ServeHTTP(w, r)
+		case ControlSeeNoticeProcedure:
+			controlSeeNoticeHandler.ServeHTTP(w, r)
 		case ControlListQuestionsProcedure:
 			controlListQuestionsHandler.ServeHTTP(w, r)
 		case ControlGetQuestionProcedure:
@@ -4812,6 +4868,14 @@ func (UnimplementedControlHandler) TestPush(context.Context, *connect.Request[v1
 
 func (UnimplementedControlHandler) ReportActivity(context.Context, *connect.Request[v1.ReportActivityRequest]) (*connect.Response[v1.ReportActivityResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ReportActivity is not implemented"))
+}
+
+func (UnimplementedControlHandler) WatchNotices(context.Context, *connect.Request[v1.WatchNoticesRequest], *connect.ServerStream[v1.NoticeEvent]) error {
+	return connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.WatchNotices is not implemented"))
+}
+
+func (UnimplementedControlHandler) SeeNotice(context.Context, *connect.Request[v1.SeeNoticeRequest]) (*connect.Response[v1.SeeNoticeResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.SeeNotice is not implemented"))
 }
 
 func (UnimplementedControlHandler) ListQuestions(context.Context, *connect.Request[v1.ListQuestionsRequest]) (*connect.Response[v1.ListQuestionsResponse], error) {

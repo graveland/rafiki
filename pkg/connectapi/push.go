@@ -31,6 +31,17 @@ type PushManager interface {
 	Delete(ctx context.Context, owner, id string) error
 	Test(ctx context.Context, owner, id string) error
 	ReportActivity(ctx context.Context, owner string, active bool) error
+	WatchNotices(owner string) NoticeSubscription
+	// Notices are the unseen ones after the one with ID after, oldest first.
+	Notices(ctx context.Context, owner, after string) ([]push.Notice, error)
+	SeeNotice(ctx context.Context, owner, id string) error
+}
+
+// NoticeSubscription is one WatchNotices stream. Notices is closed when the
+// stream fell behind. Cancel must be called once.
+type NoticeSubscription struct {
+	Notices <-chan push.Notice
+	Cancel  func()
 }
 
 // SetPushManager attaches the push backend. A nil manager is refused rather than
@@ -156,6 +167,81 @@ func (s *Server) ReportActivity(
 		return nil, pushError(err)
 	}
 	return connect.NewResponse(&rafikiv1.ReportActivityResponse{}), nil
+}
+
+func (s *Server) WatchNotices(
+	ctx context.Context, req *connect.Request[rafikiv1.WatchNoticesRequest],
+	stream *connect.ServerStream[rafikiv1.NoticeEvent],
+) error {
+	m, caller, err := s.pushCall(ctx)
+	if err != nil {
+		return err
+	}
+	sub := m.WatchNotices(caller.Owner)
+	defer sub.Cancel()
+	send := func(n push.Notice) error {
+		return stream.Send(&rafikiv1.NoticeEvent{Event: &rafikiv1.NoticeEvent_Notice{Notice: toProtoNotice(n)}})
+	}
+	// What is stored between the subscription and this read comes both ways.
+	sent := map[string]bool{}
+	if after := req.Msg.GetAfterId(); after != "" {
+		missed, err := m.Notices(ctx, caller.Owner, after)
+		if err != nil {
+			return pushError(err)
+		}
+		for _, n := range missed {
+			sent[n.ID] = true
+			if err := send(n); err != nil {
+				return err
+			}
+		}
+	}
+	beat := &rafikiv1.NoticeEvent{Event: &rafikiv1.NoticeEvent_Heartbeat{Heartbeat: true}}
+	if err := stream.Send(beat); err != nil {
+		return err
+	}
+	heartbeat := time.NewTicker(questionHeartbeatInterval)
+	defer heartbeat.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-heartbeat.C:
+			if err := stream.Send(beat); err != nil {
+				return err
+			}
+		case n, ok := <-sub.Notices:
+			if !ok {
+				return connect.NewError(connect.CodeResourceExhausted, errors.New("watch fell behind; reconnect"))
+			}
+			if sent[n.ID] {
+				continue
+			}
+			if err := send(n); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *Server) SeeNotice(
+	ctx context.Context, req *connect.Request[rafikiv1.SeeNoticeRequest],
+) (*connect.Response[rafikiv1.SeeNoticeResponse], error) {
+	m, caller, err := s.pushCall(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.SeeNotice(ctx, caller.Owner, req.Msg.GetId()); err != nil {
+		return nil, pushError(err)
+	}
+	return connect.NewResponse(&rafikiv1.SeeNoticeResponse{}), nil
+}
+
+func toProtoNotice(n push.Notice) *rafikiv1.Notice {
+	return &rafikiv1.Notice{
+		Id: n.ID, AgentId: n.AgentID, AgentName: n.Agent, Title: n.Title, Body: n.Body,
+		CreatedAt: timestamppb.New(n.CreatedAt),
+	}
 }
 
 var pushDeviceStates = map[push.DeviceState]rafikiv1.PushDeviceState{

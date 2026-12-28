@@ -48,6 +48,7 @@ const (
 	pushStoreTimeout = 15 * time.Second
 	pushMaxCount     = 9999 // the relay's limit
 	pushMaxName      = 80   // characters
+	noSuchPhone      = "no such phone"
 )
 
 // pushService sends the outbox of pkg/pushdb and answers the push verbs.
@@ -56,6 +57,7 @@ type pushService struct {
 	relays []string
 	off    string // why this daemon does not push; empty when it does
 	wake   chan struct{}
+	hub    noticeHub
 
 	mu    sync.Mutex
 	key   ed25519.PrivateKey
@@ -238,7 +240,8 @@ func (s *pushService) compose(ctx context.Context, job pushdb.Job) (*push.Reques
 	var none pushdb.Result
 	// Old news is not announced. The number and closed records are never old,
 	// so for them age only ends the attempts.
-	if d.State != push.DeviceActive || job.Stale && (job.Kind == pushdb.JobAlert || job.Attempts > 0) {
+	news := job.Kind == pushdb.JobAlert || job.Kind == pushdb.JobNotice
+	if d.State != push.DeviceActive || job.Stale && (news || job.Attempts > 0) {
 		return nil, none, nil
 	}
 	n, err := s.store.Count(ctx, d)
@@ -265,27 +268,38 @@ func (s *pushService) compose(ctx context.Context, job pushdb.Job) (*push.Reques
 		r, err := s.sealed(ctx, d, push.RequestBackground, push.Message{Kind: push.KindClosed, Open: count, Closed: closed})
 		return r, pushdb.Result{Closed: closed}, err
 	}
+	m := push.Message{Open: count, Closed: closed}
+	result := pushdb.Result{Closed: closed}
+	if job.Kind == pushdb.JobNotice {
+		n, ok, err := s.store.UnseenNotice(ctx, d.Owner, job.Records[0])
+		if err != nil || !ok {
+			return nil, none, err
+		}
+		m.Kind, m.ID, m.Title, m.Body, m.Agent, m.AgentID = push.KindNotice, n.ID, n.Title, n.Body, n.Agent, n.AgentID
+		return s.alert(ctx, d, m, result)
+	}
 	waiting, err := s.store.Questions(ctx, d.Owner, job.Records)
 	if err != nil || len(waiting) == 0 {
 		return nil, none, err
 	}
 	first := waiting[0]
-	m := push.Message{
-		Kind: push.KindQuestion, Title: first.Title, Body: first.Body, Agent: first.Agent, AgentID: first.AgentID,
-		ID: first.ID, Open: count, Closed: closed,
-	}
-	shown := []string{first.ID}
+	m.Kind, m.ID, m.Title, m.Body, m.Agent, m.AgentID = push.KindQuestion, first.ID, first.Title, first.Body, first.Agent, first.AgentID
+	result.Shown = []string{first.ID}
 	for _, w := range waiting[1:min(len(waiting), push.MaxIDs+1)] {
-		m.Also, shown = append(m.Also, w.ID), append(shown, w.ID)
+		m.Also, result.Shown = append(m.Also, w.ID), append(result.Shown, w.ID)
 	}
+	return s.alert(ctx, d, m, result)
+}
+
+// alert makes the push that shows m, with the number m.Open on the icon.
+func (s *pushService) alert(ctx context.Context, d push.Device, m push.Message, result pushdb.Result) (*push.Request, pushdb.Result, error) {
 	r, err := s.sealed(ctx, d, push.RequestAlert, m)
 	if err != nil {
-		return nil, none, err
+		return nil, pushdb.Result{}, err
 	}
-	r.Collapse, r.ExpiresIn = s.collapse(first.ID), pushAlertLife
-	result := pushdb.Result{Shown: shown, Closed: closed}
+	r.Collapse, r.ExpiresIn = s.collapse(m.ID), pushAlertLife
 	if d.Badge {
-		r.Count, result.Count = &count, &count
+		r.Count, result.Count = &m.Open, &m.Open
 	}
 	return r, result, nil
 }
@@ -385,12 +399,12 @@ func (s *pushService) List(ctx context.Context, owner string) ([]push.Device, er
 }
 
 func (s *pushService) Delete(ctx context.Context, owner, id string) error {
-	return pushNotFound(s.store.DeleteDevice(ctx, owner, id))
+	return pushNotFound(s.store.DeleteDevice(ctx, owner, id), noSuchPhone)
 }
 
-func pushNotFound(err error) error {
+func pushNotFound(err error, text string) error {
 	if errors.Is(err, pushdb.ErrNotFound) {
-		return connect.NewError(connect.CodeNotFound, errors.New("no such phone"))
+		return connect.NewError(connect.CodeNotFound, errors.New(text))
 	}
 	return err
 }
@@ -399,7 +413,7 @@ func pushNotFound(err error) error {
 func (s *pushService) Test(ctx context.Context, owner, id string) error {
 	d, err := s.store.Device(ctx, owner, id)
 	if err != nil {
-		return pushNotFound(err)
+		return pushNotFound(err, noSuchPhone)
 	}
 	refuse := func(text string) error { return connect.NewError(connect.CodeFailedPrecondition, errors.New(text)) }
 	switch {

@@ -212,6 +212,9 @@ var tierByTool = map[string]Tier{
 	"question_list":     TierDaemon,
 	"question_get":      TierDaemon,
 
+	// Daemon: the notice is a row in the daemon's database, sent from there.
+	"notify_operator": TierDaemon,
+
 	// Daemon — recall reads the daemon's captured conversations and the
 	// caller's own memories; nothing in the workspace is touched.
 	"recall":             TierDaemon,

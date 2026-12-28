@@ -773,7 +773,7 @@ impl Client {
 
     // ── push notifications ───────────────────────────────────────────────────
     //
-    // The caller's own phones. All six need a user credential.
+    // The caller's own phones and what agents told them. All need a user credential.
 
     /// Whether the daemon pushes (`off` says why not), its key, and the relays
     /// and kinds a phone can use.
@@ -825,6 +825,29 @@ impl Client {
         req: &pb::ReportActivityRequest,
     ) -> Result<pb::ReportActivityResponse, Error> {
         self.unary("ReportActivity", req).await
+    }
+
+    /// Say that the caller saw a notice at a computer, so that a phone that was
+    /// not told of it yet stays silent.
+    pub async fn see_notice(
+        &self,
+        req: &pb::SeeNoticeRequest,
+    ) -> Result<pb::SeeNoticeResponse, Error> {
+        self.unary("SeeNotice", req).await
+    }
+
+    /// What the caller's agents tell them with `notify_operator`. With
+    /// `after_id`, the last notice the caller has, the stream starts with the
+    /// later ones that were not seen, at most 50. A heartbeat follows them and
+    /// comes every 15 seconds, so an `idle` window of 45 seconds or more ends the
+    /// stream only when the daemon or the path to it has stopped. Nothing re-opens
+    /// it.
+    pub async fn watch_notices(
+        &self,
+        req: &pb::WatchNoticesRequest,
+        idle: Duration,
+    ) -> Result<Streaming<pb::NoticeEvent>, Error> {
+        self.server_stream("WatchNotices", req, idle).await
     }
 
     // ── operator questions ───────────────────────────────────────────────────

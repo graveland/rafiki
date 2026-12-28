@@ -509,6 +509,10 @@ type ToolOpts struct {
 	// construction, so no tool argument can name a different asker or owner.
 	Questions QuestionService
 
+	// Operator, when non-nil, gives this agent the notify_operator tool. Nil
+	// declines it, by the same rule as Questions.
+	Operator OperatorNotifier
+
 	// Recall, when non-nil, gives this agent the recall, recall_context and
 	// memory_* tools -- search over the conversation history its credential
 	// can see and over its own saved memories, plus putting, fetching and

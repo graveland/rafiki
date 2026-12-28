@@ -521,7 +521,7 @@ public protocol Rafiki_V1_ControlClientInterface: Sendable {
 
     /// Push notifications to the caller's phones, through a relay that holds
     /// Apple's push key and cannot read the text. The owner is never a request
-    /// field: it is the caller's own durable user id. All six are namedUser in the
+    /// field: it is the caller's own durable user id. All of them are namedUser in the
     /// policy table, so the unix socket's local trust and every child credential
     /// are refused. docs/guide/push.md describes the whole.
     ///
@@ -552,6 +552,16 @@ public protocol Rafiki_V1_ControlClientInterface: Sendable {
     /// question answered in that time never reaches the phone.
     @available(iOS 13, *)
     func `reportActivity`(request: Rafiki_V1_ReportActivityRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_ReportActivityResponse>
+
+    /// WatchNotices streams what the caller's agents tell them with
+    /// notify_operator, for an app that shows it on a computer.
+    @available(iOS 13, *)
+    func `watchNotices`(headers: Connect.Headers) -> any Connect.ServerOnlyAsyncStreamInterface<Rafiki_V1_WatchNoticesRequest, Rafiki_V1_NoticeEvent>
+
+    /// SeeNotice says that the caller has seen a notice at a computer. A phone that
+    /// has not been told of it yet then stays silent.
+    @available(iOS 13, *)
+    func `seeNotice`(request: Rafiki_V1_SeeNoticeRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_SeeNoticeResponse>
 
     /// ─── Operator questions ─────────────────────────────────────────────────
     /// A question is a record the operator opens, never a retelling: every client
@@ -1373,6 +1383,16 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
     }
 
     @available(iOS 13, *)
+    public func `watchNotices`(headers: Connect.Headers = [:]) -> any Connect.ServerOnlyAsyncStreamInterface<Rafiki_V1_WatchNoticesRequest, Rafiki_V1_NoticeEvent> {
+        return self.client.serverOnlyStream(path: "/rafiki.v1.Control/WatchNotices", headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `seeNotice`(request: Rafiki_V1_SeeNoticeRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_SeeNoticeResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/SeeNotice", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
     public func `listQuestions`(request: Rafiki_V1_ListQuestionsRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ListQuestionsResponse> {
         return await self.client.unary(path: "/rafiki.v1.Control/ListQuestions", idempotencyLevel: .unknown, request: request, headers: headers)
     }
@@ -1571,6 +1591,8 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
             public static let deletePushDevice = Connect.MethodSpec(name: "DeletePushDevice", service: "rafiki.v1.Control", type: .unary)
             public static let testPush = Connect.MethodSpec(name: "TestPush", service: "rafiki.v1.Control", type: .unary)
             public static let reportActivity = Connect.MethodSpec(name: "ReportActivity", service: "rafiki.v1.Control", type: .unary)
+            public static let watchNotices = Connect.MethodSpec(name: "WatchNotices", service: "rafiki.v1.Control", type: .serverStream)
+            public static let seeNotice = Connect.MethodSpec(name: "SeeNotice", service: "rafiki.v1.Control", type: .unary)
             public static let listQuestions = Connect.MethodSpec(name: "ListQuestions", service: "rafiki.v1.Control", type: .unary)
             public static let getQuestion = Connect.MethodSpec(name: "GetQuestion", service: "rafiki.v1.Control", type: .unary)
             public static let createQuestion = Connect.MethodSpec(name: "CreateQuestion", service: "rafiki.v1.Control", type: .unary)

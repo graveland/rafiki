@@ -5893,6 +5893,56 @@ pub struct ReportActivityRequest {
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct ReportActivityResponse {}
+/// Notice is something an agent tells its operator without a question. The daemon
+/// keeps it for a week.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct Notice {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub agent_id: ::prost::alloc::string::String,
+    /// agent_name is the name the agent had.
+    #[prost(string, tag = "3")]
+    pub agent_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "4")]
+    pub title: ::prost::alloc::string::String,
+    /// body is markdown and can be empty.
+    #[prost(string, tag = "5")]
+    pub body: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "6")]
+    pub created_at: ::core::option::Option<::prost_types::Timestamp>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct WatchNoticesRequest {
+    /// after_id is the last notice the caller has. The stream starts with the later
+    /// ones that were not seen, at most 50. Empty starts with the next new one.
+    #[prost(string, tag = "1")]
+    pub after_id: ::prost::alloc::string::String,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NoticeEvent {
+    #[prost(oneof = "notice_event::Event", tags = "1, 2")]
+    pub event: ::core::option::Option<notice_event::Event>,
+}
+/// Nested message and enum types in `NoticeEvent`.
+pub mod notice_event {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "1")]
+        Notice(super::Notice),
+        /// heartbeat follows the notices the stream starts with, and then comes every
+        /// 15 seconds. It carries nothing.
+        #[prost(bool, tag = "2")]
+        Heartbeat(bool),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct SeeNoticeRequest {
+    #[prost(string, tag = "1")]
+    pub id: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct SeeNoticeResponse {}
 /// ProviderKeys maps a provider name to a key name, or "central".
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ProviderKeys {
