@@ -131,6 +131,15 @@ func (t *recordingTaskLister) TaskList(_ context.Context, req protocol.TaskListR
 	return nil, nil
 }
 
+// recordingBreakdown records what the handler asked the breakdown source for,
+// so a refused call can prove the source never ran.
+type recordingBreakdown struct{ kids []string }
+
+func (b *recordingBreakdown) ContextBreakdown(_ context.Context, childID string) (*rafikiv1.GetContextBreakdownResponse, error) {
+	b.kids = append(b.kids, childID)
+	return &rafikiv1.GetContextBreakdownResponse{}, nil
+}
+
 // receiveToEnd consumes one server-streaming StreamEvents response and folds
 // its clean end (EOF, or the stream ending because no live source is wired)
 // into nil, so callers see exactly the RPC error: refused streams surface the
@@ -152,6 +161,7 @@ type childScopeFixture struct {
 	inbox     *recordingInbox
 	history   *recordingHistory
 	tasks     *recordingTaskLister
+	breakdown *recordingBreakdown
 }
 
 func mountChildScope(t *testing.T) *childScopeFixture {
@@ -164,6 +174,7 @@ func mountChildScope(t *testing.T) *childScopeFixture {
 		inbox:     &recordingInbox{},
 		history:   &recordingHistory{},
 		tasks:     &recordingTaskLister{},
+		breakdown: &recordingBreakdown{},
 	}
 
 	auth := server.NewUserTokenAuth(
@@ -192,6 +203,7 @@ func mountChildScope(t *testing.T) *childScopeFixture {
 	srv.SetInbox(fx.inbox)
 	srv.SetTaskLister(fx.tasks)
 	srv.SetChildLifecycle(fx.lifecycle)
+	srv.SetContextBreakdowner(fx.breakdown)
 
 	h := &server.Handler{}
 	h.ControlPath, h.Control = connectControlRoute(srv, newStreamRegistry(), nil)
@@ -276,6 +288,12 @@ func TestConnectChildScopedVerbs(t *testing.T) {
 			_, err := fx.client.GetHistory(ctx, req)
 			return err
 		}, func() bool { return len(fx.history.loads) > 0 }},
+		{"GetContextBreakdown", func(target string, set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.GetContextBreakdownRequest{ChildId: target})
+			set(req.Header())
+			_, err := fx.client.GetContextBreakdown(ctx, req)
+			return err
+		}, func() bool { return len(fx.breakdown.kids) > 0 }},
 		{"Send", func(target string, set func(h http.Header)) error {
 			req := connect.NewRequest(&rafikiv1.SendRequest{
 				ChildId: target, Mode: rafikiv1.SendMode_SEND_MODE_PROMPT,
@@ -419,6 +437,12 @@ func TestConnectChildScopedGateRefusedShapes(t *testing.T) {
 			_, err := fx.client.GetHistory(ctx, req)
 			return err
 		}, func() bool { return len(fx.history.loads) > 0 }},
+		{"GetContextBreakdown", func(set func(h http.Header)) error {
+			req := connect.NewRequest(&rafikiv1.GetContextBreakdownRequest{ChildId: "c_kid"})
+			set(req.Header())
+			_, err := fx.client.GetContextBreakdown(ctx, req)
+			return err
+		}, func() bool { return len(fx.breakdown.kids) > 0 }},
 		{"StreamEvents", func(set func(h http.Header)) error {
 			req := connect.NewRequest(&rafikiv1.StreamEventsRequest{
 				Subject: &rafikiv1.EventSubject{Scope: &rafikiv1.EventSubject_Child{Child: "c_kid"}},
@@ -468,6 +492,106 @@ func TestConnectChildScopedGateRefusedShapes(t *testing.T) {
 				c.False(verb.touched(), "%s with a %s credential reached its mechanics", verb.name, cred.name)
 			})
 		}
+	}
+}
+
+// mountOwnedReadScope mounts the same auth, policy gate and handler stack over
+// readTree, with both ownership seams wired: the per-child credential is c_a1
+// (owner u1) and the user credential is non-admin u1. The breakdown source is
+// a recording fake, so a refused call can prove it never ran.
+func mountOwnedReadScope(t *testing.T) (rafikiv1connect.ControlClient, *recordingBreakdown) {
+	t.Helper()
+	ctrl := readTree(t)
+	bd := &recordingBreakdown{}
+
+	auth := server.NewUserTokenAuth(
+		fakeUserStore{token: proxyUserToken, id: users.Identity{UserID: "u1", Username: "brent"}},
+		proxyBootToken,
+		server.DefaultAuthCacheTTL,
+	)
+	auth.SetChildTokenLookup(func(token string) (childID, ownerUserID string, ok bool) {
+		if token == childCallerToken {
+			return "c_a1", "u1", true
+		}
+		return "", "", false
+	})
+	auth.SetChildOwnerLookup(func(childID string) (string, bool) {
+		if childID == "c_a1" {
+			return "u1", true
+		}
+		return "", false
+	})
+
+	srv := connectapi.NewServer(nil)
+	srv.SetChildScopeSource(ctrl.childScopeFor)
+	srv.SetOwnerGuardSource(ctrl.ownerGuardFor)
+	srv.SetContextBreakdowner(bd)
+
+	h := &server.Handler{}
+	h.ControlPath, h.Control = connectControlRoute(srv, newStreamRegistry(), nil)
+	mux := http.NewServeMux()
+	h.Mount(mux, auth.Middleware)
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return rafikiv1connect.NewControlClient(epochClient(ts.Client()), ts.URL), bd
+}
+
+// TestConnectChildScopedGetContextBreakdown pins GetContextBreakdown's policy
+// classification through the mounted route. childScoped and ownerScoped admit
+// the same credential at the gate, so the equality assertion pins the class
+// itself; the calls below pin what each admitted credential can reach. A
+// per-boot credential is refused, a child credential reads only what
+// canReadChild admits (its subtree or its owner's agents), and a non-admin
+// user reads only its own.
+func TestConnectChildScopedGetContextBreakdown(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Eq(policyChildScoped, policyFor(controlProcedurePrefix+"GetContextBreakdown"),
+		"policyFor(Control.GetContextBreakdown)")
+
+	client, bd := mountOwnedReadScope(t)
+	ctx := context.Background()
+	call := func(target string, set func(h http.Header)) error {
+		bd.kids = nil
+		req := connect.NewRequest(&rafikiv1.GetContextBreakdownRequest{ChildId: target})
+		set(req.Header())
+		_, err := client.GetContextBreakdown(ctx, req)
+		return err
+	}
+
+	// The per-boot shapes are refused by the gate before the handler, so the
+	// source never sees the target.
+	for _, cred := range gateRefusedCredentials() {
+		err := call("c_a2", cred.set)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s GetContextBreakdown = %v, want", cred.name, err)
+		c.Empty(bd.kids, "%s reached the breakdown source", cred.name)
+	}
+
+	// c_a1 reads its descendant c_a2, itself, and through its owner u1 the rest
+	// of u1's agents (c_a, c_b) outside its subtree.
+	for _, target := range []string{"c_a2", "c_a", "c_a1", "c_b"} {
+		err := call(target, childCaller)
+		c.NoError(err, "child GetContextBreakdown(%s) = %v, want allowed", target, err)
+		c.EqDeep([]string{target}, bd.kids, "child GetContextBreakdown(%s) reached the source", target)
+	}
+	// A foreign owner's agent, an ownerless tree and an unknown id are refused
+	// alike and never reach the source.
+	for _, target := range []string{"c_c", "c_d", "c_d1", "c_nope"} {
+		err := call(target, childCaller)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "child GetContextBreakdown(%s) = %v, want", target, err)
+		c.Empty(bd.kids, "refused child GetContextBreakdown(%s) reached the source", target)
+	}
+
+	// A non-admin user reads the agents it owns and nothing else; the owner
+	// guard refuses foreign, ownerless and unknown ids.
+	for _, target := range []string{"c_a", "c_a1", "c_a2", "c_b"} {
+		err := call(target, userCaller)
+		c.NoError(err, "user GetContextBreakdown(%s) = %v, want allowed", target, err)
+		c.EqDeep([]string{target}, bd.kids, "user GetContextBreakdown(%s) reached the source", target)
+	}
+	for _, target := range []string{"c_c", "c_d", "c_d1", "c_nope"} {
+		err := call(target, userCaller)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "user GetContextBreakdown(%s) = %v, want", target, err)
+		c.Empty(bd.kids, "refused user GetContextBreakdown(%s) reached the source", target)
 	}
 }
 
