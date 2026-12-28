@@ -289,6 +289,8 @@ type Store interface {
 	// search: one ranked list per source; fusion happens in recall.Search
 	SearchBM25(ctx context.Context, q SearchQuery, src Source) ([]Hit, error)
 	SearchVector(ctx context.Context, q SearchQuery, src Source, model string, vec []float32) ([]Hit, error)
+	// SearchPaths returns the memories whose path contains every word of q.Text.
+	SearchPaths(ctx context.Context, q SearchQuery) ([]Hit, error)
 
 	// context expansion
 	Conversation(ctx context.Context, scope Scope, conversationID string) (ConversationMeta, error)

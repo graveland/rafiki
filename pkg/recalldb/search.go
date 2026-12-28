@@ -3,8 +3,10 @@ package recalldb
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"go.graveland.dev/rafiki/pkg/recall"
 )
@@ -158,6 +160,39 @@ func (s *Store) searchBM25Memory(ctx context.Context, q recall.SearchQuery, limi
 	b.WriteString(memoryAnchorFilter(a.NamedHuman()))
 	memoryFilters(&b, q)
 	b.WriteString(` ORDER BY ` + queryExpr + ` LIMIT ` + strconv.Itoa(limit))
+	rows, err := s.pool.Query(ctx, b.String(), b.args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanMemoryHits(rows, q.Text)
+}
+
+// SearchPaths returns the memories whose path contains every word of q.Text, in
+// any case. The bm25 index has only the bodies. Notes of single agents come last,
+// and otherwise the shortest path first. A query without a word of three characters
+// would match nearly every path and returns nothing.
+func (s *Store) SearchPaths(ctx context.Context, q recall.SearchQuery) ([]recall.Hit, error) {
+	if q.Under != "" {
+		if err := recall.ValidPath(q.Under); err != nil {
+			return nil, err
+		}
+	}
+	words := strings.Fields(strings.ToLower(q.Text))
+	if q.MemoryOwner == "" || !slices.ContainsFunc(words, func(w string) bool { return utf8.RuneCountInString(w) >= 3 }) {
+		return nil, nil
+	}
+	a, err := memoryReadActor(ctx, q.MemoryOwner)
+	if err != nil {
+		return nil, err
+	}
+	var b sqlb
+	b.WriteString(`SELECT m.id::text, m.path::text, m.updated_at, m.verified_at, m.valid_until, m.body
+		FROM conversations.memory m
+		WHERE m.owner_user_id = ` + b.arg(q.MemoryOwner) + `::uuid AND m.deleted_at IS NULL AND (m.published OR m.pending_body IS NULL)
+		  AND NOT EXISTS (SELECT 1 FROM unnest(` + b.arg(words) + `::text[]) word WHERE strpos(lower(m.path::text), word) = 0)`)
+	b.WriteString(memoryAnchorFilter(a.NamedHuman()))
+	memoryFilters(&b, q)
+	b.WriteString(` ORDER BY m.path <@ 'child'::ltree, nlevel(m.path), m.path LIMIT ` + strconv.Itoa(hitLimit(q)))
 	rows, err := s.pool.Query(ctx, b.String(), b.args...)
 	if err != nil {
 		return nil, err

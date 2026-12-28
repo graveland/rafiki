@@ -90,6 +90,10 @@ type fakeRecallStore struct {
 	putWriter         recall.Writer
 }
 
+func (f *fakeRecallStore) SearchPaths(context.Context, recall.SearchQuery) ([]recall.Hit, error) {
+	return nil, nil
+}
+
 func (f *fakeRecallStore) SearchBM25(ctx context.Context, q recall.SearchQuery, src recall.Source) ([]recall.Hit, error) {
 	f.searchQuery = q
 	f.searchScope = q.Scope

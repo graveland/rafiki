@@ -61,7 +61,10 @@ func Fuse(lists [][]Hit, limit int) []Hit {
 }
 
 // Search runs one BM25 list per requested source, adds vector lists when an
-// embedder is available, and fuses the lists. Embedding failures degrade to
+// embedder is available and the memories whose path matches, and fuses the lists. A
+// search of memories alone puts the path matches first: whoever types a part of a
+// path looks for those. Among conversations they are one list of several, because a
+// common word is in many paths. Embedding failures degrade to
 // BM25-only; they surface in the returned error only when BM25 fails too.
 func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit int) ([]Hit, error) {
 	// Validate before embedding or skipping sources for a caller without a memory owner.
@@ -96,6 +99,7 @@ func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit in
 
 	var (
 		lists   [][]Hit
+		first   []Hit
 		bm25Err error
 		vecErr  error
 	)
@@ -111,6 +115,17 @@ func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit in
 			continue
 		}
 		lists = append(lists, hits)
+		if src == SourceMemory {
+			paths, err := st.SearchPaths(ctx, q)
+			if err != nil {
+				return nil, err
+			}
+			if len(sources) == 1 {
+				first = paths
+			} else {
+				lists = append(lists, paths)
+			}
+		}
 		if emb == nil || vec == nil {
 			continue
 		}
@@ -126,7 +141,38 @@ func Search(ctx context.Context, st Store, emb Embedder, q SearchQuery, limit in
 	if bm25Err != nil {
 		return nil, errors.Join(bm25Err, embErr, vecErr)
 	}
-	return Fuse(lists, limit), nil
+	if len(first) == 0 {
+		return Fuse(lists, limit), nil
+	}
+	return leading(first, Fuse(lists, -1), limit), nil
+}
+
+// leading returns first and then what rest has besides, at most limit hits. Scores
+// stay in descending order, and a hit that is in both keeps the fields of rest.
+func leading(first, rest []Hit, limit int) []Hit {
+	byID := make(map[string]Hit, len(rest))
+	for _, h := range rest {
+		byID[h.ID] = h
+	}
+	top := 0.0
+	if len(rest) > 0 {
+		top = rest[0].Score
+	}
+	out := make([]Hit, 0, len(first)+len(rest))
+	for i, h := range first {
+		if both, ok := byID[h.ID]; ok {
+			h = both
+			delete(byID, h.ID)
+		}
+		h.Score = top + 1.0/float64(RRFK+i+1)
+		out = append(out, h)
+	}
+	for _, h := range rest {
+		if _, left := byID[h.ID]; left {
+			out = append(out, h)
+		}
+	}
+	return out[:min(len(out), limit)]
 }
 
 // searchOwner is the user whose key pays for the query embedding: the scoped

@@ -24,7 +24,9 @@ pending is decided by `conversation.extracted_ordinal`, the highest message
 ordinal the indexer has read, not by where the last window ends.
 
 Agents use `recall` for hybrid BM25 and vector search and `recall_context`
-to expand one hit. Use `memory_paths` to find where facts are kept and
+to expand one hit. A search also finds the memories whose path contains every
+word of the query, so `auto-load` finds the instructions; a search of memories
+alone puts them first. Use `memory_paths` to find where facts are kept and
 `memory_tree` to see a first-line outline with the size and version of each
 entry. The tool returns at most 20,000 characters, with whole lines and an
 exact omitted count when truncated. A prefix too long for the footer itself

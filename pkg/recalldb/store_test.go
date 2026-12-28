@@ -435,6 +435,43 @@ func TestStoreSearchBM25FindsWindowSummaryMemory(t *testing.T) {
 	}
 }
 
+func TestStoreSearchPaths(t *testing.T) {
+	c := assert.NewCollecting(t)
+	st, pool := testStore(t)
+	owner, other := insertUser(t, pool, "paths-owner"), insertUser(t, pool, "paths-other")
+	put := func(who, path string) {
+		t.Helper()
+		_, err := st.PutMemory(humanMemoryContext(t.Context(), who), who, recall.Memory{Path: path, Body: "a rule"}, recall.PutOpts{})
+		c.NoError(err, "put %s", path)
+	}
+	for _, path := range []string{"child.c_01A.auto-load-notes", "projects.rafiki.auto-load.style", "user.auto-load.asking-questions", "user.identity.car"} {
+		put(owner, path)
+	}
+	put(other, "user.auto-load.foreign")
+	for _, tc := range []struct {
+		text, under string
+		want        []string
+	}{
+		{"auto-load", "", []string{"user.auto-load.asking-questions", "projects.rafiki.auto-load.style", "child.c_01A.auto-load-notes"}},
+		{"Auto Load rafiki", "", []string{"projects.rafiki.auto-load.style"}},
+		{"user.auto", "", []string{"user.auto-load.asking-questions"}},
+		{"auto-load", "user", []string{"user.auto-load.asking-questions"}},
+		{"auto-load car", "", nil},
+		{"%", "", nil},
+		{"a", "", nil},
+		{"  ", "", nil},
+	} {
+		q := recall.SearchQuery{MemoryOwner: owner, Text: tc.text, Under: tc.under, Limit: 10}
+		hits, err := st.SearchPaths(humanMemoryContext(t.Context(), owner), q)
+		c.NoError(err, "%q", tc.text)
+		var got []string
+		for _, h := range hits {
+			got = append(got, h.Path)
+		}
+		c.EqDeep(tc.want, got, "%q under %q", tc.text, tc.under)
+	}
+}
+
 func TestStoreSearchVectorUsesModel(t *testing.T) {
 	c := assert.NewAborting(t)
 	st, pool := testStore(t)

@@ -25,6 +25,7 @@ type searchFakeStore struct {
 	bm25         map[Source][]Hit
 	bm25Err      error
 	vec          map[Source][]Hit
+	paths        []Hit
 	vecErr       error
 	bm25Called   []Source
 	vecCalled    []Source
@@ -40,6 +41,10 @@ func (f *searchFakeStore) SearchBM25(_ context.Context, q SearchQuery, src Sourc
 		return nil, f.bm25Err
 	}
 	return f.bm25[src], nil
+}
+
+func (f *searchFakeStore) SearchPaths(context.Context, SearchQuery) ([]Hit, error) {
+	return f.paths, nil
 }
 
 func (f *searchFakeStore) SearchVector(_ context.Context, q SearchQuery, src Source, model string, vec []float32) ([]Hit, error) {
@@ -155,6 +160,30 @@ func TestSearchDegradesToBM25OnEmbedError(t *testing.T) {
 		t.Fatalf("embed inputs = %v", emb.inputs)
 	}
 	c.Empty(st.vecCalled, "SearchVector called despite embed error")
+}
+
+func TestSearchOfMemoriesPutsPathMatchesFirst(t *testing.T) {
+	c := assert.NewAborting(t)
+	memory := func(id string) Hit { return Hit{ID: id, Source: SourceMemory, Snippet: id} }
+	st := &searchFakeStore{
+		bm25:  map[Source][]Hit{SourceMemory: {memory("m:body"), memory("m:both")}, SourceWindow: {{ID: "w:1", Source: SourceWindow}}},
+		paths: []Hit{memory("m:path"), {ID: "m:both", Source: SourceMemory, Snippet: "from the path"}},
+	}
+	q := SearchQuery{Scope: Scope{All: true}, MemoryOwner: "u1", Text: "auto-load", Sources: []Source{SourceMemory}}
+	hits, err := Search(t.Context(), st, nil, q, 10)
+	c.NoError(err)
+	c.EqDeep([]string{"m:path", "m:both", "m:body"}, ids(hits))
+	c.Eq("m:both", hits[1].Snippet, "the snippet with the matching text")
+	c.True(hits[0].Score > hits[1].Score && hits[1].Score > hits[2].Score, "scores follow the order: %v", hits)
+	hits, err = Search(t.Context(), st, nil, q, 1)
+	c.NoError(err)
+	c.EqDeep([]string{"m:path"}, ids(hits))
+
+	// Among other sources a path match is one voice.
+	q.Sources = nil
+	hits, err = Search(t.Context(), st, nil, q, 10)
+	c.NoError(err)
+	c.EqDeep([]string{"m:both", "m:body", "m:path", "w:1"}, ids(hits))
 }
 
 func TestSearchSkipsMemoryWithoutOwner(t *testing.T) {

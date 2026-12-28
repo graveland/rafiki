@@ -46,6 +46,10 @@ type fakeConnectRecallStore struct {
 	deleted   string
 }
 
+func (f *fakeConnectRecallStore) SearchPaths(context.Context, recall.SearchQuery) ([]recall.Hit, error) {
+	return nil, nil
+}
+
 func (f *fakeConnectRecallStore) SearchBM25(_ context.Context, q recall.SearchQuery, _ recall.Source) ([]recall.Hit, error) {
 	f.scope, f.owner = q.Scope, q.MemoryOwner
 	if !q.Scope.Valid() {
