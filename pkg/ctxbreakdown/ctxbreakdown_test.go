@@ -5,6 +5,7 @@ package ctxbreakdown_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -274,11 +275,22 @@ func TestTokensAddUp(t *testing.T) {
 func TestUnknownPromptUsesBytes(t *testing.T) {
 	c := assert.NewAborting(t)
 
+	toolA := `{"name":"alpha","description":"` + strings.Repeat("x", 20) + `"}`
+	toolB := `{"name":"beta","description":"y"}`
+	alphaBytes := compactLength(t, toolA)
+	betaBytes := compactLength(t, toolB)
+	toolTotal := alphaBytes + betaBytes
+	envelope := []byte(`{"system":"abcd","tools":[` + toolA + `,` + toolB + `]}`)
+
 	path := []*conv.Node{
-		node(0, msg.User, msg.Text{Text: strings.Repeat("x", 40)}, msg.Image{MediaType: "image/png", Data: []byte("AA")}),
+		node(0, msg.User,
+			msg.Text{Text: strings.Repeat("x", 40)},
+			msg.Image{MediaType: "image/png", Data: []byte("AA")},
+			msg.Image{MediaType: "image/png", Data: []byte("AA")},
+		),
 		node(1, msg.Assistant, msg.Text{Text: strings.Repeat("y", 8)}),
 	}
-	rep, err := ctxbreakdown.Measure([]byte(`{"system":"abcd"}`), path, 0)
+	rep, err := ctxbreakdown.Measure(envelope, path, 0)
 	c.NoError(err, "Measure")
 	c.Eq(int64(0), rep.PromptTokens, "prompt tokens stay 0")
 
@@ -296,7 +308,25 @@ func TestUnknownPromptUsesBytes(t *testing.T) {
 
 	images := findGroup(rep, "conversation", "images", "")
 	c.NotNil(images, "images group")
-	c.Eq(int64(1600), images.Tokens, "an image is 1600 tokens")
+	c.Eq(2, images.Count, "image count")
+	c.Eq(int64(0), images.Bytes, "images are count-only")
+	c.Eq(int64(3200), images.Tokens, "each image is 1600 tokens")
+
+	builtin := findGroup(rep, "overhead", "tools", "built-in")
+	c.NotNil(builtin, "tools group")
+	c.Eq(toolTotal, builtin.Bytes, "tool group bytes")
+	c.Eq(toolTotal/4, builtin.Tokens, "tool group tokens are bytes/4")
+	alpha := findItem(builtin, "alpha")
+	c.NotNil(alpha, "alpha item")
+	c.Eq(alphaBytes, alpha.Bytes, "alpha bytes")
+	c.Eq((toolTotal/4)*alphaBytes/toolTotal, alpha.Tokens, "alpha item tokens are its floor share of the group")
+	beta := findItem(builtin, "beta")
+	c.NotNil(beta, "beta item")
+	c.Eq(betaBytes, beta.Bytes, "beta bytes")
+	c.Eq((toolTotal/4)*betaBytes/toolTotal, beta.Tokens, "beta item tokens are its floor share of the group")
+
+	c.Eq(int64(4)+toolTotal, rep.OverheadBytes, "overhead bytes sum the overhead groups")
+	c.Eq(int64(1)+builtin.Tokens, rep.OverheadTokens, "overhead tokens sum the overhead groups")
 }
 
 func TestToolResultsNamedByCall(t *testing.T) {
@@ -448,4 +478,407 @@ func TestRealClaudeRequest(t *testing.T) {
 	c.Greater(0, system.Count, "system block count")
 
 	c.Eq(promptTokens, sumTokens(rep), "group tokens add up to the reported prompt")
+}
+
+func TestImageTokenCapAndRemainder(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	const promptTokens int64 = 10007
+	envelope := []byte(`{"system":"0123456789abcdef"}`)
+	path := []*conv.Node{
+		node(0, msg.User,
+			msg.Text{Text: strings.Repeat("u", 100)},
+			msg.Image{MediaType: "image/png", Data: []byte("A")},
+			msg.Image{MediaType: "image/png", Data: []byte("A")},
+			msg.Image{MediaType: "image/png", Data: []byte("A")},
+			msg.Image{MediaType: "image/png", Data: []byte("A")},
+		),
+		node(1, msg.Assistant, msg.Text{Text: strings.Repeat("a", 300)}),
+	}
+	rep, err := ctxbreakdown.Measure(envelope, path, promptTokens)
+	c.NoError(err, "Measure")
+
+	images := findGroup(rep, "conversation", "images", "")
+	c.NotNil(images, "images group")
+	c.Eq(4, images.Count, "image count")
+	c.Eq(int64(0), images.Bytes, "images are count-only")
+	c.Eq(int64(5003), images.Tokens, "images are capped at promptTokens/2")
+
+	system := findGroup(rep, "overhead", "system", "")
+	c.NotNil(system, "system group")
+	c.Eq(int64(16), system.Bytes, "system bytes")
+	c.Eq(int64(192), system.Tokens, "system share by bytes")
+
+	user := findGroup(rep, "conversation", "user", "")
+	c.NotNil(user, "user group")
+	c.Eq(int64(100), user.Bytes, "user bytes")
+	c.Eq(int64(1202), user.Tokens, "user share by bytes")
+
+	agent := findGroup(rep, "conversation", "agent", "")
+	c.NotNil(agent, "agent group")
+	c.Eq(int64(300), agent.Bytes, "agent bytes")
+	c.Eq(int64(3610), agent.Tokens, "largest group gets the floor remainder")
+
+	c.Eq(int64(5004), system.Tokens+user.Tokens+agent.Tokens, "non-image tokens are promptTokens minus the image cap")
+	c.Eq(promptTokens, sumTokens(rep), "group tokens add up to the prompt")
+}
+
+func TestItemTokens(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	const promptTokens int64 = 10007
+	toolA := `{"name":"alpha","description":"` + strings.Repeat("x", 40) + `"}`
+	toolB := `{"name":"beta","description":"` + strings.Repeat("y", 10) + `"}`
+	alphaBytes := compactLength(t, toolA)
+	betaBytes := compactLength(t, toolB)
+	total := alphaBytes + betaBytes
+	envelope := []byte(`{"tools":[` + toolA + `,` + toolB + `]}`)
+
+	rep, err := ctxbreakdown.Measure(envelope, nil, promptTokens)
+	c.NoError(err, "Measure")
+
+	builtin := findGroup(rep, "overhead", "tools", "built-in")
+	c.NotNil(builtin, "built-in group")
+	c.Eq(promptTokens, builtin.Tokens, "the only group holds the whole prompt")
+	c.Eq(2, len(builtin.Items), "item count")
+
+	alpha := findItem(builtin, "alpha")
+	c.NotNil(alpha, "alpha item")
+	c.Eq(alphaBytes, alpha.Bytes, "alpha bytes")
+	c.Eq(promptTokens*alphaBytes/total, alpha.Tokens, "alpha tokens are its floor share of the group")
+
+	beta := findItem(builtin, "beta")
+	c.NotNil(beta, "beta item")
+	c.Eq(betaBytes, beta.Bytes, "beta bytes")
+	c.Eq(promptTokens*betaBytes/total, beta.Tokens, "beta tokens are its floor share of the group")
+
+	c.True(alphaBytes > betaBytes, "fixture: alpha is the larger item")
+	c.Eq("alpha", builtin.Items[0].Name, "items sort by bytes descending")
+	c.LessOrEqual(builtin.Tokens, alpha.Tokens+beta.Tokens, "item tokens never exceed their group")
+}
+
+func TestLargestCapAndTokens(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	path := make([]*conv.Node, 0, 13)
+	for ord := 0; ord < 12; ord++ {
+		role := msg.User
+		if ord%2 == 1 {
+			role = msg.Assistant
+		}
+		path = append(path, node(ord, role, msg.Text{Text: strings.Repeat("x", (ord+1)*10)}))
+	}
+	input := json.RawMessage(`{"p":"` + strings.Repeat("y", 200) + `"}`)
+	toolBytes := int64(len("read_file") + len(input))
+	c.Eq(int64(217), toolBytes, "fixture: tool bytes")
+	path = append(path, node(12, msg.Assistant, msg.ToolUse{ID: "t1", Name: "read_file", Input: input}))
+
+	rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+	c.NoError(err, "Measure")
+
+	want := []ctxbreakdown.Largest{
+		{Ordinal: 12, Label: "read_file", Bytes: 217, Tokens: 54},
+		{Ordinal: 11, Label: "agent", Bytes: 120, Tokens: 30},
+		{Ordinal: 10, Label: "user", Bytes: 110, Tokens: 27},
+		{Ordinal: 9, Label: "agent", Bytes: 100, Tokens: 25},
+		{Ordinal: 8, Label: "user", Bytes: 90, Tokens: 22},
+		{Ordinal: 7, Label: "agent", Bytes: 80, Tokens: 20},
+		{Ordinal: 6, Label: "user", Bytes: 70, Tokens: 17},
+		{Ordinal: 5, Label: "agent", Bytes: 60, Tokens: 15},
+		{Ordinal: 4, Label: "user", Bytes: 50, Tokens: 12},
+		{Ordinal: 3, Label: "agent", Bytes: 40, Tokens: 10},
+	}
+	c.EqDeep(want, rep.Largest, "Largest holds the 10 largest blocks in order with ordinal, label, bytes and tokens")
+}
+
+func TestSortOrders(t *testing.T) {
+	t.Run("groups", func(t *testing.T) {
+		c := assert.NewAborting(t)
+
+		pad := strings.Repeat("d", 20)
+		toolA := `{"name":"mcp__a__x","description":"` + pad + `"}`
+		toolB := `{"name":"mcp__b__x","description":"` + pad + `"}`
+		size := compactLength(t, toolA)
+		c.Eq(size, compactLength(t, toolB), "fixture: equal tool sizes")
+		envelope := []byte(`{"system":"` + strings.Repeat("s", int(size)) + `","tools":[` + toolA + `,` + toolB + `]}`)
+
+		path := []*conv.Node{
+			node(0, msg.User, msg.Text{Text: strings.Repeat("u", int(4*size))}),
+			node(1, msg.Assistant, msg.Thinking{Text: strings.Repeat("t", int(2*size))}),
+			node(2, msg.System, msg.Text{Text: strings.Repeat("n", int(2*size))}),
+		}
+		rep, err := ctxbreakdown.Measure(envelope, path, 0)
+		c.NoError(err, "Measure")
+
+		got := make([]string, 0, len(rep.Groups))
+		for _, g := range rep.Groups {
+			got = append(got, g.Section+"/"+g.Kind+"/"+g.Name)
+		}
+		want := []string{
+			"overhead/system/",
+			"overhead/tools/a",
+			"overhead/tools/b",
+			"conversation/user/",
+			"conversation/notices/",
+			"conversation/thinking/",
+		}
+		c.EqDeep(want, got, "groups sort by section, tokens desc, kind, name")
+	})
+
+	t.Run("items", func(t *testing.T) {
+		c := assert.NewAborting(t)
+
+		toolLong := `{"name":"zzz","description":"` + strings.Repeat("x", 50) + `"}`
+		toolA := `{"name":"aaa","description":"y"}`
+		toolB := `{"name":"bbb","description":"y"}`
+		envelope := []byte(`{"tools":[` + toolLong + `,` + toolA + `,` + toolB + `]}`)
+
+		rep, err := ctxbreakdown.Measure(envelope, nil, 0)
+		c.NoError(err, "Measure")
+
+		builtin := findGroup(rep, "overhead", "tools", "built-in")
+		c.NotNil(builtin, "built-in group")
+		got := make([]string, 0, len(builtin.Items))
+		for _, it := range builtin.Items {
+			got = append(got, it.Name)
+		}
+		c.EqDeep([]string{"zzz", "aaa", "bbb"}, got, "items sort by bytes descending then name")
+		c.True(builtin.Items[0].Bytes > builtin.Items[1].Bytes, "longer tool first")
+		c.Eq(builtin.Items[1].Bytes, builtin.Items[2].Bytes, "equal-sized tools fall back to name")
+	})
+}
+
+func TestLoadingThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		assistants int
+		loading    bool
+	}{
+		{assistants: 0, loading: true},
+		{assistants: 1, loading: true},
+		{assistants: 2, loading: true},
+		{assistants: 3, loading: false},
+		{assistants: 4, loading: false},
+	} {
+		t.Run(fmt.Sprintf("%d assistants", tc.assistants), func(t *testing.T) {
+			c := assert.NewAborting(t)
+			path := []*conv.Node{textNode(0, msg.User, "prompt")}
+			ord := 1
+			for i := 0; i < tc.assistants; i++ {
+				path = append(path, textNode(ord, msg.Assistant, "reply"))
+				ord++
+				path = append(path, textNode(ord, msg.User, "next"))
+				ord++
+			}
+			rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+			c.NoError(err, "Measure")
+			c.Eq(tc.loading, rep.Loading, "Loading with %d assistant nodes", tc.assistants)
+		})
+	}
+}
+
+func TestSummaryGroup(t *testing.T) {
+	const summaryText = "This session is being continued from a previous conversation that ran out of context."
+	const instructionsBody = "Codebase and user instructions are shown below.\n\nContents of /repo/CLAUDE.md (project instructions, checked into the codebase):\nRule.\n"
+
+	t.Run("injected compaction summary", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		n := &conv.Node{
+			Ref:    conv.Ref{Ordinal: 0},
+			Msg:    msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: summaryText}}},
+			Origin: conv.OriginClaudeCode,
+		}
+		rep, err := ctxbreakdown.Measure([]byte(`{}`), []*conv.Node{n}, 0)
+		c.NoError(err, "Measure")
+
+		summary := findGroup(rep, "conversation", "summary", "")
+		c.NotNil(summary, "summary group")
+		c.Eq(1, summary.Count, "summary count")
+		c.Eq(int64(len(summaryText)), summary.Bytes, "summary bytes")
+		c.Nil(findGroup(rep, "conversation", "user", ""), "the summary is not user text")
+		c.Eq(1, len(rep.Largest), "summary block reaches Largest")
+		c.Eq("summary", rep.Largest[0].Label, "summary Largest label")
+	})
+
+	t.Run("compaction node reminder and summary", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		reminder := reminderText(instructionsBody)
+		n := &conv.Node{
+			Ref: conv.Ref{Ordinal: 0, Kind: conv.KindCompactionSummary},
+			Msg: msg.Message{Role: msg.User, Content: []msg.Block{
+				msg.Text{Text: reminder},
+				msg.Text{Text: summaryText},
+			}},
+			Origin: conv.OriginClaudeCode,
+		}
+		rep, err := ctxbreakdown.Measure([]byte(`{}`), []*conv.Node{n}, 0)
+		c.NoError(err, "Measure")
+
+		instructions := findGroup(rep, "overhead", "instructions", "")
+		c.NotNil(instructions, "a reminder in a compaction node still lands in overhead")
+		c.NotNil(findItem(instructions, "/repo/CLAUDE.md"), "instruction file item")
+		c.Eq(int64(len(reminder)), instructions.Bytes, "reminder bytes")
+
+		summary := findGroup(rep, "conversation", "summary", "")
+		c.NotNil(summary, "summary group")
+		c.Eq(1, summary.Count, "summary count")
+		c.Eq(int64(len(summaryText)), summary.Bytes, "summary bytes")
+		c.Nil(findGroup(rep, "conversation", "user", ""), "nothing in the node is user text")
+	})
+
+	t.Run("plain compaction node text", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		const text = "SUMMARY-PLAIN"
+		n := &conv.Node{
+			Ref: conv.Ref{Ordinal: 0, Kind: conv.KindCompactionSummary},
+			Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}},
+		}
+		rep, err := ctxbreakdown.Measure([]byte(`{}`), []*conv.Node{n}, 0)
+		c.NoError(err, "Measure")
+
+		summary := findGroup(rep, "conversation", "summary", "")
+		c.NotNil(summary, "node kind makes the text a summary")
+		c.Eq(int64(len(text)), summary.Bytes, "summary bytes")
+		c.Nil(findGroup(rep, "conversation", "user", ""), "the node kind wins over user")
+	})
+}
+
+func TestSystemNoticeThinkingToolCallsAndOpaque(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	input := json.RawMessage(`{"path":"x"}`)
+	raw := json.RawMessage(`{"type":"redacted_thinking"}`)
+	path := []*conv.Node{
+		node(0, msg.System, msg.Text{Text: "system note"}),
+		node(1, msg.Assistant,
+			msg.Thinking{Text: "ponder"},
+			msg.ToolUse{ID: "t1", Name: "read_file", Input: input},
+			msg.Opaque{Provider: msg.DialectAnthropic, Raw: raw},
+		),
+	}
+	rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+	c.NoError(err, "Measure")
+
+	notices := findGroup(rep, "conversation", "notices", "")
+	c.NotNil(notices, "system-role node is a notice")
+	c.Eq(1, notices.Count, "notice count")
+	c.Eq(int64(len("system note")), notices.Bytes, "notice bytes")
+
+	thinking := findGroup(rep, "conversation", "thinking", "")
+	c.NotNil(thinking, "thinking group")
+	c.Eq(1, thinking.Count, "thinking count")
+	c.Eq(int64(len("ponder")), thinking.Bytes, "thinking bytes")
+
+	calls := findGroup(rep, "conversation", "tool-calls", "")
+	c.NotNil(calls, "tool-calls group")
+	c.Eq(1, calls.Count, "call count")
+	c.Eq(int64(len("read_file")+len(input)), calls.Bytes, "tool call bytes are name plus input")
+	read := findItem(calls, "read_file")
+	c.NotNil(read, "tool item")
+	c.Eq(int64(len("read_file")+len(input)), read.Bytes, "tool item bytes")
+
+	other := findGroup(rep, "conversation", "other", "")
+	c.NotNil(other, "other group")
+	c.Eq(1, other.Count, "opaque count")
+	c.Eq(int64(len(raw)), other.Bytes, "opaque bytes are Raw length")
+}
+
+func TestSystemObjectArrayBytes(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	envelope := []byte(`{"system":[{"type":"text","text":"alpha"},{"type":"text","text":"beta beta"}]}`)
+	rep, err := ctxbreakdown.Measure(envelope, nil, 0)
+	c.NoError(err, "Measure")
+
+	system := findGroup(rep, "overhead", "system", "")
+	c.NotNil(system, "system group")
+	c.Eq(2, system.Count, "object array block count")
+	c.Eq(int64(len("alpha")+len("beta beta")), system.Bytes, "object array text bytes")
+}
+
+func TestEmptyGroupsOmitted(t *testing.T) {
+	t.Run("zero system string", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		for _, env := range []string{`{"system":""}`, `{"system":[""]}`, `{"system":[]}`} {
+			rep, err := ctxbreakdown.Measure([]byte(env), nil, 0)
+			c.NoError(err, "Measure %s", env)
+			c.Nil(findGroup(rep, "overhead", "system", ""), "%s produces no system group", env)
+			c.Eq(0, len(rep.Groups), "%s produces no group", env)
+		}
+	})
+
+	t.Run("zero thinking text opaque and calls", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		path := []*conv.Node{
+			node(0, msg.User, msg.Text{Text: ""}, msg.Opaque{Raw: json.RawMessage(``)}),
+			node(1, msg.Assistant,
+				msg.Thinking{Text: ""},
+				msg.Text{Text: ""},
+				msg.ToolUse{ID: "t0", Name: "", Input: nil},
+			),
+			node(2, msg.User, msg.ToolResult{ToolUseID: "t0", Content: nil}),
+			node(3, msg.System, msg.Text{Text: ""}),
+			&conv.Node{
+				Ref: conv.Ref{Ordinal: 4, Kind: conv.KindCompactionSummary},
+				Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: ""}}},
+			},
+		}
+		rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+		c.NoError(err, "Measure")
+
+		c.Nil(findGroup(rep, "conversation", "thinking", ""), "empty thinking has no group")
+		c.Nil(findGroup(rep, "conversation", "user", ""), "empty user text has no group")
+		c.Nil(findGroup(rep, "conversation", "agent", ""), "empty assistant text has no group")
+		c.Nil(findGroup(rep, "conversation", "other", ""), "empty opaque has no group")
+		c.Nil(findGroup(rep, "conversation", "notices", ""), "empty system text has no group")
+		c.Nil(findGroup(rep, "conversation", "summary", ""), "empty summary text has no group")
+		c.Nil(findGroup(rep, "conversation", "tool-calls", ""), "a zero-byte tool-calls group is omitted")
+		c.Nil(findGroup(rep, "conversation", "tool-results", ""), "a zero-byte tool-results group is omitted")
+		c.Eq(0, len(rep.Groups), "no group has content")
+		c.Eq(0, len(rep.Largest), "zero-byte blocks never reach Largest")
+	})
+
+	t.Run("zero-byte block excluded from Largest while images remain", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		path := []*conv.Node{
+			node(0, msg.User, msg.Text{Text: "hello"}),
+			node(1, msg.Assistant, msg.Thinking{Text: ""}, msg.ToolUse{ID: "t0", Name: "", Input: nil}),
+			node(2, msg.User,
+				msg.ToolResult{ToolUseID: "t0", Content: []msg.Block{msg.Text{Text: ""}}},
+				msg.Image{MediaType: "image/png", Data: []byte("A")},
+			),
+		}
+		rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+		c.NoError(err, "Measure")
+
+		images := findGroup(rep, "conversation", "images", "")
+		c.NotNil(images, "images group survives its zero bytes")
+		c.Eq(1, images.Count, "image count")
+		c.Eq(int64(0), images.Bytes, "images are count-only")
+		c.Eq(1, len(rep.Largest), "only the non-empty block reaches Largest")
+		c.Eq("user", rep.Largest[0].Label, "Largest label is the group kind")
+		c.Nil(findGroup(rep, "conversation", "tool-calls", ""), "zero-byte tool-calls group omitted")
+		c.Nil(findGroup(rep, "conversation", "tool-results", ""), "zero-byte tool-results group omitted")
+	})
+}
+
+func TestLargestTokensFloorShare(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	path := []*conv.Node{
+		node(0, msg.User, msg.Text{Text: strings.Repeat("x", 100)}),
+		node(1, msg.User, msg.Text{Text: strings.Repeat("y", 40)}),
+	}
+	rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+	c.NoError(err, "Measure")
+
+	user := findGroup(rep, "conversation", "user", "")
+	c.NotNil(user, "user group")
+	c.Eq(int64(140), user.Bytes, "group bytes")
+	c.Eq(int64(35), user.Tokens, "group tokens are bytes/4")
+
+	c.Eq(2, len(rep.Largest), "two blocks reach Largest")
+	c.EqDeep([]ctxbreakdown.Largest{
+		{Ordinal: 0, Label: "user", Bytes: 100, Tokens: 25},
+		{Ordinal: 1, Label: "user", Bytes: 40, Tokens: 10},
+	}, rep.Largest, "Largest tokens are the block's share of its group")
 }

@@ -164,6 +164,9 @@ type measurer struct {
 // strings, or an array of objects carrying a text string.
 func (m *measurer) system(raw json.RawMessage) {
 	for _, block := range systemBlocks(raw) {
+		if block == "" {
+			continue
+		}
 		m.table.add(sectionOverhead, "system", "", int64(len(block)))
 	}
 }
@@ -320,11 +323,14 @@ func (m *measurer) block(node *conv.Node, role msg.Role, b msg.Block, beforeAssi
 }
 
 func (m *measurer) text(node *conv.Node, role msg.Role, t msg.Text, beforeAssistant bool) {
+	if t.Text == "" {
+		return
+	}
 	if role == msg.System {
 		m.notice(node, int64(len(t.Text)))
 		return
 	}
-	if role == msg.User && node.Kind == conv.KindCompactionSummary {
+	if role == msg.User && node.Kind == conv.KindCompactionSummary && !t.Injected {
 		m.summary(node, int64(len(t.Text)))
 		return
 	}
@@ -398,6 +404,9 @@ func (m *measurer) parseItems(g *groupAcc, body string, pattern *regexp.Regexp) 
 }
 
 func (m *measurer) thinking(node *conv.Node, text string) {
+	if text == "" {
+		return
+	}
 	m.conversation(node, "thinking", "thinking", int64(len(text)))
 }
 
@@ -453,6 +462,9 @@ func (m *measurer) image() {
 }
 
 func (m *measurer) opaque(node *conv.Node, raw []byte) {
+	if len(raw) == 0 {
+		return
+	}
 	m.conversation(node, "other", "other", int64(len(raw)))
 }
 
@@ -487,6 +499,9 @@ func (m *measurer) report(promptTokens int64) *Report {
 	byKey := make(map[groupKey]*Group, len(keys))
 	for _, key := range keys {
 		acc := m.table.groups[key]
+		if acc.bytes == 0 && key.kind != kindImages {
+			continue
+		}
 		g := &Group{Section: key.section, Kind: key.kind, Name: key.name, Bytes: acc.bytes}
 		if len(acc.items) > 0 {
 			items := make([]Item, 0, len(acc.items))
@@ -536,7 +551,12 @@ func (m *measurer) report(promptTokens int64) *Report {
 		return a.Name < b.Name
 	})
 
-	cands := m.largest
+	cands := make([]largestRaw, 0, len(m.largest))
+	for _, c := range m.largest {
+		if c.bytes > 0 {
+			cands = append(cands, c)
+		}
+	}
 	sort.SliceStable(cands, func(i, j int) bool {
 		a, b := cands[i], cands[j]
 		if a.bytes != b.bytes {
