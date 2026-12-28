@@ -341,6 +341,35 @@ func TestClosedRecordsAreToldOnceAndNotTooOften(t *testing.T) {
 	w.c.True(slices.ContainsFunc(w.queue(d), func(x queued) bool { return x.Kind == "closed" && near(x.In, 1200) }), "the next one waits: %v", w.queue(d))
 }
 
+// The number and the closed records are due at the same time, and two senders
+// tell them at once.
+func TestTwoJobsOfOnePhoneEndAtTheSameTime(t *testing.T) {
+	w := newWorld(t)
+	d := w.phone(nil)
+	for range 40 {
+		// Two notifications are closed and the push has told of one, so that both
+		// ends queue the other.
+		w.exec(`DELETE FROM conversations.push_outbox WHERE device_id = $1::uuid`, d.ID)
+		w.exec(`INSERT INTO conversations.push_shown (device_id, record_id) VALUES ($1::uuid, 'a'), ($1::uuid, 'b') ON CONFLICT DO NOTHING`, d.ID)
+		w.exec(`INSERT INTO conversations.push_outbox (device_id, kind, due_at) VALUES ($1::uuid, 'count', now()), ($1::uuid, 'closed', now())`, d.ID)
+		one, ok := w.claim(d)
+		w.c.True(ok)
+		two, ok := w.claim(d)
+		w.c.True(ok)
+		errs := make(chan error, 2)
+		for _, job := range []pushdb.Job{one, two} {
+			go func() {
+				var r pushdb.Result
+				if job.Kind == pushdb.JobClosed {
+					r.Closed = []string{"a"}
+				}
+				errs <- w.push.Sent(t.Context(), job, r)
+			}()
+		}
+		w.c.NoError(errors.Join(<-errs, <-errs))
+	}
+}
+
 func TestAnEndedLoginGetsNothing(t *testing.T) {
 	for name, sql := range map[string]string{
 		"revoked": `UPDATE conversations.user_token SET revoked_at = now() WHERE user_id::text = $1`,

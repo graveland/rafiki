@@ -224,6 +224,9 @@ func (s *Store) Drop(ctx context.Context, job Job, why string) error {
 // Retry puts a job back for later.
 func (s *Store) Retry(ctx context.Context, job Job, after time.Duration, why string) error {
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockDevice(ctx, tx, job.Device.ID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `UPDATE conversations.push_outbox
 			SET claimed_until = NULL, attempts = attempts + 1, due_at = now() + $2::interval WHERE id = ANY ($1)`,
 			job.ids, after); err != nil {
@@ -284,6 +287,9 @@ func (s *Store) Sweep(ctx context.Context) (int64, error) {
 // end removes the rows of job and frees those that changed since it was claimed.
 func (s *Store) end(ctx context.Context, job Job, more func(pgx.Tx) error) error {
 	err := s.inTx(ctx, func(tx pgx.Tx) error {
+		if err := lockDevice(ctx, tx, job.Device.ID); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(ctx, `DELETE FROM conversations.push_outbox o
 			USING unnest($1::bigint[], $2::bigint[]) AS j(id, version)
 			WHERE o.id = j.id AND o.version = j.version`, job.ids, job.versions); err != nil {
@@ -299,6 +305,15 @@ func (s *Store) end(ctx context.Context, job Job, more func(pgx.Tx) error) error
 		return fmt.Errorf("pushdb: end job: %w", err)
 	}
 	return nil
+}
+
+// lockDevice makes the ends of the jobs of one phone take turns. Each of them
+// changes its own outbox rows, the row of the phone and the row for closed
+// records, and two at the same time could wait for each other. The rows of a job
+// whose end fails stay claimed for claimFor, so what they tell comes that late.
+func lockDevice(ctx context.Context, tx pgx.Tx, deviceID string) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM conversations.push_device WHERE id = $1::uuid FOR NO KEY UPDATE`, deviceID)
+	return err
 }
 
 func noteError(ctx context.Context, tx pgx.Tx, deviceID, why string) error {
