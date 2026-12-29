@@ -4486,7 +4486,12 @@ stores the new selection first and compares it with that launched record:
 when they differ the child is restarted while idle through the shared
 `/model` relaunch path (`relaunchClaude` in `cmd/rafikid/claude_relaunch.go`),
 re-checked after every `TurnEnd`, after each edit and after each relaunch, so an
-edit made during a relaunch is applied next. Before the stop, the relaunch
+edit made during a relaunch is applied next. Claude's own running tasks hold the
+relaunch; a rafiki background job does not. The exit of a relaunch keeps each
+workspace in which a job of the child runs (`keptWorkspaces`), a job that ends
+between the stop and the resume is queued for the replacement, and the kept
+workspaces are released when the child exits for good or the resume fails.
+Before the stop, the relaunch
 warms any listing the stored selection needs (`warmClaudeToolListing`), so a
 cold listing never sits between the stop and the resume; a daemon crash in
 that window is an accepted residual and leaves the child exited and resumable.

@@ -178,14 +178,16 @@ type jobExitFlight struct {
 	gone bool
 }
 
-// hasJobExitRecipientLocked tests inbox eligibility, not frame readiness.
+// hasJobExitRecipientLocked tests inbox eligibility, not frame readiness: a
+// child between the stop and the resume of a relaunch reads exited, and its
+// inbox accepts the notice for the replacement.
 // jobExitMu excludes the delete/insert window when a resume replaces the owner.
 func (c *Controller) hasJobExitRecipientLocked(owner string) bool {
 	if owner == "" || c.st == nil {
 		return false
 	}
 	snap, ok := c.st.Get(owner)
-	return ok && (snap.Status != protocol.StatusExited || snap.RecoveryPlaceholder)
+	return ok && (snap.Status != protocol.StatusExited || snap.RecoveryPlaceholder || c.spawnClaims.relaunching(owner))
 }
 
 func (c *Controller) deliverJobExit(ev execpool.JobEvent) {
@@ -370,7 +372,7 @@ func (c *Controller) deliverJobGone(executorID string, g goneJob) {
 	if ctx.Err() != nil {
 		return
 	}
-	if !c.jobDeliverable(g.ref.owner) {
+	if !c.jobDeliverable(g.ref.owner) && (c.evbuf == nil || !c.spawnClaims.relaunching(g.ref.owner)) {
 		// Also false when the event buffer is not configured: there is nothing
 		// to persist into and nothing to fall back to.
 		return
@@ -421,10 +423,10 @@ func (c *Controller) jobExitNotice(ev execpool.JobEvent) string {
 	// nothing recurses, and a store error degrades to the single-executor text
 	// byte for byte, which is the documented form for a child that cannot say
 	// which machine ran the job.
-	if be := c.boundExecutorFor(ev.Owner); be != nil && be.Multi() {
+	if name := c.noticeExecutorName(ev.Owner, ev.ExecutorID); name != "" {
 		return fmt.Sprintf(
 			"background job %s (%s) on %s finished with exit code %d. Read what it printed with bash_output {\"handle\":%q,\"executor\":%q}.",
-			ev.Handle, ev.Command, be.binder.DisplayName(ev.ExecutorID), ev.ExitCode,
+			ev.Handle, ev.Command, name, ev.ExitCode,
 			ev.Handle, c.executorArgName(ev.ExecutorID))
 	}
 	return fmt.Sprintf(
@@ -432,13 +434,30 @@ func (c *Controller) jobExitNotice(ev execpool.JobEvent) string {
 		ev.Handle, ev.Command, ev.ExitCode, ev.Handle)
 }
 
+// noticeExecutorName returns the display name of executorID when owner must name
+// an executor in a call, else "". The binding knows what is reachable too, but
+// the exit of a relaunch drops it, and a notice for the replacement then has
+// only the declared set to go by.
+func (c *Controller) noticeExecutorName(owner, executorID string) string {
+	if be := c.boundExecutorFor(owner); be != nil {
+		if be.Multi() {
+			return be.binder.DisplayName(executorID)
+		}
+		return ""
+	}
+	if all, ids, _ := c.executorSetSpec(owner); all || len(ids) >= 2 {
+		return (&controllerBinder{c: c}).DisplayName(executorID)
+	}
+	return ""
+}
+
 // jobGoneNotice is the fragment for a job an executor restart lost.
 func (c *Controller) jobGoneNotice(owner, executorID, handle, command string) string {
-	if be := c.boundExecutorFor(owner); be != nil && be.Multi() {
+	if name := c.noticeExecutorName(owner, executorID); name != "" {
 		return fmt.Sprintf(
 			"background job %s (%s) on %s is no longer on its executor: neither what it printed nor "+
 				"how it ended can be recovered. Re-run the command if you still need the result.",
-			handle, command, be.binder.DisplayName(executorID))
+			handle, command, name)
 	}
 	return fmt.Sprintf(
 		"background job %s (%s) is no longer on its executor: neither what it printed nor "+

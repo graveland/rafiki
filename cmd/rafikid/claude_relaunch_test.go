@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -985,28 +986,118 @@ func TestClaudeRelaunchAbortResetsTheTaskSet(t *testing.T) {
 	ck.Eq("Skill,WebSearch", relaunchArgvFlag(lines[2], "--tools"), "the edit after an abort relaunches")
 }
 
-// A running rafiki workspace job holds the relaunch (the exit would release
-// its workspace and kill it); once the job ends, the edit applies.
-func TestClaudeRelaunchHeldByARafikiBackgroundJob(t *testing.T) {
+// relaunchWithJob gives childID a job running in ws-job, and a home workspace.
+func relaunchWithJob(t *testing.T, c *Controller, childID string) *fakePool {
+	t.Helper()
+	pool := &fakePool{}
+	c.execPool = pool
+	_, err := c.st.SetLabels(childID, map[string]string{"rafiki/workspace": "ws-home"}, nil)
+	assert.NewAborting(t).Require().NoError(err)
+	ev := jobRunningEvent("exec-1", "h1", childID, "npm run dev")
+	ev.WorkspaceID = "ws-job"
+	c.handleJobEvent(ev)
+	return pool
+}
+
+// A rafiki workspace job may never end, so it does not hold the relaunch: its
+// workspace outlives the stop and is released when the child exits for good,
+// also when the job has ended by then.
+func TestClaudeRelaunchKeepsARunningJob(t *testing.T) {
 	ck := assert.NewAborting(t)
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
 	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	pool := relaunchWithJob(t, c, id)
 	oldPid := relaunchChildPid(t, c, id)
-	c.jobRunningMu.Lock()
-	c.jobRunning = map[string]map[string]jobRef{"exec-1": {"h1": {owner: id, command: "sleep 60"}}}
-	c.jobRunningMu.Unlock()
 
 	edited := []string{"Skill", "WebSearch"}
 	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
 	ck.Require().NoError(err, "edit with a rafiki job running")
-	time.Sleep(300 * time.Millisecond)
-	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a running rafiki job must hold the relaunch")
-	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing launches while the job runs")
+	relaunchWaitIdle(t, c, id, oldPid)
+	relaunchArgvLines(t, argvLog, 2)
+	awaitWithin(t, 5*time.Second, "the home workspace is released", func() bool { return len(pool.releases()) > 0 })
+	c.claudeRelaunch.wg.Wait()
+	ck.EqDeep([]wsRelease{{"", "ws-home"}}, pool.releases(), "the job's workspace is kept")
+	ck.Eq(1, c.runningJobsFor(id))
 
-	c.jobRunningMu.Lock()
-	c.jobRunning = nil
-	c.jobRunningMu.Unlock()
+	c.handleJobEvent(jobExitedEvent("exec-1", "h1", id, "npm run dev", 0))
+	_, err = c.Kill(t.Context(), id, 0, 0)
+	ck.Require().NoError(err)
+	awaitWithin(t, 5*time.Second, "the kept workspace is released", func() bool {
+		return slices.Contains(pool.releases(), wsRelease{"exec-1", "ws-job"})
+	})
+}
+
+// A job that ends while the relaunch lists the tools has its notice held for
+// the replacement, so its workspace, which has the output, is kept too.
+func TestClaudeRelaunchKeepsAJobThatEndsBeforeTheStop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, _ := relaunchClaudeFixture(t, &servers, &tools)
+	pool := relaunchWithJob(t, c, id)
+	c.claudeListings.ttl = time.Nanosecond
+	c.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		c.handleJobEvent(jobExitedEvent("exec-1", "h1", id, "npm run dev", 0))
+		return claudeListingInventory(), nil
+	}
+	oldPid := relaunchChildPid(t, c, id)
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err)
+	relaunchWaitIdle(t, c, id, oldPid)
+	awaitWithin(t, 5*time.Second, "the home workspace is released", func() bool { return len(pool.releases()) > 0 })
+	c.claudeRelaunch.wg.Wait()
+	ck.Eq(0, c.runningJobsFor(id), "the job ended before the stop")
+	ck.EqDeep([]wsRelease{{"", "ws-home"}}, pool.releases())
+	ck.True(c.keptWorkspaces.has(jobWorkspace{"exec-1", "ws-job"}))
+}
+
+// A relaunch that cannot start the replacement leaves an exited child, whose
+// jobs end with it.
+func TestClaudeRelaunchFailedResumeReleasesTheJobsWorkspace(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, _ := relaunchClaudeFixture(t, &servers, &tools)
+	pool := relaunchWithJob(t, c, id)
+	ck.Require().NoError(c.st.Update(id, func(s *childstore.Session) {
+		s.WorkspaceTools = ""
+		s.SecretSet = []string{"all"}
+	}), "make the resume refuse")
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err)
+	awaitWithin(t, 15*time.Second, "the job's workspace is released", func() bool {
+		return slices.Contains(pool.releases(), wsRelease{"exec-1", "ws-job"})
+	})
+	c.claudeRelaunch.wg.Wait()
+	ck.Eq(0, c.runningJobsFor(id))
+	ck.Eq(protocol.StatusExited, settingsSnapshot(t, c, id).Status)
+}
+
+// A Claude task lives inside the process, so it still holds the relaunch while
+// a rafiki job runs beside it.
+func TestClaudeRelaunchHeldByAClaudeTaskBesideAJob(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	relaunchWithJob(t, c, id)
+	oldPid := relaunchChildPid(t, c, id)
+	gen := relaunchGen(t, c, id)
+	claudeTaskStarted(c, id, gen, "t1", "local_bash")
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit with a claude task running")
+	time.Sleep(300 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a running claude task must hold the relaunch")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing launches while the task runs")
+
+	c.resetClaudeTasksForRestart(id)
 	publishTurnEnd(c, id)
 	relaunchWaitIdle(t, c, id, oldPid)
 	relaunchArgvLines(t, argvLog, 2)

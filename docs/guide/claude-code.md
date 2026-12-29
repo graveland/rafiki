@@ -145,9 +145,11 @@ provides to the child, never Claude Code's own.
 
 Editing a live child's selection restarts claude on the same session between
 turns. rafiki never kills claude's running work for a settings edit: while a
-Task subagent or a background Bash command is running, or a rafiki workspace
-job is, the edit is stored and applied when the last one ends. `rafiki
-settings` prints a warning on stderr when that happens (the cockpit shows it in
+Task subagent or a background command of Claude Code's own Bash is running, the
+edit is stored and applied when the last one ends. A background job of rafiki's
+workspace tools does not delay the restart: it keeps running, and the restarted
+agent gets its exit notice and can read its output. The same is true for
+`/model`. `rafiki settings` prints a warning on stderr when that happens (the cockpit shows it in
 the settings notice), and the agent can be killed and resumed to apply the
 stored selection at once.
 

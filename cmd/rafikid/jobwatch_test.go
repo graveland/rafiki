@@ -926,3 +926,50 @@ func TestJobGoneNoticeNamesExecutorWhenMulti(t *testing.T) {
 		`how it ended can be recovered. Re-run the command if you still need the result.`,
 		batches[0].fragments[0], "a single-executor child's gone notice is unchanged byte for byte")
 }
+
+// A job that ends between the stop and the resume of a relaunch finds its owner
+// exited: the notice is queued for the replacement, not acked and dropped.
+func TestJobNoticesDuringARelaunchAreQueued(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, _, _ := jobEventFixture(t)
+	store := inbox.NewMemory()
+	c.inbox = c.newInboxQueue(store)
+	c.st.MarkExited("c_coord", time.Now(), 0, "", nil, nil)
+	pending := func() int {
+		rows, err := store.Pending(t.Context(), "c_coord")
+		ck.Require().NoError(err)
+		return len(rows)
+	}
+
+	c.handleJobEvent(jobExitedEvent("exec-1", "h0", "c_coord", "make check", 0))
+	ck.Eq(0, pending(), "a child that stays exited is told nothing")
+
+	ck.Require().True(c.spawnClaims.tryClaim("c_coord"))
+	defer c.spawnClaims.release("c_coord")
+	c.handleJobEvent(jobExitedEvent("exec-1", "h1", "c_coord", "make check", 0))
+	ck.Eq(1, pending(), "the exit waits for the replacement")
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(replayCompleteEvent("exec-1"))
+	c.handleJobEvent(jobRunningEvent("exec-1", "h2", "c_coord", "npm test"))
+	c.handleJobEvent(jobReplayStartEvent("exec-1"))
+	c.handleJobEvent(replayCompleteEvent("exec-1"))
+	ck.Eq(2, pending(), "so does the notice of a lost job")
+}
+
+// The exit of a relaunch drops the child's binding. A notice in that window must
+// still name the executor when the child's calls have to.
+func TestJobNoticesWithoutABindingNameTheExecutor(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, _, _ := jobEventFixture(t)
+	ck.Require().True(c.boundExecutorFor("c_coord") == nil)
+	set := func(ids []string) {
+		ck.Require().NoError(c.st.Update("c_coord", func(s *childstore.Session) { s.ExecutorSet = ids }))
+	}
+	ev := jobExitedEvent("exec-1", "h1", "c_coord", "make check", 0)
+
+	set([]string{"exec-1", "exec-2"})
+	ck.StrContains(c.jobExitNotice(ev), `"executor":"exec-1"`)
+	ck.StrContains(c.jobGoneNotice("c_coord", "exec-1", "h1", "make check"), " on exec-1 ")
+	set([]string{"exec-1"})
+	ck.False(strings.Contains(c.jobExitNotice(ev), "executor"))
+}

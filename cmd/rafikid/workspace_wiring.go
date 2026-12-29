@@ -236,6 +236,9 @@ func (c *Controller) releaseWorkspace(ctx context.Context, executorID, workspace
 			"workspaceId", workspaceID, "executorId", shortID(executorID))
 		return
 	}
+	if c.keptWorkspaces.has(jobWorkspace{executorID, workspaceID}) {
+		return
+	}
 	if err := c.execPool.Release(ctx, executorID, workspaceID); err != nil {
 		// shortID, never executorID[:12]: an executor id shorter than twelve
 		// characters is legal (a test id, a hand-registered row), and slicing it

@@ -492,8 +492,10 @@ type Controller struct {
 	// lost job from the next replay. All three maps are guarded by jobRunningMu.
 	jobRunningMu sync.Mutex
 	jobRunning   map[string]map[string]jobRef
-	jobReplay    map[string]map[string]bool
-	jobReplaying map[string]bool
+	// keptWorkspaces are the workspaces a relaunch left alive for their jobs.
+	keptWorkspaces keptWorkspaces
+	jobReplay      map[string]map[string]bool
+	jobReplaying   map[string]bool
 
 	// jobExitMu guards the in-flight notices and serializes their recipient
 	// checks with resume replacing a child in the store. jobExits holds exit
@@ -7071,7 +7073,16 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 		wID = snap.Labels["rafiki/workspace"]
 		eID = snap.Labels["rafiki/executor"]
 	}
+	// A relaunch stops the process and not the child's work: the workspaces its
+	// jobs run in are kept, recorded before cm.Remove so that a relaunch that
+	// then fails finds and releases them.
 	leftover := c.jobWorkspacesOf(childID)
+	if mark.relaunch {
+		c.keptWorkspaces.keep(childID, leftover)
+		leftover = nil
+	} else {
+		go c.releaseKeptWorkspaces(childID)
+	}
 	if wID != "" || be != nil || len(leftover) > 0 {
 		go func() {
 			rctx, rcancel := context.WithTimeout(context.Background(), 5*time.Second)

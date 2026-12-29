@@ -10,6 +10,8 @@ package integration_test
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -17,6 +19,7 @@ import (
 
 	"connectrpc.com/connect"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/multigres/testkit/assert"
 
@@ -156,6 +159,91 @@ func TestClaudeRelaunchRestartResumesWithTheStoredSelection(t *testing.T) {
 		summary, err := client2.GetChild(ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: childID}))
 		return err == nil && strings.Join(summary.Msg.GetChild().GetClaudeTools().GetItems(), ",") == "Skill,WebSearch"
 	}, "the recovered child lists its stored tools")
+}
+
+// A rafiki background job outlives the restart that a tools edit causes: the
+// job goes on in its workspace, the restarted child is told when it exits, and
+// can read what it printed. The kill of the child ends what still runs.
+func TestClaudeRelaunchKeepsARunningBackgroundJob(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	d, _ := bootMCPChildDaemon(t, append([]string{"RAFIKI_EXECUTORS_ENABLED=1"}, mcpOAuthDaemonEnv(t)...)...)
+	pool := openPool(t, requireExecutorDB(t))
+	t.Cleanup(pool.Close)
+	f := &defsFixture{t: t, d: d, pool: pool, client: d.connectClient()}
+	userID, token := f.user("relaunch-jobs", false)
+
+	// The child's own MCP token reaches the test through its environment.
+	bin, events, dir := t.TempDir(), t.TempDir(), claudeToolsTempDir(t)
+	tokenFile := filepath.Join(events, "mcp-token")
+	script := "#!/bin/sh\n[ -n \"$RAFIKI_MCP_TOKEN\" ] && printf %s \"$RAFIKI_MCP_TOKEN\" > '" + tokenFile + "'\nexec '" + buildFakeClaude(t) + "' \"$@\"\n"
+	ck.Require().NoError(os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755))
+	machine := "relaunch-jobs-" + uniqueSuffix()
+	ex := newDefsExecEnv(f, userID, machine, []string{
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FAKE_CLAUDE_DIR=" + events, "FAKE_CLAUDE_EARLY_INIT=1", "FAKE_CLAUDE_KEEP_RESUMED_SESSION=1",
+	}, "--launch", "claude")
+	f.waitExecutor(ex.id, true, 20*time.Second)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	resp, err := f.client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd: dir, Kind: protocol.KindClaude, Model: "anthropic/sonnet-latest",
+		WorkspaceTools: protocol.WorkspaceToolsRafiki,
+		ClaudeTools:    &rafikiv1.StringList{Items: []string{"Skill"}},
+	})))
+	ck.Require().NoError(err, "spawn claude child")
+	childID := resp.Msg.GetChildId()
+	first := claudeRelaunchLaunch(t, events, dir, 0)
+
+	childMCP := func() *mcp.ClientSession {
+		raw, err := os.ReadFile(tokenFile)
+		ck.Require().NoError(err, "the child's MCP token")
+		return mcpConnect(t, d.proxyURL, string(raw))
+	}
+	startJob := func(sess *mcp.ClientSession, command string) string {
+		text := mcpOK(t, sess, "Bash", map[string]any{"command": command, "run_in_background": true, "executor": machine})
+		m := regexp.MustCompile(`\b[0-9a-f]{16}\b`).FindString(text)
+		ck.Require().NotEq("", m, "no job handle in %q", text)
+		return m
+	}
+	sess := childMCP()
+	release, stopped := filepath.Join(dir, "release"), filepath.Join(dir, "ticks")
+	job := startJob(sess, "echo before; while [ ! -e '"+release+"' ]; do sleep 0.1; done; echo after")
+	startJob(sess, "while :; do echo x >> '"+stopped+"'; sleep 0.1; done")
+	awaitChrome(t, func() bool {
+		return getChild(t, d.control(t), childID).GetWaitingOn() == "job"
+	}, "the daemon knows the jobs")
+
+	_, err = f.client.SetSettings(ctx, authorize(token, connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId:     childID,
+		ClaudeTools: &rafikiv1.StringList{Items: []string{"Skill", "WebSearch"}},
+	})))
+	ck.Require().NoError(err, "edit claude_tools")
+	second := claudeRelaunchLaunch(t, events, dir, first.Pid)
+	ck.Eq("Skill,WebSearch", claudeToolsArgvValue(t, second.Argv, "--tools"))
+
+	ck.Require().NoError(os.WriteFile(release, nil, 0o600))
+	waitFakeEvent(t, events, "be told of the job's exit after the restart", func(e fakeEvent) bool {
+		return strings.Contains(e.Text, job) && strings.Contains(e.Text, "finished with exit code 0")
+	})
+	out := mcpOK(t, childMCP(), "bash_output", map[string]any{"handle": job, "executor": machine})
+	ck.StrContains(out, "before")
+	ck.StrContains(out, "after")
+
+	size := func() int64 {
+		st, err := os.Stat(stopped)
+		ck.Require().NoError(err)
+		return st.Size()
+	}
+	was := size()
+	awaitChrome(t, func() bool { return size() > was }, "the other job still runs")
+	killChildren(t, d.control(t), childID)
+	awaitChrome(t, func() bool {
+		was := size()
+		time.Sleep(500 * time.Millisecond)
+		return size() == was
+	}, "the kill ends the other job")
 }
 
 // awaitChrome polls cond until it holds or the test fails.

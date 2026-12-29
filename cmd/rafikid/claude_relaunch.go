@@ -225,7 +225,7 @@ func (e *claudeRelaunchResumeError) Unwrap() error { return e.err }
 // reports, and the replacement is never started. A failed resume returns a
 // claudeRelaunchResumeError: the child is then exited and resumable and the
 // stored row is unchanged.
-func (c *Controller) relaunchClaude(ctx context.Context, childID string, change claudeRelaunchOverride) (bool, error) {
+func (c *Controller) relaunchClaude(ctx context.Context, childID string, change claudeRelaunchOverride) (relaunched bool, err error) {
 	if !c.spawnClaims.tryClaim(childID) {
 		// Nothing was stopped and nothing held; a rate-limit resume that fired
 		// while another operation held the claim is still owed.
@@ -237,6 +237,9 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 		c.endVaultAsync(childID)
 	}()
 	releaseHold := c.holdClaudeRelaunch(childID)
+	// From here on the exit notice of a job waits for the replacement, which
+	// can read the output only while the job's workspace exists.
+	jobSpaces := c.jobWorkspacesOf(childID)
 	holding := true
 	defer func() {
 		if holding {
@@ -314,6 +317,14 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 	// this mark; the branches below send the settle themselves when the child
 	// really does stay exited.
 	c.selfKilled.set(childID, killMark{parent: true, relaunch: true})
+	c.keptWorkspaces.keep(childID, jobSpaces)
+	// The exit keeps the workspaces of running jobs for the replacement. When
+	// there is none, the child stays exited and they end like at any exit.
+	defer func() {
+		if cur, ok := c.st.Get(childID); !relaunched && (!ok || cur.Status == protocol.StatusExited) {
+			c.releaseKeptWorkspaces(childID)
+		}
+	}()
 	stopErr := c.stopClaudeExactClaimed(ctx, snap, ch)
 	if errors.Is(stopErr, errClaudeStopNotAttempted) {
 		c.selfKilled.take(childID)
@@ -534,9 +545,8 @@ func (c *Controller) prepareClaudeToolRelaunch(childID string, snap childstore.S
 
 // claudeIdleToRelaunch reports whether childID can be stopped now: it is idle,
 // no accepted message waits for an answer, no claude task runs inside the
-// process, no rafiki background job holds a workspace the exit would release,
-// and no compaction runs. Anything else ends the attempt, and the next check
-// tries again.
+// process, and no compaction runs. Anything else ends the attempt, and the next
+// check tries again.
 func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapshot) bool {
 	if snap.Status != protocol.StatusIdle {
 		return false
@@ -557,13 +567,11 @@ func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapsh
 		return false
 	}
 	// A Task subagent or a background Bash command runs inside the claude
-	// process and dies with it; a rafiki workspace job is killed when the exit
-	// releases its workspaces. rafiki never kills claude's running work for a
-	// settings edit, so both hold the relaunch with no time limit.
+	// process and dies with it. rafiki never kills claude's running work for a
+	// settings edit, so it holds the relaunch with no time limit. A rafiki
+	// workspace job runs outside the process and may never end; the relaunch
+	// keeps its workspace instead (keptWorkspaces).
 	if c.claudeTasks.open(childID) {
-		return false
-	}
-	if c.runningJobsFor(childID) > 0 {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(c.controlContext(), 5*time.Second)
