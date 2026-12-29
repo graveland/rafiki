@@ -208,6 +208,37 @@ func (s *Store) SetStatus(id string, newStatus protocol.Status) (prev protocol.S
 	return prev, true
 }
 
+// SetStatusUnlessExited transitions the session to newStatus unless its stored
+// status is StatusExited, which is terminal for a session instance: a resumed
+// child is a new session (Delete/Insert), so the only writer that leaves
+// exited is an operator reviving a native thread row through SetStatus. It
+// returns the previous stored status, whether the id exists, and whether the
+// transition was applied (false only when refused because the row is exited).
+// The status check and the write share one sess.mu hold, so a concurrent
+// MarkExited cannot be overtaken by a late status write.
+func (s *Store) SetStatusUnlessExited(id string, newStatus protocol.Status) (prev protocol.Status, ok, applied bool) {
+	sess, found := s.sessions.Load(id)
+	if !found {
+		return "", false, false
+	}
+
+	sess.mu.Lock()
+	prev = sess.Status
+	if prev == protocol.StatusExited && newStatus != protocol.StatusExited {
+		sess.mu.Unlock()
+		return prev, true, false
+	}
+	sess.Status = newStatus
+	sess.mu.Unlock()
+
+	if prev != newStatus {
+		removeFromBucket(s.byStatus, prev, id)
+		addToBucket(s.byStatus, newStatus, id)
+	}
+
+	return prev, true, true
+}
+
 // SetBudget applies both budget fields under one Update, so a reader never
 // sees a half-applied change. A nil field is left as stored.
 func (s *Store) SetBudget(id string, maxCost *float64, maxChildren *int) error {

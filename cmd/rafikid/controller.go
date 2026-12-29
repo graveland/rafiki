@@ -6488,7 +6488,15 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	// are measured on the controller's own clock (c.now()), never this
 	// wall-clock reading.
 	now := time.Now()
-	storePrev, ok := c.st.SetStatus(childID, newStatus)
+	storePrev, ok, applied := c.st.SetStatusUnlessExited(childID, newStatus)
+	if !applied {
+		// The stored row is already StatusExited, which is terminal. A stop's
+		// shutting_down that raced the child's own exit (Interrupt, a foreign
+		// kill, a crash) must not resurrect it: an exited child is never
+		// shutting_down, and leaving it here strands relaunches that read the
+		// row as "still settling". Drop the stale transition whole.
+		return
+	}
 	// Held peer rows go out when the target turns idle, and for free when it
 	// starts a turn for any other reason.
 	if ok && prev == protocol.StatusCompacting && newStatus != protocol.StatusCompacting {

@@ -2,6 +2,7 @@ package childstore_test
 
 import (
 	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,6 +108,65 @@ func TestStore_SetStatus(t *testing.T) {
 	// New status should find it.
 	if got := s.FindByStatus(protocol.StatusStreaming); len(got) != 1 || got[0].ChildID != "c_1" {
 		t.Fatalf("new status index missing: %v", got)
+	}
+}
+
+// StatusExited is terminal for a session instance: a late transition from a
+// stop racing the child's own exit must not leave the row non-terminal.
+func TestStore_SetStatusUnlessExitedRefusesLeavingExited(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := childstore.New()
+	s.Insert(newSess("c_1", "a", "/x"))
+
+	prev, ok, applied := s.SetStatusUnlessExited("c_1", protocol.StatusStreaming)
+	c.True(ok, "row exists")
+	c.True(applied, "a live transition applies")
+	c.Eq(protocol.StatusIdle, prev, "prev")
+
+	s.MarkExited("c_1", time.Now(), 0, "", nil, nil)
+	prev, ok, applied = s.SetStatusUnlessExited("c_1", protocol.StatusShuttingDown)
+	c.True(ok, "row exists")
+	c.False(applied, "an exited row refuses a transition")
+	c.Eq(protocol.StatusExited, prev, "prev stays exited")
+	snap, _ := s.Get("c_1")
+	c.Eq(protocol.StatusExited, snap.Status, "status stays exited")
+	c.Empty(s.FindByStatus(protocol.StatusShuttingDown), "no shutting_down index entry")
+	if got := s.FindByStatus(protocol.StatusExited); len(got) != 1 || got[0].ChildID != "c_1" {
+		t.Fatalf("exited index missing: %v", got)
+	}
+
+	// Setting exited again is an applied no-op; a missing id is not found.
+	_, ok, applied = s.SetStatusUnlessExited("c_1", protocol.StatusExited)
+	c.True(ok && applied, "exited to exited applies")
+	_, ok, applied = s.SetStatusUnlessExited("missing", protocol.StatusIdle)
+	c.False(ok || applied, "missing id")
+}
+
+// MarkExited and a late competing transition share one lock: whichever runs
+// first, the row ends terminal and never shows the stale status.
+func TestStore_SetStatusUnlessExitedNeverBeatsMarkExited(t *testing.T) {
+	for i := 0; i < 500; i++ {
+		s := childstore.New()
+		s.Insert(newSess("c_1", "a", "/x"))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			s.MarkExited("c_1", time.Now(), 0, "", nil, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			s.SetStatusUnlessExited("c_1", protocol.StatusShuttingDown)
+		}()
+		close(start)
+		wg.Wait()
+		snap, _ := s.Get("c_1")
+		if snap.Status != protocol.StatusExited {
+			t.Fatalf("iteration %d: status = %q, want exited", i, snap.Status)
+		}
 	}
 }
 

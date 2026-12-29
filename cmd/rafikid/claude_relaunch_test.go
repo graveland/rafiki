@@ -288,6 +288,36 @@ func TestClaudeRelaunchMidTurnEditAppliesOnIdleFromStdoutFrames(t *testing.T) {
 	}
 }
 
+// A stop that races the child's own exit must not leave the row
+// "shutting_down" over "exited". A claude relaunch sends Interrupt before the
+// shutdown ladder, and claude can exit on that interrupt; when handleChildExit
+// finishes first, the stop's later shutting_down write used to land on the
+// already-exited row, which stopClaudeExactClaimed then read as "current
+// wrapper has not finished settling" and the relaunch gave up with the edit
+// unapplied. Drive the interleaving directly: interrupt the child to exit
+// (completing handleChildExit), then run the stop that writes shutting_down.
+func TestClaudeRelaunchLateStopStatusDoesNotOverwriteExited(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, id, _ := relaunchTurnFixture(t)
+	ch, ok := c.cm.Get(id)
+	ck.Require().True(ok, "child is live")
+	ck.Require().NoError(ch.Interrupt(), "interrupt the claude child")
+	awaitWithin(t, 5*time.Second, "the child exits on the interrupt", func() bool {
+		snap, ok := c.st.Get(id)
+		_, live := c.cm.Get(id)
+		return ok && snap.Status == protocol.StatusExited && !live
+	})
+	events, cancel := c.native.Subscribe(id)
+	defer cancel()
+	_, err := c.stopForKill(t.Context(), id, ch, false, time.Second, time.Second)
+	ck.Require().NoError(err, "stopForKill on the already-exited child")
+	snap := settingsSnapshot(t, c, id)
+	ck.Eq(protocol.StatusExited, snap.Status, "the late shutting_down write must not overwrite exited")
+	for _, ev := range drainEvents(events) {
+		ck.True(ev.GetAgentStatus() == nil, "no agent_status may publish after the exit, got %+v", ev)
+	}
+}
+
 // Two edits during one stdout-driven turn cause one relaunch at its idle end.
 func TestClaudeRelaunchTwoEditsInOneTurnCauseOneRelaunch(t *testing.T) {
 	ck := assert.NewAborting(t)
