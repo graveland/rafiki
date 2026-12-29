@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"strconv"
+	"strings"
 
 	"connectrpc.com/connect"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/spf13/cobra"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -85,6 +87,9 @@ func emitContext(w io.Writer, resp *rafikiv1.GetContextBreakdownResponse, mode o
 	if err := renderContextTable(w, resp, useColor, showItems); err != nil {
 		return err
 	}
+	if err := renderContextLargest(w, resp.GetLargest(), useColor); err != nil {
+		return err
+	}
 	if warning := resp.GetWarning(); warning != "" {
 		if _, err := fmt.Fprintln(w, warning); err != nil {
 			return err
@@ -154,6 +159,50 @@ func renderContextTable(w io.Writer, resp *rafikiv1.GetContextBreakdownResponse,
 		}
 	}
 	return tb.Render()
+}
+
+// renderContextLargest is the "Largest items" section below the group table:
+// the largest single blocks of the conversation, each keyed by the ordinal
+// GetHistory numbers its message by so the reader can find it in the
+// transcript. The section is omitted when the daemon reported none.
+func renderContextLargest(w io.Writer, largest []*rafikiv1.ContextLargest, useColor bool) error {
+	if len(largest) == 0 {
+		return nil
+	}
+	if _, err := fmt.Fprintf(w, "\nLargest items\n"); err != nil {
+		return err
+	}
+	tb := table.New(w, table.Options{Color: useColor})
+	tb.Header(dimHeader(useColor, "ORDINAL", "ITEM", "BYTES", "TOKENS")...)
+	for _, l := range largest {
+		tb.Row("#"+strconv.Itoa(int(l.GetOrdinal())),
+			contextLargestLabel(l.GetLabel()),
+			strconv.FormatInt(l.GetBytes(), 10),
+			tokenEstimateCell(l.GetTokens()))
+	}
+	return tb.Render()
+}
+
+// contextLargestLabel keeps a label to one table cell: escape sequences
+// stripped, line breaks and tabs flattened to spaces, and other control
+// characters dropped, the same guard the cockpit's context pane puts on the
+// text it prints from the same field. An empty label reads "(unnamed)".
+func contextLargestLabel(label string) string {
+	label = ansi.Strip(label)
+	label = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return -1
+		}
+		return r
+	}, label)
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return "(unnamed)"
+	}
+	return label
 }
 
 func tokenEstimateCell(tokens int64) string {

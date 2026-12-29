@@ -131,6 +131,18 @@ func contextSampleResponse() *rafikiv1.GetContextBreakdownResponse {
 	}
 }
 
+// contextLargestSampleResponse is the breakdown the largest-items tests render:
+// the sample's group table plus the conversation blocks the daemon ranked
+// largest, keyed by the ordinals GetHistory numbers them by.
+func contextLargestSampleResponse() *rafikiv1.GetContextBreakdownResponse {
+	resp := contextSampleResponse()
+	resp.Largest = []*rafikiv1.ContextLargest{
+		{Ordinal: 392, Label: "WebFetch", Bytes: 400000, Tokens: 145000},
+		{Ordinal: 401, Label: "thinking", Bytes: 12000, Tokens: 4000},
+	}
+	return resp
+}
+
 func contextLineContaining(out, needle string) string {
 	for _, ln := range strings.Split(out, "\n") {
 		if strings.Contains(ln, needle) {
@@ -320,6 +332,88 @@ func TestContextItems(t *testing.T) {
 	c.StrContains(bashLine, "  bash", "the item name is indented under its group")
 	c.StrContains(bashLine, "~4k", "item tokens")
 	c.StrContains(bashLine, "1%", "item share")
+}
+
+func TestContextLargestItems(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: contextLargestSampleResponse()}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+
+	c.StrContains(out, "Largest items", "largest items section heading")
+	first := contextLineContaining(out, "#392")
+	c.StrContains(first, "WebFetch", "largest row label")
+	c.StrContains(first, "~145k", "largest row tokens")
+	c.StrContains(first, "400000", "largest row bytes")
+	second := contextLineContaining(out, "#401")
+	c.StrContains(second, "thinking", "largest row label")
+	c.StrContains(second, "~4k", "largest row tokens")
+
+	// The section sits after the group table and before the warning and the
+	// estimate note, like the groups it follows.
+	groupAt := strings.Index(out, "built-in")
+	headingAt := strings.Index(out, "Largest items")
+	warnAt := strings.Index(out, "overhead is 17% of the context window")
+	noteAt := strings.Index(out, contextEstimateNote)
+	c.True(groupAt >= 0 && headingAt > groupAt && warnAt > headingAt && noteAt > warnAt,
+		"the largest-items section must follow the group table and precede the warning and note:\n%s", out)
+
+	// JSON and JSONL stay the response itself: no rendered section, and the
+	// entries keep the daemon's labels verbatim.
+	pretty, err := runContextCLI(t, "c_worker", "-j")
+	c.Require().NoError(err, "rafiki context c_worker -j")
+	c.NotStrContains(pretty, "Largest items", "JSON output carries no rendered section")
+	var got struct {
+		Largest []struct {
+			Ordinal int32  `json:"ordinal"`
+			Label   string `json:"label"`
+			Bytes   string `json:"bytes"`
+			Tokens  string `json:"tokens"`
+		} `json:"largest"`
+	}
+	c.Require().NoError(json.Unmarshal([]byte(pretty), &got), "decode JSON output:\n%s", pretty)
+	c.Require().Len(got.Largest, 2, "largest entries in JSON")
+	c.Eq(int32(392), got.Largest[0].Ordinal, "JSON ordinal")
+	c.Eq("WebFetch", got.Largest[0].Label, "JSON label")
+	c.Eq("145000", got.Largest[0].Tokens, "JSON tokens")
+	c.Eq("400000", got.Largest[0].Bytes, "JSON bytes")
+}
+
+// TestContextLargestOmittedWhenEmpty pins the section out of the table when
+// the daemon reports no largest entries: no heading, no table, no gap.
+func TestContextLargestOmittedWhenEmpty(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: contextSampleResponse()}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+	c.NotStrContains(out, "Largest items", "no largest section without entries")
+	c.NotStrContains(out, "ORDINAL", "no largest table header without entries")
+}
+
+// TestContextLargestLabelIsSanitized pins a label to one clean table cell: the
+// escape sequences and control characters a tool name may carry are dropped,
+// line breaks become spaces, and an empty label reads "(unnamed)".
+func TestContextLargestLabelIsSanitized(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens:  310000,
+		ContextWindow: 1000000,
+		Largest: []*rafikiv1.ContextLargest{
+			{Ordinal: 7, Label: "tool\x1b[2K\nsecond\tline", Bytes: 14000, Tokens: 5000},
+			{Ordinal: 8, Label: "\x1b[2K", Bytes: 14000, Tokens: 5000},
+		},
+	}}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+	c.NotStrContains(out, "\x1b", "no escape from a label survives in plain output")
+	c.StrContains(contextLineContaining(out, "#7"), "tool second line", "line breaks and escapes flatten")
+	c.StrContains(contextLineContaining(out, "#8"), "(unnamed)", "an empty label is named")
 }
 
 func TestContextJSON(t *testing.T) {
