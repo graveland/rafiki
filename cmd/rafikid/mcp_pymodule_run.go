@@ -31,9 +31,8 @@ const mcpPyModuleRunToolName = "pymodule_run"
 // mcpPyModuleRunBlueprint declines.
 //
 // The returned proxy binds the caller's OWN working directory (snap.Cwd) and
-// workspace id (rafiki/workspace, present only for a fundi-kind child —
-// a claude child has no workspace concept, so its label is always empty) into
-// the proxy, never into a method parameter. Both feed bindCwd and the
+// workspace id (rafiki/workspace, empty for a claude child on Claude Code's own
+// file and shell tools) into the proxy, never into a method parameter. Both feed bindCwd and the
 // ExecuteRequest below: without them every call lands on the executor's ROOT
 // registry, whose cwd is the executor's process root — the executor's
 // checkout directory, not the calling child's — and a relative `cwd` on the
@@ -97,8 +96,8 @@ type mcpPyModuleRunExecutor struct {
 	// bindCwd, leaving the executor's root as the resolution base.
 	callerCwd string
 	// workspaceID routes the call to the child's own workspace registry when
-	// it has one. A claude child has none (empty label), so its calls stay on
-	// the root registry and rely entirely on bindCwd for cwd semantics.
+	// it has one. Without one its calls stay on the root registry and rely
+	// entirely on bindCwd for cwd semantics.
 	workspaceID string
 	// scrub hides the owner's secret values in what the run returned. It is
 	// identity when the pool cannot resolve an owner, which is the same rule the
@@ -106,15 +105,34 @@ type mcpPyModuleRunExecutor struct {
 	scrub func(string) string
 }
 
+// Run starts the module in the child's workspace. The label the id came from
+// outlives its workspace: a restarted child gets a new one on its first
+// workspace tool call, and an MCP session keeps the id it was opened with. The
+// executor refuses an unknown id before it starts anything, so the call is
+// repeated on the root registry, where bindCwd supplies the directory.
 func (e *mcpPyModuleRunExecutor) Run(ctx context.Context, input json.RawMessage) (string, error) {
+	text, failure, err := e.runIn(ctx, e.workspaceID, input)
+	if err == nil && e.workspaceID != "" && failure.GetCode() == executorpb.Failure_CODE_EXECUTOR_LOST {
+		text, failure, err = e.runIn(ctx, "", input)
+	}
+	if err != nil {
+		return "", err
+	}
+	if failure != nil {
+		return "", fmt.Errorf("pymodule_run: executor: %s (code %v)", e.scrubText(failure.Message), failure.Code)
+	}
+	return e.scrubText(text), nil
+}
+
+func (e *mcpPyModuleRunExecutor) runIn(ctx context.Context, workspaceID string, input json.RawMessage) (string, *executorpb.Failure, error) {
 	stream, err := e.client.Execute(ctx, connect.NewRequest(&executorpb.ExecuteRequest{
 		Tool:        "pymodule_run",
 		InputJson:   e.bindCwd(input),
 		Timeout:     durationpb.New(10 * time.Minute), // matches pkg/executorclient.Client.Execute's bound
-		WorkspaceId: e.workspaceID,
+		WorkspaceId: workspaceID,
 	}))
 	if err != nil {
-		return "", fmt.Errorf("pymodule_run: executor execute: %w", err)
+		return "", nil, fmt.Errorf("pymodule_run: executor execute: %w", err)
 	}
 	defer stream.Close()
 
@@ -133,12 +151,9 @@ func (e *mcpPyModuleRunExecutor) Run(ctx context.Context, input json.RawMessage)
 		}
 	}
 	if err := stream.Err(); err != nil {
-		return "", fmt.Errorf("pymodule_run: executor stream: %w", err)
+		return "", nil, fmt.Errorf("pymodule_run: executor stream: %w", err)
 	}
-	if failure != nil {
-		return "", fmt.Errorf("pymodule_run: executor: %s (code %v)", e.scrubText(failure.Message), failure.Code)
-	}
-	return e.scrubText(resultText), nil
+	return resultText, failure, nil
 }
 
 // scrubText hides the owner's secret values. A nil scrub is identity, which is

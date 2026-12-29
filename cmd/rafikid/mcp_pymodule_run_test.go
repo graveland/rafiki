@@ -302,3 +302,45 @@ func TestMCPPyModuleRunExecutorBindsCwdToTheCaller(t *testing.T) {
 		assert.NewCollecting(t).Eq("ws-9", req.GetWorkspaceId(), "workspace id")
 	})
 }
+
+// goneWorkspaceHandler answers like an executor that released workspace "ws-9".
+type goneWorkspaceHandler struct {
+	executorpbconnect.UnimplementedExecutorServiceHandler
+	got []*executorpb.ExecuteRequest
+}
+
+func (h *goneWorkspaceHandler) Execute(
+	_ context.Context,
+	req *connect.Request[executorpb.ExecuteRequest],
+	stream *connect.ServerStream[executorpb.ExecuteResponse],
+) error {
+	h.got = append(h.got, req.Msg)
+	if req.Msg.GetWorkspaceId() != "" {
+		return stream.Send(&executorpb.ExecuteResponse{Event: &executorpb.ExecuteResponse_Failed{
+			Failed: &executorpb.Failure{Code: executorpb.Failure_CODE_EXECUTOR_LOST, Message: "unknown workspace"},
+		}})
+	}
+	return stream.Send(&executorpb.ExecuteResponse{Event: &executorpb.ExecuteResponse_Result{
+		Result: &executorpb.Result{Content: []*executorpb.ContentBlock{{Block: &executorpb.ContentBlock_Text{Text: "ran"}}}},
+	}})
+}
+
+// A session opened before the child got a new workspace holds the old id.
+func TestMCPPyModuleRunExecutorSurvivesAReleasedWorkspace(t *testing.T) {
+	c := assert.NewAborting(t)
+	h := &goneWorkspaceHandler{}
+	mux := http.NewServeMux()
+	mux.Handle(executorpbconnect.NewExecutorServiceHandler(h))
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	exec := &mcpPyModuleRunExecutor{
+		client:    executorpbconnect.NewExecutorServiceClient(srv.Client(), srv.URL),
+		callerCwd: "/tmp/proj", workspaceID: "ws-9",
+	}
+
+	out, err := exec.Run(t.Context(), json.RawMessage(`{"script":"x"}`))
+	c.NoError(err)
+	c.Eq("ran", out)
+	c.Len(h.got, 2)
+	c.StrContains(string(h.got[1].GetInputJson()), "/tmp/proj", "the child's directory still applies")
+}
