@@ -207,11 +207,13 @@ func (p *contextPane) bodyLines(width, bodyHeight int) []string {
 		if cursorLine >= bodyHeight {
 			start = cursorLine - bodyHeight + 1
 		}
+		start = p.snapEnds(start, len(all), len(stops), cursorLine, bodyHeight)
 		start = min(max(start, 0), max(0, len(all)-bodyHeight))
 		p.top = start
 		return all[start:min(len(all), start+bodyHeight)]
 	}
 	top, vis := railWindow(len(all), cursorLine, p.top, bodyHeight)
+	top = p.snapEnds(top, len(all), len(stops), cursorLine, vis)
 	p.top = top
 	if len(all) <= bodyHeight {
 		return all
@@ -222,6 +224,28 @@ func (p *contextPane) bodyLines(width, bodyHeight int) []string {
 	out = append(out, all[top:end]...)
 	out = append(out, contextScrollMarker("↓", len(all)-end))
 	return out
+}
+
+// snapEnds keeps the window at the list's extreme when the cursor sits on the
+// first or last stop. railWindow only follows the cursor, so scrolling away
+// and back left top where it had been and hid the lines before the first stop
+// or after the last one.
+func (p *contextPane) snapEnds(top, total, stopCount, cursorLine, vis int) int {
+	if cursorLine < 0 || stopCount == 0 {
+		return top
+	}
+	if p.cur == 0 {
+		if cursorLine < vis {
+			return 0
+		}
+		return top
+	}
+	if p.cur == stopCount-1 {
+		if end := total - vis; end >= 0 && end <= cursorLine {
+			return end
+		}
+	}
+	return top
 }
 
 func contextScrollMarker(arrow string, n int) string {

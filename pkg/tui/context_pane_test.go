@@ -387,6 +387,51 @@ func TestContextPaneScrollsWhenTallerThanTheScreen(t *testing.T) {
 	ck.StrContains(bottom, "↑", "the scroll marker says rows are above")
 }
 
+// Scrolling down and back up restores the summary lines above the first group,
+// and landing on the last group reveals the trailing Largest items lines.
+func TestContextPaneScrollsBackToTopAndBottom(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	groups := make([]*rafikiv1.ContextGroup, 0, 14)
+	for i := 0; i < 14; i++ {
+		groups = append(groups, &rafikiv1.ContextGroup{
+			Section: "conversation", Kind: "tools", Name: fmt.Sprintf("grp%02d", i),
+			Count: 1, Tokens: 100,
+		})
+	}
+	f := &fakeContext{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens:         310_000,
+		ContextWindow:        1_000_000,
+		ContextWarningTokens: 500_000,
+		Warning:              "overhead is high",
+		Groups:               groups,
+	}}
+	c := contextCockpit(t, f)
+	c.Update(tea.WindowSizeMsg{Width: 80, Height: 16})
+	delivered(t, c, openTheContextPane(t, c))
+
+	topLines := []string{"Free  ~690k", "Warning at 500k (50%)", "overhead is high", "Overhead"}
+	top := paneScreen(c)
+	for _, want := range topLines {
+		ck.StrContains(top, want, "the top lines are visible at open")
+	}
+
+	for i := 0; i < 30; i++ {
+		c.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	}
+	bottom := paneScreen(c)
+	ck.StrContains(bottom, "grp13", "the last group is at the bottom")
+	ck.StrContains(bottom, "Largest items", "the trailing Largest items heading is reached at the bottom")
+
+	for i := 0; i < 30; i++ {
+		c.Update(tea.KeyPressMsg{Code: tea.KeyUp})
+	}
+	back := paneScreen(c)
+	for _, want := range topLines {
+		ck.StrContains(back, want, "scrolling back up restores the top lines")
+	}
+	ck.NotStrContains(back, "↑ ", "at the top there is nothing above to scroll to")
+}
+
 // The reviewer's case: a short screen, one long expanded group, a second
 // expandable group last, and largest blocks below them. Walking the cursor
 // through every stop must show every item and every largest row.
