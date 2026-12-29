@@ -169,7 +169,18 @@ tools = c.list_claude_tools(child)       # what Claude Code would load for a cla
                                           # child on its machine: servers (name,
                                           # short_name, status, tools), builtins,
                                           # listed_at; refresh=True asks again.
-                                          # No model is called.
+                                          # No model is called. Pass spawn={...}
+                                          # instead of a child_id for a claude
+                                          # agent that does not exist yet: the
+                                          # answer is for the machine, directory
+                                          # and preset that spawn would use, with
+                                          # chosen_mcp_servers, chosen_tools,
+                                          # choice_source (request, preset or
+                                          # default) and machine filled. Nothing
+                                          # is started or stored; choice_only=True
+                                          # answers the choice without asking the
+                                          # machine (no servers, builtins,
+                                          # listed_at and no cwd needed).
 transcript = c.export_conversation(conv)  # any readable conversation, by its id
 rows = c.conversation_search(text="x", source="claude", limit=50)
                                           # conversations (id, name, turns, cost,

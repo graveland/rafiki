@@ -10,6 +10,7 @@ package integration_test
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -290,4 +291,80 @@ func TestClaudeToolsListRefusesAnotherUser(t *testing.T) {
 	_, err = client.ListClaudeTools(ctx, authorize(tokenA, connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{ChildId: fundiID})))
 	ck.Require().Error(err, "a fundi child cannot be listed")
 	ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+}
+
+// TestClaudeToolsPlannedListingOwnerChecks pins the planned-spawn owner
+// boundary through the mounted route: a non-admin user names only agents it
+// owns, and a foreign parent and an unknown one answer one identical refusal.
+// An owned parent answers the planned choice without starting or storing
+// anything, and choice_only needs no cwd and names no listing.
+func TestClaudeToolsPlannedListingOwnerChecks(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	d, _ := claudeDeliveryDaemon(t)
+	client := d.connectClient()
+	tokenA := d.createMCPUser(t)
+	tokenB := d.createMCPUser(t)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	spawnOne := func(token, cwd string) string {
+		ct := assert.NewAborting(t)
+		resp, err := client.Spawn(ctx, authorize(token, connect.NewRequest(&rafikiv1.SpawnRequest{
+			Cwd:       cwd,
+			NoSession: true,
+			Kind:      protocol.KindClaude,
+			Model:     "anthropic/sonnet-latest",
+		})))
+		ct.NoError(err, "spawn")
+		id := resp.Msg.GetChildId()
+		ct.NotEq("", id, "spawn returned no child id")
+		t.Cleanup(func() {
+			rctx, rcancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer rcancel()
+			_, _ = client.Kill(rctx, authorize(token, connect.NewRequest(&rafikiv1.KillRequest{ChildId: id})))
+		})
+		return id
+	}
+	childA := spawnOne(tokenA, claudeToolsTempDir(t))
+	childB := spawnOne(tokenB, claudeToolsTempDir(t))
+
+	planned := func(parent string) *rafikiv1.ListClaudeToolsRequest {
+		return &rafikiv1.ListClaudeToolsRequest{
+			Spawn: &rafikiv1.SpawnRequest{
+				Cwd: claudeToolsTempDir(t), NoSession: true, Kind: protocol.KindClaude,
+				Model: "anthropic/sonnet-latest", ParentChildId: parent,
+			},
+		}
+	}
+
+	own, err := client.ListClaudeTools(ctx, authorize(tokenA, connect.NewRequest(planned(childA))))
+	ck.NoError(err, "list a planned spawn under A's own child")
+	ck.Eq("default", own.Msg.GetChoiceSource(), "choice_source")
+	ck.Require().NotNil(own.Msg.GetChosenMcpServers(), "chosen_mcp_servers")
+	ck.Len(own.Msg.GetChosenMcpServers().GetItems(), 0, "a subagent's default servers are none")
+	ck.Require().NotNil(own.Msg.GetChosenTools(), "chosen_tools")
+	ck.NotEmpty(own.Msg.GetChosenTools().GetItems(), "the default built-in tools")
+	ck.Eq("", own.Msg.GetMachine(), "a local launch names no machine")
+	ck.NotEmpty(own.Msg.GetServers(), "the planned listing fills the machine's servers")
+
+	_, foreignErr := client.ListClaudeTools(ctx, authorize(tokenA, connect.NewRequest(planned(childB))))
+	ck.Require().Error(foreignErr, "a foreign parent must be refused")
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(foreignErr), "code")
+	_, unknownErr := client.ListClaudeTools(ctx, authorize(tokenA, connect.NewRequest(planned("c_does_not_exist"))))
+	ck.Require().Error(unknownErr, "an unknown parent must be refused")
+	ck.Eq(connect.CodePermissionDenied, connect.CodeOf(unknownErr), "code")
+	var fce, uce *connect.Error
+	ck.Require().True(errors.As(foreignErr, &fce) && errors.As(unknownErr, &uce), "want connect errors")
+	const notOwned = "is not owned by you; you may only view, steer or kill agents you own"
+	ck.StrContains(fce.Message(), "agent "+childB+" "+notOwned, "a foreign parent answers the owner guard's one refusal")
+	ck.StrContains(uce.Message(), "agent c_does_not_exist "+notOwned, "an unknown parent answers the same refusal")
+
+	choice, err := client.ListClaudeTools(ctx, authorize(tokenA, connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+		Spawn:      &rafikiv1.SpawnRequest{Kind: protocol.KindClaude, ParentChildId: childA},
+		ChoiceOnly: true,
+	})))
+	ck.NoError(err, "choice_only needs no cwd")
+	ck.Nil(choice.Msg.GetListedAt(), "choice_only must not list the machine")
+	ck.Eq("default", choice.Msg.GetChoiceSource(), "choice_source")
 }

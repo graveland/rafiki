@@ -25,16 +25,15 @@ type claudeToolSource struct {
 }
 
 type claudeToolCall struct {
-	childID string
-	refresh bool
+	ask connectapi.ClaudeToolListing
 }
 
-func (s *claudeToolSource) ListClaudeTools(_ context.Context, childID string, refresh bool) (*rafikiv1.ListClaudeToolsResponse, error) {
-	s.calls = append(s.calls, claudeToolCall{childID: childID, refresh: refresh})
+func (s *claudeToolSource) ListClaudeTools(_ context.Context, ask connectapi.ClaudeToolListing) (*rafikiv1.ListClaudeToolsResponse, error) {
+	s.calls = append(s.calls, claudeToolCall{ask: ask})
 	return s.resp, s.err
 }
 
-func TestListClaudeToolsRequiresChildID(t *testing.T) {
+func TestListClaudeToolsRequiresChildIDOrSpawn(t *testing.T) {
 	c := assert.NewAborting(t)
 	s := connectapi.NewServer(nil)
 	src := &claudeToolSource{resp: &rafikiv1.ListClaudeToolsResponse{}}
@@ -42,12 +41,116 @@ func TestListClaudeToolsRequiresChildID(t *testing.T) {
 
 	_, err := s.ListClaudeTools(context.Background(),
 		connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{}))
-	c.Require().Error(err, "empty child_id")
+	c.Require().Error(err, "neither child_id nor spawn")
 	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
 	var ce *connect.Error
 	c.Require().True(errors.As(err, &ce), "want a *connect.Error, got %T", err)
-	c.Eq("child_id is required", ce.Message(), "message")
-	c.Len(src.calls, 0, "an empty child_id must not reach the source")
+	c.Eq("exactly one of child_id and spawn is required", ce.Message(), "message")
+	c.Len(src.calls, 0, "an empty request must not reach the source")
+}
+
+func TestListClaudeToolsRefusesBothChildIDAndSpawn(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := connectapi.NewServer(nil)
+	src := &claudeToolSource{resp: &rafikiv1.ListClaudeToolsResponse{}}
+	s.SetClaudeToolLister(src)
+
+	_, err := s.ListClaudeTools(context.Background(), connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+		ChildId: "c_1",
+		Spawn:   &rafikiv1.SpawnRequest{Cwd: "/tmp"},
+	}))
+	c.Require().Error(err, "both child_id and spawn")
+	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+	c.Len(src.calls, 0, "both set must not reach the source")
+}
+
+func TestListClaudeToolsChoiceOnlyRefusesChildID(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := connectapi.NewServer(nil)
+	src := &claudeToolSource{resp: &rafikiv1.ListClaudeToolsResponse{}}
+	s.SetClaudeToolLister(src)
+
+	_, err := s.ListClaudeTools(context.Background(), connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+		ChildId: "c_1", ChoiceOnly: true,
+	}))
+	c.Require().Error(err, "choice_only with child_id")
+	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+	c.Len(src.calls, 0, "a refused request must not reach the source")
+}
+
+// TestListClaudeToolsPlannedRequiresCwd pins that a planned listing needs a
+// cwd unless it is choice_only, and that a choice_only answer never needs one.
+func TestListClaudeToolsPlannedRequiresCwd(t *testing.T) {
+	c := assert.NewAborting(t)
+	s := connectapi.NewServer(nil)
+	src := &claudeToolSource{resp: &rafikiv1.ListClaudeToolsResponse{}}
+	s.SetClaudeToolLister(src)
+
+	_, err := s.ListClaudeTools(context.Background(), connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+		Spawn: &rafikiv1.SpawnRequest{Kind: protocol.KindClaude},
+	}))
+	c.Require().Error(err, "planned listing without cwd")
+	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+	var ce *connect.Error
+	c.Require().True(errors.As(err, &ce), "want a *connect.Error, got %T", err)
+	c.Eq("cwd is required", ce.Message(), "message")
+	c.Len(src.calls, 0, "a refused request must not reach the source")
+
+	_, err = s.ListClaudeTools(context.Background(), connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+		Spawn: &rafikiv1.SpawnRequest{Kind: protocol.KindClaude}, ChoiceOnly: true,
+	}))
+	c.Require().NoError(err, "choice_only needs no cwd")
+	c.Len(src.calls, 1, "choice_only reached the source")
+	c.True(src.calls[0].ask.ChoiceOnly, "choice_only carried")
+	c.Require().NotNil(src.calls[0].ask.Spawn, "spawn carried")
+	c.Eq("", src.calls[0].ask.ChildID, "child_id empty for a planned spawn")
+}
+
+// TestListClaudeToolsPlannedOwnerChecks pins that a non-admin user's planned
+// spawn names agents only through the same owner guard Spawn uses:
+// parent_child_id, carry_schedules_from and adopt_children_from are each
+// authorized before the source is consulted, and the refusal answers one text.
+func TestListClaudeToolsPlannedOwnerChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		spawn *rafikiv1.SpawnRequest
+	}{
+		{"parent", &rafikiv1.SpawnRequest{Cwd: "/tmp", ParentChildId: "c_foreign"}},
+		{"carry", &rafikiv1.SpawnRequest{Cwd: "/tmp", CarrySchedulesFrom: "c_foreign"}},
+		{"adopt", &rafikiv1.SpawnRequest{Cwd: "/tmp", AdoptChildrenFrom: "c_foreign"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			s := connectapi.NewServer(nil)
+			src := &claudeToolSource{resp: &rafikiv1.ListClaudeToolsResponse{}}
+			s.SetClaudeToolLister(src)
+			guard := &fakeOwnerGuard{owned: map[string]bool{}, convs: map[string]bool{}}
+			s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard { return guard })
+
+			_, err := s.ListClaudeTools(context.Background(), connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{Spawn: tc.spawn}))
+			c.Require().Error(err, "a foreign name is refused")
+			c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "code")
+			c.EqDeep([]string{"c_foreign"}, guard.calls, "Authorize must see the named agent")
+			c.Len(src.calls, 0, "an owner-guard refusal must never reach the source")
+		})
+	}
+
+	t.Run("owned parent reaches the source", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		s := connectapi.NewServer(nil)
+		src := &claudeToolSource{resp: &rafikiv1.ListClaudeToolsResponse{}}
+		s.SetClaudeToolLister(src)
+		guard := &fakeOwnerGuard{owned: map[string]bool{"c_mine": true}, convs: map[string]bool{}}
+		s.SetOwnerGuardSource(func(context.Context) connectapi.OwnerGuard { return guard })
+
+		_, err := s.ListClaudeTools(context.Background(), connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+			Spawn: &rafikiv1.SpawnRequest{Cwd: "/tmp", ParentChildId: "c_mine"},
+		}))
+		c.Require().NoError(err, "an owned parent is admitted")
+		c.Require().Len(src.calls, 1, "the source answered")
+		c.Require().NotNil(src.calls[0].ask.Spawn, "spawn carried")
+		c.Eq("c_mine", src.calls[0].ask.Spawn.ParentChildID, "parent carried to the source")
+	})
 }
 
 func TestListClaudeToolsUnwired(t *testing.T) {
@@ -109,7 +212,7 @@ func TestListClaudeToolsPassesChildAndRefresh(t *testing.T) {
 	got, err := s.ListClaudeTools(context.Background(),
 		connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{ChildId: "c_1", Refresh: true}))
 	c.Require().NoError(err, "ListClaudeTools")
-	c.EqDeep([]claudeToolCall{{childID: "c_1", refresh: true}}, src.calls, "source call")
+	c.EqDeep([]claudeToolCall{{ask: connectapi.ClaudeToolListing{ChildID: "c_1", Refresh: true}}}, src.calls, "source call")
 	c.Eq(want, got.Msg, "response passed through")
 }
 

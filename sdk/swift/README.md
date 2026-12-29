@@ -93,9 +93,23 @@ let breakdown = try await client.call {
 machine it runs on: its own MCP servers (`name`, `shortName`, `status` and
 `tools` with `name` and `bytes`), its `builtins`, and when the listing was made
 (`listedAt`). No model is called; `refresh` asks the machine again instead of
-answering from the last listing. It needs a user credential (a child credential
-is refused), and a non-admin user credential sees only the agents it owns. A
-daemon that does not serve the verb fails `unimplemented`.
+answering from the last listing.
+
+Set `spawn` instead of `childID` for a claude agent that does not exist yet
+(exactly one of `childID` and `spawn` is set): the answer is for the machine,
+directory and preset that spawn would use, and nothing is started or stored.
+`chosenMcpServers` and `chosenTools` are what the agent has or would get,
+absent meaning Claude Code's own flags or an old row decide;
+`choiceSource` is `request`, `preset` or `default`, empty for `childID`; and
+`machine` names the machine asked. `choiceOnly` answers the choice without
+asking the machine: `servers`, `builtins` and `listedAt` stay empty and no
+`cwd` is needed.
+
+It needs a user credential (a child credential is refused), and a non-admin
+user credential sees only the agents it owns; a planned spawn's
+`parentChildID`, `carrySchedulesFrom` and `adoptChildrenFrom` are owner-checked
+as `Spawn` checks them. A daemon that does not serve the verb fails
+`unimplemented`.
 
 ```swift
 let listing = try await client.call {

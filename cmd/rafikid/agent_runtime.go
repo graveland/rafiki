@@ -301,10 +301,11 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 		}
 		return nil, nil
 	}
-	exec, err := c.darajaLaunchExecutor(req, executorOwner{Name: ownerName, UserID: ownerUserID}, snap)
+	execP, err := c.claudeLaunchExecutor(req, executorOwner{Name: ownerName, UserID: ownerUserID}, snap)
 	if err != nil {
 		return nil, err
 	}
+	exec := *execP
 	// Resolve the claude tool selection against the executor this launch lands
 	// on, before the request is mapped onto ClaudeParams: the derived flags are
 	// argv, so a Restart must carry them (the abort path reads this record).

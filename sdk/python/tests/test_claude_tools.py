@@ -192,3 +192,41 @@ def test_list_claude_tools_refresh_true_is_sent():
     assert seen["request"].child_id == "c_1"
     assert seen["request"].refresh is True
     assert seen["request"].to_dict()["refresh"] is True
+
+
+def test_list_claude_tools_planned_spawn_and_choice_only():
+    answer = control_pb.ListClaudeToolsResponse(
+        chosen_mcp_servers=control_pb.StringList(items=["claude_docs"]),
+        chosen_tools=control_pb.StringList(items=[]),
+        choice_source="default",
+        machine="tools-machine",
+    )
+    client, seen = _client(ListClaudeTools=answer)
+    out = client.list_claude_tools(
+        spawn={"cwd": "/tmp/w", "kind": "claude", "parent_child_id": "c_p"},
+        choice_only=True,
+    )
+    assert seen["method"] == "ListClaudeTools"
+    req = seen["request"]
+    assert req.child_id == ""
+    assert req.choice_only is True
+    assert isinstance(req.spawn, control_pb.SpawnRequest)
+    assert req.spawn.cwd == "/tmp/w"
+    assert req.spawn.kind == "claude"
+    assert req.spawn.parent_child_id == "c_p"
+    assert req.to_dict()["spawn"]["parentChildId"] == "c_p"
+    assert req.to_dict()["choiceOnly"] is True
+    assert out.choice_source == "default"
+    assert out.machine == "tools-machine"
+    assert list(out.chosen_mcp_servers.items) == ["claude_docs"]
+    assert out.chosen_tools is not None
+    assert list(out.chosen_tools.items) == []
+
+
+def test_list_claude_tools_accepts_a_spawn_request_message():
+    client, seen = _client(ListClaudeTools=control_pb.ListClaudeToolsResponse())
+    spawn = control_pb.SpawnRequest(cwd="/tmp/w", kind="claude")
+    client.list_claude_tools(spawn=spawn)
+    assert seen["request"].spawn is spawn
+    assert seen["request"].choice_only is False
+    assert "choiceOnly" not in seen["request"].to_dict()

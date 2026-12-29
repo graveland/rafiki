@@ -5,8 +5,10 @@ package main
 // Choosing and listing Claude Code's own MCP servers and built-in tools for a
 // claude child: the spawn-time choice (`chooseClaudeTools`), the once-per-
 // launch resolution into argv flags (`resolveClaudeLaunch`), the listing cache
-// the resolution and ListClaudeTools share, and the ListClaudeTools RPC's
-// daemon-side implementation.
+// the resolution and ListClaudeTools share, the parts of Spawn the planned-
+// spawn listing runs too (`resolveSpawnBase`, `resolveSpawnClaudeTools`,
+// `resolveSpawnMachineFacts`, `claudeLaunchExecutor`), and the ListClaudeTools
+// RPC's daemon-side implementation for an existing child and a planned spawn.
 
 import (
 	"context"
@@ -31,8 +33,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
+	"go.graveland.dev/rafiki/pkg/users"
 )
 
 const (
@@ -496,13 +500,7 @@ func (c *Controller) resolveClaudeLaunch(ctx context.Context, req *protocol.Spaw
 	}
 	var inv *claudetools.Inventory
 	if claudetools.NeedsInventory(sel) {
-		target := claudeListingTarget{
-			key:       claudeListingKeyFor(executorID, req.Cwd, c.claudeListingPassthrough(executorID, *req), req.ConfigDir, req.Env),
-			model:     req.Model,
-			binary:    req.PiBinary,
-			configDir: req.ConfigDir,
-			env:       req.Env,
-		}
+		target := c.claudeLaunchListingTarget(executorID, *req)
 		var err error
 		inv, _, err = c.claudeToolInventory(ctx, target, false)
 		if err != nil {
@@ -605,11 +603,29 @@ func (c *Controller) warmClaudeToolListing(ctx context.Context, snap childstore.
 }
 
 // ListClaudeTools lists what Claude Code would load for a claude child on the
-// machine it runs on. Only a claude child can be listed (anything else is
-// InvalidArgument), an executor-bound child whose executor is disconnected is
-// Unavailable, and refresh asks the machine again instead of answering from
-// the cache. No model is called.
-func (c *Controller) ListClaudeTools(ctx context.Context, childID string, refresh bool) (*rafikiv1.ListClaudeToolsResponse, error) {
+// machine it runs on, or for a claude agent that does not exist yet. Only a
+// claude child can be listed (anything else is InvalidArgument), an
+// executor-bound child whose executor is disconnected is Unavailable, and
+// refresh asks the machine again instead of answering from the cache. No model
+// is called. Nothing is started or stored for a planned spawn.
+func (c *Controller) ListClaudeTools(ctx context.Context, ask connectapi.ClaudeToolListing) (*rafikiv1.ListClaudeToolsResponse, error) {
+	if (ask.ChildID == "") == (ask.Spawn == nil) {
+		return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs,
+			Message: "exactly one of child_id and spawn is required"}
+	}
+	if ask.ChildID != "" {
+		if ask.ChoiceOnly {
+			return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs,
+				Message: "choice_only applies only to a planned spawn"}
+		}
+		return c.listClaudeChildTools(ctx, ask.ChildID, ask.Refresh)
+	}
+	return c.listPlannedClaudeTools(ctx, ask)
+}
+
+// listClaudeChildTools answers ListClaudeTools for an existing claude child,
+// with the selection stored on its row and the machine it runs on.
+func (c *Controller) listClaudeChildTools(ctx context.Context, childID string, refresh bool) (*rafikiv1.ListClaudeToolsResponse, error) {
 	snap, ok := c.st.Get(childID)
 	if !ok || snap.Kind != protocol.KindClaude {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
@@ -642,7 +658,364 @@ func (c *Controller) ListClaudeTools(ctx context.Context, childID string, refres
 	if err != nil {
 		return nil, claudeListingConnectError(err, executorID)
 	}
-	return claudeToolsResponse(inv, at), nil
+	resp := claudeToolsResponse(inv, at)
+	resp.ChosenMcpServers = claudeWireList(snap.ClaudeMCPServers)
+	resp.ChosenTools = claudeWireList(snap.ClaudeTools)
+	resp.Machine = c.executorNameForID(executorID)
+	return resp, nil
+}
+
+// claudeChoiceDefault, claudeChoicePreset and claudeChoiceRequest are the
+// values ListClaudeToolsResponse.choice_source carries for a planned spawn.
+const (
+	claudeChoiceDefault = "default"
+	claudeChoicePreset  = "preset"
+	claudeChoiceRequest = "request"
+)
+
+// listPlannedClaudeTools answers ListClaudeTools for a claude agent that does
+// not exist yet. It resolves the request exactly as a spawn does, in the same
+// order and through the same functions: the preset, model alias, routing, kind,
+// workspace mode and claude tool choice, then the agent-naming authority
+// checks and the launch machine. It starts nothing and stores nothing.
+func (c *Controller) listPlannedClaudeTools(ctx context.Context, ask connectapi.ClaudeToolListing) (*rafikiv1.ListClaudeToolsResponse, error) {
+	req := buildProtocolSpawnRequest(*ask.Spawn)
+	if !ask.ChoiceOnly && req.Cwd == "" {
+		return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cwd is required"}
+	}
+	owner := spawnOwner(ctx)
+	requestServers := req.ClaudeMCPServers != nil
+	requestTools := req.ClaudeTools != nil
+
+	base, err := c.resolveSpawnBase(ctx, req, owner.UserID)
+	if err != nil {
+		return nil, err
+	}
+	req = base.req
+	if req.Kind != protocol.KindClaude {
+		return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs,
+			Message: "only a claude agent has Claude Code's own tools"}
+	}
+	presetServers := !requestServers && req.ClaudeMCPServers != nil
+	presetTools := !requestTools && req.ClaudeTools != nil
+	if _, _, err := c.resolveSpawnClaudeTools(&req); err != nil {
+		return nil, err
+	}
+	source := claudeChoiceDefault
+	if req.ClaudeMCPServers != nil || req.ClaudeTools != nil {
+		switch {
+		case requestServers || requestTools:
+			source = claudeChoiceRequest
+		case presetServers || presetTools:
+			source = claudeChoicePreset
+		}
+	}
+
+	if err := c.checkPlannedSpawnReferences(ctx, req, owner); err != nil {
+		return nil, err
+	}
+	parentLabel, rootLabel, err := computeLineageLabels(c.st, req.ParentChildID)
+	if err != nil {
+		return nil, err
+	}
+	facts := childLabelFacts{ModelAlias: base.modelAlias, Preset: base.preset, Parent: parentLabel, Root: rootLabel}
+	factsReq, ownerName, factsErr := c.resolveSpawnMachineFacts(req, owner, facts)
+	if factsErr != nil && !ask.ChoiceOnly {
+		return nil, factsErr
+	}
+	var exec *executors.Executor
+	if factsErr == nil {
+		req = factsReq
+		exec, err = c.claudeLaunchExecutor(req, executorOwner{Name: ownerName, UserID: owner.UserID}, nil)
+		if err != nil {
+			if !ask.ChoiceOnly {
+				return nil, spawnRunnerError(err)
+			}
+			exec = nil
+		}
+	}
+	resp := &rafikiv1.ListClaudeToolsResponse{
+		ChosenMcpServers: claudeWireList(claudeListValue(req.ClaudeMCPServers)),
+		ChosenTools:      claudeWireList(claudeListValue(req.ClaudeTools)),
+		ChoiceSource:     source,
+		Machine:          claudeMachineName(exec),
+	}
+	if ask.ChoiceOnly {
+		return resp, nil
+	}
+	executorID := ""
+	if exec != nil {
+		if c.execPoolConn == nil || !c.execPoolConn.SupportsClaudeToolSelection(exec.ID) {
+			return nil, connect.NewError(connect.CodeFailedPrecondition,
+				fmt.Errorf("executor %s is too old to list Claude Code's tools; upgrade it", claudeMachineName(exec)))
+		}
+		executorID = exec.ID
+	}
+	target := c.claudeLaunchListingTarget(executorID, req)
+	inv, at, err := c.claudeToolInventory(ctx, target, ask.Refresh)
+	if err != nil {
+		name := executorID
+		if exec != nil {
+			name = claudeMachineName(exec)
+		}
+		return nil, claudeListingConnectError(err, name)
+	}
+	listed := claudeToolsResponse(inv, at)
+	listed.ChosenMcpServers = resp.ChosenMcpServers
+	listed.ChosenTools = resp.ChosenTools
+	listed.ChoiceSource = resp.ChoiceSource
+	listed.Machine = resp.Machine
+	return listed, nil
+}
+
+// spawnResolvedBase is what resolveSpawnBase decided: the request with its
+// preset, model alias, routing and kind resolved, the preset row it came from
+// and the model alias the applied model travelled through.
+type spawnResolvedBase struct {
+	req        protocol.SpawnRequest
+	preset     *presets.Record
+	modelAlias string
+}
+
+// resolveSpawnBase is Spawn's preset, model alias, routing and kind
+// resolution: everything a request needs decided before its workspace mode and
+// tool choice. Spawn and the planned-spawn ListClaudeTools answer both call it,
+// so an unknown preset, an unknown model alias and a bad routing spec are
+// refused with the code and text a spawn answers.
+func (c *Controller) resolveSpawnBase(ctx context.Context, req protocol.SpawnRequest, ownerUserID string) (spawnResolvedBase, error) {
+	// The model the REQUEST named, captured before applyPreset can replace it
+	// with the preset's: resolveRouting parses both and merges spawn over
+	// preset, so it needs the original spelled-out here.
+	spawnModel := req.Model
+
+	// Preset resolution runs FIRST, before anything reads req (notably
+	// checksCwdLocally below, which reads req.Kind, and every later step that
+	// overrides or narrows a preset-supplied field). The error is already a
+	// *connectapi.ControllerError.
+	req, presetRec, err := c.applyPreset(ctx, req, ownerUserID)
+	if err != nil {
+		return spawnResolvedBase{}, err
+	}
+
+	// Model aliases resolve ONCE, here, before routing: resolveRouting parses
+	// the spawn's and the preset's model strings, so both are rewritten to their
+	// targets first (the caller's spec merged over the alias's). Only THIS
+	// spawn's copy of the preset is resolved (presetRec below is still the
+	// stored row, and the stored row keeps the alias name), which is what makes
+	// repointing an alias reach the preset's future spawns. A miss is refused
+	// (a slash-free model that is not an alias is a mistake, not a model id) and
+	// a store outage is Unavailable; neither falls through.
+	spawnModel, spawnAlias, err := c.resolveModelAlias(ctx, ownerUserID, spawnModel)
+	if err != nil {
+		return spawnResolvedBase{}, err
+	}
+	routingPreset := presetRec
+	var presetAlias string
+	if presetRec != nil && presetRec.Model != "" {
+		cp := *presetRec
+		if cp.Model, presetAlias, err = c.resolveModelAlias(ctx, ownerUserID, cp.Model); err != nil {
+			return spawnResolvedBase{}, presetModelAliasError(presetRec.Name, err)
+		}
+		routingPreset = &cp
+	}
+	// The alias the APPLIED model came through (the request's when it named a
+	// model, else the preset's), matching the rule resolveRouting applies below.
+	// The test is on the RESOLVED spawnModel, which is correct because the
+	// helper maps "" to "" and nothing else to it.
+	modelAlias := spawnAlias
+	if spawnModel == "" {
+		modelAlias = presetAlias
+	}
+
+	// Routing resolves ONCE, immediately after the preset it merges under: the
+	// spawn/preset specs are parsed out of Model (brackets stripped into the
+	// base id) and their DECLARED merge rides req.Routing from here on (stored
+	// on the session, plumbed to the child, labelled, and kept verbatim across
+	// resume). The routing policy is deliberately NOT folded in: it is resolved
+	// on every request (RoutingFor, the fundi child's live source), so a
+	// `rafiki providers route set` edit reaches a child that is already running.
+	req, err = c.resolveRouting(spawnModel, routingPreset, req)
+	if err != nil {
+		return spawnResolvedBase{}, err
+	}
+
+	// An empty kind is the fundi default, and it is resolved ONCE here so
+	// every consumer agrees on it. resolveSpawnPlan applies the same default
+	// when it builds argv, but that is too late for agentRunner's switch: a
+	// raw empty kind fell through the switch (no case matches "") to the
+	// nil-Runner subprocess path, where the fundi engine runs as a
+	// `rafikid fundi` subprocess that cannot know its owner: the child's
+	// conversation row landed unattributed (owner_user_id NULL) and every
+	// owner-scoped read over it (ConversationExport first among them)
+	// answered not-found. A preset's kind, if any, already replaced req.Kind
+	// above, so this only fills the genuinely-absent case.
+	if req.Kind == "" {
+		req.Kind = protocol.KindFundi
+	}
+	return spawnResolvedBase{req: req, preset: presetRec, modelAlias: modelAlias}, nil
+}
+
+// resolveSpawnClaudeTools runs Spawn's workspace-tools and claude-tool choice
+// steps on req and returns the resolved workspace mode and the non-fatal notice
+// when an undeclared mode fell back to the built-ins. Spawn and the
+// planned-spawn ListClaudeTools answer both call it, so the chosen lists, the
+// defaults and the refusals can never differ.
+func (c *Controller) resolveSpawnClaudeTools(req *protocol.SpawnRequest) (workspaceTools, wsDegraded string, err error) {
+	// workspace_tools resolves ONCE here, beside the kind it depends on, and is
+	// persisted on the session like NotifyPolicy: a preset edit must never reach
+	// a running or resumed child. resolveWorkspaceTools owns both halves (the
+	// UNDECLARED default, rafiki's executor-routed tools for a claude child
+	// wherever this daemon can serve them, and the refusal for a pin it cannot
+	// honour), so a spawn that named no mode and one that named a mode are
+	// decided by the same predicate. Every refusal happens before anything is
+	// minted, forked or written, so a refusal starts no process.
+	//
+	// req carries the RESOLVED value from here on rather than the caller's
+	// spelling: the launch paths (claudeargv.ParamsFromSpawnRequest, daraja's
+	// ClaudeParamsForRequest) and claudeRunner's workspace binding all read
+	// req.WorkspaceTools, and a resume reads the row this persists.
+	ws, wsRefusal, degraded := c.resolveWorkspaceTools(req.Kind, req.WorkspaceTools)
+	if wsRefusal != "" {
+		return "", "", &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: wsRefusal}
+	}
+	req.WorkspaceTools = ws
+
+	// claude_mcp_servers and claude_tools: the choice resolves ONCE here,
+	// directly after the workspace mode it depends on, like every other preset
+	// field. A non-claude kind is refused, an absent list takes the default
+	// (`claude_docs` for a top-level child, none for a subagent; the built-ins
+	// Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's file and shell
+	// tools in native workspace mode), and ExtraArgs carrying --tools,
+	// --strict-mcp-config or --mcp-config leaves both absent so that caller's
+	// own flags stand.
+	servers, tools, err := chooseClaudeTools(req.Kind, req.ParentChildID, ws, req.ClaudeMCPServers, req.ClaudeTools, req.ExtraArgs)
+	if err != nil {
+		return "", "", err
+	}
+	req.ClaudeMCPServers, req.ClaudeTools = servers, tools
+	return ws, degraded, nil
+}
+
+// resolveSpawnMachineFacts is the part of Spawn that decides what the launch
+// machine is allowed to be: the executor grant inherited from the parent, the
+// owner name admission reads, a promoted bare executor ref, the labels the
+// child's row will carry and the executor set fixed from the spawner's. Spawn
+// and the planned-spawn ListClaudeTools answer both call it, so a listing asks
+// the machine the same way the spawn will.
+func (c *Controller) resolveSpawnMachineFacts(req protocol.SpawnRequest, owner users.Identity, facts childLabelFacts) (protocol.SpawnRequest, string, error) {
+	// A silent executor grant INHERITS the spawner's. Done here, before
+	// anything reads req, so every path gets it: the runtime's resolveExecutor,
+	// the workspace provisioning check, and the selector stored on the new
+	// session.
+	req = c.inheritExecutorGrant(req)
+
+	// A child inherits its parent's derived-index suppression. Done in the same
+	// pre-read block as the executor grant, before anything reads req.
+	req = c.inheritSkipDerivedIndex(req)
+
+	// Computed before the executor-grant normalization and before agentRunner,
+	// rather than alongside the rest of initLabels: the normalization's ref
+	// resolution and agentRunner's own executor selection (chooseExecutor) both
+	// run admission against labels this child does not have a childstore entry
+	// to carry yet (see admissionLabels). The owner must already be in hand or a
+	// session executor's "admits: owner=<user>" (every one, see
+	// ExecutorSession) refuses every top-level spawn outright.
+	ownerName := attestOwner(c.st, req, owner)
+
+	// A bare machine name is a REF, not a selector: ParseSelector would read
+	// "greyshift" as "must carry a label named greyshift", a guaranteed zero
+	// match against {owner, machine} labels, and exactly why an MCP caller's
+	// executor: "greyshift" was refused while the same word works on the CLI
+	// (--executor is a ref). Promotion rewrites it so resolveRef matches the
+	// machine label against the spawner's executor set.
+	req = promoteBareExecutorRef(req)
+
+	// The child's executor set is fixed here, as a subset of the spawner's, so
+	// it reaches the stored session and every later resume reads it from the
+	// row. A sandboxed child addresses its sandbox and nothing else (set
+	// below). Runs while nothing is minted, so a refusal starts no process.
+	req.RowLabels = newChildLabels(req, ownerName, facts)
+	if req.Sandbox == nil {
+		var err error
+		req, err = c.resolveSpawnExecutorSet(req, executorOwner{Name: ownerName, UserID: owner.UserID})
+		if err != nil {
+			return protocol.SpawnRequest{}, "", err
+		}
+	}
+	return req, ownerName, nil
+}
+
+// checkPlannedSpawnReferences runs the authority checks Spawn makes on the
+// agents a spawn names: the adoption source, the schedule-carry source and a
+// fork. A planned listing answers nothing for a source the caller could not
+// spawn with. Spawn holds the lineage lock longer because it is about to
+// create the child; a listing holds it only across the check.
+func (c *Controller) checkPlannedSpawnReferences(ctx context.Context, req protocol.SpawnRequest, owner users.Identity) error {
+	if req.AdoptChildrenFrom != "" {
+		c.lineageBirth.Lock()
+		defer c.lineageBirth.Unlock()
+		if err := c.validateChildAdoption(ctx, req, owner); err != nil {
+			return err
+		}
+	} else if req.ParentChildID != "" {
+		c.lineageBirth.RLock()
+		defer c.lineageBirth.RUnlock()
+	}
+	if err := c.validateScheduleCarry(ctx, req, owner); err != nil {
+		return err
+	}
+	_, _, err := c.resolveFork(ctx, req, owner)
+	return err
+}
+
+// claudeLaunchExecutor resolves the machine a claude launch runs on: nil when
+// the daemon hosts it itself (no executor pool), else the executor
+// darajaLaunchExecutor picks for the request (a pinned one for a resume). It is
+// the one branch claudeRunnerWithContext and a planned-spawn listing both read.
+func (c *Controller) claudeLaunchExecutor(req protocol.SpawnRequest, owner executorOwner, snap *childstore.Snapshot) (*executors.Executor, error) {
+	if !c.claudeExecutorRouted() {
+		return nil, nil
+	}
+	exec, err := c.darajaLaunchExecutor(req, owner, snap)
+	if err != nil {
+		return nil, err
+	}
+	return &exec, nil
+}
+
+// claudeLaunchListingTarget is the listing target for a launch on executorID
+// ("" for the daemon's own host). resolveClaudeLaunch and the planned-spawn
+// ListClaudeTools answer both build it here, so the cache key a listing fills
+// is the one the later spawn reads.
+func (c *Controller) claudeLaunchListingTarget(executorID string, req protocol.SpawnRequest) claudeListingTarget {
+	return claudeListingTarget{
+		key:       claudeListingKeyFor(executorID, req.Cwd, c.claudeListingPassthrough(executorID, req), req.ConfigDir, req.Env),
+		model:     req.Model,
+		binary:    req.PiBinary,
+		configDir: req.ConfigDir,
+		env:       req.Env,
+	}
+}
+
+// claudeMachineName is the machine a listing names: an executor's machine
+// label (its id when it has none), or "" when the daemon's own host runs it.
+func claudeMachineName(exec *executors.Executor) string {
+	if exec == nil {
+		return ""
+	}
+	if name := exec.Labels["machine"]; name != "" {
+		return name
+	}
+	return exec.ID
+}
+
+// claudeWireList carries a tri-state list onto the wire: nil stays absent, a
+// non-nil slice (empty included) becomes a present StringList.
+func claudeWireList(xs []string) *rafikiv1.StringList {
+	if xs == nil {
+		return nil
+	}
+	return &rafikiv1.StringList{Items: append([]string{}, xs...)}
 }
 
 // executorNameForID names an executor the way operator-facing text does: its

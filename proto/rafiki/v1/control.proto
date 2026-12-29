@@ -1213,6 +1213,13 @@ message ListClaudeToolsRequest {
   string child_id = 1;
   // refresh asks the machine again instead of answering from the last listing.
   bool refresh = 2;
+  // spawn is a claude agent that does not exist yet: the answer is for the
+  // machine, directory and preset this spawn would use. Exactly one of child_id
+  // and spawn is set. Nothing is started or stored.
+  SpawnRequest spawn = 3;
+  // choice_only answers what the agent would get without asking the machine:
+  // servers, builtins and listed_at stay empty.
+  bool choice_only = 4;
 }
 message ClaudeTool {
   // name is the tool's name without the mcp__<server>__ prefix.
@@ -1233,6 +1240,17 @@ message ListClaudeToolsResponse {
   repeated ClaudeMcpServer servers = 1;
   repeated ClaudeTool builtins = 2;
   google.protobuf.Timestamp listed_at = 3;
+  // chosen_mcp_servers and chosen_tools are what the agent has, or what the
+  // planned spawn would get after its preset and the defaults. Absent means
+  // Claude Code's own flags or an old row decide.
+  StringList chosen_mcp_servers = 4;
+  StringList chosen_tools = 5;
+  // choice_source is "default", "preset" or "request": where the planned
+  // spawn's lists come from. "request" when either list came from the request,
+  // else "preset" when either came from the preset. Empty for child_id.
+  string choice_source = 6;
+  // machine is the name of the machine asked, or that would be asked.
+  string machine = 7;
 }
 
 // ConversationSearchRequest mirrors insights.SearchFilter. It carries a

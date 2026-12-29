@@ -2113,6 +2113,15 @@ pub struct ListClaudeToolsRequest {
     /// refresh asks the machine again instead of answering from the last listing.
     #[prost(bool, tag = "2")]
     pub refresh: bool,
+    /// spawn is a claude agent that does not exist yet: the answer is for the
+    /// machine, directory and preset this spawn would use. Exactly one of child_id
+    /// and spawn is set. Nothing is started or stored.
+    #[prost(message, optional, tag = "3")]
+    pub spawn: ::core::option::Option<SpawnRequest>,
+    /// choice_only answers what the agent would get without asking the machine:
+    /// servers, builtins and listed_at stay empty.
+    #[prost(bool, tag = "4")]
+    pub choice_only: bool,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ClaudeTool {
@@ -2145,6 +2154,21 @@ pub struct ListClaudeToolsResponse {
     pub builtins: ::prost::alloc::vec::Vec<ClaudeTool>,
     #[prost(message, optional, tag = "3")]
     pub listed_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// chosen_mcp_servers and chosen_tools are what the agent has, or what the
+    /// planned spawn would get after its preset and the defaults. Absent means
+    /// Claude Code's own flags or an old row decide.
+    #[prost(message, optional, tag = "4")]
+    pub chosen_mcp_servers: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "5")]
+    pub chosen_tools: ::core::option::Option<StringList>,
+    /// choice_source is "default", "preset" or "request": where the planned
+    /// spawn's lists come from. "request" when either list came from the request,
+    /// else "preset" when either came from the preset. Empty for child_id.
+    #[prost(string, tag = "6")]
+    pub choice_source: ::prost::alloc::string::String,
+    /// machine is the name of the machine asked, or that would be asked.
+    #[prost(string, tag = "7")]
+    pub machine: ::prost::alloc::string::String,
 }
 /// ConversationSearchRequest mirrors insights.SearchFilter. It carries a
 /// caller-chosen OWNER FILTER (widens nothing -- the daemon ANDs its own

@@ -11,13 +11,31 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 )
 
+// ClaudeToolListing is one ListClaudeTools question: an existing claude child,
+// or a claude agent that does not exist yet. Exactly one of ChildID and Spawn
+// is set.
+type ClaudeToolListing struct {
+	// ChildID names an existing claude child.
+	ChildID string
+	// Refresh asks the machine again instead of answering from the last
+	// listing.
+	Refresh bool
+	// Spawn is the planned spawn when ChildID is empty: the answer is for the
+	// machine, directory and preset this spawn would use. Nothing is started or
+	// stored.
+	Spawn *SpawnParams
+	// ChoiceOnly answers what the agent would get without asking the machine:
+	// servers, builtins and listed_at stay empty.
+	ChoiceOnly bool
+}
+
 // ClaudeToolLister lists what Claude Code would load for a claude child on
 // the machine it runs on.
 type ClaudeToolLister interface {
 	// ListClaudeTools lists the MCP servers and built-in tools Claude Code
-	// would load for childID. refresh asks the machine again instead of
-	// answering from the last listing.
-	ListClaudeTools(ctx context.Context, childID string, refresh bool) (*rafikiv1.ListClaudeToolsResponse, error)
+	// would load for ask's child, or for the planned spawn it names. refresh
+	// asks the machine again instead of answering from the last listing.
+	ListClaudeTools(ctx context.Context, ask ClaudeToolListing) (*rafikiv1.ListClaudeToolsResponse, error)
 }
 
 // SetClaudeToolLister attaches the claude tool listing source. Post-construction
@@ -42,21 +60,56 @@ func (s *Server) claudeToolLister() (ClaudeToolLister, error) {
 }
 
 // ListClaudeTools lists what Claude Code would load for a claude child on the
-// machine it runs on. No model is called. It is operator authority only: the
-// policy gate admits only a user credential or the socket's nil identity.
+// machine it runs on, or for a spawn that does not exist yet. No model is
+// called. It is operator authority only: the policy gate admits only a user
+// credential or the socket's nil identity.
 func (s *Server) ListClaudeTools(
 	ctx context.Context,
 	req *connect.Request[rafikiv1.ListClaudeToolsRequest],
 ) (*connect.Response[rafikiv1.ListClaudeToolsResponse], error) {
 	childID := req.Msg.GetChildId()
-	if childID == "" {
+	spawn := req.Msg.GetSpawn()
+	choiceOnly := req.Msg.GetChoiceOnly()
+	if (childID == "") == (spawn == nil) {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("child_id is required"))
+			errors.New("exactly one of child_id and spawn is required"))
 	}
-	// ownerGuard: a non-admin user credential sees only children it owns;
-	// foreign, unknown and unowned ids refuse identically, before any source
-	// is consulted.
-	if g := s.ownerGuard(ctx); g != nil {
+	if childID != "" && choiceOnly {
+		return nil, connect.NewError(connect.CodeInvalidArgument,
+			errors.New("choice_only applies only to a planned spawn"))
+	}
+	ask := ClaudeToolListing{ChildID: childID, Refresh: req.Msg.GetRefresh(), ChoiceOnly: choiceOnly}
+	if spawn != nil {
+		if !choiceOnly && spawn.GetCwd() == "" {
+			return nil, connect.NewError(connect.CodeInvalidArgument,
+				errors.New("cwd is required"))
+		}
+		sp := connectapiSpawnParams(spawn)
+		// ownerGuard: the fields a planned spawn names agents with are
+		// owner-checked exactly as Spawn checks them: a non-admin user may name
+		// only agents it owns, and foreign, unknown and unowned ids answer the
+		// one identical refusal before any source is consulted. A fork source
+		// is checked by the daemon on the stored row, as it is for a spawn.
+		if g := s.ownerGuard(ctx); g != nil {
+			if parent := sp.ParentChildID; parent != "" {
+				if err := g.Authorize(parent); err != nil {
+					return nil, err
+				}
+			}
+			for _, source := range []string{sp.CarrySchedulesFrom, sp.AdoptChildrenFrom} {
+				if source == "" {
+					continue
+				}
+				if err := g.Authorize(source); err != nil {
+					return nil, err
+				}
+			}
+		}
+		ask.Spawn = &sp
+	} else if g := s.ownerGuard(ctx); g != nil {
+		// ownerGuard: a non-admin user credential sees only children it owns;
+		// foreign, unknown and unowned ids refuse identically, before any source
+		// is consulted.
 		if err := g.Authorize(childID); err != nil {
 			return nil, err
 		}
@@ -65,7 +118,7 @@ func (s *Server) ListClaudeTools(
 	if err != nil {
 		return nil, err
 	}
-	out, err := src.ListClaudeTools(ctx, childID, req.Msg.GetRefresh())
+	out, err := src.ListClaudeTools(ctx, ask)
 	if err != nil {
 		var ce *connect.Error
 		if errors.As(err, &ce) {

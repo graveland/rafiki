@@ -231,8 +231,23 @@ tri-state.
 the machine it runs on: `servers` (each with `name`, `short_name`, `status`
 and `tools` of `name` and `bytes`), `builtins` and `listed_at`. No model is
 called; `refresh` asks the machine again instead of answering from the last
-listing. Operator-only: a child credential is refused, and a non-admin user
-credential sees only the agents it owns.
+listing.
+
+`ListClaudeToolsRequest.spawn` asks for a claude agent that does not exist
+yet (exactly one of `child_id` and `spawn` is set): the answer is for the
+machine, directory and preset that spawn would use, and nothing is started or
+stored. `chosen_mcp_servers` and `chosen_tools` are what the agent has or
+would get, with their tri-state (absent means Claude Code's own flags or an
+old row decide); `choice_source` is `request`, `preset` or `default`, empty
+for `child_id`; and `machine` names the machine asked (empty when the
+daemon's own host runs it). `choice_only` answers the choice without asking
+the machine: `servers`, `builtins` and `listed_at` stay empty and no cwd is
+needed.
+
+Operator-only: a child credential is refused, and a non-admin user credential
+sees only the agents it owns; a planned spawn's `parent_child_id`,
+`carry_schedules_from` and `adopt_children_from` are owner-checked as `Spawn`
+checks them.
 
 `SpawnRequest.provider_keys` selects which stored key each provider uses as a
 `pb::ProviderKeys { keys: HashMap<String, String> }` mapping provider name to key

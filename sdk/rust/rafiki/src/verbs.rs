@@ -436,8 +436,21 @@ impl Client {
     /// runs on: its own MCP servers (each with a short name, status and
     /// tools) and its built-in tools, with `listed_at`. No model is called.
     /// `refresh` asks the machine again instead of answering from the last
-    /// listing. Operator-only: a child credential is refused, and a non-admin
-    /// user credential sees only the agents it owns.
+    /// listing.
+    ///
+    /// Pass `spawn` instead of `child_id` for a claude agent that does not
+    /// exist yet: the answer is for the machine, directory and preset that
+    /// spawn would use, and nothing is started or stored. The response's
+    /// `chosen_mcp_servers` and `chosen_tools` are what the agent has or would
+    /// get (absent means Claude Code's own flags or an old row decide),
+    /// `choice_source` says whether those lists came from the `request`, the
+    /// `preset` or the `default`, and `machine` names the machine asked;
+    /// `choice_only` answers the choice without asking the machine (no
+    /// servers, builtins, listed_at, and no cwd needed).
+    ///
+    /// Operator-only: a child credential is refused, and a non-admin user
+    /// credential sees only the agents it owns; a planned spawn names agents
+    /// only those it owns.
     pub async fn list_claude_tools(
         &self,
         req: &pb::ListClaudeToolsRequest,

@@ -215,6 +215,10 @@ async fn list_claude_tools_sends_child_id_and_refresh() {
                 bytes: 10,
             }],
             listed_at: None,
+            chosen_mcp_servers: None,
+            chosen_tools: None,
+            choice_source: String::new(),
+            machine: String::new(),
         }
         .encode_to_vec()
     });
@@ -225,6 +229,8 @@ async fn list_claude_tools_sends_child_id_and_refresh() {
         .list_claude_tools(&pb::ListClaudeToolsRequest {
             child_id: "c_1".to_string(),
             refresh: true,
+            spawn: None,
+            choice_only: false,
         })
         .await
         .expect("list_claude_tools");
@@ -241,4 +247,58 @@ async fn list_claude_tools_sends_child_id_and_refresh() {
     let request = pb::ListClaudeToolsRequest::decode(body.as_slice()).expect("a request");
     assert_eq!(request.child_id, "c_1");
     assert!(request.refresh);
+}
+
+#[tokio::test]
+async fn list_claude_tools_sends_planned_spawn_and_choice_only() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let stub = recording_stub(seen.clone(), || {
+        pb::ListClaudeToolsResponse {
+            servers: Vec::new(),
+            builtins: Vec::new(),
+            listed_at: None,
+            chosen_mcp_servers: Some(pb::StringList {
+                items: vec!["claude_docs".to_string()],
+            }),
+            chosen_tools: Some(pb::StringList { items: Vec::new() }),
+            choice_source: "default".to_string(),
+            machine: "tools-machine".to_string(),
+        }
+        .encode_to_vec()
+    });
+    let url = serve(stub).await;
+    let client = Client::new(&url, None).expect("a client");
+
+    let out = client
+        .list_claude_tools(&pb::ListClaudeToolsRequest {
+            child_id: String::new(),
+            refresh: false,
+            spawn: Some(pb::SpawnRequest {
+                cwd: "/tmp/w".to_string(),
+                kind: "claude".to_string(),
+                parent_child_id: "c_p".to_string(),
+                ..Default::default()
+            }),
+            choice_only: true,
+        })
+        .await
+        .expect("list_claude_tools");
+    assert_eq!(out.choice_source, "default");
+    assert_eq!(out.machine, "tools-machine");
+    assert_eq!(
+        out.chosen_mcp_servers.as_ref().expect("chosen").items,
+        vec!["claude_docs".to_string()]
+    );
+    assert!(out.chosen_tools.as_ref().expect("chosen").items.is_empty());
+
+    let seen = seen.lock().expect("lock");
+    let (path, body) = &seen[0];
+    assert_eq!(path, "/rafiki.v1.Control/ListClaudeTools");
+    let request = pb::ListClaudeToolsRequest::decode(body.as_slice()).expect("a request");
+    assert_eq!(request.child_id, "");
+    assert!(request.choice_only);
+    let spawn = request.spawn.expect("spawn");
+    assert_eq!(spawn.cwd, "/tmp/w");
+    assert_eq!(spawn.kind, "claude");
+    assert_eq!(spawn.parent_child_id, "c_p");
 }

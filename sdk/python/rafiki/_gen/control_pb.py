@@ -2915,6 +2915,8 @@ class ListModelsResponse:
 class ListClaudeToolsRequest:
     child_id: str = ""
     refresh: bool = False
+    spawn: Optional[SpawnRequest] = None
+    choice_only: bool = False
 
     def to_dict(self) -> dict:
         out = {}
@@ -2922,6 +2924,10 @@ class ListClaudeToolsRequest:
             out["childId"] = self.child_id
         if self.refresh != False:
             out["refresh"] = self.refresh
+        if self.spawn is not None:
+            out["spawn"] = self.spawn.to_dict()
+        if self.choice_only != False:
+            out["choiceOnly"] = self.choice_only
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ListClaudeToolsRequest":
@@ -2932,6 +2938,12 @@ class ListClaudeToolsRequest:
         _v = _d.get("refresh")
         if _v is not None:
             obj.refresh = _v
+        _v = _d.get("spawn")
+        if _v is not None:
+            obj.spawn = SpawnRequest.from_dict(_v)
+        _v = _d.get("choiceOnly")
+        if _v is not None:
+            obj.choice_only = _v
         return obj
 
 @dataclasses.dataclass
@@ -2997,6 +3009,10 @@ class ListClaudeToolsResponse:
     servers: list[ClaudeMcpServer] = dataclasses.field(default_factory=list)
     builtins: list[ClaudeTool] = dataclasses.field(default_factory=list)
     listed_at: Optional[datetime.datetime] = None
+    chosen_mcp_servers: Optional[StringList] = None
+    chosen_tools: Optional[StringList] = None
+    choice_source: str = ""
+    machine: str = ""
 
     def to_dict(self) -> dict:
         out = {}
@@ -3006,6 +3022,14 @@ class ListClaudeToolsResponse:
             out["builtins"] = [x.to_dict() for x in self.builtins]
         if self.listed_at is not None:
             out["listedAt"] = _ts_out(self.listed_at)
+        if self.chosen_mcp_servers is not None:
+            out["chosenMcpServers"] = self.chosen_mcp_servers.to_dict()
+        if self.chosen_tools is not None:
+            out["chosenTools"] = self.chosen_tools.to_dict()
+        if self.choice_source != "":
+            out["choiceSource"] = self.choice_source
+        if self.machine != "":
+            out["machine"] = self.machine
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ListClaudeToolsResponse":
@@ -3019,6 +3043,18 @@ class ListClaudeToolsResponse:
         _v = _d.get("listedAt")
         if _v is not None:
             obj.listed_at = _ts_in(_v, "listedAt")
+        _v = _d.get("chosenMcpServers")
+        if _v is not None:
+            obj.chosen_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("chosenTools")
+        if _v is not None:
+            obj.chosen_tools = StringList.from_dict(_v)
+        _v = _d.get("choiceSource")
+        if _v is not None:
+            obj.choice_source = _v
+        _v = _d.get("machine")
+        if _v is not None:
+            obj.machine = _v
         return obj
 
 @dataclasses.dataclass

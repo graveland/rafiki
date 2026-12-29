@@ -2665,119 +2665,32 @@ func (c *Controller) spawnLinked(ctx context.Context, req protocol.SpawnRequest,
 }
 
 func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner users.Identity, link *turntrace.Link) (protocol.SpawnResponseData, error) {
-	// The model the REQUEST named, captured before applyPreset can replace it
-	// with the preset's: resolveRouting parses both and merges spawn over
-	// preset, so it needs the original spelled-out here.
-	spawnModel := req.Model
-
-	// Preset resolution runs FIRST, before anything reads req — notably
-	// checksCwdLocally below, which reads req.Kind, and every later step that
-	// overrides or narrows a preset-supplied field. The error is already a
-	// *connectapi.ControllerError.
-	req, presetRec, err := c.applyPreset(ctx, req, owner.UserID)
+	// Preset, model alias, routing and kind resolution run FIRST, in that order,
+	// inside resolveSpawnBase, which the planned-spawn ListClaudeTools answer
+	// calls too. Every field is resolved here, once, and stored on the session,
+	// so a preset edit never reaches a running or resumed child.
+	base, err := c.resolveSpawnBase(ctx, req, owner.UserID)
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
+	req, presetRec, modelAlias := base.req, base.preset, base.modelAlias
 
-	// Model aliases resolve ONCE, here, before routing: resolveRouting parses
-	// the spawn's and the preset's model strings, so both are rewritten to their
-	// targets first (the caller's spec merged over the alias's). Only THIS
-	// spawn's copy of the preset is resolved — presetRec below is still the
-	// stored row, and the stored row keeps the alias name — which is what makes
-	// repointing an alias reach the preset's future spawns. A miss is refused
-	// (a slash-free model that is not an alias is a mistake, not a model id) and
-	// a store outage is Unavailable; neither falls through.
-	spawnModel, spawnAlias, err := c.resolveModelAlias(ctx, owner.UserID, spawnModel)
+	// workspace_tools and the claude tool choice resolve ONCE, directly after
+	// the kind they depend on, inside resolveSpawnClaudeTools, which the
+	// planned-spawn listing also calls. Every refusal happens before anything is
+	// minted, forked or written, so a refusal starts no process.
+	workspaceTools, wsDegraded, err := c.resolveSpawnClaudeTools(&req)
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
-	routingPreset := presetRec
-	var presetAlias string
-	if presetRec != nil && presetRec.Model != "" {
-		cp := *presetRec
-		if cp.Model, presetAlias, err = c.resolveModelAlias(ctx, owner.UserID, cp.Model); err != nil {
-			return protocol.SpawnResponseData{}, presetModelAliasError(presetRec.Name, err)
-		}
-		routingPreset = &cp
-	}
-	// The alias the APPLIED model came through — the request's when it named a
-	// model, else the preset's — matching the rule resolveRouting applies below.
-	// The test is on the RESOLVED spawnModel, which is correct because the
-	// helper maps "" to "" and nothing else to it.
-	modelAlias := spawnAlias
-	if spawnModel == "" {
-		modelAlias = presetAlias
-	}
-
-	// Routing resolves ONCE, immediately after the preset it merges under: the
-	// spawn/preset specs are parsed out of Model (brackets stripped into the
-	// base id) and their DECLARED merge rides req.Routing from here on — stored
-	// on the session, plumbed to the child, labelled, and kept verbatim across
-	// resume. The routing policy is deliberately NOT folded in: it is resolved
-	// on every request (RoutingFor, the fundi child's live source), so a
-	// `rafiki providers route set` edit reaches a child that is already running.
-	req, err = c.resolveRouting(spawnModel, routingPreset, req)
-	if err != nil {
-		return protocol.SpawnResponseData{}, err
-	}
-
-	// An empty kind is the fundi default, and it is resolved ONCE here so
-	// every consumer agrees on it. resolveSpawnPlan applies the same default
-	// when it builds argv, but that is too late for agentRunner's switch: a
-	// raw empty kind fell through the switch (no case matches "") to the
-	// nil-Runner subprocess path, where the fundi engine runs as a
-	// `rafikid fundi` subprocess that cannot know its owner — the child's
-	// conversation row landed unattributed (owner_user_id NULL) and every
-	// owner-scoped read over it (ConversationExport first among them)
-	// answered not-found. A preset's kind, if any, already replaced req.Kind
-	// above, so this only fills the genuinely-absent case.
-	if req.Kind == "" {
-		req.Kind = protocol.KindFundi
-	}
-
-	// workspace_tools resolves ONCE here, beside the kind it depends on, and
-	// is persisted on the session like NotifyPolicy: a preset edit must never
-	// reach a running or resumed child. resolveWorkspaceTools owns both halves
-	// — the UNDECLARED default (rafiki's executor-routed tools for a claude
-	// child, wherever this daemon can serve them) and the refusal for a pin it
-	// cannot honour — so a spawn that named no mode and one that named a mode
-	// are decided by the same predicate. Every refusal happens before anything
-	// is minted, forked or written, so a refusal starts no process.
-	//
-	// req carries the RESOLVED value from here on rather than the caller's
-	// spelling: the launch paths (claudeargv.ParamsFromSpawnRequest, daraja's
-	// ClaudeParamsForRequest) and claudeRunner's workspace binding all read
-	// req.WorkspaceTools, and a resume reads the row this persists.
-	workspaceTools, wsRefusal, wsDegraded := c.resolveWorkspaceTools(req.Kind, req.WorkspaceTools)
-	if wsRefusal != "" {
-		return protocol.SpawnResponseData{}, &connectapi.ControllerError{
-			Code:    protocol.ErrInvalidArgs,
-			Message: wsRefusal,
-		}
-	}
-	req.WorkspaceTools = workspaceTools
 	if wsDegraded != "" {
-		// The spawn still proceeds — an undeclared mode is a default, and a
-		// default never refuses a spawn — but this daemon HAS the executor
+		// The spawn still proceeds (an undeclared mode is a default, and a
+		// default never refuses a spawn), but this daemon HAS the executor
 		// pool, so the only thing missing is the MCP surface and the operator
 		// needs to know their claude children are quietly on the built-ins.
 		slog.Warn("spawn: workspace tools defaulted to Claude Code's built-ins",
 			"kind", req.Kind, "reason", wsDegraded)
 	}
-
-	// claude_mcp_servers and claude_tools: the choice resolves ONCE here,
-	// directly after the workspace mode it depends on, like every other
-	// preset field. A non-claude kind is refused, an absent list takes the
-	// default (`claude_docs` for a top-level child, none for a subagent; the
-	// built-ins Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's
-	// file and shell tools in native workspace mode), and ExtraArgs carrying
-	// --tools, --strict-mcp-config or --mcp-config leaves both absent so that
-	// caller's own flags stand.
-	claudeServers, claudeTools, err := chooseClaudeTools(req.Kind, req.ParentChildID, workspaceTools, req.ClaudeMCPServers, req.ClaudeTools, req.ExtraArgs)
-	if err != nil {
-		return protocol.SpawnResponseData{}, err
-	}
-	req.ClaudeMCPServers, req.ClaudeTools = claudeServers, claudeTools
 
 	// The child's secret set resolves ONCE here, after the preset and the
 	// workspace-tools mode it depends on and before anything is minted or
@@ -2980,47 +2893,16 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		}
 	}
 
-	// A silent executor grant INHERITS the spawner's. Done here, before
-	// anything reads req, so every path gets it: the runtime's
-	// resolveExecutor, the workspace provisioning check, and the selector
-	// stored on the new session.
-	req = c.inheritExecutorGrant(req)
-
-	// A child inherits its parent's derived-index suppression. Done in the same
-	// pre-read block as the executor grant, before anything reads req.
-	req = c.inheritSkipDerivedIndex(req)
-
-	// Computed before the executor-grant normalization and before agentRunner,
-	// rather than alongside the rest of initLabels below: the normalization's
-	// ref resolution and agentRunner's own executor selection (chooseExecutor)
-	// both run admission against labels this child does not have a childstore
-	// entry to carry yet (see admissionLabels). The owner must already be in
-	// hand or a session executor's "admits: owner=<user>" (every one — see
-	// ExecutorSession) refuses every top-level spawn outright.
-	ownerName := attestOwner(c.st, req, owner)
-
-	// A bare machine name is a REF, not a selector: ParseSelector would read
-	// "greyshift" as "must carry a label named greyshift" — a guaranteed zero
-	// match against {owner, machine} labels, and exactly why an MCP caller's
-	// executor: "greyshift" was refused while the same word works on the CLI
-	// (--executor is a ref). Promotion rewrites it so resolveRef matches the
-	// machine label against the spawner's executor set.
-	req = promoteBareExecutorRef(req)
-
-	// The child's executor set is fixed here, as a subset of the spawner's, so
-	// it reaches the stored session and every later resume reads it from the
-	// row. A sandboxed child addresses its sandbox and nothing else (set below).
-	// Runs while nothing is minted, so a refusal starts no process.
+	// The child's executor grant, owner name, executor set and row labels are
+	// resolved in one helper the planned-spawn listing also calls, so both ask
+	// the same executors the same way.
 	labelFacts := childLabelFacts{
 		ModelAlias: modelAlias, Preset: presetRec, ForkSource: forkSourceChild,
 		Parent: parentLabel, Root: rootLabel,
 	}
-	req.RowLabels = newChildLabels(req, ownerName, labelFacts)
-	if req.Sandbox == nil {
-		req, err = c.resolveSpawnExecutorSet(req, executorOwner{Name: ownerName, UserID: owner.UserID})
-		if err != nil {
-			return protocol.SpawnResponseData{}, err
-		}
+	req, ownerName, err := c.resolveSpawnMachineFacts(req, owner, labelFacts)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
 	}
 
 	// Resource admission. Deliberately before the childID is minted and long

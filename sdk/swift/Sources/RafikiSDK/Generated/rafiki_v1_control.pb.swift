@@ -3517,9 +3517,27 @@ public nonisolated struct Rafiki_V1_ListClaudeToolsRequest: Sendable {
   /// refresh asks the machine again instead of answering from the last listing.
   public var refresh: Bool = false
 
+  /// spawn is a claude agent that does not exist yet: the answer is for the
+  /// machine, directory and preset this spawn would use. Exactly one of child_id
+  /// and spawn is set. Nothing is started or stored.
+  public var spawn: Rafiki_V1_SpawnRequest {
+    get {_spawn ?? Rafiki_V1_SpawnRequest()}
+    set {_spawn = newValue}
+  }
+  /// Returns true if `spawn` has been explicitly set.
+  public var hasSpawn: Bool {self._spawn != nil}
+  /// Clears the value of `spawn`. Subsequent reads from it will return its default value.
+  public mutating func clearSpawn() {self._spawn = nil}
+
+  /// choice_only answers what the agent would get without asking the machine:
+  /// servers, builtins and listed_at stay empty.
+  public var choiceOnly: Bool = false
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+
+  fileprivate var _spawn: Rafiki_V1_SpawnRequest? = nil
 }
 
 public nonisolated struct Rafiki_V1_ClaudeTool: Sendable {
@@ -3577,11 +3595,42 @@ public nonisolated struct Rafiki_V1_ListClaudeToolsResponse: Sendable {
   /// Clears the value of `listedAt`. Subsequent reads from it will return its default value.
   public mutating func clearListedAt() {self._listedAt = nil}
 
+  /// chosen_mcp_servers and chosen_tools are what the agent has, or what the
+  /// planned spawn would get after its preset and the defaults. Absent means
+  /// Claude Code's own flags or an old row decide.
+  public var chosenMcpServers: Rafiki_V1_StringList {
+    get {_chosenMcpServers ?? Rafiki_V1_StringList()}
+    set {_chosenMcpServers = newValue}
+  }
+  /// Returns true if `chosenMcpServers` has been explicitly set.
+  public var hasChosenMcpServers: Bool {self._chosenMcpServers != nil}
+  /// Clears the value of `chosenMcpServers`. Subsequent reads from it will return its default value.
+  public mutating func clearChosenMcpServers() {self._chosenMcpServers = nil}
+
+  public var chosenTools: Rafiki_V1_StringList {
+    get {_chosenTools ?? Rafiki_V1_StringList()}
+    set {_chosenTools = newValue}
+  }
+  /// Returns true if `chosenTools` has been explicitly set.
+  public var hasChosenTools: Bool {self._chosenTools != nil}
+  /// Clears the value of `chosenTools`. Subsequent reads from it will return its default value.
+  public mutating func clearChosenTools() {self._chosenTools = nil}
+
+  /// choice_source is "default", "preset" or "request": where the planned
+  /// spawn's lists come from. "request" when either list came from the request,
+  /// else "preset" when either came from the preset. Empty for child_id.
+  public var choiceSource: String = String()
+
+  /// machine is the name of the machine asked, or that would be asked.
+  public var machine: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
 
   fileprivate var _listedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
+  fileprivate var _chosenMcpServers: Rafiki_V1_StringList? = nil
+  fileprivate var _chosenTools: Rafiki_V1_StringList? = nil
 }
 
 /// ConversationSearchRequest mirrors insights.SearchFilter. It carries a
@@ -16271,7 +16320,7 @@ nonisolated extension Rafiki_V1_ListModelsResponse: SwiftProtobuf.Message, Swift
 
 nonisolated extension Rafiki_V1_ListClaudeToolsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ListClaudeToolsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}refresh\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}refresh\0\u{1}spawn\0\u{3}choice_only\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16281,17 +16330,29 @@ nonisolated extension Rafiki_V1_ListClaudeToolsRequest: SwiftProtobuf.Message, S
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.childID) }()
       case 2: try { try decoder.decodeSingularBoolField(value: &self.refresh) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._spawn) }()
+      case 4: try { try decoder.decodeSingularBoolField(value: &self.choiceOnly) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.childID.isEmpty {
       try visitor.visitSingularStringField(value: self.childID, fieldNumber: 1)
     }
     if self.refresh != false {
       try visitor.visitSingularBoolField(value: self.refresh, fieldNumber: 2)
+    }
+    try { if let v = self._spawn {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
+    if self.choiceOnly != false {
+      try visitor.visitSingularBoolField(value: self.choiceOnly, fieldNumber: 4)
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -16299,6 +16360,8 @@ nonisolated extension Rafiki_V1_ListClaudeToolsRequest: SwiftProtobuf.Message, S
   public static func ==(lhs: Rafiki_V1_ListClaudeToolsRequest, rhs: Rafiki_V1_ListClaudeToolsRequest) -> Bool {
     if lhs.childID != rhs.childID {return false}
     if lhs.refresh != rhs.refresh {return false}
+    if lhs._spawn != rhs._spawn {return false}
+    if lhs.choiceOnly != rhs.choiceOnly {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -16386,7 +16449,7 @@ nonisolated extension Rafiki_V1_ClaudeMcpServer: SwiftProtobuf.Message, SwiftPro
 
 nonisolated extension Rafiki_V1_ListClaudeToolsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ListClaudeToolsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}servers\0\u{1}builtins\0\u{3}listed_at\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}servers\0\u{1}builtins\0\u{3}listed_at\0\u{3}chosen_mcp_servers\0\u{3}chosen_tools\0\u{3}choice_source\0\u{1}machine\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -16397,6 +16460,10 @@ nonisolated extension Rafiki_V1_ListClaudeToolsResponse: SwiftProtobuf.Message, 
       case 1: try { try decoder.decodeRepeatedMessageField(value: &self.servers) }()
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.builtins) }()
       case 3: try { try decoder.decodeSingularMessageField(value: &self._listedAt) }()
+      case 4: try { try decoder.decodeSingularMessageField(value: &self._chosenMcpServers) }()
+      case 5: try { try decoder.decodeSingularMessageField(value: &self._chosenTools) }()
+      case 6: try { try decoder.decodeSingularStringField(value: &self.choiceSource) }()
+      case 7: try { try decoder.decodeSingularStringField(value: &self.machine) }()
       default: break
       }
     }
@@ -16416,6 +16483,18 @@ nonisolated extension Rafiki_V1_ListClaudeToolsResponse: SwiftProtobuf.Message, 
     try { if let v = self._listedAt {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
     } }()
+    try { if let v = self._chosenMcpServers {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 4)
+    } }()
+    try { if let v = self._chosenTools {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 5)
+    } }()
+    if !self.choiceSource.isEmpty {
+      try visitor.visitSingularStringField(value: self.choiceSource, fieldNumber: 6)
+    }
+    if !self.machine.isEmpty {
+      try visitor.visitSingularStringField(value: self.machine, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -16423,6 +16502,10 @@ nonisolated extension Rafiki_V1_ListClaudeToolsResponse: SwiftProtobuf.Message, 
     if lhs.servers != rhs.servers {return false}
     if lhs.builtins != rhs.builtins {return false}
     if lhs._listedAt != rhs._listedAt {return false}
+    if lhs._chosenMcpServers != rhs._chosenMcpServers {return false}
+    if lhs._chosenTools != rhs._chosenTools {return false}
+    if lhs.choiceSource != rhs.choiceSource {return false}
+    if lhs.machine != rhs.machine {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

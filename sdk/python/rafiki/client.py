@@ -2314,15 +2314,40 @@ class Client:
     # ── model catalog ────────────────────────────────────────────────────────
 
     def list_claude_tools(
-        self, child_id: str, refresh: bool = False
+        self,
+        child_id: str = "",
+        refresh: bool = False,
+        *,
+        spawn: "dict | _gen.control_pb.SpawnRequest | None" = None,
+        choice_only: bool = False,
     ) -> _gen.control_pb.ListClaudeToolsResponse:
         """What Claude Code would load for a claude child on the machine it
         runs on: its MCP servers (each with a short name, status and tools)
         and its built-in tools, with ``listed_at``. No model is called.
         ``refresh=True`` asks the machine again instead of answering from the
-        last listing. Operator credential only; a non-admin user credential
-        sees only the agents it owns."""
-        req = _gen.control_pb.ListClaudeToolsRequest(child_id=child_id, refresh=refresh)
+        last listing.
+
+        Pass ``spawn`` instead of ``child_id`` to ask for a claude agent that
+        does not exist yet: the answer is for the machine, directory and
+        preset that spawn would use, and nothing is started or stored. The
+        response's ``chosen_mcp_servers`` and ``chosen_tools`` are what the
+        agent has or would get (absent means Claude Code's own flags or an old
+        row decide), ``choice_source`` says whether those lists came from the
+        ``request``, the ``preset`` or the ``default``, and ``machine`` names
+        the machine asked. ``choice_only=True`` answers the choice without
+        asking the machine: ``servers``, ``builtins`` and ``listed_at`` stay
+        empty, and no cwd is needed. Operator credential only; a non-admin
+        user credential sees only the agents it owns, and a planned spawn
+        names agents only those it owns."""
+        req = _gen.control_pb.ListClaudeToolsRequest(
+            child_id=child_id, refresh=refresh, choice_only=choice_only
+        )
+        if spawn is not None:
+            req.spawn = (
+                spawn
+                if isinstance(spawn, _gen.control_pb.SpawnRequest)
+                else _gen.control_pb.SpawnRequest(**spawn)
+            )
         return self._call(
             "ListClaudeTools", req, _gen.control_pb.ListClaudeToolsResponse
         )

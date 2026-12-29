@@ -30,9 +30,12 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorpb"
 	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/modelalias"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/upgradeconn"
 	"go.graveland.dev/rafiki/pkg/users"
 
@@ -890,7 +893,7 @@ func TestClaudeListingAuthModeMatchesTheLocalLaunch(t *testing.T) {
 			ctrl.claudeListings.mu.Lock()
 			ctrl.claudeListings.entries = nil
 			ctrl.claudeListings.mu.Unlock()
-			_, err = ctrl.ListClaudeTools(t.Context(), res.ChildID, true)
+			_, err = ctrl.ListClaudeTools(t.Context(), connectapi.ClaudeToolListing{ChildID: res.ChildID, Refresh: true})
 			ck.Require().NoError(err, "ListClaudeTools")
 			lines = waitLogLines(t, logPath, 3)
 			ck.Eq("listing token="+tc.wantListing, lines[2], "ListClaudeTools runs in the same auth mode")
@@ -943,7 +946,7 @@ func TestListClaudeTools(t *testing.T) {
 		ctrl := newTestController(t)
 		ctrl.st.Insert(&childstore.Session{ChildID: "c_fundi", Kind: protocol.KindFundi, Status: protocol.StatusIdle})
 		for _, id := range []string{"c_fundi", "c_missing"} {
-			_, err := ctrl.ListClaudeTools(context.Background(), id, false)
+			_, err := ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: id})
 			ck.Require().Error(err, "ListClaudeTools(%s)", id)
 			ck.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code for %s", id)
 		}
@@ -958,7 +961,7 @@ func TestListClaudeTools(t *testing.T) {
 			ChildID: "c_local", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
 			Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
 		})
-		resp, err := ctrl.ListClaudeTools(context.Background(), "c_local", false)
+		resp, err := ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_local"})
 		ck.Require().NoError(err, "ListClaudeTools")
 		ck.Require().Len(resp.GetServers(), 3, "servers")
 		docs := resp.GetServers()[0]
@@ -974,12 +977,12 @@ func TestListClaudeTools(t *testing.T) {
 		ck.True(resp.GetListedAt().AsTime().Equal(now), "listed_at = %v, want %v", resp.GetListedAt().AsTime(), now)
 		ck.Eq(int32(1), calls.Load(), "first call lists")
 
-		_, err = ctrl.ListClaudeTools(context.Background(), "c_local", false)
+		_, err = ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_local"})
 		ck.Require().NoError(err, "cached ListClaudeTools")
 		ck.Eq(int32(1), calls.Load(), "a fresh cached entry answers the RPC")
 
 		now = now.Add(time.Minute)
-		resp, err = ctrl.ListClaudeTools(context.Background(), "c_local", true)
+		resp, err = ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_local", Refresh: true})
 		ck.Require().NoError(err, "refreshed ListClaudeTools")
 		ck.Eq(int32(2), calls.Load(), "refresh lists again")
 		ck.True(resp.GetListedAt().AsTime().Equal(now), "refresh replaces listed_at")
@@ -993,7 +996,7 @@ func TestListClaudeTools(t *testing.T) {
 				ChildID: "c_remote", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
 				Cwd: t.TempDir(), Labels: map[string]string{"rafiki/executor": "gone-executor"},
 			})
-			_, err := ctrl.ListClaudeTools(context.Background(), "c_remote", false)
+			_, err := ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_remote"})
 			ck.Require().Error(err, "a disconnected executor cannot be listed")
 			ck.Eq(connect.CodeUnavailable, connect.CodeOf(err), "code")
 		}
@@ -1013,7 +1016,7 @@ func TestClaudeToolsListingTimeout(t *testing.T) {
 	ctrl.st.Insert(&childstore.Session{
 		ChildID: "c_slow", Kind: protocol.KindClaude, Status: protocol.StatusIdle, Cwd: t.TempDir(),
 	})
-	_, err := ctrl.ListClaudeTools(context.Background(), "c_slow", false)
+	_, err := ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_slow"})
 	ck.Require().Error(err, "a stuck listing must fail")
 	ck.Eq(connect.CodeDeadlineExceeded, connect.CodeOf(err), "code")
 }
@@ -1420,4 +1423,373 @@ func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
 	ck.EqDiff([]string{"Skill"}, *rec.Tools, "recorded tools")
 	ck.False(rec.StrictMCP, "recorded strict_mcp")
 	ck.EqDiff([]string{"mcp__claude_ai_Linear"}, rec.Deny, "recorded deny")
+}
+
+// plannedListingCtx is a listing call made by a real user credential owning the
+// fixtures' owner id.
+func plannedListingCtx() context.Context {
+	return server.WithIdentity(context.Background(), &server.Identity{UserID: "owner-1", Via: server.ProvenanceUser})
+}
+
+// assertWireListMatches pins one tri-state list across the listing answer and a
+// stored row: nil stays absent, a non-nil empty list stays present empty, and a
+// list carries its items in order.
+func assertWireListMatches(t *testing.T, field string, wire *rafikiv1.StringList, stored []string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	if stored == nil {
+		ck.Nil(wire, "%s: an absent stored list must answer absent", field)
+		return
+	}
+	ck.Require().NotNil(wire, "%s: a stored list must answer present", field)
+	ck.EqDiff(append([]string{}, stored...), wire.GetItems(), field)
+}
+
+// TestListClaudeToolsPlannedMatchesASpawn pins that a planned listing answers
+// exactly what a real spawn for the same request stores: the chosen lists (and
+// their provenance) and the machine, and that the listing it caches is the one
+// the spawn then reads.
+func TestListClaudeToolsPlannedMatchesASpawn(t *testing.T) {
+	owner := users.Identity{UserID: "owner-1"}
+	servers := []string{"linear/get_issue"}
+	tools := []string{"Skill"}
+
+	for _, tc := range []struct {
+		name       string
+		setup      func(*Controller, *connectapi.SpawnParams)
+		wantSource string
+	}{
+		{
+			name:       "default",
+			setup:      func(*Controller, *connectapi.SpawnParams) {},
+			wantSource: "default",
+		},
+		{
+			name: "request",
+			setup: func(_ *Controller, p *connectapi.SpawnParams) {
+				p.ClaudeMCPServers = &servers
+				p.ClaudeTools = &tools
+			},
+			wantSource: "request",
+		},
+		{
+			name: "preset",
+			setup: func(c *Controller, p *connectapi.SpawnParams) {
+				c.presetStore = newFakePresetStore("owner-1", presets.Record{
+					Name:             "seat",
+					Kind:             presets.KindClaude,
+					ClaudeMCPServers: []string{"linear"},
+					ClaudeTools:      []string{"Skill"},
+				})
+				p.Preset = "seat"
+			},
+			wantSource: "preset",
+		},
+		{
+			name: "request outranks preset",
+			setup: func(c *Controller, p *connectapi.SpawnParams) {
+				c.presetStore = newFakePresetStore("owner-1", presets.Record{
+					Name:             "seat",
+					Kind:             presets.KindClaude,
+					ClaudeMCPServers: []string{"linear"},
+				})
+				p.Preset = "seat"
+				p.ClaudeMCPServers = &servers
+			},
+			wantSource: "request",
+		},
+		{
+			name: "extra_args owns the flags",
+			setup: func(_ *Controller, p *connectapi.SpawnParams) {
+				p.ExtraArgs = []string{"--strict-mcp-config"}
+			},
+			wantSource: "default",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := newTestController(t)
+			calls := stubClaudeListing(ctrl, claudeListingInventory())
+			params := connectapi.SpawnParams{Cwd: t.TempDir(), Kind: protocol.KindClaude, NoSession: true}
+			tc.setup(ctrl, &params)
+
+			listed, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params})
+			ck.Require().NoError(err, "planned listing")
+			ck.Eq(tc.wantSource, listed.GetChoiceSource(), "choice_source")
+			ck.Eq("", listed.GetMachine(), "a local launch asks no machine")
+			ck.Require().NotEmpty(listed.GetServers(), "the planned listing fills the machine's servers")
+			ck.Eq(int32(1), calls.Load(), "the planned listing ran once")
+
+			spawnReq := buildProtocolSpawnRequest(params)
+			spawnReq.PiBinary = fakePiBin(t)
+			res, err := ctrl.Spawn(t.Context(), spawnReq, owner)
+			ck.Require().NoError(err, "spawn")
+			snap := mustSnapshot(t, ctrl, res.ChildID)
+
+			ck.Eq("", snap.Labels["rafiki/executor"], "a local child stores no executor")
+			assertWireListMatches(t, "chosen_mcp_servers", listed.GetChosenMcpServers(), snap.ClaudeMCPServers)
+			assertWireListMatches(t, "chosen_tools", listed.GetChosenTools(), snap.ClaudeTools)
+			ck.Eq(int32(1), calls.Load(), "the spawn reused the listing the planned answer cached")
+		})
+	}
+}
+
+// TestListClaudeToolsPlannedChoiceOnly pins the cheap answer: no cwd, no
+// listing of the machine, chosen lists and source still filled.
+func TestListClaudeToolsPlannedChoiceOnly(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	calls := stubClaudeListing(ctrl, claudeListingInventory())
+	params := connectapi.SpawnParams{Kind: protocol.KindClaude}
+
+	resp, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params, ChoiceOnly: true})
+	ck.Require().NoError(err, "choice_only needs no cwd")
+	ck.Eq(int32(0), calls.Load(), "choice_only must not ask the machine")
+	ck.Len(resp.GetServers(), 0, "servers stay empty")
+	ck.Len(resp.GetBuiltins(), 0, "builtins stay empty")
+	ck.Nil(resp.GetListedAt(), "listed_at stays empty")
+	ck.Eq("default", resp.GetChoiceSource(), "choice_source")
+	ck.Require().NotNil(resp.GetChosenMcpServers(), "chosen servers present")
+	ck.EqDiff([]string{"claude_docs"}, resp.GetChosenMcpServers().GetItems(), "chosen servers")
+	ck.Require().NotNil(resp.GetChosenTools(), "chosen tools present")
+	ck.EqDiff(claudetools.DefaultTools(false), resp.GetChosenTools().GetItems(), "chosen tools")
+	ck.Eq("", resp.GetMachine(), "no machine on a pool-less daemon")
+}
+
+// TestListClaudeToolsPlannedReportsTheMachine pins that the planned answer
+// names the machine a spawn with the same values would land on, through an
+// executor pin, a selector, an executor set or a preset's executor, and that
+// an executor too old to list is refused with the child listing's own
+// FailedPrecondition.
+func TestListClaudeToolsPlannedReportsTheMachine(t *testing.T) {
+	const execID = "exec-machine"
+	poolFor := func() *fakePool {
+		return &fakePool{live: []execpool.LiveExecutor{{
+			Executor: executors.Executor{
+				ID: execID, OwnerUserID: "owner-1", Enabled: true,
+				Labels: map[string]string{"machine": "tools-machine"},
+			},
+			Describe: &executorpb.DescribeResponse{LaunchKinds: []string{"claude"}},
+		}}}
+	}
+
+	for _, tc := range []struct {
+		name  string
+		setup func(*Controller, *connectapi.SpawnParams)
+	}{
+		{"no pin", func(*Controller, *connectapi.SpawnParams) {}},
+		{"executor ref", func(_ *Controller, p *connectapi.SpawnParams) { p.ExecutorRef = execID }},
+		{"bare selector is a ref", func(_ *Controller, p *connectapi.SpawnParams) { p.ExecutorSelector = "tools-machine" }},
+		{"selector", func(_ *Controller, p *connectapi.SpawnParams) { p.ExecutorSelector = "machine=tools-machine" }},
+		{"executor set", func(_ *Controller, p *connectapi.SpawnParams) { p.Executors = []string{execID} }},
+		{"preset executor", func(c *Controller, p *connectapi.SpawnParams) {
+			c.presetStore = newFakePresetStore("owner-1", presets.Record{
+				Name: "seat", Kind: presets.KindClaude, Executor: "tools-machine",
+			})
+			p.Preset = "seat"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := newTestController(t)
+			ctrl.execPool = poolFor()
+			ctrl.execPoolConn = &execpool.Pool{}
+			ctrl.darajaPool = &darajapool.Pool{}
+			params := connectapi.SpawnParams{Cwd: t.TempDir(), Kind: protocol.KindClaude}
+			tc.setup(ctrl, &params)
+
+			resp, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params, ChoiceOnly: true})
+			ck.Require().NoError(err, "choice_only")
+			ck.Eq("tools-machine", resp.GetMachine(), "the machine a spawn would use")
+		})
+	}
+
+	t.Run("too old executor is FailedPrecondition", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl := newTestController(t)
+		ctrl.execPool = poolFor()
+		ctrl.execPoolConn = &execpool.Pool{}
+		ctrl.darajaPool = &darajapool.Pool{}
+		params := connectapi.SpawnParams{Cwd: t.TempDir(), Kind: protocol.KindClaude}
+
+		choice, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params, ChoiceOnly: true})
+		ck.Require().NoError(err, "choice_only never refuses an old executor")
+		ck.Eq("tools-machine", choice.GetMachine(), "choice_only still names the machine")
+
+		_, err = ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params})
+		ck.Require().Error(err, "a full listing needs an executor that can list")
+		ck.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
+		ck.StrContains(err.Error(), "executor tools-machine is too old to list Claude Code's tools; upgrade it", "message")
+	})
+
+	t.Run("choice_only leaves machine empty when none can be chosen", func(t *testing.T) {
+		ck := assert.NewAborting(t)
+		ctrl := newTestController(t)
+		ctrl.execPool = &fakePool{live: []execpool.LiveExecutor{{
+			Executor: executors.Executor{ID: "exec-no-launch", OwnerUserID: "owner-1", Enabled: true},
+		}}}
+		ctrl.execPoolConn = &execpool.Pool{}
+		ctrl.darajaPool = &darajapool.Pool{}
+		params := connectapi.SpawnParams{Kind: protocol.KindClaude}
+		resp, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params, ChoiceOnly: true})
+		ck.Require().NoError(err, "choice_only does not fail when no machine can be chosen")
+		ck.Eq("", resp.GetMachine(), "machine stays empty")
+	})
+}
+
+// TestListClaudeToolsPlannedRefusalsMatchSpawn pins that the refusals a spawn
+// gives come back from a planned listing with the same code and text: an
+// unknown preset, an unknown model alias, a fork and no reachable machine.
+func TestListClaudeToolsPlannedRefusalsMatchSpawn(t *testing.T) {
+	owner := users.Identity{UserID: "owner-1"}
+	for _, tc := range []struct {
+		name  string
+		setup func(*Controller)
+		mut   func(*connectapi.SpawnParams)
+		want  string
+	}{
+		{
+			name: "an unknown preset",
+			setup: func(c *Controller) {
+				c.presetStore = newFakePresetStore("owner-1")
+			},
+			mut:  func(p *connectapi.SpawnParams) { p.Preset = "nope" },
+			want: "no preset",
+		},
+		{
+			name: "an unknown model alias",
+			setup: func(c *Controller) {
+				c.modelAliasStore = modelalias.NewMemStore()
+			},
+			mut:  func(p *connectapi.SpawnParams) { p.Model = "ds" },
+			want: `no model alias "ds"`,
+		},
+		{
+			name: "a fork is fundi only",
+			mut:  func(p *connectapi.SpawnParams) { p.ForkFrom = &protocol.ForkFrom{ChildID: "c_foreign"} },
+			want: "a fork runs as kind=fundi",
+		},
+		{
+			name: "from_tag is fundi only",
+			mut:  func(p *connectapi.SpawnParams) { p.FromTag = "some-tag" },
+			want: "a fork runs as kind=fundi",
+		},
+		{
+			name: "no reachable machine",
+			setup: func(c *Controller) {
+				c.execPool = &fakePool{live: []execpool.LiveExecutor{{
+					Executor: executors.Executor{ID: "exec-no-launch", OwnerUserID: "owner-1", Enabled: true},
+				}}}
+				c.execPoolConn = &execpool.Pool{}
+				c.darajaPool = &darajapool.Pool{}
+			},
+			want: `no executor can launch a "claude" child`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ctrl := newTestController(t)
+			if tc.setup != nil {
+				tc.setup(ctrl)
+			}
+			params := connectapi.SpawnParams{Cwd: t.TempDir(), Kind: protocol.KindClaude}
+			if tc.mut != nil {
+				tc.mut(&params)
+			}
+			_, listErr := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params})
+			ck.Require().Error(listErr, "the listing must refuse")
+			_, spawnErr := ctrl.Spawn(t.Context(), buildProtocolSpawnRequest(params), owner)
+			ck.Require().Error(spawnErr, "the spawn must refuse too")
+			lc := ck.Require().ErrorAs[*connectapi.ControllerError](listErr)
+			sc := ck.Require().ErrorAs[*connectapi.ControllerError](spawnErr)
+			ck.Eq(sc.Code, lc.Code, "same code as the spawn")
+			ck.Eq(sc.Message, lc.Message, "same text as the spawn")
+			ck.StrContains(lc.Message, tc.want, "refusal")
+		})
+	}
+}
+
+// TestListClaudeToolsPlannedRefusesNonClaude pins the planned-spawn refusals a
+// listing owns: only a claude agent has Claude Code's own tools, both or
+// neither of child_id and spawn is InvalidArgument, and a full listing needs a
+// cwd.
+func TestListClaudeToolsPlannedRefusesNonClaude(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+
+	for _, tc := range []struct {
+		name   string
+		setup  func(*Controller)
+		kind   string
+		preset string
+	}{
+		{"fundi kind", nil, protocol.KindFundi, ""},
+		{"empty kind defaults to fundi", nil, "", ""},
+		{"script kind", nil, protocol.KindScript, ""},
+		{"preset kind fundi", func(c *Controller) {
+			c.presetStore = newFakePresetStore("owner-1", presets.Record{Name: "worker", Kind: presets.KindFundi})
+		}, "", "worker"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			c := newTestController(t)
+			if tc.setup != nil {
+				tc.setup(c)
+			}
+			params := connectapi.SpawnParams{Cwd: t.TempDir(), Kind: tc.kind, Preset: tc.preset}
+			_, err := c.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params})
+			ck.Require().Error(err, "only a claude agent can be listed")
+			ce := ck.Require().ErrorAs[*connectapi.ControllerError](err)
+			ck.Eq(protocol.ErrInvalidArgs, ce.Code, "code")
+			ck.Eq("only a claude agent has Claude Code's own tools", ce.Message, "message")
+		})
+	}
+
+	_, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{})
+	ce := ck.Require().ErrorAs[*connectapi.ControllerError](err)
+	ck.Eq(protocol.ErrInvalidArgs, ce.Code, "neither child_id nor spawn")
+	ck.Eq("exactly one of child_id and spawn is required", ce.Message, "message")
+
+	_, err = ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{ChildID: "c_1", Spawn: &connectapi.SpawnParams{Cwd: t.TempDir()}})
+	ce = ck.Require().ErrorAs[*connectapi.ControllerError](err)
+	ck.Eq(protocol.ErrInvalidArgs, ce.Code, "both child_id and spawn")
+
+	params := connectapi.SpawnParams{Kind: protocol.KindClaude}
+	_, err = ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params})
+	ce = ck.Require().ErrorAs[*connectapi.ControllerError](err)
+	ck.Eq(protocol.ErrInvalidArgs, ce.Code, "a full listing needs cwd")
+	ck.Eq("cwd is required", ce.Message, "message")
+}
+
+// TestListClaudeToolsChildAnswersStoredListsAndMachine pins the new response
+// fields for an existing child: the stored lists with their tri-state and the
+// machine it runs on.
+func TestListClaudeToolsChildAnswersStoredListsAndMachine(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	stubClaudeListing(ctrl, claudeListingInventory())
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_selected", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+		ClaudeMCPServers: []string{"linear"}, ClaudeTools: []string{},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_legacy", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+	})
+
+	resp, err := ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_selected"})
+	ck.Require().NoError(err, "ListClaudeTools")
+	ck.Eq("", resp.GetChoiceSource(), "choice_source is empty for child_id")
+	ck.Eq("", resp.GetMachine(), "a local child names no machine")
+	ck.Require().NotNil(resp.GetChosenMcpServers(), "chosen_mcp_servers present")
+	ck.EqDiff([]string{"linear"}, resp.GetChosenMcpServers().GetItems(), "chosen_mcp_servers")
+	ck.Require().NotNil(resp.GetChosenTools(), "an explicit empty list stays present")
+	ck.Len(resp.GetChosenTools().GetItems(), 0, "chosen_tools")
+
+	legacy, err := ctrl.ListClaudeTools(context.Background(), connectapi.ClaudeToolListing{ChildID: "c_legacy"})
+	ck.Require().NoError(err, "ListClaudeTools of a legacy row")
+	ck.Nil(legacy.GetChosenMcpServers(), "an old row's absent list stays absent")
+	ck.Nil(legacy.GetChosenTools(), "an old row's absent list stays absent")
+	ck.Eq("", legacy.GetChoiceSource(), "choice_source is empty for child_id")
 }
