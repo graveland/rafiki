@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -137,6 +138,21 @@ func sharedShortListing() *rafikiv1.ListClaudeToolsResponse {
 	}
 }
 
+// shortNameClashListing is a config server named exactly like the connectors'
+// short name, beside the connector and its plugin twin.
+func shortNameClashListing() *rafikiv1.ListClaudeToolsResponse {
+	return &rafikiv1.ListClaudeToolsResponse{
+		Servers: []*rafikiv1.ClaudeMcpServer{
+			{Name: "claude_ai_Linear", ShortName: "linear", Status: "connected",
+				Tools: []*rafikiv1.ClaudeTool{{Name: "a", Bytes: 4}, {Name: "b", Bytes: 4}}},
+			{Name: "plugin_linear_linear", ShortName: "linear", Status: "connected",
+				Tools: []*rafikiv1.ClaudeTool{{Name: "a", Bytes: 4}, {Name: "b", Bytes: 4}}},
+			{Name: "linear", ShortName: "linear", Status: "connected",
+				Tools: []*rafikiv1.ClaudeTool{{Name: "a", Bytes: 4}, {Name: "b", Bytes: 4}}},
+		},
+	}
+}
+
 func claudeToolsCockpit(t *testing.T, client *claudeToolsClient) *Cockpit {
 	t.Helper()
 	c := newTestCockpit("")
@@ -179,7 +195,7 @@ func TestClaudeToolsChecklistShowsStatesCountsSizesAndAge(t *testing.T) {
 		"needs-auth",
 		"Built-in tools",
 		"[x] Skill",
-		"8 tools chosen",
+		"8 of 10 tools chosen, ~104k tokens estimated",
 		"listed 3m ago",
 		"ctrl+s save",
 	} {
@@ -256,6 +272,90 @@ func TestClaudeToolsChecklistEntries(t *testing.T) {
 	ck.StrContains(out, "linear/nope", "a missing tool row is drawn")
 	ck.StrContains(out, "NoSuchTool", "a missing built-in is drawn")
 	ck.StrContains(out, "not here", "missing rows say not here")
+}
+
+// An exact server name wins over a short name in the listing too: a config
+// server named "linear" beside the connector twins is chosen alone by `linear`,
+// and a short tool entry resolves to it alone.
+func TestClaudeToolsChecklistExactNameWinsOverShortName(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	resp := shortNameClashListing()
+	connector, plugin, config := resp.GetServers()[0], resp.GetServers()[1], resp.GetServers()[2]
+
+	// `linear` names the exact-named config server and nothing else.
+	exact := claudeChoiceFor(resp, []string{"linear"}, true, nil, false)
+	ck.Eq(boxOn, exact.serverState(config), "the exact-named server is chosen")
+	ck.Eq(boxOff, exact.serverState(connector), "the connector is off")
+	ck.Eq(boxOff, exact.serverState(plugin), "the plugin twin is off")
+	ck.EqDeep([]string{"linear"}, exact.serverEntries(), "the config server's own name is its entry")
+	ck.True(claudeServerMatches(resp, "linear", config), "exact name matches the config server")
+	ck.False(claudeServerMatches(resp, "linear", connector), "exact name does not match the connector")
+
+	// Choosing the connector whole still writes its full name, and the config
+	// server is left out.
+	wholeConnector := claudeChoiceFor(resp, []string{"claude_ai_Linear"}, true, nil, false)
+	ck.Eq(boxOn, wholeConnector.serverState(connector), "connector chosen")
+	ck.Eq(boxOff, wholeConnector.serverState(config), "config server not chosen")
+	ck.EqDeep([]string{"claude_ai_Linear"}, wholeConnector.serverEntries(), "connector full name")
+
+	// Both twins chosen must write both full names: the short name would pick
+	// the exact-named server alone.
+	bothTwins := claudeChoiceFor(resp, []string{"claude_ai_Linear", "plugin_linear_linear"}, true, nil, false)
+	ck.Eq(boxOn, bothTwins.serverState(connector), "connector chosen")
+	ck.Eq(boxOn, bothTwins.serverState(plugin), "plugin chosen")
+	ck.Eq(boxOff, bothTwins.serverState(config), "config server off")
+	ck.EqDeep([]string{"claude_ai_Linear", "plugin_linear_linear"}, bothTwins.serverEntries(),
+		"both twins write both full names")
+
+	// All three chosen still writes every full name, because a short entry
+	// would select only the exact-named server.
+	allThree := claudeChoiceFor(resp, []string{"claude_ai_Linear", "plugin_linear_linear", "linear"}, true, nil, false)
+	ck.EqDeep([]string{"claude_ai_Linear", "plugin_linear_linear", "linear"}, allThree.serverEntries(),
+		"all three chosen writes every full name")
+
+	// A partial connector needs its full name even when the exact-named server
+	// is wholly chosen, or the short tool entry would select only that server.
+	mixed := claudeChoiceFor(resp, []string{"linear", "claude_ai_Linear/a"}, true, nil, false)
+	ck.Eq(boxOn, mixed.serverState(config), "config whole")
+	ck.Eq(boxSome, mixed.serverState(connector), "connector partial")
+	ck.EqDeep([]string{"claude_ai_Linear/a", "linear"}, mixed.serverEntries(),
+		"the partial connector writes its full name")
+
+	// A partial config server resolves to itself alone via its own name.
+	partialConfig := claudeChoiceFor(resp, []string{"linear/a"}, true, nil, false)
+	ck.Eq(boxSome, partialConfig.serverState(config), "config partial")
+	ck.Eq(boxOff, partialConfig.serverState(connector), "connector off")
+	ck.Eq(boxOff, partialConfig.serverState(plugin), "plugin off")
+	ck.EqDeep([]string{"linear/a"}, partialConfig.serverEntries(), "the partial config server's entry")
+}
+
+// The footer and the restart confirmation wrap at a narrow terminal instead of
+// clipping away the save key or the cost sentence.
+func TestClaudeToolsChecklistWrapsItsFooterAndConfirmation(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	p := newClaudeToolsPane("c_1", "alpha", "greyshift", nil, false, nil, false)
+	p.now = func() time.Time { return now }
+	p.installFirstListing(claudeToolsListing(now.Add(-3 * time.Minute)))
+
+	for _, width := range []int{80, 100} {
+		out := ansi.Strip(p.view(width, 40))
+		for _, line := range strings.Split(out, "\n") {
+			ck.LessOrEqual(width, ansi.StringWidth(line), "row wider than %d: %q", width, line)
+		}
+		joined := strings.Join(strings.Fields(out), " ")
+		ck.StrContains(joined, "ctrl+s save", "save key visible at %d columns", width)
+		ck.StrContains(joined, "esc close", "close key visible at %d columns", width)
+		ck.StrContains(joined, "10 of 10 tools chosen, ~149k tokens estimated", "status visible at %d columns", width)
+	}
+
+	p.confirm = true
+	confirm := ansi.Strip(p.view(80, 40))
+	for _, line := range strings.Split(confirm, "\n") {
+		ck.LessOrEqual(80, ansi.StringWidth(line), "confirmation row wider than 80: %q", line)
+	}
+	ck.StrContains(strings.Join(strings.Fields(confirm), " "), claudeToolsRestartLine,
+		"the whole confirmation is readable at 80 columns")
 }
 
 // ── saving: confirmation, only changed lists, nothing when unchanged ───────
@@ -485,6 +585,73 @@ func TestClaudeToolsChecklistRefreshAsksAgainAndKeepsTheChoice(t *testing.T) {
 	out := paneScreen(c)
 	ck.StrContains(out, "github", "the new listing is drawn")
 	ck.StrContains(out, "[x] claude_docs", "the choice survives the refresh")
+}
+
+// A refresh that reorders the listing (or drops a server the stored selection
+// names as not here) must not turn an untouched selection into a change: the
+// originals are rebuilt against the new listing too.
+func TestClaudeToolsChecklistRefreshKeepsAnUnchangedSelectionUnchanged(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &claudeToolsClient{listResp: claudeToolsListing(time.Now())}
+	c := claudeToolsCockpit(t, client)
+	p := newClaudeToolsPane("c_1", "alpha", "greyshift",
+		[]string{"claude_docs", "claude_ai_Linear"}, true, nil, false)
+	p.installFirstListing(client.listResp)
+	c.claudeTools = p
+	ck.EqDeep([]string{"claude_docs", "linear"}, p.sel.serverEntries(), "canonical stored entries")
+
+	// Same servers, another order.
+	fresh := claudeToolsListing(time.Now())
+	servers := fresh.GetServers()
+	fresh.Servers = []*rafikiv1.ClaudeMcpServer{servers[2], servers[1], servers[0]}
+	client.listResp = fresh
+	delivered(t, c, c.handleKeyAndCmd(keyMsg("r")))
+	serversChange, toolsChange := p.changes()
+	ck.Nil(serversChange, "a reordered listing is not a change")
+	ck.Nil(toolsChange, "tools unchanged")
+
+	// The stored server is gone: its entry becomes not here on both sides.
+	shrunk := claudeToolsListing(time.Now())
+	shrunk.Servers = []*rafikiv1.ClaudeMcpServer{servers[1], servers[2]}
+	client.listResp = shrunk
+	delivered(t, c, c.handleKeyAndCmd(keyMsg("r")))
+	serversChange, toolsChange = p.changes()
+	ck.Nil(serversChange, "a dropped server is not a change")
+	ck.Nil(toolsChange, "tools still unchanged")
+
+	c.handleKey(ctrlKey('s'))
+	ck.Nil(c.claudeTools, "an unchanged save closes")
+	ck.Len(client.settings(), 0, "no SetSettings for an untouched selection")
+}
+
+// A switch made while a save is in flight is refused rather than silently
+// discarded by the close that follows the success.
+func TestClaudeToolsChecklistBlocksSwitchesWhileSaving(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &claudeToolsClient{listResp: claudeToolsListing(time.Now())}
+	c := claudeToolsCockpit(t, client)
+	p := newClaudeToolsPane("c_1", "alpha", "greyshift", nil, false, nil, false)
+	p.installFirstListing(client.listResp)
+	c.claudeTools = p
+
+	c.handleKey(keyMsg("down"))
+	c.handleKey(keyMsg("down"))
+	c.handleKey(keyMsg("space")) // slack chosen
+	before := p.sel.serverEntries()
+	c.handleKey(ctrlKey('s'))
+	_, cmd := c.handleKey(keyMsg("y"))
+	ck.Require().NotNil(cmd, "confirm returns the save command")
+	ck.True(p.busy, "a save is in flight")
+
+	c.handleKey(keyMsg("space"))
+	c.handleKey(keyMsg("n"))
+	c.handleKey(keyMsg("a"))
+	ck.EqDeep(before, p.sel.serverEntries(), "no switch lands during the save")
+
+	delivered(t, c, cmd)
+	reqs := client.settings()
+	ck.Require().Len(reqs, 1, "one SetSettings call")
+	ck.EqDeep(before, reqs[0].GetClaudeMcpServers().GetItems(), "the save carries the pre-busy choice")
 }
 
 // An answer for another agent, a stale pane or a superseded sequence is ignored.

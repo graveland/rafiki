@@ -155,15 +155,26 @@ func claudeServerShortName(srv *rafikiv1.ClaudeMcpServer) string {
 	return claudetools.ShortName(srv.GetName())
 }
 
-// claudeServerMatches reports whether an entry's server part names srv: the
-// exact name, or its short name ignoring case. It is the daemon's own matching
-// rule (claudetools.serverMatches), so what the checklist draws is what the
-// launch will see.
-func claudeServerMatches(entry string, srv *rafikiv1.ClaudeMcpServer) bool {
-	if entry == srv.GetName() {
-		return true
+// claudeServerMatches reports whether an entry's server part names srv. It
+// mirrors the daemon's own matching rule (claudetools.serverMatches): an exact
+// server name in the listing wins over a short name, else the short name is
+// matched ignoring case. So what the checklist draws is what the launch sees.
+func claudeServerMatches(resp *rafikiv1.ListClaudeToolsResponse, entry string, srv *rafikiv1.ClaudeMcpServer) bool {
+	if claudeExactServerName(resp, entry) {
+		return entry == srv.GetName()
 	}
-	return strings.EqualFold(entry, claudeServerShortName(srv))
+	return entry == srv.GetName() || strings.EqualFold(entry, claudeServerShortName(srv))
+}
+
+// claudeExactServerName reports whether any listed server is named exactly
+// entry.
+func claudeExactServerName(resp *rafikiv1.ListClaudeToolsResponse, entry string) bool {
+	for _, srv := range resp.GetServers() {
+		if srv.GetName() == entry {
+			return true
+		}
+	}
+	return false
 }
 
 func claudeServerHasTool(srv *rafikiv1.ClaudeMcpServer, tool string) bool {
@@ -215,14 +226,14 @@ func (c *claudeToolsChoice) reset(serversEntries, toolsEntries []string) {
 			matched := false
 			if !hasTool {
 				for _, srv := range c.resp.GetServers() {
-					if claudeServerMatches(entry, srv) {
+					if claudeServerMatches(c.resp, entry, srv) {
 						c.serverWhole[srv.GetName()] = true
 						matched = true
 					}
 				}
 			} else {
 				for _, srv := range c.resp.GetServers() {
-					if !claudeServerMatches(server, srv) {
+					if !claudeServerMatches(c.resp, server, srv) {
 						continue
 					}
 					if claudeServerHasTool(srv, tool) {
@@ -440,6 +451,12 @@ func (c *claudeToolsChoice) selectNoneBuiltins() {
 // short one would select that other server too.
 func (c *claudeToolsChoice) wholeServerEntry(srv *rafikiv1.ClaudeMcpServer) string {
 	short := claudeServerShortName(srv)
+	// A listed server whose exact name IS the short name makes a short entry
+	// select only it, so every other whole server needs its full name even
+	// when all sharing servers are chosen.
+	if claudeExactServerName(c.resp, short) {
+		return srv.GetName()
+	}
 	sharing := 0
 	allWhole := true
 	for _, other := range c.resp.GetServers() {
@@ -463,6 +480,11 @@ func (c *claudeToolsChoice) wholeServerEntry(srv *rafikiv1.ClaudeMcpServer) stri
 // and the full name is needed. It mirrors wholeServerEntry's collision rule.
 func (c *claudeToolsChoice) partialServerName(srv *rafikiv1.ClaudeMcpServer) string {
 	short := claudeServerShortName(srv)
+	// An exact server name equal to the short name takes the short entry
+	// alone, so any partial server needs its full name to be selected.
+	if claudeExactServerName(c.resp, short) {
+		return srv.GetName()
+	}
 	for _, other := range c.resp.GetServers() {
 		if other.GetName() == srv.GetName() {
 			continue
@@ -554,6 +576,45 @@ func (c *claudeToolsChoice) totalChosen() int {
 	return n
 }
 
+// totalListed is every tool the listing holds, chosen or not.
+func (c *claudeToolsChoice) totalListed() int {
+	n := len(c.resp.GetBuiltins())
+	for _, srv := range c.resp.GetServers() {
+		n += len(srv.GetTools())
+	}
+	return n
+}
+
+// chosenBytes is the compact schema size of every chosen tool, the number the
+// operator is trying to cut when a server is unchecked.
+func (c *claudeToolsChoice) chosenBytes() int64 {
+	var total int64
+	for _, srv := range c.resp.GetServers() {
+		if c.serversAll || c.serverWhole[srv.GetName()] {
+			total += claudeServerBytes(srv)
+			continue
+		}
+		selected := c.serverTools[srv.GetName()]
+		for _, t := range srv.GetTools() {
+			if selected[t.GetName()] {
+				total += t.GetBytes()
+			}
+		}
+	}
+	if c.toolsAll {
+		for _, t := range c.resp.GetBuiltins() {
+			total += t.GetBytes()
+		}
+		return total
+	}
+	for _, t := range c.resp.GetBuiltins() {
+		if c.builtins[t.GetName()] {
+			total += t.GetBytes()
+		}
+	}
+	return total
+}
+
 // newClaudeToolsPane opens a checklist for one child. storedServers and
 // storedTools are the stored selection; known reports whether each was present
 // at all (absent means the daemon's default, drawn as everything).
@@ -586,8 +647,7 @@ func (p *claudeToolsPane) installFirstListing(resp *rafikiv1.ListClaudeToolsResp
 	p.sel = newClaudeToolsChoice(resp)
 	p.sel.reset(claudeEntriesFromStored(p.storedServers, p.storedServersKnown),
 		claudeEntriesFromStored(p.storedTools, p.storedToolsKnown))
-	p.origServers = append([]string{}, p.sel.serverEntries()...)
-	p.origTools = append([]string{}, p.sel.toolEntries()...)
+	p.rebuildOriginals()
 
 	if p.startServer != "" {
 		p.expanded[p.startServer] = true
@@ -628,7 +688,20 @@ func (p *claudeToolsPane) installRefresh(resp *rafikiv1.ListClaudeToolsResponse)
 	p.carryValid = false
 	p.sel = newClaudeToolsChoice(resp)
 	p.sel.reset(servers, tools)
+	p.rebuildOriginals()
 	p.clampCursor()
+}
+
+// rebuildOriginals canonicalises the pane's STORED selection against the
+// current listing. A refresh replaces the listing (order, membership, short
+// names), so the originals changes() compares against must be rebuilt too or an
+// untouched selection can look changed and ask for a pointless Claude restart.
+func (p *claudeToolsPane) rebuildOriginals() {
+	orig := newClaudeToolsChoice(p.resp)
+	orig.reset(claudeEntriesFromStored(p.storedServers, p.storedServersKnown),
+		claudeEntriesFromStored(p.storedTools, p.storedToolsKnown))
+	p.origServers = append([]string{}, orig.serverEntries()...)
+	p.origTools = append([]string{}, orig.toolEntries()...)
 }
 
 func (p *claudeToolsPane) clampCursor() {
@@ -974,15 +1047,17 @@ func (p *claudeToolsPane) title() string {
 	return "Claude tools  " + sanitizeControlChars(name)
 }
 
-func (p *claudeToolsPane) machineLabel() string {
-	if p.machine != "" {
-		return p.machine
-	}
-	return "the machine"
+func (p *claudeToolsPane) askingLine() string {
+	return claudeToolsAskingLine(p.machine)
 }
 
-func (p *claudeToolsPane) askingLine() string {
-	return "Asking " + p.machineLabel() + " what Claude Code has…"
+// claudeToolsAskingLine is the one sentence shown while a listing runs, both in
+// the checklist and in the context pane.
+func claudeToolsAskingLine(machine string) string {
+	if machine == "" {
+		machine = "the machine"
+	}
+	return "Asking " + machine + " what Claude Code has…"
 }
 
 func (p *claudeToolsPane) listedAge() string {
@@ -1016,7 +1091,8 @@ func claudeAgoLabel(at, now time.Time) string {
 }
 
 func (p *claudeToolsPane) statusLine() string {
-	line := itoa(int64(p.sel.totalChosen())) + " tools chosen"
+	line := fmt.Sprintf("%d of %d tools chosen, %s tokens estimated",
+		p.sel.totalChosen(), p.sel.totalListed(), claudeTokenEstimate(p.sel.chosenBytes()))
 	if age := p.listedAge(); age != "" {
 		line += " · listed " + age
 	}
@@ -1029,39 +1105,51 @@ func (p *claudeToolsPane) view(width, height int) string {
 	header := styleFocusBadge.Render(clip(sanitizeControlChars(p.title()), width))
 	lines := []string{header}
 	var footer []string
+	// Footer sentences WRAP rather than clip: a narrow terminal must still
+	// show ctrl+s and the whole restart cost sentence.
+	addFooter := func(text string, render func(string) string) {
+		for _, row := range foldToWidth(sanitizeControlChars(text), width) {
+			footer = append(footer, render(row))
+		}
+	}
 	switch {
 	case p.loading:
-		footer = []string{dim("esc closes")}
+		addFooter("esc closes", dim)
 	case p.resp == nil:
-		footer = []string{dim("r lists again · esc closes")}
+		addFooter("r lists again · esc closes", dim)
 	default:
 		if p.confirm {
-			footer = append(footer,
-				styleWarn.Render(clip(claudeToolsRestartLine, width)),
-				dim("y or ctrl+s saves · esc cancels"))
+			addFooter(claudeToolsRestartLine, func(s string) string { return styleWarn.Render(s) })
+			addFooter("y or ctrl+s saves · esc cancels", dim)
 		} else {
-			footer = append(footer, dim("↑/↓ move · space switch · ⏎/→ open · ← close · / filter · r list again · a all · n none · ctrl+s save · esc close"))
+			addFooter("↑/↓ move · space switch · ⏎/→ open · ← close · / filter · r list again · a all · n none · ctrl+s save · esc close", dim)
 		}
-		footer = append(footer, dim(p.statusLine()))
+		addFooter(p.statusLine(), dim)
 	}
 	bodyHeight := max(0, height-len(lines)-len(footer))
 	lines = append(lines, p.bodyLines(width, bodyHeight)...)
 	for len(lines) < height-len(footer) {
 		lines = append(lines, "")
 	}
-	for _, f := range footer[:min(len(footer), max(0, height-1))] {
-		lines = append(lines, clip(f, width))
-	}
+	lines = append(lines, footer[:min(len(footer), max(0, height-1))]...)
 	return strings.Join(lines, "\n")
 }
 
 func (p *claudeToolsPane) bodyLines(width, bodyHeight int) []string {
 	switch {
 	case p.loading:
-		return []string{dim(clip(p.askingLine(), width))}
+		var rows []string
+		for _, row := range foldToWidth(sanitizeControlChars(p.askingLine()), width) {
+			rows = append(rows, dim(row))
+		}
+		return rows
 	case p.resp == nil:
 		if p.err != "" {
-			return []string{styleError.Render(clip("✗ "+p.err, width))}
+			var rows []string
+			for _, row := range foldToWidth(sanitizeControlChars("✗ "+p.err), width) {
+				rows = append(rows, styleError.Render(row))
+			}
+			return rows
 		}
 		return []string{dim(clip(p.askingLine(), width))}
 	}
@@ -1140,6 +1228,11 @@ func (p *claudeToolsPane) windowLines(all []string, rowLines []int, bodyHeight i
 func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 	p := c.claudeTools
 	key := msg.String()
+	// A save in flight closes the pane on success, so an edit now would be
+	// discarded silently: every key waits for the answer.
+	if p.busy {
+		return nil
+	}
 	if p.confirm {
 		switch key {
 		case "y", "ctrl+s":

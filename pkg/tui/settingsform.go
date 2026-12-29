@@ -17,9 +17,10 @@ import (
 	"go.graveland.dev/rafiki/pkg/tui/rail"
 )
 
-// settingsForm is the modal shown by `e` on the agents pane: five rows editing
-// one child's executor set, secret set, notify policy, context warning level
-// and routing delta.
+// settingsForm is the modal shown by `e` on the agents pane: the child's
+// executor set, secret set, notify policy, context warning level, routing
+// delta, provider key selection and, for a claude agent, its two Claude tool
+// summaries.
 //
 // Rows 1-4 ride the SetSettings RPC; the routing row rides the existing
 // SetRouting RPC as a delta. The original rows are what params compares
@@ -232,6 +233,8 @@ func (f *settingsForm) focused() *textinput.Model {
 		return &f.contextWarning
 	case settingsFieldRouting:
 		return &f.routing
+	case settingsFieldProviderKeys:
+		return &f.providerKeys
 	case settingsFieldClaudeServers, settingsFieldClaudeTools:
 		return nil
 	}
@@ -339,7 +342,7 @@ func parseProviderKeyField(raw string) (map[string]string, error) {
 	return out, nil
 }
 
-// params validates the five rows and returns only the fields the operator
+// params validates the form's rows and returns only the fields the operator
 // changed, or an error message. A blank executors or secrets row is unchanged;
 // secrets "none" is a present empty set; "all" must stand alone for executors.
 func (f *settingsForm) params() (change settingsChange, problem string) {
@@ -490,6 +493,7 @@ func (f *settingsForm) view(width, height int) string {
 	}
 	body += styleMeta.Render("current: "+hint) + "\n"
 	body += f.routing.View()
+	body += "\n" + styleMeta.Render("provider keys") + "\n" + f.providerKeys.View()
 	if f.claude {
 		servers := f.claudeServersSummary()
 		tools := f.claudeToolsSummary()

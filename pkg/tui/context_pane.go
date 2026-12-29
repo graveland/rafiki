@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // The context pane: a read-only breakdown of the last completed request, in
@@ -44,9 +45,14 @@ type contextPane struct {
 	top int
 	// claudeListing is the last ListClaudeTools answer `t` fetched to tell
 	// Claude Code's own servers from rafiki's and gateway groups. claudePending
-	// is the group whose lookup is in flight.
+	// is the group whose lookup is in flight, claudeAsking the line drawn while
+	// it runs, and claudeErr the listing's refusal when it failed.
 	claudeListing *rafikiv1.ListClaudeToolsResponse
 	claudePending string
+	claudeAsking  string
+	claudeErr     string
+	// claudeKind gates `t`: only a claude agent has Claude Code's own servers.
+	claudeKind bool
 }
 
 // contextClaudeToolsMsg is one `t` lookup of Claude's own servers.
@@ -83,12 +89,24 @@ func (c *Cockpit) applyContextClaudeTools(m contextClaudeToolsMsg) tea.Cmd {
 	pending := p.claudePending
 	if pending == m.group {
 		p.claudePending = ""
+		p.claudeAsking = ""
 	}
 	if m.err != nil {
+		if pending == m.group {
+			p.claudeErr = claudeToolsListErrorText(m.err)
+		}
 		return nil
 	}
+	if pending != m.group {
+		return nil
+	}
+	p.claudeErr = ""
 	p.claudeListing = m.resp
-	if pending == "" || pending != m.group {
+	// Open only while the cursor is still on the group that asked: a listing
+	// can take most of a minute, and a modal nobody asked for now must not
+	// land over whatever the operator moved on to.
+	g := p.currentGroup(max(1, c.width))
+	if g == nil || g.GetKind() != "tools" || g.GetName() != m.group {
 		return nil
 	}
 	srv := claudeListingServer(m.resp, m.group)
@@ -97,6 +115,28 @@ func (c *Cockpit) applyContextClaudeTools(m contextClaudeToolsMsg) tea.Cmd {
 	}
 	c.openClaudeToolsAt(p.childID, srv.GetName(), m.resp)
 	return nil
+}
+
+// claudeFooterLines are the context pane's bottom lines, including the asking
+// line while `t` waits and the listing's error once it failed. They wrap rather
+// than clip for the same reason the checklist footer does.
+func (p *contextPane) claudeFooterLines(width int) []string {
+	var out []string
+	if p.claudePending != "" {
+		asking := p.claudeAsking
+		if asking == "" {
+			asking = claudeToolsAskingLine("")
+		}
+		for _, row := range foldToWidth(sanitizeControlChars(asking), width) {
+			out = append(out, dim(row))
+		}
+	}
+	if p.claudeErr != "" {
+		for _, row := range foldToWidth(sanitizeControlChars("✗ "+p.claudeErr), width) {
+			out = append(out, styleError.Render(row))
+		}
+	}
+	return out
 }
 
 // currentGroup is the tools group the cursor is on, or nil for another stop.
@@ -136,7 +176,11 @@ func (c *Cockpit) openContextPane(childID string) tea.Cmd {
 	if childID == "" {
 		return nil
 	}
-	c.context = newContextPane(childID)
+	p := newContextPane(childID)
+	if node, ok := c.rail.Get(childID); ok {
+		p.claudeKind = node.Kind == protocol.KindClaude
+	}
+	c.context = p
 	return c.fetchContextBreakdownCmd(childID)
 }
 
@@ -236,10 +280,13 @@ func (p *contextPane) header() string {
 
 func (p *contextPane) view(width, height int) string {
 	header := styleFocusBadge.Render(clip(sanitizeControlChars(p.header()), width))
-	footer := []string{
-		dim("↑/↓ move · ⏎ expand · t choose tools · r reload · esc close"),
-		dim("Sizes are estimates, as of the last request."),
+	help := "↑/↓ move · ⏎ expand · r reload · esc close"
+	if p.claudeKind {
+		help = "↑/↓ move · ⏎ expand · t choose tools · r reload · esc close"
 	}
+	footer := []string{dim(help)}
+	footer = append(footer, p.claudeFooterLines(width)...)
+	footer = append(footer, dim("Sizes are estimates, as of the last request."))
 	lines := []string{header}
 	bodyHeight := max(0, height-len(lines)-len(footer))
 	lines = append(lines, p.bodyLines(width, bodyHeight)...)
@@ -563,6 +610,9 @@ func (c *Cockpit) handleContextKey(msg tea.KeyPressMsg) tea.Cmd {
 		p.err = ""
 		return c.fetchContextBreakdownCmd(p.childID)
 	case "t":
+		if !p.claudeKind || p.claudePending != "" {
+			return nil
+		}
 		g := p.currentGroup(width)
 		if g == nil || g.GetKind() != "tools" || g.GetName() == "" {
 			return nil
@@ -575,6 +625,8 @@ func (c *Cockpit) handleContextKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		p.claudePending = name
+		p.claudeErr = ""
+		p.claudeAsking = claudeToolsAskingLine(c.claudeToolsMachine(p.childID))
 		return c.fetchContextClaudeToolsCmd(p.childID, name)
 	}
 	return nil

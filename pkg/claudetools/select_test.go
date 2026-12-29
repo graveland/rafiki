@@ -137,6 +137,19 @@ func TestResolveTable(t *testing.T) {
 			{Name: "Skill", Bytes: 10},
 		},
 	}
+	// A claude config server literally named like the connector's short name.
+	linearConfig := claudetools.Server{
+		Name:   "linear",
+		Status: "connected",
+		Tools: []claudetools.Tool{
+			{Name: "list_issues", Bytes: 70},
+			{Name: "own_tool", Bytes: 80},
+		},
+	}
+	clashInv := &claudetools.Inventory{
+		Servers:  []claudetools.Server{linearConnector, linearPlugin, linearConfig, needsAuth, gatewayServer, notion},
+		Builtins: inv.Builtins,
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -223,6 +236,77 @@ func TestResolveTable(t *testing.T) {
 					"mcp__claude_ai_Notion",
 					"mcp__claude_ai_Slack",
 					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
+			name: "an exact server name wins over a short name that names a twin",
+			sel:  claudetools.Selection{Servers: []string{"linear"}},
+			inv:  clashInv,
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Linear",
+					"mcp__claude_ai_Notion",
+					"mcp__claude_ai_Slack",
+					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
+			name: "a full name that collides with the short name selects only that connector",
+			sel:  claudetools.Selection{Servers: []string{"claude_ai_Linear"}},
+			inv:  clashInv,
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Notion",
+					"mcp__claude_ai_Slack",
+					"mcp__linear",
+					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
+			name: "a short tool entry with an exact-name server selects only the exact server",
+			sel:  claudetools.Selection{Servers: []string{"linear/list_issues"}},
+			inv:  clashInv,
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Linear",
+					"mcp__claude_ai_Notion",
+					"mcp__claude_ai_Slack",
+					"mcp__linear__own_tool",
+					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
+			name: "a full-name tool entry in the clash selects only that connector's tool",
+			sel:  claudetools.Selection{Servers: []string{"claude_ai_Linear/list_issues"}},
+			inv:  clashInv,
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Linear__create_issue",
+					"mcp__claude_ai_Notion",
+					"mcp__claude_ai_Slack",
+					"mcp__linear",
+					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
+			name: "both full names in the clash select both twins and not the exact-named server",
+			sel:  claudetools.Selection{Servers: []string{"claude_ai_Linear", "plugin_linear_linear"}},
+			inv:  clashInv,
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Notion",
+					"mcp__claude_ai_Slack",
+					"mcp__linear",
 					"mcp__rafiki",
 				},
 			},

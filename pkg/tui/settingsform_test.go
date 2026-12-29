@@ -867,3 +867,30 @@ func TestSettingsProviderKeysReachTheRequestAndResult(t *testing.T) {
 	ck.Require().NotNil(client.lastResponse, "response")
 	ck.EqDiff(map[string]string{"openrouter": "personal"}, client.lastResponse.GetProviderKeys().GetKeys(), "response echoed provider keys")
 }
+
+// The provider keys row is drawn and is a real focus stop: typing reaches its
+// input rather than the executors row.
+func TestSettingsFormProviderKeysRowIsRenderedAndFocused(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &settingsClient{}
+	c := settingsCockpit(t, client, settingsSummary([]string{"ex_1"}, true, nil, "all", ""))
+	f := settingsFormForWithKeys(rail.Node{
+		ExecutorSet: []string{"ex_1"}, ExecutorSetKnown: true, Notify: "all",
+	}, map[string]string{"ex_1": "box-a"}, nil)
+	c.settingsForm = f
+
+	out := ansi.Strip(f.view(100, 30))
+	ck.StrContains(out, "provider keys", "the provider keys row is drawn")
+
+	for f.focus != settingsFieldProviderKeys {
+		f.moveFocus(+1)
+	}
+	ck.Eq(settingsFieldProviderKeys, f.focus, "the focus ring reaches provider keys")
+	before := f.executors.Value()
+	c.handleKey(keyMsg("a"))
+	ck.Eq("a", f.providerKeys.Value(), "typing lands in the provider keys row")
+	ck.Eq(before, f.executors.Value(), "the executors row is untouched")
+
+	f.providerKeys.SetValue("")
+	ck.StrContains(ansi.Strip(f.view(100, 30)), "(your default)", "the row draws its placeholder")
+}

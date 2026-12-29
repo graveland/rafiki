@@ -697,3 +697,96 @@ func TestContextPaneTRafikiGroupShowsNothing(t *testing.T) {
 func TestClaudeToolsListTimeoutIsSixtySeconds(t *testing.T) {
 	assert.NewCollecting(t).Eq(60*time.Second, claudeToolsListTimeout, "claudeToolsListTimeout")
 }
+
+// While the listing runs the pane says so, a second t sends nothing, and a
+// failed listing is shown in the pane with the checklist's own sentence.
+func TestContextPaneTShowsAskingAndTheListingError(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeContext{
+		resp: &rafikiv1.GetContextBreakdownResponse{
+			PromptTokens: 100_000,
+			Groups: []*rafikiv1.ContextGroup{
+				{Section: "overhead", Kind: "tools", Name: "claude_ai_Linear", Count: 2, Tokens: 20_000, Bytes: 80_000},
+			},
+		},
+		claudeErr: connect.NewError(connect.CodeUnimplemented, errors.New("unknown method")),
+	}
+	c := contextCockpit(t, f)
+	sum := summaryFor("c_1", "one", 0)
+	sum.Kind = protocol.KindClaude
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	delivered(t, c, openTheContextPane(t, c))
+
+	_, cmd := c.handleKey(keyMsg("t"))
+	ck.Require().NotNil(cmd, "t asks what Claude Code has")
+	screen := paneScreen(c)
+	ck.StrContains(screen, "Asking ", "the asking line is shown while the listing runs")
+	ck.StrContains(screen, "what Claude Code has…", "the asking line is shown while the listing runs")
+
+	_, second := c.handleKey(keyMsg("t"))
+	ck.Nil(second, "a second t while the listing runs sends nothing")
+
+	delivered(t, c, cmd)
+	ck.EqDeep([]string{"c_1"}, f.claudeListAsked(), "still one listing call")
+	ck.StrContains(paneScreen(c), "This daemon cannot list Claude's tools; upgrade it.",
+		"the failed listing is shown in the pane")
+	ck.Nil(c.claudeTools, "no checklist opened on an error")
+}
+
+// A non-claude child gets no t offer and no listing call.
+func TestContextPaneTIsNotOfferedForAnotherKind(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeContext{
+		resp: &rafikiv1.GetContextBreakdownResponse{
+			PromptTokens: 1_000,
+			Groups: []*rafikiv1.ContextGroup{
+				{Section: "overhead", Kind: "tools", Name: "claude_ai_Linear", Count: 2, Tokens: 20_000},
+			},
+		},
+		claudeListing: claudeToolsListing(time.Now()),
+	}
+	c := contextCockpit(t, f)
+	sum := summaryFor("c_1", "one", 0)
+	sum.Kind = protocol.KindFundi
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	delivered(t, c, openTheContextPane(t, c))
+
+	ck.NotStrContains(paneScreen(c), "t choose tools", "a fundi child's footer does not offer t")
+	_, cmd := c.handleKey(keyMsg("t"))
+	ck.Nil(cmd, "t does nothing for a fundi child")
+	ck.Len(f.claudeListAsked(), 0, "no listing is asked for a fundi child")
+	ck.Nil(c.claudeTools, "no checklist opens")
+}
+
+// A listing answer landing after the cursor moved on caches the listing but
+// does not open a modal unprompted.
+func TestContextPaneTDoesNotOpenAfterTheCursorMoved(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeContext{
+		resp: &rafikiv1.GetContextBreakdownResponse{
+			PromptTokens: 100_000,
+			Groups: []*rafikiv1.ContextGroup{
+				{Section: "overhead", Kind: "tools", Name: "claude_ai_Linear", Count: 2, Tokens: 20_000},
+				{Section: "overhead", Kind: "tools", Name: "rafiki", Count: 3, Tokens: 30_000},
+			},
+		},
+		claudeListing: claudeToolsListing(time.Now()),
+	}
+	c := contextCockpit(t, f)
+	sum := summaryFor("c_1", "one", 0)
+	sum.Kind = protocol.KindClaude
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	delivered(t, c, openTheContextPane(t, c))
+
+	_, cmd := c.handleKey(keyMsg("t"))
+	ck.Require().NotNil(cmd, "t asks")
+	c.handleKey(keyMsg("down")) // cursor moves to the rafiki group
+	delivered(t, c, cmd)
+	ck.Nil(c.claudeTools, "the answer does not open over the group the cursor moved to")
+
+	c.handleKey(keyMsg("up"))
+	_, cmd = c.handleKey(keyMsg("t"))
+	ck.Nil(cmd, "the cached listing answers without another call")
+	ck.NotNil(c.claudeTools, "t now opens at the group under the cursor")
+	ck.EqDeep([]string{"c_1"}, f.claudeListAsked(), "one listing call in total")
+}

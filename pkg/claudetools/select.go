@@ -223,14 +223,31 @@ func parseEntry(raw string) serverEntry {
 	return serverEntry{server: server, tool: tool, hasTool: hasTool}
 }
 
-// serverMatches reports whether an entry's server part names the server: the
-// exact name, or its short name ignoring case. A short name may name several
-// servers at once, such as a connector and its plugin twin.
-func serverMatches(entry, name string) bool {
-	if entry == name {
-		return true
+// serverMatches reports whether an entry's server part names the server. An
+// exact name in the inventory wins over a short name: when some server is
+// named exactly entry, only servers with that exact name match, so a config
+// server named "linear" beside the claude_ai_Linear connector can be chosen
+// without choosing the connector too. With no exact name, the short name is
+// matched ignoring case, and may name several servers at once, such as a
+// connector and its plugin twin.
+func serverMatches(inv *Inventory, entry, name string) bool {
+	if exactServerName(inv, entry) {
+		return entry == name
 	}
-	return strings.EqualFold(entry, ShortName(name))
+	return entry == name || strings.EqualFold(entry, ShortName(name))
+}
+
+// exactServerName reports whether any server in inv is named exactly entry.
+func exactServerName(inv *Inventory, entry string) bool {
+	if inv == nil {
+		return false
+	}
+	for i := range inv.Servers {
+		if inv.Servers[i].Name == entry {
+			return true
+		}
+	}
+	return false
 }
 
 // inGateway reports whether the gateway supplies this server. A server rafiki
@@ -264,7 +281,7 @@ func resolveDeny(entries []string, inv *Inventory, gateway []string, w *warner) 
 
 		hits := make([]int, 0, 1)
 		for j, e := range parsed {
-			if serverMatches(e.server, srv.Name) {
+			if serverMatches(inv, e.server, srv.Name) {
 				hits = append(hits, j)
 				matched[j] = true
 			}
