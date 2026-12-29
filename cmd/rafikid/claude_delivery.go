@@ -296,6 +296,29 @@ func (r *claudeDeliveryRegistry) bind(childID string, gen uint64, responseID str
 	return logs
 }
 
+// awaitingAnswer reports whether childID's current launch has a delivery with
+// no answer yet: a message written and not echoed, or echoed and not yet bound
+// to a response. A relaunch retires that launch, so it waits for the turn.
+func (r *claudeDeliveryRegistry) awaitingAnswer(childID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	gen, ok := r.gens[childID]
+	if !ok {
+		return false
+	}
+	for k := range r.rows {
+		if k.childID == childID && k.gen == gen {
+			return true
+		}
+	}
+	for _, a := range r.accepted[childID] {
+		if a.gen == gen && a.responseID == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // heldTexts returns the text of every delivery claude accepted for childID that
 // no response has claimed, oldest first. When claude has no usable login those
 // are exactly the messages it consumed and will never answer.

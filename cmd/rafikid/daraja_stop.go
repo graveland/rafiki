@@ -25,9 +25,6 @@ type claudeLaunchBinding struct{ executor, launch string }
 // gate for ordinary Resume). Carry the old binding through to the intent CAS.
 type exactClaudePredecessorKey struct{}
 
-type claudeModelOverrideKey struct{}
-type claudeModelOverride struct{ model, session string }
-
 func bindingOf(snap childstore.Snapshot) claudeLaunchBinding {
 	return claudeLaunchBinding{snap.Labels["rafiki/executor"], snap.Labels[childstore.DarajaLaunchLabel]}
 }

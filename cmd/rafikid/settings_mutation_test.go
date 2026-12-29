@@ -167,7 +167,7 @@ func TestSetChildSettingsRequiresAField(t *testing.T) {
 	insertSecretChild(c, "c_kid", "", "c_kid", nil)
 	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{})
 	msg := wantInvalidArgs(t, err)
-	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning, provider_keys", msg, "empty change refusal")
+	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools", msg, "empty change refusal")
 }
 
 func TestSetChildSettingsRefusesDroppingHomeExecutor(t *testing.T) {
@@ -968,4 +968,87 @@ secondAtGate:
 	ck.EqDeep(want, providerKeysOf(t, ctrl, "c_native"), "native memory selection")
 	ck.EqDeep(want, writer.lastKeysFor("c_conc"), "parent durable selection")
 	ck.EqDeep(want, writer.lastKeysFor("c_native"), "native durable selection")
+}
+
+// TestSetChildSettingsClaudeSelectionStoresAndEchoes pins the store half of a
+// claude tool-selection edit: both lists land on the session, in the targeted
+// column write, and in the result, with nil and empty kept distinct.
+func TestSetChildSettingsClaudeSelectionStoresAndEchoes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_claude", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		StartedAt: time.Now(), ClaudeMCPServers: []string{"linear"}, ClaudeTools: []string{"Skill"},
+	})
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	servers := []string{"linear", "claude_docs"}
+	tools := []string{"Skill", "WebSearch"}
+	res, err := c.SetChildSettings(context.Background(), "c_claude", protocol.SettingsChange{
+		ClaudeMCPServers: &servers,
+		ClaudeTools:      &tools,
+	})
+	ck.Require().NoError(err, "set claude selection")
+	ck.Require().NotNil(res.ClaudeMCPServers, "result echoes claude_mcp_servers")
+	ck.EqDeep(servers, *res.ClaudeMCPServers, "result servers")
+	ck.Require().NotNil(res.ClaudeTools, "result echoes claude_tools")
+	ck.EqDeep(tools, *res.ClaudeTools, "result tools")
+
+	snap := settingsSnapshot(t, c, "c_claude")
+	ck.EqDeep(servers, snap.ClaudeMCPServers, "stored servers")
+	ck.EqDeep(tools, snap.ClaudeTools, "stored tools")
+	ck.Eq(1, writer.calls(), "one targeted write")
+	got := writer.last()
+	ck.Require().NotNil(got.ClaudeMCPServers, "the servers field is present in the write")
+	ck.EqDeep(servers, *got.ClaudeMCPServers, "servers written")
+	ck.Require().NotNil(got.ClaudeTools, "the tools field is present in the write")
+	ck.EqDeep(tools, *got.ClaudeTools, "tools written")
+
+	// An absent list is left as stored; a present empty list stores none.
+	empty := []string{}
+	res, err = c.SetChildSettings(context.Background(), "c_claude", protocol.SettingsChange{ClaudeTools: &empty})
+	ck.Require().NoError(err, "clear claude_tools")
+	ck.Require().NotNil(res.ClaudeTools, "result echoes the cleared list")
+	ck.Len(*res.ClaudeTools, 0, "result tools are empty")
+	ck.Nil(res.ClaudeMCPServers, "an absent servers field is not echoed")
+	snap = settingsSnapshot(t, c, "c_claude")
+	ck.EqDeep(servers, snap.ClaudeMCPServers, "absent servers leave the stored list")
+	ck.True(snap.ClaudeTools != nil, "the cleared list is present-and-empty, not absent")
+	ck.Len(snap.ClaudeTools, 0, "stored tools are cleared")
+	ck.Require().NotNil(writer.last().ClaudeTools, "tools present in the write")
+	ck.Len(*writer.last().ClaudeTools, 0, "empty tools written")
+	ck.Nil(writer.last().ClaudeMCPServers, "absent servers write no server column")
+}
+
+// TestSetChildSettingsClaudeSelectionRefusals pins the kind gate and the
+// validation: both happen before anything is stored.
+func TestSetChildSettingsClaudeSelectionRefusals(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_fundi", "", "c_fundi", nil)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_claude", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		StartedAt: time.Now(), ClaudeTools: []string{"Skill"},
+	})
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	servers := []string{"linear"}
+	tools := []string{"Skill"}
+	_, err := c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ClaudeMCPServers: &servers})
+	ck.Eq("claude_mcp_servers applies only to claude children", wantInvalidArgs(t, err), "servers kind refusal")
+	_, err = c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ClaudeTools: &tools})
+	ck.Eq("claude_tools applies only to claude children", wantInvalidArgs(t, err), "tools kind refusal")
+
+	badServers := []string{"not a server"}
+	_, err = c.SetChildSettings(context.Background(), "c_claude", protocol.SettingsChange{ClaudeMCPServers: &badServers})
+	ck.StrContains(wantInvalidArgs(t, err), "claude_mcp_servers entry", "invalid server refused")
+	badTools := []string{"all", "Skill"}
+	_, err = c.SetChildSettings(context.Background(), "c_claude", protocol.SettingsChange{ClaudeTools: &badTools})
+	ck.StrContains(wantInvalidArgs(t, err), "cannot be combined", "invalid tools refused")
+	ck.Eq(0, writer.calls(), "a refused edit writes nothing")
+	snap := settingsSnapshot(t, c, "c_claude")
+	ck.True(snap.ClaudeMCPServers == nil, "a refused servers edit stores nothing")
+	ck.EqDeep([]string{"Skill"}, snap.ClaudeTools, "a refused tools edit leaves the stored list")
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -24,20 +25,31 @@ import (
 const settingsPersistTimeout = 5 * time.Second
 
 // SetChildSettings applies an operator's partial update to childID's executor
-// set, secret set, notify policy, context warning level and provider key
-// selection. Operator authority only: the Connect handler's policy row is the
-// gate; this method trusts its caller. Every field is validated before
-// anything is written, so an invalid field stores nothing.
+// set, secret set, notify policy, context warning level, provider key
+// selection and claude child tool selection. Operator authority only: the
+// Connect handler's policy row is the gate; this method trusts its caller.
+// Every field is validated before anything is written, so an invalid field
+// stores nothing.
 //
 // Scope is the one child, except that a provider key selection change also
 // updates the parent's live native Task subagent rows, which spend through the
 // parent's session. Other descendants are untouched. The secret chain still
 // narrows them at use time, while an executor set does not propagate. Removing
 // an executor does not stop a job already running there. An exited child's edit
-// takes effect on resume and sends no notice.
+// takes effect on resume and sends no notice. A changed claude tool selection
+// starts a relaunch check once this returns and the lock is released; an edit
+// that changes nothing starts nothing.
 func (c *Controller) SetChildSettings(ctx context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error) {
 	unlock := c.settingsMutationLock()
-	defer unlock()
+	var claudeSelectionChanged bool
+	defer func() {
+		unlock()
+		// The check only hands over to its goroutine, but it must not run while
+		// settingsMu is held, and the store must already carry the new list.
+		if claudeSelectionChanged {
+			c.checkClaudeRelaunch(childID)
+		}
+	}()
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return protocol.SettingsResult{}, notRegisteredErr(childID)
@@ -48,10 +60,10 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			Message: "native subagents have no settings of their own; change their parent",
 		}
 	}
-	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil && change.ProviderKeys == nil {
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil && change.ProviderKeys == nil && change.ClaudeMCPServers == nil && change.ClaudeTools == nil {
 		return protocol.SettingsResult{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
-			Message: "set at least one of executors, secrets, notify, context_warning, provider_keys",
+			Message: "set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools",
 		}
 	}
 	// An owned child's provider keys may be changed only by that child's own
@@ -95,6 +107,35 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			}
 		}
 		warningLevel = level
+	}
+
+	// The claude selection lists belong to claude children only, and are
+	// validated before anything is stored. A nil list stays absent, an empty
+	// one stays none.
+	var (
+		newClaudeServers []string
+		newClaudeTools   []string
+	)
+	if change.ClaudeMCPServers != nil || change.ClaudeTools != nil {
+		if snap.Kind != protocol.KindClaude {
+			msg := "claude_mcp_servers applies only to claude children"
+			if change.ClaudeMCPServers == nil {
+				msg = "claude_tools applies only to claude children"
+			}
+			return protocol.SettingsResult{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: msg}
+		}
+		if change.ClaudeMCPServers != nil {
+			newClaudeServers = claudeOptionList(change.ClaudeMCPServers)
+			if err := claudetools.ValidateServers(newClaudeServers); err != nil {
+				return protocol.SettingsResult{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+			}
+		}
+		if change.ClaudeTools != nil {
+			newClaudeTools = claudeOptionList(change.ClaudeTools)
+			if err := claudetools.ValidateTools(newClaudeTools); err != nil {
+				return protocol.SettingsResult{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+			}
+		}
 	}
 
 	var ownSecrets []string
@@ -225,6 +266,14 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			newProviderKeys = c.keys.mergeSettings(s.ProviderKeys, *change.ProviderKeys)
 			s.ProviderKeys = copyProviderKeysMap(newProviderKeys)
 		}
+		if change.ClaudeMCPServers != nil {
+			claudeSelectionChanged = claudeSelectionChanged || !sameClaudeList(s.ClaudeMCPServers, newClaudeServers)
+			s.ClaudeMCPServers = copyClaudeListValue(newClaudeServers)
+		}
+		if change.ClaudeTools != nil {
+			claudeSelectionChanged = claudeSelectionChanged || !sameClaudeList(s.ClaudeTools, newClaudeTools)
+			s.ClaudeTools = copyClaudeListValue(newClaudeTools)
+		}
 	})
 	if errors.Is(err, childstore.ErrNotFound) {
 		return protocol.SettingsResult{}, notRegisteredErr(childID)
@@ -251,8 +300,14 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		providerKeysWrite = copyProviderKeysMap(newProviderKeys)
 		settings.ProviderKeys = &providerKeysWrite
 	}
+	if change.ClaudeMCPServers != nil {
+		settings.ClaudeMCPServers = &newClaudeServers
+	}
+	if change.ClaudeTools != nil {
+		settings.ClaudeTools = &newClaudeTools
+	}
 	var persistErr error
-	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil || settings.ProviderKeys != nil {
+	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil || settings.ProviderKeys != nil || settings.ClaudeMCPServers != nil || settings.ClaudeTools != nil {
 		if c.settingsWriter != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), settingsPersistTimeout)
 			persistErr = c.settingsWriter.SetChildSettings(ctx, childID, settings)
@@ -311,6 +366,14 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.ProviderKeys != nil {
 		cp := copyProviderKeysMap(newProviderKeys)
 		result.ProviderKeys = &cp
+	}
+	if change.ClaudeMCPServers != nil {
+		cp := copyClaudeListValue(newClaudeServers)
+		result.ClaudeMCPServers = &cp
+	}
+	if change.ClaudeTools != nil {
+		cp := copyClaudeListValue(newClaudeTools)
+		result.ClaudeTools = &cp
 	}
 	return result, nil
 }

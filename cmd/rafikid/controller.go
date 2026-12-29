@@ -319,11 +319,19 @@ type Controller struct {
 	// listed over its executor's AdminService and a local one by running
 	// Claude Code in the daemon.
 	claudeToolListingFetch func(ctx context.Context, target claudeListingTarget) (*claudetools.Inventory, error)
-	// claudeLaunchMu guards launchedClaudeTools, the resolved selection each
-	// live claude child's current launch used, so an abort restart carries the
-	// selection the process actually ran with without listing again.
-	claudeLaunchMu      sync.Mutex
-	launchedClaudeTools map[string]*protocol.ClaudeLaunchTools
+	// claudeLaunchMu guards launchedClaudeTools and launchedClaudeSelections:
+	// the resolved selection each live claude child's current launch used (so an
+	// abort restart carries the flags the process actually ran with without
+	// listing again), and the two tri-state lists that launch was resolved from
+	// (so a stored edit is compared with what really runs, and the overhead
+	// signature follows the running process). Both move together and are
+	// dropped with the launch.
+	claudeLaunchMu           sync.Mutex
+	launchedClaudeTools      map[string]*protocol.ClaudeLaunchTools
+	launchedClaudeSelections map[string]claudeLaunchSelection
+	// claudeRelaunch runs at most one tool-selection check per child on its own
+	// goroutine; a zero value is ready to use. See claude_relaunch.go.
+	claudeRelaunch claudeRelaunchState
 
 	// catalog answers ChildSummary's ContextWindow/
 	// MaxCompletionTokens fields). Set once at startup via SetCatalog, from
@@ -1359,6 +1367,7 @@ func (c *Controller) publishEventWithSource(childID string, ev *rafikiv1.Event, 
 		// never holds a child's publication stream.
 		if ev.GetTurnEnd() != nil {
 			c.overhead.observe(childID)
+			c.checkClaudeRelaunch(childID)
 		}
 	}()
 	if ev.GetCompactionBoundary() != nil {
@@ -3217,9 +3226,10 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	spawning = ch
 	if localClaude {
 		// The launch succeeded: remember the selection it actually ran with,
-		// so an abort restart never lists again to rebuild it. The routed path
-		// records the same thing inside claudeRunnerWithContext.
-		c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
+		// so an abort restart never lists again to rebuild it and a stored
+		// edit is compared with what really runs. The routed path records the
+		// same thing inside claudeRunnerWithContext.
+		c.noteClaudeLaunch(childID, &req)
 	}
 	if localPinGeneration != "" {
 		c.confirmPinLaunch(childID, localPinGeneration, false)
@@ -3805,10 +3815,18 @@ func (c *Controller) activateLiveChild(
 	// Carry the current loss marker across replacement, serializing with
 	// trackLease so a successful acquisition clears it on either session.
 	c.heldLeasesMu.Lock()
-	current, _ := c.st.Get(childID)
+	current, hasCurrent := c.st.Get(childID)
 	leaseLost := current.LastRetryError == leaseLostReason
 	if leaseLost {
 		sess.LastRetryError = leaseLostReason
+	}
+	// A settings edit that landed while the resume ran has already updated the
+	// row this replacement replaces. Keep its stored claude tool selection
+	// rather than reverting it to the snapshot the resume started from, so the
+	// relaunch check sees the edit and applies it next.
+	if hasCurrent {
+		sess.ClaudeMCPServers = copyClaudeListValue(current.ClaudeMCPServers)
+		sess.ClaudeTools = copyClaudeListValue(current.ClaudeTools)
 	}
 	c.st.Delete(childID)
 	c.st.Insert(sess)
@@ -4228,10 +4246,15 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	if err := ctx.Err(); err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
-	modelOverride, modelSwitch := ctx.Value(claudeModelOverrideKey{}).(claudeModelOverride)
+	override, relaunching := ctx.Value(claudeRelaunchOverrideKey{}).(claudeRelaunchOverride)
+	if relaunching {
+		// The session the live process is on; "" launches without --resume. A
+		// relaunch that names no model keeps the stored one.
+		snap.SessionID = override.session
+	}
+	modelSwitch := relaunching && override.model != ""
 	if modelSwitch {
-		snap.SessionID = modelOverride.session
-		snap.Provider, snap.Model = splitModel(modelOverride.model)
+		snap.Provider, snap.Model = splitModel(override.model)
 	}
 	// A relaunch starts the child's MCP view fresh: the first non-empty tool
 	// list and its upstream clients belong to the previous launch.
@@ -4440,7 +4463,7 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 		}
 	}
 	if kind == protocol.KindClaude && !c.claudeExecutorRouted() {
-		c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
+		c.noteClaudeLaunch(childID, &req)
 	}
 	if autoResume && kind == protocol.KindFundi {
 		// The runner builds asynchronously. Don't register/persist an exit of
@@ -4713,7 +4736,7 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 		}
 	}
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
-		c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
+		c.noteClaudeLaunch(childID, &req)
 	}
 	if daraja != nil {
 		daraja.bindWrapped()

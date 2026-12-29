@@ -658,14 +658,16 @@ func (c *Controller) launchedClaudeToolSelection(childID string) *protocol.Claud
 	return copyClaudeLaunchTools(c.launchedClaudeTools[childID])
 }
 
-// forgetLaunchedClaudeTools drops childID's launch record when the child
-// exits, so the map stays bounded by the live fleet.
+// forgetLaunchedClaudeTools drops childID's launch records when the child
+// exits, so the maps stay bounded by the live fleet. The selection record goes
+// with the resolved flags: a later launch records both afresh.
 func (c *Controller) forgetLaunchedClaudeTools(childID string) {
 	if c == nil {
 		return
 	}
 	c.claudeLaunchMu.Lock()
 	delete(c.launchedClaudeTools, childID)
+	delete(c.launchedClaudeSelections, childID)
 	c.claudeLaunchMu.Unlock()
 }
 

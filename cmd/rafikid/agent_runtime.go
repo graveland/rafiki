@@ -415,8 +415,9 @@ func (c *Controller) claudeRunnerWithContext(ctx context.Context, req protocol.S
 	}
 	// The launch succeeded: remember the selection it actually ran with. An
 	// abort restart rebuilds argv from a fresh ChildSpec and must carry the
-	// same flags without running another listing.
-	c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
+	// same flags without running another listing, and a stored edit is compared
+	// with what really runs.
+	c.noteClaudeLaunch(childID, &req)
 	if pinGeneration != "" {
 		// Launch succeeds only after the matching authenticated digest connects;
 		// cmdDaraja calls Host.Start with that spec before opening its relay.

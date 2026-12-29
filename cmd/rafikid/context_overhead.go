@@ -404,14 +404,23 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 	if !known {
 		window = 0
 	}
+	// The signature covers the selection the running claude process was
+	// LAUNCHED with, not the stored one: between an operator's edit and its
+	// relaunch the requests still carry the old tools.
+	signature := overheadSignature(snap, c.launchedClaudeSelection(childID))
 	var own []ctxoverheaddb.Row
 	if !report.Loading {
-		own, err = store.InConversation(ctx, convID)
+		rows, err := store.InConversation(ctx, convID)
 		if err != nil {
 			return overheadStage("own rows", err)
 		}
+		// Only measurements of the SAME launch settings may be grown from: an
+		// edited selection starts a new signature, so the first measurement
+		// under it has no earlier row to grow from and later growth is still
+		// reported. A fundi child's signature is empty in every row, so its
+		// comparison is unchanged.
+		own = overheadRowsWithSignature(rows, signature)
 	}
-	signature := overheadSignature(snap)
 	var prev []ctxoverheaddb.Row
 	if signature != "" {
 		prev, err = store.PreviousLaunch(ctx, signature, convID)
@@ -448,10 +457,13 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 }
 
 // overheadSignature identifies the tool and machine settings a claude launch
-// was started with, so a later launch can be compared with it. A fundi child's
-// tools come from its preset, which the row does not store, so its signature
-// is empty.
-func overheadSignature(snap childstore.Snapshot) string {
+// was started with, so a later launch can be compared with it. The claude
+// selection is the one the running process was LAUNCHED with (both lists, nil
+// absent distinct from empty none), never the stored one: between an edit and
+// its relaunch the requests still carry the old tools. A fundi child's tools
+// come from its preset, which the row does not store, so its signature is
+// empty.
+func overheadSignature(snap childstore.Snapshot, launched claudeLaunchSelection) string {
 	if snap.Kind != protocol.KindClaude {
 		return ""
 	}
@@ -465,12 +477,37 @@ func overheadSignature(snap childstore.Snapshot) string {
 		snap.WorkspaceTools,
 		!parented,
 		servers,
+		overheadSelectionList(launched.servers),
+		overheadSelectionList(launched.tools),
 	})
 	if err != nil {
 		return ""
 	}
 	sum := sha256.Sum256(payload)
 	return hex.EncodeToString(sum[:])
+}
+
+// overheadSelectionList keeps absent and empty distinct in the signature
+// payload: a nil list marshals as null and an empty one as [].
+func overheadSelectionList(xs []string) []string {
+	if xs == nil {
+		return nil
+	}
+	out := make([]string, len(xs))
+	copy(out, xs)
+	return out
+}
+
+// overheadRowsWithSignature keeps the rows recorded under signature. An empty
+// signature (a fundi child) matches the rows it always did.
+func overheadRowsWithSignature(rows []ctxoverheaddb.Row, signature string) []ctxoverheaddb.Row {
+	kept := make([]ctxoverheaddb.Row, 0, len(rows))
+	for _, row := range rows {
+		if row.Signature == signature {
+			kept = append(kept, row)
+		}
+	}
+	return kept
 }
 
 // baselineGroup is one baseline's view of a group: its largest recorded size

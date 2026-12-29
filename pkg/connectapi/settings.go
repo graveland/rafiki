@@ -65,7 +65,7 @@ func (s *Server) SetSettings(
 		change.ContextWarning == nil && change.ProviderKeys == nil &&
 		change.ClaudeMCPServers == nil && change.ClaudeTools == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("set at least one of executors, secrets, notify, context_warning, provider_keys"))
+			errors.New("set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools"))
 	}
 	// ownerGuard: a non-admin user credential acts only on children it owns;
 	// foreign, unknown and unowned ids refuse identically, before any side

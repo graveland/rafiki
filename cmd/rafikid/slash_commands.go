@@ -96,22 +96,6 @@ func (c *Controller) switchClaudeModel(ctx context.Context, snap childstore.Snap
 			Message: fmt.Sprintf("/model: %q is not an Anthropic model id a running claude child can restart onto%s", arg, fork)}
 	}
 	childID := snap.ChildID
-	if !c.spawnClaims.tryClaim(childID) {
-		return closeLifecycleBusy(childID)
-	}
-	defer func() {
-		c.spawnClaims.release(childID)
-		c.endVaultAsync(childID)
-	}()
-	if err := c.checkCompactionOpen(ctx, childID, false); err != nil {
-		return err
-	}
-	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
-		return err
-	}
-	if _, blocked := c.budgetHalted(childID); blocked {
-		return &connectapi.ControllerError{Code: protocol.ErrBudgetExhausted, Message: "child budget exhausted"}
-	}
 	snap, ok = c.st.Get(childID)
 	if !ok || snap.Kind != protocol.KindClaude || snap.Native || !c.ownsChildRow(snap) {
 		return &connectapi.ControllerError{Code: protocol.ErrNotResumable, Message: "/model requires a current owned Claude child"}
@@ -134,26 +118,13 @@ func (c *Controller) switchClaudeModel(ctx context.Context, snap childstore.Snap
 	if !remote && c.claudeExecutorRouted() {
 		return fmt.Errorf("/model: original local Claude execution mode is no longer available")
 	}
-	stopErr := c.stopClaudeExactClaimed(ctx, snap, ch)
-	if errors.Is(stopErr, errClaudeStopNotAttempted) {
-		return stopErr
-	}
-	if err := c.finishClaimedKill(ctx, childID, ch, protocol.KillResponseData{}, stopErr); err != nil {
+	err := c.relaunchClaude(ctx, childID, claudeRelaunchOverride{model: target, session: sessionID})
+	if err != nil {
+		var resumeErr *claudeRelaunchResumeError
+		if errors.As(err, &resumeErr) {
+			return fmt.Errorf("/model: resume after confirmed stop: %w", resumeErr.err)
+		}
 		return err
 	}
-	if _, blocked := c.budgetHalted(childID); blocked {
-		return &connectapi.ControllerError{Code: protocol.ErrBudgetExhausted, Message: "child budget exhausted"}
-	}
-	if remote {
-		if !c.claudeExecutorRouted() {
-			return exactStopUnknown(childID, b, fmt.Errorf("executor routing is unavailable"))
-		}
-		ctx = context.WithValue(ctx, exactClaudePredecessorKey{}, b)
-	}
-	ctx = context.WithValue(ctx, claudeModelOverrideKey{}, claudeModelOverride{target, sessionID})
-	if _, err := c.resumeClaimed(ctx, childID, "", false); err != nil {
-		return fmt.Errorf("/model: resume after confirmed stop: %w", err)
-	}
-	c.registerSchedules(ctx, childID, false)
 	return nil
 }

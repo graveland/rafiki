@@ -244,35 +244,71 @@ func TestContextOverheadSignatureClaudeOnly(t *testing.T) {
 		MCPServers:     []string{"zeta", "alpha"},
 		Labels:         map[string]string{"rafiki/executor": "machine-a"},
 	}
-	sig := overheadSignature(base)
+	noSelection := claudeLaunchSelection{}
+	sig := overheadSignature(base, noSelection)
 	ck.Len(sig, 64, "a claude signature must be a sha256 hex digest")
 
 	reordered := base
 	reordered.MCPServers = []string{"alpha", "zeta"}
-	ck.Eq(sig, overheadSignature(reordered), "MCP server order must not change the signature")
+	ck.Eq(sig, overheadSignature(reordered, noSelection), "MCP server order must not change the signature")
 
 	other := base
 	other.OwnerUserID = "u2"
-	ck.NotEq(sig, overheadSignature(other), "owner must be part of the signature")
+	ck.NotEq(sig, overheadSignature(other, noSelection), "owner must be part of the signature")
 
 	otherExec := base
 	otherExec.Labels = map[string]string{"rafiki/executor": "machine-b"}
-	ck.NotEq(sig, overheadSignature(otherExec), "executor must be part of the signature")
+	ck.NotEq(sig, overheadSignature(otherExec, noSelection), "executor must be part of the signature")
 
 	parented := base
 	parented.Labels = map[string]string{
 		"rafiki/executor":      "machine-a",
 		childstore.LabelParent: "c_parent",
 	}
-	ck.NotEq(sig, overheadSignature(parented), "top-level status must be part of the signature")
+	ck.NotEq(sig, overheadSignature(parented, noSelection), "top-level status must be part of the signature")
 
 	tools := base
 	tools.WorkspaceTools = protocol.WorkspaceToolsNative
-	ck.NotEq(sig, overheadSignature(tools), "workspace tools must be part of the signature")
+	ck.NotEq(sig, overheadSignature(tools, noSelection), "workspace tools must be part of the signature")
+
+	// The claude selection is the one the running process was LAUNCHED with,
+	// not the stored one: between an edit and its relaunch the requests still
+	// carry the old tools.
+	stored := base
+	stored.ClaudeMCPServers = []string{"linear"}
+	ck.Eq(sig, overheadSignature(stored, noSelection), "the stored selection must not be in the signature")
+
+	selected := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}}
+	sigSelected := overheadSignature(base, selected)
+	ck.NotEq(sig, sigSelected, "the launched selection must be part of the signature")
+	emptyServers := claudeLaunchSelection{servers: []string{}, tools: []string{"Skill"}}
+	ck.NotEq(sigSelected, overheadSignature(base, emptyServers), "absent and empty selections must differ")
+	sameSelection := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}}
+	ck.Eq(sigSelected, overheadSignature(base, sameSelection), "the same launched selection is the same signature")
+	absentTools := claudeLaunchSelection{servers: []string{"linear"}}
+	ck.NotEq(sigSelected, overheadSignature(base, absentTools), "an absent tool list must differ from a set one")
 
 	fundi := base
 	fundi.Kind = protocol.KindFundi
-	ck.Eq("", overheadSignature(fundi), "a fundi child has no signature")
+	ck.Eq("", overheadSignature(fundi, selected), "a fundi child has no signature")
+}
+
+// overheadRowsWithSignature keeps only the conversation rows recorded under the
+// current signature, so the first measurement after an operator's edit has no
+// earlier row to grow from.
+func TestContextOverheadRowsWithSignature(t *testing.T) {
+	ck := assert.NewAborting(t)
+	rows := []ctxoverheaddb.Row{
+		{MeasureKey: "old", Signature: "sig-a"},
+		{MeasureKey: "new", Signature: "sig-b"},
+		{MeasureKey: "old2", Signature: "sig-a"},
+	}
+	got := overheadRowsWithSignature(rows, "sig-b")
+	ck.Require().Len(got, 1, "rows of the current signature")
+	ck.Eq("new", got[0].MeasureKey, "kept row")
+	ck.Len(overheadRowsWithSignature(rows, "sig-c"), 0, "a first measurement under a new signature has no baseline")
+	fundi := []ctxoverheaddb.Row{{MeasureKey: "f1"}, {MeasureKey: "f2"}}
+	ck.Len(overheadRowsWithSignature(fundi, ""), 2, "a fundi child's empty signature matches every row as before")
 }
 
 func TestContextOverheadObserveCoalesces(t *testing.T) {
@@ -655,7 +691,7 @@ func TestContextOverheadMeasureUsesPreviousLaunchBaseline(t *testing.T) {
 		MCPServers:     []string{"linear"},
 		Labels:         map[string]string{"rafiki/executor": "machine-a"},
 	}
-	signature := overheadSignature(baseline)
+	signature := overheadSignature(baseline, claudeLaunchSelection{})
 	ck.Len(signature, 64, "baseline signature")
 	convOld := insertOverheadConversation(t, pool, baseline.ChildID)
 	baselineGroups, err := json.Marshal([]ctxbreakdown.Group{
@@ -676,7 +712,7 @@ func TestContextOverheadMeasureUsesPreviousLaunchBaseline(t *testing.T) {
 
 	current := baseline
 	current.ChildID = "c_overhead_prev_new"
-	ck.Eq(signature, overheadSignature(current), "the two launches share a signature")
+	ck.Eq(signature, overheadSignature(current, claudeLaunchSelection{}), "the two launches share a signature")
 	convNew := insertOverheadConversation(t, pool, current.ChildID)
 	c.st.Insert(&childstore.Session{
 		ChildID: current.ChildID, Kind: protocol.KindClaude,
@@ -705,6 +741,86 @@ func TestContextOverheadMeasureUsesPreviousLaunchBaseline(t *testing.T) {
 	_, warning, ok := c.overhead.state(current.ChildID)
 	ck.True(ok, "in-memory state")
 	ck.Eq(row.Warning, warning, "in-memory warning")
+}
+
+// An operator's edit that adds a large server raises no Grew: the request sent
+// between the edit and the relaunch is recorded under the OLD (launched)
+// signature, and the first measurement under the new one has no earlier row to
+// grow from; later growth under the same selection is still reported.
+func TestContextOverheadEditDoesNotRaiseGrew(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, pool := overheadMeasureFixture(t)
+	ctx := context.Background()
+	store := ctxoverheaddb.New(pool)
+	now := time.Now()
+
+	const childID = "c_overhead_edit"
+	conv := insertOverheadConversation(t, pool, childID)
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindClaude,
+		OwnerUserID: "u_overhead_edit", WorkspaceTools: protocol.WorkspaceToolsRafiki,
+		Labels:    map[string]string{"rafiki/executor": "machine-a"},
+		SessionID: conv, Status: protocol.StatusIdle, StartedAt: now,
+		ClaudeMCPServers: []string{"claude_docs"}, ClaudeTools: []string{"Skill"},
+	})
+	launched := claudeLaunchSelection{servers: []string{"claude_docs"}, tools: []string{"Skill"}}
+	c.noteLaunchedClaudeSelection(childID, launched)
+	oldSignature := overheadSignature(mustSnapshot(t, c, childID), launched)
+
+	appendOverheadAssistant(t, pool, conv, "a1")
+	appendOverheadAssistant(t, pool, conv, "a2")
+	smallEnvelope := overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": strings.Repeat("x", 4_000),
+	})
+	head := appendOverheadAssistant(t, pool, conv, "a3")
+	insertOverheadTurn(t, pool, conv, head, "p1", smallEnvelope, 40_000, now)
+	ck.NoError(c.measureOverhead(ctx, childID), "baseline measurement")
+
+	// The operator adds a large server; the running process still carries the
+	// old tools until its relaunch.
+	ck.Require().NoError(c.st.Update(childID, func(s *childstore.Session) {
+		s.ClaudeMCPServers = []string{"claude_docs", "linear"}
+	}), "store the edit")
+	head = appendOverheadAssistant(t, pool, conv, "a4")
+	insertOverheadTurn(t, pool, conv, head, "p2", smallEnvelope, 40_000, now.Add(time.Minute))
+	ck.NoError(c.measureOverhead(ctx, childID), "measurement between the edit and the relaunch")
+
+	rows, err := store.InConversation(ctx, conv)
+	ck.Require().NoError(err, "rows")
+	ck.Require().Len(rows, 2, "two measurements so far")
+	ck.Eq(oldSignature, rows[0].Signature, "baseline signature")
+	ck.Eq(oldSignature, rows[1].Signature, "a request between the edit and the relaunch is recorded under the old signature")
+	ck.NotStrContains(rows[1].Warning, "grew", "the pre-relaunch request carries the old tools and does not grow")
+
+	// The relaunch starts the process on the edited selection with a large
+	// server: the new signature has no earlier row to grow from.
+	relaunched := claudeLaunchSelection{servers: []string{"claude_docs", "linear"}, tools: []string{"Skill"}}
+	c.noteLaunchedClaudeSelection(childID, relaunched)
+	newSignature := overheadSignature(mustSnapshot(t, c, childID), relaunched)
+	ck.NotEq(oldSignature, newSignature, "the edited selection has its own signature")
+	largeEnvelope := overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": strings.Repeat("y", 600_000),
+	})
+	head = appendOverheadAssistant(t, pool, conv, "a5")
+	insertOverheadTurn(t, pool, conv, head, "p3", largeEnvelope, 60_000, now.Add(2*time.Minute))
+	ck.NoError(c.measureOverhead(ctx, childID), "first measurement after the relaunch")
+	rows, err = store.InConversation(ctx, conv)
+	ck.Require().NoError(err, "rows after the relaunch")
+	ck.Require().Len(rows, 3, "first measurement under the new signature")
+	ck.Eq(newSignature, rows[2].Signature, "the post-relaunch request is recorded under the new signature")
+	ck.NotStrContains(rows[2].Warning, "grew", "adding a large server by an edit must not raise Grew")
+
+	// Later growth under the same selection is still reported.
+	head = appendOverheadAssistant(t, pool, conv, "a6")
+	insertOverheadTurn(t, pool, conv, head, "p4", overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": strings.Repeat("y", 1_200_000),
+	}), 120_000, now.Add(3*time.Minute))
+	ck.NoError(c.measureOverhead(ctx, childID), "growth under the same selection")
+	rows, err = store.InConversation(ctx, conv)
+	ck.Require().NoError(err, "rows after growth")
+	ck.Require().Len(rows, 4, "growth measurement")
+	ck.Eq(newSignature, rows[3].Signature, "the growth row keeps the new signature")
+	ck.StrContains(rows[3].Warning, "grew from", "growth after the relaunch with the same selection is still reported")
 }
 
 func TestContextOverheadResolveWarningTable(t *testing.T) {
