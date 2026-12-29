@@ -165,9 +165,13 @@ func (o *overheadObserver) measureSafely(childID string) {
 		fn = o.c.measureOverhead
 	}
 	if err := fn(ctx, childID); err != nil {
-		attrs := []any{"childId", childID, "errorType", fmt.Sprintf("%T", err)}
+		errType := fmt.Sprintf("%T", err)
 		var staged *overheadStageError
 		if errors.As(err, &staged) {
+			errType = fmt.Sprintf("%T", staged.err)
+		}
+		attrs := []any{"childId", childID, "errorType", errType}
+		if staged != nil {
 			attrs = append(attrs, "stage", staged.stage)
 		}
 		warnDBFailure("context overhead observation", err, attrs...)
