@@ -74,20 +74,35 @@ func TestPushReachesThePhoneOfTheUser(t *testing.T) {
 		Title: "Merge?", Body: "It is ready.",
 	}), agent))
 	c.NoError(err)
-	var got request
-	select {
-	case got = <-requests:
-	case <-ctx.Done():
-		t.Fatalf("the relay got nothing; stderr: %s", d.stderr.String())
-	}
 	server := ed25519.PublicKey(setup.Msg.GetServerKey())
-	c.True(ed25519.Verify(server, append([]byte("rafiki-relay push v1\n"), got.body...), got.signature), "signed by the server")
 	var sent struct {
+		Kind   string `json:"kind"`
 		Permit string `json:"permit"`
 		Sealed []byte `json:"sealed"`
 		Count  int    `json:"count"`
 	}
-	c.NoError(json.Unmarshal(got.body, &sent))
+	var got request
+	// Adding the phone queues a push for the number on the icon. The daemon
+	// composes that push after the question exists when the count it reads
+	// already includes the question, so it arrives first, says how many wait,
+	// and carries no sealed message.
+	for {
+		select {
+		case got = <-requests:
+		case <-ctx.Done():
+			t.Fatalf("the relay got nothing; stderr: %s", d.stderr.String())
+		}
+		sent.Kind, sent.Permit, sent.Sealed, sent.Count = "", "", nil, 0
+		c.NoError(json.Unmarshal(got.body, &sent))
+		c.True(ed25519.Verify(server, append([]byte("rafiki-relay push v1\n"), got.body...), got.signature), "signed by the server")
+		if sent.Kind == "count" {
+			c.Eq(1, sent.Count)
+			c.Len(sent.Sealed, 0)
+			continue
+		}
+		break
+	}
+	c.Eq("alert", sent.Kind)
 	c.Eq(1, sent.Count)
 	m, err := push.Open(server, key, sent.Permit, sent.Sealed)
 	c.NoError(err)
@@ -102,11 +117,13 @@ func TestPushReachesThePhoneOfTheUser(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("the relay got no proposal; stderr: %s", d.stderr.String())
 		}
-		sent.Sealed = nil
+		sent.Kind, sent.Permit, sent.Sealed, sent.Count = "", "", nil, 0
 		c.NoError(json.Unmarshal(got.body, &sent))
-		if len(sent.Sealed) == 0 {
+		if sent.Kind == "count" {
+			c.Len(sent.Sealed, 0)
 			continue // a number
 		}
+		c.Eq("alert", sent.Kind)
 		m, err = push.Open(server, key, sent.Permit, sent.Sealed)
 		c.NoError(err)
 	}
