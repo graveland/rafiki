@@ -77,9 +77,10 @@ func contextCockpit(t *testing.T, f *fakeContext) *Cockpit {
 
 func sampleContextBreakdown() *rafikiv1.GetContextBreakdownResponse {
 	return &rafikiv1.GetContextBreakdownResponse{
-		PromptTokens:   310_000,
-		OverheadTokens: 270_000,
-		ContextWindow:  1_000_000,
+		PromptTokens:         310_000,
+		OverheadTokens:       270_000,
+		ContextWindow:        1_000_000,
+		ContextWarningTokens: 500_000,
 		Groups: []*rafikiv1.ContextGroup{
 			{
 				Section: "overhead", Kind: "tools", Name: "built-in",
@@ -140,6 +141,8 @@ func TestContextPaneRendersBreakdown(t *testing.T) {
 	out := paneScreen(c)
 	for _, want := range []string{
 		"Context  310k / 1000k",
+		"Free  ~690k",
+		"Warning at 500k (50%)",
 		"overhead is 60% of the window",
 		"Overhead", "Conversation", "Largest items",
 		"built-in", "System prompt", "Your messages",
@@ -152,6 +155,70 @@ func TestContextPaneRendersBreakdown(t *testing.T) {
 	}
 }
 
+// The summary lines: free space is computed in the client and clamped at 0,
+// and the warning threshold names the token count and whole-number percent.
+// Each line is omitted when its own inputs are missing.
+func TestContextPaneFreeSpaceAndWarningThreshold(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		prompt   int64
+		window   int32
+		warnTok  int64
+		want     []string
+		dontWant []string
+	}{
+		{
+			name: "both lines", prompt: 310_000, window: 1_000_000, warnTok: 500_000,
+			want: []string{"Free  ~690k", "Warning at 500k (50%)"},
+		},
+		{
+			name:   "prompt exceeds the window clamps free space to zero",
+			prompt: 1_200_000, window: 1_000_000, warnTok: 500_000,
+			want: []string{"Free  ~0", "Warning at 500k (50%)"},
+		},
+		{
+			name:   "threshold percent rounds",
+			prompt: 310_000, window: 1_000_000, warnTok: 666_000,
+			want: []string{"Warning at 666k (67%)"},
+		},
+		{
+			name:   "warning threshold zero omits the warning line",
+			prompt: 310_000, window: 1_000_000, warnTok: 0,
+			want:     []string{"Free  ~690k"},
+			dontWant: []string{"Warning at"},
+		},
+		{
+			name:   "unknown window omits both lines",
+			prompt: 310_000, window: 0, warnTok: 500_000,
+			dontWant: []string{"Free", "Warning at"},
+		},
+		{
+			name:   "zero prompt omits the free line only",
+			prompt: 0, window: 1_000_000, warnTok: 500_000,
+			want:     []string{"Warning at 500k (50%)"},
+			dontWant: []string{"Free"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			resp := &rafikiv1.GetContextBreakdownResponse{
+				PromptTokens:         tc.prompt,
+				ContextWindow:        tc.window,
+				ContextWarningTokens: tc.warnTok,
+			}
+			c := contextCockpit(t, &fakeContext{resp: resp})
+			delivered(t, c, openTheContextPane(t, c))
+			out := paneScreen(c)
+			for _, want := range tc.want {
+				ck.StrContains(out, want, "the summary line is missing")
+			}
+			for _, dontWant := range tc.dontWant {
+				ck.NotStrContains(out, dontWant, "the summary line must be omitted")
+			}
+		})
+	}
+}
+
 func TestContextPaneHeaderOmitsUnknownWindow(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	resp := &rafikiv1.GetContextBreakdownResponse{PromptTokens: 310_000}
@@ -161,6 +228,7 @@ func TestContextPaneHeaderOmitsUnknownWindow(t *testing.T) {
 	out := paneScreen(c)
 	ck.StrContains(out, "Context  310k", "a response without a window names the prompt alone")
 	ck.NotStrContains(out, " / ", "no window must not render a denominator")
+	ck.NotStrContains(out, "Free", "no window must not render free space")
 }
 
 // The pane's title map for every kind the daemon sends, and an unknown kind

@@ -245,13 +245,26 @@ func (p *contextPane) layout(width int) ([]string, []contextStop) {
 		lines = append(lines, s)
 		return len(lines) - 1
 	}
+	prompt := d.GetPromptTokens()
+	if window := int64(d.GetContextWindow()); window > 0 {
+		if prompt > 0 {
+			free := window - prompt
+			if free < 0 {
+				free = 0
+			}
+			addLine(clip(dim("Free")+"  "+"~"+fmtTok(free), width))
+		}
+		if wt := d.GetContextWarningTokens(); wt > 0 {
+			pct := int(math.Round(100 * float64(wt) / float64(window)))
+			addLine(clip(dim("Warning at")+" "+fmtTok(wt)+" ("+itoa(int64(pct))+"%)", width))
+		}
+	}
 	if w := d.GetWarning(); w != "" {
 		for _, row := range foldToWidth(sanitizeControlChars("⚠ "+w), max(1, width)) {
 			addLine(styleWarn.Render(row))
 		}
 		addLine("")
 	}
-	prompt := d.GetPromptTokens()
 	overhead, conversation := p.sectionGroups()
 	addSection := func(title string, list []*rafikiv1.ContextGroup) {
 		addLine(styleRailFocused.Render(title))

@@ -162,7 +162,7 @@ unaffected — it still stops the turn.
 | `r` | Resume an exited agent (a live one is left alone) |
 | `b` | Set the agent's cost budget and live-agent cap |
 | `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta |
-| `c` | Show what fills the agent's context: overhead and conversation groups, an expanded group's items, and the largest blocks of the last request (estimates; `r` reloads, `⏎` expands a group) |
+| `c` | Show what fills the agent's context: free space, the warning threshold, overhead and conversation groups, an expanded group's items, and the largest blocks of the last request (estimates; `r` reloads, `⏎` expands a group) |
 | `R` | Rename the agent |
 | `f` | Fork the agent into a new conversation that borrows its history |
 | `t` | Tag the agent's last completed turn, making that point forkable by name |
