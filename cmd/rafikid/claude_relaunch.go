@@ -4,14 +4,17 @@ package main
 
 // Restarting a claude child with a changed tool selection: the one relaunch
 // path `/model` and a tool-selection edit share, the record of what each
-// launch resolved from, and the idle check that starts a relaunch once the
-// child is between turns.
+// launch resolved from, the set of claude tasks still running inside the
+// process, and the idle check that starts a relaunch once the child is between
+// turns.
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,6 +34,12 @@ const (
 	// claudeRelaunchFailedCode is the Error event code a relaunch that could
 	// not restart the child publishes.
 	claudeRelaunchFailedCode = "claude_relaunch_failed"
+	// claudeTaskEndFallback is how long after its last claude task finishes a
+	// held relaunch goes ahead when no follow-up turn ends. A background task
+	// ending normally wakes the parent into a follow-up turn whose end is the
+	// trigger; a stopped task has none, and this is the backstop that keeps
+	// the edit from waiting forever.
+	claudeTaskEndFallback = 30 * time.Second
 )
 
 // claudeRelaunchOverrideKey carries the one resume a relaunch starts: the
@@ -48,7 +57,22 @@ type claudeRelaunchOverride struct {
 	// --resume, for a child that has taken no turn; a session is never
 	// invented.
 	session string
+	// prepare, when set, runs under the lifecycle claim and the inbox hold,
+	// before anything is stopped. It re-reads the conditions that made the
+	// caller ask for the relaunch and returns the session id to resume. A nil
+	// result with errClaudeRelaunchNotNeeded ends the attempt silently.
+	prepare func(snap childstore.Snapshot) (string, error)
 }
+
+// claudeRelaunchStopKey marks the stop of a relaunch on its context: the stop
+// is the first half of a restart, so it must leave the pending rate-limit
+// auto-resume alone.
+type claudeRelaunchStopKey struct{}
+
+// errClaudeRelaunchNotNeeded is prepare's answer when the reason for a
+// relaunch is gone: the edit was put back, a message or a task makes the child
+// busy, or another check already applied it.
+var errClaudeRelaunchNotNeeded = errors.New("claude relaunch not needed")
 
 // claudeLaunchSelection is the tool selection a claude launch resolved from,
 // the two lists exactly as the launch saw them. nil is absent (no choice) and
@@ -146,6 +170,35 @@ func (c *Controller) launchedClaudeSelection(childID string) claudeLaunchSelecti
 	}
 }
 
+// holdClaudeRelaunch keeps claude messages for childID in the durable inbox
+// while a relaunch runs: delivering one to the process about to be stopped
+// would consume its row and lose it, and the relaunch's own drain delivers it
+// once the replacement is live. The returned function releases the hold.
+func (c *Controller) holdClaudeRelaunch(childID string) func() {
+	c.claudeRelaunchHoldMu.Lock()
+	if c.claudeRelaunchHolds == nil {
+		c.claudeRelaunchHolds = make(map[string]int)
+	}
+	c.claudeRelaunchHolds[childID]++
+	c.claudeRelaunchHoldMu.Unlock()
+	return func() {
+		c.claudeRelaunchHoldMu.Lock()
+		if n := c.claudeRelaunchHolds[childID] - 1; n <= 0 {
+			delete(c.claudeRelaunchHolds, childID)
+		} else {
+			c.claudeRelaunchHolds[childID] = n
+		}
+		c.claudeRelaunchHoldMu.Unlock()
+	}
+}
+
+// claudeRelaunchHeld reports whether a relaunch holds childID's inbox.
+func (c *Controller) claudeRelaunchHeld(childID string) bool {
+	c.claudeRelaunchHoldMu.Lock()
+	defer c.claudeRelaunchHoldMu.Unlock()
+	return c.claudeRelaunchHolds[childID] > 0
+}
+
 // claudeRelaunchBusyError wraps the lifecycle-busy refusal of a relaunch. The
 // background check treats it as "another operation holds this child, try
 // again on the next check" rather than a failed relaunch.
@@ -170,59 +223,103 @@ func (e *claudeRelaunchResumeError) Unwrap() error { return e.err }
 // reports, and the replacement is never started. A failed resume returns a
 // claudeRelaunchResumeError: the child is then exited and resumable and the
 // stored row is unchanged.
-func (c *Controller) relaunchClaude(ctx context.Context, childID string, change claudeRelaunchOverride) error {
+func (c *Controller) relaunchClaude(ctx context.Context, childID string, change claudeRelaunchOverride) (bool, error) {
 	if !c.spawnClaims.tryClaim(childID) {
-		return &claudeRelaunchBusyError{err: closeLifecycleBusy(childID)}
+		return false, &claudeRelaunchBusyError{err: closeLifecycleBusy(childID)}
 	}
 	defer func() {
 		c.spawnClaims.release(childID)
 		c.endVaultAsync(childID)
 	}()
+	releaseHold := c.holdClaudeRelaunch(childID)
+	holding := true
+	defer func() {
+		if holding {
+			releaseHold()
+		}
+	}()
 	if err := c.checkCompactionOpen(ctx, childID, false); err != nil {
-		return err
+		return false, err
 	}
 	if err := c.checkRelaunchOpen(ctx, childID); err != nil {
-		return err
+		return false, err
 	}
 	if _, blocked := c.budgetHalted(childID); blocked {
-		return &connectapi.ControllerError{Code: protocol.ErrBudgetExhausted, Message: "child budget exhausted"}
+		return false, &connectapi.ControllerError{Code: protocol.ErrBudgetExhausted, Message: "child budget exhausted"}
 	}
 	snap, ok := c.st.Get(childID)
 	if !ok || snap.Kind != protocol.KindClaude || snap.Native || !c.ownsChildRow(snap) {
-		return &connectapi.ControllerError{Code: protocol.ErrNotResumable, Message: "a relaunch needs a current owned Claude child"}
+		return false, &connectapi.ControllerError{Code: protocol.ErrNotResumable, Message: "a relaunch needs a current owned Claude child"}
+	}
+	if change.prepare != nil {
+		// The conditions that made the caller ask are re-read HERE, under the
+		// claim and the inbox hold: a message delivered or a turn started
+		// since the caller's check would otherwise be lost to the stop.
+		session, err := change.prepare(snap)
+		if err != nil {
+			if errors.Is(err, errClaudeRelaunchNotNeeded) {
+				return false, nil
+			}
+			return false, err
+		}
+		change.session = session
 	}
 	ch, _ := c.cm.Get(childID)
 	b := bindingOf(snap)
 	remote := childstore.IsDaraja(snap.Labels) || b.executor != ""
 	if !remote && c.claudeExecutorRouted() {
-		return errors.New("original local Claude execution mode is no longer available")
+		return false, errors.New("original local Claude execution mode is no longer available")
 	}
+	// The stop is the first half of a restart: a pending rate-limit
+	// auto-resume must survive it and fire against the resumed child.
+	ctx = context.WithValue(ctx, claudeRelaunchStopKey{}, true)
+	// A successful relaunch sends its parent no "exited" settle (the brief:
+	// a successful relaunch publishes nothing new). The exit handler consumes
+	// this mark; the branches below send the settle themselves when the child
+	// really does stay exited.
+	c.selfKilled.set(childID, killMark{parent: true, relaunch: true})
 	stopErr := c.stopClaudeExactClaimed(ctx, snap, ch)
 	if errors.Is(stopErr, errClaudeStopNotAttempted) {
-		return stopErr
+		c.selfKilled.take(childID)
+		return false, stopErr
 	}
 	if err := c.finishClaimedKill(ctx, childID, ch, protocol.KillResponseData{}, stopErr); err != nil {
-		return err
+		if cur, ok := c.st.Get(childID); ok && cur.Status == protocol.StatusExited {
+			c.notifySubagentSettled(childID, "exited", "", "")
+		} else {
+			c.selfKilled.take(childID)
+		}
+		return false, err
 	}
 	if _, blocked := c.budgetHalted(childID); blocked {
-		return &connectapi.ControllerError{Code: protocol.ErrBudgetExhausted, Message: "child budget exhausted"}
+		c.notifySubagentSettled(childID, "exited", "", "")
+		return false, &connectapi.ControllerError{Code: protocol.ErrBudgetExhausted, Message: "child budget exhausted"}
 	}
 	if remote {
 		if !c.claudeExecutorRouted() {
-			return exactStopUnknown(childID, b, errors.New("executor routing is unavailable"))
+			c.notifySubagentSettled(childID, "exited", "", "")
+			return false, exactStopUnknown(childID, b, errors.New("executor routing is unavailable"))
 		}
 		ctx = context.WithValue(ctx, exactClaudePredecessorKey{}, b)
 	}
 	ctx = context.WithValue(ctx, claudeRelaunchOverrideKey{}, change)
 	if _, err := c.resumeClaimed(ctx, childID, "", false); err != nil {
-		return &claudeRelaunchResumeError{err: err}
+		// The child really is exited and resumable now; tell the parent the
+		// exit the successful path suppressed.
+		c.notifySubagentSettled(childID, "exited", "", "")
+		return false, &claudeRelaunchResumeError{err: err}
 	}
+	// Anything the stop left armed for the old process is re-armed against the
+	// resumed child (a no-op when a timer is still pending).
+	c.maybeRateLimitResume(childID)
 	// A message accepted while the child was stopping stayed in the durable
-	// inbox, because no live process could take it. Deliver it from that same
-	// queue now the replacement runs, so it goes out once.
+	// inbox, because no live process could take it. Release the hold first, then
+	// deliver from that same queue now the replacement runs, so it goes out once.
+	releaseHold()
+	holding = false
 	c.drainInbox(c.inbox, childID)
 	c.registerSchedules(ctx, childID, false)
-	return nil
+	return true, nil
 }
 
 // claudeRelaunchState holds the one check goroutine per child that starts a
@@ -238,17 +335,17 @@ type claudeRelaunchState struct {
 type claudeRelaunchChild struct {
 	running bool
 	again   bool
-	// turnEnded records that a TurnEnd check arrived while the goroutine was
-	// running, so the next pass may treat an unknown (reattached) launch as
-	// observed.
-	turnEnded bool
+	// heldLogged records that this pending edit's wait on open claude tasks
+	// has been logged, so a TurnEnd-per-turn check logs it once. Cleared when
+	// the stored selection changes or the relaunch applies.
+	heldLogged bool
 }
 
 // checkClaudeRelaunch hands one child's stored-selection comparison to its
 // goroutine and returns at once. Its caller must hold no publishLocks,
 // settingsMu or lifecycle claim: the goroutine takes the claim and publishes
 // while it works.
-func (c *Controller) checkClaudeRelaunch(childID string, turnEnded bool) {
+func (c *Controller) checkClaudeRelaunch(childID string) {
 	if c == nil || c.st == nil || childID == "" {
 		return
 	}
@@ -266,7 +363,6 @@ func (c *Controller) checkClaudeRelaunch(childID string, turnEnded bool) {
 		ch = &claudeRelaunchChild{}
 		s.children[childID] = ch
 	}
-	ch.turnEnded = ch.turnEnded || turnEnded
 	if ch.running {
 		ch.again = true
 		s.mu.Unlock()
@@ -278,24 +374,47 @@ func (c *Controller) checkClaudeRelaunch(childID string, turnEnded bool) {
 	go c.runClaudeRelaunch(childID)
 }
 
+// clearClaudeRelaunchHeldLog resets the once-per-pending-edit held log, when
+// the stored selection changed or the relaunch applied.
+func (c *Controller) clearClaudeRelaunchHeldLog(childID string) {
+	s := &c.claudeRelaunch
+	s.mu.Lock()
+	if ch := s.children[childID]; ch != nil {
+		ch.heldLogged = false
+	}
+	s.mu.Unlock()
+}
+
+// logClaudeRelaunchHeldOnce records, once per pending edit, that a relaunch is
+// waiting on claude tasks still running inside the process.
+func (c *Controller) logClaudeRelaunchHeldOnce(childID string) {
+	s := &c.claudeRelaunch
+	s.mu.Lock()
+	ch := s.children[childID]
+	if ch == nil {
+		ch = &claudeRelaunchChild{}
+		s.children[childID] = ch
+	}
+	if ch.heldLogged {
+		s.mu.Unlock()
+		return
+	}
+	ch.heldLogged = true
+	s.mu.Unlock()
+	commands, subagents := c.claudeTasks.openCounts(childID)
+	slog.Info("claude tool edit pending; waiting for claude's running tasks to end",
+		"childId", childID, "commands", commands, "subagents", subagents)
+}
+
 // runClaudeRelaunch runs the comparisons for one child until neither this
 // pass nor a check that arrived during it leaves work.
 func (c *Controller) runClaudeRelaunch(childID string) {
 	defer c.claudeRelaunch.wg.Done()
 	for {
+		more := c.relaunchClaudeOnce(childID)
 		s := &c.claudeRelaunch
 		s.mu.Lock()
 		ch := s.children[childID]
-		if ch == nil {
-			s.mu.Unlock()
-			return
-		}
-		turnEnded := ch.turnEnded
-		ch.turnEnded = false
-		s.mu.Unlock()
-		more := c.relaunchClaudeOnce(childID, turnEnded)
-		s.mu.Lock()
-		ch = s.children[childID]
 		if ch == nil {
 			s.mu.Unlock()
 			return
@@ -315,39 +434,73 @@ func (c *Controller) runClaudeRelaunch(childID string) {
 // and it can be stopped without losing work. It reports whether another pass
 // is owed right away: a successful relaunch whose stored selection changed
 // again while it ran.
-func (c *Controller) relaunchClaudeOnce(childID string, turnEnded bool) bool {
+func (c *Controller) relaunchClaudeOnce(childID string) bool {
 	snap, ok := c.st.Get(childID)
 	if !ok || snap.Kind != protocol.KindClaude || snap.Native || snap.Status == protocol.StatusExited {
+		c.clearClaudeRelaunchHeldLog(childID)
 		return false
 	}
 	if claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID)) {
+		c.clearClaudeRelaunchHeldLog(childID)
 		return false
 	}
-	ch, live := c.cm.Get(childID)
-	if !live || !c.claudeIdleToRelaunch(childID, snap, turnEnded) {
+	if !c.claudeIdleToRelaunch(childID, snap) {
+		if c.claudeTasks.open(childID) {
+			c.logClaudeRelaunchHeldOnce(childID)
+		}
 		return false
 	}
-	// The session the live process is on; "" for a child that has taken no
-	// turn, which launches again without --resume.
-	sessionID := liveOrRecordedSessionID(ch, snap)
 	ctx, cancel := context.WithTimeout(c.controlContext(), claudeRelaunchTimeout)
 	defer cancel()
-	if err := c.relaunchClaude(ctx, childID, claudeRelaunchOverride{session: sessionID}); err != nil {
+	change := claudeRelaunchOverride{prepare: func(snap childstore.Snapshot) (string, error) {
+		return c.prepareClaudeToolRelaunch(childID, snap)
+	}}
+	relaunched, err := c.relaunchClaude(ctx, childID, change)
+	if err != nil {
 		c.reportClaudeRelaunchFailure(childID, err)
+		return false
+	}
+	if !relaunched {
+		// The reason was gone under the claim (an edit put back, a message
+		// delivered, a task started): nothing was stopped, and the next check
+		// picks up whatever the store says then.
 		return false
 	}
 	snap, ok = c.st.Get(childID)
 	if !ok {
 		return false
 	}
-	return !claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID))
+	if claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID)) {
+		c.clearClaudeRelaunchHeldLog(childID)
+		return false
+	}
+	return true
+}
+
+// prepareClaudeToolRelaunch re-reads, under the lifecycle claim and the inbox
+// hold, everything that made a tool relaunch due, and returns the session id
+// to resume: the live process's own id, so a first message delivered before
+// the hold can never leave the relaunch resuming nothing.
+func (c *Controller) prepareClaudeToolRelaunch(childID string, snap childstore.Snapshot) (string, error) {
+	if claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID)) {
+		return "", errClaudeRelaunchNotNeeded
+	}
+	ch, live := c.cm.Get(childID)
+	if !live {
+		return "", errClaudeRelaunchNotNeeded
+	}
+	if !c.claudeIdleToRelaunch(childID, snap) {
+		return "", errClaudeRelaunchNotNeeded
+	}
+	return liveOrRecordedSessionID(ch, snap), nil
 }
 
 // claudeIdleToRelaunch reports whether childID can be stopped now: it is idle,
-// no accepted message is waiting for an answer, no compaction runs and no
-// native Task subagent is working. Anything else ends the attempt, and the
-// next TurnEnd checks again.
-func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapshot, turnEnded bool) bool {
+// no accepted message waits for an answer, no claude task runs inside the
+// process, no rafiki background job holds a workspace the exit would release,
+// and no compaction runs. Anything else ends the attempt, and the next check
+// tries again.
+func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapshot) bool {
 	if snap.Status != protocol.StatusIdle {
 		return false
 	}
@@ -355,16 +508,13 @@ func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapsh
 		return false
 	}
 	// A Task subagent or a background Bash command runs inside the claude
-	// process and dies with it, so an open task holds the relaunch. A process
-	// this daemon reattached to has no task set (unknown): an edit does not
-	// relaunch it, and a TurnEnd marks it observed so the relaunch goes ahead
-	// there.
-	if open, known := c.claudeTasks.state(childID); !known {
-		if !turnEnded {
-			return false
-		}
-		c.claudeTasks.markObserved(childID)
-	} else if open {
+	// process and dies with it; a rafiki workspace job is killed when the exit
+	// releases its workspaces. rafiki never kills claude's running work for a
+	// settings edit, so both hold the relaunch with no time limit.
+	if c.claudeTasks.open(childID) {
+		return false
+	}
+	if c.runningJobsFor(childID) > 0 {
 		return false
 	}
 	ctx, cancel := context.WithTimeout(c.controlContext(), 5*time.Second)
@@ -379,22 +529,18 @@ func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapsh
 // process and every task lives inside it, so a non-empty set holds the
 // relaunch until the last one finishes.
 //
-// The set is in memory per launch. A process the daemon reattached to after a
-// restart never reported its tasks here, so it has NO entry and reads as
-// unknown: an edit does not relaunch it, and the next TurnEnd marks it known
-// with nothing open, since a turn boundary was observed and nothing started
-// before it can still be attributed. A process that starts a task after the
-// reattach becomes known from that frame on.
+// The set is in memory per launch. It is created empty when a launch begins
+// (and reset by a daraja abort restart, which replaces the process under the
+// same launch generation), cleared when the process exits, and is ignored
+// whenever a frame names another generation.
 type claudeTasks struct {
 	mu      sync.Mutex
 	byChild map[string]*claudeTaskSet
 }
 
 type claudeTaskSet struct {
-	// gen is the launch generation the set belongs to; 0 marks a set created
-	// by a turn boundary before any task frame named a generation.
 	gen  uint64
-	open map[string]struct{}
+	open map[string]string // task id -> task_type
 }
 
 // begin starts a fresh empty set for childID's new launch generation, so a
@@ -408,7 +554,7 @@ func (t *claudeTasks) begin(childID string, gen uint64) {
 	if t.byChild == nil {
 		t.byChild = make(map[string]*claudeTaskSet)
 	}
-	t.byChild[childID] = &claudeTaskSet{gen: gen, open: make(map[string]struct{})}
+	t.byChild[childID] = &claudeTaskSet{gen: gen, open: make(map[string]string)}
 }
 
 // end clears childID's set when the launch gen that exited owns it, so a task
@@ -431,9 +577,9 @@ func (t *claudeTasks) end(childID string, gen uint64) {
 }
 
 // note applies one task frame for childID's launch gen and reports whether the
-// LAST open task finished: that is when a held relaunch is due, because no
-// parent TurnEnd follows a background task ending. A frame from a retired
-// launch generation is ignored.
+// LAST open task finished, which is when a held relaunch is due once the
+// follow-up turn ends (or the task-end fallback passes). A frame from a
+// retired launch generation is ignored.
 func (t *claudeTasks) note(childID string, gen uint64, obs child.TaskObservation) (emptied bool) {
 	if t == nil || childID == "" || obs.TaskID == "" {
 		return false
@@ -449,53 +595,72 @@ func (t *claudeTasks) note(childID string, gen uint64, obs child.TaskObservation
 		if !obs.Started {
 			return false
 		}
-		t.byChild[childID] = &claudeTaskSet{gen: gen, open: map[string]struct{}{obs.TaskID: {}}}
-		return false
+		s = &claudeTaskSet{gen: gen, open: make(map[string]string)}
+		t.byChild[childID] = s
 	case gen != 0 && s.gen != 0 && s.gen != gen:
 		return false
-	case s.gen == 0 && gen != 0:
-		s.gen = gen
 	}
 	if obs.Started {
-		s.open[obs.TaskID] = struct{}{}
+		s.open[obs.TaskID] = obs.TaskType
 		return false
 	}
 	delete(s.open, obs.TaskID)
 	return len(s.open) == 0
 }
 
-// state reports whether childID's known launch has an open task, and whether
-// the daemon knows the launch at all. A child with no set was never seen
-// launching here (a reattached process) and is unknown.
-func (t *claudeTasks) state(childID string) (open bool, known bool) {
+// open reports whether childID's current launch has a claude task running.
+func (t *claudeTasks) open(childID string) bool {
+	commands, subagents := t.openCounts(childID)
+	return commands+subagents > 0
+}
+
+// openCounts returns childID's open background Bash commands and its open
+// subagents (a Task task), for the pending-edit notice.
+func (t *claudeTasks) openCounts(childID string) (commands, subagents int) {
 	if t == nil {
-		return false, true
+		return 0, 0
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.byChild[childID]
 	if s == nil {
-		return false, false
+		return 0, 0
 	}
-	return len(s.open) > 0, true
+	for _, taskType := range s.open {
+		if taskType == "local_bash" {
+			commands++
+		} else {
+			subagents++
+		}
+	}
+	return commands, subagents
 }
 
-// markObserved turns an unknown launch into a known one with nothing open, at
-// a turn boundary: a reattached process stops holding the relaunch after its
-// next TurnEnd.
-func (t *claudeTasks) markObserved(childID string) {
-	if t == nil || childID == "" {
-		return
+// resetClaudeTasksForRestart clears childID's open task set for a restart that
+// replaces the process in place under the same launch generation (the daraja
+// abort restart): the killed process's tasks will never report an end.
+func (c *Controller) resetClaudeTasksForRestart(childID string) {
+	c.claudeTasks.end(childID, 0)
+	c.cancelClaudeTaskEndFallback(childID)
+}
+
+// claudeTaskFallbackKey is the timer key of childID's task-end fallback.
+func claudeTaskFallbackKey(childID string) string { return "claude-task-end:" + childID }
+
+// armClaudeTaskEndFallback schedules the backstop check that runs when a
+// claude task's end wakes no follow-up turn (a stopped task). Any new turn,
+// new launch or exit cancels it first.
+func (c *Controller) armClaudeTaskEndFallback(childID string) {
+	delay := c.claudeTaskFallback
+	if delay <= 0 {
+		delay = claudeTaskEndFallback
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.byChild == nil {
-		t.byChild = make(map[string]*claudeTaskSet)
-	}
-	if t.byChild[childID] != nil {
-		return
-	}
-	t.byChild[childID] = &claudeTaskSet{open: make(map[string]struct{})}
+	c.at(claudeTaskFallbackKey(childID), c.now().Add(delay), func() { c.checkClaudeRelaunch(childID) })
+}
+
+// cancelClaudeTaskEndFallback drops childID's pending task-end fallback.
+func (c *Controller) cancelClaudeTaskEndFallback(childID string) {
+	c.cancelTimer(claudeTaskFallbackKey(childID))
 }
 
 // claudeTaskHook returns the OnTask callback for one claude launch.
@@ -504,11 +669,13 @@ func (c *Controller) claudeTaskHook(childID string, gen uint64) func(child.TaskO
 }
 
 // handleClaudeTask applies one task lifecycle frame of childID's launch gen.
-// The last open task finishing starts a relaunch check, because no parent
-// TurnEnd follows a background task ending.
+// The last task ending does not relaunch at once: the task's completion wakes
+// the parent into a follow-up turn that reports it, and stopping then would
+// kill that turn. The follow-up turn's end triggers the check; the fallback
+// covers a task that ends with no follow-up turn.
 func (c *Controller) handleClaudeTask(childID string, gen uint64, obs child.TaskObservation) {
 	if c.claudeTasks.note(childID, gen, obs) {
-		c.checkClaudeRelaunch(childID, false)
+		c.armClaudeTaskEndFallback(childID)
 	}
 }
 
@@ -543,4 +710,23 @@ func claudeRelaunchReason(err error) string {
 		return ce.Message
 	}
 	return err.Error()
+}
+
+// claudeRelaunchPendingNotice is the warning SetSettings returns when the
+// edit is stored while claude's own tasks are still running: the new tools
+// apply when they end. A kind with no running task is left out.
+func (c *Controller) claudeRelaunchPendingNotice(childID string) string {
+	commands, subagents := c.claudeTasks.openCounts(childID)
+	if commands+subagents == 0 {
+		return ""
+	}
+	var kinds []string
+	if commands > 0 {
+		kinds = append(kinds, fmt.Sprintf("%d command(s)", commands))
+	}
+	if subagents > 0 {
+		kinds = append(kinds, fmt.Sprintf("%d subagent(s)", subagents))
+	}
+	return fmt.Sprintf("the new tools apply when claude's background tasks end (%d running: %s); "+
+		"to apply them now, kill the agent and resume it", commands+subagents, strings.Join(kinds, ", "))
 }

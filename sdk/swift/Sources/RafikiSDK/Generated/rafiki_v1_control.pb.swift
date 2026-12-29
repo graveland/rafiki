@@ -2656,7 +2656,8 @@ public nonisolated struct Rafiki_V1_SetSettingsRequest: Sendable {
 /// the value now stored: executors as ids (or ["all"]), secrets as
 /// patterns, notify as "all" or "result", context_warning as "default" or
 /// the stored fraction, provider_keys as the selection after the change,
-/// claude_mcp_servers and claude_tools as the stored selection.
+/// claude_mcp_servers and claude_tools as the stored selection, and warnings
+/// as any notice about the stored change.
 public nonisolated struct Rafiki_V1_SetSettingsResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2726,6 +2727,11 @@ public nonisolated struct Rafiki_V1_SetSettingsResponse: Sendable {
   public var hasClaudeTools: Bool {self._claudeTools != nil}
   /// Clears the value of `claudeTools`. Subsequent reads from it will return its default value.
   public mutating func clearClaudeTools() {self._claudeTools = nil}
+
+  /// warnings are notices about the stored change that the client should show
+  /// the operator. Today the only one is a claude tool edit stored while
+  /// claude's own tasks are still running: the new tools apply when those end.
+  public var warnings: [String] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -14789,7 +14795,7 @@ nonisolated extension Rafiki_V1_SetSettingsRequest: SwiftProtobuf.Message, Swift
 
 nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SetSettingsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}executors\0\u{1}secrets\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}executors\0\u{1}secrets\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0\u{1}warnings\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14805,6 +14811,7 @@ nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, Swif
       case 6: try { try decoder.decodeSingularMessageField(value: &self._providerKeys) }()
       case 7: try { try decoder.decodeSingularMessageField(value: &self._claudeMcpServers) }()
       case 8: try { try decoder.decodeSingularMessageField(value: &self._claudeTools) }()
+      case 9: try { try decoder.decodeRepeatedStringField(value: &self.warnings) }()
       default: break
       }
     }
@@ -14839,6 +14846,9 @@ nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, Swif
     try { if let v = self._claudeTools {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
     } }()
+    if !self.warnings.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.warnings, fieldNumber: 9)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -14851,6 +14861,7 @@ nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, Swif
     if lhs._providerKeys != rhs._providerKeys {return false}
     if lhs._claudeMcpServers != rhs._claudeMcpServers {return false}
     if lhs._claudeTools != rhs._claudeTools {return false}
+    if lhs.warnings != rhs.warnings {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -35,6 +35,7 @@ type claudeToolsClient struct {
 	refreshFlags []bool
 	settingsReq  []*rafikiv1.SetSettingsRequest
 	settingsErr  error
+	warnings     []string
 	listCalls    []string
 }
 
@@ -65,7 +66,10 @@ func (f *claudeToolsClient) SetSettings(_ context.Context, req *connect.Request[
 	if err != nil {
 		return nil, err
 	}
-	out := &rafikiv1.SetSettingsResponse{ChildId: req.Msg.GetChildId()}
+	f.mu.Lock()
+	warnings := append([]string{}, f.warnings...)
+	f.mu.Unlock()
+	out := &rafikiv1.SetSettingsResponse{ChildId: req.Msg.GetChildId(), Warnings: warnings}
 	if req.Msg.ClaudeMcpServers != nil {
 		out.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, req.Msg.ClaudeMcpServers.GetItems()...)}
 	}
@@ -858,4 +862,25 @@ func TestClaudeToolsChecklistSaveUpdatesTheSettingsFormSummary(t *testing.T) {
 
 	ck.Require().NotNil(c.settingsForm, "the settings form stays open behind the save")
 	ck.Eq("claude_docs", c.settingsForm.claudeServersSummary(), "the form summary took the stored servers")
+}
+
+// A save the daemon held back (claude's background tasks still running) shows
+// the warning the response carries, in the checklist's notice.
+func TestClaudeToolsChecklistSaveShowsThePendingWarning(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &claudeToolsClient{listResp: claudeToolsListing(time.Now())}
+	client.warnings = []string{"the new tools apply when claude's background tasks end (1 running: 1 command); to apply them now, kill the agent and resume it"}
+	c := claudeToolsCockpit(t, client)
+	p := newClaudeToolsPane("c_1", "alpha", "greyshift", []string{"claude_docs"}, true, nil, false)
+	p.installFirstListing(client.listResp)
+	c.claudeTools = p
+
+	c.handleKey(keyMsg("down"))
+	c.handleKey(keyMsg("down"))
+	c.handleKey(keyMsg("space"))
+	c.handleKey(ctrlKey('s'))
+	_, cmd := c.handleKey(keyMsg("y"))
+	ck.Require().NotNil(cmd, "confirming returns the save command")
+	delivered(t, c, cmd)
+	ck.StrContains(c.notice, "the new tools apply when claude's background tasks end", "the notice carries the daemon's warning")
 }

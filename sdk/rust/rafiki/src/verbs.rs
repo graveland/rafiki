@@ -408,7 +408,9 @@ impl Client {
     /// fraction of the model window from 0.3 to 0.9, where the daemon warns
     /// the child to compact; an empty or zero value is refused. The request
     /// is forwarded as given, so the daemon validates the value and answers
-    /// `invalid_argument` for a bad one.
+    /// `invalid_argument` for a bad one. The response's `warnings` carry any
+    /// notice about the stored change (an edit stored while claude's own tasks
+    /// run applies when they end).
     pub async fn set_settings(
         &self,
         req: &pb::SetSettingsRequest,

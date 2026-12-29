@@ -53,6 +53,7 @@ async fn set_settings_sends_present_fields_only() {
             context_warning: None,
             claude_mcp_servers: None,
             claude_tools: None,
+            warnings: vec![],
         }
         .encode_to_vec()
     });
@@ -105,6 +106,7 @@ async fn set_settings_present_empty_secrets_is_present() {
             context_warning: None,
             claude_mcp_servers: None,
             claude_tools: None,
+            warnings: vec![],
         }
         .encode_to_vec()
     });
@@ -158,6 +160,7 @@ async fn set_settings_context_warning_is_sent_and_echoed() {
             context_warning: Some("0.6".to_string()),
             claude_mcp_servers: None,
             claude_tools: None,
+            warnings: vec![],
         }
         .encode_to_vec()
     });
@@ -205,6 +208,7 @@ async fn set_settings_context_warning_default_clears() {
             context_warning: Some("default".to_string()),
             claude_mcp_servers: None,
             claude_tools: None,
+            warnings: vec![],
         }
         .encode_to_vec()
     });

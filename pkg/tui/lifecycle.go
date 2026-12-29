@@ -374,6 +374,7 @@ func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToo
 					items := append([]string{}, sr.ClaudeTools.GetItems()...)
 					msg.result.ClaudeTools = &items
 				}
+				msg.result.Warnings = append([]string{}, sr.GetWarnings()...)
 			}
 		}
 
@@ -417,7 +418,14 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 		if m.originPane != nil && c.claudeTools == m.originPane {
 			c.claudeTools = nil
 		}
-		c.setNotice("settings updated for " + m.name)
+		if len(m.result.Warnings) > 0 {
+			// The stored change applies later (claude's background tasks are
+			// still running); say so in the notice the form and the checklist
+			// both show.
+			c.setNotice("settings updated for " + m.name + "; " + strings.Join(m.result.Warnings, "; "))
+		} else {
+			c.setNotice("settings updated for " + m.name)
+		}
 		return
 	}
 

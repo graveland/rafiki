@@ -143,6 +143,14 @@ tools](agents.md#claude-codes-own-tools) for the precedence and the examples.
 `mcp_servers` is a different setting: it selects the MCP servers rafiki
 provides to the child, never Claude Code's own.
 
+Editing a live child's selection restarts claude on the same session between
+turns. rafiki never kills claude's running work for a settings edit: while a
+Task subagent or a background Bash command is running, or a rafiki workspace
+job is, the edit is stored and applied when the last one ends. `rafiki
+settings` prints a warning on stderr when that happens (the cockpit shows it in
+the settings notice), and the agent can be killed and resumed to apply the
+stored selection at once.
+
 ## Messages between agents
 
 A daemon-managed claude child messages other agents with the MCP `agent_send`

@@ -4387,7 +4387,8 @@ func (x *SetSettingsRequest) GetClaudeTools() *StringList {
 // the value now stored: executors as ids (or ["all"]), secrets as
 // patterns, notify as "all" or "result", context_warning as "default" or
 // the stored fraction, provider_keys as the selection after the change,
-// claude_mcp_servers and claude_tools as the stored selection.
+// claude_mcp_servers and claude_tools as the stored selection, and warnings
+// as any notice about the stored change.
 type SetSettingsResponse struct {
 	state            protoimpl.MessageState `protogen:"open.v1"`
 	ChildId          string                 `protobuf:"bytes,1,opt,name=child_id,json=childId,proto3" json:"child_id,omitempty"`
@@ -4398,8 +4399,12 @@ type SetSettingsResponse struct {
 	ProviderKeys     *ProviderKeys          `protobuf:"bytes,6,opt,name=provider_keys,json=providerKeys,proto3" json:"provider_keys,omitempty"`
 	ClaudeMcpServers *StringList            `protobuf:"bytes,7,opt,name=claude_mcp_servers,json=claudeMcpServers,proto3" json:"claude_mcp_servers,omitempty"`
 	ClaudeTools      *StringList            `protobuf:"bytes,8,opt,name=claude_tools,json=claudeTools,proto3" json:"claude_tools,omitempty"`
-	unknownFields    protoimpl.UnknownFields
-	sizeCache        protoimpl.SizeCache
+	// warnings are notices about the stored change that the client should show
+	// the operator. Today the only one is a claude tool edit stored while
+	// claude's own tasks are still running: the new tools apply when those end.
+	Warnings      []string `protobuf:"bytes,9,rep,name=warnings,proto3" json:"warnings,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *SetSettingsResponse) Reset() {
@@ -4484,6 +4489,13 @@ func (x *SetSettingsResponse) GetClaudeMcpServers() *StringList {
 func (x *SetSettingsResponse) GetClaudeTools() *StringList {
 	if x != nil {
 		return x.ClaudeTools
+	}
+	return nil
+}
+
+func (x *SetSettingsResponse) GetWarnings() []string {
+	if x != nil {
+		return x.Warnings
 	}
 	return nil
 }
@@ -29125,7 +29137,7 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\n" +
 	"\b_secretsB\t\n" +
 	"\a_notifyB\x12\n" +
-	"\x10_context_warning\"\xe1\x03\n" +
+	"\x10_context_warning\"\xfd\x03\n" +
 	"\x13SetSettingsResponse\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x128\n" +
 	"\texecutors\x18\x02 \x01(\v2\x15.rafiki.v1.StringListH\x00R\texecutors\x88\x01\x01\x124\n" +
@@ -29134,7 +29146,8 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\x0fcontext_warning\x18\x05 \x01(\tH\x03R\x0econtextWarning\x88\x01\x01\x12<\n" +
 	"\rprovider_keys\x18\x06 \x01(\v2\x17.rafiki.v1.ProviderKeysR\fproviderKeys\x12C\n" +
 	"\x12claude_mcp_servers\x18\a \x01(\v2\x15.rafiki.v1.StringListR\x10claudeMcpServers\x128\n" +
-	"\fclaude_tools\x18\b \x01(\v2\x15.rafiki.v1.StringListR\vclaudeToolsB\f\n" +
+	"\fclaude_tools\x18\b \x01(\v2\x15.rafiki.v1.StringListR\vclaudeTools\x12\x1a\n" +
+	"\bwarnings\x18\t \x03(\tR\bwarningsB\f\n" +
 	"\n" +
 	"_executorsB\n" +
 	"\n" +

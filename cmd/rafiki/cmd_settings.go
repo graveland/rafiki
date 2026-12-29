@@ -242,6 +242,11 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	if resp.Msg.ClaudeTools != nil {
 		fmt.Fprintf(w, "%s: claude tools set to %s\n", childID, renderClaudeToolList(resp.Msg.GetClaudeTools().GetItems()))
 	}
+	// Warnings are notices about the stored change, not the value: stderr, so
+	// the table on stdout stays the change itself.
+	for _, warning := range resp.Msg.GetWarnings() {
+		fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning)
+	}
 	return nil
 }
 

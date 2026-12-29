@@ -71,10 +71,17 @@ var errInboxDeferred = errors.New("inbox: deferred to the child's Receive stream
 // (releaseHeldInbox).
 var errInboxBudgetHeld = errors.New("inbox: held, the child is over its budget")
 
+// errInboxRelaunchHeld is the sentinel deliverInbox returns while a relaunch
+// holds this claude child's inbox: a message written now would go to the
+// process about to be stopped, so the row stays pending for the relaunch's
+// own drain after the resume.
+var errInboxRelaunchHeld = errors.New("inbox: held, the child is being relaunched")
+
 // quietDeferral reports whether a delivery error is a queued-not-failed
 // outcome: the batch stays pending and the caller has nothing to warn about.
 func quietDeferral(err error) bool {
-	return errors.Is(err, errInboxDeferred) || errors.Is(err, errInboxBudgetHeld) || errors.Is(err, errInboxCompactionHeld)
+	return errors.Is(err, errInboxDeferred) || errors.Is(err, errInboxBudgetHeld) ||
+		errors.Is(err, errInboxCompactionHeld) || errors.Is(err, errInboxRelaunchHeld)
 }
 
 // newInboxQueue builds the controller's queue. Validation runs before persist
@@ -108,6 +115,11 @@ func (c *Controller) validateSendTarget(childID string) error {
 	}
 	switch snap.Status {
 	case protocol.StatusShuttingDown:
+		// A relaunch's stop is not a death: the message stays queued durably
+		// and the relaunch delivers it once after the resume.
+		if snap.Kind == protocol.KindClaude && c.claudeRelaunchHeld(childID) {
+			return nil
+		}
 		return &connectapi.ControllerError{Code: protocol.ErrChildShuttingDown, Message: "child is shutting down"}
 	case protocol.StatusExited:
 		// A resume/respawn claim in flight means this is not really a dead
@@ -367,6 +379,11 @@ func (c *Controller) deliverInbox(ctx context.Context, b inbox.Batch) (bool, err
 	// neither coalesce it nor replay it after losing the phase hold.
 	if _, held := c.compactionHeld(b.ChildID); held {
 		return false, errInboxCompactionHeld
+	}
+	// A relaunch holds the inbox from the claim until the replacement is live:
+	// writing to the process being stopped would consume the row and lose it.
+	if c.claudeRelaunchHeld(b.ChildID) {
+		return false, errInboxRelaunchHeld
 	}
 	if b.Source == claudeHandoverSource {
 		if !claudeCompactionAvailable || c.pool == nil {

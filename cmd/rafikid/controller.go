@@ -336,6 +336,13 @@ type Controller struct {
 	// or a background Bash command), reported by claude's own task lifecycle
 	// frames; a non-empty set holds a tool relaunch. See claude_relaunch.go.
 	claudeTasks claudeTasks
+	// claudeRelaunchHoldMu guards claudeRelaunchHolds: per child, how many
+	// relaunches are holding its inbox (one). While held, a claude row stays in
+	// the durable inbox instead of being written to the process about to stop.
+	claudeRelaunchHoldMu sync.Mutex
+	claudeRelaunchHolds  map[string]int
+	// claudeTaskFallback overrides the claude task-end fallback delay in tests.
+	claudeTaskFallback time.Duration
 
 	// catalog answers ChildSummary's ContextWindow/
 	// MaxCompletionTokens fields). Set once at startup via SetCatalog, from
@@ -1371,7 +1378,7 @@ func (c *Controller) publishEventWithSource(childID string, ev *rafikiv1.Event, 
 		// never holds a child's publication stream.
 		if ev.GetTurnEnd() != nil {
 			c.overhead.observe(childID)
-			c.checkClaudeRelaunch(childID, true)
+			c.checkClaudeRelaunch(childID)
 		}
 	}()
 	if ev.GetCompactionBoundary() != nil {
@@ -1521,6 +1528,7 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 		// a background Bash command runs; the set starts empty for each launch
 		// generation.
 		c.claudeTasks.begin(spec.ChildID, claudeGen)
+		c.cancelClaudeTaskEndFallback(spec.ChildID)
 		spec.OnTask = c.claudeTaskHook(spec.ChildID, claudeGen)
 		original := spec.OnMeta
 		spec.OnMeta = func(md child.SnifferMetadata) {
@@ -5067,10 +5075,15 @@ func (c *Controller) stopForKill(ctx context.Context, childID string, ch *child.
 	// fake-pi and claude alike exit 0 on EOF). This drops the ROW's
 	// pending-resume label too, so a later boot cannot re-arm what the operator
 	// deliberately stopped.
-	c.dropRateLimitWatch(childID)
-	// A pending recovery resume must not fire for a child the operator killed
-	// while it waited for its executor.
-	c.dropPendingResume(childID)
+	// A relaunch's stop is the first half of a restart: its pending rate-limit
+	// auto-resume (and a pending recovery resume) must survive and fire against
+	// the resumed child, so only a real kill drops them.
+	if relaunchStop, _ := ctx.Value(claudeRelaunchStopKey{}).(bool); !relaunchStop {
+		c.dropRateLimitWatch(childID)
+		// A pending recovery resume must not fire for a child the operator killed
+		// while it waited for its executor.
+		c.dropPendingResume(childID)
+	}
 
 	if ch == nil {
 		if snap, ok := c.st.Get(childID); ok && snap.Kind == protocol.KindClaude && (childstore.IsDaraja(snap.Labels) || bindingOf(snap).executor != "") {
@@ -5338,6 +5351,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	c.forgetMCPServers(childID)
 	c.forgetLaunchedClaudeTools(childID)
 	c.claudeTasks.end(childID, 0)
+	c.cancelClaudeTaskEndFallback(childID)
 	c.overhead.drop(childID)
 	// An MCP definition's secret resolution during the failed build may have
 	// stored a Vault token for this child that will never exist.
@@ -6218,6 +6232,9 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	// still resends them: the process state is unknown, and a duplicate is
 	// better than a message the user believes arrived.
 	lost := c.claudeDeliveries.retireOutstanding(childID)
+	// The killed process's open tasks will never report an end; the restart is
+	// a new launch under the same generation, so its task set starts empty.
+	c.resetClaudeTasksForRestart(childID)
 	_, err = c.darajaPool.Restart(context.Background(), childID, spec, 3*time.Second)
 	c.resendUndelivered(childID, lost)
 	if err != nil {
@@ -6497,6 +6514,8 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	// ordinary per-turn status churn costs no extra row write — persistence is
 	// this function's unconditional tail writeRecord, not a second one here.
 	if ok && !isWorkingStatus(storePrev) && isWorkingStatus(newStatus) && newStatus != protocol.StatusCompacting {
+		// A new turn cancels a task-end fallback: its own end is the trigger.
+		c.cancelClaudeTaskEndFallback(childID)
 		if err := c.st.Update(childID, func(s *childstore.Session) {
 			// A new turn consumes whatever the previous turn left for the
 			// operator: the last turn's error goes with the result, for EVERY
@@ -6516,6 +6535,11 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 	// Release any event batches deferred while this child was mid-turn.
 	// This is rafiki's turn-end drain; it is why no busy-poller is needed.
 	if ok && newStatus == protocol.StatusIdle && storePrev != protocol.StatusIdle {
+		// A turn ended: the turn-end relaunch check runs here too, because a
+		// stdout TurnEnd is published before the store shows this idle
+		// transition, so the TurnEnd hook can find the child still working.
+		c.cancelClaudeTaskEndFallback(childID)
+		c.checkClaudeRelaunch(childID)
 		if c.evbuf != nil {
 			if isWorkingStatus(storePrev) {
 				c.notifyTurnEnd(childID)
@@ -6949,6 +6973,7 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	if gen, ok := c.claudeDeliveries.generationOf(ch); ok {
 		c.claudeTasks.end(childID, gen)
 	}
+	c.cancelClaudeTaskEndFallback(childID)
 	c.claudeDeliveries.endLaunch(childID, ch)
 	c.disarmFencedClear(childID, ch)
 	if c.deferClaudeCompactionExit(childID, ch, func() {
@@ -6988,7 +7013,7 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 	// still told. checkTaskResidue runs either way: killing a subagent with
 	// unresolved tasks is itself worth surfacing, self-initiated or not.
 	mark, selfKilled := c.selfKilled.take(childID)
-	d := selfKillDispositionFor(mark, selfKilled && exitCausedByShutdown(res))
+	d := selfKillDispositionFor(mark, selfKilled && (exitCausedByShutdown(res) || mark.relaunch))
 	uncertain := childstore.IsDaraja(snap.Labels) && !darajaExitProven(snap, res)
 	// A kill the agent surface drove, whose shutdown observed the exit, is the
 	// stop the caller already saw acknowledged by its own tool call; a wrapper

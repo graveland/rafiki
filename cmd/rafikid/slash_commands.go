@@ -118,7 +118,7 @@ func (c *Controller) switchClaudeModel(ctx context.Context, snap childstore.Snap
 	if !remote && c.claudeExecutorRouted() {
 		return fmt.Errorf("/model: original local Claude execution mode is no longer available")
 	}
-	err := c.relaunchClaude(ctx, childID, claudeRelaunchOverride{model: target, session: sessionID})
+	_, err := c.relaunchClaude(ctx, childID, claudeRelaunchOverride{model: target, session: sessionID})
 	if err != nil {
 		var resumeErr *claudeRelaunchResumeError
 		if errors.As(err, &resumeErr) {

@@ -115,5 +115,8 @@ func (s *Server) SetSettings(
 	if result.ClaudeTools != nil {
 		resp.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*result.ClaudeTools)...)}
 	}
+	if len(result.Warnings) > 0 {
+		resp.Warnings = append([]string{}, result.Warnings...)
+	}
 	return connect.NewResponse(resp), nil
 }

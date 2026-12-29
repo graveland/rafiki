@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/spf13/cobra"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
@@ -32,6 +34,7 @@ type settingsStubControl struct {
 	mu       sync.Mutex
 	requests []*rafikiv1.SetSettingsRequest
 	gets     int
+	warnings []string
 }
 
 func (s *settingsStubControl) GetChild(
@@ -62,6 +65,7 @@ func (s *settingsStubControl) SetSettings(
 		ProviderKeys:     req.Msg.ProviderKeys,
 		ClaudeMcpServers: req.Msg.ClaudeMcpServers,
 		ClaudeTools:      req.Msg.ClaudeTools,
+		Warnings:         append([]string{}, s.warnings...),
 	}), nil
 }
 
@@ -369,4 +373,35 @@ func TestSettingsPlainOutputClaudeToolLines(t *testing.T) {
 	c.Require().Len(lines, 2, "output lines: %q", out.String())
 	c.Eq("c_kid: claude mcp servers set to claude_docs, linear", lines[0], "claude mcp servers line")
 	c.Eq("c_kid: claude tools set to none", lines[1], "claude tools line")
+}
+
+// A warning the daemon returns about the stored change goes to stderr, leaving
+// the change itself on stdout; JSON output carries it in the response.
+func TestSettingsWarningsGoToStderr(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.warnings = []string{"the new tools apply when claude's background tasks end (1 running: 1 command); to apply them now, kill the agent and resume it"}
+
+	root := &cobra.Command{Use: "rafiki"}
+	root.PersistentFlags().StringP("output", "o", "auto", "")
+	root.PersistentFlags().BoolP("json", "j", false, "")
+	root.PersistentFlags().BoolP("jsonl", "J", false, "")
+	root.PersistentFlags().StringP("color", "c", "auto", "")
+	root.PersistentFlags().StringP("profile", "P", "", "")
+	root.AddCommand(newSettingsCmd())
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs([]string{"settings", "c_kid", "--claude-tools", "Skill,WebSearch"})
+	c.NoError(root.Execute(), "settings failed")
+
+	c.Eq("c_kid: claude tools set to Skill, WebSearch\n", stdout.String(), "stdout is the change only")
+	c.StrContains(stderr.String(), "the new tools apply when claude's background tasks end", "stderr carries the daemon's warning")
+
+	root2, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--claude-tools", "Skill", "-j")
+	c.NoError(root2.Execute(), "settings -j failed")
+	var pretty map[string]any
+	c.NoError(json.Unmarshal(out.Bytes(), &pretty), "settings -j printed non-JSON:\n%s", out.String())
+	ws, ok := pretty["warnings"].([]any)
+	c.Require().True(ok && len(ws) == 1, "protojson warnings: %v", pretty["warnings"])
 }

@@ -890,7 +890,8 @@ message SetSettingsRequest {
 // the value now stored: executors as ids (or ["all"]), secrets as
 // patterns, notify as "all" or "result", context_warning as "default" or
 // the stored fraction, provider_keys as the selection after the change,
-// claude_mcp_servers and claude_tools as the stored selection.
+// claude_mcp_servers and claude_tools as the stored selection, and warnings
+// as any notice about the stored change.
 message SetSettingsResponse {
   string child_id = 1;
   optional StringList executors = 2;
@@ -900,6 +901,10 @@ message SetSettingsResponse {
   ProviderKeys provider_keys = 6;
   StringList claude_mcp_servers = 7;
   StringList claude_tools = 8;
+  // warnings are notices about the stored change that the client should show
+  // the operator. Today the only one is a claude tool edit stored while
+  // claude's own tasks are still running: the new tools apply when those end.
+  repeated string warnings = 9;
 }
 
 // RenameRequest renames a live child and every conversation linked to it

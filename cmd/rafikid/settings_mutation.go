@@ -47,7 +47,8 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		// The check only hands over to its goroutine, but it must not run while
 		// settingsMu is held, and the store must already carry the new list.
 		if claudeSelectionChanged {
-			c.checkClaudeRelaunch(childID, false)
+			c.clearClaudeRelaunchHeldLog(childID)
+			c.checkClaudeRelaunch(childID)
 		}
 	}()
 	snap, ok := c.st.Get(childID)
@@ -374,6 +375,13 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.ClaudeTools != nil {
 		cp := copyClaudeListValue(newClaudeTools)
 		result.ClaudeTools = &cp
+	}
+	if claudeSelectionChanged {
+		// A stored edit while claude's own tasks still run applies when they
+		// end; say so in the response instead of only holding the relaunch.
+		if notice := c.claudeRelaunchPendingNotice(childID); notice != "" {
+			result.Warnings = append(result.Warnings, notice)
+		}
 	}
 	return result, nil
 }

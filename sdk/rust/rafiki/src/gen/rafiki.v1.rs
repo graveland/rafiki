@@ -1677,7 +1677,8 @@ pub struct SetSettingsRequest {
 /// the value now stored: executors as ids (or \["all"\]), secrets as
 /// patterns, notify as "all" or "result", context_warning as "default" or
 /// the stored fraction, provider_keys as the selection after the change,
-/// claude_mcp_servers and claude_tools as the stored selection.
+/// claude_mcp_servers and claude_tools as the stored selection, and warnings
+/// as any notice about the stored change.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsResponse {
     #[prost(string, tag = "1")]
@@ -1696,6 +1697,11 @@ pub struct SetSettingsResponse {
     pub claude_mcp_servers: ::core::option::Option<StringList>,
     #[prost(message, optional, tag = "8")]
     pub claude_tools: ::core::option::Option<StringList>,
+    /// warnings are notices about the stored change that the client should show
+    /// the operator. Today the only one is a claude tool edit stored while
+    /// claude's own tasks are still running: the new tools apply when those end.
+    #[prost(string, repeated, tag = "9")]
+    pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).

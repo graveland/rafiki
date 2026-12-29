@@ -749,7 +749,9 @@ class Client:
         response echoes ``"default"`` or the stored fraction. At least one of
         the seven fields is required and raises ValueError before any request.
         The write is atomic across the fields given, and the response echoes
-        only those fields, holding the values now stored."""
+        only those fields, holding the values now stored; its ``warnings``
+        carry any notice about the stored change (an edit stored while
+        claude's own tasks run applies when they end)."""
         if (
             executors is None
             and secrets is None

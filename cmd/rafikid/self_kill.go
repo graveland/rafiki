@@ -26,6 +26,11 @@ type killMark struct {
 	// an MCP caller can kill somebody else's worker, and that worker's
 	// coordinator did not act.
 	mcpUser string
+
+	// relaunch is set by a relaunch's own stop: the child is being restarted,
+	// so its parent gets no exited settle whether or not the stop ladder caused
+	// the exit. A relaunch whose resume fails sends the settle itself.
+	relaunch bool
 }
 
 // selfKillStore marks children whose kill was initiated by their own agent

@@ -1911,6 +1911,7 @@ class SetSettingsResponse:
     provider_keys: Optional[ProviderKeys] = None
     claude_mcp_servers: Optional[StringList] = None
     claude_tools: Optional[StringList] = None
+    warnings: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -1930,6 +1931,8 @@ class SetSettingsResponse:
             out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
         if self.claude_tools is not None:
             out["claudeTools"] = self.claude_tools.to_dict()
+        if self.warnings:
+            out["warnings"] = [x for x in self.warnings]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsResponse":
@@ -1958,6 +1961,9 @@ class SetSettingsResponse:
         _v = _d.get("claudeTools")
         if _v is not None:
             obj.claude_tools = StringList.from_dict(_v)
+        _v = _d.get("warnings")
+        if _v is not None:
+            obj.warnings = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

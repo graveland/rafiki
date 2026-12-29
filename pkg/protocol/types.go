@@ -663,6 +663,10 @@ type SettingsResult struct {
 	ProviderKeys     *map[string]string
 	ClaudeMCPServers *[]string
 	ClaudeTools      *[]string
+	// Warnings are notices about the stored change for the client to show the
+	// operator. Today the only one is a claude tool edit stored while claude's
+	// own tasks are still running.
+	Warnings []string
 }
 
 // NormalizeNotify resolves a spawn's notify value: "" and "all" are NotifyAll,
