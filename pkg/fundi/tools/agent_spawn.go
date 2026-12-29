@@ -130,6 +130,10 @@ func (AgentSpawnBlueprint) InputSchema() Schema {
 				Description: "Narrow the preset: a subset of what it allows, or [] for none. Cannot widen it."},
 			{Name: "mcp_servers", Type: "array", Items: &Schema{Type: "string"},
 				Description: "Narrow the preset: a subset of what it allows, or [] for none. Cannot widen it."},
+			{Name: "claude_mcp_servers", Type: "array", Items: &Schema{Type: "string"},
+				Description: "Claude Code's own MCP servers a claude agent gets, by name (linear, slack, notion, claude_docs) or server/tool for single tools. Omit for none. Name only what the task needs: some are very large. Creating a Claude artifact needs claude_docs. Servers that rafiki provides are mcp_servers."},
+			{Name: "claude_tools", Type: "array", Items: &Schema{Type: "string"},
+				Description: "Claude Code's built-in tools a claude agent gets. Omit for Skill, WebSearch, WebFetch and TaskStop."},
 			{Name: "context_files", Type: "boolean",
 				Description: "false to skip CLAUDE.md/AGENTS.md context files. Cannot re-enable them if the preset disables them."},
 			{Name: "pins", Type: "array",
@@ -235,6 +239,8 @@ func (t *agentSpawnTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		Tools              *[]string `json:"tools,omitempty"`
 		Skills             *[]string `json:"skills,omitempty"`
 		MCPServers         *[]string `json:"mcp_servers,omitempty"`
+		ClaudeMCPServers   *[]string `json:"claude_mcp_servers,omitempty"`
+		ClaudeTools        *[]string `json:"claude_tools,omitempty"`
 		ContextFiles       *bool     `json:"context_files,omitempty"`
 		Pins               []struct {
 			Text   string `json:"text"`
@@ -333,6 +339,8 @@ func (t *agentSpawnTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 		Tools:              params.Tools,
 		Skills:             params.Skills,
 		MCPServers:         params.MCPServers,
+		ClaudeMCPServers:   params.ClaudeMCPServers,
+		ClaudeTools:        params.ClaudeTools,
 		ContextFiles:       params.ContextFiles,
 		Prefill:            prefillReads,
 		Pins:               pins,

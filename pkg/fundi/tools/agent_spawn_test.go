@@ -292,3 +292,45 @@ func TestAgentSpawnPins(t *testing.T) {
 	c.StrContains(err.Error(), "pins[0]")
 	c.Len(sp.spawned, 1, "invalid pins reached spawner")
 }
+
+// claude_mcp_servers and claude_tools ride through agent_spawn as tri-state
+// pointers, through the same schema specs as mcp_servers, with the exact
+// descriptions a model reads.
+func TestAgentSpawnCarriesClaudeToolSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	sp := &fakeSpawner{}
+	reg, ctx := newAgentTools(t, sp)
+	in := `{"prompt":"x","kind":"claude","claude_mcp_servers":["linear/get_issue"],"claude_tools":[]}`
+	if _, err := reg.Execute(ctx, "agent_spawn", json.RawMessage(in)); err != nil {
+		t.Fatalf("agent_spawn: %v", err)
+	}
+	spec := sp.spawned[0]
+	c.Require().NotNil(spec.ClaudeMCPServers, "claude_mcp_servers")
+	c.EqDeep([]string{"linear/get_issue"}, *spec.ClaudeMCPServers, "claude_mcp_servers")
+	c.Require().NotNil(spec.ClaudeTools, "an explicit empty claude_tools must stay non-nil")
+	c.Len(*spec.ClaudeTools, 0, "claude_tools")
+
+	sp2 := &fakeSpawner{}
+	reg2, ctx2 := newAgentTools(t, sp2)
+	if _, err := reg2.Execute(ctx2, "agent_spawn", json.RawMessage(`{"prompt":"x"}`)); err != nil {
+		t.Fatalf("agent_spawn: %v", err)
+	}
+	c.Nil(sp2.spawned[0].ClaudeMCPServers, "absent claude_mcp_servers")
+	c.Nil(sp2.spawned[0].ClaudeTools, "absent claude_tools")
+
+	props := map[string]SchemaProperty{}
+	for _, p := range (AgentSpawnBlueprint{}).InputSchema().Properties {
+		props[p.Name] = p
+	}
+	c.Eq("Claude Code's own MCP servers a claude agent gets, by name (linear, slack, notion, claude_docs) or server/tool for single tools. Omit for none. Name only what the task needs: some are very large. Creating a Claude artifact needs claude_docs. Servers that rafiki provides are mcp_servers.",
+		props["claude_mcp_servers"].Description, "claude_mcp_servers description")
+	c.Eq("Claude Code's built-in tools a claude agent gets. Omit for Skill, WebSearch, WebFetch and TaskStop.",
+		props["claude_tools"].Description, "claude_tools description")
+	for _, name := range []string{"claude_mcp_servers", "claude_tools"} {
+		p, ok := props[name]
+		c.Require().True(ok, "agent_spawn schema is missing %s", name)
+		c.Eq("array", p.Type, "%s type", name)
+		c.Require().NotNil(p.Items, "%s items", name)
+		c.Eq("string", p.Items.Type, "%s item type", name)
+	}
+}

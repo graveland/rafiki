@@ -28,6 +28,7 @@ func argvLoggingClaude(t *testing.T) (script, log string) {
 	script = filepath.Join(dir, "fakeclaude.sh")
 	log = filepath.Join(dir, "argv.log")
 	body := "#!/bin/bash\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
 		"echo \"$*\" >> " + log + "\n" +
 		"SID=fresh MODEL=claude-opus-4-8\n" +
 		"for a in \"$@\"; do case \"$prev\" in --resume) SID=$a;; --model) MODEL=$a;; esac; prev=\"$a\"; done\n" +
@@ -164,6 +165,7 @@ func silentClaude(t *testing.T) (script, log string) {
 	script = filepath.Join(dir, "silentclaude.sh")
 	log = filepath.Join(dir, "argv.log")
 	body := "#!/bin/bash\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
 		"echo \"$*\" >> " + log + "\n" +
 		"while IFS= read -r line; do :; done\n" +
 		"while true; do sleep 0.05; done\n"

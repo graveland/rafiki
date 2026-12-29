@@ -359,3 +359,42 @@ func TestPresetGetHidesProviderKeysForChildCaller(t *testing.T) {
 		})
 	}
 }
+
+// preset_put advertises claude_mcp_servers and claude_tools through the same
+// array-of-strings schema as mcp_servers, and keeps the tri-state intact
+// (absent is nil, [] is a non-nil empty list).
+func TestPresetPutSchemaCarriesClaudeToolSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	props := map[string]SchemaProperty{}
+	for _, p := range (PresetPutBlueprint{}).InputSchema().Properties {
+		props[p.Name] = p
+	}
+	for _, name := range []string{"claude_mcp_servers", "claude_tools"} {
+		p, ok := props[name]
+		c.Require().True(ok, "preset_put schema is missing %s", name)
+		c.Eq("array", p.Type, "%s type", name)
+		c.Require().NotNil(p.Items, "%s items", name)
+		c.Eq("string", p.Items.Type, "%s item type", name)
+		c.StrContains(p.Description, "Omit to leave the spawn default", "%s description", name)
+	}
+}
+
+func TestPresetPutCarriesClaudeToolSelectionTriState(t *testing.T) {
+	c := assert.NewAborting(t)
+	store := &fakePresetStore{putRec: presets.Record{ID: 1, Name: "seat", Kind: presets.KindClaude}}
+	tool := mustMaterialize(t, PresetPutBlueprint{}, store)
+	_, err := tool.Execute(context.Background(), ToolInput(`{"name":"seat","kind":"claude","claude_mcp_servers":[],"claude_tools":["Skill","WebSearch"]}`))
+	c.Require().NoError(err, "preset_put")
+	c.Require().Len(store.puts, 1, "puts")
+	c.Require().NotNil(store.puts[0].ClaudeMCPServers, "explicit empty claude_mcp_servers")
+	c.Len(*store.puts[0].ClaudeMCPServers, 0, "claude_mcp_servers")
+	c.Require().NotNil(store.puts[0].ClaudeTools, "claude_tools")
+	c.EqDeep([]string{"Skill", "WebSearch"}, *store.puts[0].ClaudeTools, "claude_tools")
+
+	store2 := &fakePresetStore{putRec: presets.Record{ID: 1, Name: "seat", Kind: presets.KindClaude}}
+	tool2 := mustMaterialize(t, PresetPutBlueprint{}, store2)
+	_, err = tool2.Execute(context.Background(), ToolInput(`{"name":"seat","kind":"claude"}`))
+	c.Require().NoError(err, "preset_put absent")
+	c.Nil(store2.puts[0].ClaudeMCPServers, "absent claude_mcp_servers stays nil")
+	c.Nil(store2.puts[0].ClaudeTools, "absent claude_tools stays nil")
+}

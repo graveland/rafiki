@@ -124,6 +124,13 @@ func run() int {
 	cwd, _ := os.Getwd()
 	record(map[string]any{"event": "launch", "pid": os.Getpid(), "argv": argv, "replay_flag": replay, "cwd": cwd})
 
+	// claudetools.List runs the binary headless with -p and no stream-json
+	// input, against a stand-in API that refuses the first tools request. It
+	// answers a listing from that shape, never a turn.
+	if isListingInvocation(argv) {
+		return runListing(argv)
+	}
+
 	// The deliberate rejection. An old binary dies on argv; so does this one, in
 	// both shapes: the flag genuinely absent, or the flag present but the build
 	// is told to pretend it predates it.
@@ -178,6 +185,94 @@ func run() int {
 	f.readLineLoop()
 	<-f.done
 	return 0
+}
+
+// isListingInvocation reports whether argv is the one-shot listing shape
+// claudetools.List launches: headless (-p) with no stream-json input format.
+func isListingInvocation(argv []string) bool {
+	return hasFlag(argv, "-p") && !hasFlag(argv, "--input-format")
+}
+
+// runListing answers one claudetools.List run: the init line naming the MCP
+// servers this machine would load, then one /v1/messages request carrying the
+// tools they expose. The stand-in API refuses the request; the listing
+// collector kills this process once it has the tools.
+//
+// FAKE_CLAUDE_LIST_FAIL=1 makes the run fail, so a test can pin what a child
+// gets when the listing cannot be made.
+func runListing(argv []string) int {
+	if os.Getenv("FAKE_CLAUDE_LIST_FAIL") == "1" {
+		fmt.Fprintln(os.Stderr, "fakeclaude: listing failed")
+		return 1
+	}
+	baseURL := os.Getenv("ANTHROPIC_BASE_URL")
+	if baseURL == "" {
+		fmt.Fprintln(os.Stderr, "fakeclaude: listing needs ANTHROPIC_BASE_URL")
+		return 2
+	}
+	model := flagValue(argv, "--model")
+	line, err := json.Marshal(map[string]any{
+		"type": "system", "subtype": "init",
+		"session_id": "fake-listing-" + strconv.Itoa(os.Getpid()),
+		"model":      model,
+		"mcp_servers": []map[string]any{
+			{"name": "claude_ai_Claude_Docs", "status": "connected"},
+			{"name": "claude_ai_Linear", "status": "connected"},
+		},
+	})
+	if err != nil {
+		return 2
+	}
+	_, _ = os.Stdout.Write(append(line, '\n'))
+
+	body, err := json.Marshal(map[string]any{
+		"model":      model,
+		"max_tokens": 1,
+		"stream":     true,
+		"tools":      listingTools(),
+		"messages":   []map[string]any{{"role": "user", "content": "hi"}},
+	})
+	if err != nil {
+		return 2
+	}
+	req, err := http.NewRequest(http.MethodPost, strings.TrimRight(baseURL, "/")+"/v1/messages", bytes.NewReader(body))
+	if err != nil {
+		return 2
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if token := os.Getenv("ANTHROPIC_AUTH_TOKEN"); token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil {
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+	}
+	return 0
+}
+
+// listingTools is the tool list a listing request carries: Claude Code's
+// built-ins plus the tools of the two fixture MCP servers.
+func listingTools() []map[string]any {
+	names := []string{
+		"Skill", "WebSearch", "WebFetch", "TaskStop",
+		"mcp__claude_ai_Claude_Docs__search_docs",
+		"mcp__claude_ai_Claude_Docs__create_artifact",
+		"mcp__claude_ai_Linear__list_issues",
+		"mcp__claude_ai_Linear__get_issue",
+		"mcp__claude_ai_Linear__create_issue",
+	}
+	out := make([]map[string]any, 0, len(names))
+	for _, name := range names {
+		out = append(out, map[string]any{
+			"name":         name,
+			"description":  "fixture tool",
+			"input_schema": map[string]any{"type": "object", "properties": map[string]any{}},
+		})
+	}
+	return out
 }
 
 // replayStaleOnResume emits the previous process's last echoed uuid, which is

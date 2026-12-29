@@ -14,6 +14,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/childstoredb"
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/inboxdb"
@@ -168,7 +169,7 @@ func TestBuildDarajaAbortSpec_UsesFreshSessionNotOriginalLaunch(t *testing.T) {
 		Model:         "claude-sonnet-5",
 		ResumeSession: "", // the ORIGINAL launch's spec — empty for a fresh spawn
 	}
-	spec := buildDarajaAbortSpec(snap, "sess-live-sniffed")
+	spec := buildDarajaAbortSpec(snap, "sess-live-sniffed", nil)
 
 	c.Require().Eq(darajapb.Kind_KIND_CLAUDE, spec.Kind, "Kind")
 	c.Require().NotNil(spec.Claude, "Claude params must not be nil")
@@ -238,12 +239,53 @@ func TestBuildDarajaAbortSpec_CarriesArgvShapedRestartFields(t *testing.T) {
 		ExtraArgs:          []string{"--foo", "bar"},
 		WorkspaceTools:     protocol.WorkspaceToolsRafiki,
 	}
-	spec := buildDarajaAbortSpec(snap, "sess-live-sniffed")
+	spec := buildDarajaAbortSpec(snap, "sess-live-sniffed", nil)
 
 	c.Require().NotNil(spec.Claude, "Claude params must not be nil")
 	c.Eq("be terse", spec.Claude.AppendSystemPrompt, "AppendSystemPrompt")
 	c.EqDiff([]string{"--foo", "bar"}, spec.Claude.ExtraArgs, "ExtraArgs")
 	c.Eq(protocol.WorkspaceToolsRafiki, spec.Claude.WorkspaceTools, "WorkspaceTools")
+}
+
+// TestDarajaClaudeAbortSpecCarriesTheLaunchedToolSelection pins the wave 3
+// review's finding: an abort restart rebuilds argv from a fresh ChildSpec, so
+// dropping the resolved tool selection silently restores every Claude Code
+// server and built-in the launch denied. The selection is the one the process
+// was actually launched with, read from the controller's record, and abort
+// never runs a new listing to rebuild it.
+func TestDarajaClaudeAbortSpecCarriesTheLaunchedToolSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	listed := 0
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		listed++
+		return &claudetools.Inventory{Servers: []claudetools.Server{{Name: "claude_ai_Linear"}}}, nil
+	}
+	tools := []string{"Skill", "WebSearch"}
+	sel := &protocol.ClaudeLaunchTools{
+		Tools:     &tools,
+		StrictMCP: true,
+		Deny:      []string{"mcp__claude_ai_Linear", "mcp__notion__search"},
+	}
+	ctrl.noteLaunchedClaudeTools("c_abort", sel)
+	snap := childstore.Snapshot{Model: "claude-sonnet-5", Cwd: t.TempDir(), ClaudeMCPServers: []string{"linear/get_issue"}, ClaudeTools: tools}
+
+	spec := ctrl.darajaClaudeAbortSpec("c_abort", snap, "sess-live-sniffed")
+	ck.Require().NotNil(spec.Claude, "Claude params must not be nil")
+	ts := spec.Claude.GetToolSelection()
+	ck.Require().NotNil(ts, "an abort restart must carry the launched tool selection")
+	ck.Require().NotNil(ts.GetTools(), "the tools allowlist must stay present")
+	ck.EqDiff(tools, ts.GetTools().GetNames(), "tools")
+	ck.True(ts.GetStrictMcp(), "strict mcp config")
+	ck.EqDiff([]string{"mcp__claude_ai_Linear", "mcp__notion__search"}, ts.GetDeny(), "deny")
+	ck.Eq(0, listed, "an abort restart must never run a new listing")
+
+	// A launch that carried no selection clears the record, so an abort cannot
+	// resurrect a previous launch's flags.
+	ctrl.noteLaunchedClaudeTools("c_abort", nil)
+	ck.Nil(ctrl.launchedClaudeToolSelection("c_abort"), "a nil selection must be recorded as none")
+	ck.Nil(ctrl.darajaClaudeAbortSpec("c_abort", snap, "sess-live-sniffed").Claude.GetToolSelection(),
+		"a child that launched with no selection must abort with none")
 }
 
 // loggingClaudeScript records stdin and init in process order. It never echoes

@@ -763,6 +763,50 @@ func TestPersistedPutGetPresetPinsRoundTrip(t *testing.T) {
 	}
 }
 
+// claude_mcp_servers and claude_tools follow the preset fill rule: the
+// request's own list (empty included) wins, an absent one takes the preset's
+// copy, and a kind override applies them only to a claude target.
+func TestApplyPresetClaudeToolSelectionPrecedence(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"linear"}
+	tools := []string{}
+	store := newFakePresetStore("owner-1", presets.Record{
+		Name: "seat", Kind: presets.KindClaude,
+		ClaudeMCPServers: servers, ClaudeTools: tools,
+	})
+	c := presetController(store)
+	ctx := context.Background()
+
+	got, _, err := c.applyPreset(ctx, protocol.SpawnRequest{Preset: "seat"}, "owner-1")
+	ck.Require().NoError(err, "applyPreset")
+	ck.Require().NotNil(got.ClaudeMCPServers, "the preset fills claude_mcp_servers")
+	ck.EqDeep([]string{"linear"}, *got.ClaudeMCPServers, "claude_mcp_servers")
+	ck.Require().NotNil(got.ClaudeTools, "the preset fills an explicit empty claude_tools")
+	ck.Len(*got.ClaudeTools, 0, "claude_tools")
+	(*got.ClaudeMCPServers)[0] = "MUTATED"
+	rec, err := store.Get(ctx, "owner-1", "seat")
+	ck.Require().NoError(err, "store get")
+	ck.EqDeep([]string{"linear"}, rec.ClaudeMCPServers, "the request must not alias the record's slice")
+
+	empty := []string{}
+	ownTools := []string{"Skill"}
+	got, _, err = c.applyPreset(ctx, protocol.SpawnRequest{
+		Preset: "seat", ClaudeMCPServers: &empty, ClaudeTools: &ownTools,
+	}, "owner-1")
+	ck.Require().NoError(err, "applyPreset with request lists")
+	ck.Require().NotNil(got.ClaudeMCPServers, "the request's empty list stays present")
+	ck.Len(*got.ClaudeMCPServers, 0, "the request's claude_mcp_servers wins")
+	ck.Require().NotNil(got.ClaudeTools, "the request's claude_tools")
+	ck.EqDeep([]string{"Skill"}, *got.ClaudeTools, "the request's claude_tools wins")
+
+	got, _, err = c.applyPreset(ctx, protocol.SpawnRequest{
+		Preset: "seat", Kind: protocol.KindFundi, PresetKindOverride: true,
+	}, "owner-1")
+	ck.Require().NoError(err, "applyPreset override")
+	ck.Nil(got.ClaudeMCPServers, "a fundi target never takes the preset's claude list")
+	ck.Nil(got.ClaudeTools, "a fundi target never takes the preset's claude list")
+}
+
 func TestPutPresetPinsRefusesSecret(t *testing.T) {
 	c := assert.NewAborting(t)
 	ctl := scrubOwnerController(t)

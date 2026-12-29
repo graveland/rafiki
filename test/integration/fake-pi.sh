@@ -27,6 +27,17 @@
 #   reports that path as the session file (simulating a resumed session), with
 #   a derived SESSION_ID so integration tests can distinguish resumed vs fresh.
 
+# A tool listing (claudetools.List: -p with no stream-json input format) is
+# not a child launch: leave at once rather than reading stdin forever.
+case "${1:-}" in
+    -p)
+        case " $* " in
+            *" --input-format "*) ;;
+            *) exit 0 ;;
+        esac
+        ;;
+esac
+
 # If RAFIKI_TEST_SPAWN_LOG is set, append one line recording this invocation
 # before doing anything else. Used by tests that need to count how many real
 # OS processes were actually forked (e.g. a concurrent-Resume race test),

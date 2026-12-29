@@ -38,11 +38,13 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/claudeargv"
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/clock"
 	"go.graveland.dev/rafiki/pkg/compactops"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/convlist"
+	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/eventbuf"
@@ -307,6 +309,21 @@ type Controller struct {
 	mcpTokens        map[string]string // secret -> childID
 	mcpTokensByChild map[string]string // childID -> secret
 	mcpSweepAt       int
+
+	// claudeListings caches what Claude Code would load on a machine, keyed
+	// by executor, cwd and passthrough; a zero value is ready to use. See
+	// claude_tools.go.
+	claudeListings claudeToolListingCache
+	// claudeToolListingFetch overrides the listing a claude tool selection
+	// resolves against in tests. Nil in production: an executor-bound child is
+	// listed over its executor's AdminService and a local one by running
+	// Claude Code in the daemon.
+	claudeToolListingFetch func(ctx context.Context, target claudeListingTarget) (*claudetools.Inventory, error)
+	// claudeLaunchMu guards launchedClaudeTools, the resolved selection each
+	// live claude child's current launch used, so an abort restart carries the
+	// selection the process actually ran with without listing again.
+	claudeLaunchMu      sync.Mutex
+	launchedClaudeTools map[string]*protocol.ClaudeLaunchTools
 
 	// catalog answers ChildSummary's ContextWindow/
 	// MaxCompletionTokens fields). Set once at startup via SetCatalog, from
@@ -2722,6 +2739,20 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 			"kind", req.Kind, "reason", wsDegraded)
 	}
 
+	// claude_mcp_servers and claude_tools: the choice resolves ONCE here,
+	// directly after the workspace mode it depends on, like every other
+	// preset field. A non-claude kind is refused, an absent list takes the
+	// default (`claude_docs` for a top-level child, none for a subagent; the
+	// built-ins Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's
+	// file and shell tools in native workspace mode), and ExtraArgs carrying
+	// --tools, --strict-mcp-config or --mcp-config leaves both absent so that
+	// caller's own flags stand.
+	claudeServers, claudeTools, err := chooseClaudeTools(req.Kind, req.ParentChildID, workspaceTools, req.ClaudeMCPServers, req.ClaudeTools, req.ExtraArgs)
+	if err != nil {
+		return protocol.SpawnResponseData{}, err
+	}
+	req.ClaudeMCPServers, req.ClaudeTools = claudeServers, claudeTools
+
 	// The child's secret set resolves ONCE here, after the preset and the
 	// workspace-tools mode it depends on and before anything is minted or
 	// written, so a refusal starts no process. The value is a permission filter
@@ -3084,6 +3115,10 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		if err != nil {
 			return protocol.SpawnResponseData{}, err
 		}
+		// The launch machine is this daemon, so the selection resolves here,
+		// before argv is built. An executor-routed child resolves inside
+		// claudeRunnerWithContext, after its launch executor is known.
+		c.resolveClaudeLaunch(ctx, &req, childID, owner.UserID, nil, &spawnWarnings)
 	}
 
 	// claudeEnv is only meaningful for the local-subprocess path — once
@@ -3180,6 +3215,12 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// The instance now exists, so its launch generation has an owner: the exit
 	// path retires THIS generation, never whatever is current when it runs.
 	spawning = ch
+	if localClaude {
+		// The launch succeeded: remember the selection it actually ran with,
+		// so an abort restart never lists again to rebuild it. The routed path
+		// records the same thing inside claudeRunnerWithContext.
+		c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
+	}
 	if localPinGeneration != "" {
 		c.confirmPinLaunch(childID, localPinGeneration, false)
 	}
@@ -3301,9 +3342,14 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		// Resolved above, from the request-or-preset value; stored here so
 		// resume and the MCP face read the decision rather than re-making it.
 		WorkspaceTools: workspaceTools,
-		MaxDepth:       grantedDepth(req, childDepthFor(c.st, req.ParentChildID), resolveAbsoluteDepthCeiling()),
-		MaxCost:        grantedCost(req),
-		MaxChildren:    grantedChildren(req),
+		// Resolved above, defaults included: nil stays nil (only reachable on a
+		// row written before this feature, since spawn fills the defaults) and
+		// a list is the selection. Nothing reads this row to re-resolve it.
+		ClaudeMCPServers: claudeListValue(req.ClaudeMCPServers),
+		ClaudeTools:      claudeListValue(req.ClaudeTools),
+		MaxDepth:         grantedDepth(req, childDepthFor(c.st, req.ParentChildID), resolveAbsoluteDepthCeiling()),
+		MaxCost:          grantedCost(req),
+		MaxChildren:      grantedChildren(req),
 	}
 	c.st.Insert(sess)
 
@@ -3731,9 +3777,13 @@ func (c *Controller) activateLiveChild(
 		// the MCP face then stops serving the replacements for built-ins the
 		// child's argv still disallows.
 		WorkspaceTools: snap.WorkspaceTools,
-		MaxDepth:       snap.MaxDepth,
-		MaxCost:        snap.MaxCost,
-		MaxChildren:    snap.MaxChildren,
+		// Read back verbatim, nil staying nil: a nil list is a row written
+		// before this feature, and a resume must not invent a choice for it.
+		ClaudeMCPServers: copyClaudeListValue(snap.ClaudeMCPServers),
+		ClaudeTools:      copyClaudeListValue(snap.ClaudeTools),
+		MaxDepth:         snap.MaxDepth,
+		MaxCost:          snap.MaxCost,
+		MaxChildren:      snap.MaxChildren,
 	}
 	// Replace the old exited entry HERE, not back in Resume/RespawnChild
 	// before the Idle() wait above. Deleting there left the child absent from
@@ -3889,10 +3939,15 @@ func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol
 		// The mode resolved at spawn, read back off the row: resume must never
 		// re-resolve it through a preset, which may have been edited since.
 		WorkspaceTools: snap.WorkspaceTools,
-		RecordRequests: snap.RecordRequests,
-		MaxDepth:       &snap.MaxDepth,
-		MaxCost:        &snap.MaxCost,
-		MaxChildren:    &snap.MaxChildren,
+		// The claude tool selection resolved at spawn, read back off the row the
+		// same way: nil stays nil (a row from before this feature, which
+		// launches unchanged), a list stays present, empty included.
+		ClaudeMCPServers: claudeListPtr(snap.ClaudeMCPServers),
+		ClaudeTools:      claudeListPtr(snap.ClaudeTools),
+		RecordRequests:   snap.RecordRequests,
+		MaxDepth:         &snap.MaxDepth,
+		MaxCost:          &snap.MaxCost,
+		MaxChildren:      &snap.MaxChildren,
 	}
 	if snap.Kind == protocol.KindClaude {
 		req.ResumeSession = snap.SessionID
@@ -4273,6 +4328,10 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 	// future reader to think it does something.
 	if kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		env = append(env, claudeEnv(req.ConfigDir)...)
+		// The launch machine is this daemon, so the stored selection resolves
+		// into argv here, before the plan is built. An executor-routed child
+		// resolves inside claudeRunnerWithContext once its executor is known.
+		c.resolveClaudeLaunch(ctx, &req, childID, credentialOwnerUserID(ownerUserID, &snap), nil, &resumeWarnings)
 	}
 
 	req.CompactGuidance = req.Kind == protocol.KindClaude && c.compactions != nil
@@ -4379,6 +4438,9 @@ func (c *Controller) resumeClaimed(ctx context.Context, childID string, apiKey s
 			Code:    protocol.ErrSpawnFailed,
 			Message: err.Error(),
 		}
+	}
+	if kind == protocol.KindClaude && !c.claudeExecutorRouted() {
+		c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
 	}
 	if autoResume && kind == protocol.KindFundi {
 		// The runner builds asynchronously. Don't register/persist an exit of
@@ -4572,6 +4634,10 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 	// spec.Env in that case).
 	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
 		env = append(env, claudeEnv(req.ConfigDir)...)
+		// See Resume's identical call: the stored selection resolves into argv
+		// for a local launch, while an executor-routed child resolves inside
+		// claudeRunnerWithContext.
+		c.resolveClaudeLaunch(ctx, &req, childID, credentialOwnerUserID(ownerUserID, &snap), nil, &respawnWarnings)
 	}
 
 	req.CompactGuidance = req.Kind == protocol.KindClaude && c.compactions != nil
@@ -4645,6 +4711,9 @@ func (c *Controller) RespawnChild(ctx context.Context, childID, sessionPath stri
 			Code:    protocol.ErrSpawnFailed,
 			Message: err.Error(),
 		}
+	}
+	if req.Kind == protocol.KindClaude && !c.claudeExecutorRouted() {
+		c.noteLaunchedClaudeTools(childID, req.ClaudeLaunch)
 	}
 	if daraja != nil {
 		daraja.bindWrapped()
@@ -5235,6 +5304,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	// credential would stay live until a later mint triggered sweepMCPTokens.
 	c.forgetMCPToken(childID)
 	c.forgetMCPServers(childID)
+	c.forgetLaunchedClaudeTools(childID)
 	c.overhead.drop(childID)
 	// An MCP definition's secret resolution during the failed build may have
 	// stored a Vault token for this child that will never exist.
@@ -6098,7 +6168,7 @@ func (c *Controller) handleDarajaClaudeAbort(childID string, ch *child.Child, sn
 	if snap.SessionID != sessionID {
 		_ = c.st.Update(childID, func(s *childstore.Session) { s.SessionID = sessionID })
 	}
-	spec := buildDarajaAbortSpec(snap, sessionID)
+	spec := c.darajaClaudeAbortSpec(childID, snap, sessionID)
 	req := resumeRequestFromSnapshot(snap, "")
 	mcp := ch.RelaunchMCPConfigured()
 	var warnings []string
@@ -6136,6 +6206,14 @@ func (c *Controller) publishRelaunchWarnings(childID string, warnings []string) 
 	}
 }
 
+// darajaClaudeAbortSpec builds the abort restart spec for childID from the
+// selection its current launch actually used, which the launcher recorded.
+// Aborting never lists again: a fresh listing would cost a Claude Code
+// startup and could change the flags the running process was launched with.
+func (c *Controller) darajaClaudeAbortSpec(childID string, snap childstore.Snapshot, sessionID string) *darajapb.ChildSpec {
+	return buildDarajaAbortSpec(snap, sessionID, c.launchedClaudeToolSelection(childID))
+}
+
 // buildDarajaAbortSpec builds the ChildSpec a daraja-routed claude abort
 // restarts with. Pulled out of handleDarajaClaudeAbort as a pure function so
 // its one job — reconstruct an equivalent launch spec but with the FRESH
@@ -6143,7 +6221,7 @@ func (c *Controller) publishRelaunchWarnings(childID string, warnings []string) 
 // child.Child at all. See handleDarajaClaudeAbort's doc comment for why the
 // spec cannot be nil (which would tell daraja to reuse the ORIGINAL launch's
 // spec, whose resume_session is empty).
-func buildDarajaAbortSpec(snap childstore.Snapshot, sessionID string) *darajapb.ChildSpec {
+func buildDarajaAbortSpec(snap childstore.Snapshot, sessionID string, toolSelection *protocol.ClaudeLaunchTools) *darajapb.ChildSpec {
 	return &darajapb.ChildSpec{
 		Kind: darajapb.Kind_KIND_CLAUDE,
 		Claude: &darajapb.ClaudeParams{
@@ -6171,6 +6249,12 @@ func buildDarajaAbortSpec(snap childstore.Snapshot, sessionID string) *darajapb.
 			AppendSystemPrompt: snap.AppendSystemPrompt,
 			ExtraArgs:          snap.ExtraArgs,
 			WorkspaceTools:     snap.WorkspaceTools,
+			// The resolved tool selection is argv as well. An abort restart
+			// carries the selection the process was actually launched with (the
+			// launcher's resolved record, never a fresh listing); dropping it
+			// would restore every Claude Code server and built-in the launch
+			// denied.
+			ToolSelection: daraja.ToolSelectionToProto(toolSelection),
 		},
 	}
 }
@@ -6687,6 +6771,10 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	if darajaExitProven(snap, res) {
 		_, _ = c.st.SetLabels(childID, map[string]string{darajaExitConfirmedLabel: "true"}, nil)
 	}
+	// Drop the launch record BEFORE the exit becomes visible: a resume or
+	// respawn only starts once MarkExited made it readable, and one that
+	// launched and recorded a new selection must not have it cleared here.
+	c.forgetLaunchedClaudeTools(childID)
 	c.st.MarkExited(childID, now, recCode, exitSignal, ringSnapshot, renderEvents)
 
 	// A dead child's per-child MCP secret stops resolving (the proxy face

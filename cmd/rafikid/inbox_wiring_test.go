@@ -476,6 +476,7 @@ func fakeClaudeScript(t *testing.T) string {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "fakeclaude.sh")
 	body := "#!/bin/bash\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
 		"SID=fresh\n" +
 		"for a in \"$@\"; do if [ \"$prev\" = \"--resume\" ]; then SID=$a; fi; prev=\"$a\"; done\n" +
 		"printf '%s\\n' \"{\\\"type\\\":\\\"system\\\",\\\"subtype\\\":\\\"init\\\",\\\"session_id\\\":\\\"$SID\\\",\\\"model\\\":\\\"claude-opus-4-8\\\"}\"\n" +

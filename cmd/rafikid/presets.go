@@ -263,6 +263,18 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 		req.Secrets = &set
 	}
 
+	// claude_mcp_servers and claude_tools: the same fill-only-when-absent
+	// rule, by pointer so a request's own list (empty included) wins. A kind
+	// override applies them only to a claude target, like workspace_tools.
+	if (!override || target == presets.KindClaude) && rec.ClaudeMCPServers != nil && req.ClaudeMCPServers == nil {
+		set := append([]string{}, rec.ClaudeMCPServers...)
+		req.ClaudeMCPServers = &set
+	}
+	if (!override || target == presets.KindClaude) && rec.ClaudeTools != nil && req.ClaudeTools == nil {
+		set := append([]string{}, rec.ClaudeTools...)
+		req.ClaudeTools = &set
+	}
+
 	// Context files: a preset that disables them cannot be re-enabled by a
 	// request; a request that disabled them stays disabled.
 	if !override || fundiTarget {

@@ -668,6 +668,17 @@ func applySpawnSpecShaping(req *protocol.SpawnRequest, spec tools.SpawnSpec) {
 			req.MCPServers = *spec.MCPServers
 		}
 	}
+	// claude_mcp_servers and claude_tools ride as pointers: nil is "no
+	// request" (the spawn default applies) and a non-nil empty one is "none".
+	// The controller refuses either field on a kind other than claude.
+	if spec.ClaudeMCPServers != nil {
+		set := append([]string{}, (*spec.ClaudeMCPServers)...)
+		req.ClaudeMCPServers = &set
+	}
+	if spec.ClaudeTools != nil {
+		set := append([]string{}, (*spec.ClaudeTools)...)
+		req.ClaudeTools = &set
+	}
 	if spec.ContextFiles != nil && !*spec.ContextFiles {
 		req.NoContextFiles = true
 	}

@@ -501,6 +501,8 @@ func validateScriptSpawn(req protocol.SpawnRequest) error {
 		{"mcp_config", req.MCPConfig != ""},
 		{"mcp_servers", len(req.MCPServers) > 0},
 		{"mcp_servers", req.NoMCP},
+		{"claude_mcp_servers", req.ClaudeMCPServers != nil},
+		{"claude_tools", req.ClaudeTools != nil},
 		{"prompt_templates", len(req.PromptTemplates) > 0},
 		{"prompt_templates", req.NoPromptTemplates},
 		{"themes", len(req.Themes) > 0},

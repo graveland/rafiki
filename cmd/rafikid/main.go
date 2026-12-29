@@ -993,7 +993,13 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	var execPool *execpool.Pool
 	if execStore != nil {
 		execPool = execpool.New(execStore)
-		execPool.SetOnLost(ctrl.HandleExecutorLost)
+		// An executor's cached Claude Code listings die with its connection: a
+		// reconnected executor may come back on another image with another set
+		// of servers.
+		execPool.SetOnLost(func(id string) {
+			ctrl.dropClaudeToolListings(id)
+			ctrl.HandleExecutorLost(id)
+		})
 		ctrl.execPool = execPool
 		reg.MustRegister(newExecutorCollector(execPool))
 		ctrl.execPoolConn = execPool
@@ -1180,6 +1186,11 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			// to end by TestConnectOwnerIsolationOnTheConnectPlane in
 			// test/integration).
 			face.Control.SetOwnerGuardSource(ctrl.ownerGuardFor)
+			// The claude tool listing source: a claude child's machine is listed
+			// through its executor's AdminService, or in the daemon for a local
+			// child. Wired unconditionally: a daemon whose machine has no claude
+			// binary answers the listing's own error rather than looking unwired.
+			face.Control.SetClaudeToolLister(ctrl)
 			face.Control.SetModelLister(connectModels{c: ctrl})
 			// The provider-login surface: *providerCreds IS the backend (its
 			// method names match the seam), and it answers Unavailable with its

@@ -94,9 +94,14 @@ type SpawnSpec struct {
 	AppendSystemPrompt string
 	// Tools/Skills/MCPServers are TRI-STATE requests: nil = no request,
 	// non-nil empty = none, a list = exactly those (a subset of the preset's).
-	Tools      *[]string
-	Skills     *[]string
-	MCPServers *[]string
+	Tools  *[]string
+	Skills *[]string
+	// MCPServers selects the MCP servers rafiki provides; ClaudeMCPServers
+	// and ClaudeTools select Claude Code's own servers and built-in tools
+	// for a claude child. All three are TRI-STATE.
+	MCPServers       *[]string
+	ClaudeMCPServers *[]string
+	ClaudeTools      *[]string
 	// ContextFiles: nil = no request; false = skip context files.
 	ContextFiles *bool
 	// Pins are caller-supplied, not preset or fork pins.

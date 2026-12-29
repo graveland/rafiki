@@ -27,6 +27,17 @@
 # tests that pin it need to see what arrived.
 
 set -u
+# A tool listing (claudetools.List: -p with no stream-json input format) is
+# not a child launch: answer it with an empty run and no dump, so a listing
+# never shows up as a claude child dump.
+case "${1:-}" in
+  -p)
+    case " $* " in
+      *" --input-format "*) ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
 dir="${FAKE_CLAUDE_DIR:-/tmp/fake-claude-it}"
 mkdir -p "$dir" || exit 1
 {

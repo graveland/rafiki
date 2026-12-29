@@ -383,6 +383,9 @@ func (c *Controller) wireExecutorConnect(ctx context.Context, pool executorConne
 // executor (pending_resume.go): the sweep runs on every connect and leaves
 // still-unsatisfied children pended.
 func (c *Controller) onExecutorConnect(ctx context.Context, id string) {
+	// A new connection can be a new process on a new image, so any listing
+	// remembered for the old one is stale.
+	c.dropClaudeToolListings(id)
 	c.sweepPendingResumes()
 	// A launch waits on the connection ARRIVING, never on a poll: the
 	// installer's one-shot waiters for this executor fire here.
