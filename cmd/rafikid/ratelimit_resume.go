@@ -372,6 +372,13 @@ func (c *Controller) fireRateLimitResume(childID string, attempt int) {
 	if st.lastOKAt.After(st.limitedAt) {
 		return // a success post-dated the 429; nothing to resume
 	}
+	if c.claudeRelaunchHeld(childID) {
+		// A relaunch is restarting this child: nothing is delivered now and no
+		// attempt is spent. The relaunch re-arms the watch against the resumed
+		// child right after it is live (maybeRateLimitResume), so exactly one
+		// nudge goes out, to the process that is actually running.
+		return
+	}
 	switch snap.Status {
 	case protocol.StatusIdle, protocol.StatusExited:
 		// Idle: the failed turn settled and the child has been sitting on it.

@@ -236,6 +236,13 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 	defer func() {
 		if holding {
 			releaseHold()
+			// No resume happened on this path (put back, refusal, failure): a
+			// row the hold deferred must not wait for an unrelated later
+			// delivery. Deliver it now when the child is still live; an exited
+			// child's rows stay pending for a resume.
+			if _, live := c.cm.Get(childID); live {
+				go c.drainInbox(c.inbox, childID)
+			}
 		}
 	}()
 	if err := c.checkCompactionOpen(ctx, childID, false); err != nil {
@@ -505,6 +512,18 @@ func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapsh
 		return false
 	}
 	if c.claudeDeliveries.awaitingAnswer(childID) {
+		return false
+	}
+	// A user frame just written (a direct message or a daemon-pushed row) whose
+	// turn has produced no assistant frame or idle transition yet: claude is
+	// about to work on it even though the status still reads idle.
+	if c.claudeDeliveries.userFramePending(childID) {
+		return false
+	}
+	// A capture in flight is claude working on a request whose status has not
+	// flipped yet (a follow-up turn's first block, or a request after a task
+	// ended): not idle.
+	if c.captureFlights.inFlight(childID) {
 		return false
 	}
 	// A Task subagent or a background Bash command runs inside the claude

@@ -133,6 +133,40 @@ type claudeDeliveryRegistry struct {
 	// dying.
 	aborting map[string]bool
 	carried  map[string][]undelivered
+	// userWritten holds childIDs whose claude process was handed a user frame
+	// (a direct message or a daemon-pushed row) and has not yet answered it:
+	// an assistant frame or an idle transition clears it. A pushed row carries
+	// no delivery uuid, so awaitingAnswer cannot see it, and this mark is what
+	// keeps an idle relaunch from stopping the process before it reads one.
+	userWritten map[string]bool
+}
+
+// markUserWritten records that childID's claude process is being handed a user
+// frame. Call it BEFORE the write so an assistant frame racing the write
+// cannot clear a mark that lands after it.
+func (r *claudeDeliveryRegistry) markUserWritten(childID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.userWritten == nil {
+		r.userWritten = make(map[string]bool)
+	}
+	r.userWritten[childID] = true
+}
+
+// clearUserWritten drops the mark: claude answered (an assistant frame) or the
+// turn ended (an idle transition).
+func (r *claudeDeliveryRegistry) clearUserWritten(childID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.userWritten, childID)
+}
+
+// userFramePending reports whether childID was handed a user frame whose turn
+// has produced no assistant frame or idle transition yet.
+func (r *claudeDeliveryRegistry) userFramePending(childID string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.userWritten[childID]
 }
 
 // undelivered is a message a claude process was handed but never took into a
@@ -179,6 +213,7 @@ func (r *claudeDeliveryRegistry) beginLaunch(childID string) uint64 {
 	delete(r.accepted, childID)
 	delete(r.lastResponse, childID)
 	delete(r.reported, childID)
+	delete(r.userWritten, childID)
 	return gen
 }
 
@@ -604,6 +639,8 @@ func (c *Controller) publishClaudeDelivery(childID, rowID string) {
 // and for the same reason it only takes the registry's lock and logs after.
 func (c *Controller) claudeAssistantHook(childID string, gen uint64) func(string) {
 	return func(messageID string) {
+		// An assistant frame means claude read the user frame it was handed.
+		c.claudeDeliveries.clearUserWritten(childID)
 		logLinks(childID, c.claudeDeliveries.bind(childID, gen, messageID))
 	}
 }

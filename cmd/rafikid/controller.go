@@ -5916,6 +5916,15 @@ func (c *Controller) sendCaused(childID string, frame json.RawMessage, cause sen
 // sendFrame is the raw write path to a child. Everything that reaches a child
 // goes through here, INCLUDING inbox delivery — which is why it must never
 // call Send, on pain of infinite recursion.
+// isClaudeKind reports whether childID is a registered claude child.
+func (c *Controller) isClaudeKind(childID string) bool {
+	if c == nil || c.st == nil {
+		return false
+	}
+	snap, ok := c.st.Get(childID)
+	return ok && snap.Kind == protocol.KindClaude
+}
+
 func (c *Controller) sendFrame(childID string, frame json.RawMessage) error {
 	// new_session and switch_session are handled via kill+respawn rather than
 	// forwarded to pi (spec §5.1).
@@ -5940,7 +5949,17 @@ func (c *Controller) sendFrame(childID string, frame json.RawMessage) error {
 		return &connectapi.ControllerError{Code: protocol.ErrChildNotFound, Message: "child not found: " + childID}
 	}
 
+	// Mark a claude user frame BEFORE the write: the process may answer (an
+	// assistant frame) before Send returns, and a mark landing after that would
+	// stick. A failed write clears it below.
+	claudeFrame := c.isClaudeKind(childID)
+	if claudeFrame {
+		c.claudeDeliveries.markUserWritten(childID)
+	}
 	if err := ch.Send(frame); err != nil {
+		if claudeFrame {
+			c.claudeDeliveries.clearUserWritten(childID)
+		}
 		msg := err.Error()
 		if strings.Contains(msg, "backpressure") {
 			return &connectapi.ControllerError{Code: protocol.ErrBackpressure, Message: msg}
@@ -6539,6 +6558,8 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 		// stdout TurnEnd is published before the store shows this idle
 		// transition, so the TurnEnd hook can find the child still working.
 		c.cancelClaudeTaskEndFallback(childID)
+		// An idle transition ends the turn a marked user frame started.
+		c.claudeDeliveries.clearUserWritten(childID)
 		c.checkClaudeRelaunch(childID)
 		if c.evbuf != nil {
 			if isWorkingStatus(storePrev) {

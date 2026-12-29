@@ -26,6 +26,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -248,13 +249,22 @@ func TestClaudeRelaunchMidTurnEditAppliesOnIdleFromStdoutFrames(t *testing.T) {
 		ck.Require().NoError(err, "edit mid-turn (iteration %d)", i)
 		ck.Eq(oldPid, relaunchChildPid(t, c, id), "a mid-turn edit must not stop the running turn (iteration %d)", i)
 
+		started := time.Now()
 		awaitWithin(t, 15*time.Second, fmt.Sprintf("iteration %d: relaunch", i), func() bool {
 			ch, ok := c.cm.Get(id)
 			if !ok || ch.PID() == oldPid {
+				if time.Since(started) > 3*time.Second && time.Since(started) < 3*time.Second+20*time.Millisecond {
+					snap, _ := c.st.Get(id)
+					chStatus := "gone"
+					if ok {
+						chStatus = string(ch.Status())
+					}
+					c.claudeRelaunch.mu.Lock()
+					st := c.claudeRelaunch.children[id]
+					c.claudeRelaunch.mu.Unlock()
+					t.Logf("DEBUG stuck iter=%d status=%s snap=%s await=%v written=%v inflight=%v tasks=%v state=%+v", i, chStatus, snap.Status, c.claudeDeliveries.awaitingAnswer(id), c.claudeDeliveries.userFramePending(id), c.captureFlights.inFlight(id), c.claudeTasks.open(id), st)
+				}
 				return false
-			}
-			if ch.Status() != protocol.StatusIdle {
-				t.Logf("DEBUG iter %d status=%v", i, ch.Status())
 			}
 			return ch.Status() == protocol.StatusIdle
 		})
@@ -957,6 +967,18 @@ func TestClaudeRelaunchHeldByARafikiBackgroundJob(t *testing.T) {
 	relaunchArgvLines(t, argvLog, 2)
 }
 
+// rateWatchSnapshot reads childID's watch state under its lock: a test must
+// not read the state pointer's fields while a timer goroutine may write them.
+func rateWatchSnapshot(c *Controller, childID string) (known, armed bool, attempts int) {
+	c.rateWatch.mu.Lock()
+	defer c.rateWatch.mu.Unlock()
+	st := c.rateWatch.stateLocked(childID, false)
+	if st == nil {
+		return false, false, 0
+	}
+	return true, st.timer != nil, st.attempts
+}
+
 // A pending rate-limit auto-resume survives the relaunch stop and fires
 // against the resumed child.
 func TestClaudeRelaunchKeepsAPendingRateLimitResume(t *testing.T) {
@@ -967,7 +989,7 @@ func TestClaudeRelaunchKeepsAPendingRateLimitResume(t *testing.T) {
 	shrinkRateWatch(t, c)
 	oldPid := relaunchChildPid(t, c, id)
 	c.RateLimited(id, time.Now().Add(2*time.Second))
-	if st := c.rateWatch.state(id, false); st == nil || st.timer == nil {
+	if known, armed, _ := rateWatchSnapshot(c, id); !known || !armed {
 		t.Fatal("RateLimited did not arm a pending resume")
 	}
 
@@ -976,30 +998,53 @@ func TestClaudeRelaunchKeepsAPendingRateLimitResume(t *testing.T) {
 	ck.Require().NoError(err, "edit claude_tools")
 	relaunchWaitIdle(t, c, id, oldPid)
 	relaunchArgvLines(t, argvLog, 2)
-	if st := c.rateWatch.state(id, false); st == nil || (st.timer == nil && st.attempts == 0) {
+	if known, armed, attempts := rateWatchSnapshot(c, id); !known || (!armed && attempts == 0) {
 		t.Fatal("the relaunch stop dropped the pending rate-limit auto-resume")
 	}
 	ck.GreaterOrEqual(1, waitForResumePrompts(t, c, id, 1, 8*time.Second), "the resumed child never received the continuation prompt")
 }
 
-// relaunchParentSettle attaches a capturing event buffer to the fixture
-// controller and gives the child a parent, so a test can see the "exited"
-// settle the parent would be woken with.
-func relaunchParentSettle(t *testing.T, c *Controller, id string) (*clock.FakeClock, *capturedFlush) {
+// relaunchSettleFixture spawns a claude child whose controller has a capturing
+// event buffer attached BEFORE the spawn (a running controller's evbuf is read
+// by its child goroutines, so it must not be replaced after launch) and gives
+// the child a parent, so a test can see the "exited" settle the parent would
+// be woken with.
+func relaunchSettleFixture(t *testing.T, beforeEdit func(c *Controller, id string)) (*Controller, string, *clock.FakeClock, *capturedFlush) {
 	t.Helper()
+	ck := assert.NewAborting(t)
+	script, argvLog := argvLoggingClaude(t)
+	c := newTestController(t)
 	clk := clock.NewFakeClock(time.Unix(0, 0))
 	buf := eventbuf.New(eventbuf.Config{Debounce: 5 * time.Second}, clk)
 	cap := &capturedFlush{}
 	buf.SetFlush(cap.fn)
 	buf.SetBusy(func(string) bool { return false })
 	c.evbuf = buf
-	ck := assert.NewAborting(t)
+	c.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	c.st.Insert(&childstore.Session{ChildID: "c_coord", Status: protocol.StatusIdle, StartedAt: time.Now()})
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := c.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
 	ck.Require().NoError(c.st.Update(id, func(s *childstore.Session) {
 		s.Labels[childstore.LabelParent] = "c_coord"
 		s.Labels[childstore.LabelRoot] = "c_coord"
 	}), "give the child a parent")
-	c.st.Insert(&childstore.Session{ChildID: "c_coord", Status: protocol.StatusIdle, StartedAt: time.Now()})
-	return clk, cap
+	if beforeEdit != nil {
+		beforeEdit(c, id)
+	}
+	return c, id, clk, cap
 }
 
 func parentExitedSettles(cap *capturedFlush) int {
@@ -1022,10 +1067,7 @@ func parentExitedSettles(cap *capturedFlush) int {
 func TestClaudeRelaunchParentSettle(t *testing.T) {
 	ck := assert.NewAborting(t)
 	t.Run("success sends no exited settle", func(t *testing.T) {
-		servers := []string{"claude_ai_Linear"}
-		tools := []string{"Skill"}
-		c, id, _ := relaunchClaudeFixture(t, &servers, &tools)
-		clk, cap := relaunchParentSettle(t, c, id)
+		c, id, clk, cap := relaunchSettleFixture(t, nil)
 		oldPid := relaunchChildPid(t, c, id)
 		edited := []string{"Skill", "WebSearch"}
 		_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
@@ -1036,14 +1078,12 @@ func TestClaudeRelaunchParentSettle(t *testing.T) {
 	})
 
 	t.Run("failed resume still reports the exit", func(t *testing.T) {
-		servers := []string{"claude_ai_Linear"}
-		tools := []string{"Skill"}
-		c, id, _ := relaunchClaudeFixture(t, &servers, &tools)
-		clk, cap := relaunchParentSettle(t, c, id)
-		ck.Require().NoError(c.st.Update(id, func(s *childstore.Session) {
-			s.WorkspaceTools = ""
-			s.SecretSet = []string{"all"}
-		}), "make the resume refuse")
+		c, id, clk, cap := relaunchSettleFixture(t, func(c *Controller, id string) {
+			ck.Require().NoError(c.st.Update(id, func(s *childstore.Session) {
+				s.WorkspaceTools = ""
+				s.SecretSet = []string{"all"}
+			}), "make the resume refuse")
+		})
 		edited := []string{"Skill", "WebSearch"}
 		_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
 		ck.Require().NoError(err, "edit")
@@ -1095,4 +1135,210 @@ func TestClaudeRelaunchPendingEditWarnsAndKillResumeAppliesIt(t *testing.T) {
 	ck.Require().NoError(err, "resume")
 	lines := relaunchArgvLines(t, argvLog, 3)
 	ck.Eq("Skill,WebFetch", relaunchArgvFlag(lines[2], "--tools"), "kill and resume launches with the stored selection")
+}
+
+// A message deferred by the relaunch hold is delivered once when the edit is
+// put back under the claim and the relaunch is abandoned without a resume.
+func TestClaudeRelaunchPutBackDeliversTheDeferredMessageOnce(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchStdinClaude(t)
+	ctrl := newTestController(t)
+	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	gate.armed.Store(true)
+	ctrl.compactions = gate
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit claude_tools")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never reached its claim window")
+	}
+	const marker = "hello-put-back"
+	_, err = ctrl.connectInbox().Accept(t.Context(), inbox.Inbound{ChildID: id, Mode: inbox.ModePrompt, Text: marker})
+	ck.Require().NoError(err, "message accepted in the claim window")
+	ck.NotStrContains(readFileOrEmpty(stdinLog), marker, "held while the relaunch runs")
+
+	// Put the edit back before the claim is released: the relaunch ends with
+	// no resume, and the deferred row must deliver to the still-live child.
+	original := []string{"Skill"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &original})
+	ck.Require().NoError(err, "put the edit back")
+	close(gate.release)
+
+	awaitWithin(t, 15*time.Second, "the deferred message is delivered", func() bool {
+		return strings.Contains(readFileOrEmpty(stdinLog), marker)
+	})
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the deferred message is delivered exactly once")
+	ck.Eq(oldPid, relaunchChildPid(t, ctrl, id), "a put-back edit must not restart the child")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "a put-back edit launches nothing")
+}
+
+// relaunchSlowAnswerClaude logs stdin and, for each line, waits before
+// answering with an assistant frame and a result frame, so a test can see the
+// gap between the write and claude's own answer.
+func relaunchSlowAnswerClaude(t *testing.T) (script, argvLog, stdinLog string) {
+	t.Helper()
+	dir := t.TempDir()
+	script = filepath.Join(dir, "slowanswer.sh")
+	argvLog = filepath.Join(dir, "argv.log")
+	stdinLog = filepath.Join(dir, "stdin.log")
+	body := "#!/bin/bash\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
+		"echo \"$*\" >> " + argvLog + "\n" +
+		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fresh\",\"model\":\"claude-opus-4-8\"}'\n" +
+		"n=0\n" +
+		"while IFS= read -r line; do\n" +
+		"  printf '%s\\n' \"$line\" >> " + stdinLog + "\n" +
+		"  n=$((n+1))\n" +
+		"  sleep 0.6\n" +
+		"  printf '%s\\n' \"{\\\"type\\\":\\\"assistant\\\",\\\"message\\\":{\\\"id\\\":\\\"msg-$n\\\",\\\"role\\\":\\\"assistant\\\",\\\"model\\\":\\\"claude-opus-4-8\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"working\\\"}]}}\"\n" +
+		"  printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"fresh\",\"model\":\"claude-opus-4-8\"}'\n" +
+		"done\n" +
+		"while true; do sleep 0.05; done\n"
+	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
+	return script, argvLog, stdinLog
+}
+
+// A daemon-pushed row (no delivery uuid) written just before the hold is not
+// lost: the process that was handed it is allowed to answer before the
+// relaunch stops it, and the row is delivered exactly once.
+func TestClaudeRelaunchPushedRowHoldsUntilTheProcessAnswers(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchSlowAnswerClaude(t)
+	ctrl := newTestController(t)
+	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	const marker = "pushed-report"
+	_, err = ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{
+		ChildID: id, Mode: inbox.ModePrompt, Text: marker, Source: "subagents",
+	})
+	ck.Require().NoError(err, "accept a pushed row")
+	ck.Require().NoError(ctrl.inbox.Deliver(t.Context(), id, "subagents"), "deliver the pushed row")
+	awaitWithin(t, 5*time.Second, "the pushed row reaches the process", func() bool {
+		return strings.Contains(readFileOrEmpty(stdinLog), marker)
+	})
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit right after the pushed write")
+	time.Sleep(200 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, ctrl, id), "the process handed a pushed row must answer before the relaunch")
+
+	// The fake answers (assistant clears the mark, result ends the turn) and the
+	// idle transition then relaunches.
+	relaunchWaitIdle(t, ctrl, id, oldPid)
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the pushed row is delivered exactly once")
+}
+
+// A follow-up turn whose first request is in flight longer than the task-end
+// fallback is not killed: a capture in flight holds the relaunch.
+func TestClaudeRelaunchFollowUpInFlightLongerThanFallbackIsNotKilled(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	c.claudeTaskFallback = 80 * time.Millisecond
+	oldPid := relaunchChildPid(t, c, id)
+	gen := relaunchGen(t, c, id)
+	claudeTaskStarted(c, id, gen, "stopped1", "local_agent")
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit")
+
+	// The follow-up turn's request is in flight before the status flips.
+	permit, ok := c.ReserveCapture(t.Context(), server.CaptureIntake{Session: id, HasStore: true})
+	ck.Require().True(ok, "reserve the follow-up request's capture")
+	claudeTaskFinished(c, id, gen, "stopped1", "stopped")
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a follow-up request in flight must hold the relaunch past the fallback")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing launches while the follow-up request runs")
+
+	permit.Done()
+	publishTurnEnd(c, id)
+	relaunchWaitIdle(t, c, id, oldPid)
+	relaunchArgvLines(t, argvLog, 2)
+}
+
+// A rate-limit auto-resume whose timer fires while a relaunch holds the claim
+// is delivered once, against the resumed child, never as a second nudge.
+func TestClaudeRelaunchRateLimitTimerMidRelaunchNudgesOnce(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	shrinkRateWatch(t, c)
+	oldPid := relaunchChildPid(t, c, id)
+
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	gate.armed.Store(true)
+	c.compactions = gate
+	c.RateLimited(id, time.Now().Add(30*time.Millisecond))
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never reached its claim window")
+	}
+	time.Sleep(150 * time.Millisecond) // the rate-limit timer fires inside the claim window
+	close(gate.release)
+
+	relaunchWaitIdle(t, c, id, oldPid)
+	relaunchArgvLines(t, argvLog, 2)
+	awaitWithin(t, 10*time.Second, "the continuation prompt reaches the resumed child", func() bool {
+		ch, ok := c.cm.Get(id)
+		if !ok {
+			return false
+		}
+		for _, f := range ch.InSnapshot() {
+			if strings.Contains(string(f), rateLimitResumeText) {
+				return true
+			}
+		}
+		return false
+	})
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(1, waitForResumePrompts(t, c, id, 1, time.Second), "exactly one continuation prompt is delivered")
+	if _, _, attempts := rateWatchSnapshot(c, id); attempts > 1 {
+		t.Fatalf("a second rate-limit attempt was spent: %d", attempts)
+	}
 }
