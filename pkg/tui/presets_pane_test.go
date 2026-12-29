@@ -727,7 +727,7 @@ func TestPresetsPaneCapitalDIsTypableInATextRow(t *testing.T) {
 }
 
 // A paste is a second way into the form's inputs, so it is dropped while a
-// save runs exactly as the keys are — and it must not kick off a planned-spawn
+// save runs exactly as the keys are, and it must not kick off a planned-spawn
 // ask for the executor or tools-directory row either.
 func TestPresetsPanePasteIsIgnoredWhileASaveRuns(t *testing.T) {
 	ck := assert.NewCollecting(t)
