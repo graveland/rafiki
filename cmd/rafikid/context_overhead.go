@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -34,6 +35,10 @@ const (
 	// overheadGrowMinBytes is the smallest absolute growth that can raise the
 	// Grew warning, in addition to the relative floor.
 	overheadGrowMinBytes = 20000
+	// overheadLoadingKeyMarker keeps a prefix's first loading measurement in
+	// its own row, so a later settled measurement of the same prefix is stored
+	// and compared as its own measurement.
+	overheadLoadingKeyMarker = ":loading"
 )
 
 // resolveContextOverheadWarning reads the overhead warning level. A fraction
@@ -58,6 +63,7 @@ type overheadChild struct {
 	key      string
 	tokens   int64
 	warning  string
+	loading  bool
 	hasState bool
 }
 
@@ -96,6 +102,12 @@ func (o *overheadObserver) observe(childID string) {
 	}
 
 	o.mu.Lock()
+	// Re-check under the lock: drop runs after st.Delete, so a Close that
+	// landed between the first check and here must not leave an entry behind.
+	if snap, ok := o.c.st.Get(childID); !ok || snap.Native || snap.Kind == protocol.KindScript {
+		o.mu.Unlock()
+		return
+	}
 	if o.children == nil {
 		o.children = make(map[string]*overheadChild)
 	}
@@ -142,7 +154,8 @@ func (o *overheadObserver) run(childID string) {
 func (o *overheadObserver) measureSafely(childID string) {
 	defer func() {
 		if r := recover(); r != nil {
-			warnDBFailure("context overhead observation panicked", fmt.Errorf("panic: %T", r), "childId", childID)
+			warnDBFailure("context overhead observation panicked", fmt.Errorf("panic: %T", r),
+				"childId", childID, "panicType", fmt.Sprintf("%T", r))
 		}
 	}()
 	ctx, cancel := context.WithTimeout(o.c.controlContext(), overheadObserveTimeout)
@@ -152,8 +165,30 @@ func (o *overheadObserver) measureSafely(childID string) {
 		fn = o.c.measureOverhead
 	}
 	if err := fn(ctx, childID); err != nil {
-		warnDBFailure("context overhead observation", err, "childId", childID)
+		attrs := []any{"childId", childID, "errorType", fmt.Sprintf("%T", err)}
+		var staged *overheadStageError
+		if errors.As(err, &staged) {
+			attrs = append(attrs, "stage", staged.stage)
+		}
+		warnDBFailure("context overhead observation", err, attrs...)
 	}
+}
+
+// overheadStageError names the step a measurement failed in, without putting
+// any error text or content into the log line.
+type overheadStageError struct {
+	stage string
+	err   error
+}
+
+func (e *overheadStageError) Error() string { return e.stage + ": " + e.err.Error() }
+func (e *overheadStageError) Unwrap() error { return e.err }
+
+func overheadStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &overheadStageError{stage: stage, err: err}
 }
 
 // lastKey returns the measure key of the last remembered measurement, or ""
@@ -171,6 +206,30 @@ func (o *overheadObserver) lastKey(childID string) string {
 	return ch.key
 }
 
+// lastLoading reports whether the remembered measurement was taken while the
+// conversation was still loading (fewer than three assistant messages).
+func (o *overheadObserver) lastLoading(childID string) bool {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	ch := o.children[childID]
+	return ch != nil && ch.hasState && ch.loading
+}
+
+// matches reports whether the child's remembered measurement is exactly the
+// given measure key and loading state.
+func (o *overheadObserver) matches(childID, key string, loading bool) bool {
+	if o == nil {
+		return false
+	}
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	ch := o.children[childID]
+	return ch != nil && ch.hasState && ch.key == key && ch.loading == loading
+}
+
 // state returns the child's remembered overhead total and warning. ok is false
 // until the child has been measured or seeded from a stored row.
 func (o *overheadObserver) state(childID string) (tokens int64, warning string, ok bool) {
@@ -186,9 +245,9 @@ func (o *overheadObserver) state(childID string) (tokens int64, warning string, 
 	return ch.tokens, ch.warning, true
 }
 
-// setState records the result of a measurement, unless the child was forgotten
-// while it ran.
-func (o *overheadObserver) setState(childID, key string, tokens int64, warning string) {
+// setState records the result of a measurement. A child forgotten while it ran
+// stays forgotten: the entry is created only while the child is still live.
+func (o *overheadObserver) setState(childID, key string, tokens int64, warning string, loading bool) {
 	if o == nil {
 		return
 	}
@@ -196,11 +255,22 @@ func (o *overheadObserver) setState(childID, key string, tokens int64, warning s
 	defer o.mu.Unlock()
 	ch := o.children[childID]
 	if ch == nil {
-		return
+		if o.c == nil || o.c.st == nil {
+			return
+		}
+		if _, ok := o.c.st.Get(childID); !ok {
+			return
+		}
+		if o.children == nil {
+			o.children = make(map[string]*overheadChild)
+		}
+		ch = &overheadChild{}
+		o.children[childID] = ch
 	}
 	ch.key = key
 	ch.tokens = tokens
 	ch.warning = warning
+	ch.loading = loading
 	ch.hasState = true
 }
 
@@ -237,6 +307,7 @@ func (o *overheadObserver) seed(rows map[string]ctxoverheaddb.Row) {
 		ch.key = row.MeasureKey
 		ch.tokens = row.OverheadTokens
 		ch.warning = row.Warning
+		ch.loading = row.Loading
 		ch.hasState = true
 	}
 }
@@ -269,47 +340,60 @@ func (c *Controller) seedContextOverhead(ctx context.Context) {
 }
 
 // measureOverhead records one measurement for a child's newest completed turn.
-// It stops when the turn names no request envelope or the conversation already
-// measured the same prefix and root.
+// It stops when the turn names no request envelope or the child already holds
+// the same settled measurement for this prefix and root.
 func (c *Controller) measureOverhead(ctx context.Context, childID string) error {
 	snap, ok := c.st.Get(childID)
 	if !ok || snap.Native || snap.Kind == protocol.KindScript {
 		return nil
 	}
-	convID := c.conversationIDForChild(snap)
+	convID, err := c.lookupChildConversation(ctx, snap)
+	if err != nil {
+		return overheadStage("conversation lookup", err)
+	}
 	if convID == "" {
 		return nil
 	}
 	store := ctxoverheaddb.New(c.pool)
 	turn, ok, err := store.LastTurn(ctx, convID)
 	if err != nil {
-		return err
+		return overheadStage("last turn", err)
 	}
 	if !ok || turn.PrefixKey == "" {
 		return nil
 	}
 	path, err := c.convs.Open(convID).RequestAt(ctx, turn.HeadID, turn.TrimFrom, turn.TrimTo)
 	if err != nil {
-		return err
+		return overheadStage("request path", err)
 	}
 	rootID := ""
 	if len(path) > 0 {
 		rootID = path[0].ID
 	}
-	measureKey := turn.PrefixKey + ":" + rootID
-	if measureKey == c.overhead.lastKey(childID) {
+	baseKey := turn.PrefixKey + ":" + rootID
+	// Skip before measuring only when a settled measurement already holds this
+	// prefix and root. A loading measurement re-measures until it settles, so
+	// the first real growth in a session is still compared.
+	if c.overhead.matches(childID, baseKey, false) {
 		return nil
 	}
 	envelope, ok, err := store.Envelope(ctx, convID, turn)
 	if err != nil {
-		return err
+		return overheadStage("envelope", err)
 	}
 	if !ok {
 		return nil
 	}
 	report, err := ctxbreakdown.Measure(envelope, path, turn.PromptTokens)
 	if err != nil {
-		return err
+		return overheadStage("measure", err)
+	}
+	measureKey := baseKey
+	if report.Loading {
+		measureKey += overheadLoadingKeyMarker
+	}
+	if c.overhead.matches(childID, measureKey, report.Loading) {
+		return nil
 	}
 
 	window, _, known := c.childContextWindow(snap)
@@ -320,7 +404,7 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 	if !report.Loading {
 		own, err = store.InConversation(ctx, convID)
 		if err != nil {
-			return err
+			return overheadStage("own rows", err)
 		}
 	}
 	signature := overheadSignature(snap)
@@ -328,7 +412,7 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 	if signature != "" {
 		prev, err = store.PreviousLaunch(ctx, signature, convID)
 		if err != nil {
-			return err
+			return overheadStage("previous launch", err)
 		}
 	}
 	warning := overheadWarning(report, window, c.contextOverheadWarning, own, prev)
@@ -341,7 +425,7 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 	}
 	raw, err := json.Marshal(groups)
 	if err != nil {
-		return err
+		return overheadStage("store groups", err)
 	}
 	if _, err := store.Insert(ctx, ctxoverheaddb.Row{
 		ConversationID: convID,
@@ -353,9 +437,9 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 		Groups:         raw,
 		Warning:        warning,
 	}); err != nil {
-		return err
+		return overheadStage("insert", err)
 	}
-	c.overhead.setState(childID, measureKey, report.OverheadTokens, warning)
+	c.overhead.setState(childID, measureKey, report.OverheadTokens, warning, report.Loading)
 	return nil
 }
 
@@ -511,10 +595,10 @@ func (c *Controller) applyContextOverhead(sum *protocol.ChildSummary, childID st
 	sum.ContextOverheadWarning = warning
 }
 
-// ContextBreakdown satisfies connectapi.ContextBreakdowner. It measures the
-// child's last completed request from stored data and stores nothing.
 var _ connectapi.ContextBreakdowner = (*Controller)(nil)
 
+// ContextBreakdown satisfies connectapi.ContextBreakdowner. It measures the
+// child's last completed request from stored data and stores nothing.
 func (c *Controller) ContextBreakdown(ctx context.Context, childID string) (*rafikiv1.GetContextBreakdownResponse, error) {
 	if c.st == nil {
 		return nil, nil
@@ -529,7 +613,10 @@ func (c *Controller) ContextBreakdown(ctx context.Context, childID string) (*raf
 	if c.pool == nil || c.convs == nil {
 		return nil, nil
 	}
-	convID := c.conversationIDForChild(snap)
+	convID, err := c.lookupChildConversation(ctx, snap)
+	if err != nil {
+		return nil, err
+	}
 	if convID == "" {
 		return nil, nil
 	}

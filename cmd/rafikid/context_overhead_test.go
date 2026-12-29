@@ -5,17 +5,22 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
-	"go.graveland.dev/rafiki/pkg/conv"
+	convpkg "go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/ctxbreakdown"
 	"go.graveland.dev/rafiki/pkg/ctxoverheaddb"
+	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
@@ -215,7 +220,7 @@ func overheadTestController(t *testing.T) *Controller {
 	// A non-nil pool and conv store pass observe's daemon checks; the test's
 	// measureFn replaces the measurement itself.
 	c.pool = &pgxpool.Pool{}
-	c.convs = conv.NewStore(nil, conv.Options{})
+	c.convs = convpkg.NewStore(nil, convpkg.Options{})
 	return c
 }
 
@@ -424,4 +429,380 @@ func TestContextOverheadSeededFromStore(t *testing.T) {
 
 	_, _, missingOK := c.overhead.state(missingID)
 	ck.False(missingOK, "a stored row for a child this daemon does not hold must not be seeded")
+}
+
+func overheadMeasureFixture(t *testing.T) (*Controller, *pgxpool.Pool) {
+	t.Helper()
+	pool := scratchPool(t)
+	c := newTestController(t)
+	c.pool = pool
+	c.convs = convStoreFor(t, pool)
+	c.contextOverheadWarning = defaultContextOverheadWarning
+	return c, pool
+}
+
+func insertOverheadConversation(t *testing.T, pool *pgxpool.Pool, externalRef string) string {
+	t.Helper()
+	var id string
+	err := pool.QueryRow(context.Background(),
+		`INSERT INTO conversations.conversation (origin_entrypoint, driven_by, external_ref)
+		 VALUES ('test','client', nullif($1::text,'')) RETURNING id::text`, externalRef).Scan(&id)
+	assert.NewAborting(t).NoError(err, "insert overhead conversation")
+	return id
+}
+
+func insertOverheadTurn(t *testing.T, pool *pgxpool.Pool, convID, headID, prefixKey string, prefixContent []byte, inputTokens int64, at time.Time) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	var ordinal int
+	ck.NoError(pool.QueryRow(context.Background(),
+		`SELECT coalesce(max(ordinal)+1, 0) FROM conversations.conversation_turn WHERE conversation_id=$1::uuid`,
+		convID).Scan(&ordinal), "next overhead turn ordinal")
+	var content any
+	if len(prefixContent) > 0 {
+		content = prefixContent
+	}
+	_, err := pool.Exec(context.Background(), `
+		INSERT INTO conversations.conversation_turn
+		  (conversation_id, ordinal, status, request_head_id, input_tokens, prefix_key, prefix_content, created_at)
+		VALUES ($1::uuid, $2, 'complete', $3::uuid, $4, nullif($5::text,''), $6::jsonb, $7)`,
+		convID, ordinal, headID, inputTokens, prefixKey, content, at)
+	ck.NoError(err, "insert overhead turn")
+}
+
+func appendOverheadUser(t *testing.T, pool *pgxpool.Pool, convID, text string) string {
+	t.Helper()
+	return appendNode(t, pool, convID, anthropic.NewUserMessage(anthropic.NewTextBlock(text)), nil).ID
+}
+
+func appendOverheadAssistant(t *testing.T, pool *pgxpool.Pool, convID, text string) string {
+	t.Helper()
+	return appendNode(t, pool, convID, anthropic.NewAssistantMessage(anthropic.NewTextBlock(text)), nil).ID
+}
+
+func overheadEnvelope(t *testing.T, tools ...map[string]any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"model":  "m",
+		"system": "overhead system prompt",
+		"tools":  tools,
+	})
+	assert.NewAborting(t).NoError(err, "marshal overhead envelope")
+	return raw
+}
+
+func storedOverheadGroups(t *testing.T, row ctxoverheaddb.Row) []ctxbreakdown.Group {
+	t.Helper()
+	var groups []ctxbreakdown.Group
+	assert.NewAborting(t).NoError(json.Unmarshal(row.Groups, &groups), "unmarshal stored overhead groups")
+	return groups
+}
+
+func TestContextOverheadMeasureDedupsAndDistinguishesRoots(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, pool := overheadMeasureFixture(t)
+	ctx := context.Background()
+	store := ctxoverheaddb.New(pool)
+
+	conv := insertOverheadConversation(t, pool, "")
+	const childID = "c_overhead_dedup"
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindFundi, Status: protocol.StatusIdle,
+		SessionID: conv, StartedAt: time.Now(),
+	})
+	root := appendOverheadUser(t, pool, conv, "hi")
+	appendOverheadAssistant(t, pool, conv, "a1")
+	appendOverheadAssistant(t, pool, conv, "a2")
+	head := appendOverheadAssistant(t, pool, conv, "a3")
+	envelope := overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": "short",
+	})
+	now := time.Now()
+	insertOverheadTurn(t, pool, conv, head, "prefix-1", envelope, 1000, now)
+
+	ck.NoError(c.measureOverhead(ctx, childID), "first measure")
+	rows, err := store.InConversation(ctx, conv)
+	ck.NoError(err, "rows")
+	ck.Require().Len(rows, 1, "one measurement stored")
+	row := rows[0]
+	ck.Eq("prefix-1:"+root, row.MeasureKey, "measure key names the prefix and root")
+	ck.False(row.Loading, "three assistants is a settled measurement")
+	groups := storedOverheadGroups(t, row)
+	ck.True(len(groups) > 0, "stored groups")
+	var sawLinear, sawSystem bool
+	for _, g := range groups {
+		ck.Eq("overhead", g.Section, "stored group %s/%s must be an overhead group", g.Kind, g.Name)
+		if g.Kind == "tools" && g.Name == "linear" {
+			sawLinear = true
+		}
+		if g.Kind == "system" {
+			sawSystem = true
+		}
+	}
+	ck.True(sawLinear, "stored groups must include the linear tools group")
+	ck.True(sawSystem, "stored groups must include the system group")
+	tokens, _, ok := c.overhead.state(childID)
+	ck.True(ok, "in-memory state")
+	ck.Eq(row.OverheadTokens, tokens, "in-memory tokens")
+	ck.Eq(row.MeasureKey, c.overhead.lastKey(childID), "in-memory key")
+	ck.False(c.overhead.lastLoading(childID), "in-memory loading state")
+
+	ck.NoError(c.measureOverhead(ctx, childID), "second measure of the same key")
+	rows, err = store.InConversation(ctx, conv)
+	ck.NoError(err, "rows after repeat")
+	ck.Len(rows, 1, "the same settled key must not add a row")
+
+	boundary := appendBoundary(t, pool, conv, convpkg.KindCompactionSummary)
+	insertOverheadTurn(t, pool, conv, boundary.ID, "prefix-1", nil, 1000, now.Add(time.Minute))
+	ck.NoError(c.measureOverhead(ctx, childID), "measure a new root")
+	rows, err = store.InConversation(ctx, conv)
+	ck.NoError(err, "rows after new root")
+	ck.Require().Len(rows, 2, "a new root under the same prefix must add a row")
+	ck.Eq("prefix-1:"+boundary.ID+overheadLoadingKeyMarker, rows[1].MeasureKey,
+		"the new root's key differs through path[0]")
+
+	emptyConv := insertOverheadConversation(t, pool, "")
+	const emptyChild = "c_overhead_empty_prefix"
+	c.st.Insert(&childstore.Session{
+		ChildID: emptyChild, Kind: protocol.KindFundi, Status: protocol.StatusIdle,
+		SessionID: emptyConv, StartedAt: time.Now(),
+	})
+	emptyRoot := appendOverheadUser(t, pool, emptyConv, "hi")
+	insertOverheadTurn(t, pool, emptyConv, emptyRoot, "", envelope, 100, now)
+	ck.NoError(c.measureOverhead(ctx, emptyChild), "measure a turn without a prefix key")
+	emptyRows, err := store.InConversation(ctx, emptyConv)
+	ck.NoError(err, "empty prefix rows")
+	ck.Len(emptyRows, 0, "an empty prefix key must stop before measuring")
+	_, _, emptyOK := c.overhead.state(emptyChild)
+	ck.False(emptyOK, "an empty prefix key must leave no state")
+}
+
+func TestContextOverheadMeasureRemeasuresLoadingPrefix(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, pool := overheadMeasureFixture(t)
+	ctx := context.Background()
+	store := ctxoverheaddb.New(pool)
+
+	conv := insertOverheadConversation(t, pool, "")
+	const childID = "c_overhead_loading"
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindFundi, Status: protocol.StatusIdle,
+		SessionID: conv, StartedAt: time.Now(),
+	})
+	root := appendOverheadUser(t, pool, conv, "hi")
+	envelope := overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": strings.Repeat("d", 200),
+	})
+	now := time.Now()
+	insertOverheadTurn(t, pool, conv, root, "key-load", envelope, 100, now)
+
+	ck.NoError(c.measureOverhead(ctx, childID), "loading measurement")
+	rows, err := store.InConversation(ctx, conv)
+	ck.NoError(err, "rows after loading")
+	ck.Require().Len(rows, 1, "loading measurement stored")
+	loadingRow := rows[0]
+	ck.True(loadingRow.Loading, "the first measurement is loading")
+	ck.Eq("key-load:"+root+overheadLoadingKeyMarker, loadingRow.MeasureKey,
+		"a loading row's key carries the loading marker")
+	tokens, _, ok := c.overhead.state(childID)
+	ck.True(ok, "loading state")
+	ck.Eq(loadingRow.OverheadTokens, tokens, "loading in-memory tokens")
+	ck.Eq(loadingRow.MeasureKey, c.overhead.lastKey(childID), "loading in-memory key")
+	ck.True(c.overhead.lastLoading(childID), "loading flag")
+
+	appendOverheadAssistant(t, pool, conv, "a1")
+	appendOverheadAssistant(t, pool, conv, "a2")
+	head := appendOverheadAssistant(t, pool, conv, "a3")
+	insertOverheadTurn(t, pool, conv, head, "key-load", nil, 300, now.Add(time.Minute))
+
+	ck.NoError(c.measureOverhead(ctx, childID), "settled measurement of the same prefix")
+	rows, err = store.InConversation(ctx, conv)
+	ck.NoError(err, "rows after settling")
+	ck.Require().Len(rows, 2, "the same prefix measured non-loading must add a settled row")
+	settledRow := rows[1]
+	ck.False(settledRow.Loading, "the second row is settled")
+	ck.Eq("key-load:"+root, settledRow.MeasureKey, "the settled row uses the base key")
+	ck.NotEq(loadingRow.OverheadTokens, settledRow.OverheadTokens, "the settled tokens differ from the loading tokens")
+	tokens, warning, ok := c.overhead.state(childID)
+	ck.True(ok, "settled state")
+	ck.Eq(settledRow.OverheadTokens, tokens, "in-memory tokens updated to the settled row")
+	ck.Eq(settledRow.Warning, warning, "in-memory warning updated to the settled row")
+	ck.Eq(settledRow.MeasureKey, c.overhead.lastKey(childID), "settled in-memory key")
+	ck.False(c.overhead.lastLoading(childID), "settled loading flag")
+
+	insertOverheadTurn(t, pool, conv, head, "key-load", nil, 999, now.Add(2*time.Minute))
+	ck.NoError(c.measureOverhead(ctx, childID), "and the same settled key again")
+	rows, err = store.InConversation(ctx, conv)
+	ck.NoError(err, "rows after repeat settled")
+	ck.Len(rows, 2, "a later settled key must be skipped")
+	tokens, _, ok = c.overhead.state(childID)
+	ck.True(ok, "state after repeat")
+	ck.Eq(settledRow.OverheadTokens, tokens, "repeated settled turn must not change the state")
+}
+
+func TestContextOverheadMeasureUsesPreviousLaunchBaseline(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, pool := overheadMeasureFixture(t)
+	ctx := context.Background()
+	store := ctxoverheaddb.New(pool)
+	now := time.Now()
+
+	baseline := childstore.Snapshot{
+		ChildID:        "c_overhead_prev_old",
+		Kind:           protocol.KindClaude,
+		OwnerUserID:    "u_overhead",
+		WorkspaceTools: protocol.WorkspaceToolsRafiki,
+		MCPServers:     []string{"linear"},
+		Labels:         map[string]string{"rafiki/executor": "machine-a"},
+	}
+	signature := overheadSignature(baseline)
+	ck.Len(signature, 64, "baseline signature")
+	convOld := insertOverheadConversation(t, pool, baseline.ChildID)
+	baselineGroups, err := json.Marshal([]ctxbreakdown.Group{
+		warningGroup("tools", "linear", 20, 200_000, 40_000),
+	})
+	ck.NoError(err, "marshal baseline groups")
+	inserted, err := store.Insert(ctx, ctxoverheaddb.Row{
+		ConversationID: convOld,
+		ChildID:        baseline.ChildID,
+		MeasureKey:     "old:root",
+		Signature:      signature,
+		Loading:        false,
+		OverheadTokens: 40_000,
+		Groups:         baselineGroups,
+	})
+	ck.NoError(err, "insert baseline row")
+	ck.True(inserted, "baseline row must be new")
+
+	current := baseline
+	current.ChildID = "c_overhead_prev_new"
+	ck.Eq(signature, overheadSignature(current), "the two launches share a signature")
+	convNew := insertOverheadConversation(t, pool, current.ChildID)
+	c.st.Insert(&childstore.Session{
+		ChildID: current.ChildID, Kind: protocol.KindClaude,
+		OwnerUserID: current.OwnerUserID, WorkspaceTools: current.WorkspaceTools,
+		MCPServers: append([]string(nil), current.MCPServers...),
+		Labels:     map[string]string{"rafiki/executor": "machine-a"},
+		Status:     protocol.StatusIdle, StartedAt: now,
+	})
+	appendOverheadUser(t, pool, convNew, "hi")
+	appendOverheadAssistant(t, pool, convNew, "a1")
+	appendOverheadAssistant(t, pool, convNew, "a2")
+	head := appendOverheadAssistant(t, pool, convNew, "a3")
+	envelope := overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": strings.Repeat("x", 260_000),
+	})
+	insertOverheadTurn(t, pool, convNew, head, "prefix-new", envelope, 145_000, now)
+
+	ck.NoError(c.measureOverhead(ctx, current.ChildID), "measure the new launch")
+	rows, err := store.InConversation(ctx, convNew)
+	ck.NoError(err, "new launch rows")
+	ck.Require().Len(rows, 1, "new launch measurement")
+	row := rows[0]
+	ck.Eq(signature, row.Signature, "stored signature")
+	ck.StrContains(row.Warning, "linear grew from 40k to ", "previous-launch Grew warning")
+	ck.StrContains(row.Warning, " tokens", "warning must carry the new token total")
+	_, warning, ok := c.overhead.state(current.ChildID)
+	ck.True(ok, "in-memory state")
+	ck.Eq(row.Warning, warning, "in-memory warning")
+}
+
+func TestContextOverheadResolveWarningTable(t *testing.T) {
+	t.Run("unset uses the default", func(t *testing.T) {
+		prev, had := os.LookupEnv(paths.ContextOverheadWarning)
+		assert.NewAborting(t).NoError(os.Unsetenv(paths.ContextOverheadWarning), "unset env")
+		t.Cleanup(func() {
+			if had {
+				_ = os.Setenv(paths.ContextOverheadWarning, prev)
+			} else {
+				_ = os.Unsetenv(paths.ContextOverheadWarning)
+			}
+		})
+		assert.NewCollecting(t).Eq(0.15, resolveContextOverheadWarning(), "unset env")
+	})
+	cases := []struct {
+		name  string
+		value string
+		want  float64
+	}{
+		{"zero disables", "0", 0},
+		{"fraction", "0.25", 0.25},
+		{"one", "1", 1},
+		{"negative", "-0.1", 0.15},
+		{"above one", "1.5", 0.15},
+		{"not a number", "nope", 0.15},
+		{"NaN", "NaN", 0.15},
+		{"positive infinity", "+Inf", 0.15},
+		{"empty", "", 0.15},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(paths.ContextOverheadWarning, tc.value)
+			assert.NewCollecting(t).Eq(tc.want, resolveContextOverheadWarning(), tc.value)
+		})
+	}
+}
+
+func TestContextOverheadCloseDropsState(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	const childID = "c_overhead_close"
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindFundi, Status: protocol.StatusExited, StartedAt: time.Now(),
+	})
+	c.overhead.seed(map[string]ctxoverheaddb.Row{
+		childID: {MeasureKey: "k:root", OverheadTokens: 10, Warning: "w"},
+	})
+	_, _, ok := c.overhead.state(childID)
+	ck.True(ok, "seeded before close")
+	ck.NoError(c.Close(childID), "Close")
+	_, _, ok = c.overhead.state(childID)
+	ck.False(ok, "Close must drop the child's in-memory overhead state")
+	ck.Eq("", c.overhead.lastKey(childID), "dropped measure key")
+	c.overhead.setState(childID, "k:late", 1, "", false)
+	_, _, ok = c.overhead.state(childID)
+	ck.False(ok, "a measurement finishing after Close must not resurrect the entry")
+}
+
+func TestContextOverheadLookupErrorsAreReturned(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _ := overheadMeasureFixture(t)
+	const childID = "c_overhead_lookup_err"
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindClaude, Status: protocol.StatusIdle, StartedAt: time.Now(),
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err := c.ContextBreakdown(ctx, childID)
+	ck.Require().Error(err, "a conversation lookup failure must be returned, not answered as no turn")
+	ck.NotStrContains(err.Error(), "has not completed", "a lookup error is not the no-turn answer")
+
+	err = c.measureOverhead(ctx, childID)
+	ck.Require().Error(err, "measureOverhead must return a lookup failure")
+	var staged *overheadStageError
+	ck.True(errors.As(err, &staged) && staged.stage == "conversation lookup",
+		"the error must name the conversation lookup stage: %v", err)
+}
+
+func TestContextOverheadSummaryCarriesTokensAndWarning(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	const (
+		childID = "c_overhead_summary"
+		warning = "overhead is 27% of the context window (270k tokens)"
+	)
+	c.overhead.seed(map[string]ctxoverheaddb.Row{
+		childID: {MeasureKey: "k:root", OverheadTokens: 270_000, Warning: warning},
+	})
+	var sum protocol.ChildSummary
+	c.applyContextOverhead(&sum, childID)
+	ck.Require().NotNil(sum.ContextOverheadTokens, "measured tokens")
+	ck.Eq(int64(270_000), *sum.ContextOverheadTokens, "tokens")
+	ck.Eq(warning, sum.ContextOverheadWarning, "warning string")
+
+	var none protocol.ChildSummary
+	c.applyContextOverhead(&none, "c_unmeasured")
+	ck.Nil(none.ContextOverheadTokens, "unmeasured tokens stay absent")
+	ck.Eq("", none.ContextOverheadWarning, "unmeasured warning is empty")
 }
