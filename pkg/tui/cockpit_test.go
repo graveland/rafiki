@@ -1691,6 +1691,7 @@ func TestHelpPageNamesEveryInputAndRailKey(t *testing.T) {
 	k := c.keys
 	for _, b := range []key.Binding{k.Send, k.Queue, k.Newline, k.ClipboardPaste, k.ClearInput, k.ClearAll, k.Abort,
 		k.SelectUp, k.FoldLeft, k.Commit, k.NewAgent, k.EndAgent, k.CloseAllExited, k.Resume, k.EditBudget, k.Rename, k.Escape,
+		k.SecretsPane, k.PresetsPane,
 		k.ToggleRail, k.SearchToggle, k.ToggleImages, k.ExpandArgs, k.Redraw, k.Quit} {
 		ck.StrContains(help, b.Help().Key, "the help page is missing a key")
 	}

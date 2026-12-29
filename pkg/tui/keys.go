@@ -116,6 +116,10 @@ type keyMap struct {
 	// like the other management verbs: a global ctrl chord would be a
 	// character you can no longer type in the prompt.
 	SecretsPane key.Binding
+	// PresetsPane opens the preset list. Same bare rail letter as SecretsPane:
+	// the rail is where the cockpit keeps its verbs, and every free ctrl chord
+	// is a character the prompt loses.
+	PresetsPane key.Binding
 	SwitchModel key.Binding
 	MarkRead    key.Binding
 	MarkAllRead key.Binding
@@ -322,6 +326,9 @@ func defaultKeyMap() keyMap {
 		// per-agent, but the rail is the only pane where a bare letter costs
 		// nothing, and every free ctrl chord is a character the prompt loses.
 		SecretsPane: key.NewBinding(key.WithKeys("s"), key.WithHelp("s", "secrets")),
+		// p for presets: like s, an owner-wide list rather than a per-agent
+		// verb, and free on the rail today.
+		PresetsPane: key.NewBinding(key.WithKeys("p"), key.WithHelp("p", "presets")),
 		// Capital M, like capital R: the switch CLOSES the old conversation
 		// once the fork lands, so it carries the heavier capitals. Lowercase
 		// letters are the read-only rail actions. Like f, an over-window

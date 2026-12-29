@@ -151,6 +151,18 @@ func selectModels(all []*rafikiv1.ModelRow, query string, v modelView) []*rafiki
 	return out
 }
 
+// pickerTarget names the form the model picker was opened from, so a chosen
+// model lands in the form that asked and closing it returns there. Two forms
+// have a model row: the spawn form and the preset form.
+type pickerTarget int
+
+const (
+	// pickerSpawnForm is the create form's model row.
+	pickerSpawnForm pickerTarget = iota
+	// pickerPresetForm is a preset form's model row.
+	pickerPresetForm
+)
+
 // modelPicker browses what the daemon says it can run.
 //
 // The rows come from the Connect ListModels RPC, which is scoped by KIND: a
@@ -160,6 +172,9 @@ func selectModels(all []*rafikiv1.ModelRow, query string, v modelView) []*rafiki
 // the answer.
 type modelPicker struct {
 	kind string
+	// target is the form that opened this picker: the one a chosen model is
+	// written to, and the one that is showing underneath when it closes.
+	target pickerTarget
 
 	all    []*rafikiv1.ModelRow
 	rows   []*rafikiv1.ModelRow // filtered + sorted view of all
@@ -172,7 +187,7 @@ type modelPicker struct {
 	err     string
 }
 
-func newModelPicker(kind, seed string, all []*rafikiv1.ModelRow, loaded bool, err string, v modelView) *modelPicker {
+func newModelPicker(kind, seed string, all []*rafikiv1.ModelRow, loaded bool, err string, v modelView, target pickerTarget) *modelPicker {
 	in := textinput.New()
 	in.Prompt = ""
 	in.CharLimit = 0
@@ -186,7 +201,7 @@ func newModelPicker(kind, seed string, all []*rafikiv1.ModelRow, loaded bool, er
 	// A known failure is NOT a loading state. Without the err guard a picker
 	// opened after a failed fetch shows "asking the daemon…" forever, hiding
 	// the one thing that explains why the list is empty.
-	p := &modelPicker{kind: kind, filter: in, all: all, loading: !loaded && err == "", err: err}
+	p := &modelPicker{kind: kind, target: target, filter: in, all: all, loading: !loaded && err == "", err: err}
 	p.apply(v)
 	return p
 }
@@ -682,10 +697,20 @@ func (c *Cockpit) handlePickerKey(msg tea.KeyPressMsg, window int) (tea.Model, t
 		c.picker = nil
 		return c, nil
 	case "enter":
-		if id := p.selected(); id != "" {
+		id := p.selected()
+		c.picker = nil
+		if p.target == pickerPresetForm {
+			// The preset form stays underneath with its model row where the
+			// picker was opened; the row is not advanced, because ⏎ there
+			// walks the rows rather than saving.
+			if c.presets != nil && c.presets.form != nil && id != "" {
+				c.presets.form.setModel(id)
+			}
+			return c, nil
+		}
+		if id != "" {
 			c.form.inputs[fieldModel].SetValue(id)
 		}
-		c.picker = nil
 		// Advance past the model row so the next ⏎ submits. Picking a model is
 		// almost always the last thing set, and making the user tab off the
 		// field they just filled is a keystroke for nothing.

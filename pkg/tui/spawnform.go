@@ -1736,7 +1736,7 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 		// called"; this answers "what is the cheapest one that sees images".
 		rows, loaded := c.modelsFor(f.kind())
 		c.picker = newModelPicker(f.kind(), strings.TrimSpace(f.inputs[fieldModel].Value()),
-			rows, loaded, c.modelsErr[f.kind()], c.modelView)
+			rows, loaded, c.modelsErr[f.kind()], c.modelView, pickerSpawnForm)
 		return c, tea.Batch(c.fetchModelsCmd(f.kind()), textinput.Blink)
 	case "ctrl+o":
 		// The executor browser, for the CURRENT kind regardless of which field

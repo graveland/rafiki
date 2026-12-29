@@ -9,6 +9,9 @@ import (
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
+	tea "charm.land/bubbletea/v2"
+
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -234,6 +237,22 @@ func TestLifecycleKeysStayRailLocal(t *testing.T) {
 			assert.NewCollecting(t).False(rail[s], "global %s binds %q, which is a rail lifecycle key", name, s)
 		}
 	}
+}
+
+// `p` is a bare rail letter like `s`, which costs the prompt nothing: the rail
+// swallows every unmatched key while it holds focus.
+func TestPresetsPaneKeyIsABareRailLetter(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	k := defaultKeyMap()
+	ck.EqDeep([]string{"p"}, k.PresetsPane.Keys(), "the presets pane key")
+	ck.Eq("p", k.PresetsPane.Help().Key, "the footer label")
+	ck.Eq("presets", k.PresetsPane.Help().Desc, "the footer word")
+	c := newTestCockpit("")
+	c.Update(tea.WindowSizeMsg{Width: 120, Height: 40})
+	c.rail.Seed([]*rafikiv1.ChildSummary{summaryFor("c_1", "one", 0)})
+	c.focus = focusRail
+	c.handleKey(keyMsg("p"))
+	ck.NotNil(c.presets, "p on the rail did not open the presets pane")
 }
 
 func TestTreeBrowserKeys(t *testing.T) {

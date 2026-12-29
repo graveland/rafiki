@@ -621,6 +621,10 @@ type Cockpit struct {
 	// its own screen, because a definitions list beside a transcript is a list
 	// of daemon-wide records that belongs to no agent.
 	secrets *secretsPane
+	// presets is the open presets pane, nil when none. The same kind of modal
+	// as the secrets pane for the same reason: presets are owner-wide records
+	// that belong to no one agent.
+	presets *presetsPane
 	// context is the open context breakdown pane, nil when none. It is a
 	// full-screen modal like the secrets pane and owns every key while up.
 	context *contextPane
@@ -1238,6 +1242,15 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case secretMutationMsg:
 		return c, c.applySecretMutation(msg)
+
+	case presetsListMsg:
+		return c, c.applyPresetsList(msg)
+
+	case presetsSaveMsg:
+		return c, c.applyPresetsSave(msg)
+
+	case presetsDeleteMsg:
+		return c, c.applyPresetsDelete(msg)
 
 	case contextBreakdownMsg:
 		return c, c.applyContextBreakdown(msg)
@@ -2040,6 +2053,13 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if c.picker != nil {
 		return c.handlePickerKey(msg, max(1, c.bodyHeight()-pickerChrome))
 	}
+	// The presets pane draws its own screen and owns every key, the way the
+	// secrets pane does. It is checked after the picker because its own form
+	// opens one: while that browser is up it is the picker's keys, and esc
+	// hands them back here.
+	if c.presets != nil {
+		return c, c.handlePresetsKey(msg)
+	}
 	// The compact question is raised BY the form — a fork whose history does
 	// not fit the model it is forking to — so it is checked BEFORE it. The
 	// form stays open behind the notice, and the next key must answer the
@@ -2185,6 +2205,9 @@ func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			// lives here because the rail is where the cockpit keeps its bare
 			// letters: every free ctrl chord is a key somebody is typing.
 			return c, c.openSecretsPane()
+		case key.Matches(msg, k.PresetsPane):
+			// The same shape as s, for the same reason.
+			return c, c.openPresetsPane()
 		case key.Matches(msg, k.EditBudget):
 			id := c.selected
 			if id == "" {
@@ -3664,6 +3687,8 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return nil, true
 	case c.picker != nil:
 		return c.picker.paste(content, c.modelView), true
+	case c.presets != nil:
+		return c.presets.paste(content), true
 	case c.compactAsk != nil:
 		return nil, true
 	case c.form != nil:
@@ -4456,7 +4481,7 @@ func (c *Cockpit) transcriptHeight() int {
 // wins over both, and no peek can outlive the last row: a zero-row rail is an
 // empty column costing the transcript width for nothing.
 func (c *Cockpit) railCols() int {
-	if c.tree != nil || c.secrets != nil || c.context != nil || c.claudeTools != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
+	if c.tree != nil || c.secrets != nil || c.presets != nil || c.context != nil || c.claudeTools != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
 		c.tagForm != nil {
 		return 0
 	}
@@ -4965,6 +4990,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.Fork, "Fork the agent: a new conversation borrowing its history; both keep running. Works on a search row too, closed or exited agents included."},
 		entry{k.Tag, "Tag the agent's last completed turn, making the point forkable by name."},
 		entry{k.SecretsPane, "Open the secret definitions: add a definition, edit one, write a field's value (masked, and never shown again) or delete one. Values are never displayed; a definition's value can only be written."},
+		entry{k.PresetsPane, "List the presets: make, edit, duplicate or delete one."},
 		entry{k.SwitchModel, "Switch the agent's model (or type /model [id]): spawns a fork on the model you pick, closes the old conversation, keeps the name. Change the name first to branch instead — the old conversation keeps running."},
 		entry{k.Escape, "Leave the rail without opening anything."},
 	)...)
@@ -5039,6 +5065,11 @@ func (c *Cockpit) View() tea.View {
 	}
 	if c.secrets != nil {
 		v := tea.NewView(c.secrets.view(max(1, c.width), max(1, c.height), c.secretDefsErr))
+		v.AltScreen = true
+		return v
+	}
+	if c.presets != nil {
+		v := tea.NewView(c.presets.view(max(1, c.width), max(1, c.height)))
 		v.AltScreen = true
 		return v
 	}

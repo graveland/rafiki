@@ -608,7 +608,7 @@ func TestBothViewsSelectIdenticallyForTheSameQuery(t *testing.T) {
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
 	inline := c.form.suggest
 
-	p := newModelPicker(c.form.kind(), "a", c.models[c.form.kind()], true, "", c.modelView)
+	p := newModelPicker(c.form.kind(), "a", c.models[c.form.kind()], true, "", c.modelView, pickerSpawnForm)
 
 	ck.Require().Len(inline, len(p.rows), "typeahead %d rows, browser %d — the two disagree", len(inline), len(p.rows))
 	for i := range inline {

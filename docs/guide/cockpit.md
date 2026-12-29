@@ -170,6 +170,7 @@ unaffected — it still stops the turn.
 | `a` | Mark the selected agent and every subagent under it as read, clearing their attention badges without opening them |
 | `A` | Mark every agent as read |
 | `s` | Open the secret definitions: add a definition, edit one, write a field's value (masked, and never shown again) or delete one. Values are never displayed |
+| `p` | Open the presets: make, edit, duplicate or delete one (see below) |
 | `esc` | Back to the input box, leaving focus where it was |
 
 The **`e` settings modal** edits the child's settings: executors (a comma list
@@ -260,6 +261,62 @@ close cascades, and `ListChildren` is what membership means. A fifteen-second
 re-list runs as a backstop, so against a daemon older than that event a row can
 linger up to that long. A row that merely *exited* stays until you close it —
 `x` on that row, or `X` for every exited row in the daemon.
+
+## Presets
+
+`p` on the rail lists the presets: yours first, by name, then the worker seats
+(a name with a colon) under their group. Each row shows the name, the kind,
+the model and the description. `↑`/`↓` move, `/` filters by name or model (`esc`
+clears the filter first and closes the pane second), `r` reloads, `⏎` or `e`
+edits the highlighted preset, `n` makes a new one, `D` duplicates it (the form
+opens as a new preset with an empty name and everything else copied), and `d`
+deletes it after a `y/n` in the header. A seat's question says that agents which
+dispatch workers to that seat will be refused.
+
+The form edits one preset, one row per field: name (fixed while editing), a
+description, the kind (`fundi`, `claude`, `script`), the model (`ctrl+f` picks
+one from the catalog for the kind, and a new model clears the provider), the
+provider, thinking (fundi), workspace tools (claude), instruction files
+(fundi), the executor rule (a label selector such as `os=linux`), a USD budget
+(blank is unset, `0` is no limit), the subagent level and live-subagent caps,
+the secret set, the tools, skills and MCP servers allowlists, and the provider
+key selection. Changing the kind hides the rows that kind does not take, and
+the save clears them; changing it back before saving keeps them. `↑`/`↓` and
+`⇥` walk the rows, `←`/`→` change a choice row, `ctrl+s` saves, `esc` closes and
+asks `discard the changes? y/n` when something was edited.
+
+A list row has three states: blank is unset (the kind's default decides), the
+word `none` is an explicit empty list, and a comma list is exactly those names.
+The footer names what blank means for the row you are on. The provider keys row
+works the same way (`provider/name` pairs, `none` for none). A list an operator
+did not touch is sent back as it came, even when a name in it is one this
+machine does not know.
+
+The form also carries four things it does not show: the system prompt, the
+appended prompt, labels and pins, and for a claude preset its own MCP servers
+and built-in tools. A dim line under the rows counts what it keeps, so a save is
+never a silent drop.
+
+A save applies to the NEXT agent, never to a running one: the daemon resolves a
+preset once, when an agent is spawned, and the cockpit says so when it
+confirms. Before writing, the cockpit reads the live preset and refuses three
+cases: a new preset whose name is already taken (`There is already a preset
+named X.`), an edit whose live version is not the one the form opened with
+(`This preset was changed somewhere else. Close it and open it again.`), and an
+edit of a preset that has been deleted since (`This preset was deleted.
+Duplicate it to keep your changes.`, after which `D` turns the form into a new
+preset under a name you choose). Nothing is written in any of those cases, and
+any other failure leaves the form open with everything typed.
+
+Two limits:
+
+- Two saves of the same preset at the same moment can both succeed. `PutPreset`
+  takes no expected version, so the read above narrows the window rather than
+  closing it; the older row stays in the preset's history.
+- When a stored pin contains a known secret value, the daemon omits the WHOLE
+  pin list from a preset read and does not say so. A save from a client that
+  never saw those pins therefore stores none of them. The app has the same
+  limit.
 
 ## Searching conversations
 
