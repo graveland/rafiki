@@ -474,8 +474,9 @@ rafiki preset put claude:implementer -f seat.json --claude-mcp-servers all
 In the cockpit, the spawn form's **Claude's own tools** row shows what an agent
 with the form's values would get (`Default: claude_docs, 4 built-in`,
 `Preset: linear, all built-in`, or a choice of your own with no prefix) and
-opens the checklist to change it; only a list you changed rides the spawn, so
-an untouched row lets the preset or the default decide. `rafiki create -i` with
+opens the checklist to change it; only a list that differs from what the
+daemon would choose without it rides the spawn, so an untouched row, or a list
+returned to that choice, lets the preset or the default decide. `rafiki create -i` with
 `--claude-mcp-servers` or `--claude-tools` prefills that row with what the
 flags named, and without `-i` those flags spawn directly (see
 [Cockpit](cockpit.md)).

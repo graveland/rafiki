@@ -199,7 +199,9 @@ the 15-second reseed heals any drift.
 
 For a **claude** agent the settings modal also shows one **Claude's own tools**
 row: a summary of both stored lists (`all`, `none`, or for example
-`claude_docs, linear (4 tools); built-in: 4 tools`). `⏎` opens the **tool
+`claude_docs, linear (4 tools); built-in: 4 tools`). An empty list while the
+other is not empty is spelled out (`no Claude servers`, `no built-in tools`),
+so `none` always means both are empty. `⏎` opens the **tool
 checklist** at its top, a modal that lists what Claude Code has on the machine
 the child runs on: each of its own MCP servers with `[x]`, `[ ]` or `[-]`, a
 `4/181 tools` count and a size estimate, then `Built-in tools`. A server with
@@ -221,14 +223,21 @@ checklist for the machine and directory a spawn would use, with what the agent
 would get already ticked. The title names that machine (`this machine` when
 the daemon hosts it). `ctrl+s` there keeps the choice in the form and returns
 to it: no agent exists yet, so nothing is saved, nothing restarts and there is
-no confirmation. Only the lists that differ from the daemon's choice ride the
-spawn's `claude_mcp_servers`/`claude_tools`, so an unchanged checklist sends
-neither and the preset or the daemon's default decides as before. `d` goes
-back to the daemon's choice, after which the spawn sends neither list again;
-`esc` discards what was changed. A changed preset, executor or cwd keeps a
-choice while the kind is claude, and names the new machine's listing lacks
-show as `not here`, as they do for an agent. On an older daemon the row reads
-`needs a newer daemon` and does not open.
+no confirmation. The choice is compared with what the daemon would give for
+the form's values without it: a list returned to that choice is dropped, so
+the row reads `Default:` or `Preset:` again and the spawn sends nothing, and
+only a list that differs rides the spawn's `claude_mcp_servers`/`claude_tools`
+and outranks a preset. An unchanged checklist sends neither list. `d` goes
+back to the daemon's choice; `esc` discards what was changed. A changed preset,
+executor or cwd keeps a choice while the kind is claude and that still differs
+from the new choice, and names the new machine's listing lacks show as
+`not here`, as they do for an agent. A clone or switch form starts from the
+source's stored lists (which its fork carries), so `d` there goes back to those
+stored lists; a change kept on a claude-to-claude switch form is refused at
+submit, because an in-place model restart keeps the child's stored selection
+(change tools from the agent's settings instead). A failed answer is retried on
+the next change, on `ctrl+s` and when the checklist opens. On an older daemon
+the row reads `needs a newer daemon` and does not open.
 
 Siblings under one parent are ordered by state, then by name: working agents
 first, then one waiting on you, then one whose last turn failed, then one parked

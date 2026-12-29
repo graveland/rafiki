@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/clientstate"
 	"go.graveland.dev/rafiki/pkg/costfmt"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -150,16 +152,13 @@ type spawnParams struct {
 	// Nil stays ABSENT (the daemon's default, all); a non-nil empty slice is the
 	// explicit none.
 	mcpServers *[]string
-	// claudeMCPServers and claudeTools are the lists the operator chose for
+	// claudeMCPServers and claudeTools are the lists the operator kept for
 	// Claude Code's own tools in the checklist, nil when a list is not
 	// declared: the daemon decides it, or a fork carries the source's list.
-	// Only a claude spawn carries them.
+	// Each is a list that DIFFERS from the daemon's baseline choice. Only a
+	// claude spawn carries them.
 	claudeMCPServers *[]string
 	claudeTools      *[]string
-	// noClaudeToolCarry records that the operator went back to the daemon's
-	// choice, so a fork or switch no longer carries its source's lists
-	// either. It is what `d` in the checklist sets.
-	noClaudeToolCarry bool
 	// workspaceTools is the workspace tools row's value, sent VERBATIM for a
 	// claude child ("native" and "rafiki" as well as the empty default) and
 	// empty for every other kind. The row is a declaration like the kind row:
@@ -619,23 +618,23 @@ func (f *spawnForm) cycleWorkspaceTools(delta int) {
 }
 
 // spawnClaudeTools is the create form's state for the Claude's-own-tools row:
-// the lists the operator chose and the daemon's choice_only answer for the
-// form's current values.
+// the lists the operator kept and the daemon's choice_only answer for the
+// form's values WITHOUT them, which is the baseline a kept list is compared
+// against.
 type spawnClaudeTools struct {
 	// servers and tools are the lists the operator kept in the checklist, nil
-	// when the daemon decides that list (or a fork carries the source's).
+	// when the daemon decides that list (or a fork carries the source's). A
+	// kept list equal to the daemon's baseline choice is dropped, so a kept
+	// list is always one that differs and rides the spawn.
 	servers *[]string
 	tools   *[]string
-	// noCarry is set by going back to the daemon's choice (`d` in the
-	// checklist): a fork or switch then carries neither of its source's lists.
-	noCarry bool
 
 	// seq fences answers: every re-ask bumps it and an answer for an older seq
 	// is dropped.
 	seq int
-	// asked is the planned-spawn key of the latest ask and answered the key of
-	// the answer in resp. They differ while a re-ask is outstanding, which is
-	// why the row reads "default" until the answer lands.
+	// asked is the baseline key of the latest ask and answered the key of the
+	// answer in resp. They differ while a re-ask is outstanding, which is why
+	// the row reads "default" until the answer lands.
 	asked    string
 	answered string
 	// hasAsked records that an ask went out: only the first one skips the
@@ -649,8 +648,8 @@ type spawnClaudeTools struct {
 	unimplemented bool
 }
 
-// answer is the daemon's choice_only answer for the form's current values,
-// nil before one arrives or while the one in hand is for older values.
+// answer is the daemon's baseline choice for the form's current values, nil
+// before one arrives or while the one in hand is for older values.
 func (c *spawnClaudeTools) answer() *rafikiv1.ListClaudeToolsResponse {
 	if c.answered == "" || c.answered != c.asked {
 		return nil
@@ -658,8 +657,62 @@ func (c *spawnClaudeTools) answer() *rafikiv1.ListClaudeToolsResponse {
 	return c.resp
 }
 
+// hasKept reports whether the operator kept a list that differs from the
+// daemon's baseline choice.
+func (c *spawnClaudeTools) hasKept() bool {
+	return c.servers != nil || c.tools != nil
+}
+
+// normalize drops a kept list that equals the daemon's baseline choice: the
+// spawn then sends nothing for it, so the preset or the default decides, and
+// the row reads Default: or Preset: again.
+func (c *spawnClaudeTools) normalize(base *rafikiv1.ListClaudeToolsResponse) {
+	if base == nil {
+		return
+	}
+	if c.servers != nil && claudeEntriesSame(*c.servers, base.GetChosenMcpServers().GetItems(), base.GetChosenMcpServers() != nil) {
+		c.servers = nil
+	}
+	if c.tools != nil && claudeEntriesSame(*c.tools, base.GetChosenTools().GetItems(), base.GetChosenTools() != nil) {
+		c.tools = nil
+	}
+}
+
+// claudeEntriesSame reports whether two selection lists mean the same choice:
+// an absent or ["all"] list is the everything sentinel, and otherwise the
+// entries are compared as multisets of canonical entries, so a server named by
+// its short name matches the daemon's spelling of it.
+func claudeEntriesSame(a, b []string, bKnown bool) bool {
+	have := claudeEntryKeys(a, true)
+	want := claudeEntryKeys(b, bKnown)
+	slices.Sort(have)
+	slices.Sort(want)
+	return slices.Equal(have, want)
+}
+
+// claudeEntryKeys canonicalizes selection entries for comparison: a whole
+// server is its short name and a server/tool entry keeps its tool.
+func claudeEntryKeys(entries []string, known bool) []string {
+	if !known || claudeEntriesAll(entries) {
+		return []string{claudetools.All}
+	}
+	keys := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		server, tool, hasTool := strings.Cut(entry, "/")
+		short := claudetools.ShortName(server)
+		if hasTool {
+			keys = append(keys, short+"/"+tool)
+			continue
+		}
+		keys = append(keys, short)
+	}
+	return keys
+}
+
 // summary is the row's one line: "needs a newer daemon", the daemon's refusal,
-// the answer's summary, or "default" before an answer.
+// the operator's kept choice with no prefix when it differs from the baseline,
+// the baseline's own answer with its Default or Preset prefix, or "default"
+// before one arrives.
 func (c *spawnClaudeTools) summary() string {
 	if c.unimplemented {
 		return "needs a newer daemon"
@@ -667,10 +720,26 @@ func (c *spawnClaudeTools) summary() string {
 	if c.errText != "" {
 		return c.errText
 	}
-	if resp := c.answer(); resp != nil {
-		return claudeToolsRowSummary(resp)
+	base := c.answer()
+	if base == nil {
+		return "default"
 	}
-	return "default"
+	if c.hasKept() {
+		// The kept choice is the operator's own, so it carries no prefix; the
+		// lists not kept are the daemon's baseline ones.
+		servers := base.GetChosenMcpServers().GetItems()
+		serversKnown := base.GetChosenMcpServers() != nil
+		if c.servers != nil {
+			servers, serversKnown = *c.servers, true
+		}
+		tools := base.GetChosenTools().GetItems()
+		toolsKnown := base.GetChosenTools() != nil
+		if c.tools != nil {
+			tools, toolsKnown = *c.tools, true
+		}
+		return claudeToolsChoiceText(servers, serversKnown, tools, toolsKnown)
+	}
+	return claudeToolsRowSummary(base)
 }
 
 // claudeToolsPlanDebounce is how long the form's values rest before the
@@ -697,16 +766,28 @@ type claudeToolsPlanMsg struct {
 }
 
 // plannedSpawnRequest is the SpawnRequest the create form would send right
-// now, built by the function a submit builds, so a listing and a choice_only
-// answer are always about the request a real spawn would send.
+// now, built by the function a submit builds, so a listing is always about
+// the request a real spawn would send.
 func (c *Cockpit) plannedSpawnRequest() *rafikiv1.SpawnRequest {
 	return c.buildSpawnRequest(c.form.plannedParams())
 }
 
-// claudeToolsPlanKey names the form values a choice_only answer depends on:
-// the kind, preset, workspace tools, executor, cwd, the request's own Claude
-// tool lists and the fork source. A model or name typed into the form changes
-// none of them, so it neither re-asks nor drops an answer.
+// claudeToolsBaselineRequest is the planned spawn with the operator's kept
+// lists left off: the daemon answers what its preset or defaults give for the
+// form's values, which is the choice a kept list is compared against. A fork
+// or switch keeps its source's lists in the request, because those are what
+// the form sends when the operator chooses nothing.
+func (c *Cockpit) claudeToolsBaselineRequest() *rafikiv1.SpawnRequest {
+	p := c.form.plannedParams()
+	p.claudeMCPServers, p.claudeTools = nil, nil
+	return c.buildSpawnRequest(p)
+}
+
+// claudeToolsPlanKey names the form values a baseline answer depends on: the
+// kind, preset, workspace tools, executor, cwd and the fork source. The
+// operator's kept lists are not among them: the baseline answer is asked
+// without them, and a model or name typed into the form changes none of these,
+// so neither re-asks nor drops an answer.
 func claudeToolsPlanKey(req *rafikiv1.SpawnRequest) string {
 	var b strings.Builder
 	add := func(tag, value string) {
@@ -723,22 +804,6 @@ func claudeToolsPlanKey(req *rafikiv1.SpawnRequest) string {
 	add("home", req.GetHomeExecutor())
 	add("cwd", req.GetCwd())
 	add("fork", req.GetForkFrom().GetChildId())
-	addList := func(tag string, list *rafikiv1.StringList) {
-		if list == nil {
-			// Absent and empty are different answers, so absent has its own
-			// spelling.
-			add(tag, "absent")
-			return
-		}
-		b.WriteString(tag)
-		for _, item := range list.GetItems() {
-			b.WriteByte('\x1f')
-			b.WriteString(item)
-		}
-		b.WriteByte(0)
-	}
-	addList("servers", req.GetClaudeMcpServers())
-	addList("tools", req.GetClaudeTools())
 	return b.String()
 }
 
@@ -750,7 +815,7 @@ func (c *Cockpit) claudeToolsPlanAsk(immediate bool) tea.Cmd {
 	if f == nil || !f.showsClaudeTools() || f.claudeTools.unimplemented {
 		return nil
 	}
-	req := c.plannedSpawnRequest()
+	req := c.claudeToolsBaselineRequest()
 	key := claudeToolsPlanKey(req)
 	if key == f.claudeTools.asked {
 		return nil
@@ -776,7 +841,7 @@ func (c *Cockpit) claudeToolsPlanSettle(m claudeToolsPlanTickMsg) tea.Cmd {
 	if f == nil || f != m.origin || f.claudeTools.seq != m.seq || !f.showsClaudeTools() {
 		return nil
 	}
-	return c.fetchClaudeToolsPlanCmd(f, m.seq, c.plannedSpawnRequest())
+	return c.fetchClaudeToolsPlanCmd(f, m.seq, c.claudeToolsBaselineRequest())
 }
 
 // fetchClaudeToolsPlanCmd asks the daemon what the planned spawn would get,
@@ -798,7 +863,10 @@ func (c *Cockpit) fetchClaudeToolsPlanCmd(origin *spawnForm, seq int, req *rafik
 }
 
 // applyClaudeToolsPlan installs a choice_only answer for the form's planned
-// spawn, dropping one for a closed form or for values the form has changed.
+// spawn, dropping one for a closed form or for values the form has changed. A
+// refusal other than Unimplemented clears the ask key, so the next trigger
+// (a value change, ctrl+s or opening the checklist) asks again rather than
+// leaving the row stuck on its error.
 func (c *Cockpit) applyClaudeToolsPlan(m claudeToolsPlanMsg) {
 	f := c.form
 	if f == nil || f != m.origin || f.claudeTools.seq != m.seq {
@@ -809,6 +877,7 @@ func (c *Cockpit) applyClaudeToolsPlan(m claudeToolsPlanMsg) {
 			f.claudeTools.unimplemented = true
 			return
 		}
+		f.claudeTools.asked = ""
 		f.claudeTools.answered = ""
 		f.claudeTools.errText = claudeToolsListErrorText(m.err)
 		return
@@ -816,6 +885,7 @@ func (c *Cockpit) applyClaudeToolsPlan(m claudeToolsPlanMsg) {
 	f.claudeTools.resp = m.resp
 	f.claudeTools.errText = ""
 	f.claudeTools.answered = f.claudeTools.asked
+	f.claudeTools.normalize(m.resp)
 }
 
 // newSpawnForm builds a fresh spawn form carrying the profile's declared MCP
@@ -1033,7 +1103,6 @@ func (f *spawnForm) applyRows(p *spawnParams) {
 	if p.kind == protocol.KindClaude {
 		p.claudeMCPServers = f.claudeTools.servers
 		p.claudeTools = f.claudeTools.tools
-		p.noClaudeToolCarry = f.claudeTools.noCarry
 	}
 }
 
@@ -1155,6 +1224,11 @@ func (c *Cockpit) compactAskFor(p spawnParams) *compactAsk {
 func (c *Cockpit) restartPlan(p spawnParams) (src, why string) {
 	if p.keepSource {
 		return "", "a clone is a fork, and a fork runs as fundi: set kind to fundi, or keep the name to switch in place"
+	}
+	if p.claudeMCPServers != nil || p.claudeTools != nil {
+		// A /model restart keeps the child's stored selection: no list rides
+		// it, so a choice made here would be dropped silently.
+		return "", "Claude's own tools change on the running agent from its settings (e), not from this form: press d in the checklist to go back to its stored choice, or set kind to fundi to fork it"
 	}
 	n, ok := c.rail.Get(p.tailSource())
 	if !ok || n.Exited {

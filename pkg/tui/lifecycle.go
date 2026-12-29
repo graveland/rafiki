@@ -600,10 +600,10 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 		}
 		// A fork that targets claude carries the source rail row's own tool
 		// selection, the same rule the switch path applies from the fresh
-		// ChildSummary. A fork to any other kind leaves both fields out. The
-		// operator going back to the daemon's choice (d in the checklist) stops
-		// the carry, so neither list rides.
-		if p.kind == protocol.KindClaude && !p.noClaudeToolCarry {
+		// ChildSummary: the source's lists are this form's baseline, so a
+		// choice the operator made outranks them and an untouched form keeps
+		// them. A fork to any other kind leaves both fields out.
+		if p.kind == protocol.KindClaude {
 			if src, ok := c.rail.Get(p.forkFrom.ChildID); ok {
 				fromClaude := src.Kind == protocol.KindClaude
 				req.ClaudeMcpServers = claudeCarriedStringList(src.ClaudeMCPServers, src.ClaudeMCPServersKnown, fromClaude)
@@ -622,10 +622,10 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 }
 
 // applyClaudeToolsChoice puts the form's own choice of Claude Code's own tools
-// on a spawn request: the lists the operator kept, or neither when the
-// operator went back to the daemon's choice, so a fork or switch stops
-// carrying its source's lists. A list the form did not declare stays whatever
-// the request already held.
+// on a spawn request: each list the operator kept, which is one that differs
+// from the daemon's baseline choice. A list the form did not keep stays
+// whatever the request already held (a fork or switch carry, or nothing), and
+// a non-claude spawn carries neither.
 func applyClaudeToolsChoice(req *rafikiv1.SpawnRequest, p spawnParams) {
 	if p.kind != protocol.KindClaude {
 		req.ClaudeMcpServers = nil
@@ -634,13 +634,9 @@ func applyClaudeToolsChoice(req *rafikiv1.SpawnRequest, p spawnParams) {
 	}
 	if p.claudeMCPServers != nil {
 		req.ClaudeMcpServers = stringList(p.claudeMCPServers)
-	} else if p.noClaudeToolCarry {
-		req.ClaudeMcpServers = nil
 	}
 	if p.claudeTools != nil {
 		req.ClaudeTools = stringList(p.claudeTools)
-	} else if p.noClaudeToolCarry {
-		req.ClaudeTools = nil
 	}
 }
 
@@ -740,8 +736,8 @@ func (c *Cockpit) switchRequest(ctx context.Context, p spawnParams) (*rafikiv1.S
 	// A claude-to-claude fork or switch is the same conversation, so it keeps
 	// the source's own tool selection; a destination of another kind has no
 	// such setting and leaves both fields out. The form's own choice goes back
-	// on top: a kept list outranks the source's, and d in the checklist leaves
-	// neither.
+	// on top: a kept list outranks the source's, and an untouched or d-cleared
+	// form leaves the source's lists.
 	carryClaudeToolSelection(req, p.kind, src)
 	applyClaudeToolsChoice(req, p)
 	// A switch's fork spawns UNNAMED: the source holds the name until its close

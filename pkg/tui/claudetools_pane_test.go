@@ -38,10 +38,12 @@ type claudeToolsClient struct {
 	warnings     []string
 	listCalls    []string
 	// planResp and planErr answer a ListClaudeTools call that names a planned
-	// spawn instead of a child; plans records those calls.
-	planResp *rafikiv1.ListClaudeToolsResponse
-	planErr  error
-	plans    []*rafikiv1.ListClaudeToolsRequest
+	// spawn instead of a child; plans records those calls. planChoiceErr fails
+	// only the choice_only ask, so a listing can succeed while the ask fails.
+	planResp      *rafikiv1.ListClaudeToolsResponse
+	planErr       error
+	planChoiceErr error
+	plans         []*rafikiv1.ListClaudeToolsRequest
 }
 
 func (f *claudeToolsClient) ListClaudeTools(ctx context.Context, req *connect.Request[rafikiv1.ListClaudeToolsRequest]) (*connect.Response[rafikiv1.ListClaudeToolsResponse], error) {
@@ -52,6 +54,9 @@ func (f *claudeToolsClient) ListClaudeTools(ctx context.Context, req *connect.Re
 	if req.Msg.GetSpawn() != nil {
 		f.plans = append(f.plans, req.Msg)
 		resp, err = f.planResp, f.planErr
+		if req.Msg.GetChoiceOnly() && f.planChoiceErr != nil {
+			err = f.planChoiceErr
+		}
 	}
 	f.mu.Unlock()
 	if block {
@@ -79,6 +84,13 @@ func (f *claudeToolsClient) answerPlan(resp *rafikiv1.ListClaudeToolsResponse, e
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.planResp, f.planErr = resp, err
+}
+
+// answerChoiceErr sets the failure of the choice_only ask alone.
+func (f *claudeToolsClient) answerChoiceErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.planChoiceErr = err
 }
 
 func (f *claudeToolsClient) SetSettings(_ context.Context, req *connect.Request[rafikiv1.SetSettingsRequest]) (*connect.Response[rafikiv1.SetSettingsResponse], error) {
@@ -797,24 +809,25 @@ func TestSettingsFormClaudeRowAndSummaries(t *testing.T) {
 		ChildID: "c_1", Name: "alpha", Kind: protocol.KindClaude,
 		ClaudeMCPServers:      []string{"claude_docs", "linear/a", "linear/b", "linear/c", "linear/d"},
 		ClaudeMCPServersKnown: true,
-		ClaudeTools:           []string{},
+		ClaudeTools:           []string{"Skill", "WebSearch", "WebFetch", "TaskStop"},
 		ClaudeToolsKnown:      true,
 		ExecutorSet:           []string{"ex_1"}, ExecutorSetKnown: true,
 	}
 	f := newSettingsForm("c_1", "alpha", node, map[string]string{"ex_1": "greyshift"}, nil)
 	out := ansi.Strip(f.view(120, 30))
 	ck.StrContains(out, "Claude's own tools", "the single row")
-	ck.StrContains(out, "claude_docs, linear (4 tools); built-in: none", "the one summary of both lists")
+	ck.StrContains(out, "claude_docs, linear (4 tools); built-in: 4 tools", "the one summary of both lists")
 	ck.NotStrContains(out, "Claude servers", "the old two rows are gone")
-	ck.Eq("claude_docs, linear (4 tools); built-in: none", f.claudeToolsSummary(), "the row's summary")
+	ck.Eq("claude_docs, linear (4 tools); built-in: 4 tools", f.claudeToolsSummary(), "the row's summary")
 	ck.Eq("greyshift", f.machine, "the machine comes from the single executor name")
 
 	fundi := newSettingsForm("c_1", "alpha", rail.Node{Kind: protocol.KindFundi}, nil, nil)
 	ck.NotStrContains(ansi.Strip(fundi.view(120, 30)), "Claude's own tools", "a fundi child has no Claude row")
 }
 
-// Every shape of claudeToolsSettingsSummary: both all, both none, both parts
-// and one part left out when it is all.
+// Every shape of claudeToolsSettingsSummary: both all, both none, both parts,
+// a part left out when it is all, and an empty part spelled out so "none"
+// always means both lists are empty.
 func TestSettingsFormClaudeToolsSummaryForms(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	four := []string{"Skill", "WebSearch", "WebFetch", "TaskStop"}
@@ -834,8 +847,12 @@ func TestSettingsFormClaudeToolsSummaryForms(t *testing.T) {
 		{"one built-in tool", []string{"claude_docs"}, true, []string{"Skill"}, true, "claude_docs; built-in: 1 tool"},
 		{"servers only", []string{"claude_docs", "linear"}, true, []string{"all"}, true, "claude_docs, linear"},
 		{"tools only", []string{"all"}, true, four, true, "built-in: 4 tools"},
-		{"no servers with tools", []string{}, true, four, true, "none; built-in: 4 tools"},
-		{"servers with no tools", []string{"claude_docs"}, true, []string{}, true, "claude_docs; built-in: none"},
+		{"no servers with tools", []string{}, true, four, true, "no Claude servers; built-in: 4 tools"},
+		{"servers with no tools", []string{"claude_docs"}, true, []string{}, true, "claude_docs; no built-in tools"},
+		{"no servers with tools all", []string{}, true, []string{"all"}, true, "no Claude servers"},
+		{"no servers with tools absent", []string{}, true, nil, false, "no Claude servers"},
+		{"servers all with no tools", []string{"all"}, true, []string{}, true, "no built-in tools"},
+		{"servers absent with no tools", nil, false, []string{}, true, "no built-in tools"},
 	} {
 		got := claudeToolsSettingsSummary(tc.servers, tc.serversKnown, tc.tools, tc.toolsKnown)
 		ck.Eq(tc.want, got, "%s", tc.name)

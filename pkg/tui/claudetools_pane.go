@@ -66,13 +66,24 @@ type claudeToolsPane struct {
 	// closing returns to the form.
 	form *spawnForm
 
-	// storedServers and storedTools are the child's stored selection as the
-	// pane opened, tri-state through their Known flags. They are folded into
-	// sel once the listing arrives.
+	// storedServers and storedTools are the selection the checklist STARTS
+	// from, tri-state through their Known flags: the child's stored row, or
+	// for a planned spawn the operator's kept choice when there is one and the
+	// daemon's baseline otherwise. They are folded into sel once the listing
+	// arrives.
 	storedServers      []string
 	storedServersKnown bool
 	storedTools        []string
 	storedToolsKnown   bool
+
+	// baseServers and baseTools are the daemon's own choice, tri-state through
+	// their Known flags. changes() compares against them, so a list returned to
+	// the daemon's choice is not kept: the spawn then sends nothing for it. For
+	// a child they are its stored selection.
+	baseServers      []string
+	baseServersKnown bool
+	baseTools        []string
+	baseToolsKnown   bool
 
 	loading bool
 	err     string
@@ -636,20 +647,41 @@ func newClaudeToolsPane(childID, childName, machine string, storedServers []stri
 		storedServersKnown: storedServersKnown,
 		storedTools:        append([]string{}, storedTools...),
 		storedToolsKnown:   storedToolsKnown,
+		baseServers:        append([]string{}, storedServers...),
+		baseServersKnown:   storedServersKnown,
+		baseTools:          append([]string{}, storedTools...),
+		baseToolsKnown:     storedToolsKnown,
 		expanded:           map[string]bool{},
 	}
 }
 
 // newPlannedClaudeToolsPane opens a checklist over an agent that does not
-// exist yet. The listing asks the machine the planned spawn would use, and the
-// answer's chosen lists are what the checklist starts from.
-func newPlannedClaudeToolsPane(name string, form *spawnForm, planned *rafikiv1.SpawnRequest) *claudeToolsPane {
-	return &claudeToolsPane{
+// exist yet. The checklist starts from the operator's kept lists when there are
+// any, else from the daemon's baseline answer, and changes are compared
+// against the baseline either way. base may be nil before the baseline answer
+// arrives, which reads as everything, as an unlisted old row does.
+func newPlannedClaudeToolsPane(name string, form *spawnForm, planned *rafikiv1.SpawnRequest, keptServers, keptTools *[]string, base *rafikiv1.ListClaudeToolsResponse) *claudeToolsPane {
+	p := &claudeToolsPane{
 		childName: name,
 		planned:   planned,
 		form:      form,
 		expanded:  map[string]bool{},
 	}
+	p.baseServers = append([]string{}, base.GetChosenMcpServers().GetItems()...)
+	p.baseServersKnown = base.GetChosenMcpServers() != nil
+	p.baseTools = append([]string{}, base.GetChosenTools().GetItems()...)
+	p.baseToolsKnown = base.GetChosenTools() != nil
+	if keptServers != nil {
+		p.storedServers, p.storedServersKnown = append([]string{}, (*keptServers)...), true
+	} else {
+		p.storedServers, p.storedServersKnown = append([]string{}, p.baseServers...), p.baseServersKnown
+	}
+	if keptTools != nil {
+		p.storedTools, p.storedToolsKnown = append([]string{}, (*keptTools)...), true
+	} else {
+		p.storedTools, p.storedToolsKnown = append([]string{}, p.baseTools...), p.baseToolsKnown
+	}
+	return p
 }
 
 func (p *claudeToolsPane) clock() time.Time {
@@ -666,13 +698,6 @@ func (p *claudeToolsPane) installFirstListing(resp *rafikiv1.ListClaudeToolsResp
 	p.err = ""
 	p.loading = false
 	if p.planned != nil {
-		// A planned spawn has no stored row: the daemon's chosen lists are
-		// what the agent would get, so they are what the checklist starts
-		// from and what "send only what changed" compares against.
-		p.storedServers = append([]string{}, resp.GetChosenMcpServers().GetItems()...)
-		p.storedServersKnown = resp.GetChosenMcpServers() != nil
-		p.storedTools = append([]string{}, resp.GetChosenTools().GetItems()...)
-		p.storedToolsKnown = resp.GetChosenTools() != nil
 		p.machine = resp.GetMachine()
 	} else if resp.GetMachine() != "" {
 		// The child listing names the machine it runs on; the form's own
@@ -723,14 +748,14 @@ func (p *claudeToolsPane) installRefresh(resp *rafikiv1.ListClaudeToolsResponse)
 	p.clampCursor()
 }
 
-// rebuildOriginals canonicalises the pane's STORED selection against the
+// rebuildOriginals canonicalises the daemon's baseline selection against the
 // current listing. A refresh replaces the listing (order, membership, short
 // names), so the originals changes() compares against must be rebuilt too or an
 // untouched selection can look changed and ask for a pointless Claude restart.
 func (p *claudeToolsPane) rebuildOriginals() {
 	orig := newClaudeToolsChoice(p.resp)
-	orig.reset(claudeEntriesFromStored(p.storedServers, p.storedServersKnown),
-		claudeEntriesFromStored(p.storedTools, p.storedToolsKnown))
+	orig.reset(claudeEntriesFromStored(p.baseServers, p.baseServersKnown),
+		claudeEntriesFromStored(p.baseTools, p.baseToolsKnown))
 	p.origServers = append([]string{}, orig.serverEntries()...)
 	p.origTools = append([]string{}, orig.toolEntries()...)
 }
@@ -832,7 +857,9 @@ func (c *Cockpit) openClaudeToolsFromSettings(f *settingsForm) tea.Cmd {
 
 // openClaudeToolsFromForm opens the checklist for the planned spawn the create
 // form would send: the same SpawnRequest a submit builds, so the listing is
-// for the machine and directory a spawn would use.
+// for the machine and directory a spawn would use. The checklist starts from
+// the operator's kept choice, else from the daemon's baseline answer. A
+// baseline answer that failed before is retried here.
 func (c *Cockpit) openClaudeToolsFromForm() tea.Cmd {
 	f := c.form
 	if f == nil || f.kind() != protocol.KindClaude || f.claudeTools.unimplemented {
@@ -843,11 +870,11 @@ func (c *Cockpit) openClaudeToolsFromForm() tea.Cmd {
 	if name == "" {
 		name = "new agent"
 	}
-	p := newPlannedClaudeToolsPane(name, f, req)
+	p := newPlannedClaudeToolsPane(name, f, req, f.claudeTools.servers, f.claudeTools.tools, f.claudeTools.answer())
 	p.loading = true
 	p.seq = 1
 	c.claudeTools = p
-	return c.fetchClaudeToolsCmd(p, p.seq, false)
+	return tea.Batch(c.fetchClaudeToolsCmd(p, p.seq, false), c.claudeToolsPlanAsk(true))
 }
 
 // openClaudeToolsAt opens the checklist already holding a listing, with the
@@ -1466,30 +1493,25 @@ func (c *Cockpit) saveClaudeTools(p *claudeToolsPane) tea.Cmd {
 }
 
 // keepPlannedClaudeTools takes the checklist's choice for a planned spawn back
-// to the form: only the lists the operator changed, which ride the spawn that
-// is still to come. Nothing is saved and nothing restarts, because no agent
-// exists yet.
+// to the form: the lists that differ from the daemon's baseline choice, which
+// ride the spawn that is still to come (nil for a list returned to the
+// baseline). Nothing is saved and nothing restarts, because no agent exists
+// yet.
 func (c *Cockpit) keepPlannedClaudeTools(p *claudeToolsPane, servers, tools *[]string) tea.Cmd {
 	f := p.form
 	c.claudeTools = nil
 	if f == nil || c.form != f {
 		return nil
 	}
-	if servers != nil {
-		f.claudeTools.servers = servers
-	}
-	if tools != nil {
-		f.claudeTools.tools = tools
-	}
-	if servers != nil || tools != nil {
-		f.claudeTools.noCarry = false
-	}
+	f.claudeTools.servers = servers
+	f.claudeTools.tools = tools
+	// A baseline that failed before is retried now.
 	return c.claudeToolsPlanAsk(true)
 }
 
 // resetPlannedClaudeTools sends a planned-spawn checklist back to the daemon's
-// choice: the form keeps neither list and stops carrying a fork's source
-// lists, so the spawn sends nothing and the row shows Default or Preset again.
+// choice: the form keeps neither list, so the spawn sends nothing and the row
+// shows the baseline again (Default or Preset, or a fork's source lists).
 func (c *Cockpit) resetPlannedClaudeTools(p *claudeToolsPane) tea.Cmd {
 	f := p.form
 	c.claudeTools = nil
@@ -1498,7 +1520,6 @@ func (c *Cockpit) resetPlannedClaudeTools(p *claudeToolsPane) tea.Cmd {
 	}
 	f.claudeTools.servers = nil
 	f.claudeTools.tools = nil
-	f.claudeTools.noCarry = true
 	return c.claudeToolsPlanAsk(true)
 }
 

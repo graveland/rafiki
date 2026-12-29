@@ -1652,7 +1652,10 @@ func TestSpawnFormClaudeToolsRowPerKind(t *testing.T) {
 	c := claudeSpawnCockpit(t, client)
 	out := ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
 	ck.StrContains(out, "claude's own tools", "a claude form shows the row")
-	ck.StrContains(out, "default", "the row reads default before an answer")
+	// The row's own text, not just "default" anywhere in the view: the
+	// workspace tools row already draws an option labelled default.
+	ck.Eq("default", ansi.Strip(c.form.claudeToolsView()), "the row reads default before an answer")
+	ck.Eq("default", c.form.claudeTools.summary(), "the row's value before an answer")
 }
 
 // The row is the daemon's choice_only answer for the form's current values:
@@ -1686,12 +1689,16 @@ func TestSpawnFormClaudeToolsShowsSourcePrefixes(t *testing.T) {
 	ck.Eq("solo", plans[1].GetSpawn().GetPreset(), "the ask carries the preset")
 	ck.Eq("Preset: linear, all built-in", c.form.claudeTools.summary(), "preset prefix and the chosen lists")
 
-	// The operator's own choice carries no prefix.
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest, []string{"claude_docs"}, []string{"Skill"}), nil)
+	// The operator's own choice carries no prefix, and the baseline answer
+	// already describes the form's values: a kept choice does not re-ask it.
 	kept := []string{"claude_docs"}
 	c.form.claudeTools.servers = &kept
-	deliverPlanAsk(t, c, client, c.claudeToolsPlanAsk(true))
-	ck.Eq("claude_docs, 1 built-in", c.form.claudeTools.summary(), "the operator's own choice has no prefix")
+	ck.Nil(c.claudeToolsPlanAsk(true), "a kept choice re-asks nothing")
+	ck.Eq(2, len(client.planRequests()), "no new baseline ask for a kept choice")
+	ck.Eq("claude_docs, all built-in", c.form.claudeTools.summary(), "the operator's own choice has no prefix")
+	spawned := spawnRequestOf(t, c)
+	ck.EqDeep([]string{"claude_docs"}, spawned.GetClaudeMcpServers().GetItems(), "the kept servers ride the spawn")
+	ck.Nil(spawned.GetClaudeTools(), "the unkept tools stay absent")
 }
 
 // An answer for values the form has since changed is dropped, and the row
@@ -1767,11 +1774,10 @@ func TestSpawnFormClaudeToolsChangedListSendsThatOneOnly(t *testing.T) {
 	ck.Require().True(ok && r.kind == claudeRowBuiltin, "the cursor reached the built-in section")
 	c.handleKey(keyMsg("space"))
 
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
-		[]string{"claude_docs"}, []string{"WebSearch", "TaskStop"}), nil)
+	// The baseline is unchanged, so keeping asks nothing new.
 	_, cmd := c.handleKey(ctrlKey('s'))
 	ck.Nil(c.claudeTools, "ctrl+s returns to the form")
-	delivered(t, c, cmd)
+	ck.Nil(cmd, "keeping a changed list asks nothing new")
 
 	req := spawnRequestOf(t, c)
 	ck.Nil(req.GetClaudeMcpServers(), "the unchanged server list sends nothing")
@@ -1795,9 +1801,8 @@ func TestSpawnFormClaudeToolsExplicitNoneIsSentEmpty(t *testing.T) {
 	ck.Require().True(ok && r.kind == claudeRowServer, "the cursor starts on a server")
 	c.handleKey(keyMsg("space"))
 
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest, []string{}, []string{"Skill"}), nil)
 	_, cmd := c.handleKey(ctrlKey('s'))
-	delivered(t, c, cmd)
+	ck.Nil(cmd, "keeping a changed list asks nothing new")
 
 	req := spawnRequestOf(t, c)
 	ck.Require().NotNil(req.GetClaudeMcpServers(), "an explicit none is a present list")
@@ -1841,21 +1846,18 @@ func TestSpawnFormClaudeToolsChecklistDGoesBackToTheDaemonChoice(t *testing.T) {
 	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceDefault, []string{"claude_docs"}, []string{"Skill"})), nil)
 	openPlannedChecklist(t, c)
 	c.handleKey(keyMsg("space"))
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest, []string{}, []string{"Skill"}), nil)
 	_, cmd := c.handleKey(ctrlKey('s'))
-	delivered(t, c, cmd)
+	ck.Nil(cmd, "keeping a changed list asks nothing new")
 	ck.Require().NotNil(c.form.claudeTools.servers, "a choice is kept")
 	req := spawnRequestOf(t, c)
 	ck.Require().NotNil(req.GetClaudeMcpServers(), "the kept servers ride the spawn")
 
-	// Reopen the checklist and press d.
-	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceRequest, []string{}, []string{"Skill"})), nil)
+	// Reopen the checklist and press d: back to the baseline, already in hand.
+	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceDefault, []string{"claude_docs"}, []string{"Skill"})), nil)
 	openPlannedChecklist(t, c)
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceDefault, []string{"claude_docs"}, []string{"Skill"}), nil)
 	_, cmd = c.handleKey(keyMsg("d"))
 	ck.Nil(c.claudeTools, "d returns to the form")
-	ck.Require().NotNil(cmd, "d re-asks the daemon's choice")
-	delivered(t, c, cmd)
+	ck.Nil(cmd, "the cached baseline needs no re-ask")
 
 	ck.Nil(c.form.claudeTools.servers, "d clears the kept servers")
 	ck.Nil(c.form.claudeTools.tools, "d clears the kept tools")
@@ -1907,10 +1909,8 @@ func TestSpawnFormClaudeToolsChoiceSurvivesValueChanges(t *testing.T) {
 		c.handleKey(keyMsg("down"))
 	}
 	c.handleKey(keyMsg("space"))
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
-		[]string{"claude_docs"}, []string{"WebSearch"}), nil)
 	_, cmd := c.handleKey(ctrlKey('s'))
-	delivered(t, c, cmd)
+	ck.Nil(cmd, "keeping a changed list asks nothing new")
 	ck.Require().NotNil(c.form.claudeTools.tools, "the changed tools are kept")
 	ck.Nil(c.form.claudeTools.servers, "the unchanged servers are not")
 
@@ -1920,25 +1920,32 @@ func TestSpawnFormClaudeToolsChoiceSurvivesValueChanges(t *testing.T) {
 	ck.Nil(c.form.claudeTools.servers, "the kept choice survives the executor change")
 	ck.Require().NotNil(c.form.claudeTools.tools, "the kept choice survives the executor change")
 
-	// The cwd changes: still kept, and the planned spawn reports it.
+	// The cwd changes: still kept, the baseline ask leaves the kept lists off
+	// (it asks for the daemon's own choice), and the kept choice still rides
+	// the spawn.
 	c.form.inputs[fieldCwd].SetValue("/tmp/elsewhere")
 	ck.Require().NotNil(c.claudeToolsPlanAsk(false), "the cwd change re-asks")
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
-		[]string{"claude_docs"}, []string{"WebSearch"}), nil)
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceDefault,
+		[]string{"claude_docs"}, []string{"Skill", "WebSearch"}), nil)
 	_, cmd = c.Update(claudeToolsPlanTickMsg{origin: c.form, seq: c.form.claudeTools.seq})
 	delivered(t, c, cmd)
 	plans := client.planRequests()
 	last := plans[len(plans)-1].GetSpawn()
 	ck.Eq("greyshift", last.GetExecutorRef(), "the ask carries the new executor")
 	ck.Eq("/tmp/elsewhere", last.GetCwd(), "the ask carries the new cwd")
-	ck.Require().NotNil(last.GetClaudeTools(), "the kept tools rode the ask")
+	ck.Nil(last.GetClaudeTools(), "the baseline ask leaves the kept tools off")
 	ck.Nil(last.GetClaudeMcpServers(), "the unkept servers stayed absent")
+	ck.Eq("claude_docs, 1 built-in", c.form.claudeTools.summary(), "the kept choice still shows with no prefix")
+	req := spawnRequestOf(t, c)
+	ck.Require().NotNil(req.GetClaudeTools(), "the kept tools still ride the spawn")
+	ck.EqDeep([]string{"WebSearch"}, req.GetClaudeTools().GetItems(), "the kept tools")
+	ck.Nil(req.GetClaudeMcpServers(), "the unkept servers stay absent")
 
 	// Leaving claude and coming back keeps the choice; a fundi spawn never
 	// carries either list.
 	c.form.setKind(protocol.KindFundi)
 	ck.False(c.form.showsClaudeTools(), "the row is hidden for fundi")
-	req := spawnRequestOf(t, c)
+	req = spawnRequestOf(t, c)
 	ck.Nil(req.GetClaudeMcpServers(), "a fundi spawn carries no claude servers")
 	ck.Nil(req.GetClaudeTools(), "a fundi spawn carries no claude tools")
 	c.form.setKind(protocol.KindClaude)
@@ -1949,7 +1956,8 @@ func TestSpawnFormClaudeToolsChoiceSurvivesValueChanges(t *testing.T) {
 }
 
 // A clone or switch of a claude agent carries the source's lists as before
-// and shows them in the row; d in the checklist stops the carry.
+// and shows them in the row; d goes back to those stored lists, which the
+// form's carry keeps sending.
 func TestSpawnFormCloneShowsTheSourceClaudeTools(t *testing.T) {
 	ck := assert.NewAborting(t)
 	client := &claudeToolsClient{}
@@ -1976,27 +1984,205 @@ func TestSpawnFormCloneShowsTheSourceClaudeTools(t *testing.T) {
 	ck.Require().NotNil(req.GetClaudeTools(), "the clone carries the source's tools")
 	ck.EqDeep([]string{"Skill"}, req.GetClaudeTools().GetItems(), "source tools")
 
-	// The row shows them, asked for the same planned spawn.
+	// The row shows them: opening the form armed the baseline ask, which for a
+	// fork carries the source's lists.
 	ck.NotEq("", c.form.claudeTools.asked, "opening the form armed the ask")
-	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
-		[]string{"claude_docs"}, []string{"Skill"})), nil)
-	delivered(t, c, c.fetchClaudeToolsPlanCmd(c.form, c.form.claudeTools.seq, c.plannedSpawnRequest()))
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
+		[]string{"claude_docs"}, []string{"Skill"}), nil)
+	delivered(t, c, c.fetchClaudeToolsPlanCmd(c.form, c.form.claudeTools.seq, c.claudeToolsBaselineRequest()))
 	ck.Eq("claude_docs, 1 built-in", c.form.claudeTools.summary(), "the row shows the source's lists with no prefix")
 
-	// d in the checklist goes back to the daemon's choice: the clone then
-	// carries neither list.
+	// Keep a change: uncheck the built-in Skill.
+	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
+		[]string{"claude_docs"}, []string{"Skill"})), nil)
+	p := openPlannedChecklist(t, c)
+	for i := 0; i < 12; i++ {
+		if r, ok := p.currentRow(); ok && r.kind == claudeRowBuiltin {
+			break
+		}
+		c.handleKey(keyMsg("down"))
+	}
+	c.handleKey(keyMsg("space"))
+	_, cmd := c.handleKey(ctrlKey('s'))
+	ck.Nil(cmd, "keeping a changed list asks nothing new")
+	ck.Require().NotNil(c.form.claudeTools.tools, "the changed tools are kept")
+	req = spawnRequestOf(t, c)
+	ck.Require().NotNil(req.GetClaudeTools(), "the kept tools ride the spawn")
+	ck.Eq(0, len(req.GetClaudeTools().GetItems()), "the kept tools are an explicit none")
+	ck.EqDeep([]string{"claude_docs"}, req.GetClaudeMcpServers().GetItems(), "the source's servers still ride")
+
+	// d goes back to the source's stored lists, which the carry keeps sending.
 	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
 		[]string{"claude_docs"}, []string{"Skill"})), nil)
 	openPlannedChecklist(t, c)
-	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceDefault,
-		[]string{"claude_docs"}, []string{"Skill", "WebSearch", "WebFetch", "TaskStop"}), nil)
-	_, cmd := c.handleKey(keyMsg("d"))
-	ck.Require().NotNil(cmd, "d re-asks the daemon's choice")
-	delivered(t, c, cmd)
+	_, cmd = c.handleKey(keyMsg("d"))
+	ck.Nil(cmd, "the cached baseline needs no re-ask")
 	req = spawnRequestOf(t, c)
-	ck.Nil(req.GetClaudeMcpServers(), "the clone stops carrying the source's servers")
-	ck.Nil(req.GetClaudeTools(), "the clone stops carrying the source's tools")
-	ck.Eq("Default: claude_docs, 4 built-in", c.form.claudeTools.summary(), "the row shows the daemon's choice")
+	ck.EqDeep([]string{"claude_docs"}, req.GetClaudeMcpServers().GetItems(), "the clone still carries the source's servers")
+	ck.EqDeep([]string{"Skill"}, req.GetClaudeTools().GetItems(), "the clone carries the source's tools again")
+	ck.Eq("claude_docs, 1 built-in", c.form.claudeTools.summary(), "the row shows the source's lists again")
+}
+
+// F1: a kept list equal to the daemon's baseline choice is dropped, so the row
+// reads Default or Preset and the spawn sends nothing; a later baseline change
+// that meets the kept list drops it too.
+func TestSpawnFormClaudeToolsKeptEqualToBaselineIsDropped(t *testing.T) {
+	ck := assert.NewAborting(t)
+	client := &claudeToolsClient{}
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceDefault, []string{"claude_docs"}, []string{"Skill"}), nil)
+	c := claudeSpawnCockpit(t, client)
+	deliverPlanAsk(t, c, client, c.claudeToolsPlanAsk(true))
+
+	// A kept list that equals the baseline is dropped on arrival.
+	kept := []string{"claude_docs"}
+	c.form.claudeTools.servers = &kept
+	c.form.claudeTools.normalize(c.form.claudeTools.answer())
+	ck.Nil(c.form.claudeTools.servers, "a kept list equal to the baseline is dropped")
+	ck.Eq("Default: claude_docs, 1 built-in", c.form.claudeTools.summary(), "the row reads Default again")
+
+	// A kept list that differs stays and rides the spawn.
+	kept = []string{"linear"}
+	c.form.claudeTools.servers = &kept
+	c.form.claudeTools.normalize(c.form.claudeTools.answer())
+	ck.NotNil(c.form.claudeTools.servers, "a kept list that differs stays")
+	ck.Eq("linear, 1 built-in", c.form.claudeTools.summary(), "the kept choice has no prefix")
+
+	// A preset change whose baseline equals the kept list drops it: going back
+	// to the first choice sends nothing.
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourcePreset, []string{"linear"}, []string{"Skill"}), nil)
+	c.form.preset = "solo"
+	ck.Require().NotNil(c.claudeToolsPlanAsk(false), "the preset change re-asks the baseline")
+	_, cmd := c.Update(claudeToolsPlanTickMsg{origin: c.form, seq: c.form.claudeTools.seq})
+	delivered(t, c, cmd)
+	ck.Nil(c.form.claudeTools.servers, "a baseline change to the kept list drops it")
+	ck.Eq("Preset: linear, 1 built-in", c.form.claudeTools.summary(), "the row names the preset")
+	req := spawnRequestOf(t, c)
+	ck.Nil(req.GetClaudeMcpServers(), "the spawn sends nothing again")
+	ck.Nil(req.GetClaudeTools(), "the spawn sends nothing again")
+
+	// A declared -i list equal to the baseline is dropped when the answer
+	// lands.
+	declared := []string{"claude_docs"}
+	client2 := &claudeToolsClient{}
+	client2.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceDefault, []string{"claude_docs"}, []string{"Skill"}), nil)
+	pf := NewCockpit(Options{
+		BaseURL: "http://127.0.0.1:1", OpenCreate: true,
+		CreateDefaults: SpawnDefaults{Kind: protocol.KindClaude, Cwd: "/tmp/work", ClaudeMCPServers: &declared},
+	})
+	pf.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	pf.client = client2
+	deliverPlanAsk(t, pf, client2, pf.claudeToolsPlanAsk(true))
+	ck.Nil(pf.form.claudeTools.servers, "a declared list equal to the baseline is dropped on arrival")
+	ck.Eq("Default: claude_docs, 1 built-in", pf.form.claudeTools.summary(), "the row reads Default")
+	ck.Nil(spawnRequestOf(t, pf).GetClaudeMcpServers(), "the spawn sends nothing for it")
+}
+
+// F4: a refusal other than Unimplemented clears the ask key, so the next
+// trigger (a value change, ctrl+s with no change) asks again instead of
+// leaving the row stuck on its error.
+func TestSpawnFormClaudeToolsErrorRetriesOnTheNextTrigger(t *testing.T) {
+	ck := assert.NewAborting(t)
+	client := &claudeToolsClient{}
+	fail := connect.NewError(connect.CodeInternal, errors.New("listing exploded"))
+	client.answerPlan(nil, fail)
+	c := claudeSpawnCockpit(t, client)
+	deliverPlanAsk(t, c, client, c.claudeToolsPlanAsk(true))
+	ck.Eq("listing exploded", c.form.claudeTools.summary(), "the row shows the daemon's refusal")
+	ck.Eq("", c.form.claudeTools.asked, "the failed ask is cleared so the next trigger retries")
+
+	// A value change retries and the answer lands.
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceDefault, []string{"claude_docs"}, []string{"Skill"}), nil)
+	c.form.inputs[fieldCwd].SetValue("/tmp/other")
+	ck.Require().NotNil(c.claudeToolsPlanAsk(false), "the changed value retries the ask")
+	_, cmd := c.Update(claudeToolsPlanTickMsg{origin: c.form, seq: c.form.claudeTools.seq})
+	delivered(t, c, cmd)
+	ck.Eq("Default: claude_docs, 1 built-in", c.form.claudeTools.summary(), "the retry answered the row")
+
+	// The listing succeeds while the choice_only ask fails: opening the
+	// checklist retries the failed ask, and so does ctrl+s with no change.
+	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceDefault,
+		[]string{"claude_docs"}, []string{"Skill"})), nil)
+	client.answerChoiceErr(fail)
+	c.form.preset = "solo"
+	ck.Require().NotNil(c.claudeToolsPlanAsk(false), "the preset change asks again")
+	_, cmd = c.Update(claudeToolsPlanTickMsg{origin: c.form, seq: c.form.claudeTools.seq})
+	delivered(t, c, cmd)
+	openPlannedChecklist(t, c)
+	ck.Eq("listing exploded", c.form.claudeTools.summary(), "the opened checklist retried the ask and it failed again")
+
+	client.answerChoiceErr(nil)
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourcePreset, []string{"linear"}, []string{"all"}), nil)
+	_, cmd = c.handleKey(ctrlKey('s'))
+	ck.Require().NotNil(cmd, "ctrl+s with no change retries the failed baseline ask")
+	delivered(t, c, cmd)
+	ck.Eq("Preset: linear, all built-in", c.form.claudeTools.summary(), "the retry answered the row")
+	ck.Nil(c.claudeTools, "ctrl+s returned to the form")
+}
+
+// F5: on a claude switch form that would restart in place (no list rides
+// /model), d goes back to the child's stored lists rather than to Default or
+// Preset, and a kept change refuses the restart with the way out named.
+func TestSpawnFormSwitchFormDShowsTheStoredLists(t *testing.T) {
+	ck := assert.NewAborting(t)
+	client := &claudeToolsClient{}
+	c := newTestCockpit("")
+	c.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	c.client = client
+	sum := summaryFor("c_src", "scout", 0)
+	sum.Kind = protocol.KindClaude
+	sum.Model = "claude-opus-5"
+	sum.Cwd = "/tmp/src"
+	sum.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_docs"}}
+	sum.ClaudeTools = &rafikiv1.StringList{Items: []string{"Skill"}}
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	c.focus = focusRail
+	c.selected = "c_src"
+
+	c.switchModelOf("c_src", "anthropic/claude-sonnet-5")
+	ck.Require().NotNil(c.form, "the switch form opened")
+	ck.Require().Eq(protocol.KindClaude, c.form.kind(), "a claude source opens on claude")
+	ck.NotEq("", c.form.claudeTools.asked, "opening the form armed the baseline ask")
+	client.answerPlan(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
+		[]string{"claude_docs"}, []string{"Skill"}), nil)
+	delivered(t, c, c.fetchClaudeToolsPlanCmd(c.form, c.form.claudeTools.seq, c.claudeToolsBaselineRequest()))
+	ck.Eq("claude_docs, 1 built-in", c.form.claudeTools.summary(), "the row shows the child's stored lists")
+
+	// A change kept here cannot ride the in-place restart.
+	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
+		[]string{"claude_docs"}, []string{"Skill"})), nil)
+	p := openPlannedChecklist(t, c)
+	for i := 0; i < 12; i++ {
+		if r, ok := p.currentRow(); ok && r.kind == claudeRowBuiltin {
+			break
+		}
+		c.handleKey(keyMsg("down"))
+	}
+	c.handleKey(keyMsg("space"))
+	_, cmd := c.handleKey(ctrlKey('s'))
+	ck.Nil(cmd, "keeping a changed list asks nothing new")
+	ck.Require().NotNil(c.form.claudeTools.tools, "the changed tools are kept")
+	ck.Eq("claude_docs, none built-in", c.form.claudeTools.summary(), "the kept choice has no prefix")
+
+	// Enter submits the switch from the form's own row, not the checklist.
+	for c.form.focus != fieldName {
+		c.form.moveFocus(+1)
+	}
+	c.handleKey(keyMsg("enter"))
+	ck.StrContains(c.form.err, "Claude's own tools change on the running agent", "the restart names the way out")
+
+	// d goes back to the stored lists: the row never reads Default or Preset.
+	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceRequest,
+		[]string{"claude_docs"}, []string{"Skill"})), nil)
+	openPlannedChecklist(t, c)
+	_, cmd = c.handleKey(keyMsg("d"))
+	ck.Nil(cmd, "the cached baseline needs no re-ask")
+	ck.Nil(c.form.claudeTools.tools, "d clears the kept choice")
+	ck.Eq("claude_docs, 1 built-in", c.form.claudeTools.summary(), "the row shows the stored lists again")
+
+	after, problem := c.form.params(nil)
+	ck.Require().Eq("", problem, "params after d")
+	_, why := c.restartPlan(after)
+	ck.Eq("", why, "after d the restart is allowed again")
 }
 
 // Declared lists (create -i with --claude-mcp-servers / --claude-tools)

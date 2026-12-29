@@ -619,7 +619,8 @@ func claudeServersSummary(list []string, known bool) string {
 // claudeToolsSettingsSummary is the settings form's one summary of a claude
 // agent's two stored lists: "all", "none", or both parts, such as
 // "claude_docs, linear (4 tools); built-in: 4 tools". A part that is all is
-// left out.
+// left out; an empty part next to a set one is spelled "no Claude servers" or
+// "no built-in tools", so "none" alone always means both lists are empty.
 func claudeToolsSettingsSummary(servers []string, serversKnown bool, tools []string, toolsKnown bool) string {
 	serversText := claudeServersSummary(servers, serversKnown)
 	toolsText := claudeBuiltinToolsCount(tools, toolsKnown)
@@ -629,11 +630,22 @@ func claudeToolsSettingsSummary(servers []string, serversKnown bool, tools []str
 	if serversText == "none" && toolsText == "none" {
 		return "none"
 	}
+	// Only both-none reads "none": an empty part next to a set one is spelled
+	// out, or it would read as if the other part were empty too. A part that is
+	// all is left out when the other one is set.
 	parts := make([]string, 0, 2)
-	if serversText != "all" {
+	switch serversText {
+	case "all":
+	case "none":
+		parts = append(parts, "no Claude servers")
+	default:
 		parts = append(parts, serversText)
 	}
-	if toolsText != "all" {
+	switch toolsText {
+	case "all":
+	case "none":
+		parts = append(parts, "no built-in tools")
+	default:
 		parts = append(parts, "built-in: "+toolsText)
 	}
 	return strings.Join(parts, "; ")
@@ -675,6 +687,12 @@ const (
 	claudeChoiceSourceRequest = "request"
 )
 
+// claudeToolsChoiceText is the new-agent row's text for a pair of lists: the
+// servers, then the built-in tools.
+func claudeToolsChoiceText(servers []string, serversKnown bool, tools []string, toolsKnown bool) string {
+	return claudeServersSummary(servers, serversKnown) + ", " + claudeBuiltinRowPart(tools, toolsKnown)
+}
+
 // claudeToolsRowSummary is the new-agent row's one-line value for a
 // choice_only answer: where the choice came from (Default or Preset, none for
 // the operator's own), then the servers and the built-in tools.
@@ -686,7 +704,6 @@ func claudeToolsRowSummary(resp *rafikiv1.ListClaudeToolsResponse) string {
 	case claudeChoiceSourcePreset:
 		prefix = "Preset: "
 	}
-	servers := claudeServersSummary(resp.GetChosenMcpServers().GetItems(), resp.GetChosenMcpServers() != nil)
-	builtins := claudeBuiltinRowPart(resp.GetChosenTools().GetItems(), resp.GetChosenTools() != nil)
-	return prefix + servers + ", " + builtins
+	return prefix + claudeToolsChoiceText(resp.GetChosenMcpServers().GetItems(), resp.GetChosenMcpServers() != nil,
+		resp.GetChosenTools().GetItems(), resp.GetChosenTools() != nil)
 }
