@@ -654,6 +654,41 @@ func TestClaudeToolsChecklistBlocksSwitchesWhileSaving(t *testing.T) {
 	ck.EqDeep(before, reqs[0].GetClaudeMcpServers().GetItems(), "the save carries the pre-busy choice")
 }
 
+// Esc and ctrl+c still close the checklist while a save is in flight, so a hung
+// SetSettings cannot trap the operator behind the modal.
+func TestClaudeToolsChecklistClosesWhileASaveIsBusy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  func() tea.KeyPressMsg
+	}{
+		{"esc", func() tea.KeyPressMsg { return keyMsg("esc") }},
+		{"ctrl+c", func() tea.KeyPressMsg { return ctrlKey('c') }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewCollecting(t)
+			client := &claudeToolsClient{listResp: claudeToolsListing(time.Now())}
+			c := claudeToolsCockpit(t, client)
+			p := newClaudeToolsPane("c_1", "alpha", "greyshift", nil, false, nil, false)
+			p.installFirstListing(client.listResp)
+			c.claudeTools = p
+
+			c.handleKey(keyMsg("space"))
+			c.handleKey(ctrlKey('s'))
+			_, cmd := c.handleKey(keyMsg("y"))
+			ck.Require().NotNil(cmd, "confirm returns the save command")
+			ck.True(p.busy, "a save is in flight")
+
+			c.Update(tc.key())
+			ck.Nil(c.claudeTools, "%s closes the pane while busy", tc.name)
+
+			// The answer still lands and is reported, with no pane to close.
+			delivered(t, c, cmd)
+			ck.Require().Len(client.settings(), 1, "the save was sent")
+			ck.StrContains(c.notice, "settings updated for alpha", "the outcome is still reported")
+		})
+	}
+}
+
 // An answer for another agent, a stale pane or a superseded sequence is ignored.
 func TestClaudeToolsChecklistIgnoresAForeignAnswer(t *testing.T) {
 	ck := assert.NewCollecting(t)

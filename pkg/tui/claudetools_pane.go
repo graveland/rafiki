@@ -1229,8 +1229,15 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 	p := c.claudeTools
 	key := msg.String()
 	// A save in flight closes the pane on success, so an edit now would be
-	// discarded silently: every key waits for the answer.
+	// discarded silently: every key waits for the answer, except that esc and
+	// ctrl+c still close the pane. A hung SetSettings must never trap the
+	// operator behind a modal whose footer says esc closes; applySettingsSet
+	// already handles a pane that is gone.
 	if p.busy {
+		switch key {
+		case "esc", "ctrl+c":
+			c.claudeTools = nil
+		}
 		return nil
 	}
 	if p.confirm {
