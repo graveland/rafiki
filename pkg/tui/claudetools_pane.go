@@ -457,6 +457,23 @@ func (c *claudeToolsChoice) wholeServerEntry(srv *rafikiv1.ClaudeMcpServer) stri
 	return short
 }
 
+// partialServerName is the server part of a partial server's tool entries:
+// its short name, unless another listed server shares that short name and is
+// not wholly chosen, in which case the short name would also select the twin
+// and the full name is needed. It mirrors wholeServerEntry's collision rule.
+func (c *claudeToolsChoice) partialServerName(srv *rafikiv1.ClaudeMcpServer) string {
+	short := claudeServerShortName(srv)
+	for _, other := range c.resp.GetServers() {
+		if other.GetName() == srv.GetName() {
+			continue
+		}
+		if claudeServerShortName(other) == short && !c.serverWhole[other.GetName()] {
+			return srv.GetName()
+		}
+	}
+	return short
+}
+
 // serverEntries is the claude_mcp_servers value the choice means: "all" only
 // while the untouched everything state still stands, otherwise the exact
 // entries in listing order followed by the not-here entries.
@@ -478,11 +495,11 @@ func (c *claudeToolsChoice) serverEntries() []string {
 		case boxOn:
 			add(c.wholeServerEntry(srv))
 		case boxSome:
-			short := claudeServerShortName(srv)
+			prefix := c.partialServerName(srv)
 			selected := c.serverTools[srv.GetName()]
 			for _, t := range srv.GetTools() {
 				if selected[t.GetName()] {
-					add(short + "/" + t.GetName())
+					add(prefix + "/" + t.GetName())
 				}
 			}
 		}

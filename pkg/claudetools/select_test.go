@@ -214,6 +214,20 @@ func TestResolveTable(t *testing.T) {
 			},
 		},
 		{
+			name: "a full-name tool entry selects only that server and denies its twin",
+			sel:  claudetools.Selection{Servers: []string{"claude_ai_Linear/list_issues"}},
+			inv:  inv,
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Linear__create_issue",
+					"mcp__claude_ai_Notion",
+					"mcp__claude_ai_Slack",
+					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
 			name: "a gateway name that is also a Claude server is never denied",
 			sel:  claudetools.Selection{Servers: []string{"linear"}},
 			inv:  inv,

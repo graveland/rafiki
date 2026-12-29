@@ -232,6 +232,19 @@ func TestClaudeToolsChecklistEntries(t *testing.T) {
 	shortBoth := claudeChoiceFor(shared, []string{"linear"}, true, nil, false)
 	ck.EqDeep([]string{"linear"}, shortBoth.serverEntries(), "a short entry chooses every server that shares it")
 
+	// A partial server sharing its short name with an unchosen twin writes the
+	// full name, because a short tool entry would also select the twin.
+	partialOnlyOne := claudeChoiceFor(shared, []string{"claude_ai_Linear/a"}, true, nil, false)
+	ck.EqDeep([]string{"claude_ai_Linear/a"}, partialOnlyOne.serverEntries(),
+		"a partial server whose twin is not chosen writes the full name")
+	bothPartial := claudeChoiceFor(shared, []string{"claude_ai_Linear/a", "plugin_linear_linear/a"}, true, nil, false)
+	ck.EqDeep([]string{"claude_ai_Linear/a", "plugin_linear_linear/a"}, bothPartial.serverEntries(),
+		"two partial twins each write their full name")
+	// When the twin is wholly chosen, a short tool entry adds nothing to it.
+	mixed := claudeChoiceFor(shared, []string{"claude_ai_Linear", "plugin_linear_linear/a"}, true, nil, false)
+	ck.EqDeep([]string{"claude_ai_Linear", "linear/a"}, mixed.serverEntries(),
+		"a partial server whose twin is wholly chosen keeps the short name")
+
 	// Names the listing does not have stay verbatim, marked not here.
 	notHere := claudeChoiceFor(resp, []string{"ghost", "linear/nope"}, true, []string{"NoSuchTool"}, true)
 	ck.EqDeep([]string{"ghost", "linear/nope"}, notHere.serverEntries(), "not-here servers are kept")
