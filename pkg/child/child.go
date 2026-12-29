@@ -95,6 +95,14 @@ type SpawnSpec struct {
 	// May fire many times per subagent; the implementation dedupes.
 	OnSubagent func(SubagentObservation)
 
+	// OnTask fires when claude's stdout reports one of its own task lifecycle
+	// frames: a Task subagent or a background Bash command starting or
+	// finishing. Called SYNCHRONOUSLY from the readStdout goroutine, in frame
+	// order, because the daemon keeps a set of open tasks: a start delivered
+	// after its own end would hold a relaunch forever. Cheap: one map
+	// operation.
+	OnTask func(TaskObservation)
+
 	// OnUserReplay fires when claude echoes back a user message the daemon sent
 	// into a turn (--replay-user-messages), carrying the delivery uuid that
 	// message was written with. That echo is the delivery acknowledgement.
@@ -347,6 +355,7 @@ type Child struct {
 	gate                        *messageGate
 	onMeta                      func(SnifferMetadata)
 	onSubagent                  func(SubagentObservation)
+	onTask                      func(TaskObservation)
 	onUserReplay                func(string)
 	onAssistantMsg              func(string)
 	onScriptOutput              func(stream, line string, terminated bool)
@@ -472,6 +481,7 @@ func Spawn(ctx context.Context, spec SpawnSpec) (*Child, error) {
 		shouldObserveWorkerProgress: spec.ShouldObserveWorkerProgress,
 		onMeta:                      spec.OnMeta,
 		onSubagent:                  spec.OnSubagent,
+		onTask:                      spec.OnTask,
 		onUserReplay:                spec.OnUserReplay,
 		onAssistantMsg:              spec.OnAssistantMessage,
 		onScriptOutput:              spec.OnScriptOutput,
@@ -992,6 +1002,17 @@ func (c *Child) readStdout() {
 		}); ok && c.onSubagent != nil {
 			if obs, found := sn.SubagentFrame(line); found {
 				go c.onSubagent(obs)
+			}
+		}
+		// Task lifecycle frames (a Task subagent or a background Bash command
+		// starting or finishing) are delivered in frame order: the daemon
+		// keeps a set of open tasks, so a start delivered after its end would
+		// hold a relaunch forever.
+		if tf, ok := c.provider.(interface {
+			TaskFrame([]byte) (TaskObservation, bool)
+		}); ok && c.onTask != nil {
+			if obs, found := tf.TaskFrame(line); found {
+				c.onTask(obs)
 			}
 		}
 		for _, f := range c.provider.BusFrames(line, ts) {

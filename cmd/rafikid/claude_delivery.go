@@ -390,6 +390,15 @@ func (r *claudeDeliveryRegistry) attach(ch *child.Child, gen uint64) {
 	r.insts[ch] = gen
 }
 
+// generationOf reports the launch generation the Child instance ch was
+// launched under, ok when this daemon launched it.
+func (r *claudeDeliveryRegistry) generationOf(ch *child.Child) (uint64, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	gen, ok := r.insts[ch]
+	return gen, ok
+}
+
 // endLaunch retires the generation the DYING Child instance was launched under:
 // its pending entries go, and the child stops accepting registrations until the
 // next launch begins.

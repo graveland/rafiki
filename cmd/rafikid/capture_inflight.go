@@ -143,14 +143,6 @@ func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake
 
 func (s captureFlight) pendingHandover() bool { return s.cut != nil && !s.finished }
 
-// inFlight reports whether childID has a request whose capture has not
-// completed: a request on its way to the upstream and back.
-func (f *captureFlights) inFlight(child string) bool {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.byChild[child].count > 0
-}
-
 func (f *captureFlights) complete(child string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

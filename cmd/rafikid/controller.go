@@ -332,6 +332,10 @@ type Controller struct {
 	// claudeRelaunch runs at most one tool-selection check per child on its own
 	// goroutine; a zero value is ready to use. See claude_relaunch.go.
 	claudeRelaunch claudeRelaunchState
+	// claudeTasks holds each live claude child's open tasks (a Task subagent
+	// or a background Bash command), reported by claude's own task lifecycle
+	// frames; a non-empty set holds a tool relaunch. See claude_relaunch.go.
+	claudeTasks claudeTasks
 
 	// catalog answers ChildSummary's ContextWindow/
 	// MaxCompletionTokens fields). Set once at startup via SetCatalog, from
@@ -1367,7 +1371,7 @@ func (c *Controller) publishEventWithSource(childID string, ev *rafikiv1.Event, 
 		// never holds a child's publication stream.
 		if ev.GetTurnEnd() != nil {
 			c.overhead.observe(childID)
-			c.checkClaudeRelaunch(childID)
+			c.checkClaudeRelaunch(childID, true)
 		}
 	}()
 	if ev.GetCompactionBoundary() != nil {
@@ -1513,6 +1517,11 @@ func (c *Controller) installChildHooks(spec *child.SpawnSpec, kind string) (clau
 		// before the new process exists, so the callback below and the entries
 		// a delivery registers can only ever agree on one generation.
 		claudeGen = c.claudeDeliveries.beginLaunch(spec.ChildID)
+		// Task lifecycle frames hold a tool relaunch while a Task subagent or
+		// a background Bash command runs; the set starts empty for each launch
+		// generation.
+		c.claudeTasks.begin(spec.ChildID, claudeGen)
+		spec.OnTask = c.claudeTaskHook(spec.ChildID, claudeGen)
 		original := spec.OnMeta
 		spec.OnMeta = func(md child.SnifferMetadata) {
 			if !c.noteFencedClaudeClear(spec.ChildID, claudeGen, md) {
@@ -5328,6 +5337,7 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 	c.forgetMCPToken(childID)
 	c.forgetMCPServers(childID)
 	c.forgetLaunchedClaudeTools(childID)
+	c.claudeTasks.end(childID, 0)
 	c.overhead.drop(childID)
 	// An MCP definition's secret resolution during the failed build may have
 	// stored a Vault token for this child that will never exist.
@@ -6936,6 +6946,9 @@ func (c *Controller) handleChildExit(childID string, ch *child.Child) {
 	// of this handler) makes the child resumable, so a client can Resume it
 	// while the rest of this runs — and retiring the successor's generation
 	// would silently stop every receipt for the resumed launch.
+	if gen, ok := c.claudeDeliveries.generationOf(ch); ok {
+		c.claudeTasks.end(childID, gen)
+	}
 	c.claudeDeliveries.endLaunch(childID, ch)
 	c.disarmFencedClear(childID, ch)
 	if c.deferClaudeCompactionExit(childID, ch, func() {

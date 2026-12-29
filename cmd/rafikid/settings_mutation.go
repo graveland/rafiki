@@ -47,7 +47,7 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		// The check only hands over to its goroutine, but it must not run while
 		// settingsMu is held, and the store must already carry the new list.
 		if claudeSelectionChanged {
-			c.checkClaudeRelaunch(childID)
+			c.checkClaudeRelaunch(childID, false)
 		}
 	}()
 	snap, ok := c.st.Get(childID)

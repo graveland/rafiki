@@ -33,3 +33,39 @@ func TestMainThreadFramesAreNotReported(t *testing.T) {
 	_, ok := p.SubagentFrame(noID)
 	assert.NewCollecting(t).False(ok, "a frame with no message id cannot be joined and must not be reported")
 }
+
+// Task frames are recorded against claude 2.1.357: a foreground or background
+// Task subagent (local_agent) and a background Bash command (local_bash) each
+// emit system/task_started and end with system/task_notification.
+func TestTaskFramePairsStartAndEnd(t *testing.T) {
+	c := assert.NewCollecting(t)
+	p := newClaudeProvider()
+	start := []byte(`{"type":"system","subtype":"task_started","task_id":"bg1",` +
+		`"tool_use_id":"toolu_ABC","task_type":"local_agent","description":"run sleep"}`)
+	got, ok := p.TaskFrame(start)
+	c.Require().True(ok, "task_started must be reported")
+	c.True(got.Started, "Started")
+	c.Eq("bg1", got.TaskID, "TaskID")
+	c.Eq("toolu_ABC", got.ToolUseID, "ToolUseID")
+	c.Eq("local_agent", got.TaskType, "TaskType")
+
+	end := []byte(`{"type":"system","subtype":"task_notification","task_id":"bg1",` +
+		`"tool_use_id":"toolu_ABC","status":"completed"}`)
+	got, ok = p.TaskFrame(end)
+	c.Require().True(ok, "task_notification must be reported")
+	c.False(got.Started, "Started")
+	c.Eq("bg1", got.TaskID, "TaskID")
+	c.Eq("completed", got.Status, "Status")
+
+	for _, line := range []string{
+		`{"type":"system","subtype":"task_updated","task_id":"bg1","tool_use_id":"toolu_ABC"}`,
+		`{"type":"system","subtype":"task_started"}`,
+		`{"type":"system","subtype":"init","session_id":"s"}`,
+		`{"type":"result","subtype":"success"}`,
+		`not json`,
+	} {
+		if _, ok := p.TaskFrame([]byte(line)); ok {
+			t.Errorf("TaskFrame(%s) reported a frame that names no task transition", line)
+		}
+	}
+}

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -14,12 +15,13 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/claudetools"
+	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/protocol"
-	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -343,32 +345,139 @@ func TestClaudeRelaunchExitedChildStoresOnly(t *testing.T) {
 	ck.EqDeep(edited, settingsSnapshot(t, c, id).ClaudeTools, "the edit is stored for the next resume")
 }
 
-func TestClaudeRelaunchWaitsForARunningNativeSubagent(t *testing.T) {
+// relaunchGen returns the live child's launch generation, as the task hook
+// carries it.
+func relaunchGen(t *testing.T, c *Controller, childID string) uint64 {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ch, ok := c.cm.Get(childID)
+	ck.Require().True(ok, "child %s is not live", childID)
+	gen, ok := c.claudeDeliveries.generationOf(ch)
+	ck.Require().True(ok, "child %s has no launch generation", childID)
+	return gen
+}
+
+func claudeTaskStarted(c *Controller, childID string, gen uint64, taskID, taskType string) {
+	c.handleClaudeTask(childID, gen, child.TaskObservation{
+		TaskID: taskID, ToolUseID: "toolu_" + taskID, TaskType: taskType, Started: true,
+	})
+}
+
+func claudeTaskFinished(c *Controller, childID string, gen uint64, taskID, status string) {
+	c.handleClaudeTask(childID, gen, child.TaskObservation{
+		TaskID: taskID, ToolUseID: "toolu_" + taskID, Status: status,
+	})
+}
+
+// A background Task subagent between its requests has an open task: the edit
+// waits, and the task's own end starts the relaunch with no parent TurnEnd.
+func TestClaudeRelaunchWaitsForABackgroundTask(t *testing.T) {
 	ck := assert.NewAborting(t)
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
 	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
 	oldPid := relaunchChildPid(t, c, id)
-
-	c.st.Insert(&childstore.Session{
-		ChildID: threadChildID(id, "thread-1"), Kind: protocol.KindClaude, Native: true,
-		Status: protocol.StatusIdle, Labels: map[string]string{childstore.LabelParent: id},
-	})
-	permit, ok := c.ReserveCapture(t.Context(), server.CaptureIntake{Session: id, HasStore: true})
-	ck.Require().True(ok, "reserve a capture for the native subagent's request")
+	gen := relaunchGen(t, c, id)
+	claudeTaskStarted(c, id, gen, "bg1", "local_agent")
 
 	edited := []string{"Skill", "WebSearch"}
 	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
-	ck.Require().NoError(err, "edit with a native subagent running")
+	ck.Require().NoError(err, "edit with a background subagent running")
 	time.Sleep(300 * time.Millisecond)
-	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a running native subagent must hold the relaunch")
-	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing launches while the subagent runs")
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a running background subagent must hold the relaunch")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing launches while the background subagent runs")
 
-	permit.Done()
-	publishTurnEnd(c, id)
+	// The task ends by itself; no parent TurnEnd follows for a background task.
+	claudeTaskFinished(c, id, gen, "bg1", "completed")
 	relaunchWaitIdle(t, c, id, oldPid)
 	lines := relaunchArgvLines(t, argvLog, 2)
-	ck.Eq("Skill,WebSearch", relaunchArgvFlag(lines[1], "--tools"), "the edit is applied once the subagent is done")
+	ck.Eq("Skill,WebSearch", relaunchArgvFlag(lines[1], "--tools"), "the task's end starts the relaunch")
+}
+
+// A background Bash command has a task_id of its own and holds the relaunch
+// too; the last open task ending is what starts it.
+func TestClaudeRelaunchBackgroundBashHoldsUntilTheLastTaskEnds(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	oldPid := relaunchChildPid(t, c, id)
+	gen := relaunchGen(t, c, id)
+	claudeTaskStarted(c, id, gen, "agent1", "local_agent")
+	claudeTaskStarted(c, id, gen, "bash1", "local_bash")
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit with a background Bash command running")
+	time.Sleep(300 * time.Millisecond)
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "a background Bash command holds the relaunch")
+
+	// The nested Bash ends first: the agent task is still open.
+	claudeTaskFinished(c, id, gen, "bash1", "completed")
+	time.Sleep(300 * time.Millisecond)
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "one task ending while another is open must not relaunch")
+
+	claudeTaskFinished(c, id, gen, "agent1", "failed")
+	relaunchWaitIdle(t, c, id, oldPid)
+	relaunchArgvLines(t, argvLog, 2)
+}
+
+// A task whose end is never reported does not hold the relaunch after the
+// process exits: the set belongs to that launch, and a resume begins a fresh
+// one.
+func TestClaudeRelaunchUnreportedTaskEndDoesNotHoldAfterExit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	gen := relaunchGen(t, c, id)
+	claudeTaskStarted(c, id, gen, "bg1", "local_agent")
+
+	killCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := c.Kill(killCtx, id, 2*time.Second, 500*time.Millisecond)
+	ck.Require().NoError(err, "kill")
+	waitForExited(t, c.st, id, 5*time.Second)
+	open, known := c.claudeTasks.state(id)
+	ck.False(known && open, "a process exit must clear its unreported tasks")
+
+	_, err = c.Resume(t.Context(), id, "")
+	ck.Require().NoError(err, "resume")
+	awaitWithin(t, 10*time.Second, "resumed child idle", func() bool {
+		ch, ok := c.cm.Get(id)
+		return ok && ch.Status() == protocol.StatusIdle
+	})
+	relaunchArgvLines(t, argvLog, 2)
+	resumedPid := relaunchChildPid(t, c, id)
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err = c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit after the resume")
+	relaunchWaitIdle(t, c, id, resumedPid)
+	lines := relaunchArgvLines(t, argvLog, 3)
+	ck.Eq("Skill,WebSearch", relaunchArgvFlag(lines[2], "--tools"), "an unreported task end must not hold the next launch's relaunch")
+}
+
+// A process the daemon reattached to has no task set (unknown): an edit waits
+// for its next TurnEnd, which marks it observed and lets the relaunch go.
+func TestClaudeRelaunchUnknownProcessWaitsForTurnEnd(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	oldPid := relaunchChildPid(t, c, id)
+	c.claudeTasks.end(id, 0) // a reattached process: this daemon never saw it launch
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit on an unknown process")
+	time.Sleep(300 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "an unknown (reattached) process must wait for its next TurnEnd")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing launches before the TurnEnd")
+
+	publishTurnEnd(c, id)
+	relaunchWaitIdle(t, c, id, oldPid)
+	relaunchArgvLines(t, argvLog, 2)
 }
 
 func TestClaudeRelaunchBusyClaimEndsTheAttempt(t *testing.T) {
@@ -516,4 +625,32 @@ func readFileOrEmpty(path string) string {
 		return ""
 	}
 	return string(raw)
+}
+
+// The shared relaunch re-checks ownership under the claim before anything is
+// stopped: /model keeps its own text before the claim, and the shared path
+// must refuse a foreign row without stopping or launching it.
+func TestClaudeRelaunchOwnershipRecheckedUnderTheClaim(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	oldPid := relaunchChildPid(t, c, id)
+	c.daemonID = "this-daemon"
+	_, labelErr := c.st.SetLabels(id, map[string]string{"rafiki/daemon": "other-daemon"}, nil)
+	ck.Require().NoError(labelErr, "label a foreign row")
+
+	// /model keeps its own text, refused before the claim.
+	_, err := c.handleSlashCommand(t.Context(), modelCommand(id, "/model claude-sonnet-5"))
+	var ce *connectapi.ControllerError
+	ck.Require().True(errors.As(err, &ce), "/model refusal must be coded: %v", err)
+	ck.Eq("/model requires a current owned Claude child", ce.Message, "/model's own text")
+
+	// The shared path re-checks under the claim and refuses the same row.
+	err = c.relaunchClaude(t.Context(), id, claudeRelaunchOverride{session: "fresh"})
+	ck.Require().True(errors.As(err, &ce), "relaunch must refuse a foreign row: %v", err)
+	ck.Eq(protocol.ErrNotResumable, ce.Code, "refusal code")
+	ck.StrContains(ce.Message, "a relaunch needs a current owned Claude child", "under-claim ownership refusal")
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "nothing may be stopped for a foreign row")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing may be launched for a foreign row")
 }

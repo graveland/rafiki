@@ -17,6 +17,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
@@ -237,13 +238,17 @@ type claudeRelaunchState struct {
 type claudeRelaunchChild struct {
 	running bool
 	again   bool
+	// turnEnded records that a TurnEnd check arrived while the goroutine was
+	// running, so the next pass may treat an unknown (reattached) launch as
+	// observed.
+	turnEnded bool
 }
 
 // checkClaudeRelaunch hands one child's stored-selection comparison to its
 // goroutine and returns at once. Its caller must hold no publishLocks,
 // settingsMu or lifecycle claim: the goroutine takes the claim and publishes
 // while it works.
-func (c *Controller) checkClaudeRelaunch(childID string) {
+func (c *Controller) checkClaudeRelaunch(childID string, turnEnded bool) {
 	if c == nil || c.st == nil || childID == "" {
 		return
 	}
@@ -261,6 +266,7 @@ func (c *Controller) checkClaudeRelaunch(childID string) {
 		ch = &claudeRelaunchChild{}
 		s.children[childID] = ch
 	}
+	ch.turnEnded = ch.turnEnded || turnEnded
 	if ch.running {
 		ch.again = true
 		s.mu.Unlock()
@@ -277,10 +283,19 @@ func (c *Controller) checkClaudeRelaunch(childID string) {
 func (c *Controller) runClaudeRelaunch(childID string) {
 	defer c.claudeRelaunch.wg.Done()
 	for {
-		more := c.relaunchClaudeOnce(childID)
 		s := &c.claudeRelaunch
 		s.mu.Lock()
 		ch := s.children[childID]
+		if ch == nil {
+			s.mu.Unlock()
+			return
+		}
+		turnEnded := ch.turnEnded
+		ch.turnEnded = false
+		s.mu.Unlock()
+		more := c.relaunchClaudeOnce(childID, turnEnded)
+		s.mu.Lock()
+		ch = s.children[childID]
 		if ch == nil {
 			s.mu.Unlock()
 			return
@@ -300,7 +315,7 @@ func (c *Controller) runClaudeRelaunch(childID string) {
 // and it can be stopped without losing work. It reports whether another pass
 // is owed right away: a successful relaunch whose stored selection changed
 // again while it ran.
-func (c *Controller) relaunchClaudeOnce(childID string) bool {
+func (c *Controller) relaunchClaudeOnce(childID string, turnEnded bool) bool {
 	snap, ok := c.st.Get(childID)
 	if !ok || snap.Kind != protocol.KindClaude || snap.Native || snap.Status == protocol.StatusExited {
 		return false
@@ -309,7 +324,7 @@ func (c *Controller) relaunchClaudeOnce(childID string) bool {
 		return false
 	}
 	ch, live := c.cm.Get(childID)
-	if !live || !c.claudeIdleToRelaunch(childID, snap) {
+	if !live || !c.claudeIdleToRelaunch(childID, snap, turnEnded) {
 		return false
 	}
 	// The session the live process is on; "" for a child that has taken no
@@ -332,31 +347,169 @@ func (c *Controller) relaunchClaudeOnce(childID string) bool {
 // no accepted message is waiting for an answer, no compaction runs and no
 // native Task subagent is working. Anything else ends the attempt, and the
 // next TurnEnd checks again.
-func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapshot) bool {
+func (c *Controller) claudeIdleToRelaunch(childID string, snap childstore.Snapshot, turnEnded bool) bool {
 	if snap.Status != protocol.StatusIdle {
 		return false
 	}
 	if c.claudeDeliveries.awaitingAnswer(childID) {
 		return false
 	}
+	// A Task subagent or a background Bash command runs inside the claude
+	// process and dies with it, so an open task holds the relaunch. A process
+	// this daemon reattached to has no task set (unknown): an edit does not
+	// relaunch it, and a TurnEnd marks it observed so the relaunch goes ahead
+	// there.
+	if open, known := c.claudeTasks.state(childID); !known {
+		if !turnEnded {
+			return false
+		}
+		c.claudeTasks.markObserved(childID)
+	} else if open {
+		return false
+	}
 	ctx, cancel := context.WithTimeout(c.controlContext(), 5*time.Second)
 	defer cancel()
-	if c.checkCompactionOpen(ctx, childID, false) != nil {
-		return false
-	}
-	return !c.nativeSubagentRunning(childID)
+	return c.checkCompactionOpen(ctx, childID, false) == nil
 }
 
-// nativeSubagentRunning reports whether one of childID's native Task
-// subagents has a request in flight. A Task subagent is a thread inside the
-// parent's claude process and runs under the parent's session header, so its
-// request is counted on the parent's capture flight; stopping that process
-// would lose the work it is doing.
-func (c *Controller) nativeSubagentRunning(childID string) bool {
-	if len(c.nativeChildrenOf(childID)) == 0 {
+// claudeTasks holds, per live claude child, the tasks Claude Code has started
+// in its CURRENT launch and not yet reported finished: a Task subagent or a
+// background Bash command, both of which emit system/task_started and
+// system/task_notification (claude 2.1.357). A relaunch stops the claude
+// process and every task lives inside it, so a non-empty set holds the
+// relaunch until the last one finishes.
+//
+// The set is in memory per launch. A process the daemon reattached to after a
+// restart never reported its tasks here, so it has NO entry and reads as
+// unknown: an edit does not relaunch it, and the next TurnEnd marks it known
+// with nothing open, since a turn boundary was observed and nothing started
+// before it can still be attributed. A process that starts a task after the
+// reattach becomes known from that frame on.
+type claudeTasks struct {
+	mu      sync.Mutex
+	byChild map[string]*claudeTaskSet
+}
+
+type claudeTaskSet struct {
+	// gen is the launch generation the set belongs to; 0 marks a set created
+	// by a turn boundary before any task frame named a generation.
+	gen  uint64
+	open map[string]struct{}
+}
+
+// begin starts a fresh empty set for childID's new launch generation, so a
+// task an earlier launch never reported its end for cannot hold this one.
+func (t *claudeTasks) begin(childID string, gen uint64) {
+	if t == nil || childID == "" || gen == 0 {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.byChild == nil {
+		t.byChild = make(map[string]*claudeTaskSet)
+	}
+	t.byChild[childID] = &claudeTaskSet{gen: gen, open: make(map[string]struct{})}
+}
+
+// end clears childID's set when the launch gen that exited owns it, so a task
+// whose end was never reported cannot hold the next launch's relaunch while a
+// successor launch's set survives the old process's exit. gen 0 forgets
+// whatever is there.
+func (t *claudeTasks) end(childID string, gen uint64) {
+	if t == nil || childID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.byChild[childID]
+	if s == nil {
+		return
+	}
+	if gen == 0 || s.gen == 0 || s.gen == gen {
+		delete(t.byChild, childID)
+	}
+}
+
+// note applies one task frame for childID's launch gen and reports whether the
+// LAST open task finished: that is when a held relaunch is due, because no
+// parent TurnEnd follows a background task ending. A frame from a retired
+// launch generation is ignored.
+func (t *claudeTasks) note(childID string, gen uint64, obs child.TaskObservation) (emptied bool) {
+	if t == nil || childID == "" || obs.TaskID == "" {
 		return false
 	}
-	return c.captureFlights.inFlight(childID)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.byChild == nil {
+		t.byChild = make(map[string]*claudeTaskSet)
+	}
+	s := t.byChild[childID]
+	switch {
+	case s == nil:
+		if !obs.Started {
+			return false
+		}
+		t.byChild[childID] = &claudeTaskSet{gen: gen, open: map[string]struct{}{obs.TaskID: {}}}
+		return false
+	case gen != 0 && s.gen != 0 && s.gen != gen:
+		return false
+	case s.gen == 0 && gen != 0:
+		s.gen = gen
+	}
+	if obs.Started {
+		s.open[obs.TaskID] = struct{}{}
+		return false
+	}
+	delete(s.open, obs.TaskID)
+	return len(s.open) == 0
+}
+
+// state reports whether childID's known launch has an open task, and whether
+// the daemon knows the launch at all. A child with no set was never seen
+// launching here (a reattached process) and is unknown.
+func (t *claudeTasks) state(childID string) (open bool, known bool) {
+	if t == nil {
+		return false, true
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.byChild[childID]
+	if s == nil {
+		return false, false
+	}
+	return len(s.open) > 0, true
+}
+
+// markObserved turns an unknown launch into a known one with nothing open, at
+// a turn boundary: a reattached process stops holding the relaunch after its
+// next TurnEnd.
+func (t *claudeTasks) markObserved(childID string) {
+	if t == nil || childID == "" {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.byChild == nil {
+		t.byChild = make(map[string]*claudeTaskSet)
+	}
+	if t.byChild[childID] != nil {
+		return
+	}
+	t.byChild[childID] = &claudeTaskSet{open: make(map[string]struct{})}
+}
+
+// claudeTaskHook returns the OnTask callback for one claude launch.
+func (c *Controller) claudeTaskHook(childID string, gen uint64) func(child.TaskObservation) {
+	return func(obs child.TaskObservation) { c.handleClaudeTask(childID, gen, obs) }
+}
+
+// handleClaudeTask applies one task lifecycle frame of childID's launch gen.
+// The last open task finishing starts a relaunch check, because no parent
+// TurnEnd follows a background task ending.
+func (c *Controller) handleClaudeTask(childID string, gen uint64, obs child.TaskObservation) {
+	if c.claudeTasks.note(childID, gen, obs) {
+		c.checkClaudeRelaunch(childID, false)
+	}
 }
 
 // reportClaudeRelaunchFailure publishes the Error event a relaunch that could

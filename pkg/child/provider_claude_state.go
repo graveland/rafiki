@@ -221,6 +221,16 @@ type claudeStreamFrame struct {
 	// "authentication_failed". No API call was made, so the proxy never sees
 	// anything for it: this stdout frame is the only trace.
 	Error string `json:"error,omitempty"`
+	// TaskID, ToolUseID, TaskType and Status carry Claude Code's own task
+	// lifecycle frames (system/task_started, system/task_notification,
+	// system/task_updated); those frames carry no message. task_started names
+	// the task, the spawning tool call and its type (local_agent for a Task
+	// subagent, local_bash for a background Bash command); task_notification
+	// adds the finished status.
+	TaskID    string `json:"task_id,omitempty"`
+	ToolUseID string `json:"tool_use_id,omitempty"`
+	TaskType  string `json:"task_type,omitempty"`
+	Status    string `json:"status,omitempty"`
 	// ParentToolUseID is set on assistant/user frames produced by a sub-agent
 	// (the Task tool); it names the spawning tool call so the activity can be
 	// attributed and indented downstream.
@@ -272,6 +282,38 @@ type claudeUsage struct {
 type SubagentObservation struct {
 	MessageID       string
 	ParentToolUseID string
+}
+
+// TaskObservation is one Claude Code task lifecycle frame: a Task subagent or
+// a background Bash command starting or finishing. Recorded against claude
+// 2.1.357: a foreground or background Task emits system/task_started with
+// task_type local_agent and ends with system/task_notification (status
+// completed, failed or stopped); a background Bash emits the same pair with
+// task_type local_bash and its own task_id. Started is true for task_started.
+type TaskObservation struct {
+	TaskID    string
+	ToolUseID string
+	TaskType  string
+	Status    string
+	Started   bool
+}
+
+// TaskFrame reports whether a stdout line is Claude Code's task lifecycle
+// frame for one task, and which task and transition it names. ok is false for
+// every other line, for malformed input, and for a task frame carrying no task
+// id, which could never be paired with its end.
+func (p *claudeProvider) TaskFrame(line []byte) (TaskObservation, bool) {
+	var f claudeStreamFrame
+	if err := json.Unmarshal(line, &f); err != nil || f.Type != "system" || f.TaskID == "" {
+		return TaskObservation{}, false
+	}
+	switch f.Subtype {
+	case "task_started":
+		return TaskObservation{TaskID: f.TaskID, ToolUseID: f.ToolUseID, TaskType: f.TaskType, Started: true}, true
+	case "task_notification":
+		return TaskObservation{TaskID: f.TaskID, ToolUseID: f.ToolUseID, Status: f.Status}, true
+	}
+	return TaskObservation{}, false
 }
 
 // SubagentFrame reports whether a stdout line came from a Task subagent, and if
