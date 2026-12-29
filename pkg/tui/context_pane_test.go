@@ -18,6 +18,7 @@ import (
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	rafikiv1connect "go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
+	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -32,6 +33,27 @@ type fakeContext struct {
 	err   error
 	block bool
 	asks  []string
+
+	claudeListing *rafikiv1.ListClaudeToolsResponse
+	claudeErr     error
+	claudeAsks    []string
+}
+
+func (f *fakeContext) ListClaudeTools(_ context.Context, req *connect.Request[rafikiv1.ListClaudeToolsRequest]) (*connect.Response[rafikiv1.ListClaudeToolsResponse], error) {
+	f.mu.Lock()
+	f.claudeAsks = append(f.claudeAsks, req.Msg.GetChildId())
+	listing, err := f.claudeListing, f.claudeErr
+	f.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return connect.NewResponse(listing), nil
+}
+
+func (f *fakeContext) claudeListAsked() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string{}, f.claudeAsks...)
 }
 
 func (f *fakeContext) GetContextBreakdown(ctx context.Context, req *connect.Request[rafikiv1.GetContextBreakdownRequest]) (*connect.Response[rafikiv1.GetContextBreakdownResponse], error) {
@@ -594,4 +616,84 @@ func TestContextPaneErrorTexts(t *testing.T) {
 			ck.StrContains(paneScreen(c), tc.want, "the pane shows the mapped error")
 		})
 	}
+}
+
+// ── t: choose Claude's own tools from the context view ──────────────────────
+
+// `t` on a tools group that is one of Claude's own servers asks the listing,
+// then opens the checklist with the cursor on that server and it expanded. A
+// gateway or rafiki group is not in the listing, so nothing opens for it.
+func TestContextPaneTOpensTheClaudeChecklistAtItsServer(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeContext{
+		resp: &rafikiv1.GetContextBreakdownResponse{
+			PromptTokens: 100_000,
+			Groups: []*rafikiv1.ContextGroup{
+				{Section: "overhead", Kind: "tools", Name: "claude_ai_Linear", Count: 2, Tokens: 20_000, Bytes: 80_000},
+				{Section: "overhead", Kind: "tools", Name: "rafiki", Count: 3, Tokens: 30_000, Bytes: 120_000},
+			},
+		},
+		claudeListing: claudeToolsListing(time.Now()),
+	}
+	c := contextCockpit(t, f)
+	sum := summaryFor("c_1", "one", 0)
+	sum.Kind = protocol.KindClaude
+	sum.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_ai_Linear"}}
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	delivered(t, c, openTheContextPane(t, c))
+
+	_, cmd := c.handleKey(keyMsg("t"))
+	ck.Require().NotNil(cmd, "t asks what Claude Code has")
+	delivered(t, c, cmd)
+	ck.EqDeep([]string{"c_1"}, f.claudeListAsked(), "the listing names the child")
+	ck.Require().NotNil(c.claudeTools, "the checklist opened at Claude's own server")
+	ck.True(c.claudeTools.expanded["claude_ai_Linear"], "the server is opened")
+	ck.EqDeep([]string{"linear"}, c.claudeTools.sel.serverEntries(), "the stored full name canonicalizes to its short name")
+
+	// Back to the context pane, move to the rafiki gateway group: it is not
+	// one of Claude's own servers, so t opens nothing.
+	c.handleKey(keyMsg("esc"))
+	ck.Nil(c.claudeTools, "esc returns to the context view")
+	ck.NotNil(c.context, "the context view is still open")
+	c.handleKey(keyMsg("down"))
+	ck.Eq("rafiki", c.context.currentGroup(max(1, c.width)).GetName(), "cursor on the gateway group")
+	_, cmd = c.handleKey(keyMsg("t"))
+	ck.Nil(cmd, "a cached listing answers without another call")
+	ck.Nil(c.claudeTools, "a gateway group opens nothing")
+}
+
+// A gateway group alone: t asks the listing once (it cannot know before that),
+// the name is not in it, and no checklist opens.
+func TestContextPaneTRafikiGroupShowsNothing(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakeContext{
+		resp: &rafikiv1.GetContextBreakdownResponse{
+			PromptTokens: 100_000,
+			Groups: []*rafikiv1.ContextGroup{
+				{Section: "overhead", Kind: "tools", Name: "rafiki", Count: 3, Tokens: 30_000, Bytes: 120_000},
+			},
+		},
+		claudeListing: claudeToolsListing(time.Now()),
+	}
+	c := contextCockpit(t, f)
+	sum := summaryFor("c_1", "one", 0)
+	sum.Kind = protocol.KindClaude
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	delivered(t, c, openTheContextPane(t, c))
+
+	_, cmd := c.handleKey(keyMsg("t"))
+	ck.Require().NotNil(cmd, "the first t asks what Claude Code has")
+	delivered(t, c, cmd)
+	ck.EqDeep([]string{"c_1"}, f.claudeListAsked(), "the listing names the child")
+	ck.Nil(c.claudeTools, "a gateway group opens nothing")
+
+	// A second t answers from the cached listing without another call.
+	_, cmd = c.handleKey(keyMsg("t"))
+	ck.Nil(cmd, "the cached listing needs no call")
+	ck.Nil(c.claudeTools, "a gateway group still opens nothing")
+}
+
+// The listing call is bounded by the brief's 60 second timeout.
+func TestClaudeToolsListTimeoutIsSixtySeconds(t *testing.T) {
+	assert.NewCollecting(t).Eq(60*time.Second, claudeToolsListTimeout, "claudeToolsListTimeout")
 }

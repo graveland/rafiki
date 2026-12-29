@@ -1018,3 +1018,75 @@ func TestRailSeedCopiesContextOverhead(t *testing.T) {
 	ck.Eq(int64(0), n.CtxOverhead, "CtxOverhead cleared when a later summary has no overhead")
 	ck.Eq("", n.OverheadWarning, "OverheadWarning stays empty")
 }
+
+// ── the claude child's own tool selection ───────────────────────────────────
+
+// Seed carries both claude tool lists on the create and update paths, with
+// the Known flags keeping absent distinct from an explicit none even though
+// the two empty slices look alike.
+func TestRailSeedCarriesClaudeToolSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+
+	absent := summary("c_1", "worker", "", "idle", 1)
+	absent.Kind = protocol.KindClaude
+	r.Seed([]*rafikiv1.ChildSummary{absent})
+	n, ok := r.Get("c_1")
+	ck.Require().True(ok, "c_1 missing after create seed")
+	ck.False(n.ClaudeMCPServersKnown, "absent claude_mcp_servers stays unknown")
+	ck.False(n.ClaudeToolsKnown, "absent claude_tools stays unknown")
+
+	chosen := summary("c_1", "worker", "", "idle", 2)
+	chosen.Kind = protocol.KindClaude
+	chosen.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_docs", "linear/a"}}
+	chosen.ClaudeTools = &rafikiv1.StringList{Items: []string{}}
+	r.Seed([]*rafikiv1.ChildSummary{chosen})
+	n, _ = r.Get("c_1")
+	ck.True(n.ClaudeMCPServersKnown, "claude_mcp_servers is known on the update path")
+	ck.EqDeep([]string{"claude_docs", "linear/a"}, n.ClaudeMCPServers, "claude_mcp_servers on the update path")
+	ck.True(n.ClaudeToolsKnown, "a present empty claude_tools is known")
+	ck.Len(n.ClaudeTools, 0, "a present empty claude_tools is none")
+
+	cleared := summary("c_1", "worker", "", "idle", 3)
+	cleared.Kind = protocol.KindClaude
+	r.Seed([]*rafikiv1.ChildSummary{cleared})
+	n, _ = r.Get("c_1")
+	ck.False(n.ClaudeMCPServersKnown, "a later absent summary resets the server list to unknown")
+	ck.Nil(n.ClaudeMCPServers, "ClaudeMCPServers cleared")
+	ck.False(n.ClaudeToolsKnown, "a later absent summary resets the tool list to unknown")
+}
+
+// SetClaudeTools patches only the non-nil argument and marks that list known;
+// an unknown id is a no-op.
+func TestRailSetClaudeToolsPatchesOnlyNonNil(t *testing.T) {
+	ck := assert.NewAborting(t)
+	r := rail.New()
+	s := summary("c_1", "worker", "", "idle", 1)
+	s.Kind = protocol.KindClaude
+	s.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_docs"}}
+	r.Seed([]*rafikiv1.ChildSummary{s})
+
+	r.SetClaudeTools("c_1", nil, nil)
+	n, _ := r.Get("c_1")
+	ck.EqDeep([]string{"claude_docs"}, n.ClaudeMCPServers, "nil leaves servers as stored")
+	ck.False(n.ClaudeToolsKnown, "nil leaves an unknown tools list unknown")
+
+	servers := []string{}
+	r.SetClaudeTools("c_1", &servers, nil)
+	n, _ = r.Get("c_1")
+	ck.True(n.ClaudeMCPServersKnown, "a present empty servers patch is known")
+	ck.EqDeep([]string{}, n.ClaudeMCPServers, "an empty servers patch is none")
+	ck.False(n.ClaudeToolsKnown, "tools still unknown")
+
+	tools := []string{"Skill"}
+	r.SetClaudeTools("c_1", nil, &tools)
+	n, _ = r.Get("c_1")
+	ck.True(n.ClaudeToolsKnown, "a tools patch is known")
+	ck.EqDeep([]string{"Skill"}, n.ClaudeTools, "tools patch")
+	ck.EqDeep([]string{}, n.ClaudeMCPServers, "servers untouched by a tools patch")
+
+	r.SetClaudeTools("c_missing", &servers, &tools)
+	n, ok := r.Get("c_missing")
+	ck.False(ok, "an unknown id stays absent")
+	ck.Eq("", n.ChildID, "no row was created")
+}

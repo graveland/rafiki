@@ -114,6 +114,12 @@ func (f *settingsClient) SetSettings(_ context.Context, req *connect.Request[raf
 		}
 		out.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
 	}
+	if req.Msg.ClaudeMcpServers != nil {
+		out.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, req.Msg.ClaudeMcpServers.GetItems()...)}
+	}
+	if req.Msg.ClaudeTools != nil {
+		out.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, req.Msg.ClaudeTools.GetItems()...)}
+	}
 	f.mu.Lock()
 	f.lastResponse = out
 	f.mu.Unlock()

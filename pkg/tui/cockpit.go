@@ -617,6 +617,9 @@ type Cockpit struct {
 	// context is the open context breakdown pane, nil when none. It is a
 	// full-screen modal like the secrets pane and owns every key while up.
 	context *contextPane
+	// claudeTools is the open claude tool checklist modal, nil when none. It
+	// stacks over the settings form or the context pane and owns every key.
+	claudeTools *claudeToolsPane
 	// secretDefs is the last ListSecretDefinitions answer, kept for the spawn
 	// form's tab completion whether or not the pane is open; secretDefsErr is
 	// why a listing failed, shown by the pane and never by the form.
@@ -1557,6 +1560,13 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		c.applySettingsSet(msg)
 		return c, nil
 
+	case claudeToolsListMsg:
+		c.applyClaudeToolsList(msg)
+		return c, nil
+
+	case contextClaudeToolsMsg:
+		return c, c.applyContextClaudeTools(msg)
+
 	case renamedMsg:
 		c.applyRenamed(msg)
 		return c, nil
@@ -1975,6 +1985,11 @@ func (c *Cockpit) applyEvent(ev *rafikiv1.Event) {
 // into one of them.
 func (c *Cockpit) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := c.keys
+	// The claude tool checklist is modal over everything: it opens from the
+	// settings form and from the context view, so it is consulted first.
+	if c.claudeTools != nil {
+		return c, c.handleClaudeToolsKey(msg)
+	}
 	if c.tree != nil {
 		return c, c.handleTreeKey(msg)
 	}
@@ -3607,6 +3622,8 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return nil, false
 	}
 	switch {
+	case c.claudeTools != nil:
+		return c.claudeTools.paste(content), true
 	case c.questions != nil:
 		if c.questions.step == questionsTyping {
 			var cmd tea.Cmd
@@ -4417,7 +4434,7 @@ func (c *Cockpit) transcriptHeight() int {
 // wins over both, and no peek can outlive the last row: a zero-row rail is an
 // empty column costing the transcript width for nothing.
 func (c *Cockpit) railCols() int {
-	if c.tree != nil || c.secrets != nil || c.context != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
+	if c.tree != nil || c.secrets != nil || c.context != nil || c.claudeTools != nil || c.form != nil || c.picker != nil || c.execPicker != nil || c.budgetForm != nil || c.settingsForm != nil || c.renameForm != nil ||
 		c.tagForm != nil {
 		return 0
 	}
@@ -4988,6 +5005,11 @@ func (c *Cockpit) View() tea.View {
 		return v
 	}
 
+	if c.claudeTools != nil {
+		v := tea.NewView(c.claudeTools.view(max(1, c.width), max(1, c.height)))
+		v.AltScreen = true
+		return v
+	}
 	if c.tree != nil {
 		v := tea.NewView(c.treeView())
 		v.AltScreen = true

@@ -161,8 +161,8 @@ unaffected — it still stops the turn.
 | `X` | Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept |
 | `r` | Resume an exited agent (a live one is left alone) |
 | `b` | Set the agent's cost budget and live-agent cap |
-| `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta |
-| `c` | Show what fills the agent's context: free space, the warning threshold, overhead and conversation groups, an expanded group's items, and the largest blocks of the last request (estimates; `r` reloads, `⏎` expands a group) |
+| `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta, and for a claude agent choose Claude Code's own servers and built-in tools |
+| `c` | Show what fills the agent's context: free space, the warning threshold, overhead and conversation groups, an expanded group's items, and the largest blocks of the last request (estimates; `r` reloads, `⏎` expands a group, `t` opens the tool checklist at one of Claude Code's own tool groups) |
 | `R` | Rename the agent |
 | `f` | Fork the agent into a new conversation that borrows its history |
 | `t` | Tag the agent's last completed turn, making that point forkable by name |
@@ -193,6 +193,20 @@ two RPCs: if routing fails while the settings landed, the modal stays open,
 says what landed and what failed, and a retry sends only what failed. On
 success it closes and patches the rail row from the response's stored values;
 the 15-second reseed heals any drift.
+
+For a **claude** agent the settings modal also shows **Claude servers** and
+**Claude tools** as summaries (`claude_docs, linear (4 tools)`, `none` or
+`all`); `⏎` on either opens the **tool checklist**, a modal that lists what
+Claude Code has on the machine the child runs on: each of its own MCP servers
+with `[x]`, `[ ]` or `[-]`, a `4/181 tools` count and a size estimate, then
+`Built-in tools`. A server with no tools shows its status and can still be
+chosen. `space` switches a row, `⏎`/`→` opens a server, `←` closes it, `/`
+filters by name, `r` lists again, `a`/`n` choose all or none of the current
+section, and `ctrl+s` saves after confirming that Claude restarts when the turn
+ends and reads the conversation again at full price; `esc` closes without
+saving. A selected name the listing does not have stays as a `not here` row, so
+saving never drops it. The same checklist opens from `t` on one of Claude
+Code's own tool groups in the context view.
 
 Siblings under one parent are ordered by state, then by name: working agents
 first, then one waiting on you, then one whose last turn failed, then one parked

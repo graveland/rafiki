@@ -191,6 +191,17 @@ type Node struct {
 	// SecretSet is the child's stored secret patterns; an empty set is none.
 	SecretSet []string
 
+	// ClaudeMCPServers and ClaudeTools are a claude child's stored selection of
+	// Claude Code's own MCP servers and built-in tools. TRI-STATE: the Known
+	// flag says the summary carried the list at all, a known empty list means
+	// none, and an unknown one is absent (the daemon's default). Both are kept
+	// so a settings checklist can open with the stored choice and a model
+	// switch can re-declare it.
+	ClaudeMCPServers      []string
+	ClaudeMCPServersKnown bool
+	ClaudeTools           []string
+	ClaudeToolsKnown      bool
+
 	// Notify is the child's stored wake policy: "" or "result" ("all" is
 	// normalized to "" by the daemon).
 	Notify string
@@ -760,6 +771,20 @@ func applySummarySettings(n *Node, s *rafikiv1.ChildSummary) {
 		n.ExecutorSet = nil
 	}
 	n.SecretSet = append([]string(nil), s.GetSecretSet()...)
+	if set := s.GetClaudeMcpServers(); set != nil {
+		n.ClaudeMCPServersKnown = true
+		n.ClaudeMCPServers = append([]string{}, set.GetItems()...)
+	} else {
+		n.ClaudeMCPServersKnown = false
+		n.ClaudeMCPServers = nil
+	}
+	if set := s.GetClaudeTools(); set != nil {
+		n.ClaudeToolsKnown = true
+		n.ClaudeTools = append([]string{}, set.GetItems()...)
+	} else {
+		n.ClaudeToolsKnown = false
+		n.ClaudeTools = nil
+	}
 	n.Notify = s.GetNotify()
 	n.ContextWarning = s.GetContextWarning()
 	n.Routing = s.GetRouting()
@@ -801,6 +826,27 @@ func (r *Rail) SetSettings(childID string, executors *[]string, secrets *[]strin
 		} else {
 			n.ContextWarning = *contextWarning
 		}
+	}
+}
+
+// SetClaudeTools assigns childID's stored claude tool selection from a
+// SetSettings response. A nil argument was not part of the write and leaves
+// that list as stored; a non-nil one replaces it and marks it known, so an
+// empty slice is an explicit none.
+func (r *Rail) SetClaudeTools(childID string, servers *[]string, tools *[]string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	n, ok := r.nodes[childID]
+	if !ok {
+		return
+	}
+	if servers != nil {
+		n.ClaudeMCPServers = append([]string{}, (*servers)...)
+		n.ClaudeMCPServersKnown = true
+	}
+	if tools != nil {
+		n.ClaudeTools = append([]string{}, (*tools)...)
+		n.ClaudeToolsKnown = true
 	}
 }
 

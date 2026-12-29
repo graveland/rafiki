@@ -1,0 +1,1379 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	tea "charm.land/bubbletea/v2"
+	"connectrpc.com/connect"
+
+	"go.graveland.dev/rafiki/pkg/claudetools"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/tui/rail"
+)
+
+// claudeToolsPane is the modal checklist shown for a claude agent: which of
+// Claude Code's own MCP servers and built-in tools the agent gets. It opens
+// from the settings form's two summary rows and from a Claude tool group in the
+// context view.
+//
+// The listing is asked of the machine the child runs on and can take most of a
+// minute, so the pane opens at once with the asking line and esc closes it
+// while the call is in flight. The stored selection is tri-state: an absent or
+// ["all"] value means everything while nothing was changed, and an explicit
+// choice is exact entries once the operator has changed something.
+
+// claudeToolsListTimeout bounds one ListClaudeTools call. It is a variable so a
+// test can shorten it when pinning the deadline.
+var claudeToolsListTimeout = 60 * time.Second
+
+// claudeToolsRestartLine is the confirmation shown before a save. A claude
+// child's argv carries its tool selection, so a change is a relaunch: the
+// conversation is read again at full price.
+const claudeToolsRestartLine = "Claude restarts when this turn ends and reads the conversation again at full price."
+
+// claudeToolsListMsg is one ListClaudeTools answer. origin, childID and seq
+// fence it: a closed pane, a reopened pane, another agent's answer and a
+// superseded refresh are all dropped.
+type claudeToolsListMsg struct {
+	origin  *claudeToolsPane
+	childID string
+	seq     int
+	resp    *rafikiv1.ListClaudeToolsResponse
+	err     error
+}
+
+// claudeToolsPane is the checklist modal's state.
+type claudeToolsPane struct {
+	childID   string
+	childName string
+	machine   string
+
+	// storedServers and storedTools are the child's stored selection as the
+	// pane opened, tri-state through their Known flags. They are folded into
+	// sel once the listing arrives.
+	storedServers      []string
+	storedServersKnown bool
+	storedTools        []string
+	storedToolsKnown   bool
+
+	loading bool
+	err     string
+	resp    *rafikiv1.ListClaudeToolsResponse
+	seq     int
+
+	// carryServers and carryTools are the current entries a refresh must
+	// re-apply to the new listing. A refresh replaces the listing, not the
+	// operator's choice.
+	carryServers []string
+	carryTools   []string
+	carryValid   bool
+
+	// startServer opens the cursor on that server's row, expanded. It is how
+	// the context view's `t` opens the checklist at the group it was on.
+	startServer string
+	// startBuiltins opens the cursor on the built-in tools section.
+	startBuiltins bool
+
+	sel         claudeToolsChoice
+	origServers []string
+	origTools   []string
+
+	cur       int
+	expanded  map[string]bool
+	filter    string
+	filtering bool
+	confirm   bool
+	busy      bool
+	top       int
+	now       func() time.Time
+}
+
+// boxState is a checklist box's three states.
+type boxState int
+
+const (
+	boxOff boxState = iota
+	boxSome
+	boxOn
+)
+
+// boxGlyph draws one box state.
+func boxGlyph(s boxState) string {
+	switch s {
+	case boxOn:
+		return "[x]"
+	case boxSome:
+		return "[-]"
+	default:
+		return "[ ]"
+	}
+}
+
+// claudeToolsChoice is the checklist's working choice over one listing. The
+// All flags are the untouched "everything" state (stored absent or ["all"]);
+// once the operator changes anything they are false and the explicit maps hold
+// the exact choice.
+type claudeToolsChoice struct {
+	resp *rafikiv1.ListClaudeToolsResponse
+
+	serversAll bool
+	toolsAll   bool
+
+	// serverWhole is chosen servers by full name; serverTools holds a partial
+	// server's chosen tool names. A whole server ignores its tool map.
+	serverWhole map[string]bool
+	serverTools map[string]map[string]bool
+	// notHereServers keeps stored entries the listing does not have, verbatim,
+	// so a save never drops a name the operator chose earlier.
+	notHereServers []string
+
+	builtins     map[string]bool
+	notHereTools []string
+}
+
+func newClaudeToolsChoice(resp *rafikiv1.ListClaudeToolsResponse) claudeToolsChoice {
+	return claudeToolsChoice{
+		resp:        resp,
+		serverWhole: map[string]bool{},
+		serverTools: map[string]map[string]bool{},
+		builtins:    map[string]bool{},
+	}
+}
+
+// claudeServerShortName is the name a selection may call a server.
+func claudeServerShortName(srv *rafikiv1.ClaudeMcpServer) string {
+	if short := srv.GetShortName(); short != "" {
+		return short
+	}
+	return claudetools.ShortName(srv.GetName())
+}
+
+// claudeServerMatches reports whether an entry's server part names srv: the
+// exact name, or its short name ignoring case. It is the daemon's own matching
+// rule (claudetools.serverMatches), so what the checklist draws is what the
+// launch will see.
+func claudeServerMatches(entry string, srv *rafikiv1.ClaudeMcpServer) bool {
+	if entry == srv.GetName() {
+		return true
+	}
+	return strings.EqualFold(entry, claudeServerShortName(srv))
+}
+
+func claudeServerHasTool(srv *rafikiv1.ClaudeMcpServer, tool string) bool {
+	for _, t := range srv.GetTools() {
+		if t.GetName() == tool {
+			return true
+		}
+	}
+	return false
+}
+
+func claudeBuiltinExists(resp *rafikiv1.ListClaudeToolsResponse, name string) bool {
+	for _, t := range resp.GetBuiltins() {
+		if t.GetName() == name {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeEntriesAll reports whether entries is the everything sentinel.
+func claudeEntriesAll(entries []string) bool {
+	return len(entries) == 1 && entries[0] == claudetools.All
+}
+
+// claudeEntriesFromStored turns a stored selection into entries: absent or
+// ["all"] is the everything sentinel, anything else is copied verbatim.
+func claudeEntriesFromStored(list []string, known bool) []string {
+	if !known || claudeEntriesAll(list) {
+		return []string{claudetools.All}
+	}
+	return append([]string{}, list...)
+}
+
+// reset rebuilds the choice from explicit entries against resp. An entry the
+// listing does not have is kept as a not-here entry.
+func (c *claudeToolsChoice) reset(serversEntries, toolsEntries []string) {
+	c.serverWhole = map[string]bool{}
+	c.serverTools = map[string]map[string]bool{}
+	c.notHereServers = nil
+	c.builtins = map[string]bool{}
+	c.notHereTools = nil
+	c.serversAll = claudeEntriesAll(serversEntries)
+	c.toolsAll = claudeEntriesAll(toolsEntries)
+
+	if !c.serversAll {
+		for _, entry := range serversEntries {
+			server, tool, hasTool := strings.Cut(entry, "/")
+			matched := false
+			if !hasTool {
+				for _, srv := range c.resp.GetServers() {
+					if claudeServerMatches(entry, srv) {
+						c.serverWhole[srv.GetName()] = true
+						matched = true
+					}
+				}
+			} else {
+				for _, srv := range c.resp.GetServers() {
+					if !claudeServerMatches(server, srv) {
+						continue
+					}
+					if claudeServerHasTool(srv, tool) {
+						if c.serverTools[srv.GetName()] == nil {
+							c.serverTools[srv.GetName()] = map[string]bool{}
+						}
+						c.serverTools[srv.GetName()][tool] = true
+						matched = true
+					}
+				}
+			}
+			if !matched {
+				c.notHereServers = append(c.notHereServers, entry)
+			}
+		}
+		// A partial entry set that covers every tool of its server is that
+		// server chosen, so the same selection always serializes the same way.
+		for _, srv := range c.resp.GetServers() {
+			if c.serverWhole[srv.GetName()] {
+				continue
+			}
+			selected := c.serverTools[srv.GetName()]
+			if len(selected) == 0 || len(selected) != len(srv.GetTools()) {
+				continue
+			}
+			all := true
+			for _, t := range srv.GetTools() {
+				if !selected[t.GetName()] {
+					all = false
+					break
+				}
+			}
+			if all {
+				delete(c.serverTools, srv.GetName())
+				c.serverWhole[srv.GetName()] = true
+			}
+		}
+	}
+
+	if !c.toolsAll {
+		for _, entry := range toolsEntries {
+			if claudeBuiltinExists(c.resp, entry) {
+				c.builtins[entry] = true
+			} else {
+				c.notHereTools = append(c.notHereTools, entry)
+			}
+		}
+	}
+}
+
+// materializeServers turns the untouched everything state into explicit
+// whole-server choices so one server can then be toggled off.
+func (c *claudeToolsChoice) materializeServers() {
+	if !c.serversAll {
+		return
+	}
+	c.serversAll = false
+	for _, srv := range c.resp.GetServers() {
+		c.serverWhole[srv.GetName()] = true
+	}
+}
+
+// materializeTools is materializeServers for the built-in section.
+func (c *claudeToolsChoice) materializeTools() {
+	if !c.toolsAll {
+		return
+	}
+	c.toolsAll = false
+	for _, t := range c.resp.GetBuiltins() {
+		c.builtins[t.GetName()] = true
+	}
+}
+
+// selectedToolCount is how many of srv's listed tools are chosen.
+func (c *claudeToolsChoice) selectedToolCount(srv *rafikiv1.ClaudeMcpServer) int {
+	if c.serversAll || c.serverWhole[srv.GetName()] {
+		return len(srv.GetTools())
+	}
+	selected := c.serverTools[srv.GetName()]
+	n := 0
+	for _, t := range srv.GetTools() {
+		if selected[t.GetName()] {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *claudeToolsChoice) serverState(srv *rafikiv1.ClaudeMcpServer) boxState {
+	if c.serversAll || c.serverWhole[srv.GetName()] {
+		return boxOn
+	}
+	if c.selectedToolCount(srv) > 0 {
+		return boxSome
+	}
+	return boxOff
+}
+
+func (c *claudeToolsChoice) toolState(srv *rafikiv1.ClaudeMcpServer, tool string) boxState {
+	if c.serversAll || c.serverWhole[srv.GetName()] {
+		return boxOn
+	}
+	if c.serverTools[srv.GetName()][tool] {
+		return boxOn
+	}
+	return boxOff
+}
+
+func (c *claudeToolsChoice) builtinState(name string) boxState {
+	if c.toolsAll || c.builtins[name] {
+		return boxOn
+	}
+	return boxOff
+}
+
+// toggleServer switches a whole server row: off becomes on, on becomes off,
+// and a partial server becomes all of it.
+func (c *claudeToolsChoice) toggleServer(srv *rafikiv1.ClaudeMcpServer) {
+	c.materializeServers()
+	name := srv.GetName()
+	switch c.serverState(srv) {
+	case boxOn:
+		delete(c.serverWhole, name)
+		delete(c.serverTools, name)
+	case boxSome:
+		c.serverWhole[name] = true
+		delete(c.serverTools, name)
+	case boxOff:
+		c.serverWhole[name] = true
+		delete(c.serverTools, name)
+	}
+}
+
+// toggleTool switches one tool inside a server. Unchecking a tool of a whole
+// server leaves the rest selected as a partial server.
+func (c *claudeToolsChoice) toggleTool(srv *rafikiv1.ClaudeMcpServer, tool string) {
+	c.materializeServers()
+	name := srv.GetName()
+	if c.serverWhole[name] {
+		delete(c.serverWhole, name)
+		rest := map[string]bool{}
+		for _, t := range srv.GetTools() {
+			if t.GetName() != tool {
+				rest[t.GetName()] = true
+			}
+		}
+		if len(rest) > 0 {
+			c.serverTools[name] = rest
+		}
+		return
+	}
+	selected := c.serverTools[name]
+	if selected == nil {
+		selected = map[string]bool{}
+		c.serverTools[name] = selected
+	}
+	if selected[tool] {
+		delete(selected, tool)
+	} else {
+		selected[tool] = true
+	}
+	if len(selected) == 0 {
+		delete(c.serverTools, name)
+		return
+	}
+	if len(selected) == len(srv.GetTools()) {
+		delete(c.serverTools, name)
+		c.serverWhole[name] = true
+	}
+}
+
+func (c *claudeToolsChoice) toggleBuiltin(name string) {
+	c.materializeTools()
+	if c.builtins[name] {
+		delete(c.builtins, name)
+	} else {
+		c.builtins[name] = true
+	}
+}
+
+func (c *claudeToolsChoice) selectAllServers() {
+	if c.serversAll {
+		return
+	}
+	for _, srv := range c.resp.GetServers() {
+		c.serverWhole[srv.GetName()] = true
+		delete(c.serverTools, srv.GetName())
+	}
+}
+
+func (c *claudeToolsChoice) selectNoneServers() {
+	c.serversAll = false
+	c.serverWhole = map[string]bool{}
+	c.serverTools = map[string]map[string]bool{}
+	c.notHereServers = nil
+}
+
+func (c *claudeToolsChoice) selectAllBuiltins() {
+	if c.toolsAll {
+		return
+	}
+	for _, t := range c.resp.GetBuiltins() {
+		c.builtins[t.GetName()] = true
+	}
+}
+
+func (c *claudeToolsChoice) selectNoneBuiltins() {
+	c.toolsAll = false
+	c.builtins = map[string]bool{}
+	c.notHereTools = nil
+}
+
+// wholeServerEntry is the entry for a whole server: its short name, or its
+// full name when another listed server shares the short name and choosing the
+// short one would select that other server too.
+func (c *claudeToolsChoice) wholeServerEntry(srv *rafikiv1.ClaudeMcpServer) string {
+	short := claudeServerShortName(srv)
+	sharing := 0
+	allWhole := true
+	for _, other := range c.resp.GetServers() {
+		if claudeServerShortName(other) != short {
+			continue
+		}
+		sharing++
+		if !c.serverWhole[other.GetName()] {
+			allWhole = false
+		}
+	}
+	if sharing > 1 && !allWhole {
+		return srv.GetName()
+	}
+	return short
+}
+
+// serverEntries is the claude_mcp_servers value the choice means: "all" only
+// while the untouched everything state still stands, otherwise the exact
+// entries in listing order followed by the not-here entries.
+func (c *claudeToolsChoice) serverEntries() []string {
+	if c.serversAll {
+		return []string{claudetools.All}
+	}
+	out := make([]string, 0, len(c.resp.GetServers())+len(c.notHereServers))
+	seen := map[string]bool{}
+	add := func(entry string) {
+		if seen[entry] {
+			return
+		}
+		seen[entry] = true
+		out = append(out, entry)
+	}
+	for _, srv := range c.resp.GetServers() {
+		switch c.serverState(srv) {
+		case boxOn:
+			add(c.wholeServerEntry(srv))
+		case boxSome:
+			short := claudeServerShortName(srv)
+			selected := c.serverTools[srv.GetName()]
+			for _, t := range srv.GetTools() {
+				if selected[t.GetName()] {
+					add(short + "/" + t.GetName())
+				}
+			}
+		}
+	}
+	for _, entry := range c.notHereServers {
+		add(entry)
+	}
+	return out
+}
+
+// toolEntries is the claude_tools value the choice means.
+func (c *claudeToolsChoice) toolEntries() []string {
+	if c.toolsAll {
+		return []string{claudetools.All}
+	}
+	out := make([]string, 0, len(c.resp.GetBuiltins())+len(c.notHereTools))
+	seen := map[string]bool{}
+	add := func(entry string) {
+		if seen[entry] {
+			return
+		}
+		seen[entry] = true
+		out = append(out, entry)
+	}
+	for _, t := range c.resp.GetBuiltins() {
+		if c.builtins[t.GetName()] {
+			add(t.GetName())
+		}
+	}
+	for _, entry := range c.notHereTools {
+		add(entry)
+	}
+	return out
+}
+
+// totalChosen is every listed tool the choice selects, servers and built-ins
+// together. Names the listing does not have contribute nothing, because their
+// size is not known.
+func (c *claudeToolsChoice) totalChosen() int {
+	n := 0
+	for _, srv := range c.resp.GetServers() {
+		n += c.selectedToolCount(srv)
+	}
+	if c.toolsAll {
+		return n + len(c.resp.GetBuiltins())
+	}
+	for _, t := range c.resp.GetBuiltins() {
+		if c.builtins[t.GetName()] {
+			n++
+		}
+	}
+	return n
+}
+
+// newClaudeToolsPane opens a checklist for one child. storedServers and
+// storedTools are the stored selection; known reports whether each was present
+// at all (absent means the daemon's default, drawn as everything).
+func newClaudeToolsPane(childID, childName, machine string, storedServers []string, storedServersKnown bool, storedTools []string, storedToolsKnown bool) *claudeToolsPane {
+	return &claudeToolsPane{
+		childID:            childID,
+		childName:          childName,
+		machine:            machine,
+		storedServers:      append([]string{}, storedServers...),
+		storedServersKnown: storedServersKnown,
+		storedTools:        append([]string{}, storedTools...),
+		storedToolsKnown:   storedToolsKnown,
+		expanded:           map[string]bool{},
+	}
+}
+
+func (p *claudeToolsPane) clock() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// start opens the pane at the stored selection: the cursor lands on the
+// requested server or the built-in section when a caller asked for one.
+func (p *claudeToolsPane) installFirstListing(resp *rafikiv1.ListClaudeToolsResponse) {
+	p.resp = resp
+	p.err = ""
+	p.loading = false
+	p.sel = newClaudeToolsChoice(resp)
+	p.sel.reset(claudeEntriesFromStored(p.storedServers, p.storedServersKnown),
+		claudeEntriesFromStored(p.storedTools, p.storedToolsKnown))
+	p.origServers = append([]string{}, p.sel.serverEntries()...)
+	p.origTools = append([]string{}, p.sel.toolEntries()...)
+
+	if p.startServer != "" {
+		p.expanded[p.startServer] = true
+	}
+	p.cur = 0
+	rows := p.rows()
+	for i, r := range rows {
+		if p.startServer != "" && r.kind == claudeRowServer && r.server.GetName() == p.startServer {
+			p.cur = i
+			break
+		}
+	}
+	if p.startBuiltins {
+		for i, r := range rows {
+			if r.section == claudeToolsSectionBuiltins {
+				p.cur = i
+				break
+			}
+		}
+	}
+	p.startServer = ""
+	p.startBuiltins = false
+}
+
+// installRefresh replaces the listing while keeping the current choice. Entries
+// the new listing does not have become not-here rows, so nothing the operator
+// picked is silently dropped.
+func (p *claudeToolsPane) installRefresh(resp *rafikiv1.ListClaudeToolsResponse) {
+	servers := p.carryServers
+	tools := p.carryTools
+	if !p.carryValid {
+		servers = p.sel.serverEntries()
+		tools = p.sel.toolEntries()
+	}
+	p.resp = resp
+	p.err = ""
+	p.loading = false
+	p.carryValid = false
+	p.sel = newClaudeToolsChoice(resp)
+	p.sel.reset(servers, tools)
+	p.clampCursor()
+}
+
+func (p *claudeToolsPane) clampCursor() {
+	n := len(p.rows())
+	if n == 0 {
+		p.cur = 0
+		return
+	}
+	p.cur = min(max(p.cur, 0), n-1)
+}
+
+// fetchClaudeToolsCmd asks the daemon what Claude Code has for childID.
+func (c *Cockpit) fetchClaudeToolsCmd(origin *claudeToolsPane, childID string, seq int, refresh bool) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), claudeToolsListTimeout)
+		defer cancel()
+		resp, err := c.client.ListClaudeTools(ctx,
+			connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{ChildId: childID, Refresh: refresh}))
+		if err != nil {
+			return claudeToolsListMsg{origin: origin, childID: childID, seq: seq, err: err}
+		}
+		return claudeToolsListMsg{origin: origin, childID: childID, seq: seq, resp: resp.Msg}
+	}
+}
+
+// claudeToolsListErrorText is the sentence the checklist shows for a failed
+// listing. An old daemon has no ListClaudeTools at all; anything else is its
+// own error text.
+func claudeToolsListErrorText(err error) string {
+	var ce *connect.Error
+	switch connect.CodeOf(err) {
+	case connect.CodeUnimplemented:
+		return "This daemon cannot list Claude's tools; upgrade it."
+	case connect.CodeFailedPrecondition:
+		if errors.As(err, &ce) && ce.Message() != "" {
+			return ce.Message()
+		}
+		return trimRPCError(err)
+	default:
+		return trimRPCError(err)
+	}
+}
+
+// applyClaudeToolsList installs a listing answer only when the pane that asked
+// is still the open one for the same child and sequence. A closed pane, another
+// agent's answer and a superseded refresh are all dropped.
+func (c *Cockpit) applyClaudeToolsList(m claudeToolsListMsg) {
+	p := c.claudeTools
+	if p == nil || p != m.origin || m.childID != p.childID || m.seq != p.seq {
+		return
+	}
+	if m.err != nil {
+		p.loading = false
+		p.err = claudeToolsListErrorText(m.err)
+		return
+	}
+	if p.resp == nil {
+		p.installFirstListing(m.resp)
+	} else {
+		p.installRefresh(m.resp)
+	}
+}
+
+// listingServer finds the server a group name names. The lookup is the exact
+// server name: a gateway server that happens to share a short name with a
+// Claude Code connector is a different server, and denying it cannot touch the
+// connector (claudetools.inGateway's own rule).
+func claudeListingServer(resp *rafikiv1.ListClaudeToolsResponse, name string) *rafikiv1.ClaudeMcpServer {
+	for _, srv := range resp.GetServers() {
+		if srv.GetName() == name {
+			return srv
+		}
+	}
+	return nil
+}
+
+// openClaudeToolsFromSettings opens the checklist over the settings form for
+// the form's child. builtins starts the cursor on the built-in section, which
+// is the row the operator pressed enter on.
+func (c *Cockpit) openClaudeToolsFromSettings(f *settingsForm, builtins bool) tea.Cmd {
+	p := newClaudeToolsPane(f.childID, f.childName, f.machine,
+		f.origClaudeMCPServers, f.origClaudeMCPServersKnown,
+		f.origClaudeTools, f.origClaudeToolsKnown)
+	p.loading = true
+	p.seq = 1
+	p.startBuiltins = builtins
+	c.claudeTools = p
+	return c.fetchClaudeToolsCmd(p, p.childID, p.seq, false)
+}
+
+// openClaudeToolsAt opens the checklist already holding a listing, with the
+// cursor on serverName and that server expanded. It is how the context view's
+// `t` opens the checklist at the group the operator was reading.
+func (c *Cockpit) openClaudeToolsAt(childID, serverName string, listing *rafikiv1.ListClaudeToolsResponse) {
+	node, ok := c.rail.Get(childID)
+	if !ok {
+		return
+	}
+	name := node.Name
+	if name == "" {
+		name = childID
+	}
+	p := newClaudeToolsPane(childID, name, c.claudeToolsMachine(childID),
+		node.ClaudeMCPServers, node.ClaudeMCPServersKnown,
+		node.ClaudeTools, node.ClaudeToolsKnown)
+	p.startServer = serverName
+	p.expanded[serverName] = true
+	p.installFirstListing(listing)
+	c.claudeTools = p
+}
+
+// claudeToolsMachine is the machine name the asking line names: the child's
+// home executor through the cached executor rows when one names it, else the
+// single executor of the child's set.
+func (c *Cockpit) claudeToolsMachine(childID string) string {
+	node, ok := c.rail.Get(childID)
+	if !ok {
+		return ""
+	}
+	names := map[string]string{}
+	if rows, loaded := c.executorsFor(node.Kind); loaded {
+		for _, r := range rows {
+			name := r.GetMachine()
+			if name == "" {
+				name = r.GetId()
+			}
+			names[r.GetId()] = name
+		}
+	}
+	return claudeToolsMachineName(node, names)
+}
+
+// claudeToolsMachineName resolves the machine a child's listing runs on from
+// its executor set and the id-to-machine-name map. The home executor label is
+// the most exact source, applied by the caller when it has one.
+func claudeToolsMachineName(node rail.Node, names map[string]string) string {
+	return claudeToolsMachineFrom(node.ExecutorSet, node.ExecutorSetKnown, names)
+}
+
+func claudeToolsMachineFrom(executorSet []string, known bool, names map[string]string) string {
+	if known && len(executorSet) == 1 && executorSet[0] != "all" {
+		id := executorSet[0]
+		if name := names[id]; name != "" {
+			return name
+		}
+		return id
+	}
+	if len(names) == 1 {
+		for _, name := range names {
+			if name != "" {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+// ── rows ────────────────────────────────────────────────────────────────────
+
+const (
+	claudeToolsSectionServers = iota
+	claudeToolsSectionBuiltins
+)
+
+type claudeToolsRowKind int
+
+const (
+	claudeRowServer claudeToolsRowKind = iota
+	claudeRowTool
+	claudeRowBuiltin
+	claudeRowNotHereServer
+	claudeRowNotHereTool
+)
+
+type claudeToolsRow struct {
+	kind    claudeToolsRowKind
+	section int
+	server  *rafikiv1.ClaudeMcpServer
+	tool    string
+	entry   string
+	builtin string
+	size    int64
+}
+
+// rows is the cursor-addressable list, after the filter. Server rows include
+// their matching tools when the server is expanded, or when a filter named one
+// of them. Built-in rows and not-here rows follow.
+func (p *claudeToolsPane) rows() []claudeToolsRow {
+	if p.resp == nil {
+		return nil
+	}
+	filter := strings.ToLower(strings.TrimSpace(p.filter))
+	matches := func(name string) bool {
+		return filter == "" || strings.Contains(strings.ToLower(name), filter)
+	}
+	var out []claudeToolsRow
+	for _, srv := range p.resp.GetServers() {
+		short := claudeServerShortName(srv)
+		serverMatches := matches(short) || matches(srv.GetName())
+		toolMatches := false
+		for _, t := range srv.GetTools() {
+			if matches(t.GetName()) {
+				toolMatches = true
+				break
+			}
+		}
+		if filter != "" && !serverMatches && !toolMatches {
+			continue
+		}
+		out = append(out, claudeToolsRow{
+			kind:    claudeRowServer,
+			section: claudeToolsSectionServers,
+			server:  srv,
+			size:    claudeServerBytes(srv),
+		})
+		if p.expanded[srv.GetName()] || (filter != "" && toolMatches) {
+			for _, t := range srv.GetTools() {
+				if filter != "" && !serverMatches && !matches(t.GetName()) {
+					continue
+				}
+				out = append(out, claudeToolsRow{
+					kind:    claudeRowTool,
+					section: claudeToolsSectionServers,
+					server:  srv,
+					tool:    t.GetName(),
+					size:    t.GetBytes(),
+				})
+			}
+		}
+	}
+	for _, entry := range p.sel.notHereServers {
+		if !matches(entry) {
+			continue
+		}
+		out = append(out, claudeToolsRow{
+			kind:    claudeRowNotHereServer,
+			section: claudeToolsSectionServers,
+			entry:   entry,
+		})
+	}
+	for _, t := range p.resp.GetBuiltins() {
+		if !matches(t.GetName()) {
+			continue
+		}
+		out = append(out, claudeToolsRow{
+			kind:    claudeRowBuiltin,
+			section: claudeToolsSectionBuiltins,
+			builtin: t.GetName(),
+			size:    t.GetBytes(),
+		})
+	}
+	for _, entry := range p.sel.notHereTools {
+		if !matches(entry) {
+			continue
+		}
+		out = append(out, claudeToolsRow{
+			kind:    claudeRowNotHereTool,
+			section: claudeToolsSectionBuiltins,
+			entry:   entry,
+		})
+	}
+	return out
+}
+
+func claudeServerBytes(srv *rafikiv1.ClaudeMcpServer) int64 {
+	var total int64
+	for _, t := range srv.GetTools() {
+		total += t.GetBytes()
+	}
+	return total
+}
+
+// claudeTokenEstimate is the size as an estimated token count: four bytes to
+// one token.
+func claudeTokenEstimate(bytes int64) string {
+	return "~" + fmtTok(bytes/4)
+}
+
+func (p *claudeToolsPane) rowLine(r claudeToolsRow, cursor bool) string {
+	lead := "  "
+	if cursor {
+		lead = styleFocusEdge.Render("▌ ")
+	}
+	switch r.kind {
+	case claudeRowServer:
+		marker := "  "
+		if len(r.server.GetTools()) > 0 {
+			if p.expanded[r.server.GetName()] {
+				marker = "▾ "
+			} else {
+				marker = "▸ "
+			}
+		}
+		name := claudeServerShortName(r.server)
+		if cursor {
+			name = styleRailFocused.Render(name)
+		}
+		line := lead + marker + boxGlyph(p.sel.serverState(r.server)) + " " + name
+		if len(r.server.GetTools()) > 0 {
+			counts := fmt.Sprintf("%d/%d tools", p.sel.selectedToolCount(r.server), len(r.server.GetTools()))
+			return line + "  " + dim(counts) + "  " + dim(claudeTokenEstimate(r.size))
+		}
+		status := r.server.GetStatus()
+		if status == "" {
+			status = "no tools"
+		}
+		return line + "  " + dim(sanitizeControlChars(status))
+	case claudeRowTool:
+		name := sanitizeControlChars(r.tool)
+		if cursor {
+			name = styleRailFocused.Render(name)
+		}
+		return lead + "    " + boxGlyph(p.sel.toolState(r.server, r.tool)) + " " + name + "  " + dim(claudeTokenEstimate(r.size))
+	case claudeRowBuiltin:
+		name := sanitizeControlChars(r.builtin)
+		if cursor {
+			name = styleRailFocused.Render(name)
+		}
+		return lead + boxGlyph(p.sel.builtinState(r.builtin)) + " " + name + "  " + dim(claudeTokenEstimate(r.size))
+	case claudeRowNotHereServer:
+		name := sanitizeControlChars(r.entry)
+		if cursor {
+			name = styleRailFocused.Render(name)
+		}
+		return lead + boxGlyph(boxOn) + " " + name + "  " + dim("not here")
+	case claudeRowNotHereTool:
+		name := sanitizeControlChars(r.entry)
+		if cursor {
+			name = styleRailFocused.Render(name)
+		}
+		return lead + boxGlyph(boxOn) + " " + name + "  " + dim("not here")
+	}
+	return ""
+}
+
+// ── rendering ───────────────────────────────────────────────────────────────
+
+func (p *claudeToolsPane) title() string {
+	name := p.childName
+	if name == "" {
+		name = p.childID
+	}
+	return "Claude tools  " + sanitizeControlChars(name)
+}
+
+func (p *claudeToolsPane) machineLabel() string {
+	if p.machine != "" {
+		return p.machine
+	}
+	return "the machine"
+}
+
+func (p *claudeToolsPane) askingLine() string {
+	return "Asking " + p.machineLabel() + " what Claude Code has…"
+}
+
+func (p *claudeToolsPane) listedAge() string {
+	if p.resp == nil || p.resp.GetListedAt() == nil {
+		return ""
+	}
+	at := p.resp.GetListedAt().AsTime()
+	if at.IsZero() {
+		return ""
+	}
+	return claudeAgoLabel(at, p.clock())
+}
+
+// claudeAgoLabel is how long ago at was, in the coarsest unit that still tells
+// the reader how stale the list is.
+func claudeAgoLabel(at, now time.Time) string {
+	d := now.Sub(at)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return itoa(int64(d/time.Second)) + "s ago"
+	case d < time.Hour:
+		return itoa(int64(d/time.Minute)) + "m ago"
+	case d < 24*time.Hour:
+		return itoa(int64(d/time.Hour)) + "h ago"
+	default:
+		return itoa(int64(d/(24*time.Hour))) + "d ago"
+	}
+}
+
+func (p *claudeToolsPane) statusLine() string {
+	line := itoa(int64(p.sel.totalChosen())) + " tools chosen"
+	if age := p.listedAge(); age != "" {
+		line += " · listed " + age
+	}
+	return line
+}
+
+func (p *claudeToolsPane) view(width, height int) string {
+	width = max(1, width)
+	height = max(1, height)
+	header := styleFocusBadge.Render(clip(sanitizeControlChars(p.title()), width))
+	lines := []string{header}
+	var footer []string
+	switch {
+	case p.loading:
+		footer = []string{dim("esc closes")}
+	case p.resp == nil:
+		footer = []string{dim("r lists again · esc closes")}
+	default:
+		if p.confirm {
+			footer = append(footer,
+				styleWarn.Render(clip(claudeToolsRestartLine, width)),
+				dim("y or ctrl+s saves · esc cancels"))
+		} else {
+			footer = append(footer, dim("↑/↓ move · space switch · ⏎/→ open · ← close · / filter · r list again · a all · n none · ctrl+s save · esc close"))
+		}
+		footer = append(footer, dim(p.statusLine()))
+	}
+	bodyHeight := max(0, height-len(lines)-len(footer))
+	lines = append(lines, p.bodyLines(width, bodyHeight)...)
+	for len(lines) < height-len(footer) {
+		lines = append(lines, "")
+	}
+	for _, f := range footer[:min(len(footer), max(0, height-1))] {
+		lines = append(lines, clip(f, width))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (p *claudeToolsPane) bodyLines(width, bodyHeight int) []string {
+	switch {
+	case p.loading:
+		return []string{dim(clip(p.askingLine(), width))}
+	case p.resp == nil:
+		if p.err != "" {
+			return []string{styleError.Render(clip("✗ "+p.err, width))}
+		}
+		return []string{dim(clip(p.askingLine(), width))}
+	}
+	if bodyHeight <= 0 {
+		return nil
+	}
+	var all []string
+	var rowLines []int
+	add := func(s string) {
+		all = append(all, s)
+	}
+	if p.err != "" {
+		add(styleError.Render(clip("✗ "+p.err, width)))
+		add("")
+	}
+	if p.filtering || p.filter != "" {
+		shown := sanitizeControlChars(p.filter)
+		if p.filtering {
+			shown += "▏"
+		}
+		add(clip(dim("Filter: ")+shown, width))
+	}
+	rows := p.rows()
+	if len(rows) == 0 {
+		add(dim("  no rows"))
+	}
+	builtinHeader := false
+	for i, r := range rows {
+		if r.section == claudeToolsSectionBuiltins && !builtinHeader {
+			if len(all) > 0 {
+				add("")
+			}
+			add(styleRailFocused.Render("Built-in tools"))
+			builtinHeader = true
+		}
+		rowLines = append(rowLines, len(all))
+		add(clip(p.rowLine(r, i == p.cur), width))
+	}
+	if !builtinHeader {
+		if len(all) > 0 {
+			add("")
+		}
+		add(styleRailFocused.Render("Built-in tools"))
+	}
+	return p.windowLines(all, rowLines, bodyHeight)
+}
+
+// windowLines returns the visible slice of all, following the cursor row the
+// same way the context pane and the rail do.
+func (p *claudeToolsPane) windowLines(all []string, rowLines []int, bodyHeight int) []string {
+	cursorLine := -1
+	if p.cur >= 0 && p.cur < len(rowLines) {
+		cursorLine = rowLines[p.cur]
+	}
+	if bodyHeight <= 0 {
+		return nil
+	}
+	if len(all) <= bodyHeight {
+		p.top = 0
+		return all
+	}
+	top, vis := railWindow(len(all), cursorLine, p.top, bodyHeight)
+	p.top = top
+	end := min(len(all), top+vis)
+	out := make([]string, 0, vis+2)
+	out = append(out, contextScrollMarker("↑", top))
+	out = append(out, all[top:end]...)
+	out = append(out, contextScrollMarker("↓", len(all)-end))
+	return out
+}
+
+// ── keys ────────────────────────────────────────────────────────────────────
+
+// handleClaudeToolsKey routes a keystroke while the checklist owns the screen.
+// Like the other full-screen modals it claims every key, globals included.
+func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
+	p := c.claudeTools
+	key := msg.String()
+	if p.confirm {
+		switch key {
+		case "y", "ctrl+s":
+			return c.saveClaudeTools(p)
+		case "esc", "ctrl+c":
+			c.claudeTools = nil
+			return nil
+		default:
+			p.confirm = false
+			return nil
+		}
+	}
+	// While the listing is being asked for nothing but closing makes sense:
+	// there are no rows to move or switch, and `/` must not start a filter the
+	// asking screen cannot show.
+	if p.loading {
+		switch key {
+		case "esc", "ctrl+c":
+			c.claudeTools = nil
+		}
+		return nil
+	}
+	if p.filtering {
+		switch key {
+		case "esc":
+			if p.filter != "" {
+				p.filter = ""
+				p.filtering = false
+				p.cur = 0
+			} else {
+				c.claudeTools = nil
+			}
+			return nil
+		case "enter":
+			p.filtering = false
+			return nil
+		case "backspace":
+			runes := []rune(p.filter)
+			if len(runes) > 0 {
+				p.filter = string(runes[:len(runes)-1])
+				p.cur = 0
+			}
+			return nil
+		case "space":
+			p.filter += " "
+			p.cur = 0
+			return nil
+		}
+		if msg.Mod&(tea.ModCtrl|tea.ModAlt) != 0 {
+			return nil
+		}
+		if text := msg.Text; text != "" {
+			p.filter += text
+			p.cur = 0
+		}
+		return nil
+	}
+	switch key {
+	case "esc", "ctrl+c":
+		c.claudeTools = nil
+	case "ctrl+s":
+		if p.busy || p.resp == nil {
+			return nil
+		}
+		serversChange, toolsChange := p.changes()
+		if serversChange == nil && toolsChange == nil {
+			c.claudeTools = nil
+			c.setNotice("no Claude tool change for " + p.childName)
+			return nil
+		}
+		p.confirm = true
+		p.err = ""
+	case "up", "k":
+		p.move(-1)
+	case "down", "j":
+		p.move(+1)
+	case "enter", "right", "l":
+		p.openRow()
+	case "left", "h":
+		p.closeRow()
+	case "space":
+		p.toggleRow()
+	case "/":
+		p.filtering = true
+	case "r":
+		if p.busy {
+			return nil
+		}
+		p.carryValid = p.resp != nil
+		if p.carryValid {
+			p.carryServers = p.sel.serverEntries()
+			p.carryTools = p.sel.toolEntries()
+		}
+		p.loading = true
+		p.err = ""
+		p.seq++
+		return c.fetchClaudeToolsCmd(p, p.childID, p.seq, true)
+	case "a":
+		p.selectAllInSection()
+	case "n":
+		p.selectNoneInSection()
+	}
+	return nil
+}
+
+// changes is the two lists the operator changed, nil for a list that still
+// matches what the pane opened with. The comparison is on the canonical entries
+// so an untouched "all" sends nothing at all.
+func (p *claudeToolsPane) changes() (servers, tools *[]string) {
+	if p.resp == nil {
+		return nil, nil
+	}
+	if cur := p.sel.serverEntries(); !slices.Equal(cur, p.origServers) {
+		set := append([]string{}, cur...)
+		servers = &set
+	}
+	if cur := p.sel.toolEntries(); !slices.Equal(cur, p.origTools) {
+		set := append([]string{}, cur...)
+		tools = &set
+	}
+	return servers, tools
+}
+
+// saveClaudeTools confirms a pending save: SetSettings carries only the lists
+// that changed.
+func (c *Cockpit) saveClaudeTools(p *claudeToolsPane) tea.Cmd {
+	serversChange, toolsChange := p.changes()
+	if serversChange == nil && toolsChange == nil {
+		p.confirm = false
+		c.claudeTools = nil
+		c.setNotice("no Claude tool change for " + p.childName)
+		return nil
+	}
+	p.confirm = false
+	p.busy = true
+	p.err = ""
+	return c.setClaudeToolsCmd(p, settingsChange{claudeMCPServers: serversChange, claudeTools: toolsChange})
+}
+
+func (p *claudeToolsPane) move(delta int) {
+	rows := p.rows()
+	if len(rows) == 0 {
+		p.cur = 0
+		return
+	}
+	p.cur = min(max(p.cur+delta, 0), len(rows)-1)
+}
+
+func (p *claudeToolsPane) currentRow() (claudeToolsRow, bool) {
+	rows := p.rows()
+	if p.cur < 0 || p.cur >= len(rows) {
+		return claudeToolsRow{}, false
+	}
+	return rows[p.cur], true
+}
+
+func (p *claudeToolsPane) openRow() {
+	r, ok := p.currentRow()
+	if !ok {
+		return
+	}
+	if r.kind == claudeRowServer && len(r.server.GetTools()) > 0 {
+		p.expanded[r.server.GetName()] = true
+	}
+}
+
+func (p *claudeToolsPane) closeRow() {
+	r, ok := p.currentRow()
+	if !ok {
+		return
+	}
+	if r.server == nil {
+		return
+	}
+	name := r.server.GetName()
+	if p.expanded[name] {
+		delete(p.expanded, name)
+		p.clampCursor()
+	}
+}
+
+func (p *claudeToolsPane) toggleRow() {
+	if p.resp == nil {
+		return
+	}
+	r, ok := p.currentRow()
+	if !ok {
+		return
+	}
+	switch r.kind {
+	case claudeRowServer:
+		p.sel.toggleServer(r.server)
+	case claudeRowTool:
+		p.sel.toggleTool(r.server, r.tool)
+	case claudeRowBuiltin:
+		p.sel.toggleBuiltin(r.builtin)
+	case claudeRowNotHereServer:
+		p.sel.notHereServers = dropEntry(p.sel.notHereServers, r.entry)
+		p.clampCursor()
+	case claudeRowNotHereTool:
+		p.sel.notHereTools = dropEntry(p.sel.notHereTools, r.entry)
+		p.clampCursor()
+	}
+}
+
+func dropEntry(list []string, entry string) []string {
+	for i, e := range list {
+		if e == entry {
+			return append(list[:i], list[i+1:]...)
+		}
+	}
+	return list
+}
+
+func (p *claudeToolsPane) currentSection() int {
+	r, ok := p.currentRow()
+	if !ok {
+		return claudeToolsSectionServers
+	}
+	return r.section
+}
+
+func (p *claudeToolsPane) selectAllInSection() {
+	if p.resp == nil {
+		return
+	}
+	if p.currentSection() == claudeToolsSectionBuiltins {
+		p.sel.selectAllBuiltins()
+		return
+	}
+	p.sel.selectAllServers()
+}
+
+func (p *claudeToolsPane) selectNoneInSection() {
+	if p.resp == nil {
+		return
+	}
+	if p.currentSection() == claudeToolsSectionBuiltins {
+		p.sel.selectNoneBuiltins()
+		return
+	}
+	p.sel.selectNoneServers()
+}
+
+// paste delivers a bracketed paste to the filter while it is being edited and
+// swallows it otherwise.
+func (p *claudeToolsPane) paste(content string) tea.Cmd {
+	if !p.filtering {
+		return nil
+	}
+	p.filter += strings.ReplaceAll(normalizeNewlines(content), "\n", " ")
+	p.cur = 0
+	return nil
+}

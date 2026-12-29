@@ -208,6 +208,7 @@ type settingsOpenMsg struct {
 	childID      string
 	names        map[string]string
 	providerKeys map[string]string
+	homeExecutor string
 	err          error
 }
 
@@ -223,14 +224,16 @@ func (c *Cockpit) openSettingsCmd(childID string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 		var providerKeys map[string]string
+		var homeExecutor string
 		if got, gerr := c.client.GetChild(ctx,
 			connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: childID})); gerr == nil {
 			providerKeys = providerKeysMapFromProto(got.Msg.GetChild().GetProviderKeys())
+			homeExecutor = got.Msg.GetChild().GetLabels()["rafiki/home-executor"]
 		}
 		resp, err := c.client.ListExecutors(ctx,
 			connect.NewRequest(&rafikiv1.ListExecutorsRequest{Kind: kind}))
 		if err != nil {
-			return settingsOpenMsg{childID: childID, providerKeys: providerKeys, err: err}
+			return settingsOpenMsg{childID: childID, providerKeys: providerKeys, homeExecutor: homeExecutor, err: err}
 		}
 		names := make(map[string]string, len(resp.Msg.GetRows()))
 		for _, r := range resp.Msg.GetRows() {
@@ -240,7 +243,7 @@ func (c *Cockpit) openSettingsCmd(childID string) tea.Cmd {
 			}
 			names[r.GetId()] = name
 		}
-		return settingsOpenMsg{childID: childID, names: names, providerKeys: providerKeys}
+		return settingsOpenMsg{childID: childID, names: names, providerKeys: providerKeys, homeExecutor: homeExecutor}
 	}
 }
 
@@ -262,12 +265,25 @@ func (c *Cockpit) applySettingsOpen(m settingsOpenMsg) tea.Cmd {
 	if name == "" {
 		name = m.childID
 	}
-	c.settingsForm = newSettingsForm(m.childID, name, node, m.names, m.providerKeys)
+	f := newSettingsForm(m.childID, name, node, m.names, m.providerKeys)
+	// The home executor label is the exact machine the child's listing runs
+	// on; the form's executor-set fallback stands in when it is absent.
+	if m.homeExecutor != "" {
+		if resolved := m.names[m.homeExecutor]; resolved != "" {
+			f.machine = resolved
+		} else {
+			f.machine = m.homeExecutor
+		}
+	}
+	c.settingsForm = f
 	return textinput.Blink
 }
 
 type settingsSetMsg struct {
-	origin      *settingsForm
+	origin *settingsForm
+	// originPane, when set, is the checklist modal that issued the write. Its
+	// error is shown there and its success closes it.
+	originPane  *claudeToolsPane
 	childID     string
 	name        string
 	change      settingsChange
@@ -281,12 +297,22 @@ type settingsSetMsg struct {
 // non-empty routing delta. A failed SetSettings skips routing, and the message
 // says so.
 func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, change settingsChange) tea.Cmd {
+	return c.setSettingsCmdFrom(origin, nil, childID, name, change)
+}
+
+// setClaudeToolsCmd sends a checklist save: SetSettings with only the lists
+// the checklist changed, then the same result handling the settings form uses.
+func (c *Cockpit) setClaudeToolsCmd(pane *claudeToolsPane, change settingsChange) tea.Cmd {
+	return c.setSettingsCmdFrom(nil, pane, pane.childID, pane.childName, change)
+}
+
+func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToolsPane, childID, name string, change settingsChange) tea.Cmd {
 	return func() tea.Msg {
-		msg := settingsSetMsg{origin: origin, childID: childID, name: name, change: change}
+		msg := settingsSetMsg{origin: origin, originPane: originPane, childID: childID, name: name, change: change}
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
-		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil || change.providerKeys != nil {
+		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil || change.providerKeys != nil || change.claudeMCPServers != nil || change.claudeTools != nil {
 			req := &rafikiv1.SetSettingsRequest{ChildId: childID}
 			if change.executors != nil {
 				req.Executors = &rafikiv1.StringList{Items: append([]string{}, (*change.executors)...)}
@@ -308,6 +334,12 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 					keys[provider] = name
 				}
 				req.ProviderKeys = &rafikiv1.ProviderKeys{Keys: keys}
+			}
+			if change.claudeMCPServers != nil {
+				req.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, (*change.claudeMCPServers)...)}
+			}
+			if change.claudeTools != nil {
+				req.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*change.claudeTools)...)}
 			}
 			resp, err := c.client.SetSettings(ctx, connect.NewRequest(req))
 			if err != nil {
@@ -334,6 +366,14 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 					keys := providerKeysMapFromProto(sr.GetProviderKeys())
 					msg.result.ProviderKeys = &keys
 				}
+				if sr.ClaudeMcpServers != nil {
+					items := append([]string{}, sr.ClaudeMcpServers.GetItems()...)
+					msg.result.ClaudeMCPServers = &items
+				}
+				if sr.ClaudeTools != nil {
+					items := append([]string{}, sr.ClaudeTools.GetItems()...)
+					msg.result.ClaudeTools = &items
+				}
 			}
 		}
 
@@ -354,19 +394,28 @@ func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, cha
 // the form on full success, and on either failure keeps the form open with the
 // landed rows adopted so a retry sends only what did not land.
 func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
-	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil || m.change.providerKeys != nil
+	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil || m.change.providerKeys != nil || m.change.claudeMCPServers != nil || m.change.claudeTools != nil
 	routingSent := m.change.routing != ""
 
 	if settingsSent && m.settingsErr == nil {
 		c.rail.SetSettings(m.childID, m.result.Executors, m.result.Secrets, m.result.Notify, m.result.ContextWarning)
+		c.rail.SetClaudeTools(m.childID, m.result.ClaudeMCPServers, m.result.ClaudeTools)
 		if m.origin != nil {
 			m.origin.adoptSettingsResult(m.result)
+		}
+		// A checklist save over an open settings form keeps that form's
+		// summaries in step with what was stored.
+		if m.originPane != nil && c.settingsForm != nil && c.settingsForm.childID == m.childID {
+			c.settingsForm.adoptSettingsResult(m.result)
 		}
 	}
 
 	if m.settingsErr == nil && m.routingErr == nil {
 		if c.settingsForm == m.origin {
 			c.settingsForm = nil
+		}
+		if m.originPane != nil && c.claudeTools == m.originPane {
+			c.claudeTools = nil
 		}
 		c.setNotice("settings updated for " + m.name)
 		return
@@ -380,16 +429,31 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 			m.origin.err = trimRPCError(m.routingErr)
 		}
 	}
+	if m.originPane != nil {
+		m.originPane.busy = false
+		m.originPane.confirm = false
+		if m.settingsErr != nil {
+			m.originPane.err = trimRPCError(m.settingsErr)
+		} else if m.routingErr != nil {
+			m.originPane.err = trimRPCError(m.routingErr)
+		}
+	}
 
 	var parts []string
 	if settingsSent {
+		failed := "executors/secrets/notify/context warning/provider keys failed: "
+		applied := "executors/secrets/notify/context warning/provider keys applied"
+		if m.originPane != nil {
+			failed = "Claude tools failed: "
+			applied = "Claude tools applied"
+		}
 		if m.settingsErr != nil {
-			parts = append(parts, "executors/secrets/notify/context warning/provider keys failed: "+trimRPCError(m.settingsErr))
+			parts = append(parts, failed+trimRPCError(m.settingsErr))
 			if routingSent {
 				parts = append(parts, "routing skipped")
 			}
 		} else {
-			parts = append(parts, "executors/secrets/notify/context warning/provider keys applied")
+			parts = append(parts, applied)
 		}
 	}
 	if routingSent && m.settingsErr == nil && m.routingErr != nil {
@@ -526,6 +590,15 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 			ChildId: p.forkFrom.ChildID,
 			Cursor:  p.forkFrom.Cursor,
 		}
+		// A fork that targets claude carries the source rail row's own tool
+		// selection, the same rule the switch path applies from the fresh
+		// ChildSummary. A fork to any other kind leaves both fields out.
+		if p.kind == protocol.KindClaude {
+			if src, ok := c.rail.Get(p.forkFrom.ChildID); ok {
+				req.ClaudeMcpServers = claudeStringList(src.ClaudeMCPServers, src.ClaudeMCPServersKnown)
+				req.ClaudeTools = claudeStringList(src.ClaudeTools, src.ClaudeToolsKnown)
+			}
+		}
 	}
 	switch {
 	case p.executor != "":
@@ -629,6 +702,10 @@ func (c *Cockpit) switchRequest(ctx context.Context, p spawnParams) (*rafikiv1.S
 	}
 
 	req := c.buildSpawnRequest(p)
+	// A claude-to-claude fork or switch is the same conversation, so it keeps
+	// the source's own tool selection; a destination of another kind has no
+	// such setting and leaves both fields out.
+	carryClaudeToolSelection(req, p.kind, src)
 	// A switch's fork spawns UNNAMED: the source holds the name until its close
 	// lands, and the finish step renames the fork into it. A clone keeps the
 	// form's name, since the source stays.
@@ -680,6 +757,34 @@ func (c *Cockpit) switchRequest(ctx context.Context, p spawnParams) (*rafikiv1.S
 	}
 	req.Labels = labels
 	return req, src, nil
+}
+
+// claudeStringList maps a tri-state stored list onto the wire: unknown is
+// absent, a known empty list is a present empty StringList, and a list is
+// copied.
+func claudeStringList(list []string, known bool) *rafikiv1.StringList {
+	if !known {
+		return nil
+	}
+	return &rafikiv1.StringList{Items: append([]string{}, list...)}
+}
+
+// carryClaudeToolSelection copies a claude source's stored tool selection onto
+// a spawn request for a claude destination. It carries the tri-state verbatim:
+// an absent list stays absent, a present empty one stays empty, and a list is
+// copied. Another destination kind leaves both fields unset.
+func carryClaudeToolSelection(req *rafikiv1.SpawnRequest, kind string, src *rafikiv1.ChildSummary) {
+	req.ClaudeMcpServers = nil
+	req.ClaudeTools = nil
+	if kind != protocol.KindClaude || src == nil {
+		return
+	}
+	if set := src.GetClaudeMcpServers(); set != nil {
+		req.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, set.GetItems()...)}
+	}
+	if set := src.GetClaudeTools(); set != nil {
+		req.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, set.GetItems()...)}
+	}
 }
 
 // switchSpawnCmd is a model switch's FIRST step: read the source child (its

@@ -42,6 +42,73 @@ type contextPane struct {
 	// top is the first visible content line, so a taller breakdown scrolls
 	// with the cursor.
 	top int
+	// claudeListing is the last ListClaudeTools answer `t` fetched to tell
+	// Claude Code's own servers from rafiki's and gateway groups. claudePending
+	// is the group whose lookup is in flight.
+	claudeListing *rafikiv1.ListClaudeToolsResponse
+	claudePending string
+}
+
+// contextClaudeToolsMsg is one `t` lookup of Claude's own servers.
+type contextClaudeToolsMsg struct {
+	childID string
+	group   string
+	resp    *rafikiv1.ListClaudeToolsResponse
+	err     error
+}
+
+// fetchContextClaudeToolsCmd asks the daemon what Claude Code has, to decide
+// whether the tools group the cursor is on is one of Claude's own servers.
+func (c *Cockpit) fetchContextClaudeToolsCmd(childID, group string) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), claudeToolsListTimeout)
+		defer cancel()
+		resp, err := c.client.ListClaudeTools(ctx,
+			connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{ChildId: childID}))
+		if err != nil {
+			return contextClaudeToolsMsg{childID: childID, group: group, err: err}
+		}
+		return contextClaudeToolsMsg{childID: childID, group: group, resp: resp.Msg}
+	}
+}
+
+// applyContextClaudeTools caches the listing and, when the group that asked is
+// still the one waiting and the listing names it, opens the checklist at that
+// server. A gateway or rafiki group is not in the listing and opens nothing.
+func (c *Cockpit) applyContextClaudeTools(m contextClaudeToolsMsg) tea.Cmd {
+	p := c.context
+	if p == nil || m.childID != p.childID {
+		return nil
+	}
+	pending := p.claudePending
+	if pending == m.group {
+		p.claudePending = ""
+	}
+	if m.err != nil {
+		return nil
+	}
+	p.claudeListing = m.resp
+	if pending == "" || pending != m.group {
+		return nil
+	}
+	srv := claudeListingServer(m.resp, m.group)
+	if srv == nil {
+		return nil
+	}
+	c.openClaudeToolsAt(p.childID, srv.GetName(), m.resp)
+	return nil
+}
+
+// currentGroup is the tools group the cursor is on, or nil for another stop.
+func (p *contextPane) currentGroup(width int) *rafikiv1.ContextGroup {
+	if p.data == nil {
+		return nil
+	}
+	_, stops := p.layout(width)
+	if p.cur < 0 || p.cur >= len(stops) {
+		return nil
+	}
+	return stops[p.cur].group
 }
 
 // contextStop is one content line the cursor can land on.
@@ -170,7 +237,7 @@ func (p *contextPane) header() string {
 func (p *contextPane) view(width, height int) string {
 	header := styleFocusBadge.Render(clip(sanitizeControlChars(p.header()), width))
 	footer := []string{
-		dim("↑/↓ move · ⏎ expand · r reload · esc close"),
+		dim("↑/↓ move · ⏎ expand · t choose tools · r reload · esc close"),
 		dim("Sizes are estimates, as of the last request."),
 	}
 	lines := []string{header}
@@ -495,6 +562,20 @@ func (c *Cockpit) handleContextKey(msg tea.KeyPressMsg) tea.Cmd {
 		p.loading = true
 		p.err = ""
 		return c.fetchContextBreakdownCmd(p.childID)
+	case "t":
+		g := p.currentGroup(width)
+		if g == nil || g.GetKind() != "tools" || g.GetName() == "" {
+			return nil
+		}
+		name := g.GetName()
+		if p.claudeListing != nil {
+			if srv := claudeListingServer(p.claudeListing, name); srv != nil {
+				c.openClaudeToolsAt(p.childID, srv.GetName(), p.claudeListing)
+			}
+			return nil
+		}
+		p.claudePending = name
+		return c.fetchContextClaudeToolsCmd(p.childID, name)
 	}
 	return nil
 }

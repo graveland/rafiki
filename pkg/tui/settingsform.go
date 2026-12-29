@@ -10,6 +10,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -32,7 +33,11 @@ type settingsChange struct {
 	notify         *string
 	contextWarning *string
 	providerKeys   *map[string]string
-	routing        string
+	// claudeMCPServers and claudeTools ride only from the checklist modal: the
+	// settings form's own rows are a read-only summary that opens it.
+	claudeMCPServers *[]string
+	claudeTools      *[]string
+	routing          string
 }
 
 const (
@@ -42,6 +47,8 @@ const (
 	settingsFieldContextWarning
 	settingsFieldRouting
 	settingsFieldProviderKeys
+	settingsFieldClaudeServers
+	settingsFieldClaudeTools
 	settingsFieldCount
 )
 
@@ -67,6 +74,20 @@ type settingsForm struct {
 	origNotify         string
 	origContextWarning string
 	origProviderKeys   map[string]string
+	// origClaudeMCPServers and origClaudeTools are the claude child's stored
+	// tool selection. Their Known flags keep absent distinct from none: absent
+	// is drawn as all, a known empty list as none. They are the originals the
+	// checklist compares against and adopts a save into.
+	origClaudeMCPServers      []string
+	origClaudeMCPServersKnown bool
+	origClaudeTools           []string
+	origClaudeToolsKnown      bool
+	// claude is true for a claude kind, which is the only kind that shows the
+	// two Claude rows.
+	claude bool
+	// machine names the executor the child runs on, for the checklist's asking
+	// line. The caller may refine it from the home executor label.
+	machine string
 	// currentRouting is the stored routing spec shown as the read-only hint
 	// above the routing delta row.
 	currentRouting string
@@ -91,18 +112,24 @@ func newSettingsForm(childID, childName string, node rail.Node, names map[string
 		initialContextWarning = protocol.ContextWarningDefault
 	}
 	f := &settingsForm{
-		childID:            childID,
-		childName:          childName,
-		origExecutors:      append([]string(nil), node.ExecutorSet...),
-		origExecutorsKnown: node.ExecutorSetKnown,
-		origSecrets:        append([]string(nil), node.SecretSet...),
-		origNotify:         node.Notify,
-		origContextWarning: initialContextWarning,
-		origProviderKeys:   copyProviderKeyMap(providerKeys),
-		currentRouting:     node.Routing,
-		names:              names,
-		reverse:            map[string]string{},
+		childID:                   childID,
+		childName:                 childName,
+		origExecutors:             append([]string(nil), node.ExecutorSet...),
+		origExecutorsKnown:        node.ExecutorSetKnown,
+		origSecrets:               append([]string(nil), node.SecretSet...),
+		origNotify:                node.Notify,
+		origContextWarning:        initialContextWarning,
+		origProviderKeys:          copyProviderKeyMap(providerKeys),
+		origClaudeMCPServers:      append([]string{}, node.ClaudeMCPServers...),
+		origClaudeMCPServersKnown: node.ClaudeMCPServersKnown,
+		origClaudeTools:           append([]string{}, node.ClaudeTools...),
+		origClaudeToolsKnown:      node.ClaudeToolsKnown,
+		claude:                    node.Kind == protocol.KindClaude,
+		currentRouting:            node.Routing,
+		names:                     names,
+		reverse:                   map[string]string{},
 	}
+	f.machine = claudeToolsMachineName(node, names)
 	ids := make([]string, 0, len(names))
 	for id := range names {
 		ids = append(ids, id)
@@ -193,7 +220,8 @@ func (f *settingsForm) executorCandidates() []string {
 	return out
 }
 
-// focused is the row that receives keys and pastes.
+// focused is the row that receives keys and pastes. The claude summary rows
+// own no text, so they return nil: their keys are handled by the modal path.
 func (f *settingsForm) focused() *textinput.Model {
 	switch f.focus {
 	case settingsFieldSecrets:
@@ -204,21 +232,46 @@ func (f *settingsForm) focused() *textinput.Model {
 		return &f.contextWarning
 	case settingsFieldRouting:
 		return &f.routing
+	case settingsFieldClaudeServers, settingsFieldClaudeTools:
+		return nil
 	}
 	return &f.executors
 }
 
-// moveFocus steps to the next row, wrapping in both directions.
+// fieldVisible reports whether a row is on screen for this child's kind.
+func (f *settingsForm) fieldVisible(field int) bool {
+	switch field {
+	case settingsFieldClaudeServers, settingsFieldClaudeTools:
+		return f.claude
+	}
+	return true
+}
+
+// moveFocus steps to the next visible row, wrapping in both directions.
 func (f *settingsForm) moveFocus(delta int) {
-	f.focused().Blur()
-	f.focus = (f.focus + delta + settingsFieldCount) % settingsFieldCount
-	f.focused().Focus()
+	if in := f.focused(); in != nil {
+		in.Blur()
+	}
+	next := f.focus
+	for range settingsFieldCount {
+		next = (next + delta + settingsFieldCount) % settingsFieldCount
+		if f.fieldVisible(next) {
+			break
+		}
+	}
+	f.focus = next
+	if in := f.focused(); in != nil {
+		in.Focus()
+	}
 }
 
 // paste delivers a bracketed paste to the focused row. A paste is not a
 // keystroke, so it never reaches handleSettingsFormKey.
 func (f *settingsForm) paste(content string) tea.Cmd {
 	in := f.focused()
+	if in == nil {
+		return nil
+	}
 	var cmd tea.Cmd
 	*in, cmd = in.Update(tea.PasteMsg{Content: content})
 	return cmd
@@ -406,6 +459,14 @@ func (f *settingsForm) adoptSettingsResult(result protocol.SettingsResult) {
 	if result.ProviderKeys != nil {
 		f.origProviderKeys = copyProviderKeyMap(*result.ProviderKeys)
 	}
+	if result.ClaudeMCPServers != nil {
+		f.origClaudeMCPServers = append([]string{}, (*result.ClaudeMCPServers)...)
+		f.origClaudeMCPServersKnown = true
+	}
+	if result.ClaudeTools != nil {
+		f.origClaudeTools = append([]string{}, (*result.ClaudeTools)...)
+		f.origClaudeToolsKnown = true
+	}
 }
 
 func (f *settingsForm) view(width, height int) string {
@@ -429,6 +490,18 @@ func (f *settingsForm) view(width, height int) string {
 	}
 	body += styleMeta.Render("current: "+hint) + "\n"
 	body += f.routing.View()
+	if f.claude {
+		servers := f.claudeServersSummary()
+		tools := f.claudeToolsSummary()
+		if f.focus == settingsFieldClaudeServers {
+			servers = styleRailFocused.Render(servers)
+		}
+		if f.focus == settingsFieldClaudeTools {
+			tools = styleRailFocused.Render(tools)
+		}
+		body += "\n" + styleMeta.Render("Claude servers") + "\n" + servers
+		body += "\n" + styleMeta.Render("Claude tools") + "\n" + tools
+	}
 	if f.err != "" {
 		body += "\n" + styleMeta.Render(f.err)
 	}
@@ -465,6 +538,9 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		if f.busy {
 			return c, nil
 		}
+		if f.focus == settingsFieldClaudeServers || f.focus == settingsFieldClaudeTools {
+			return c, c.openClaudeToolsFromSettings(f, f.focus == settingsFieldClaudeTools)
+		}
 		change, problem := f.params()
 		if problem != "" {
 			f.err = problem
@@ -478,8 +554,77 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		f.busy = true
 		return c, c.setSettingsCmd(f, f.childID, f.childName, change)
 	}
-	var cmd tea.Cmd
 	in := f.focused()
+	if in == nil {
+		return c, nil
+	}
+	var cmd tea.Cmd
 	*in, cmd = in.Update(msg)
 	return c, cmd
+}
+
+// claudeServersSummary draws the stored server selection as one line: all when
+// it is unset or all, none when it is empty, and otherwise each whole server
+// followed by a partial one's tool count.
+func (f *settingsForm) claudeServersSummary() string {
+	return claudeServersSummary(f.origClaudeMCPServers, f.origClaudeMCPServersKnown)
+}
+
+// claudeToolsSummary draws the stored built-in tool selection.
+func (f *settingsForm) claudeToolsSummary() string {
+	return claudeToolsSummary(f.origClaudeTools, f.origClaudeToolsKnown)
+}
+
+func claudeServersSummary(list []string, known bool) string {
+	if !known || claudeEntriesAll(list) {
+		return "all"
+	}
+	if len(list) == 0 {
+		return "none"
+	}
+	type group struct {
+		index int
+		whole bool
+		count int
+	}
+	var order []string
+	groups := map[string]*group{}
+	touch := func(short string) *group {
+		if g, ok := groups[short]; ok {
+			return g
+		}
+		g := &group{index: len(order)}
+		groups[short] = g
+		order = append(order, short)
+		return g
+	}
+	for _, entry := range list {
+		server, _, hasTool := strings.Cut(entry, "/")
+		g := touch(claudetools.ShortName(server))
+		if hasTool {
+			g.count++
+		} else {
+			g.whole = true
+		}
+	}
+	parts := make([]string, 0, len(order))
+	for _, short := range order {
+		g := groups[short]
+		if g.whole || g.count == 0 {
+			parts = append(parts, short)
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s (%d tools)", short, g.count))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func claudeToolsSummary(list []string, known bool) string {
+	if !known || claudeEntriesAll(list) {
+		return "all"
+	}
+	if len(list) == 0 {
+		return "none"
+	}
+	return strings.Join(list, ", ")
 }
