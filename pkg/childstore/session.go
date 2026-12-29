@@ -211,6 +211,15 @@ type Session struct {
 	// Empty means the default (pinned). Persisted for the same reason.
 	WorkspaceMode string
 
+	// ClaudeMCPServers is which of Claude Code's own MCP servers a claude child
+	// connects. nil means no choice was stored and the child keeps every server
+	// Claude Code loads; a non-nil empty list means none.
+	ClaudeMCPServers []string
+	// ClaudeTools is which of Claude Code's built-in tools a claude child gets.
+	// nil means no choice was stored and the child keeps every tool; a non-nil
+	// empty list means none.
+	ClaudeTools []string
+
 	// Resource grants, daemon-stamped at spawn and never re-read from the
 	// child. These are the FACTS the controller enforces against; a value
 	// arriving in a request is a request.
@@ -359,6 +368,11 @@ type Snapshot struct {
 	// WorkspaceMode is "ephemeral" or "pinned".
 	WorkspaceMode string
 
+	// ClaudeMCPServers mirrors Session.ClaudeMCPServers; see its doc comment.
+	ClaudeMCPServers []string
+	// ClaudeTools mirrors Session.ClaudeTools; see its doc comment.
+	ClaudeTools []string
+
 	// Resource grants, daemon-stamped at spawn and never re-read from the
 	// child. These are the FACTS the controller enforces against; a value
 	// arriving in a request is a request.
@@ -460,6 +474,8 @@ func (s *Session) Snapshot() Snapshot {
 		ProviderKeys:     copyProviderKeys(s.ProviderKeys),
 		WorkspaceTools:   s.WorkspaceTools,
 		WorkspaceMode:    s.WorkspaceMode,
+		ClaudeMCPServers: copySet(s.ClaudeMCPServers),
+		ClaudeTools:      copySet(s.ClaudeTools),
 
 		MaxDepth: s.MaxDepth, MaxCost: s.MaxCost, MaxChildren: s.MaxChildren,
 

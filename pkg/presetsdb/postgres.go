@@ -25,8 +25,9 @@ type pgStore struct{ pool *pgxpool.Pool }
 // order. Nullable-by-absence text columns (provider, model, thinking,
 // executor, system_prompt, append_system_prompt, written_by_child) are
 // COALESCEd to ” because the domain type uses the empty string as its
-// unset marker; tools/skills/mcp_servers are NOT coalesced -- their tri-state
-// nil (kind default) vs non-nil-empty (none) is the whole point. Neither is
+// unset marker; tools/skills/mcp_servers/claude_mcp_servers/claude_tools are NOT
+// coalesced -- their tri-state nil (kind default) vs non-nil-empty (none) is the
+// whole point. Neither is
 // workspace_tools: it is scanned into a *string, so SQL NULL stays nil
 // (unset) rather than becoming an empty value the CHECK would refuse.
 const selectCols = `id,
@@ -54,7 +55,9 @@ const selectCols = `id,
 	workspace_tools,
 	deleted_at,
 	created_at,
-	provider_keys`
+	provider_keys,
+	claude_mcp_servers,
+	claude_tools`
 
 // scanRecord scans one row in selectCols order. A NULL jsonb labels column
 // is impossible (NOT NULL DEFAULT '{}'), but a NULL-safe substitute keeps
@@ -68,7 +71,7 @@ func scanRecord(row pgx.Row) (presets.Record, error) {
 		&r.ContextFiles, &r.Pins, &r.SystemPrompt, &r.AppendSystemPrompt,
 		&r.MaxCost, &r.MaxDepth, &r.MaxChildren,
 		&r.WrittenByChild, &r.WorkspaceTools, &r.DeletedAt, &r.CreatedAt,
-		&keysJSON)
+		&keysJSON, &r.ClaudeMCPServers, &r.ClaudeTools)
 	if err == nil && r.Labels == nil {
 		r.Labels = map[string]string{}
 	}
@@ -120,17 +123,19 @@ func (s *pgStore) Put(ctx context.Context, ownerUserID string, r presets.Record)
 			owner_user_id, name, description, kind, provider, model, thinking,
 			executor, labels, tools, skills, mcp_servers, secrets, context_files,
 			system_prompt, append_system_prompt, max_cost, max_depth, max_children,
-			written_by_child, workspace_tools, pins, provider_keys)
+			written_by_child, workspace_tools, pins, provider_keys,
+			claude_mcp_servers, claude_tools)
 		 VALUES ($1, $2, $3, $4, NULLIF($5, ''), NULLIF($6, ''), NULLIF($7, ''),
 			NULLIF($8, ''), $9, $10, $11, $12, $13, $14,
 			NULLIF($15, ''), NULLIF($16, ''), $17, $18, $19,
-			NULLIF($20, ''), NULLIF($21, ''), $22, $23)
+			NULLIF($20, ''), NULLIF($21, ''), $22, $23, $24, $25)
 		 RETURNING `+selectCols,
 		ownerArg(ownerUserID), r.Name, r.Description, r.Kind,
 		r.Provider, r.Model, r.Thinking, r.Executor, labels,
 		r.Tools, r.Skills, r.MCPServers, r.Secrets, r.ContextFiles,
 		r.SystemPrompt, r.AppendSystemPrompt, r.MaxCost, r.MaxDepth, r.MaxChildren,
-		r.WrittenByChild, workspaceTools, r.Pins, providerKeysArg(r.ProviderKeys)))
+		r.WrittenByChild, workspaceTools, r.Pins, providerKeysArg(r.ProviderKeys),
+		r.ClaudeMCPServers, r.ClaudeTools))
 	if err != nil {
 		return presets.Record{}, fmt.Errorf("put preset: %w", err)
 	}

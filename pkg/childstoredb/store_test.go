@@ -599,3 +599,100 @@ func TestStaleFullRowUpsertNeverReplacesAContextWarning(t *testing.T) {
 	c.Eq(0.6, got.ContextWarning, "the stale snapshot must not undo the context warning update")
 	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
 }
+
+// TestClaudeToolSelectionRoundTripsThroughTheChildRow pins both claude lists at
+// the row: SQL NULL comes back nil (the child keeps what Claude Code loads), an
+// empty array comes back non-nil empty (none), and a set list comes back
+// intact, through List and through the session/snapshot conversions a close
+// uses to persist the row.
+func TestClaudeToolSelectionRoundTripsThroughTheChildRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	prefix := fmt.Sprintf("c_claudetools%d", time.Now().UnixNano())
+	cases := []struct {
+		name    string
+		servers []string
+		tools   []string
+	}{
+		{"nil", nil, nil},
+		{"empty", []string{}, []string{}},
+		{"set", []string{"github", "linear/acme"}, []string{"Bash", "Read"}},
+	}
+	for _, tc := range cases {
+		id := prefix + "_" + tc.name
+		t.Cleanup(func() { _ = s.Delete(ctx, id) })
+		c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+			ChildID: id, Kind: protocol.KindClaude,
+			Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+			ClaudeMCPServers: tc.servers, ClaudeTools: tc.tools,
+		}), "upsert %s", tc.name)
+	}
+	for _, tc := range cases {
+		got := findRecord(t, s, prefix+"_"+tc.name)
+		if tc.servers == nil {
+			c.Nil(got.ClaudeMCPServers, "%s claude_mcp_servers = %#v, want nil", tc.name, got.ClaudeMCPServers)
+		} else {
+			c.False(got.ClaudeMCPServers == nil, "%s claude_mcp_servers = nil, want non-nil", tc.name)
+			c.EqDiff(tc.servers, got.ClaudeMCPServers, "%s claude_mcp_servers", tc.name)
+		}
+		if tc.tools == nil {
+			c.Nil(got.ClaudeTools, "%s claude_tools = %#v, want nil", tc.name, got.ClaudeTools)
+		} else {
+			c.False(got.ClaudeTools == nil, "%s claude_tools = nil, want non-nil", tc.name)
+			c.EqDiff(tc.tools, got.ClaudeTools, "%s claude_tools", tc.name)
+		}
+
+		back := childstore.RecordFromSnapshot(childstore.SessionFromRecord(got).Snapshot())
+		if tc.servers == nil {
+			c.Nil(back.ClaudeMCPServers, "%s snapshot round trip claude_mcp_servers = %#v, want nil", tc.name, back.ClaudeMCPServers)
+		} else {
+			c.EqDiff(tc.servers, back.ClaudeMCPServers, "%s snapshot round trip claude_mcp_servers", tc.name)
+		}
+		if tc.tools == nil {
+			c.Nil(back.ClaudeTools, "%s snapshot round trip claude_tools = %#v, want nil", tc.name, back.ClaudeTools)
+		} else {
+			c.EqDiff(tc.tools, back.ClaudeTools, "%s snapshot round trip claude_tools", tc.name)
+		}
+	}
+}
+
+// TestStaleFullRowUpsertNeverReplacesClaudeTools is the stale-snapshot
+// regression: both claude lists are written by the INSERT of a fresh row and by
+// SetChildSettings afterwards, never by the conflict branch of the upsert, so a
+// full-row write built before a settings change cannot undo it.
+func TestStaleFullRowUpsertNeverReplacesClaudeTools(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	id := "c_claudetools_stale_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	stale := childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindClaude,
+		Status:           string(protocol.StatusIdle),
+		SpawnedAt:        time.Now(),
+		ClaudeMCPServers: []string{"github"},
+		ClaudeTools:      []string{"Bash"},
+	}
+	c.Require().NoError(s.Upsert(ctx, stale), "fresh row")
+	got := findRecord(t, s, id)
+	c.EqDiff([]string{"github"}, got.ClaudeMCPServers, "the INSERT writes claude_mcp_servers")
+	c.EqDiff([]string{"Bash"}, got.ClaudeTools, "the INSERT writes claude_tools")
+
+	servers := []string{}
+	tools := []string{"Read"}
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}), "operator update")
+
+	stale.Status = string(protocol.StatusStreaming)
+	c.Require().NoError(s.Upsert(ctx, stale), "stale full-row write")
+
+	got = findRecord(t, s, id)
+	c.True(got.ClaudeMCPServers != nil && len(got.ClaudeMCPServers) == 0,
+		"the stale snapshot must not undo the server update: %#v", got.ClaudeMCPServers)
+	c.EqDiff([]string{"Read"}, got.ClaudeTools, "the stale snapshot must not undo the tool update")
+	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
+}

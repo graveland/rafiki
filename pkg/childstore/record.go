@@ -78,7 +78,12 @@ type ChildRecord struct {
 	// ExecutorSet: see Session.ExecutorSet.
 	ExecutorSet []string
 	// SecretSet: see Session.SecretSet. NULL in the column is a nil slice.
-	SecretSet     []string
+	SecretSet []string
+	// ClaudeMCPServers: see Session.ClaudeMCPServers. NULL in the column is a
+	// nil slice.
+	ClaudeMCPServers []string
+	// ClaudeTools: see Session.ClaudeTools. NULL in the column is a nil slice.
+	ClaudeTools   []string
 	WorkspaceMode string
 
 	// SkipDerivedIndex gates recall indexing (embeddings and summaries) for this
@@ -239,6 +244,11 @@ type SettingsWrite struct {
 	// a pointer to a nil map writes SQL NULL and a pointer to an empty map
 	// writes {}.
 	ProviderKeys *map[string]string
+	// ClaudeMCPServers and ClaudeTools are pointers for the same reason as
+	// ProviderKeys: absent leaves the column alone, a pointer to a nil list
+	// writes SQL NULL, and a pointer to an empty list writes '{}'.
+	ClaudeMCPServers *[]string
+	ClaudeTools      *[]string
 }
 
 // SettingsWriter updates the operator-editable settings columns of a child row
@@ -299,6 +309,8 @@ func RecordFromSnapshot(snap Snapshot) ChildRecord {
 		ProviderKeys:     copyProviderKeys(snap.ProviderKeys),
 		WorkspaceTools:   snap.WorkspaceTools,
 		WorkspaceMode:    snap.WorkspaceMode,
+		ClaudeMCPServers: copySet(snap.ClaudeMCPServers),
+		ClaudeTools:      copySet(snap.ClaudeTools),
 
 		MaxDepth:    snap.MaxDepth,
 		MaxCost:     snap.MaxCost,
@@ -383,6 +395,8 @@ func SessionFromRecord(rec ChildRecord) *Session {
 		ProviderKeys:     copyProviderKeys(rec.ProviderKeys),
 		WorkspaceTools:   rec.WorkspaceTools,
 		WorkspaceMode:    rec.WorkspaceMode,
+		ClaudeMCPServers: copySet(rec.ClaudeMCPServers),
+		ClaudeTools:      copySet(rec.ClaudeTools),
 
 		MaxDepth:    rec.MaxDepth,
 		MaxCost:     rec.MaxCost,

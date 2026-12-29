@@ -64,3 +64,66 @@ func TestSession_Snapshot_CopiesSlices(t *testing.T) {
 	s.Extensions[0] = "MUTATED"
 	assert.NewAborting(t).Eq("a", snap.Extensions[0], "slice aliased: %v", snap.Extensions)
 }
+
+// TestClaudeToolSelectionKeepsNilAndEmptyAcrossBoundaries pins the tri-state of
+// the two claude selections through every copy: nil (no choice stored, the child
+// keeps everything) stays nil, a non-nil empty list (none) stays a distinct
+// empty list, and a set list reaches the snapshot and the record unchanged.
+func TestClaudeToolSelectionKeepsNilAndEmptyAcrossBoundaries(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, tc := range []struct {
+		name string
+		want []string
+	}{
+		{"nil", nil},
+		{"empty", []string{}},
+		{"set", []string{"github"}},
+	} {
+		sess := &childstore.Session{
+			ChildID: "c_claude_" + tc.name, Kind: protocol.KindClaude,
+			ClaudeMCPServers: tc.want, ClaudeTools: tc.want,
+		}
+		snap := sess.Snapshot()
+		rec := childstore.RecordFromSnapshot(snap)
+		after := childstore.SessionFromRecord(rec).Snapshot()
+		for _, got := range []struct {
+			label   string
+			servers []string
+			tools   []string
+		}{
+			{"snapshot", snap.ClaudeMCPServers, snap.ClaudeTools},
+			{"record", rec.ClaudeMCPServers, rec.ClaudeTools},
+			{"round trip", after.ClaudeMCPServers, after.ClaudeTools},
+		} {
+			for _, field := range []struct {
+				label string
+				slice []string
+			}{
+				{"claude_mcp_servers", got.servers},
+				{"claude_tools", got.tools},
+			} {
+				if tc.want == nil {
+					c.Nil(field.slice, "%s %s.%s = %#v, want nil", tc.name, got.label, field.label, field.slice)
+					continue
+				}
+				c.False(field.slice == nil, "%s %s.%s = nil, want non-nil", tc.name, got.label, field.label)
+				c.EqDiff(tc.want, field.slice, "%s %s.%s", tc.name, got.label, field.label)
+			}
+		}
+	}
+}
+
+// TestSnapshotCopiesClaudeToolSelection pins that the snapshot shares no slice
+// with the live session, so a caller mutating one cannot reach the other.
+func TestSnapshotCopiesClaudeToolSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	sess := &childstore.Session{
+		ChildID: "c_claude_copy", Kind: protocol.KindClaude,
+		ClaudeMCPServers: []string{"github"}, ClaudeTools: []string{"Bash"},
+	}
+	snap := sess.Snapshot()
+	sess.ClaudeMCPServers[0] = "MUTATED"
+	sess.ClaudeTools[0] = "MUTATED"
+	c.Eq("github", snap.ClaudeMCPServers[0], "snapshot claude_mcp_servers aliased: %v", snap.ClaudeMCPServers)
+	c.Eq("Bash", snap.ClaudeTools[0], "snapshot claude_tools aliased: %v", snap.ClaudeTools)
+}

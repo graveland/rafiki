@@ -48,6 +48,12 @@ type Record struct {
 	Tools       []string          // TRI-STATE: nil = kind default (all), non-nil empty = none
 	Skills      []string          // TRI-STATE, same rule
 	MCPServers  []string          // TRI-STATE, same rule
+	// ClaudeMCPServers and ClaudeTools are the claude child's selection of
+	// Claude Code's own MCP servers and built-in tools. TRI-STATE, same rule as
+	// the allowlists above: nil = no choice stored (the child keeps everything
+	// Claude Code loads), non-nil empty = none, non-empty = those names.
+	ClaudeMCPServers []string // TRI-STATE, same rule
+	ClaudeTools      []string // TRI-STATE, same rule
 	// Pins are unresolved and additive at spawn; nil and empty are equivalent.
 	Pins []protocol.PinSpec
 	// Secrets is the preset's secret set as patterns ("all", names, globs).
@@ -91,6 +97,8 @@ type Spec struct {
 	Tools              *[]string          `json:"tools,omitempty"`
 	Skills             *[]string          `json:"skills,omitempty"`
 	MCPServers         *[]string          `json:"mcp_servers,omitempty"`
+	ClaudeMCPServers   *[]string          `json:"claude_mcp_servers,omitempty"`
+	ClaudeTools        *[]string          `json:"claude_tools,omitempty"`
 	Pins               []protocol.PinSpec `json:"pins,omitempty"`
 	Secrets            *[]string          `json:"secrets,omitempty"`
 	ProviderKeys       map[string]string  `json:"provider_keys,omitzero"`
@@ -147,6 +155,8 @@ func (s Spec) Record() Record {
 		Tools:              specSlice(s.Tools),
 		Skills:             specSlice(s.Skills),
 		MCPServers:         specSlice(s.MCPServers),
+		ClaudeMCPServers:   specSlice(s.ClaudeMCPServers),
+		ClaudeTools:        specSlice(s.ClaudeTools),
 		Pins:               slices.Clone(s.Pins),
 		Secrets:            specSlice(s.Secrets),
 		ProviderKeys:       copyProviderKeys(s.ProviderKeys),
@@ -199,6 +209,8 @@ func SpecOf(r Record) Spec {
 		Tools:              recordSlice(r.Tools),
 		Skills:             recordSlice(r.Skills),
 		MCPServers:         recordSlice(r.MCPServers),
+		ClaudeMCPServers:   recordSlice(r.ClaudeMCPServers),
+		ClaudeTools:        recordSlice(r.ClaudeTools),
 		Pins:               slices.Clone(r.Pins),
 		Secrets:            recordSlice(r.Secrets),
 		ProviderKeys:       copyProviderKeys(r.ProviderKeys),
@@ -279,14 +291,18 @@ var thinkingLevels = map[string]bool{
 //   - when r.Kind == KindClaude: Thinking == "", Tools == nil, Skills == nil,
 //     ContextFiles == nil, SystemPrompt == "" -- the error
 //     names the first offending field: `field "tools" does not apply to kind "claude"`
-//   - when r.Kind == KindFundi: WorkspaceTools == nil. fundi ALWAYS uses rafiki's
-//     own workspace tools, so a mode pinned here describes a spawn the daemon
-//     refuses outright; the write fails rather than storing such a row.
+//   - when r.Kind == KindFundi: WorkspaceTools, ClaudeMCPServers and
+//     ClaudeTools are nil. fundi ALWAYS uses rafiki's own workspace tools, so a
+//     selection pinned here describes a spawn the daemon refuses outright; the
+//     write fails rather than storing such a row.
 //   - when r.Kind == KindScript: the same LLM-shaping fields as claude, plus
 //     Model and Provider — a script child has no engine to shape and no model
 //     to think with, and no tools to route. Budgets, labels and executor remain
 //     meaningful: a script spawns, spends against a grant and may be pinned to a
 //     machine.
+//   - every entry in ClaudeMCPServers passes claudeMCPServerRe and every entry
+//     in ClaudeTools passes claudeToolRe, so a name Claude Code could never
+//     carry is refused at write
 //   - MaxCost/MaxDepth/MaxChildren, when non-nil, are >= 0
 //   - every entry in Secrets passes secrets.ValidPattern, so a typo or a `**`
 //     is refused at write rather than stored and failing at spawn
@@ -325,14 +341,25 @@ func Validate(r Record) error {
 			}
 		}
 	}
-	if r.Kind == KindFundi && r.WorkspaceTools != nil {
-		// workspace_tools applies to a claude child alone: fundi always uses
-		// rafiki's own workspace tools and a script child has none. A preset that
-		// pins a mode for either kind would be stored-but-unusable — the daemon
-		// refuses every spawn from it ("workspace_tools applies to claude
-		// children") — so the write is refused instead, in the same wording the
-		// per-kind tables below use.
-		return fmt.Errorf("field %q does not apply to kind %q", "workspace_tools", KindFundi)
+	if r.Kind == KindFundi {
+		// workspace_tools, claude_mcp_servers and claude_tools apply to a claude
+		// child alone: fundi always uses rafiki's own tools and a script child
+		// has none. A preset that pins them for either kind would be
+		// stored-but-unusable (the daemon refuses every spawn from it), so the
+		// write is refused instead, in the same wording the per-kind tables
+		// below use.
+		for _, bad := range []struct {
+			field string
+			set   bool
+		}{
+			{"workspace_tools", r.WorkspaceTools != nil},
+			{"claude_mcp_servers", r.ClaudeMCPServers != nil},
+			{"claude_tools", r.ClaudeTools != nil},
+		} {
+			if bad.set {
+				return fmt.Errorf("field %q does not apply to kind %q", bad.field, KindFundi)
+			}
+		}
 	}
 	if r.Kind == KindScript {
 		for _, bad := range []struct {
@@ -345,6 +372,8 @@ func Validate(r Record) error {
 			{"tools", r.Tools != nil},
 			{"skills", r.Skills != nil},
 			{"mcp_servers", r.MCPServers != nil},
+			{"claude_mcp_servers", r.ClaudeMCPServers != nil},
+			{"claude_tools", r.ClaudeTools != nil},
 			{"context_files", r.ContextFiles != nil},
 			{"system_prompt", r.SystemPrompt != ""},
 			{"workspace_tools", r.WorkspaceTools != nil},
@@ -352,6 +381,16 @@ func Validate(r Record) error {
 			if bad.set {
 				return fmt.Errorf("field %q does not apply to kind %q", bad.field, KindScript)
 			}
+		}
+	}
+	for _, server := range r.ClaudeMCPServers {
+		if !claudeMCPServerRe.MatchString(server) {
+			return fmt.Errorf("field %q entry %q must be a server name (1-64 letters, digits, underscore or dash, optionally followed by / and 1-128 name characters)", "claude_mcp_servers", server)
+		}
+	}
+	for _, tool := range r.ClaudeTools {
+		if !claudeToolRe.MatchString(tool) {
+			return fmt.Errorf("field %q entry %q must be 1-64 letters, digits, underscores or dashes", "claude_tools", tool)
 		}
 	}
 	if r.MaxCost != nil && *r.MaxCost < 0 {
@@ -397,6 +436,16 @@ func Validate(r Record) error {
 // caller's, which validateUserLabelKeys then rejects, so a preset saved with
 // a key Validate admits would be unspawnable.
 var labelKeyRe = regexp.MustCompile(`^[A-Za-z0-9_./-]+$`)
+
+// claudeMCPServerRe and claudeToolRe are the grammars a claude child's two
+// selections must match: a server name is an optional source prefix plus a
+// server name, and a built-in tool name is a bare identifier. They are
+// duplicated here rather than imported from the claude-tools package so a
+// preset write can be refused without loading that package's vocabulary.
+var (
+	claudeMCPServerRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}(/[A-Za-z0-9_.-]{1,128})?$`)
+	claudeToolRe      = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+)
 
 // Store: owner-scoped, append-only. No method takes a caller-supplied
 // identity other than ownerUserID, which the daemon supplies.

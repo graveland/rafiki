@@ -333,3 +333,93 @@ func TestPresetSpecProviderKeysJSONKeepsEmpty(t *testing.T) {
 	c.NoError(err, "Marshal nil")
 	c.NotStrContains(string(data), "provider_keys", "a nil selection must be omitted")
 }
+
+// TestPresetClaudeToolsRefusedForOtherKinds pins the kind rule for the two
+// claude selections: a fundi or script preset carries neither, an empty list
+// included, in the same wording the neighbouring kind checks use, and every
+// kind accepts both unset.
+func TestPresetClaudeToolsRefusedForOtherKinds(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, kind := range []string{KindFundi, KindClaude, KindScript} {
+		c.NoError(Validate(Record{Name: "seat", Kind: kind}), "Validate(%s, both unset)", kind)
+	}
+	for _, kind := range []string{KindFundi, KindScript} {
+		for _, tc := range []struct {
+			sub   string
+			field string
+			rec   Record
+		}{
+			{"servers set", "claude_mcp_servers", Record{Name: "seat", Kind: kind, ClaudeMCPServers: []string{"github"}}},
+			{"servers empty", "claude_mcp_servers", Record{Name: "seat", Kind: kind, ClaudeMCPServers: []string{}}},
+			{"tools set", "claude_tools", Record{Name: "seat", Kind: kind, ClaudeTools: []string{"Bash"}}},
+			{"tools empty", "claude_tools", Record{Name: "seat", Kind: kind, ClaudeTools: []string{}}},
+		} {
+			err := Validate(tc.rec)
+			c.Error(err, "Validate(%s, %s) = nil, want a refusal", kind, tc.sub)
+			if err == nil {
+				continue
+			}
+			c.StrContains(err.Error(), tc.field, "the refusal names the field")
+			c.StrContains(err.Error(), kind, "the refusal names the kind")
+		}
+	}
+	claude := Record{Name: "seat", Kind: KindClaude,
+		ClaudeMCPServers: []string{"github", "linear/acme"},
+		ClaudeTools:      []string{"Bash", "Read"}}
+	c.NoError(Validate(claude), "a claude preset may select its servers and tools")
+	none := Record{Name: "seat", Kind: KindClaude, ClaudeMCPServers: []string{}, ClaudeTools: []string{}}
+	c.NoError(Validate(none), "an explicit empty selection means none and validates")
+}
+
+// TestPresetClaudeToolSelectionValidation pins the two name grammars: an entry
+// Claude Code could never carry is refused at write, naming the field.
+func TestPresetClaudeToolSelectionValidation(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, server := range []string{"github", "linear-acme", "linear/acme.db-1", strings.Repeat("a", 64)} {
+		c.NoError(Validate(Record{Name: "seat", Kind: KindClaude, ClaudeMCPServers: []string{server}}), "server %q", server)
+	}
+	for _, server := range []string{"", "has space", "a/b/c", "/x", "x/", strings.Repeat("a", 65), "a/" + strings.Repeat("b", 129)} {
+		err := Validate(Record{Name: "seat", Kind: KindClaude, ClaudeMCPServers: []string{server}})
+		c.Error(err, "server %q was accepted", server)
+		if err != nil {
+			c.StrContains(err.Error(), "claude_mcp_servers", "the refusal of %q names the field", server)
+		}
+	}
+	for _, tool := range []string{"Bash", "Read_1-x", strings.Repeat("a", 64)} {
+		c.NoError(Validate(Record{Name: "seat", Kind: KindClaude, ClaudeTools: []string{tool}}), "tool %q", tool)
+	}
+	for _, tool := range []string{"", "has space", "mcp/github", "a.b", strings.Repeat("a", 65)} {
+		err := Validate(Record{Name: "seat", Kind: KindClaude, ClaudeTools: []string{tool}})
+		c.Error(err, "tool %q was accepted", tool)
+		if err != nil {
+			c.StrContains(err.Error(), "claude_tools", "the refusal of %q names the field", tool)
+		}
+	}
+}
+
+// TestPresetClaudeToolSelectionJSONRoundTrip pins the tri-state through the
+// preset JSON shape: absent stays nil and is omitted on re-marshal, [] means
+// none and survives, and a set list round-trips.
+func TestPresetClaudeToolSelectionJSONRoundTrip(t *testing.T) {
+	c := assert.NewAborting(t)
+	spec, err := ParseSpec([]byte(`{"name":"seat","kind":"claude","claude_mcp_servers":[],"claude_tools":["Bash"]}`))
+	c.NoError(err, "ParseSpec")
+	row := spec.Record()
+	c.Require().NotNil(row.ClaudeMCPServers, "an explicit empty claude_mcp_servers must stay non-nil")
+	c.Len(row.ClaudeMCPServers, 0, "claude_mcp_servers")
+	c.EqDiff([]string{"Bash"}, row.ClaudeTools, "claude_tools")
+	out, err := json.Marshal(SpecOf(row))
+	c.NoError(err, "marshal SpecOf")
+	c.StrContains(string(out), `"claude_mcp_servers":[]`, "an explicit empty selection must marshal")
+	c.StrContains(string(out), `"claude_tools":["Bash"]`, "a set selection must marshal")
+
+	unset, err := ParseSpec([]byte(`{"name":"seat","kind":"claude"}`))
+	c.NoError(err, "ParseSpec unset")
+	unsetRow := unset.Record()
+	c.Nil(unsetRow.ClaudeMCPServers, "absent claude_mcp_servers must stay nil")
+	c.Nil(unsetRow.ClaudeTools, "absent claude_tools must stay nil")
+	out, err = json.Marshal(SpecOf(unsetRow))
+	c.NoError(err, "marshal unset")
+	c.NotStrContains(string(out), "claude_mcp_servers", "a nil selection must be omitted")
+	c.NotStrContains(string(out), "claude_tools", "a nil selection must be omitted")
+}

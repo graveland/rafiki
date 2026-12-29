@@ -537,3 +537,51 @@ func TestPresetStoreClaudeMCPCheck(t *testing.T) {
 	c.Require().Error(err, "raw INSERT of a script preset with mcp_servers = nil error, want the CHECK to refuse it")
 	c.StrContains(err.Error(), "presets_script_check", "the refusal must come from the script arm's CHECK")
 }
+
+// TestPresetStoreClaudeToolSelectionRoundTrip pins the two claude lists at the
+// preset row: SQL NULL stays nil (no choice stored), an empty array stays a
+// non-nil empty list (none), and a set list comes back intact.
+func TestPresetStoreClaudeToolSelectionRoundTrip(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	st, _ := testStore(t)
+	ctx := context.Background()
+
+	cases := []struct {
+		name    string
+		servers []string
+		tools   []string
+	}{
+		{"claude-tri-nil", nil, nil},
+		{"claude-tri-none", []string{}, []string{}},
+		{"claude-tri-some", []string{"github", "linear/acme"}, []string{"Bash", "Read"}},
+	}
+	for _, tc := range cases {
+		if _, err := st.Put(ctx, "", presets.Record{
+			Name: tc.name, Kind: presets.KindClaude,
+			ClaudeMCPServers: tc.servers, ClaudeTools: tc.tools,
+		}); err != nil {
+			t.Fatalf("put %s: %v", tc.name, err)
+		}
+	}
+	for _, tc := range cases {
+		got, err := st.Get(ctx, "", tc.name)
+		ck.Require().NoError(err, "get %s", tc.name)
+		for _, field := range []struct {
+			label string
+			want  []string
+			slice []string
+		}{
+			{"claude_mcp_servers", tc.servers, got.ClaudeMCPServers},
+			{"claude_tools", tc.tools, got.ClaudeTools},
+		} {
+			switch {
+			case field.want == nil:
+				ck.Nil(field.slice, "%s.%s = %#v, want nil (no choice stored)", tc.name, field.label, field.slice)
+			case len(field.want) == 0:
+				ck.False(field.slice == nil || len(field.slice) != 0, "%s.%s = %#v, want NON-NIL and empty", tc.name, field.label, field.slice)
+			default:
+				ck.EqDiff(field.want, field.slice, "%s.%s", tc.name, field.label)
+			}
+		}
+	}
+}
