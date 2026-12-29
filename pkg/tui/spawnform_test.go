@@ -1867,26 +1867,34 @@ func TestSpawnFormClaudeToolsChecklistDGoesBackToTheDaemonChoice(t *testing.T) {
 	ck.Eq("Default: claude_docs, 1 built-in", c.form.claudeTools.summary(), "the row shows the daemon's choice again")
 }
 
-// An older daemon answers Unimplemented: the row says so and does not open.
+// An older daemon does not know the verb, or knows it for an existing agent only
+// and asks for its id. The row says so either way and does not open.
 func TestSpawnFormClaudeToolsOlderDaemon(t *testing.T) {
-	ck := assert.NewAborting(t)
-	client := &claudeToolsClient{}
-	client.answerPlan(nil, connect.NewError(connect.CodeUnimplemented, errors.New("unknown method")))
-	c := claudeSpawnCockpit(t, client)
-	deliverPlanAsk(t, c, client, c.claudeToolsPlanAsk(true))
+	for name, answer := range map[string]error{
+		"without the verb":           connect.NewError(connect.CodeUnimplemented, errors.New("unknown method")),
+		"for an existing agent only": connect.NewError(connect.CodeInvalidArgument, errors.New("child_id is required")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			client := &claudeToolsClient{}
+			client.answerPlan(nil, answer)
+			c := claudeSpawnCockpit(t, client)
+			deliverPlanAsk(t, c, client, c.claudeToolsPlanAsk(true))
 
-	ck.True(c.form.claudeTools.unimplemented, "the daemon cannot list Claude's tools")
-	out := ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
-	ck.StrContains(out, "needs a newer daemon", "the row says so")
-	ck.Nil(c.claudeToolsPlanAsk(true), "an older daemon is not asked again")
+			ck.True(c.form.claudeTools.unimplemented, "the daemon cannot list Claude's tools")
+			out := ansi.Strip(c.form.view(120, 30, c.modelView, nil, nil))
+			ck.StrContains(out, "needs a newer daemon", "the row says so")
+			ck.Nil(c.claudeToolsPlanAsk(true), "an older daemon is not asked again")
 
-	focusClaudeTools(t, c)
-	_, cmd := c.handleKey(keyMsg("enter"))
-	ck.Nil(cmd, "the row does not open")
-	ck.Nil(c.claudeTools, "no checklist on an older daemon")
-	_, cmd = c.handleKey(keyMsg("space"))
-	ck.Nil(cmd, "space does not open it either")
-	ck.Nil(c.claudeTools, "no checklist on an older daemon")
+			focusClaudeTools(t, c)
+			_, cmd := c.handleKey(keyMsg("enter"))
+			ck.Nil(cmd, "the row does not open")
+			ck.Nil(c.claudeTools, "no checklist on an older daemon")
+			_, cmd = c.handleKey(keyMsg("space"))
+			ck.Nil(cmd, "space does not open it either")
+			ck.Nil(c.claudeTools, "no checklist on an older daemon")
+		})
+	}
 }
 
 // A changed executor or cwd keeps a choice, leaving claude and coming back

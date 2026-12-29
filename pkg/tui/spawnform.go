@@ -4,6 +4,7 @@ package tui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -862,9 +863,22 @@ func (c *Cockpit) fetchClaudeToolsPlanCmd(origin *spawnForm, seq int, req *rafik
 	}
 }
 
+// cannotPlanClaudeTools reports whether err is the answer of a daemon that does
+// not list Claude's tools for a planned spawn. One without the verb answers
+// Unimplemented; one that lists them for an existing agent only (v0.9.27)
+// ignores the spawn field and asks for a child id.
+func cannotPlanClaudeTools(err error) bool {
+	var ce *connect.Error
+	if !errors.As(err, &ce) {
+		return false
+	}
+	return ce.Code() == connect.CodeUnimplemented ||
+		ce.Code() == connect.CodeInvalidArgument && ce.Message() == "child_id is required"
+}
+
 // applyClaudeToolsPlan installs a choice_only answer for the form's planned
 // spawn, dropping one for a closed form or for values the form has changed. A
-// refusal other than Unimplemented clears the ask key, so the next trigger
+// refusal other than cannotPlanClaudeTools clears the ask key, so the next trigger
 // (a value change, ctrl+s or opening the checklist) asks again rather than
 // leaving the row stuck on its error.
 func (c *Cockpit) applyClaudeToolsPlan(m claudeToolsPlanMsg) {
@@ -873,7 +887,7 @@ func (c *Cockpit) applyClaudeToolsPlan(m claudeToolsPlanMsg) {
 		return
 	}
 	if m.err != nil {
-		if connect.CodeOf(m.err) == connect.CodeUnimplemented {
+		if cannotPlanClaudeTools(m.err) {
 			f.claudeTools.unimplemented = true
 			return
 		}
