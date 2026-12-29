@@ -3701,10 +3701,12 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 		return c.picker.paste(content, c.modelView), true
 	case c.presets != nil:
 		cmd := c.presets.paste(content)
-		if f := c.presets.form; f != nil && (f.focus == presetFieldExecutor || f.focus == presetFieldClaudeToolsDir) {
-			// Pasting an executor or the tools directory changes a value the
-			// planned-spawn answer depends on, exactly as typing it does.
-			cmd = tea.Batch(cmd, c.presetClaudeToolsPlanAsk(f, false))
+		if !c.presets.busy {
+			if f := c.presets.form; f != nil && (f.focus == presetFieldExecutor || f.focus == presetFieldClaudeToolsDir) {
+				// Pasting an executor or the tools directory changes a value the
+				// planned-spawn answer depends on, exactly as typing it does.
+				cmd = tea.Batch(cmd, c.presetClaudeToolsPlanAsk(f, false))
+			}
 		}
 		return cmd, true
 	case c.compactAsk != nil:
@@ -5087,7 +5089,16 @@ func (c *Cockpit) View() tea.View {
 		return v
 	}
 	if c.presets != nil {
-		v := tea.NewView(c.presets.view(max(1, c.width), max(1, c.height)))
+		// The model picker is opened from the preset form's model row and
+		// owns every key while it is up, so it must be what the screen draws
+		// over the form; rendering only the pane would leave every key going
+		// to an invisible picker.
+		w, h := max(1, c.width), max(1, c.height)
+		text := c.presets.view(w, h)
+		if c.picker != nil {
+			text = c.picker.view(w, h, c.modelView, c.query)
+		}
+		v := tea.NewView(text)
 		v.AltScreen = true
 		return v
 	}

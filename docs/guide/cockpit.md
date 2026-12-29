@@ -318,8 +318,11 @@ the text's first line and its number of lines, or `not set`. `⏎` opens
 
 The **labels** row shows how many labels are set; `⏎` opens the editor on one
 `name=value` per line. A line without `=`, an empty name and a name that
-appears twice are refused. The **pins** row shows how many pins are set; `⏎`
-opens the editor on a plain text form: blocks separated by a line `---`, each
+appears twice are refused. A stored label whose name or value contains a
+newline cannot be shown in this form: opening refuses and says to edit it with
+`rafiki preset get` and `rafiki preset put`. The **pins** row shows how many
+pins are set; `⏎` opens the editor on a plain text form: blocks separated by a
+line `---`, each
 block starting with `why: <reason>` and then either `memory: <path>` alone or
 the text to pin, with `#` comment lines on top of the file ignored (a `#` line
 inside a block is part of the pinned text). A pinned text that contains a line

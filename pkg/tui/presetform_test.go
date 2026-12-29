@@ -635,6 +635,30 @@ func TestPresetFormPinsRefuseBadText(t *testing.T) {
 		"a memory pin is editable")
 }
 
+// A stored label whose name or value holds a newline is refused by the labels
+// editor, naming the CLI commands that edit it instead; normal labels open.
+func TestPresetFormLabelsRefuseNewlines(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+	}{
+		{"a value with a newline", map[string]string{"team": "core\nextra"}},
+		{"a name with a newline", map[string]string{"tea\nm": "core"}},
+		{"a value with a carriage return", map[string]string{"team": "core\rextra"}},
+	} {
+		err := presetLabelsEditorRefusal(tc.labels)
+		ck.True(err != nil, "%s was not refused", tc.name)
+		if err != nil {
+			ck.StrContains(err.Error(), "rafiki preset get", "%s refusal names rafiki preset get", tc.name)
+			ck.StrContains(err.Error(), "rafiki preset put", "%s refusal names rafiki preset put", tc.name)
+		}
+	}
+	ck.NoError(presetLabelsEditorRefusal(map[string]string{"team": "value-1", "area": "core"}),
+		"normal labels stay editable")
+	ck.NoError(presetLabelsEditorRefusal(nil), "no labels stays editable")
+}
+
 // A refused labels or pins text is kept with its error and refuses the save
 // until the field parses again.
 func TestPresetFormRefusedTextRefusesTheSaveUntilItParses(t *testing.T) {

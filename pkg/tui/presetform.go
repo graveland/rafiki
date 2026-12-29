@@ -24,10 +24,12 @@ import (
 // The clone is the rule that keeps a field this form does not know, or does not
 // show for the current kind, from being lost by a save: PutPreset writes the
 // whole preset, and a row rebuilt from scratch would send every field it did
-// not model as unset. So the draft is never edited in place; row() clones it
-// again and writes only the fields the operator can change from where the
-// kind's table says they apply. A field the operator did not touch is returned
-// as the draft held it, unchanged by the text round trip.
+// not model as unset. So the draft is never edited in place; the one exception
+// is resetClaudeTools, which nils the draft's two Claude lists because a nil
+// kept list means "use the draft". row() clones the draft again and writes
+// only the fields the operator can change from where the kind's table says
+// they apply. A field the operator did not touch is returned as the draft
+// held it, unchanged by the text round trip.
 
 // presetField indexes the form's rows in tab order.
 type presetField int
@@ -1013,6 +1015,23 @@ func formatPresetLabels(labels map[string]string) string {
 		b.WriteByte('\n')
 	}
 	return b.String()
+}
+
+// presetLabelsEditorRefusal reports a stored label that cannot round-trip
+// through the plain text form: a name or value with a newline either splits
+// into extra labels on re-parse or is refused as a line the operator never
+// touched. It names the CLI commands that edit such a label instead.
+func presetLabelsEditorRefusal(labels map[string]string) error {
+	const wayOut = "; edit labels with rafiki preset get and rafiki preset put"
+	for name, value := range labels {
+		if strings.ContainsAny(name, "\r\n") {
+			return fmt.Errorf("a label's name contains a newline, which this form cannot show%s", wayOut)
+		}
+		if strings.ContainsAny(value, "\r\n") {
+			return fmt.Errorf("a label's value contains a newline, which this form cannot show%s", wayOut)
+		}
+	}
+	return nil
 }
 
 // parsePresetLabels parses one name=value per line. A line without =, an empty

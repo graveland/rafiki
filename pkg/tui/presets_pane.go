@@ -728,6 +728,10 @@ func (c *Cockpit) activatePresetRow(f *presetForm) tea.Cmd {
 		if f.labelsErr != "" {
 			return c.openPresetEditor(f, presetEditorLabels, f.labelsRaw)
 		}
+		if err := presetLabelsEditorRefusal(f.labels); err != nil {
+			f.setErrFor(presetFieldLabels, err.Error())
+			return nil
+		}
 		return c.openPresetEditor(f, presetEditorLabels, formatPresetLabels(f.labels))
 	case presetFieldPins:
 		if f.pinsErr != "" {

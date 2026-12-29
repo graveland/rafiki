@@ -596,6 +596,9 @@ func TestPresetsPaneModelPickerReturnsToThePresetForm(t *testing.T) {
 	presetCtrl(c, 'f')
 	ck.Require().NotNil(c.picker, "ctrl+f on the preset form did not open the picker")
 	ck.Eq(pickerPresetForm, c.picker.target, "the picker does not name the preset form as its target")
+	pickerScreen := paneScreen(c)
+	ck.StrContains(pickerScreen, "esc back", "the open picker is not drawn over the preset form")
+	ck.NotStrContains(pickerScreen, "Edit preset alpha", "the preset form is drawn instead of the open picker")
 
 	// The picker answers with its highlighted model.
 	picked := c.picker.selected()
@@ -606,6 +609,8 @@ func TestPresetsPaneModelPickerReturnsToThePresetForm(t *testing.T) {
 	ck.True(c.presets.form == form, "closing the picker did not return to the preset form")
 	ck.Eq(picked, form.inputs[presetFieldModel].Value(), "the picked model did not land in the preset form's model row")
 	ck.Eq("", form.inputs[presetFieldProvider].Value(), "the picked model did not clear the provider")
+	ck.StrContains(paneScreen(c), "Edit preset alpha", "the preset form did not come back after enter")
+	ck.NotStrContains(paneScreen(c), "esc back", "the picker is still drawn after enter")
 
 	// And the next key goes to the form, not to the cockpit behind it.
 	before := form.inputs[form.focusRow()].Value()
@@ -615,6 +620,15 @@ func TestPresetsPaneModelPickerReturnsToThePresetForm(t *testing.T) {
 	} else {
 		ck.Eq(before+"x", form.inputs[form.focusRow()].Value(), "the key did not reach the preset form")
 	}
+
+	// Closing the picker with esc also draws the preset form again.
+	presetCtrl(c, 'f')
+	ck.Require().NotNil(c.picker, "ctrl+f did not reopen the picker")
+	ck.StrContains(paneScreen(c), "esc back", "the reopened picker is not drawn over the preset form")
+	presetPress(c, "esc")
+	ck.Nil(c.picker, "esc did not close the picker")
+	ck.StrContains(paneScreen(c), "Edit preset alpha", "the preset form did not come back after esc")
+	ck.NotStrContains(paneScreen(c), "esc back", "the picker is still drawn after esc")
 }
 
 // The create form's own picker is unchanged: the chosen model lands in its
@@ -713,7 +727,8 @@ func TestPresetsPaneCapitalDIsTypableInATextRow(t *testing.T) {
 }
 
 // A paste is a second way into the form's inputs, so it is dropped while a
-// save runs exactly as the keys are.
+// save runs exactly as the keys are — and it must not kick off a planned-spawn
+// ask for the executor or tools-directory row either.
 func TestPresetsPanePasteIsIgnoredWhileASaveRuns(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	f := &fakePresets{rows: presetRowFixture()}
@@ -733,6 +748,35 @@ func TestPresetsPanePasteIsIgnoredWhileASaveRuns(t *testing.T) {
 
 	ck.Eq(before, form.inputs[form.focusRow()].Value(), "a paste edited the form while its save ran")
 	ck.Eq("", c.ta.Value(), "the paste leaked into the prompt box behind the pane")
+	delivered(t, c, save)
+	ck.True(c.presets.form == nil, "the save's answer did not close the form")
+}
+
+// A paste during a save on the tools-directory row issues no planned-spawn
+// ask: the paste itself is dropped, so nothing changed for the ask to follow.
+func TestPresetsPanePasteDuringASaveIssuesNoPlannedSpawnAsk(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+	focusPresetField(t, c, presetFieldClaudeToolsDir)
+	form.inputs[presetFieldClaudeToolsDir].SetValue("/tmp/orig")
+	asked := form.claudeTools.asked
+	plansBefore := len(f.planRequests())
+
+	_, save := c.Update(ctrlKey('s'))
+	ck.Require().NotNil(save, "ctrl+s issued no save")
+	ck.True(c.presets.busy, "the pane is not busy while a save runs")
+
+	_, cmd := c.Update(tea.PasteMsg{Content: "/tmp/pasted"})
+	ck.Eq("/tmp/orig", form.inputs[presetFieldClaudeToolsDir].Value(),
+		"a paste edited the tools-directory row while its save ran")
+	ck.Eq(asked, form.claudeTools.asked, "a paste during a save re-asked the planned spawn")
+	delivered(t, c, cmd)
+	ck.Eq(plansBefore, len(f.planRequests()), "a paste during a save issued a planned-spawn ask")
 	delivered(t, c, save)
 	ck.True(c.presets.form == nil, "the save's answer did not close the form")
 }
@@ -1524,6 +1568,62 @@ func TestPresetFormUnrepresentablePinsRefuseToOpenAndKeepTheRestEditable(t *test
 			ck.StrContains(got.GetDescription(), "x", "the description edit was kept")
 		})
 	}
+}
+
+// A stored label whose name or value contains a newline cannot round-trip
+// through the plain text form, so the labels editor refuses to open, names the
+// CLI commands, and leaves the rest of the form editable with the labels as
+// stored.
+func TestPresetFormUnrepresentableLabelsRefuseToOpenAndKeepTheRestEditable(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		labels map[string]string
+	}{
+		{"newline in a value", map[string]string{"team": "core\nextra"}},
+		{"newline in a name", map[string]string{"tea\nmteam": "core"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			row := fundiPresetRow("alpha")
+			row.Labels = tc.labels
+			f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+			c := presetsCockpit(t, f)
+			openPresets(t, c)
+			form := openPresetEdit(t, c, "alpha")
+
+			focusPresetField(t, c, presetFieldLabels)
+			cmd := presetPress(c, "enter")
+			ck.Nil(cmd, "the labels editor opened on a label it cannot show")
+			ck.StrContains(form.err, "rafiki preset get", "the refusal names rafiki preset get")
+			ck.StrContains(form.err, "rafiki preset put", "the refusal names rafiki preset put")
+			ck.StrContains(paneScreen(c), "rafiki preset get", "the refusal is on screen")
+
+			// Another field is still editable and the labels stay as stored.
+			focusPresetField(t, c, presetFieldDescription)
+			typeText(c, "x")
+			got, problem := form.row()
+			ck.Eq("", problem, "row() after refusing the labels editor")
+			ck.EqDeep(tc.labels, got.GetLabels(), "the labels stayed as stored")
+			ck.StrContains(got.GetDescription(), "x", "the description edit was kept")
+		})
+	}
+
+	// Normal labels still open the editor.
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+	writeTreeEditorScript(t, `exit 0`)
+	focusPresetField(t, c, presetFieldLabels)
+	launch := launchPresetEditor(t, c)
+	file := launch.cmd.Args[len(launch.cmd.Args)-1]
+	contents, err := os.ReadFile(file)
+	ck.NoError(err, "read editor input")
+	ck.Eq("team=value-1\n", string(contents), "the labels opened with the normal label")
+	c.Update(completePresetEditor(t, launch))
+	ck.Eq("", form.err, "a normal label set carries no refusal")
 }
 
 // A failed baseline ask is retried when the checklist keeps or resets the
