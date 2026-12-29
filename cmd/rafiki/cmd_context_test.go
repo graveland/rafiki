@@ -107,12 +107,14 @@ func runContextCLI(t *testing.T, args ...string) (string, error) {
 }
 
 // contextSampleResponse is the breakdown the table tests render: groups add up
-// to 310k prompt tokens over a 1M window, with a warning present.
+// to 310k prompt tokens over a 1M window, with a warning present and the
+// context-filling threshold at half the window.
 func contextSampleResponse() *rafikiv1.GetContextBreakdownResponse {
 	return &rafikiv1.GetContextBreakdownResponse{
-		PromptTokens:   310000,
-		OverheadTokens: 172000,
-		ContextWindow:  1000000,
+		PromptTokens:         310000,
+		OverheadTokens:       172000,
+		ContextWindow:        1000000,
+		ContextWarningTokens: 500000,
 		Groups: []*rafikiv1.ContextGroup{
 			{
 				Section: "overhead", Kind: "tools", Name: "built-in",
@@ -213,10 +215,65 @@ func TestContextTable(t *testing.T) {
 
 	c.NotStrContains(out, "grep", "items stay out of the table without --items")
 
+	c.StrContains(out, "Free  ~690k\n", "free space line")
+	c.StrContains(out, "Warning at 500k (50%)\n", "context warning threshold line")
+	headlineAt := strings.Index(out, "Context: 310k of 1000k tokens (31%)")
+	freeAt := strings.Index(out, "Free  ~690k")
+	thresholdAt := strings.Index(out, "Warning at 500k (50%)")
+	sectionAt := strings.Index(out, "SECTION")
+	c.True(headlineAt >= 0 && freeAt > headlineAt && thresholdAt > freeAt && sectionAt > thresholdAt,
+		"summary lines must sit above the table in headline, free, warning-at order:\n%s", out)
+
 	warnAt := strings.Index(out, "overhead is 17% of the context window (172k tokens)")
 	noteAt := strings.Index(out, contextEstimateNote)
 	c.True(warnAt >= 0, "warning line is missing:\n%s", out)
 	c.True(noteAt > warnAt, "the estimate note must follow the warning:\n%s", out)
+}
+
+func TestContextSummaryClampsFreeAndRoundsWarning(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens:         1200000,
+		ContextWindow:        1000000,
+		ContextWarningTokens: 145600,
+	}}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+	c.Eq("Context: 1200k of 1000k tokens (120%)", contextLineContaining(out, "Context:"), "headline")
+	c.Eq("Free  ~0", contextLineContaining(out, "Free  "), "free space clamps at zero")
+	c.Eq("Warning at 145k (15%)", contextLineContaining(out, "Warning at"), "warning threshold rounds its percent")
+}
+
+func TestContextSummaryOmitsFreeWhenPromptUnknown(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens:         0,
+		ContextWindow:        1000000,
+		ContextWarningTokens: 500000,
+	}}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+	c.NotStrContains(out, "Free  ", "free space is omitted without a prompt total")
+	c.Eq("Warning at 500k (50%)", contextLineContaining(out, "Warning at"), "warning threshold stays")
+}
+
+func TestContextSummaryOmitsWarningWhenOff(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := &contextStubControl{resp: &rafikiv1.GetContextBreakdownResponse{
+		PromptTokens:         42000,
+		ContextWindow:        100000,
+		ContextWarningTokens: 0,
+	}}
+	newContextHarness(t, stub)
+
+	out, err := runContextCLI(t, "c_worker")
+	c.Require().NoError(err, "rafiki context c_worker")
+	c.Eq("Free  ~58k", contextLineContaining(out, "Free  "), "free space line")
+	c.NotStrContains(out, "Warning at", "warning threshold is omitted when off")
 }
 
 // Token counts truncate to whole thousands so the table matches the cockpit
@@ -280,6 +337,9 @@ func TestContextJSON(t *testing.T) {
 	c.Require().True(ok, "contextWindow is a number")
 	c.Eq(float64(1000000), window, "contextWindow")
 	c.Eq("overhead is 17% of the context window (172k tokens)", got["warning"], "warning")
+	c.Eq("500000", got["contextWarningTokens"], "contextWarningTokens")
+	c.NotStrContains(out, "Free  ", "JSON output carries no computed free-space line")
+	c.NotStrContains(out, "Warning at", "JSON output carries no computed warning-at line")
 	groups, ok := got["groups"].([]any)
 	c.Require().True(ok, "groups is an array")
 	c.Require().Len(groups, 3, "groups")
@@ -300,13 +360,17 @@ func TestContextJSON(t *testing.T) {
 	var one map[string]any
 	c.Require().NoError(json.Unmarshal([]byte(strings.TrimSpace(line)), &one), "decode JSONL output:\n%s", line)
 	c.Eq("310000", one["promptTokens"], "JSONL promptTokens")
+	c.Eq("500000", one["contextWarningTokens"], "JSONL contextWarningTokens")
+	c.NotStrContains(line, "Free  ", "JSONL output carries no computed free-space line")
+	c.NotStrContains(line, "Warning at", "JSONL output carries no computed warning-at line")
 }
 
 func TestContextUnknownWindow(t *testing.T) {
 	c := assert.NewCollecting(t)
 	stub := &contextStubControl{resp: &rafikiv1.GetContextBreakdownResponse{
-		PromptTokens:  42000,
-		ContextWindow: 0,
+		PromptTokens:         42000,
+		ContextWindow:        0,
+		ContextWarningTokens: 500000,
 		Groups: []*rafikiv1.ContextGroup{
 			{Section: "overhead", Kind: "tools", Name: "built-in", Count: 4, Bytes: 100000, Tokens: 42000},
 		},
@@ -320,6 +384,8 @@ func TestContextUnknownWindow(t *testing.T) {
 	toolsLine := contextLineContaining(out, "built-in")
 	c.StrContains(toolsLine, "~42k", "tool tokens")
 	c.StrContains(toolsLine, "100%", "share is still of the prompt")
+	c.NotStrContains(out, "Free  ", "free space is omitted without a window")
+	c.NotStrContains(out, "Warning at", "warning threshold is omitted without a window")
 	c.StrContains(out, contextEstimateNote, "estimate note")
 }
 

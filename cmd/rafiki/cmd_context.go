@@ -77,8 +77,10 @@ func emitContext(w io.Writer, resp *rafikiv1.GetContextBreakdownResponse, mode o
 	if mode == outputJSON || mode == outputJSONL {
 		return emitProto(w, resp, mode)
 	}
-	if _, err := fmt.Fprintln(w, contextHeadline(resp)); err != nil {
-		return err
+	for _, line := range contextSummaryLines(resp) {
+		if _, err := fmt.Fprintln(w, line); err != nil {
+			return err
+		}
 	}
 	if err := renderContextTable(w, resp, useColor, showItems); err != nil {
 		return err
@@ -90,6 +92,29 @@ func emitContext(w io.Writer, resp *rafikiv1.GetContextBreakdownResponse, mode o
 	}
 	_, err := fmt.Fprintln(w, contextEstimateNote)
 	return err
+}
+
+// contextSummaryLines are the lines above the table. Besides the headline they
+// report the free space left when the window and prompt are both known, and
+// the prompt size at which the daemon's context-filling warning fires when the
+// daemon reported a threshold and a window. Free space is computed here from
+// the two reported numbers so the view needs no extra wire field.
+func contextSummaryLines(resp *rafikiv1.GetContextBreakdownResponse) []string {
+	prompt := resp.GetPromptTokens()
+	window := int64(resp.GetContextWindow())
+	lines := []string{contextHeadline(resp)}
+	if prompt > 0 && window > 0 {
+		free := window - prompt
+		if free < 0 {
+			free = 0
+		}
+		lines = append(lines, "Free  "+tokenEstimateCell(free))
+	}
+	if warningTokens := resp.GetContextWarningTokens(); warningTokens > 0 && window > 0 {
+		lines = append(lines, fmt.Sprintf("Warning at %s (%d%%)",
+			formatTokenK(warningTokens), contextShare(warningTokens, window)))
+	}
+	return lines
 }
 
 // contextHeadline is the line above the table: the prompt's report size and,

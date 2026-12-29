@@ -446,9 +446,13 @@ MCP server or `built-in`, the system prompt, the skills listing, instruction
 files) and the conversation itself (messages, thinking, tool calls and
 results, images, the last compaction's summary). Each group shows its count,
 estimated tokens and share of the prompt; `--items` lists each group's tools,
-skills or files as indented rows, and `-j`/`-J` print the breakdown as JSON.
-Token counts are estimates, as of the last request, shared out from the
-provider's reported prompt size.
+skills or files as indented rows, and `-j`/`-J` print the response as JSON.
+Above the table it prints the prompt's size and share of the window
+(`Context: 310k of 1000k tokens (31%)`), the free space left when both are
+known (`Free  ~690k`), and the prompt size at which the daemon's context
+warning fires (`Warning at 500k (50%)`); the last two are omitted when the
+window or the warning is unknown. Token counts are estimates, as of the last
+request, shared out from the provider's reported prompt size.
 
 In the cockpit, pressing `c` opens the same breakdown for the selected agent,
 including the largest single items by transcript ordinal.
