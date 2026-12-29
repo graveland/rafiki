@@ -471,6 +471,15 @@ rafiki settings <id> --claude-tools none
 rafiki preset put claude:implementer -f seat.json --claude-mcp-servers all
 ```
 
+In the cockpit, the spawn form's **Claude's own tools** row shows what an agent
+with the form's values would get (`Default: claude_docs, 4 built-in`,
+`Preset: linear, all built-in`, or a choice of your own with no prefix) and
+opens the checklist to change it; only a list you changed rides the spawn, so
+an untouched row lets the preset or the default decide. `rafiki create -i` with
+`--claude-mcp-servers` or `--claude-tools` prefills that row with what the
+flags named, and without `-i` those flags spawn directly (see
+[Cockpit](cockpit.md)).
+
 `mcp_servers` is a different setting: it selects the MCP servers rafiki
 provides to the child (your definitions and the daemon's central entries,
 reached through the `/mcp/s/<name>` gateway, see [MCP servers and

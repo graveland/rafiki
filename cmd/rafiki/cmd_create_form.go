@@ -25,8 +25,10 @@ var shapingFlags = []string{
 	"model", "kind", "cwd", "preset", "detached",
 	"executor", "executor-selector", "executors", "home", "session", "fork", "fork-from", "from-tag", "append-system-prompt", "thinking",
 	"prefill-files", "pymodule", "compact", "key", "parent",
-	// The form has no claude tool rows, so a declared selection takes the
-	// direct path rather than opening a form that would silently drop it.
+	// A declared claude tool selection decides what to spawn like any other
+	// shaping flag, so create goes straight to spawning rather than asking in
+	// a form. `-i` still opens the form and prefills the Claude's-own-tools
+	// row with what these flags named.
 	"claude-mcp-servers", "claude-tools",
 }
 
@@ -220,7 +222,24 @@ func createFormDefaults(req protocol.SpawnRequest) tui.SpawnDefaults {
 		// dropping the profile's or preset's set here would spawn an agent with
 		// ALL servers. nil stays ABSENT so the daemon's own rules apply.
 		MCPServers: declaredMCPServers(req.MCPServers),
+		// ClaudeMCPServers and ClaudeTools travel the same way: with -i the
+		// form's Claude's-own-tools row opens holding what the flags declared
+		// instead of dropping them on the form path. nil stays ABSENT, so the
+		// daemon's choice stands; an explicit none stays present-empty.
+		ClaudeMCPServers: declaredClaudeList(req.ClaudeMCPServers),
+		ClaudeTools:      declaredClaudeList(req.ClaudeTools),
 	}
+}
+
+// declaredClaudeList copies a request's tri-state claude tool list into the
+// form's tri-state pointer: nil stays nil (absent), the empty set stays
+// present-empty.
+func declaredClaudeList(set *[]string) *[]string {
+	if set == nil {
+		return nil
+	}
+	out := append([]string{}, (*set)...)
+	return &out
 }
 
 // declaredMCPServers turns the request's tri-state slice into the form's

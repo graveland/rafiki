@@ -3,6 +3,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"charm.land/bubbles/v2/textinput"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"connectrpc.com/connect"
 
 	"go.graveland.dev/rafiki/pkg/clientstate"
 	"go.graveland.dev/rafiki/pkg/costfmt"
@@ -67,6 +69,11 @@ const (
 	// one kind: a claude child's built-in file and shell tools are the thing
 	// rafiki can replace, and no other kind has any.
 	fieldWorkspaceTools
+	// fieldClaudeTools follows it under the same condition: which of Claude
+	// Code's own MCP servers and built-in tools a claude child loads is a
+	// choice about the same runtime, so it sits beside the row that decides
+	// how that runtime's tools are served.
+	fieldClaudeTools
 	fieldExecutor
 	// fieldSecrets sits beside the executor row: both are per-spawn choices
 	// about what the child can reach, and the secret set is the one that
@@ -89,6 +96,8 @@ func (f spawnField) label() string {
 		return "kind"
 	case fieldWorkspaceTools:
 		return "workspace tools"
+	case fieldClaudeTools:
+		return "claude's own tools"
 	case fieldExecutor:
 		return "executor"
 	case fieldSecrets:
@@ -110,7 +119,7 @@ func (f spawnField) label() string {
 // pressed on it is SWALLOWED: routing one into an input nobody can see is how a
 // keystroke disappears with no error anywhere.
 func (f spawnField) choiceRow() bool {
-	return f == fieldKind || f == fieldWorkspaceTools
+	return f == fieldKind || f == fieldWorkspaceTools || f == fieldClaudeTools
 }
 
 // spawnParams is what the form produces. A separate type from the wire request
@@ -141,6 +150,16 @@ type spawnParams struct {
 	// Nil stays ABSENT (the daemon's default, all); a non-nil empty slice is the
 	// explicit none.
 	mcpServers *[]string
+	// claudeMCPServers and claudeTools are the lists the operator chose for
+	// Claude Code's own tools in the checklist, nil when a list is not
+	// declared: the daemon decides it, or a fork carries the source's list.
+	// Only a claude spawn carries them.
+	claudeMCPServers *[]string
+	claudeTools      *[]string
+	// noClaudeToolCarry records that the operator went back to the daemon's
+	// choice, so a fork or switch no longer carries its source's lists
+	// either. It is what `d` in the checklist sets.
+	noClaudeToolCarry bool
 	// workspaceTools is the workspace tools row's value, sent VERBATIM for a
 	// claude child ("native" and "rafiki" as well as the empty default) and
 	// empty for every other kind. The row is a declaration like the kind row:
@@ -196,6 +215,11 @@ type spawnForm struct {
 	// is kept when the row is hidden (a non-claude kind), so switching back to
 	// claude restores the choice instead of resetting it to the daemon default.
 	workspaceIx int
+	// claudeTools holds the Claude's-own-tools row's state: the choice the
+	// checklist kept and the daemon's choice_only answer for the current
+	// values. It is kept while the kind is not claude, so leaving claude and
+	// coming back keeps the choice.
+	claudeTools spawnClaudeTools
 	focus       spawnField
 
 	// kindPinned records that the KIND was DECLARED (a --kind flag, a preset's
@@ -283,8 +307,8 @@ type spawnForm struct {
 }
 
 // fieldLabelWidth is the column the row labels occupy. Wide enough for
-// "max-cost (CAD)" (14 chars) plus two trailing spaces of headroom.
-const fieldLabelWidth = 16
+// "claude's own tools" (17 chars) plus three trailing spaces of headroom.
+const fieldLabelWidth = 20
 
 // formChrome is the rows the form spends on things that are not suggestions:
 // title, blank, one row per VISIBLE field, blank, hints, and the detail block.
@@ -294,6 +318,9 @@ const fieldLabelWidth = 16
 func (f *spawnForm) formChrome() int {
 	fields := int(spawnFieldCount)
 	if !f.showsWorkspaceTools() {
+		fields--
+	}
+	if !f.showsClaudeTools() {
 		fields--
 	}
 	if !f.showsKeyRow() {
@@ -451,6 +478,10 @@ func (f *spawnForm) kind() string { return spawnKinds[f.kindIx] }
 // only a claude child has built-in file and shell tools for rafiki to replace.
 func (f *spawnForm) showsWorkspaceTools() bool { return f.kind() == protocol.KindClaude }
 
+// showsClaudeTools reports whether the Claude's-own-tools row is on screen:
+// only a claude child loads Claude Code's own MCP servers and built-in tools.
+func (f *spawnForm) showsClaudeTools() bool { return f.kind() == protocol.KindClaude }
+
 // showsKeyRow reports whether the key row is on screen. A provider that takes
 // no key has nothing to select, so the row is hidden for it, like the
 // workspace-tools row is hidden for a kind that has no built-in tools.
@@ -587,6 +618,206 @@ func (f *spawnForm) cycleWorkspaceTools(delta int) {
 	f.workspaceIx = (f.workspaceIx + delta + len(workspaceModes)) % len(workspaceModes)
 }
 
+// spawnClaudeTools is the create form's state for the Claude's-own-tools row:
+// the lists the operator chose and the daemon's choice_only answer for the
+// form's current values.
+type spawnClaudeTools struct {
+	// servers and tools are the lists the operator kept in the checklist, nil
+	// when the daemon decides that list (or a fork carries the source's).
+	servers *[]string
+	tools   *[]string
+	// noCarry is set by going back to the daemon's choice (`d` in the
+	// checklist): a fork or switch then carries neither of its source's lists.
+	noCarry bool
+
+	// seq fences answers: every re-ask bumps it and an answer for an older seq
+	// is dropped.
+	seq int
+	// asked is the planned-spawn key of the latest ask and answered the key of
+	// the answer in resp. They differ while a re-ask is outstanding, which is
+	// why the row reads "default" until the answer lands.
+	asked    string
+	answered string
+	// hasAsked records that an ask went out: only the first one skips the
+	// debounce.
+	hasAsked bool
+	// resp is the last choice_only answer, errText the daemon's refusal.
+	resp    *rafikiv1.ListClaudeToolsResponse
+	errText string
+	// unimplemented is set when the daemon has no ListClaudeTools at all: the
+	// row says so and stays shut, and nothing asks again.
+	unimplemented bool
+}
+
+// answer is the daemon's choice_only answer for the form's current values,
+// nil before one arrives or while the one in hand is for older values.
+func (c *spawnClaudeTools) answer() *rafikiv1.ListClaudeToolsResponse {
+	if c.answered == "" || c.answered != c.asked {
+		return nil
+	}
+	return c.resp
+}
+
+// summary is the row's one line: "needs a newer daemon", the daemon's refusal,
+// the answer's summary, or "default" before an answer.
+func (c *spawnClaudeTools) summary() string {
+	if c.unimplemented {
+		return "needs a newer daemon"
+	}
+	if c.errText != "" {
+		return c.errText
+	}
+	if resp := c.answer(); resp != nil {
+		return claudeToolsRowSummary(resp)
+	}
+	return "default"
+}
+
+// claudeToolsPlanDebounce is how long the form's values rest before the
+// choice_only ask runs again: the executor and cwd rows are typed into, so one
+// answer per pause beats one per keystroke.
+const claudeToolsPlanDebounce = 250 * time.Millisecond
+
+// claudeToolsPlanTickMsg fires claudeToolsPlanDebounce after a value the
+// choice_only answer depends on changed. A seq that no longer matches the
+// form's means a newer change owns the ask.
+type claudeToolsPlanTickMsg struct {
+	origin *spawnForm
+	seq    int
+}
+
+// claudeToolsPlanMsg is one choice_only answer for the form's planned spawn.
+// origin and seq fence it: an answer for a closed form, another form or values
+// the form has since changed is dropped.
+type claudeToolsPlanMsg struct {
+	origin *spawnForm
+	seq    int
+	resp   *rafikiv1.ListClaudeToolsResponse
+	err    error
+}
+
+// plannedSpawnRequest is the SpawnRequest the create form would send right
+// now, built by the function a submit builds, so a listing and a choice_only
+// answer are always about the request a real spawn would send.
+func (c *Cockpit) plannedSpawnRequest() *rafikiv1.SpawnRequest {
+	return c.buildSpawnRequest(c.form.plannedParams())
+}
+
+// claudeToolsPlanKey names the form values a choice_only answer depends on:
+// the kind, preset, workspace tools, executor, cwd, the request's own Claude
+// tool lists and the fork source. A model or name typed into the form changes
+// none of them, so it neither re-asks nor drops an answer.
+func claudeToolsPlanKey(req *rafikiv1.SpawnRequest) string {
+	var b strings.Builder
+	add := func(tag, value string) {
+		b.WriteString(tag)
+		b.WriteByte('=')
+		b.WriteString(value)
+		b.WriteByte(0)
+	}
+	add("kind", req.GetKind())
+	add("preset", req.GetPreset())
+	add("ws", req.GetWorkspaceTools())
+	add("exec", req.GetExecutorRef())
+	add("sel", req.GetExecutorSelector())
+	add("home", req.GetHomeExecutor())
+	add("cwd", req.GetCwd())
+	add("fork", req.GetForkFrom().GetChildId())
+	addList := func(tag string, list *rafikiv1.StringList) {
+		if list == nil {
+			// Absent and empty are different answers, so absent has its own
+			// spelling.
+			add(tag, "absent")
+			return
+		}
+		b.WriteString(tag)
+		for _, item := range list.GetItems() {
+			b.WriteByte('\x1f')
+			b.WriteString(item)
+		}
+		b.WriteByte(0)
+	}
+	addList("servers", req.GetClaudeMcpServers())
+	addList("tools", req.GetClaudeTools())
+	return b.String()
+}
+
+// claudeToolsPlanAsk asks the daemon what a claude agent with the form's
+// values would get, when those values changed since the last ask. Nothing is
+// asked while the row is hidden or the daemon cannot answer.
+func (c *Cockpit) claudeToolsPlanAsk(immediate bool) tea.Cmd {
+	f := c.form
+	if f == nil || !f.showsClaudeTools() || f.claudeTools.unimplemented {
+		return nil
+	}
+	req := c.plannedSpawnRequest()
+	key := claudeToolsPlanKey(req)
+	if key == f.claudeTools.asked {
+		return nil
+	}
+	f.claudeTools.asked = key
+	f.claudeTools.errText = ""
+	f.claudeTools.seq++
+	seq := f.claudeTools.seq
+	first := !f.claudeTools.hasAsked
+	f.claudeTools.hasAsked = true
+	if immediate || first {
+		return c.fetchClaudeToolsPlanCmd(f, seq, req)
+	}
+	return tea.Tick(claudeToolsPlanDebounce, func(time.Time) tea.Msg {
+		return claudeToolsPlanTickMsg{origin: f, seq: seq}
+	})
+}
+
+// claudeToolsPlanSettle is the debounce firing: the form still holds the values
+// the tick was armed under, so the ask goes out now.
+func (c *Cockpit) claudeToolsPlanSettle(m claudeToolsPlanTickMsg) tea.Cmd {
+	f := c.form
+	if f == nil || f != m.origin || f.claudeTools.seq != m.seq || !f.showsClaudeTools() {
+		return nil
+	}
+	return c.fetchClaudeToolsPlanCmd(f, m.seq, c.plannedSpawnRequest())
+}
+
+// fetchClaudeToolsPlanCmd asks the daemon what the planned spawn would get,
+// without asking any machine: choice_only answers the chosen lists and where
+// they came from.
+func (c *Cockpit) fetchClaudeToolsPlanCmd(origin *spawnForm, seq int, req *rafikiv1.SpawnRequest) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), claudeToolsListTimeout)
+		defer cancel()
+		resp, err := c.client.ListClaudeTools(ctx, connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+			Spawn:      req,
+			ChoiceOnly: true,
+		}))
+		if err != nil {
+			return claudeToolsPlanMsg{origin: origin, seq: seq, err: err}
+		}
+		return claudeToolsPlanMsg{origin: origin, seq: seq, resp: resp.Msg}
+	}
+}
+
+// applyClaudeToolsPlan installs a choice_only answer for the form's planned
+// spawn, dropping one for a closed form or for values the form has changed.
+func (c *Cockpit) applyClaudeToolsPlan(m claudeToolsPlanMsg) {
+	f := c.form
+	if f == nil || f != m.origin || f.claudeTools.seq != m.seq {
+		return
+	}
+	if m.err != nil {
+		if connect.CodeOf(m.err) == connect.CodeUnimplemented {
+			f.claudeTools.unimplemented = true
+			return
+		}
+		f.claudeTools.answered = ""
+		f.claudeTools.errText = claudeToolsListErrorText(m.err)
+		return
+	}
+	f.claudeTools.resp = m.resp
+	f.claudeTools.errText = ""
+	f.claudeTools.answered = f.claudeTools.asked
+}
+
 // newSpawnForm builds a fresh spawn form carrying the profile's declared MCP
 // server set. The form has no row for that set, so every spawn form the
 // cockpit opens (fork, switch, search fork and the create form the constructor
@@ -636,6 +867,17 @@ func (f *spawnForm) prefill(d SpawnDefaults, cur *clientstate.Currency) {
 		f.inputs[fieldSecrets].SetValue(secretFieldValue(*d.Secrets))
 	} else if d.Preset != "" {
 		f.inputs[fieldSecrets].Placeholder = "(preset decides)"
+	}
+	// A declared Claude's-own-tools list (`-i --claude-mcp-servers` or
+	// `-i --claude-tools`) prefills the row's choice, so the spawn carries
+	// what the caller declared rather than the daemon's default.
+	if d.ClaudeMCPServers != nil {
+		set := append([]string{}, (*d.ClaudeMCPServers)...)
+		f.claudeTools.servers = &set
+	}
+	if d.ClaudeTools != nil {
+		set := append([]string{}, (*d.ClaudeTools)...)
+		f.claudeTools.tools = &set
 	}
 	// A declared workspace-tools mode (rafiki create -i --workspace-tools …)
 	// prefills the row it now has. An absent value matches the DEFAULT option
@@ -753,6 +995,48 @@ func completeSecretList(current string, candidates []string) string {
 	return current
 }
 
+// baseParams reads the form's rows into spawnParams without validating them.
+// The spawn itself and the planned-spawn answer both start here.
+func (f *spawnForm) baseParams() spawnParams {
+	return spawnParams{
+		name:         strings.TrimSpace(f.inputs[fieldName].Value()),
+		kind:         f.kind(),
+		model:        strings.TrimSpace(f.inputs[fieldModel].Value()),
+		executor:     strings.TrimSpace(f.inputs[fieldExecutor].Value()),
+		cwd:          strings.TrimSpace(f.inputs[fieldCwd].Value()),
+		preset:       f.preset,
+		mcpServers:   f.mcpServers,
+		forkFrom:     f.forkFrom,
+		switchSource: f.switchSource,
+		keepSource:   f.branches(),
+	}
+}
+
+// plannedParams is the form's values without the checks a submit needs: what
+// a listing asks the daemon about for an agent that does not exist yet. A cwd
+// not typed yet, a budget mid-edit or a key row with a typo must not stop the
+// row from showing what an agent would get.
+func (f *spawnForm) plannedParams() spawnParams {
+	p := f.baseParams()
+	f.applyRows(&p)
+	return p
+}
+
+// applyRows copies the claude-only rows onto p. The workspace tools value
+// rides the wire even when it is the empty default (see
+// spawnParams.workspaceTools), and the Claude's-own-tools choice rides only
+// when the operator kept one.
+func (f *spawnForm) applyRows(p *spawnParams) {
+	if f.showsWorkspaceTools() {
+		p.workspaceTools = f.workspaceTools()
+	}
+	if p.kind == protocol.KindClaude {
+		p.claudeMCPServers = f.claudeTools.servers
+		p.claudeTools = f.claudeTools.tools
+		p.noClaudeToolCarry = f.claudeTools.noCarry
+	}
+}
+
 // params returns what to spawn, or an error message if the form is
 // incomplete or the max-cost field does not parse.
 func (f *spawnForm) params(cur *clientstate.Currency) (spawnParams, string) {
@@ -760,23 +1044,8 @@ func (f *spawnForm) params(cur *clientstate.Currency) (spawnParams, string) {
 	if cwd == "" {
 		return spawnParams{}, "cwd is required"
 	}
-	p := spawnParams{
-		name:         strings.TrimSpace(f.inputs[fieldName].Value()),
-		kind:         f.kind(),
-		model:        strings.TrimSpace(f.inputs[fieldModel].Value()),
-		executor:     strings.TrimSpace(f.inputs[fieldExecutor].Value()),
-		cwd:          cwd,
-		preset:       f.preset,
-		mcpServers:   f.mcpServers,
-		forkFrom:     f.forkFrom,
-		switchSource: f.switchSource,
-		keepSource:   f.branches(),
-	}
-	// The row is a claude-only choice, and its value rides the wire even when it
-	// is the empty default: see spawnParams.workspaceTools.
-	if f.showsWorkspaceTools() {
-		p.workspaceTools = f.workspaceTools()
-	}
+	p := f.baseParams()
+	f.applyRows(&p)
 	// A switch to the same model on a different kind (claude -> fundi) is a real
 	// change: the kind is what differs.
 	if p.switchSource != "" && !p.keepSource && p.model == f.sourceModel && (f.sourceKind == "" || p.kind == f.sourceKind) {
@@ -946,6 +1215,9 @@ func (f *spawnForm) skipped(row spawnField) bool {
 	if row == fieldWorkspaceTools {
 		return !f.showsWorkspaceTools()
 	}
+	if row == fieldClaudeTools {
+		return !f.showsClaudeTools()
+	}
 	return row == fieldKey && !f.showsKeyRow()
 }
 
@@ -1039,6 +1311,9 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 		if i == fieldWorkspaceTools && !f.showsWorkspaceTools() {
 			continue
 		}
+		if i == fieldClaudeTools && !f.showsClaudeTools() {
+			continue
+		}
 		if i == fieldKey && !f.showsKeyRow() {
 			continue
 		}
@@ -1070,6 +1345,8 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 			}
 		case fieldWorkspaceTools:
 			b.WriteString(f.workspaceView())
+		case fieldClaudeTools:
+			b.WriteString(f.claudeToolsView())
 		case fieldSecrets:
 			b.WriteString(f.inputs[i].View())
 		default:
@@ -1119,6 +1396,10 @@ func (f *spawnForm) view(width, height int, v modelView, q *queryDialog, cur *cl
 		cycle = "workspace tools"
 	}
 	hints := "↑/↓ field   ⇥ complete   ←/→ " + cycle + "   ^O executor   ⏎ create   esc cancel"
+	if f.focus == fieldClaudeTools {
+		// ⏎ does not create from this row: it opens the checklist.
+		hints = "↑/↓ field   ⏎ or space choose Claude's own tools   ^O executor   esc cancel"
+	}
 	if f.focus == fieldModel {
 		// The model row has its own vocabulary and it is worth the line: ↑/↓
 		// mean the list here rather than the field ring, and ^F is the only
@@ -1203,6 +1484,16 @@ func (f *spawnForm) kindView() string {
 	return cycleView(spawnKinds, f.kindIx)
 }
 
+// claudeToolsView renders the Claude's-own-tools row: what the daemon says
+// the agent would get for the form's current values.
+func (f *spawnForm) claudeToolsView() string {
+	text := sanitizeControlChars(f.claudeTools.summary())
+	if f.focus == fieldClaudeTools {
+		return styleRailFocused.Render(text)
+	}
+	return styleMeta.Render(text)
+}
+
 // workspaceView renders the workspace tools row the same way, for the same
 // reason: the row has two values and only one is in force.
 func (f *spawnForm) workspaceView() string {
@@ -1255,6 +1546,7 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			in := &f.inputs[fieldCwd]
 			in.SetValue(completePath(in.Value()))
 			in.CursorEnd()
+			return c, c.claudeToolsPlanAsk(false)
 		case fieldSecrets:
 			// ⇥ completes the segment under the cursor against the owner's
 			// definitions plus the two literals: a name is typed far more often
@@ -1301,7 +1593,7 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			return c, c.kindChanged()
 		case fieldWorkspaceTools:
 			f.cycleWorkspaceTools(-1)
-			return c, nil
+			return c, c.claudeToolsPlanAsk(false)
 		}
 	case "right":
 		switch f.focus {
@@ -1310,7 +1602,7 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			return c, c.kindChanged()
 		case fieldWorkspaceTools:
 			f.cycleWorkspaceTools(+1)
-			return c, nil
+			return c, c.claudeToolsPlanAsk(false)
 		}
 	case "space":
 		// "space", not " ": bubbletea's KeyPressMsg.String() spells it out, so
@@ -1322,7 +1614,11 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			return c, c.kindChanged()
 		case fieldWorkspaceTools:
 			f.cycleWorkspaceTools(+1)
-			return c, nil
+			return c, c.claudeToolsPlanAsk(false)
+		case fieldClaudeTools:
+			// The row takes no text: space is the second way to open the
+			// checklist, beside ⏎.
+			return c, c.openClaudeToolsFromForm()
 		}
 	case "ctrl+s":
 		// The band opens over the typeahead, so the suggestions re-order under
@@ -1369,6 +1665,11 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 		c.execPicker = newExecutorPicker(f.kind(), rows, loaded, c.executorsErr[f.kind()])
 		return c, c.fetchExecutorsCmd(f.kind())
 	case "enter":
+		if f.focus == fieldClaudeTools {
+			// On the Claude's-own-tools row ⏎ opens the checklist rather than
+			// creating the agent.
+			return c, c.openClaudeToolsFromForm()
+		}
 		if f.busy {
 			return c, nil // a second ⏎ must not submit the same form twice
 		}
@@ -1384,6 +1685,10 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			f.err = problem
 			return c, nil
 		}
+		// planAsk re-asks what a planned spawn would get when this submit's own
+		// resolution changed a value the answer depends on. The form stays
+		// open on a refusal, so the row must catch up with it.
+		var planAsk tea.Cmd
 		if p.executor == "" && p.kind != "fundi" && !c.executorSelectorFromFlag {
 			// A launch-required kind with nothing chosen: ask rather than let
 			// the daemon guess, exactly like the CLI's resolveLaunchExecutor.
@@ -1409,6 +1714,9 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 					// CLI would remember and still leaves the daemon's admission
 					// checks authoritative for a race after this cached snapshot.
 					f.inputs[fieldExecutor].SetValue(executorRef(eligible[0]))
+					// The executor is a value the planned-spawn answer depends
+					// on, so keep a refused submit's form showing the right row.
+					planAsk = c.claudeToolsPlanAsk(false)
 				} else if len(eligible) > 1 {
 					c.execPicker = newExecutorPicker(p.kind, eligible, true, "")
 					return c, nil
@@ -1422,7 +1730,7 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			src, why := c.restartPlan(p)
 			if why != "" {
 				f.err = why
-				return c, nil
+				return c, planAsk
 			}
 			// The daemon relaunches the same process on the new model and
 			// resumes its session, so the child keeps its id and history.
@@ -1446,9 +1754,9 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 			}
 			c.questionsAsk = &questionsSwitchAsk{source: p.switchSource, name: name, count: n, params: p}
 			c.notice = ""
-			return c, nil
+			return c, planAsk
 		}
-		return c, c.submitSpawn(p)
+		return c, tea.Batch(c.submitSpawn(p), planAsk)
 	}
 
 	before := f.inputs[fieldModel].Value()
@@ -1459,6 +1767,12 @@ func (c *Cockpit) handleFormKey(msg tea.KeyPressMsg, window int) (tea.Model, tea
 		// whatever now happens to sit there.
 		f.suggestCur = -1
 		f.refreshSuggestions(c.models[f.kind()], c.modelView)
+	}
+	if f.focus == fieldExecutor || f.focus == fieldCwd {
+		// The daemon's answer for a planned spawn depends on both, so a
+		// keystroke re-arms the debounced ask; an unchanged value keeps the
+		// answer it already has.
+		cmd = tea.Batch(cmd, c.claudeToolsPlanAsk(false))
 	}
 	return c, cmd
 }
@@ -1559,8 +1873,10 @@ func (c *Cockpit) kindChanged() tea.Cmd {
 	c.form.refreshSuggestions(c.models[kind], c.modelView)
 	// Both caches warm here: the typeahead needs the models, and the
 	// pre-submit ambiguity check reads ONLY the already-cached executor rows,
-	// so they must be fetched proactively rather than on demand.
-	return tea.Batch(c.fetchModelsCmd(kind), c.fetchExecutorsCmd(kind))
+	// so they must be fetched proactively rather than on demand. The kind is
+	// one of the values the planned-spawn answer depends on, so the
+	// Claude's-own-tools row asks the daemon again for it.
+	return tea.Batch(c.fetchModelsCmd(kind), c.fetchExecutorsCmd(kind), c.claudeToolsPlanAsk(false))
 }
 
 // applySpawned handles the daemon's answer to a create.

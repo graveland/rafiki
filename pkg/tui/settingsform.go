@@ -11,6 +11,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"go.graveland.dev/rafiki/pkg/claudetools"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providerkeys"
 	"go.graveland.dev/rafiki/pkg/routing"
@@ -19,8 +20,8 @@ import (
 
 // settingsForm is the modal shown by `e` on the agents pane: the child's
 // executor set, secret set, notify policy, context warning level, routing
-// delta, provider key selection and, for a claude agent, its two Claude tool
-// summaries.
+// delta, provider key selection and, for a claude agent, its one row for
+// Claude Code's own tools.
 //
 // Rows 1-4 ride the SetSettings RPC; the routing row rides the existing
 // SetRouting RPC as a delta. The original rows are what params compares
@@ -48,7 +49,6 @@ const (
 	settingsFieldContextWarning
 	settingsFieldRouting
 	settingsFieldProviderKeys
-	settingsFieldClaudeServers
 	settingsFieldClaudeTools
 	settingsFieldCount
 )
@@ -235,7 +235,7 @@ func (f *settingsForm) focused() *textinput.Model {
 		return &f.routing
 	case settingsFieldProviderKeys:
 		return &f.providerKeys
-	case settingsFieldClaudeServers, settingsFieldClaudeTools:
+	case settingsFieldClaudeTools:
 		return nil
 	}
 	return &f.executors
@@ -244,7 +244,7 @@ func (f *settingsForm) focused() *textinput.Model {
 // fieldVisible reports whether a row is on screen for this child's kind.
 func (f *settingsForm) fieldVisible(field int) bool {
 	switch field {
-	case settingsFieldClaudeServers, settingsFieldClaudeTools:
+	case settingsFieldClaudeTools:
 		return f.claude
 	}
 	return true
@@ -495,16 +495,11 @@ func (f *settingsForm) view(width, height int) string {
 	body += f.routing.View()
 	body += "\n" + styleMeta.Render("provider keys") + "\n" + f.providerKeys.View()
 	if f.claude {
-		servers := f.claudeServersSummary()
-		tools := f.claudeToolsSummary()
-		if f.focus == settingsFieldClaudeServers {
-			servers = styleRailFocused.Render(servers)
-		}
+		summary := f.claudeToolsSummary()
 		if f.focus == settingsFieldClaudeTools {
-			tools = styleRailFocused.Render(tools)
+			summary = styleRailFocused.Render(summary)
 		}
-		body += "\n" + styleMeta.Render("Claude servers") + "\n" + servers
-		body += "\n" + styleMeta.Render("Claude tools") + "\n" + tools
+		body += "\n" + styleMeta.Render("Claude's own tools") + "\n" + summary
 	}
 	if f.err != "" {
 		body += "\n" + styleMeta.Render(f.err)
@@ -542,8 +537,8 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		if f.busy {
 			return c, nil
 		}
-		if f.focus == settingsFieldClaudeServers || f.focus == settingsFieldClaudeTools {
-			return c, c.openClaudeToolsFromSettings(f, f.focus == settingsFieldClaudeTools)
+		if f.focus == settingsFieldClaudeTools {
+			return c, c.openClaudeToolsFromSettings(f)
 		}
 		change, problem := f.params()
 		if problem != "" {
@@ -567,18 +562,16 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 	return c, cmd
 }
 
+// claudeToolsSummary draws the single "Claude's own tools" row's summary of
+// both stored lists.
+func (f *settingsForm) claudeToolsSummary() string {
+	return claudeToolsSettingsSummary(f.origClaudeMCPServers, f.origClaudeMCPServersKnown,
+		f.origClaudeTools, f.origClaudeToolsKnown)
+}
+
 // claudeServersSummary draws the stored server selection as one line: all when
 // it is unset or all, none when it is empty, and otherwise each whole server
 // followed by a partial one's tool count.
-func (f *settingsForm) claudeServersSummary() string {
-	return claudeServersSummary(f.origClaudeMCPServers, f.origClaudeMCPServersKnown)
-}
-
-// claudeToolsSummary draws the stored built-in tool selection.
-func (f *settingsForm) claudeToolsSummary() string {
-	return claudeToolsSummary(f.origClaudeTools, f.origClaudeToolsKnown)
-}
-
 func claudeServersSummary(list []string, known bool) string {
 	if !known || claudeEntriesAll(list) {
 		return "all"
@@ -623,12 +616,77 @@ func claudeServersSummary(list []string, known bool) string {
 	return strings.Join(parts, ", ")
 }
 
-func claudeToolsSummary(list []string, known bool) string {
-	if !known || claudeEntriesAll(list) {
+// claudeToolsSettingsSummary is the settings form's one summary of a claude
+// agent's two stored lists: "all", "none", or both parts, such as
+// "claude_docs, linear (4 tools); built-in: 4 tools". A part that is all is
+// left out.
+func claudeToolsSettingsSummary(servers []string, serversKnown bool, tools []string, toolsKnown bool) string {
+	serversText := claudeServersSummary(servers, serversKnown)
+	toolsText := claudeBuiltinToolsCount(tools, toolsKnown)
+	if serversText == "all" && toolsText == "all" {
 		return "all"
 	}
-	if len(list) == 0 {
+	if serversText == "none" && toolsText == "none" {
 		return "none"
 	}
-	return strings.Join(list, ", ")
+	parts := make([]string, 0, 2)
+	if serversText != "all" {
+		parts = append(parts, serversText)
+	}
+	if toolsText != "all" {
+		parts = append(parts, "built-in: "+toolsText)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// claudeBuiltinToolsCount is the settings summary's built-in tools part: all,
+// none, or how many built-in tools the list names.
+func claudeBuiltinToolsCount(tools []string, known bool) string {
+	if !known || claudeEntriesAll(tools) {
+		return "all"
+	}
+	if len(tools) == 0 {
+		return "none"
+	}
+	if len(tools) == 1 {
+		return "1 tool"
+	}
+	return fmt.Sprintf("%d tools", len(tools))
+}
+
+// claudeBuiltinRowPart is the new-agent row's built-in tools part: "all
+// built-in", "none built-in", or "4 built-in".
+func claudeBuiltinRowPart(tools []string, known bool) string {
+	if !known || claudeEntriesAll(tools) {
+		return "all built-in"
+	}
+	if len(tools) == 0 {
+		return "none built-in"
+	}
+	return fmt.Sprintf("%d built-in", len(tools))
+}
+
+// claudeChoiceSourceDefault, claudeChoiceSourcePreset and
+// claudeChoiceSourceRequest are the values ListClaudeToolsResponse's
+// choice_source carries for a planned spawn.
+const (
+	claudeChoiceSourceDefault = "default"
+	claudeChoiceSourcePreset  = "preset"
+	claudeChoiceSourceRequest = "request"
+)
+
+// claudeToolsRowSummary is the new-agent row's one-line value for a
+// choice_only answer: where the choice came from (Default or Preset, none for
+// the operator's own), then the servers and the built-in tools.
+func claudeToolsRowSummary(resp *rafikiv1.ListClaudeToolsResponse) string {
+	prefix := ""
+	switch resp.GetChoiceSource() {
+	case claudeChoiceSourceDefault:
+		prefix = "Default: "
+	case claudeChoiceSourcePreset:
+		prefix = "Preset: "
+	}
+	servers := claudeServersSummary(resp.GetChosenMcpServers().GetItems(), resp.GetChosenMcpServers() != nil)
+	builtins := claudeBuiltinRowPart(resp.GetChosenTools().GetItems(), resp.GetChosenTools() != nil)
+	return prefix + servers + ", " + builtins
 }

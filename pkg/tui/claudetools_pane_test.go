@@ -37,6 +37,11 @@ type claudeToolsClient struct {
 	settingsErr  error
 	warnings     []string
 	listCalls    []string
+	// planResp and planErr answer a ListClaudeTools call that names a planned
+	// spawn instead of a child; plans records those calls.
+	planResp *rafikiv1.ListClaudeToolsResponse
+	planErr  error
+	plans    []*rafikiv1.ListClaudeToolsRequest
 }
 
 func (f *claudeToolsClient) ListClaudeTools(ctx context.Context, req *connect.Request[rafikiv1.ListClaudeToolsRequest]) (*connect.Response[rafikiv1.ListClaudeToolsResponse], error) {
@@ -44,6 +49,10 @@ func (f *claudeToolsClient) ListClaudeTools(ctx context.Context, req *connect.Re
 	f.refreshFlags = append(f.refreshFlags, req.Msg.GetRefresh())
 	f.listCalls = append(f.listCalls, req.Msg.GetChildId())
 	block, resp, err := f.listBlock, f.listResp, f.listErr
+	if req.Msg.GetSpawn() != nil {
+		f.plans = append(f.plans, req.Msg)
+		resp, err = f.planResp, f.planErr
+	}
 	f.mu.Unlock()
 	if block {
 		select {
@@ -56,6 +65,20 @@ func (f *claudeToolsClient) ListClaudeTools(ctx context.Context, req *connect.Re
 		return nil, err
 	}
 	return connect.NewResponse(resp), nil
+}
+
+// planRequests is every ListClaudeTools call that named a planned spawn.
+func (f *claudeToolsClient) planRequests() []*rafikiv1.ListClaudeToolsRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*rafikiv1.ListClaudeToolsRequest{}, f.plans...)
+}
+
+// answerPlan sets the answer for a planned-spawn call.
+func (f *claudeToolsClient) answerPlan(resp *rafikiv1.ListClaudeToolsResponse, err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.planResp, f.planErr = resp, err
 }
 
 func (f *claudeToolsClient) SetSettings(_ context.Context, req *connect.Request[rafikiv1.SetSettingsRequest]) (*connect.Response[rafikiv1.SetSettingsResponse], error) {
@@ -726,7 +749,7 @@ func TestClaudeToolsChecklistEscWhileWaitingCloses(t *testing.T) {
 		ExecutorSet: []string{"ex_1"}, ExecutorSetKnown: true}
 	f := newSettingsForm("c_1", "alpha", node, map[string]string{"ex_1": "greyshift"}, nil)
 	c.settingsForm = f
-	cmd := c.openClaudeToolsFromSettings(f, false)
+	cmd := c.openClaudeToolsFromSettings(f)
 	p := c.claudeTools
 	ck.Require().NotNil(p, "the checklist opened")
 	ck.True(p.loading, "it opens loading")
@@ -766,9 +789,9 @@ func TestClaudeToolsChecklistErrors(t *testing.T) {
 	ck.StrContains(paneScreen(c), "listing exploded", "other errors carry the daemon's text")
 }
 
-// ── the settings form's two rows and the checklist they open ────────────────
+// ── the settings form's one row and the checklist it opens ──────────────────
 
-func TestSettingsFormClaudeRowsAndSummaries(t *testing.T) {
+func TestSettingsFormClaudeRowAndSummaries(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	node := rail.Node{
 		ChildID: "c_1", Name: "alpha", Kind: protocol.KindClaude,
@@ -780,18 +803,43 @@ func TestSettingsFormClaudeRowsAndSummaries(t *testing.T) {
 	}
 	f := newSettingsForm("c_1", "alpha", node, map[string]string{"ex_1": "greyshift"}, nil)
 	out := ansi.Strip(f.view(120, 30))
-	ck.StrContains(out, "Claude servers", "the servers row")
-	ck.StrContains(out, "claude_docs, linear (4 tools)", "the servers summary")
-	ck.StrContains(out, "Claude tools", "the tools row")
-	ck.Eq("none", f.claudeToolsSummary(), "a known empty tools list is none")
+	ck.StrContains(out, "Claude's own tools", "the single row")
+	ck.StrContains(out, "claude_docs, linear (4 tools); built-in: none", "the one summary of both lists")
+	ck.NotStrContains(out, "Claude servers", "the old two rows are gone")
+	ck.Eq("claude_docs, linear (4 tools); built-in: none", f.claudeToolsSummary(), "the row's summary")
 	ck.Eq("greyshift", f.machine, "the machine comes from the single executor name")
 
-	empty := newSettingsForm("c_1", "alpha", rail.Node{Kind: protocol.KindClaude}, nil, nil)
-	ck.Eq("all", empty.claudeServersSummary(), "absent servers draw all")
-	ck.Eq("all", empty.claudeToolsSummary(), "absent tools draw all")
-
 	fundi := newSettingsForm("c_1", "alpha", rail.Node{Kind: protocol.KindFundi}, nil, nil)
-	ck.NotStrContains(ansi.Strip(fundi.view(120, 30)), "Claude servers", "a fundi child has no Claude rows")
+	ck.NotStrContains(ansi.Strip(fundi.view(120, 30)), "Claude's own tools", "a fundi child has no Claude row")
+}
+
+// Every shape of claudeToolsSettingsSummary: both all, both none, both parts
+// and one part left out when it is all.
+func TestSettingsFormClaudeToolsSummaryForms(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	four := []string{"Skill", "WebSearch", "WebFetch", "TaskStop"}
+	for _, tc := range []struct {
+		name         string
+		servers      []string
+		serversKnown bool
+		tools        []string
+		toolsKnown   bool
+		want         string
+	}{
+		{"absent both is all", nil, false, nil, false, "all"},
+		{"all sentinel both is all", []string{"all"}, true, []string{"all"}, true, "all"},
+		{"empty both is none", []string{}, true, []string{}, true, "none"},
+		{"both parts", []string{"claude_docs", "linear/a", "linear/b", "linear/c", "linear/d"}, true, four, true,
+			"claude_docs, linear (4 tools); built-in: 4 tools"},
+		{"one built-in tool", []string{"claude_docs"}, true, []string{"Skill"}, true, "claude_docs; built-in: 1 tool"},
+		{"servers only", []string{"claude_docs", "linear"}, true, []string{"all"}, true, "claude_docs, linear"},
+		{"tools only", []string{"all"}, true, four, true, "built-in: 4 tools"},
+		{"no servers with tools", []string{}, true, four, true, "none; built-in: 4 tools"},
+		{"servers with no tools", []string{"claude_docs"}, true, []string{}, true, "claude_docs; built-in: none"},
+	} {
+		got := claudeToolsSettingsSummary(tc.servers, tc.serversKnown, tc.tools, tc.toolsKnown)
+		ck.Eq(tc.want, got, "%s", tc.name)
+	}
 }
 
 func TestSettingsFormEnterOnClaudeRowOpensTheChecklist(t *testing.T) {
@@ -806,11 +854,11 @@ func TestSettingsFormEnterOnClaudeRowOpensTheChecklist(t *testing.T) {
 	f := newSettingsForm("c_1", "alpha", node, map[string]string{"ex_1": "greyshift"}, nil)
 	c.settingsForm = f
 
-	for f.focus != settingsFieldClaudeServers {
+	for f.focus != settingsFieldClaudeTools {
 		f.moveFocus(+1)
 	}
 	_, cmd := c.handleKey(keyMsg("enter"))
-	ck.Require().NotNil(cmd, "enter on the Claude servers row opens the checklist")
+	ck.Require().NotNil(cmd, "enter on the Claude row opens the checklist")
 	ck.Require().NotNil(c.claudeTools, "checklist open")
 	ck.Eq(f, c.settingsForm, "the form stays behind the checklist")
 
@@ -818,16 +866,12 @@ func TestSettingsFormEnterOnClaudeRowOpensTheChecklist(t *testing.T) {
 	ck.EqDeep([]string{"c_1"}, client.listings(), "the listing names the child")
 	ck.NotNil(c.claudeTools.resp, "the listing landed")
 
-	// From the Claude tools row the cursor starts on the built-in section.
-	c.handleKey(keyMsg("esc"))
-	ck.Nil(c.claudeTools, "esc closes the checklist")
-	f.focus = settingsFieldClaudeTools
-	_, cmd = c.handleKey(keyMsg("enter"))
-	ck.Require().NotNil(cmd, "enter on the Claude tools row opens the checklist")
-	delivered(t, c, cmd)
+	// One row opens the checklist at its top: the cursor rests on the first
+	// row, never on the built-in section.
 	row, ok := c.claudeTools.currentRow()
 	ck.Require().True(ok, "a row is selected")
-	ck.Eq(claudeToolsSectionBuiltins, row.section, "the tools row opens on the built-in section")
+	ck.Eq(claudeToolsSectionServers, row.section, "the row opens at the top")
+	ck.Eq(0, c.claudeTools.cur, "the cursor starts on the first row")
 }
 
 // A checklist save over the settings form adopts the stored lists into the
@@ -845,7 +889,7 @@ func TestClaudeToolsChecklistSaveUpdatesTheSettingsFormSummary(t *testing.T) {
 	f := newSettingsForm("c_1", "alpha", node, map[string]string{"ex_1": "greyshift"}, nil)
 	c.settingsForm = f
 
-	for f.focus != settingsFieldClaudeServers {
+	for f.focus != settingsFieldClaudeTools {
 		f.moveFocus(+1)
 	}
 	_, cmd := c.handleKey(keyMsg("enter"))
@@ -861,7 +905,7 @@ func TestClaudeToolsChecklistSaveUpdatesTheSettingsFormSummary(t *testing.T) {
 	delivered(t, c, cmd)
 
 	ck.Require().NotNil(c.settingsForm, "the settings form stays open behind the save")
-	ck.Eq("claude_docs", c.settingsForm.claudeServersSummary(), "the form summary took the stored servers")
+	ck.Eq("claude_docs", c.settingsForm.claudeToolsSummary(), "the form summary took the stored servers")
 }
 
 // A save the daemon held back (claude's background tasks still running) shows

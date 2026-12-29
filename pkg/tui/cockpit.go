@@ -417,6 +417,13 @@ type SpawnDefaults struct {
 	// all), and a non-nil empty slice is the explicit empty set (none). The
 	// forms opened after it take Options.ProfileMCPServers instead.
 	MCPServers *[]string
+	// ClaudeMCPServers and ClaudeTools are DECLARED lists for Claude Code's
+	// own tools (`-i --claude-mcp-servers`, `-i --claude-tools`) that prefill
+	// the Claude's-own-tools row's choice. Nil means the caller declared
+	// nothing, so the daemon's choice stands; a non-nil empty slice is a
+	// declared none.
+	ClaudeMCPServers *[]string
+	ClaudeTools      *[]string
 }
 
 // ── Model ───────────────────────────────────────────────────────────────────
@@ -954,9 +961,11 @@ func (c *Cockpit) Init() tea.Cmd {
 		// until something else asked. The executor cache warms the same way:
 		// the pre-submit ambiguity check reads ONLY what is already cached, so
 		// on the common `rafiki create` path it must have been fetched before
-		// the first Enter, not after.
+		// the first Enter, not after. A claude form also asks what Claude's own
+		// tools a spawn with its values would get, so the row is populated
+		// before it is first looked at.
 		cmds = append(cmds, c.fetchModelsCmd(c.form.kind()), c.fetchExecutorsCmd(c.form.kind()),
-			c.fetchSecretDefsCmd())
+			c.fetchSecretDefsCmd(), c.claudeToolsPlanAsk(true))
 	}
 	return tea.Batch(cmds...)
 }
@@ -992,7 +1001,7 @@ func (c *Cockpit) openSpawnForm() tea.Cmd {
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
 	// The definitions arrive for the secrets row's completion; a listing that
 	// fails costs names only, because all and none still complete.
-	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink)
+	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink, c.claudeToolsPlanAsk(true))
 }
 
 // forkSelected opens the create form pointed at the selected child's history:
@@ -1077,7 +1086,7 @@ func (c *Cockpit) switchModelOf(id, model string) tea.Cmd {
 		c.form.inputs[fieldModel].SetValue(model)
 	}
 	c.form.refreshSuggestions(c.models[c.form.kind()], c.modelView)
-	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink)
+	return tea.Batch(c.fetchModelsCmd(c.form.kind()), c.fetchSecretDefsCmd(), textinput.Blink, c.claudeToolsPlanAsk(true))
 }
 
 // modelLine recognises the /model line the cockpit handles itself and returns
@@ -1562,6 +1571,13 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case claudeToolsListMsg:
 		c.applyClaudeToolsList(msg)
+		return c, nil
+
+	case claudeToolsPlanTickMsg:
+		return c, c.claudeToolsPlanSettle(msg)
+
+	case claudeToolsPlanMsg:
+		c.applyClaudeToolsPlan(msg)
 		return c, nil
 
 	case contextClaudeToolsMsg:
@@ -3651,7 +3667,13 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 	case c.compactAsk != nil:
 		return nil, true
 	case c.form != nil:
-		return c.form.paste(content, c.models[c.form.kind()], c.modelView), true
+		cmd := c.form.paste(content, c.models[c.form.kind()], c.modelView)
+		if c.form.focus == fieldExecutor || c.form.focus == fieldCwd {
+			// Pasting a cwd or executor changes a value the planned-spawn
+			// answer depends on, exactly as typing it does.
+			cmd = tea.Batch(cmd, c.claudeToolsPlanAsk(false))
+		}
+		return cmd, true
 	case c.budgetForm != nil:
 		return c.budgetForm.paste(content), true
 	case c.settingsForm != nil:

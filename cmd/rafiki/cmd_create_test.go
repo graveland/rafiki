@@ -2471,9 +2471,9 @@ func TestRunCreateClaudeToolFlagsReachTheDaemon(t *testing.T) {
 	c.Nil(stub.spawned, "a refused spawn must not reach the daemon")
 }
 
-// TestClaudeToolFlagsTakeTheDirectPath pins that the flags are shaping: the
-// form has no claude tool rows, so a declared flag must not open a form that
-// would silently drop it.
+// TestClaudeToolFlagsTakeTheDirectPath pins that the flags are shaping: a
+// declared selection decides what to spawn, so create goes straight to
+// spawning rather than asking in a form.
 func TestClaudeToolFlagsTakeTheDirectPath(t *testing.T) {
 	for _, argv := range [][]string{
 		{"--claude-mcp-servers", "claude_docs"},
@@ -2482,4 +2482,30 @@ func TestClaudeToolFlagsTakeTheDirectPath(t *testing.T) {
 		cmd, args := createCmdFor(t, argv...)
 		assert.NewCollecting(t).False(wantsCreateForm(cmd, args, true), "%v should spawn directly, not open the form", argv)
 	}
+}
+
+// With -i the same flags open the form and prefill the Claude's-own-tools
+// row, so the form path carries what the caller declared rather than dropping
+// it.
+func TestCreateClaudeToolFlagsWithInteractiveOpenTheFormPrefilled(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, argv := range [][]string{
+		{"-i", "--claude-mcp-servers", "claude_docs"},
+		{"-i", "--claude-tools", "none"},
+	} {
+		cmd, args := createCmdFor(t, argv...)
+		c.True(wantsCreateForm(cmd, args, true), "%v must open the form", argv)
+	}
+
+	servers := []string{"claude_docs", "linear"}
+	tools := []string{}
+	d := createFormDefaults(protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: "/tmp", ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	})
+	c.Require().NotNil(d.ClaudeMCPServers, "the declared servers reach the form")
+	c.EqDeep(servers, *d.ClaudeMCPServers, "servers unchanged")
+	c.Require().NotNil(d.ClaudeTools, "the declared none reaches the form")
+	c.Len(*d.ClaudeTools, 0, "a declared none carries no items")
+	c.Nil(createFormDefaults(protocol.SpawnRequest{Kind: protocol.KindClaude}).ClaudeMCPServers,
+		"an absent declaration stays absent")
 }

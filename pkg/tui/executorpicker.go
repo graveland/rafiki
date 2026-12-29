@@ -173,7 +173,9 @@ func (c *Cockpit) handleExecutorPickerKey(msg tea.KeyPressMsg, window int) (tea.
 		// Advance past the executor row, matching the model picker: picking an
 		// executor is almost always the last thing set before submitting.
 		c.form.moveFocus(+1)
-		return c, nil
+		// The executor decides which machine a spawn would use, so the
+		// Claude's-own-tools row asks the daemon again, debounced.
+		return c, c.claudeToolsPlanAsk(false)
 	case "up":
 		p.move(-1, window)
 		return c, nil

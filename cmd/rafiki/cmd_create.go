@@ -148,10 +148,6 @@ Set these defaults on a profile, not an environment variable: see
 	// The form has no executors row either, so --executors would be parsed and
 	// then silently dropped on the form path.
 	cmd.MarkFlagsMutuallyExclusive("interactive", "executors")
-	// The form has no claude tool rows either, so accepting both would parse
-	// the flags and then silently drop them on the form path.
-	cmd.MarkFlagsMutuallyExclusive("interactive", "claude-mcp-servers")
-	cmd.MarkFlagsMutuallyExclusive("interactive", "claude-tools")
 	cmd.Flags().String("prefill-files", "",
 		"File listing files the child reads before its first turn (one per line; path[:N-M] or a glob; '-' for stdin, only with --detached). fundi: read before turn 1; claude: added to its system prompt as files to read first.")
 	// The create form cannot carry a pre-fill (pkg/tui's SpawnRequest has no

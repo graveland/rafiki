@@ -197,19 +197,38 @@ failed. On
 success it closes and patches the rail row from the response's stored values;
 the 15-second reseed heals any drift.
 
-For a **claude** agent the settings modal also shows **Claude servers** and
-**Claude tools** as summaries (`claude_docs, linear (4 tools)`, `none` or
-`all`); `⏎` on either opens the **tool checklist**, a modal that lists what
-Claude Code has on the machine the child runs on: each of its own MCP servers
-with `[x]`, `[ ]` or `[-]`, a `4/181 tools` count and a size estimate, then
-`Built-in tools`. A server with no tools shows its status and can still be
-chosen. `space` switches a row, `⏎`/`→` opens a server, `←` closes it, `/`
-filters by name, `r` lists again, `a`/`n` choose all or none of the current
-section, and `ctrl+s` saves after confirming that Claude restarts when the turn
-ends and reads the conversation again at full price; `esc` closes without
-saving. A selected name the listing does not have stays as a `not here` row, so
-saving never drops it. The same checklist opens from `t` on one of Claude
-Code's own tool groups in the context view.
+For a **claude** agent the settings modal also shows one **Claude's own tools**
+row: a summary of both stored lists (`all`, `none`, or for example
+`claude_docs, linear (4 tools); built-in: 4 tools`). `⏎` opens the **tool
+checklist** at its top, a modal that lists what Claude Code has on the machine
+the child runs on: each of its own MCP servers with `[x]`, `[ ]` or `[-]`, a
+`4/181 tools` count and a size estimate, then `Built-in tools`. A server with
+no tools shows its status and can still be chosen. `space` switches a row,
+`⏎`/`→` opens a server, `←` closes it, `/` filters by name, `r` lists again,
+`a`/`n` choose all or none of the current section, and `ctrl+s` saves after
+confirming that Claude restarts when the turn ends and reads the conversation
+again at full price; `esc` closes without saving. A selected name the listing
+does not have stays as a `not here` row, so saving never drops it. The same
+checklist opens from `t` on one of Claude Code's own tool groups in the context
+view.
+
+The **spawn form** (`n`) has the same row for a claude agent, under the same
+condition as **workspace tools**. It takes no text: it shows what an agent
+with the form's current values would get, as the daemon answered it
+(`Default: claude_docs, 4 built-in`, `Preset: linear, all built-in`, or the
+operator's own choice with no prefix), and `⏎` or `space` opens the tool
+checklist for the machine and directory a spawn would use, with what the agent
+would get already ticked. The title names that machine (`this machine` when
+the daemon hosts it). `ctrl+s` there keeps the choice in the form and returns
+to it: no agent exists yet, so nothing is saved, nothing restarts and there is
+no confirmation. Only the lists that differ from the daemon's choice ride the
+spawn's `claude_mcp_servers`/`claude_tools`, so an unchanged checklist sends
+neither and the preset or the daemon's default decides as before. `d` goes
+back to the daemon's choice, after which the spawn sends neither list again;
+`esc` discards what was changed. A changed preset, executor or cwd keeps a
+choice while the kind is claude, and names the new machine's listing lacks
+show as `not here`, as they do for an agent. On an older daemon the row reads
+`needs a newer daemon` and does not open.
 
 Siblings under one parent are ordered by state, then by name: working agents
 first, then one waiting on you, then one whose last turn failed, then one parked
