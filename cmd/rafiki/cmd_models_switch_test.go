@@ -80,3 +80,22 @@ func TestSwitchSendsOnlyExplicitProviderKeys(t *testing.T) {
 	c.Require().NotNil(got, "explicit keys are present")
 	c.EqDiff(map[string]string{"openrouter": "acme", "anthropic": "central"}, got.GetKeys(), "explicit keys")
 }
+
+// A switch always lands on fundi, so a claude source's own tool selection is
+// left out: only a claude child may carry claude_mcp_servers and claude_tools,
+// and the daemon refuses both on any other kind.
+func TestSwitchLeavesOutClaudeToolSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	src := &rafikiv1.ChildSummary{
+		ChildId:          "c_01SRC",
+		Kind:             protocol.KindClaude,
+		Labels:           map[string]string{},
+		ClaudeMcpServers: &rafikiv1.StringList{Items: []string{"all"}},
+		ClaudeTools:      &rafikiv1.StringList{Items: []string{"Read"}},
+	}
+	req := switchSpawnRequest(src, "c_01SRC", "fakeor/mini")
+	c.Eq(protocol.KindFundi, req.GetKind(), "a switch lands on fundi")
+	c.Nil(req.GetClaudeMcpServers(), "claude_mcp_servers must be left out for another kind")
+	c.Nil(req.GetClaudeTools(), "claude_tools must be left out for another kind")
+}

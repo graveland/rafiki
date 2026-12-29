@@ -119,6 +119,30 @@ claude children get it automatically) — but that variable also re-enables
 deferred tool search, which 400s on non-Anthropic models, so the launcher
 also sets `ENABLE_TOOL_SEARCH=false` whenever `--model` isn't an Anthropic id.
 
+## Claude Code's own tools
+
+A daemon-managed claude child also loads Claude Code's own MCP servers and
+built-in tools, and rafiki narrows them per child. `claude_mcp_servers` names
+Claude Code's own servers, each entry a server (`linear`) or one of its tools
+(`linear/get_issue`); `claude_tools` names Claude Code's built-in tools
+(`Read`, `Bash`, `WebSearch`). Both are tri-state: unset means the default
+below, `[]` means none, and `all` keeps everything Claude Code would load.
+
+What loads by default: a top-level child gets the `claude_docs` server and the
+built-in tools `Skill`, `WebSearch`, `WebFetch` and `TaskStop` (Claude Code's
+built-in file and shell tools join them in native workspace mode); a subagent
+gets no Claude Code MCP server and the same built-in tools. An agent that
+makes artifacts needs `claude_docs` in `claude_mcp_servers`: Claude Docs
+connector calls are how a claude child creates them.
+
+Add a server for one agent with `rafiki create --claude-mcp-servers` (or
+`rafiki settings <id>` for a live one), and for a preset's seats in the preset
+file's `claude_mcp_servers`/`claude_tools` or with `rafiki preset put
+--claude-mcp-servers`/`--claude-tools`. See [Calling up Claude Code's own
+tools](agents.md#claude-codes-own-tools) for the precedence and the examples.
+`mcp_servers` is a different setting: it selects the MCP servers rafiki
+provides to the child, never Claude Code's own.
+
 ## Messages between agents
 
 A daemon-managed claude child messages other agents with the MCP `agent_send`

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"go.graveland.dev/rafiki/pkg/childstore"
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/clientstate"
 	"go.graveland.dev/rafiki/pkg/compactfork"
 	"go.graveland.dev/rafiki/pkg/costfmt"
@@ -113,6 +114,13 @@ The child's name defaults to the script's name; a positional argument before
 -- still names it. Model, tools, prompts and session flags do not apply to a
 script child and are refused by the daemon.
 
+--claude-mcp-servers and --claude-tools choose what a claude child loads from
+Claude Code itself: its own MCP servers (by server or server/tool) and its
+built-in tools. Each takes a comma list, "all", or "none" for none; a flag
+that is not given sends nothing, so a preset's value or the daemon's default
+applies. Both are refused for any other kind. They are a different setting
+from --mcp-servers, which selects the servers rafiki provides.
+
 Set these defaults on a profile, not an environment variable: see
 'rafiki profile show' and 'rafiki profile add --help'.`,
 
@@ -140,6 +148,10 @@ Set these defaults on a profile, not an environment variable: see
 	// The form has no executors row either, so --executors would be parsed and
 	// then silently dropped on the form path.
 	cmd.MarkFlagsMutuallyExclusive("interactive", "executors")
+	// The form has no claude tool rows either, so accepting both would parse
+	// the flags and then silently drop them on the form path.
+	cmd.MarkFlagsMutuallyExclusive("interactive", "claude-mcp-servers")
+	cmd.MarkFlagsMutuallyExclusive("interactive", "claude-tools")
 	cmd.Flags().String("prefill-files", "",
 		"File listing files the child reads before its first turn (one per line; path[:N-M] or a glob; '-' for stdin, only with --detached). fundi: read before turn 1; claude: added to its system prompt as files to read first.")
 	// The create form cannot carry a pre-fill (pkg/tui's SpawnRequest has no
@@ -227,6 +239,10 @@ func addSpawnFlags(cmd *cobra.Command) {
 	cmd.Flags().String("mcp-servers", "",
 		"MCP servers this agent may use: comma-separated definition and central entry names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `mcp_servers`, else all)")
 	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
+	cmd.Flags().String("claude-mcp-servers", "",
+		"Claude Code's own MCP servers this agent gets: names or server/tool, 'all' or 'none' (claude only)")
+	cmd.Flags().String("claude-tools", "",
+		"Claude Code's built-in tools this agent gets, 'all' or 'none' (claude only)")
 	cmd.Flags().StringArray("key", nil,
 		"provider key selection as <provider>/<name>, or <provider>/central (repeatable; default: the preset's provider_keys, else the profile's keys)")
 	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
@@ -594,6 +610,63 @@ func parseSecretsFlag(cmd *cobra.Command) (*[]string, error) {
 	return &set, nil
 }
 
+// parseClaudeListValue reads a --claude-mcp-servers or --claude-tools value
+// into the tri-state set the wire and presets carry. A blank value is refused:
+// an omitted flag already means "not stated". "none" is a non-nil empty set
+// (no names), "all" is the sentinel entry, and a comma list is those entries.
+// Entries are checked with the daemon's own rules so a typo fails before any
+// dial.
+func parseClaudeListValue(flagName, raw string, validate func([]string) error) (*[]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, fmt.Errorf(`%s needs a value: pass a name, "all", or "none" for the empty set`, flagName)
+	}
+	if trimmed == "none" {
+		empty := []string{}
+		return &empty, nil
+	}
+	entries := splitSettingsList(raw)
+	if len(entries) == 0 {
+		return nil, fmt.Errorf(`%s needs a value: pass a name, "all", or "none" for the empty set`, flagName)
+	}
+	if err := validate(entries); err != nil {
+		return nil, fmt.Errorf("%s: %w", flagName, err)
+	}
+	return &entries, nil
+}
+
+// parseClaudeListFlag reads one of the two claude tool selection flags. A nil
+// result means the flag was not given, so the request sends nothing and the
+// daemon's own chain (preset, then default) decides.
+func parseClaudeListFlag(cmd *cobra.Command, flagName string, validate func([]string) error) (*[]string, error) {
+	if !cmd.Flags().Changed(flagName) {
+		return nil, nil
+	}
+	raw, _ := cmd.Flags().GetString(flagName)
+	return parseClaudeListValue("--"+flagName, raw, validate)
+}
+
+// claudeToolsRefusal reports why a declared --claude-mcp-servers or
+// --claude-tools cannot ride this spawn, or nil when it can.
+//
+// Only a claude child loads Claude Code's own MCP servers and built-in tools,
+// so a flag for another kind is refused rather than sent and quietly ignored:
+// an inert flag reads as "it worked" to the caller. It takes the FINAL kind, so
+// it must run after applyCreatePreset, for the same reason
+// workspaceToolsRefusal does.
+func claudeToolsRefusal(kind string, servers, tools *[]string) error {
+	if kind == protocol.KindClaude {
+		return nil
+	}
+	if servers != nil {
+		return errors.New("--claude-mcp-servers applies only to claude agents")
+	}
+	if tools != nil {
+		return errors.New("--claude-tools applies only to claude agents")
+	}
+	return nil
+}
+
 // parseCreateMCPServersFlag reads --mcp-servers for create. A nil result means
 // the flag was not given. "none" is a non-nil empty set, and "all" travels as
 // the literal all pattern: the flag is the first link of create's precedence,
@@ -841,6 +914,14 @@ func buildSpawnRequest(cmd *cobra.Command, args []string) (protocol.SpawnRequest
 	if err != nil {
 		return protocol.SpawnRequest{}, err
 	}
+	claudeMCPServers, err := parseClaudeListFlag(cmd, "claude-mcp-servers", claudetools.ValidateServers)
+	if err != nil {
+		return protocol.SpawnRequest{}, err
+	}
+	claudeTools, err := parseClaudeListFlag(cmd, "claude-tools", claudetools.ValidateTools)
+	if err != nil {
+		return protocol.SpawnRequest{}, err
+	}
 	keyFlags, _ := cmd.Flags().GetStringArray("key")
 	providerKeys, err := parseProviderKeyFlags(keyFlags)
 	if err != nil {
@@ -875,6 +956,8 @@ func buildSpawnRequest(cmd *cobra.Command, args []string) (protocol.SpawnRequest
 		ProviderKeys:       providerKeys,
 		ForkFrom:           forkFrom,
 		FromTag:            fromTagFlag,
+		ClaudeMCPServers:   claudeMCPServers,
+		ClaudeTools:        claudeTools,
 		// EnvOverride=false: daemon's env (launchd-set HOME/PATH) is the base;
 		// caller-forwarded vars win on duplicate keys.  This is what users
 		// usually want — SSH_AUTH_SOCK, *_API_KEY, GOOGLE_APPLICATION_CREDENTIALS,
@@ -1021,6 +1104,12 @@ func connectSpawnRequest(req protocol.SpawnRequest) *rafikiv1.SpawnRequest {
 	}
 	if req.MCPServers != nil {
 		out.McpServers = &rafikiv1.StringList{Items: req.MCPServers}
+	}
+	if req.ClaudeMCPServers != nil {
+		out.ClaudeMcpServers = &rafikiv1.StringList{Items: *req.ClaudeMCPServers}
+	}
+	if req.ClaudeTools != nil {
+		out.ClaudeTools = &rafikiv1.StringList{Items: *req.ClaudeTools}
 	}
 	if req.ForkFrom != nil {
 		out.ForkFrom = &rafikiv1.SpawnRequest_ForkFrom{
@@ -1685,6 +1774,12 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	// the preset branch above may just have supplied — see workspaceToolsRefusal.
 	// It runs before the form branch so a refused spawn never opens a modal.
 	if err := workspaceToolsRefusal(req.Kind, req.WorkspaceTools); err != nil {
+		return err
+	}
+
+	// The claude tool selection is likewise judged on the final kind, and runs
+	// before the form branch so a refused spawn never opens a modal.
+	if err := claudeToolsRefusal(req.Kind, req.ClaudeMCPServers, req.ClaudeTools); err != nil {
 		return err
 	}
 

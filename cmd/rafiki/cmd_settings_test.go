@@ -54,12 +54,14 @@ func (s *settingsStubControl) SetSettings(
 	defer s.mu.Unlock()
 	s.requests = append(s.requests, req.Msg)
 	return connect.NewResponse(&rafikiv1.SetSettingsResponse{
-		ChildId:        req.Msg.GetChildId(),
-		Executors:      req.Msg.Executors,
-		Secrets:        req.Msg.Secrets,
-		Notify:         req.Msg.Notify,
-		ContextWarning: req.Msg.ContextWarning,
-		ProviderKeys:   req.Msg.ProviderKeys,
+		ChildId:          req.Msg.GetChildId(),
+		Executors:        req.Msg.Executors,
+		Secrets:          req.Msg.Secrets,
+		Notify:           req.Msg.Notify,
+		ContextWarning:   req.Msg.ContextWarning,
+		ProviderKeys:     req.Msg.ProviderKeys,
+		ClaudeMcpServers: req.Msg.ClaudeMcpServers,
+		ClaudeTools:      req.Msg.ClaudeTools,
 	}), nil
 }
 
@@ -172,7 +174,7 @@ func TestSettingsRequiresAFlag(t *testing.T) {
 
 	err := runSettingsCmd(t, "c_kid")
 	c.Error(err, "settings with no flags")
-	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --key, --notify, --context-warning", "error")
+	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --key, --notify, --context-warning, --claude-mcp-servers, --claude-tools", "error")
 	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
 }
 
@@ -288,4 +290,83 @@ func TestSettingsKeyFlag(t *testing.T) {
 	c.Error(err, "duplicate provider")
 	c.StrContains(err.Error(), "provider \"openrouter\" is listed twice", "duplicate error")
 	c.Len(stub.setSettingsRequests(), 1, "a refused value must not reach the daemon")
+}
+
+// TestSettingsClaudeToolFlags pins both claude tool selection flags: an absent
+// flag leaves its field unset (unchanged), "none" is a present empty list,
+// "all" is the sentinel entry, and a comma list is those entries. Absent and
+// empty must stay distinct, since absent means unchanged and empty means none.
+func TestSettingsClaudeToolFlags(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--claude-mcp-servers", "none"), "settings --claude-mcp-servers none")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--claude-mcp-servers", "all"), "settings --claude-mcp-servers all")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--claude-mcp-servers", " claude_docs , linear/docs "), "settings --claude-mcp-servers list")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--claude-tools", "none"), "settings --claude-tools none")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--claude-tools", "all"), "settings --claude-tools all")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--claude-tools", " Read , Bash "), "settings --claude-tools list")
+
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 6, "SetSettings requests")
+
+	c.Require().NotNil(reqs[0].ClaudeMcpServers, "none must send a present list")
+	c.Empty(reqs[0].GetClaudeMcpServers().GetItems(), "none carries no items")
+	c.Nil(reqs[0].ClaudeTools, "an absent --claude-tools must stay unset")
+	c.Nil(reqs[0].Secrets, "an absent --secrets must stay unset")
+
+	c.Require().NotNil(reqs[1].ClaudeMcpServers, "all must send a present list")
+	c.EqDeep([]string{"all"}, reqs[1].GetClaudeMcpServers().GetItems(), "all is the sentinel entry")
+
+	c.Require().NotNil(reqs[2].ClaudeMcpServers, "list")
+	c.EqDeep([]string{"claude_docs", "linear/docs"}, reqs[2].GetClaudeMcpServers().GetItems(), "list items")
+
+	c.Require().NotNil(reqs[3].ClaudeTools, "none must send a present list")
+	c.Empty(reqs[3].GetClaudeTools().GetItems(), "none carries no items")
+	c.Nil(reqs[3].ClaudeMcpServers, "an absent --claude-mcp-servers must stay unset")
+
+	c.Require().NotNil(reqs[4].ClaudeTools, "all")
+	c.EqDeep([]string{"all"}, reqs[4].GetClaudeTools().GetItems(), "all is the sentinel entry")
+
+	c.Require().NotNil(reqs[5].ClaudeTools, "list")
+	c.EqDeep([]string{"Read", "Bash"}, reqs[5].GetClaudeTools().GetItems(), "list items")
+}
+
+// A bad claude tool selection is refused locally, before any network call.
+func TestSettingsRejectsBadClaudeToolFlagsBeforeTheRoundTrip(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	for _, tc := range []struct {
+		flag, value string
+	}{
+		{"claude-mcp-servers", ""},
+		{"claude-mcp-servers", "all,github"},
+		{"claude-mcp-servers", "bad name"},
+		{"claude-tools", "   "},
+		{"claude-tools", "all,Read"},
+		{"claude-tools", "Read Bash"},
+	} {
+		err := runSettingsCmd(t, "c_kid", "--"+tc.flag, tc.value)
+		c.Error(err, "settings --%s %q", tc.flag, tc.value)
+		if err != nil {
+			c.StrContains(err.Error(), "--"+tc.flag, "error names the flag: %v", err)
+		}
+	}
+	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
+}
+
+// The plain output reports both claude tool selections in the same shape as
+// the other fields: none, all, or the items joined.
+func TestSettingsPlainOutputClaudeToolLines(t *testing.T) {
+	c := assert.NewAborting(t)
+	newSettingsHarness(t)
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid",
+		"--claude-mcp-servers", "claude_docs,linear", "--claude-tools", "none")
+	c.NoError(root.Execute(), "settings failed: %v\n%s", out.String())
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	c.Require().Len(lines, 2, "output lines: %q", out.String())
+	c.Eq("c_kid: claude mcp servers set to claude_docs, linear", lines[0], "claude mcp servers line")
+	c.Eq("c_kid: claude tools set to none", lines[1], "claude tools line")
 }

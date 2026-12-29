@@ -558,6 +558,8 @@ the question for every kind in one vocabulary:
 | `--pin WHY=TEXT` | n/a | Add a verbatim standing instruction (repeatable) |
 | `--pin-memory WHY=PATH` | n/a | Add a memory-backed standing instruction (repeatable) |
 | `--workspace-tools <rafiki\|native>` | — | claude only: `SpawnRequest.workspace_tools` (field 36, child-allowed). `rafiki` disallows Claude Code's built-in file and shell tools and has the MCP face serve rafiki's executor-routed ones in their place; `native` keeps the built-ins. **Left off is the daemon's default: rafiki mode wherever that daemon can serve it (executor pool plus a proxied claude), the built-ins where it cannot** — so the same command can land either way on two machines, and `-J`/`GetChild` reports what was resolved. Both names are pins and are never re-made; an explicit `rafiki` this daemon cannot honour is refused rather than downgraded. Resolved once at spawn and refused for any other kind — see "Workspace tools mode" below |
+| `--claude-mcp-servers <list>` | — | claude only: `SpawnRequest.claude_mcp_servers` (field 45, child-allowed). Claude Code's own MCP servers this child loads: a comma list of server names (`linear`) or server/tool (`linear/get_issue`), `all`, or `none` for an empty list. Absent sends nothing, so a preset's value or the daemon's default applies; refused for any other kind (`applies only to claude agents`) and with `-i`, since the form has no row for it. `mcp_servers` is a different setting, for the servers rafiki provides |
+| `--claude-tools <list>` | — | claude only: `SpawnRequest.claude_tools` (field 46, child-allowed): Claude Code's built-in tools this child loads, a comma list, `all`, or `none`; same tri-state, refusal and `-i` rule as `--claude-mcp-servers` |
 
 Tab-completion: `--executor` and `--executors` (per list element, plus `all`) complete machine names (ids for unlabeled
 executors) from the daemon's `ListExecutors` RPC, scoped to the resolved
@@ -656,6 +658,18 @@ built-ins stay) rather than "unset" — an omitted key is the only way to leave
 the choice to the spawn. `rafiki preset put` accepts nothing else, and a fundi
 or script preset is refused outright. A spawn's own `--workspace-tools` still
 outranks the preset's, exactly as `--model` does.
+
+`--claude-mcp-servers` and `--claude-tools` choose which of Claude Code's own
+MCP servers and built-in tools a claude child loads. They take the same values
+on `rafiki create`, `rafiki preset put` (stored as `claude_mcp_servers` and
+`claude_tools`; `preset get` prints a row for each, `(none)` for an explicit
+none and nothing for unset) and `rafiki settings` (the same names, fields 7
+and 8 of `SetSettings`). Omitted means the daemon default (`claude_docs` for
+a top-level child and none for a subagent; `Skill`, `WebSearch`, `WebFetch`
+and `TaskStop`, plus the built-in file and shell tools in native workspace
+mode), `none` is an empty list, and `all` is the entry `all`. An agent that
+makes artifacts needs `claude_docs`. `mcp_servers` is a different setting,
+for the servers rafiki provides.
 
 ### Remembered spawn values
 

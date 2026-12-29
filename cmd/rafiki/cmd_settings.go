@@ -10,6 +10,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
 
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/protocol"
 )
@@ -19,11 +20,12 @@ const settingsExecutorSetAll = "all"
 func newSettingsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "settings <id|name>",
-		Short: "Change a child's executor set, secret set, provider keys, notify policy and context warning level",
-		Long: "Change a child's executor set, secret set, provider keys, notify policy and\n" +
-			"context warning level with OPERATOR authority: unlike the agent-facing tools,\n" +
-			"this may target any child at any depth. Every field you omit is left\n" +
-			"unchanged; the write is atomic across the fields you pass.\n\n" +
+		Short: "Change a child's executor set, secret set, provider keys, notify policy, context warning level and claude tool selection",
+		Long: "Change a child's executor set, secret set, provider keys, notify policy,\n" +
+			"context warning level and claude tool selection with OPERATOR authority:\n" +
+			"unlike the agent-facing tools, this may target any child at any depth.\n" +
+			"Every field you omit is left unchanged; the write is atomic across the\n" +
+			"fields you pass.\n\n" +
 			"--executors is a comma-separated list of machine names or ids, or\n" +
 			"the single entry \"all\". --secrets is a comma-separated list of\n" +
 			"secret patterns, or the literal \"none\" for the empty set.\n" +
@@ -32,7 +34,10 @@ func newSettingsCmd() *cobra.Command {
 			"current selection. --notify is \"all\" or \"result\".\n" +
 			"--context-warning is \"default\" for the adaptive default, or a\n" +
 			"fraction of the model window from 0.3 to 0.9 at which the agent is\n" +
-			"warned that its context is nearly full.",
+			"warned that its context is nearly full.\n" +
+			"--claude-mcp-servers and --claude-tools choose which of Claude Code's\n" +
+			"own MCP servers and built-in tools a claude child gets: a comma list,\n" +
+			"\"all\", or \"none\" for none.",
 		Args: cobra.ExactArgs(1),
 		RunE: runSettings,
 	}
@@ -41,6 +46,10 @@ func newSettingsCmd() *cobra.Command {
 	cmd.Flags().StringArray("key", nil, "provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	cmd.Flags().String("notify", "", "when this child's progress wakes its spawner: all or result")
 	cmd.Flags().String("context-warning", "", "warning level for the context-full notice: \"default\", or a fraction of the window from 0.3 to 0.9")
+	cmd.Flags().String("claude-mcp-servers", "",
+		"Claude Code's own MCP servers this agent gets: names or server/tool, 'all' or 'none' (claude only)")
+	cmd.Flags().String("claude-tools", "",
+		"Claude Code's built-in tools this agent gets, 'all' or 'none' (claude only)")
 
 	cmd.ValidArgsFunction = func(cmd *cobra.Command, args []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		if len(args) == 0 {
@@ -110,9 +119,12 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	keyChanged := cmd.Flags().Changed("key")
 	notifyChanged := cmd.Flags().Changed("notify")
 	contextWarningChanged := cmd.Flags().Changed("context-warning")
+	claudeMCPServersChanged := cmd.Flags().Changed("claude-mcp-servers")
+	claudeToolsChanged := cmd.Flags().Changed("claude-tools")
 
-	if !executorsChanged && !secretsChanged && !keyChanged && !notifyChanged && !contextWarningChanged {
-		return fmt.Errorf("pass at least one of --executors, --secrets, --key, --notify, --context-warning")
+	if !executorsChanged && !secretsChanged && !keyChanged && !notifyChanged && !contextWarningChanged &&
+		!claudeMCPServersChanged && !claudeToolsChanged {
+		return fmt.Errorf("pass at least one of --executors, --secrets, --key, --notify, --context-warning, --claude-mcp-servers, --claude-tools")
 	}
 
 	req := &rafikiv1.SetSettingsRequest{}
@@ -159,6 +171,22 @@ func runSettings(cmd *cobra.Command, args []string) error {
 		}
 		formatted := protocol.FormatContextWarning(level)
 		req.ContextWarning = &formatted
+	}
+	if claudeMCPServersChanged {
+		raw, _ := cmd.Flags().GetString("claude-mcp-servers")
+		items, err := parseClaudeListValue("--claude-mcp-servers", raw, claudetools.ValidateServers)
+		if err != nil {
+			return err
+		}
+		req.ClaudeMcpServers = &rafikiv1.StringList{Items: *items}
+	}
+	if claudeToolsChanged {
+		raw, _ := cmd.Flags().GetString("claude-tools")
+		items, err := parseClaudeListValue("--claude-tools", raw, claudetools.ValidateTools)
+		if err != nil {
+			return err
+		}
+		req.ClaudeTools = &rafikiv1.StringList{Items: *items}
 	}
 
 	ep, err := newConnectEndpoint(cmd)
@@ -208,7 +236,22 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	if resp.Msg.ContextWarning != nil {
 		fmt.Fprintf(w, "%s: context warning set to %s\n", childID, resp.Msg.GetContextWarning())
 	}
+	if resp.Msg.ClaudeMcpServers != nil {
+		fmt.Fprintf(w, "%s: claude mcp servers set to %s\n", childID, renderClaudeToolList(resp.Msg.GetClaudeMcpServers().GetItems()))
+	}
+	if resp.Msg.ClaudeTools != nil {
+		fmt.Fprintf(w, "%s: claude tools set to %s\n", childID, renderClaudeToolList(resp.Msg.GetClaudeTools().GetItems()))
+	}
 	return nil
+}
+
+// renderClaudeToolList prints a claude_mcp_servers or claude_tools selection:
+// empty is none, the sole entry "all" is all, and anything else is joined.
+func renderClaudeToolList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	return strings.Join(items, ", ")
 }
 
 func splitSettingsList(raw string) []string {

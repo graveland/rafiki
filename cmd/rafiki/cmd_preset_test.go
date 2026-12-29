@@ -11,6 +11,7 @@ import (
 
 	"connectrpc.com/connect"
 
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/presets"
@@ -104,7 +105,7 @@ func (s *presetPutRecorder) PutPreset(_ context.Context, req *connect.Request[ra
 // what is being written.
 func TestPresetPutNameMismatch(t *testing.T) {
 	c := assert.NewCollecting(t)
-	_, err := presetPutRequest("argname", []byte(`{"name":"filename"}`), nil, nil)
+	_, err := presetPutRequest("argname", []byte(`{"name":"filename"}`), nil, nil, nil, nil)
 	c.Require().Error(err, "presetPutRequest with a mismatched name = nil error, want a failure")
 	c.StrContains(err.Error(), `name in file "filename" does not match "argname"`, "error = %v, want the mismatch named with both names", err)
 }
@@ -115,12 +116,12 @@ func TestPresetPutNameMismatch(t *testing.T) {
 // "all tools" into "no tools" on a plain save.
 func TestPresetPutParsesTriState(t *testing.T) {
 	c := assert.NewCollecting(t)
-	req, err := presetPutRequest("strict", []byte(`{"tools":[]}`), nil, nil)
+	req, err := presetPutRequest("strict", []byte(`{"tools":[]}`), nil, nil, nil, nil)
 	c.Require().NoError(err, "presetPutRequest(tools:[])")
 	c.Require().NotNil(req.Preset.Tools, "Tools = nil for {\"tools\":[]}, want a non-nil empty StringList (none)")
 	c.Empty(req.Preset.Tools.Items, "Tools.Items")
 
-	req, err = presetPutRequest("bare", []byte(`{}`), nil, nil)
+	req, err = presetPutRequest("bare", []byte(`{}`), nil, nil, nil, nil)
 	c.Require().NoError(err, "presetPutRequest({})")
 	c.Nil(req.Preset.Tools, "Tools")
 }
@@ -147,7 +148,7 @@ func TestPresetPutWorkspaceTools(t *testing.T) {
 		{`{"kind":"claude","workspace_tools":"native"}`, nil, &native},
 		{`{"kind":"claude"}`, nil, nil},
 	} {
-		req, err := presetPutRequest("claude-seat", []byte(tc.doc), tc.flag, nil)
+		req, err := presetPutRequest("claude-seat", []byte(tc.doc), tc.flag, nil, nil, nil)
 		c.Require().NoError(err, "presetPutRequest(%s, flag=%v)", tc.doc, tc.flag)
 		if tc.want == nil {
 			c.Eq("", req.Preset.GetWorkspaceTools(), "unset stays unset for %s", tc.doc)
@@ -295,27 +296,144 @@ func TestPresetPutMCPServersFlag(t *testing.T) {
 func TestPresetPutMCPServersOverride(t *testing.T) {
 	c := assert.NewCollecting(t)
 
-	req, err := presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, nil)
+	req, err := presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, nil, nil, nil)
 	c.Require().NoError(err, "file only")
 	c.EqDeep([]string{"from-file"}, req.Preset.GetMcpServers().GetItems(), "the file's list is kept")
 
 	override := []string{"linear-*", "github"}
-	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &override)
+	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &override, nil, nil)
 	c.Require().NoError(err, "flag list")
 	c.EqDeep(override, req.Preset.GetMcpServers().GetItems(), "the flag overrides the file")
 
 	none := []string{}
-	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &none)
+	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &none, nil, nil)
 	c.Require().NoError(err, "flag none")
 	c.Require().NotNil(req.Preset.GetMcpServers(), "none must be a present empty StringList")
 	c.Empty(req.Preset.GetMcpServers().GetItems(), "none")
 
 	var unset []string
-	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &unset)
+	req, err = presetPutRequest("seat", []byte(`{"mcp_servers":["from-file"]}`), nil, &unset, nil, nil)
 	c.Require().NoError(err, "flag all")
 	c.Nil(req.Preset.GetMcpServers(), "all clears the file's list to unset")
 
-	req, err = presetPutRequest("seat", []byte(`{}`), nil, &unset)
+	req, err = presetPutRequest("seat", []byte(`{}`), nil, &unset, nil, nil)
 	c.Require().NoError(err, "flag all on a bare file")
 	c.Nil(req.Preset.GetMcpServers(), "all leaves an unset list unset")
+}
+
+// TestPresetPutClaudeToolFlags pins --claude-mcp-servers and --claude-tools on
+// preset put. Unlike --mcp-servers, "all" is a stored entry of its own rather
+// than a clearing of the list, so a non-nil pointer to ["all"] means keep
+// everything; nil is "the flag was not given" and a non-nil empty slice is
+// none.
+func TestPresetPutClaudeToolFlags(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	cmd := newPresetPutCmd()
+	c.Require().NotNil(cmd.Flags().Lookup("claude-mcp-servers"), "preset put has no --claude-mcp-servers flag")
+	c.Require().NotNil(cmd.Flags().Lookup("claude-tools"), "preset put has no --claude-tools flag")
+	got, err := parseClaudeListFlag(cmd, "claude-mcp-servers", claudetools.ValidateServers)
+	c.Require().NoError(err, "unset flag")
+	c.Nil(got, "an unset --claude-mcp-servers must not override the file")
+	got, err = parseClaudeListFlag(cmd, "claude-tools", claudetools.ValidateTools)
+	c.Require().NoError(err, "unset flag")
+	c.Nil(got, "an unset --claude-tools must not override the file")
+
+	for _, tc := range []struct {
+		flag, value string
+		want        []string
+	}{
+		{"claude-mcp-servers", "none", []string{}},
+		{"claude-mcp-servers", "all", []string{"all"}},
+		{"claude-mcp-servers", " claude_docs , linear/docs ", []string{"claude_docs", "linear/docs"}},
+		{"claude-tools", "none", []string{}},
+		{"claude-tools", "all", []string{"all"}},
+		{"claude-tools", " Read , Bash ", []string{"Read", "Bash"}},
+	} {
+		cmd = newPresetPutCmd()
+		c.Require().NoError(cmd.Flags().Set(tc.flag, tc.value), "--%s %s", tc.flag, tc.value)
+		validate := claudetools.ValidateServers
+		if tc.flag == "claude-tools" {
+			validate = claudetools.ValidateTools
+		}
+		got, err = parseClaudeListFlag(cmd, tc.flag, validate)
+		c.Require().NoError(err, "--%s %q", tc.flag, tc.value)
+		c.Require().NotNil(got, "--%s %q must override the file", tc.flag, tc.value)
+		c.NotNil(*got, "--%s %q is a non-nil slice", tc.flag, tc.value)
+		c.EqDeep(tc.want, *got, "--%s %q", tc.flag, tc.value)
+	}
+
+	for _, bad := range []string{"", "   ", "all,github", "bad name"} {
+		cmd = newPresetPutCmd()
+		c.Require().NoError(cmd.Flags().Set("claude-mcp-servers", bad))
+		_, err = parseClaudeListFlag(cmd, "claude-mcp-servers", claudetools.ValidateServers)
+		c.Require().Error(err, "--claude-mcp-servers %q must be refused", bad)
+		c.StrContains(err.Error(), "--claude-mcp-servers", "error names the flag: %v", err)
+	}
+}
+
+// TestPresetPutClaudeToolsOverride pins the override's effect on the request:
+// the flag replaces the file's claude_mcp_servers and claude_tools whichever
+// way the file points, and leaving it off keeps the file's value. "all" stores
+// the sentinel entry rather than clearing the list to unset.
+func TestPresetPutClaudeToolsOverride(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	req, err := presetPutRequest("seat", []byte(`{"kind":"claude","claude_mcp_servers":["from-file"],"claude_tools":["Read"]}`), nil, nil, nil, nil)
+	c.Require().NoError(err, "file only")
+	c.EqDeep([]string{"from-file"}, req.Preset.GetClaudeMcpServers().GetItems(), "the file's claude_mcp_servers is kept")
+	c.EqDeep([]string{"Read"}, req.Preset.GetClaudeTools().GetItems(), "the file's claude_tools is kept")
+
+	servers, tools := []string{"all"}, []string{"Bash"}
+	req, err = presetPutRequest("seat", []byte(`{"kind":"claude","claude_mcp_servers":["from-file"],"claude_tools":["Read"]}`), nil, nil, &servers, &tools)
+	c.Require().NoError(err, "flag all and list")
+	c.Require().NotNil(req.Preset.GetClaudeMcpServers(), "claude_mcp_servers")
+	c.EqDeep([]string{"all"}, req.Preset.GetClaudeMcpServers().GetItems(), "all is stored as the sentinel entry")
+	c.EqDeep([]string{"Bash"}, req.Preset.GetClaudeTools().GetItems(), "the flag overrides the file's claude_tools")
+
+	none := []string{}
+	req, err = presetPutRequest("seat", []byte(`{"kind":"claude"}`), nil, nil, &none, &none)
+	c.Require().NoError(err, "flag none on a bare file")
+	c.Require().NotNil(req.Preset.GetClaudeMcpServers(), "none must be a present empty StringList")
+	c.Empty(req.Preset.GetClaudeMcpServers().GetItems(), "none")
+	c.Require().NotNil(req.Preset.GetClaudeTools(), "none must be a present empty StringList")
+	c.Empty(req.Preset.GetClaudeTools().GetItems(), "none")
+
+	req, err = presetPutRequest("seat", []byte(`{}`), nil, nil, nil, nil)
+	c.Require().NoError(err, "absent flags on a bare file")
+	c.Nil(req.Preset.GetClaudeMcpServers(), "an unset claude_mcp_servers stays unset")
+	c.Nil(req.Preset.GetClaudeTools(), "an unset claude_tools stays unset")
+}
+
+// TestPresetGetShowsClaudeToolLists pins that `preset get` renders both claude
+// tool selections, telling absent from none the way it does for mcp_servers:
+// an unset list prints no row, an explicit none prints "(none)", and a list is
+// joined with commas.
+func TestPresetGetShowsClaudeToolLists(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	set := presets.Record{Name: "claude-seat", Kind: presets.KindClaude,
+		ClaudeMCPServers: []string{"claude_docs", "linear/docs"}, ClaudeTools: []string{"Read", "Bash"}}
+	cells := presetSpecCells(presetViewOf(presets.ToProto(set)))
+	got := map[string]string{}
+	for _, cell := range cells {
+		got[cell[0]] = cell[1]
+	}
+	c.Eq("claude_docs,linear/docs", got["claude_mcp_servers"], "claude_mcp_servers cell")
+	c.Eq("Read,Bash", got["claude_tools"], "claude_tools cell")
+
+	none := presets.Record{Name: "claude-seat", Kind: presets.KindClaude, ClaudeMCPServers: []string{}, ClaudeTools: []string{}}
+	cells = presetSpecCells(presetViewOf(presets.ToProto(none)))
+	got = map[string]string{}
+	for _, cell := range cells {
+		got[cell[0]] = cell[1]
+	}
+	c.Eq("(none)", got["claude_mcp_servers"], "an explicit none must print as (none)")
+	c.Eq("(none)", got["claude_tools"], "an explicit none must print as (none)")
+
+	unset := presets.Record{Name: "claude-seat", Kind: presets.KindClaude}
+	for _, cell := range presetSpecCells(presetViewOf(presets.ToProto(unset))) {
+		c.NotEq("claude_mcp_servers", cell[0], "an unset claude_mcp_servers must not print a row")
+		c.NotEq("claude_tools", cell[0], "an unset claude_tools must not print a row")
+	}
 }

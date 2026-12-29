@@ -444,6 +444,38 @@ whatever machine happened to launch it. Pinning `native` in a preset keeps the
 built-ins on every daemon; the resolved mode is on the child
 (`workspace_tools` in `rafiki list -J`), so it is never a guess afterwards.
 
+### Claude Code's own tools
+
+A claude child also loads Claude Code's own MCP servers and built-in tools,
+and rafiki narrows them per child. `claude_mcp_servers` names Claude Code's
+own servers, each entry a server (`linear`) or one of its tools
+(`linear/get_issue`); `claude_tools` names Claude Code's built-in tools
+(`Read`, `Bash`, `WebSearch`). Both are tri-state: unset resolves the default
+below, `[]` means none, and `all` keeps everything Claude Code would load.
+
+What loads by default: a top-level child gets the `claude_docs` server and the
+built-in tools `Skill`, `WebSearch`, `WebFetch` and `TaskStop` (Claude Code's
+built-in file and shell tools join them in native workspace mode); a subagent
+gets no Claude Code MCP server and the same built-in tools. An agent that
+makes artifacts needs `claude_docs` in `claude_mcp_servers`: Claude Docs
+connector calls are how a claude child creates them.
+
+Add a server for one agent with `rafiki create --claude-mcp-servers` (or
+`rafiki settings <id>` for a live one), and for a preset's seats in the preset
+file's `claude_mcp_servers`/`claude_tools` or with `rafiki preset put
+--claude-mcp-servers`/`--claude-tools`:
+
+```
+rafiki create --kind claude --claude-mcp-servers claude_docs,linear
+rafiki settings <id> --claude-tools none
+rafiki preset put claude:implementer -f seat.json --claude-mcp-servers all
+```
+
+`mcp_servers` is a different setting: it selects the MCP servers rafiki
+provides to the child (your definitions and the daemon's central entries,
+reached through the `/mcp/s/<name>` gateway, see [MCP servers and
+OAuth](#mcp-servers-and-oauth)), never the ones Claude Code loads itself.
+
 ## Context breakdown
 
 `rafiki context <id|name>` prints what the agent's last completed request

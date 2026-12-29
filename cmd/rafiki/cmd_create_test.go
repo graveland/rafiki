@@ -1977,7 +1977,7 @@ func TestCreateAndPresetPutSharePinFlagSyntax(t *testing.T) {
 	c.NoError(cmd.ParseFlags([]string{"--pin-memory", "second=user.rules", "--pin", "third=x=y"}))
 	pins, err := parsePinFlags(cmd)
 	c.NoError(err)
-	req, err := presetPutRequest("seat", []byte(`{"pins":[{"text":"from file","why":"first"}]}`), nil, nil, pins...)
+	req, err := presetPutRequest("seat", []byte(`{"pins":[{"text":"from file","why":"first"}]}`), nil, nil, nil, nil, pins...)
 	c.NoError(err)
 	c.EqDeep([]protocol.PinSpec{{Text: "from file", Why: "first"}, {MemoryPath: "user.rules", Why: "second"}, {Text: "x=y", Why: "third"}}, presets.FromProto(req.GetPreset()).Pins)
 }
@@ -2322,4 +2322,164 @@ func TestCreateFormMCPRefusal(t *testing.T) {
 	c.Error(err, "--mcp-servers with --interactive must be refused")
 	c.StrContains(err.Error(), "--mcp-servers", "error names the flag: %v", err)
 	c.StrContains(err.Error(), "--interactive", "error names --interactive: %v", err)
+}
+
+// TestCreateClaudeToolFlagsMapped pins --claude-mcp-servers and --claude-tools
+// onto the built request and the Connect wire message, each tri-state: a flag
+// never given sends nothing, "none" is a present empty list, "all" is the
+// sentinel entry, and a comma list is those entries.
+func TestCreateClaudeToolFlagsMapped(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, tc := range []struct {
+		flag       string
+		value      string
+		wantAbsent bool
+		want       []string
+	}{
+		{"claude-mcp-servers", "", true, nil},
+		{"claude-mcp-servers", "none", false, []string{}},
+		{"claude-mcp-servers", "all", false, []string{"all"}},
+		{"claude-mcp-servers", " claude_docs , linear/docs ", false, []string{"claude_docs", "linear/docs"}},
+		{"claude-tools", "", true, nil},
+		{"claude-tools", "none", false, []string{}},
+		{"claude-tools", "all", false, []string{"all"}},
+		{"claude-tools", " Read , Bash ", false, []string{"Read", "Bash"}},
+	} {
+		isolateProfiles(t)
+		resetProfileCache()
+		cmd := newTestCreateCmd()
+		c.Require().NoError(cmd.Flags().Set("cwd", "/tmp"))
+		c.Require().NoError(cmd.Flags().Set("kind", protocol.KindClaude))
+		if !tc.wantAbsent {
+			c.Require().NoError(cmd.Flags().Set(tc.flag, tc.value), "--%s %s", tc.flag, tc.value)
+		}
+
+		req, err := buildSpawnRequest(cmd, nil)
+		c.Require().NoError(err, "--%s %q", tc.flag, tc.value)
+		var gotReq *[]string
+		var gotWire *rafikiv1.StringList
+		if tc.flag == "claude-mcp-servers" {
+			gotReq = req.ClaudeMCPServers
+			gotWire = connectSpawnRequest(req).GetClaudeMcpServers()
+		} else {
+			gotReq = req.ClaudeTools
+			gotWire = connectSpawnRequest(req).GetClaudeTools()
+		}
+		if tc.wantAbsent {
+			c.Nil(gotReq, "--%s absent must leave the request field unset", tc.flag)
+			c.Nil(gotWire, "--%s absent must leave the wire field unset", tc.flag)
+			continue
+		}
+		c.Require().NotNil(gotReq, "--%s %q request field", tc.flag, tc.value)
+		c.EqDeep(tc.want, *gotReq, "--%s %q request items", tc.flag, tc.value)
+		c.Require().NotNil(gotWire, "--%s %q must be a non-nil StringList", tc.flag, tc.value)
+		c.EqDeep(tc.want, gotWire.GetItems(), "--%s %q wire items", tc.flag, tc.value)
+	}
+}
+
+// TestCreateClaudeToolFlagsRefuseBadValues pins that a blank value, an entry
+// the daemon would reject and "all" mixed with names all fail before any dial,
+// naming the flag that was wrong.
+func TestCreateClaudeToolFlagsRefuseBadValues(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, tc := range []struct {
+		flag, value string
+	}{
+		{"claude-mcp-servers", ""},
+		{"claude-mcp-servers", "   "},
+		{"claude-mcp-servers", "bad name"},
+		{"claude-mcp-servers", "all,github"},
+		{"claude-tools", ""},
+		{"claude-tools", "Read Bash"},
+		{"claude-tools", "all,Read"},
+	} {
+		isolateProfiles(t)
+		resetProfileCache()
+		cmd := newTestCreateCmd()
+		c.Require().NoError(cmd.Flags().Set("cwd", "/tmp"))
+		c.Require().NoError(cmd.Flags().Set("kind", protocol.KindClaude))
+		c.Require().NoError(cmd.Flags().Set(tc.flag, tc.value))
+		_, err := buildSpawnRequest(cmd, nil)
+		c.Require().Error(err, "--%s %q = nil error", tc.flag, tc.value)
+		c.StrContains(err.Error(), "--"+tc.flag, "error names the flag: %v", err)
+	}
+}
+
+// TestCreateClaudeToolsRefusedForOtherKinds pins the client-side refusal in
+// the brief's words, for every non-claude kind, and pins why it runs on the
+// FINAL kind: a preset supplies the kind buildSpawnRequest cannot know.
+func TestCreateClaudeToolsRefusedForOtherKinds(t *testing.T) {
+	c := assert.NewCollecting(t)
+	servers := []string{"all"}
+	tools := []string{"all"}
+
+	for _, kind := range []string{protocol.KindFundi, protocol.KindScript} {
+		for _, tc := range []struct {
+			name           string
+			servers, tools *[]string
+		}{
+			{"claude-mcp-servers", &servers, nil},
+			{"claude-tools", nil, &tools},
+		} {
+			err := claudeToolsRefusal(kind, tc.servers, tc.tools)
+			c.Require().Error(err, "claudeToolsRefusal(%q, %s), want a refusal", kind, tc.name)
+			c.StrContains(err.Error(), "applies only to claude agents", "refusal text for kind %q %s", kind, tc.name)
+			c.StrContains(err.Error(), tc.name, "refusal names the flag for kind %q %s", kind, tc.name)
+		}
+	}
+	c.NoError(claudeToolsRefusal(protocol.KindClaude, &servers, &tools), "claude accepts both")
+	c.NoError(claudeToolsRefusal(protocol.KindFundi, nil, nil), "an absent flag must pass")
+	none := []string{}
+	c.Error(claudeToolsRefusal(protocol.KindFundi, &none, nil), "an explicit none is still a declaration")
+}
+
+// TestRunCreateClaudeToolFlags drives the real create request shaping over a
+// scratch daemon: the flags reach the wire, absent leaves both unset even when
+// the preset states them, and a non-claude kind is refused on the final kind
+// a preset supplied.
+func TestRunCreateClaudeToolFlagsReachTheDaemon(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	// The flag rides to the daemon.
+	stub := &createStubControl{}
+	serveCreateStub(t, stub)
+	cmd := createCmdForRun(t, "--detached", "--executor", "greyshift", "--kind", protocol.KindClaude,
+		"--claude-mcp-servers", "claude_docs,linear/docs", "--claude-tools", "all")
+	c.Require().NoError(runCreate(cmd, nil), "runCreate")
+	c.Require().NotNil(stub.spawned, "no Spawn reached the daemon")
+	c.EqDeep([]string{"claude_docs", "linear/docs"}, stub.spawned.GetClaudeMcpServers().GetItems(), "claude_mcp_servers")
+	c.EqDeep([]string{"all"}, stub.spawned.GetClaudeTools().GetItems(), "claude_tools")
+
+	// Absent flags send nothing: the daemon applies the preset's own values.
+	stub = &createStubControl{preset: presets.ToProto(presets.Record{
+		Name: "seat", Kind: presets.KindClaude, ClaudeTools: []string{"Bash"},
+	})}
+	serveCreateStub(t, stub)
+	cmd = createCmdForRun(t, "--detached", "--executor", "greyshift", "--preset", "seat")
+	c.Require().NoError(runCreate(cmd, nil), "runCreate with a claude preset")
+	c.Require().NotNil(stub.spawned, "no Spawn reached the daemon")
+	c.Nil(stub.spawned.GetClaudeMcpServers(), "an absent --claude-mcp-servers must leave the field unset")
+	c.Nil(stub.spawned.GetClaudeTools(), "an absent --claude-tools must leave the field unset")
+
+	// A fundi preset outranks --kind, and the final kind refuses the flags.
+	stub = &createStubControl{preset: presets.ToProto(presets.Record{Name: "seat", Kind: presets.KindFundi})}
+	serveCreateStub(t, stub)
+	cmd = createCmdForRun(t, "--detached", "--executor", "greyshift", "--preset", "seat", "--claude-tools", "all")
+	err := runCreate(cmd, nil)
+	c.Require().Error(err, "a fundi preset must refuse --claude-tools")
+	c.StrContains(err.Error(), "applies only to claude agents", "error = %v", err)
+	c.Nil(stub.spawned, "a refused spawn must not reach the daemon")
+}
+
+// TestClaudeToolFlagsTakeTheDirectPath pins that the flags are shaping: the
+// form has no claude tool rows, so a declared flag must not open a form that
+// would silently drop it.
+func TestClaudeToolFlagsTakeTheDirectPath(t *testing.T) {
+	for _, argv := range [][]string{
+		{"--claude-mcp-servers", "claude_docs"},
+		{"--claude-tools", "none"},
+	} {
+		cmd, args := createCmdFor(t, argv...)
+		assert.NewCollecting(t).False(wantsCreateForm(cmd, args, true), "%v should spawn directly, not open the form", argv)
+	}
 }

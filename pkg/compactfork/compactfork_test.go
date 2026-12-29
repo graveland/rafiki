@@ -620,6 +620,8 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 		WorkspaceTools:     "rafiki",
 		Secrets:            &rafikiv1.StringList{Items: []string{"all", "aws-*"}},
 		McpServers:         &rafikiv1.StringList{Items: []string{"all", "linear-*"}},
+		ClaudeMcpServers:   &rafikiv1.StringList{Items: []string{"all", "linear/docs"}},
+		ClaudeTools:        &rafikiv1.StringList{Items: []string{"Read", "Bash"}},
 		ProviderKeys:       &rafikiv1.ProviderKeys{Keys: map[string]string{"openrouter": "acme"}},
 		Pins: []*rafikiv1.PinSpec{
 			{Text: "Use the private test database", Why: "isolation"},
@@ -650,6 +652,10 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c.EqDeep(req.GetProviderKeys().GetKeys(), clone.GetProviderKeys().GetKeys(), "cloneRequest provider_keys")
 	c.Require().NotNil(clone.GetMcpServers(), "cloneRequest must keep mcp_servers")
 	c.EqDeep(req.GetMcpServers().GetItems(), clone.GetMcpServers().GetItems(), "cloneRequest mcp_servers")
+	c.Require().NotNil(clone.GetClaudeMcpServers(), "cloneRequest must keep claude_mcp_servers")
+	c.EqDeep(req.GetClaudeMcpServers().GetItems(), clone.GetClaudeMcpServers().GetItems(), "cloneRequest claude_mcp_servers")
+	c.Require().NotNil(clone.GetClaudeTools(), "cloneRequest must keep claude_tools")
+	c.EqDeep(req.GetClaudeTools().GetItems(), clone.GetClaudeTools().GetItems(), "cloneRequest claude_tools")
 	clone.Name = "changed"
 	c.Eq("name", req.GetName(), "the clone is not the caller's message")
 
@@ -657,6 +663,61 @@ func TestRunCloneRequestKeepsEveryField(t *testing.T) {
 	c.Eq("projects.rafiki.testing.gates", req.Pins[1].GetMemoryPath(), "the clone must own its pin slice")
 	clone.Pins[0].Text = "changed text"
 	c.Eq("Use the private test database", req.Pins[0].GetText(), "the clone must own its pin messages")
+}
+
+// TestCompactForkKeepsClaudeToolSelection pins that a claude child's own MCP
+// server and built-in tool selection rides every spawn the fork makes, both
+// lists tri-state: an absent list stays absent on the intermediate and the
+// fork, a present empty list stays present, and a set keeps its items.
+func TestCompactForkKeepsClaudeToolSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		servers *rafikiv1.StringList
+		tools   *rafikiv1.StringList
+	}{
+		{"absent", nil, nil},
+		{"none", &rafikiv1.StringList{}, &rafikiv1.StringList{}},
+		{"all", &rafikiv1.StringList{Items: []string{"all"}}, &rafikiv1.StringList{Items: []string{"all"}}},
+		{"list", &rafikiv1.StringList{Items: []string{"claude_docs", "linear/docs"}}, &rafikiv1.StringList{Items: []string{"Read"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			f := &fakeControl{
+				spawnIDs: []string{intermediateID, forkID},
+				history: func(call int) []*rafikiv1.Event {
+					events := []*rafikiv1.Event{userTextEvent(0, "the prompt"), assistantTextEvent(1, "the reply")}
+					if call > 1 {
+						events = append(events, boundaryEvent(2))
+					}
+					return events
+				},
+			}
+			opt := fastOptions()
+			opt.DestWindow = 200_000
+
+			request := baseRequest()
+			request.Kind = "claude"
+			request.ClaudeMcpServers = tc.servers
+			request.ClaudeTools = tc.tools
+			_, err := Run(context.Background(), f, request, opt)
+			ck.Require().NoError(err, "run")
+			ck.Require().Len(f.spawns, 2, "one intermediate and one fork")
+			for i, spawn := range f.spawns {
+				if tc.servers == nil {
+					ck.Nil(spawn.GetClaudeMcpServers(), "spawn %d claude_mcp_servers must stay absent", i)
+				} else {
+					ck.Require().NotNil(spawn.GetClaudeMcpServers(), "spawn %d claude_mcp_servers", i)
+					ck.EqDeep(tc.servers.GetItems(), spawn.GetClaudeMcpServers().GetItems(), "spawn %d claude_mcp_servers", i)
+				}
+				if tc.tools == nil {
+					ck.Nil(spawn.GetClaudeTools(), "spawn %d claude_tools must stay absent", i)
+				} else {
+					ck.Require().NotNil(spawn.GetClaudeTools(), "spawn %d claude_tools", i)
+					ck.EqDeep(tc.tools.GetItems(), spawn.GetClaudeTools().GetItems(), "spawn %d claude_tools", i)
+				}
+			}
+		})
+	}
 }
 
 // TestCompactForkForwardsExplicitProviderKeys pins that an explicit

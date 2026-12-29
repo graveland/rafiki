@@ -432,6 +432,10 @@ func cloneRequest(req *rafikiv1.SpawnRequest) *rafikiv1.SpawnRequest {
 		// MCPServers rides both spawns as the caller sent it, tri-state intact:
 		// an absent set stays absent and a present set (even empty) stays.
 		McpServers: req.McpServers,
+		// ClaudeMcpServers and ClaudeTools ride both spawns the same way: the
+		// caller's selection for a claude child, tri-state intact.
+		ClaudeMcpServers: req.ClaudeMcpServers,
+		ClaudeTools:      req.ClaudeTools,
 		// ProviderKeys rides both spawns as the caller sent it. A compaction fork
 		// request carries only explicit --key entries, never the source child's or
 		// the profile's keys; an absent map stays absent, and the daemon's source

@@ -14,6 +14,7 @@ import (
 	"connectrpc.com/connect"
 	"github.com/spf13/cobra"
 
+	"go.graveland.dev/rafiki/pkg/claudetools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -186,6 +187,8 @@ func presetSpecCells(view presetView) [][2]string {
 		[2]string{"tools", formatSpecList(s.Tools)},
 		[2]string{"skills", formatSpecList(s.Skills)},
 		[2]string{"mcp_servers", formatSpecList(s.MCPServers)},
+		[2]string{"claude_mcp_servers", formatSpecList(s.ClaudeMCPServers)},
+		[2]string{"claude_tools", formatSpecList(s.ClaudeTools)},
 		[2]string{"context_files", formatSpecBool(s.ContextFiles)},
 		[2]string{"workspace_tools", formatSpecString(s.WorkspaceTools)},
 		[2]string{"max_cost", formatSpecFloat(s.MaxCost)},
@@ -263,6 +266,14 @@ func newPresetPutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			claudeMCPServers, err := parseClaudeListFlag(cmd, "claude-mcp-servers", claudetools.ValidateServers)
+			if err != nil {
+				return err
+			}
+			claudeTools, err := parseClaudeListFlag(cmd, "claude-tools", claudetools.ValidateTools)
+			if err != nil {
+				return err
+			}
 			var data []byte
 			if file == "-" {
 				data, err = io.ReadAll(os.Stdin)
@@ -272,7 +283,7 @@ func newPresetPutCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			req, err := presetPutRequest(name, data, workspaceTools, mcpServers, pins...)
+			req, err := presetPutRequest(name, data, workspaceTools, mcpServers, claudeMCPServers, claudeTools, pins...)
 			if err != nil {
 				return err
 			}
@@ -295,6 +306,10 @@ func newPresetPutCmd() *cobra.Command {
 	cmd.Flags().String("mcp-servers", "",
 		"MCP servers the preset's children may use: comma-separated names and globs, \"all\", or \"none\" (overrides the file's mcp_servers)")
 	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
+	cmd.Flags().String("claude-mcp-servers", "",
+		"Claude Code's own MCP servers this agent gets: names or server/tool, 'all' or 'none' (claude only)")
+	cmd.Flags().String("claude-tools", "",
+		"Claude Code's built-in tools this agent gets, 'all' or 'none' (claude only)")
 	cmd.ValidArgsFunction = completePresetNames
 	return cmd
 }
@@ -353,7 +368,13 @@ func presetPutMCPServersFlag(cmd *cobra.Command) (*[]string, error) {
 // (the file decides), a non-nil pointer to a nil slice clears the file's list
 // to unset ("all"), and a non-nil pointer to a non-nil slice stores that set
 // (empty = "none").
-func presetPutRequest(name string, data []byte, workspaceTools *string, mcpServers *[]string, pins ...protocol.PinSpec) (*rafikiv1.PutPresetRequest, error) {
+//
+// claudeMCPServers and claudeTools override the file's claude_mcp_servers and
+// claude_tools the same way, except that for these two "all" is a stored entry
+// of its own (the daemon keeps everything), never a clearing of the list: nil
+// is "the flag was not given", a non-nil empty slice is "none", and a list is
+// those entries.
+func presetPutRequest(name string, data []byte, workspaceTools *string, mcpServers, claudeMCPServers, claudeTools *[]string, pins ...protocol.PinSpec) (*rafikiv1.PutPresetRequest, error) {
 	spec, err := presets.ParseSpec(data)
 	if err != nil {
 		return nil, err
@@ -371,6 +392,12 @@ func presetPutRequest(name string, data []byte, workspaceTools *string, mcpServe
 		} else {
 			spec.MCPServers = mcpServers
 		}
+	}
+	if claudeMCPServers != nil {
+		spec.ClaudeMCPServers = claudeMCPServers
+	}
+	if claudeTools != nil {
+		spec.ClaudeTools = claudeTools
 	}
 	spec.Pins = append(spec.Pins, pins...)
 	if err := presets.ValidatePinSpecs(spec.Pins); err != nil {

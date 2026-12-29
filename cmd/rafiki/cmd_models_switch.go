@@ -169,6 +169,10 @@ func switchSpawnRequest(src *rafikiv1.ChildSummary, sourceChildID, model string)
 		HomeExecutor:       src.GetLabels()["rafiki/home-executor"],
 		CarrySchedulesFrom: sourceChildID,
 		AdoptChildrenFrom:  sourceChildID,
+		// A switch always lands on fundi, so a claude source's
+		// claude_mcp_servers and claude_tools are deliberately left out: only a
+		// claude child may carry them, and the daemon refuses them on any other
+		// kind.
 		ForkFrom: &rafikiv1.SpawnRequest_ForkFrom{
 			// Empty cursor: the source's last completed turn — the newest
 			// point a fork may legally start after.
