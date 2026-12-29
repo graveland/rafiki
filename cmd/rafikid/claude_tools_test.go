@@ -1338,19 +1338,18 @@ func (claudeToolsFakeRelay) Relay(ctx context.Context, stream *connect.BidiStrea
 	return ctx.Err()
 }
 
-// TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection drives
-// claudeRunnerWithContext through the executor-routed path: the ChildSpec the
-// executor receives must carry the resolved ToolSelection, and the launch
-// record an abort restart reads must hold the same selection.
-func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
+// routedClaudeToolsFixture wires a controller whose claude launches route to
+// one connected executor on machine, and returns the controller, the fake
+// AdminService serving that executor's launches and the root cwd. Its only
+// live executor in the pool is the one executor the fixture connects.
+func routedClaudeToolsFixture(t *testing.T, ownerID, execID, machine string) (*Controller, *claudeToolsFakeAdmin, string) {
+	t.Helper()
 	ck := assert.NewAborting(t)
 	t.Setenv("RAFIKI_URL", "")
 	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{}}`))
 	ctrl := newTestController(t)
 	ctrl.children = claudeIntentOnlyStore{}
 	root := t.TempDir()
-	const execID = "exec-tools"
-	const ownerID = "owner-1"
 
 	reg := darajapool.NewRegistry()
 	remote := darajapool.New(reg)
@@ -1369,7 +1368,10 @@ func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
 	pool := execpool.New(nil)
 	ctrl.execPoolConn = pool
 	ctrl.execPool = &fakePool{live: []execpool.LiveExecutor{{
-		Executor: executors.Executor{ID: execID, OwnerUserID: ownerID, Enabled: true},
+		Executor: executors.Executor{
+			ID: execID, OwnerUserID: ownerID, Enabled: true,
+			Labels: map[string]string{"machine": machine},
+		},
 		Describe: &executorpb.DescribeResponse{LaunchKinds: []string{"claude"}},
 	}}}
 	connected := make(chan struct{}, 1)
@@ -1380,7 +1382,7 @@ func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
 		}
 	})
 	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{
-		ExecutorID: execID, Owner: ownerID, OwnerUserID: ownerID, MachineName: "tools-machine",
+		ExecutorID: execID, Owner: ownerID, OwnerUserID: ownerID, MachineName: machine,
 	})
 	ck.Require().NoError(err, "mint ticket")
 	host, guest := net.Pipe()
@@ -1394,6 +1396,18 @@ func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("executor did not connect")
 	}
+	return ctrl, admin, root
+}
+
+// TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection drives
+// claudeRunnerWithContext through the executor-routed path: the ChildSpec the
+// executor receives must carry the resolved ToolSelection, and the launch
+// record an abort restart reads must hold the same selection.
+func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const execID = "exec-tools"
+	const ownerID = "owner-1"
+	ctrl, admin, root := routedClaudeToolsFixture(t, ownerID, execID, "tools-machine")
 
 	servers := []string{"claude_docs"}
 	tools := []string{"Skill"}
@@ -1423,6 +1437,52 @@ func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
 	ck.EqDiff([]string{"Skill"}, *rec.Tools, "recorded tools")
 	ck.False(rec.StrictMCP, "recorded strict_mcp")
 	ck.EqDiff([]string{"mcp__claude_ai_Linear"}, rec.Deny, "recorded deny")
+}
+
+// TestClaudeToolsPlannedListingMatchesARoutedLaunch pins the routed half of the
+// listing-versus-spawn claim: the machine a planned listing names is the
+// executor the launch picks and receives its ChildSpec, and the listing's chosen
+// tools are the ones the launched ToolSelection carries.
+func TestClaudeToolsPlannedListingMatchesARoutedLaunch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const execID = "exec-tools"
+	const ownerID = "owner-1"
+	ctrl, admin, root := routedClaudeToolsFixture(t, ownerID, execID, "tools-machine")
+
+	servers := []string{"claude_docs"}
+	tools := []string{"Skill"}
+	params := connectapi.SpawnParams{
+		Cwd: root, Kind: protocol.KindClaude, NoSession: true,
+		Executors:        []string{childstore.ExecutorSetAll},
+		ClaudeMCPServers: &servers,
+		ClaudeTools:      &tools,
+	}
+	listed, err := ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &params})
+	ck.Require().NoError(err, "planned listing")
+	ck.Eq("tools-machine", listed.GetMachine(), "the listing names the launch machine")
+	ck.Eq("request", listed.GetChoiceSource(), "choice_source")
+	ck.Eq(int32(0), int32(len(admin.launchSpecs())), "a listing must launch nothing")
+
+	req := buildProtocolSpawnRequest(params)
+	exec, err := ctrl.claudeLaunchExecutor(req, executorOwner{Name: "owner-1", UserID: ownerID}, nil)
+	ck.Require().NoError(err, "claudeLaunchExecutor")
+	ck.Require().NotNil(exec, "a routed request launches on an executor")
+	ck.Eq(listed.GetMachine(), claudeMachineName(exec), "the launch's executor is the machine the listing named")
+
+	runner, err := ctrl.claudeRunnerWithContext(t.Context(), req, uniqueForkName("planned-routed"), "owner-1", ownerID, nil, nil)
+	ck.Require().NoError(err, "routed claude launch")
+	ck.Require().NotNil(runner, "routed launch returned no runner")
+
+	specs := admin.launchSpecs()
+	ck.Require().Len(specs, 1, "admin Launch specs")
+	ts := specs[0].GetToolSelection()
+	ck.Require().NotNil(ts, "ChildSpec.Claude.ToolSelection")
+	ck.Require().NotNil(ts.GetTools(), "the tools allowlist")
+	ck.EqDiff(listed.GetChosenTools().GetItems(), ts.GetTools().GetNames(), "the launched tools are the listing's chosen tools")
+	ck.Require().NotNil(listed.GetChosenMcpServers(), "chosen_mcp_servers")
+	ck.EqDiff([]string{"claude_docs"}, listed.GetChosenMcpServers().GetItems(), "chosen_mcp_servers")
+	ck.True(containsString(ts.GetDeny(), "mcp__claude_ai_Linear"), "the unselected Linear server is denied: %v", ts.GetDeny())
+	ck.False(containsString(ts.GetDeny(), "mcp__claude_ai_Claude_Docs"), "the chosen claude_docs server stays: %v", ts.GetDeny())
 }
 
 // plannedListingCtx is a listing call made by a real user credential owning the
@@ -1554,6 +1614,12 @@ func TestListClaudeToolsPlannedChoiceOnly(t *testing.T) {
 	ck.Require().NotNil(resp.GetChosenTools(), "chosen tools present")
 	ck.EqDiff(claudetools.DefaultTools(false), resp.GetChosenTools().GetItems(), "chosen tools")
 	ck.Eq("", resp.GetMachine(), "no machine on a pool-less daemon")
+
+	// A cwd that does not exist still answers the choice: choice_only never
+	// stats the directory.
+	missing := connectapi.SpawnParams{Kind: protocol.KindClaude, Cwd: filepath.Join(t.TempDir(), "missing")}
+	_, err = ctrl.ListClaudeTools(plannedListingCtx(), connectapi.ClaudeToolListing{Spawn: &missing, ChoiceOnly: true})
+	ck.Require().NoError(err, "choice_only never stats a missing cwd")
 }
 
 // TestListClaudeToolsPlannedReportsTheMachine pins that the planned answer
@@ -1642,6 +1708,7 @@ func TestListClaudeToolsPlannedReportsTheMachine(t *testing.T) {
 // unknown preset, an unknown model alias, a fork and no reachable machine.
 func TestListClaudeToolsPlannedRefusalsMatchSpawn(t *testing.T) {
 	owner := users.Identity{UserID: "owner-1"}
+	missingCwd := filepath.Join(t.TempDir(), "missing")
 	for _, tc := range []struct {
 		name  string
 		setup func(*Controller)
@@ -1673,6 +1740,11 @@ func TestListClaudeToolsPlannedRefusalsMatchSpawn(t *testing.T) {
 			name: "from_tag is fundi only",
 			mut:  func(p *connectapi.SpawnParams) { p.FromTag = "some-tag" },
 			want: "a fork runs as kind=fundi",
+		},
+		{
+			name: "a cwd missing on the daemon host",
+			mut:  func(p *connectapi.SpawnParams) { p.Cwd = missingCwd },
+			want: "cwd: ",
 		},
 		{
 			name: "no reachable machine",

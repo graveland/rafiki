@@ -4530,7 +4530,9 @@ names the chosen executor (its `machine` label or id) or stays empty when the
 daemon's own host launches the child. `choice_only` skips the machine question
 (no cwd needed, `servers`/`builtins`/`listed_at` empty, `machine` empty when
 none can be chosen, an old executor never refused); a full listing requires
-`cwd` ("cwd is required") and answers an executor lacking
+`cwd` ("cwd is required"), runs the same `os.Stat` check Spawn runs when it
+launches locally (a cwd missing on the daemon host is the same `InvalidArgument`
+"cwd: ..."; a routed launch never stats it), and answers an executor lacking
 `claude_tool_selection` the same `FailedPrecondition` a child listing answers.
 A non-claude agent after the preset is `InvalidArgument` ("only a claude agent
 has Claude Code's own tools"). The refusal set deliberately covers the choice

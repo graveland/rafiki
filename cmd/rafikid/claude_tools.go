@@ -714,6 +714,16 @@ func (c *Controller) listPlannedClaudeTools(ctx context.Context, ask connectapi.
 	if err := c.checkPlannedSpawnReferences(ctx, req, owner); err != nil {
 		return nil, err
 	}
+	// The local host check Spawn runs (`checksCwdLocally`) for a claude child it
+	// launches itself: a cwd missing on this daemon is InvalidArgument with the
+	// same "cwd: ..." text instead of the listing's Internal fallthrough. A
+	// routed launch never stats here, because cwd lives on that executor, and
+	// choice_only needs no cwd at all.
+	if !ask.ChoiceOnly && c.execPoolConn == nil {
+		if _, err := os.Stat(req.Cwd); err != nil {
+			return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: "cwd: " + err.Error()}
+		}
+	}
 	parentLabel, rootLabel, err := computeLineageLabels(c.st, req.ParentChildID)
 	if err != nil {
 		return nil, err
@@ -788,8 +798,8 @@ func (c *Controller) resolveSpawnBase(ctx context.Context, req protocol.SpawnReq
 	// preset, so it needs the original spelled-out here.
 	spawnModel := req.Model
 
-	// Preset resolution runs FIRST, before anything reads req (notably
-	// checksCwdLocally below, which reads req.Kind, and every later step that
+	// Preset resolution runs FIRST, before anything reads req (notably the kind
+	// it may fill, which every later step branches on, and every later step that
 	// overrides or narrows a preset-supplied field). The error is already a
 	// *connectapi.ControllerError.
 	req, presetRec, err := c.applyPreset(ctx, req, ownerUserID)
