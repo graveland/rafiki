@@ -3520,8 +3520,9 @@ child's own tool selection (`claude_mcp_servers` 28, `claude_tools` 29) and
 its `secrets` (25) are tri-state through the `StringList` wrapper: proto3
 cannot mark a
 repeated field optional, so an ABSENT message means unset (for the allowlists
-the kind's default, everything; for `secrets`, `claude_mcp_servers` and
-`claude_tools` the preset does not set it, so the spawn default applies),
+the kind's default, everything; for `claude_mcp_servers` and `claude_tools`
+the preset does not set it, so the spawn default applies; for `secrets` the
+child inherits its spawner's set, none for a top-level spawn),
 PRESENT-AND-EMPTY means none, and a
 list means exactly those. `secrets` is stored as patterns and resolved once at
 spawn, never expanded (§"Secret definitions"). Collapsing the
