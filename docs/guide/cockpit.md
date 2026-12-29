@@ -236,8 +236,10 @@ source's stored lists (which its fork carries), so `d` there goes back to those
 stored lists; a change kept on a claude-to-claude switch form is refused at
 submit, because an in-place model restart keeps the child's stored selection
 (change tools from the agent's settings instead). A failed answer is retried on
-the next change, on `ctrl+s` and when the checklist opens. On an older daemon
-the row reads `needs a newer daemon` and does not open.
+the next change, on `ctrl+s` and when the checklist opens; a checklist opened
+before the answer arrives, or after it failed, starts from the listing's chosen
+lists for any list the operator has not chosen rather than from everything. On
+an older daemon the row reads `needs a newer daemon` and does not open.
 
 Siblings under one parent are ordered by state, then by name: working agents
 first, then one waiting on you, then one whose last turn failed, then one parked

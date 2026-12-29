@@ -84,6 +84,13 @@ type claudeToolsPane struct {
 	baseServersKnown bool
 	baseTools        []string
 	baseToolsKnown   bool
+	// adoptServers and adoptTools record that the form had no baseline answer
+	// when the checklist opened and no kept list either: the listing's chosen
+	// lists are then the daemon's own choice, so the first listing fills that
+	// side's start state and comparison baseline from them instead of leaving
+	// it reading as everything.
+	adoptServers bool
+	adoptTools   bool
 
 	loading bool
 	err     string
@@ -671,6 +678,11 @@ func newPlannedClaudeToolsPane(name string, form *spawnForm, planned *rafikiv1.S
 	p.baseServersKnown = base.GetChosenMcpServers() != nil
 	p.baseTools = append([]string{}, base.GetChosenTools().GetItems()...)
 	p.baseToolsKnown = base.GetChosenTools() != nil
+	// Without a baseline answer (it is still pending or it failed) and without
+	// a kept list, the listing's chosen lists are the only statement of what
+	// the daemon would give.
+	p.adoptServers = base == nil && keptServers == nil
+	p.adoptTools = base == nil && keptTools == nil
 	if keptServers != nil {
 		p.storedServers, p.storedServersKnown = append([]string{}, (*keptServers)...), true
 	} else {
@@ -682,6 +694,31 @@ func newPlannedClaudeToolsPane(name string, form *spawnForm, planned *rafikiv1.S
 		p.storedTools, p.storedToolsKnown = append([]string{}, p.baseTools...), p.baseToolsKnown
 	}
 	return p
+}
+
+// adoptChosenListing fills a side with no baseline answer and no kept list from
+// the listing's chosen lists, so a checklist opened before the baseline arrived
+// (or after it failed) starts from and compares against what the daemon would
+// give, not from everything.
+func (p *claudeToolsPane) adoptChosenListing(resp *rafikiv1.ListClaudeToolsResponse) {
+	if p.adoptServers {
+		if chosen := resp.GetChosenMcpServers(); chosen != nil {
+			p.storedServers = append([]string{}, chosen.GetItems()...)
+			p.storedServersKnown = true
+			p.baseServers = append([]string{}, chosen.GetItems()...)
+			p.baseServersKnown = true
+			p.adoptServers = false
+		}
+	}
+	if p.adoptTools {
+		if chosen := resp.GetChosenTools(); chosen != nil {
+			p.storedTools = append([]string{}, chosen.GetItems()...)
+			p.storedToolsKnown = true
+			p.baseTools = append([]string{}, chosen.GetItems()...)
+			p.baseToolsKnown = true
+			p.adoptTools = false
+		}
+	}
 }
 
 func (p *claudeToolsPane) clock() time.Time {
@@ -698,6 +735,7 @@ func (p *claudeToolsPane) installFirstListing(resp *rafikiv1.ListClaudeToolsResp
 	p.err = ""
 	p.loading = false
 	if p.planned != nil {
+		p.adoptChosenListing(resp)
 		p.machine = resp.GetMachine()
 	} else if resp.GetMachine() != "" {
 		// The child listing names the machine it runs on; the form's own

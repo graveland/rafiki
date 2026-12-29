@@ -2185,6 +2185,90 @@ func TestSpawnFormSwitchFormDShowsTheStoredLists(t *testing.T) {
 	ck.Eq("", why, "after d the restart is allowed again")
 }
 
+// N1: when the baseline answer is missing (still pending or failed) and a side
+// has no kept list, the planned checklist adopts the listing's chosen lists for
+// that side, so it ticks what the daemon would give rather than everything.
+func TestSpawnFormClaudeToolsChecklistWithoutBaselineAdoptsListingChosen(t *testing.T) {
+	ck := assert.NewAborting(t)
+
+	// The baseline ask is still pending when the checklist opens.
+	client := &claudeToolsClient{}
+	client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourcePreset,
+		[]string{"linear"}, []string{"Skill"})), nil)
+	c := claudeSpawnCockpit(t, client)
+	ck.Require().NotNil(c.claudeToolsPlanAsk(true), "the baseline ask is armed")
+	p := openPlannedChecklist(t, c)
+	ck.Nil(c.form.claudeTools.answer(), "the baseline answer has not landed")
+	linear := claudeListingServer(p.resp, "claude_ai_Linear")
+	docs := claudeListingServer(p.resp, "claude_docs")
+	ck.Require().NotNil(linear, "the listing has linear")
+	ck.Require().NotNil(docs, "the listing has claude_docs")
+	ck.Eq(boxOn, p.sel.serverState(linear), "the listing's chosen server is ticked")
+	ck.Eq(boxOff, p.sel.serverState(docs), "an unchosen server is not ticked")
+	ck.Eq(boxOn, p.sel.builtinState("Skill"), "the listing's chosen built-in is ticked")
+	ck.Eq(boxOff, p.sel.builtinState("WebSearch"), "an unchosen built-in is not ticked")
+
+	// An unchanged checklist still sends nothing.
+	_, cmd := c.handleKey(ctrlKey('s'))
+	ck.Nil(cmd, "nothing to retry while the baseline ask is in flight")
+	req := spawnRequestOf(t, c)
+	ck.Nil(req.GetClaudeMcpServers(), "an unchanged checklist sends nothing")
+	ck.Nil(req.GetClaudeTools(), "an unchanged checklist sends nothing")
+
+	// Unchecking the chosen server keeps an explicit none, not all-but-one.
+	p = openPlannedChecklist(t, c)
+	c.handleKey(keyMsg("down"))
+	c.handleKey(keyMsg("space"))
+	_, _ = c.handleKey(ctrlKey('s'))
+	req = spawnRequestOf(t, c)
+	ck.Require().NotNil(req.GetClaudeMcpServers(), "the changed servers are kept")
+	ck.Eq(0, len(req.GetClaudeMcpServers().GetItems()), "unchecking the chosen server is an explicit none, not all-but-one")
+	ck.Nil(req.GetClaudeTools(), "the unchanged tools send nothing")
+
+	// A failed baseline ask behaves the same.
+	failing := &claudeToolsClient{}
+	failing.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourceDefault,
+		[]string{"claude_docs"}, []string{"Skill"})), nil)
+	failing.answerChoiceErr(connect.NewError(connect.CodeInternal, errors.New("listing exploded")))
+	c2 := claudeSpawnCockpit(t, failing)
+	deliverPlanAsk(t, c2, failing, c2.claudeToolsPlanAsk(true))
+	ck.Nil(c2.form.claudeTools.answer(), "the baseline ask failed")
+	p2 := openPlannedChecklist(t, c2)
+	docs2 := claudeListingServer(p2.resp, "claude_docs")
+	linear2 := claudeListingServer(p2.resp, "claude_ai_Linear")
+	ck.Require().NotNil(docs2, "the listing has claude_docs")
+	ck.Require().NotNil(linear2, "the listing has linear")
+	ck.Eq(boxOn, p2.sel.serverState(docs2), "the listing's chosen server is ticked")
+	ck.Eq(boxOff, p2.sel.serverState(linear2), "an unchosen server is not ticked")
+	ck.Eq(boxOn, p2.sel.builtinState("Skill"), "the listing's chosen built-in is ticked")
+	ck.Eq(boxOff, p2.sel.builtinState("WebSearch"), "an unchosen built-in is not ticked")
+
+	// A kept list on one side stays while the other side adopts the listing's
+	// chosen list.
+	kept := []string{"claude_docs"}
+	c3client := &claudeToolsClient{}
+	c3client.answerPlan(planListingOf(claudeToolsPlanAnswer(claudeChoiceSourcePreset,
+		[]string{"linear"}, []string{"Skill"})), nil)
+	c3client.answerChoiceErr(connect.NewError(connect.CodeInternal, errors.New("listing exploded")))
+	c3 := claudeSpawnCockpit(t, c3client)
+	c3.form.claudeTools.servers = &kept
+	p3 := openPlannedChecklist(t, c3)
+	ck.Nil(c3.form.claudeTools.answer(), "no baseline answer")
+	docs3 := claudeListingServer(p3.resp, "claude_docs")
+	linear3 := claudeListingServer(p3.resp, "claude_ai_Linear")
+	ck.Require().NotNil(docs3, "the listing has claude_docs")
+	ck.Require().NotNil(linear3, "the listing has linear")
+	ck.Eq(boxOn, p3.sel.serverState(docs3), "the kept server stays ticked")
+	ck.Eq(boxOff, p3.sel.serverState(linear3), "the listing's unchosen server is not ticked")
+	ck.Eq(boxOn, p3.sel.builtinState("Skill"), "the other side adopted the listing's chosen built-in")
+	ck.Eq(boxOff, p3.sel.builtinState("WebSearch"), "an unchosen built-in is not ticked")
+	_, _ = c3.handleKey(ctrlKey('s'))
+	req3 := spawnRequestOf(t, c3)
+	ck.Require().NotNil(req3.GetClaudeMcpServers(), "the kept list stays kept")
+	ck.EqDeep([]string{"claude_docs"}, req3.GetClaudeMcpServers().GetItems(), "the kept server")
+	ck.Nil(req3.GetClaudeTools(), "the adopted tools send nothing")
+}
+
 // Declared lists (create -i with --claude-mcp-servers / --claude-tools)
 // prefill the row's choice and ride the spawn; without one, neither list is
 // sent.
