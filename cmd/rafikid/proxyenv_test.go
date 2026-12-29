@@ -19,7 +19,8 @@ func envKeys(env []string) map[string]string {
 	return out
 }
 
-// Managed Claude disables native auto memory independently of proxy routing.
+// Managed Claude disables native auto memory and artifacts independently of
+// proxy routing: both variables are the managed child's additions with no face.
 func TestProxyChildEnv_NoFaceAndNoOverride(t *testing.T) {
 	t.Setenv(paths.URL, "")
 	ctl := &Controller{}
@@ -27,7 +28,7 @@ func TestProxyChildEnv_NoFaceAndNoOverride(t *testing.T) {
 		kind    string
 		wantEnv []string
 	}{
-		{protocol.KindClaude, []string{"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"}},
+		{protocol.KindClaude, []string{"CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "CLAUDE_CODE_DISABLE_ARTIFACT=1"}},
 		{protocol.KindFundi, nil},
 		{protocol.KindScript, nil},
 	} {
