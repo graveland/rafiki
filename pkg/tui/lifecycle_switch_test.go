@@ -129,26 +129,35 @@ func newSwitchClient() *switchClient { return &switchClient{sourceKind: protocol
 
 // A fork or model switch from a claude child to a claude child is the same
 // conversation, so it carries the source's stored claude tool selection; a
-// switch to another kind leaves both fields out.
+// list absent on a claude source means everything and is carried as all, a
+// present empty list stays empty, and a switch to another kind leaves both
+// fields out.
 func TestSwitchCarriesTheSourceClaudeToolSelection(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	for _, tc := range []struct {
-		name        string
-		destKind    string
-		wantServers []string
-		wantTools   []string
-		wantHas     bool
+		name         string
+		sourceKind   string
+		serversKnown bool
+		toolsKnown   bool
+		destKind     string
+		wantServers  []string
+		wantTools    []string
+		wantHas      bool
 	}{
-		{"claude to claude", protocol.KindClaude, []string{"claude_docs", "linear/a"}, []string{}, true},
-		{"claude to fundi", protocol.KindFundi, nil, nil, false},
+		{"claude to claude", protocol.KindClaude, true, true, protocol.KindClaude,
+			[]string{"claude_docs", "linear/a"}, []string{}, true},
+		{"claude to claude with absent lists carries all", protocol.KindClaude, false, false, protocol.KindClaude,
+			[]string{"all"}, []string{"all"}, true},
+		{"claude to fundi", protocol.KindClaude, true, true, protocol.KindFundi, nil, nil, false},
+		{"fundi to claude keeps the defaults", protocol.KindFundi, false, false, protocol.KindClaude, nil, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newTestCockpit("c_x")
 			client := newSwitchClient()
-			client.sourceKind = protocol.KindClaude
-			client.claudeMCPServersKnown = true
+			client.sourceKind = tc.sourceKind
+			client.claudeMCPServersKnown = tc.serversKnown
 			client.claudeMCPServers = []string{"claude_docs", "linear/a"}
-			client.claudeToolsKnown = true
+			client.claudeToolsKnown = tc.toolsKnown
 			client.claudeTools = []string{}
 			c.client = client
 
@@ -166,8 +175,8 @@ func TestSwitchCarriesTheSourceClaudeToolSelection(t *testing.T) {
 				ck.EqDeep(tc.wantTools, req.GetClaudeTools().GetItems(), "claude tools (none stays present-empty)")
 				return
 			}
-			ck.Nil(req.ClaudeMcpServers, "claude servers left out for another kind")
-			ck.Nil(req.ClaudeTools, "claude tools left out for another kind")
+			ck.Nil(req.ClaudeMcpServers, "claude servers left out")
+			ck.Nil(req.ClaudeTools, "claude tools left out")
 		})
 	}
 }
@@ -405,7 +414,8 @@ func TestSwitchDoesNotCloseOnUnrelatedKillFailure(t *testing.T) {
 }
 
 // buildSpawnRequest carries a claude source's tool selection for a claude
-// fork from the rail row, and leaves it out for another destination kind.
+// fork from the rail row, carries absent lists on a claude source as all, and
+// leaves it out for another destination kind.
 func TestBuildSpawnRequestCarriesTheForkSourceClaudeTools(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	c := newTestCockpit("c_x")
@@ -413,7 +423,9 @@ func TestBuildSpawnRequestCarriesTheForkSourceClaudeTools(t *testing.T) {
 	sum.Kind = protocol.KindClaude
 	sum.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_docs", "linear/a"}}
 	sum.ClaudeTools = &rafikiv1.StringList{Items: []string{}}
-	c.rail.Seed([]*rafikiv1.ChildSummary{sum})
+	legacy := summaryFor("c_legacy", "oldscout", 1)
+	legacy.Kind = protocol.KindClaude
+	c.rail.Seed([]*rafikiv1.ChildSummary{sum, legacy})
 
 	p := spawnParams{
 		kind:     protocol.KindClaude,
@@ -426,6 +438,16 @@ func TestBuildSpawnRequestCarriesTheForkSourceClaudeTools(t *testing.T) {
 	ck.Require().NotNil(req.ClaudeTools, "a present empty claude_tools stays present")
 	ck.Len(req.GetClaudeTools().GetItems(), 0, "claude_tools none")
 
+	// A pre-0115 claude row has no stored list; NULL means everything, so the
+	// fork must send all rather than leave the absent field to default.
+	p.forkFrom = &protocol.ForkFrom{ChildID: "c_legacy"}
+	legacyReq := c.buildSpawnRequest(p)
+	ck.Require().NotNil(legacyReq.ClaudeMcpServers, "an absent server list on a claude source is carried as all")
+	ck.EqDeep([]string{"all"}, legacyReq.GetClaudeMcpServers().GetItems(), "claude_mcp_servers")
+	ck.Require().NotNil(legacyReq.ClaudeTools, "an absent tool list on a claude source is carried as all")
+	ck.EqDeep([]string{"all"}, legacyReq.GetClaudeTools().GetItems(), "claude_tools")
+
+	p.forkFrom = &protocol.ForkFrom{ChildID: "c_src"}
 	p.kind = protocol.KindFundi
 	other := c.buildSpawnRequest(p)
 	ck.Nil(other.ClaudeMcpServers, "a fundi fork leaves claude_mcp_servers out")

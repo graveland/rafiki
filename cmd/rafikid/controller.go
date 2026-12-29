@@ -5913,9 +5913,6 @@ func (c *Controller) sendCaused(childID string, frame json.RawMessage, cause sen
 	return err
 }
 
-// sendFrame is the raw write path to a child. Everything that reaches a child
-// goes through here, INCLUDING inbox delivery — which is why it must never
-// call Send, on pain of infinite recursion.
 // isClaudeKind reports whether childID is a registered claude child.
 func (c *Controller) isClaudeKind(childID string) bool {
 	if c == nil || c.st == nil {
@@ -5925,6 +5922,9 @@ func (c *Controller) isClaudeKind(childID string) bool {
 	return ok && snap.Kind == protocol.KindClaude
 }
 
+// sendFrame is the raw write path to a child. Everything that reaches a child
+// goes through here, INCLUDING inbox delivery: that is why it must never call
+// Send, on pain of infinite recursion.
 func (c *Controller) sendFrame(childID string, frame json.RawMessage) error {
 	// new_session and switch_session are handled via kill+respawn rather than
 	// forwarded to pi (spec §5.1).
@@ -5955,6 +5955,15 @@ func (c *Controller) sendFrame(childID string, frame json.RawMessage) error {
 	claudeFrame := c.isClaudeKind(childID)
 	if claudeFrame {
 		c.claudeDeliveries.markUserWritten(childID)
+		// Re-read the relaunch hold AFTER the mark: the relaunch sets the hold
+		// before it reads userFramePending, so one side always sees the other.
+		// A hold set since deliverInbox's check means this row must stay
+		// pending for the replacement process rather than be written to the
+		// process about to be stopped.
+		if c.claudeRelaunchHeld(childID) {
+			c.claudeDeliveries.unmarkUserWritten(childID)
+			return errInboxRelaunchHeld
+		}
 	}
 	if err := ch.Send(frame); err != nil {
 		if claudeFrame {

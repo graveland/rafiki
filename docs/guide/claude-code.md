@@ -151,6 +151,21 @@ settings` prints a warning on stderr when that happens (the cockpit shows it in
 the settings notice), and the agent can be killed and resumed to apply the
 stored selection at once.
 
+The selection becomes argv flags before `extra_args`. `extra_args` carrying
+`--tools` or `--strict-mcp-config` therefore wins over the selection, so a
+spawn with either flag gets no selection flags and a later `rafiki settings`
+edit of `claude_mcp_servers` or `claude_tools` is refused with an error naming
+the flag; change the agent through its extra args instead. `--mcp-config` does
+not block an edit. `extra_args` carrying `--disallowedTools` is last-wins and
+replaces the deny list the selection resolved, so a spawn or resume warns that
+unselected Claude Code MCP servers can load. The listing rafiki takes to
+resolve a selection runs in the child's own auth mode (Claude Code's login on
+an unproxied daemon, the proxy token when proxied), so account connectors are
+classified the same way for the listing and the launch. A relaunch takes the
+listing it needs before stopping the old process, so a cold listing does not
+hold the agent down; a daemon crash between the stop and the resume leaves the
+agent exited and resumable.
+
 ## Messages between agents
 
 A daemon-managed claude child messages other agents with the MCP `agent_send`

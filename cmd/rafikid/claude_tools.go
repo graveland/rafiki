@@ -25,6 +25,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"go.graveland.dev/rafiki/pkg/adminpb"
+	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
@@ -46,12 +47,14 @@ const (
 
 // claudeToolListingKey identifies one cached listing: which machine (an
 // executor id, or "" for the daemon's own), the directory whose Claude Code
-// configuration is read, and whether the listing uses the subscription
-// credential. A local listing (executor "") also keys on the child's config
-// dir and a hash of its env overrides: two children in one cwd with different
-// Claude accounts can load different servers, so one account's inventory must
-// never answer for the other. An executor listing reads the executor's own
-// environment, so its key carries neither.
+// configuration is read, and whether the listing follows the launch's
+// passthrough auth mode (Claude Code's own login, not a token). The auth mode
+// must be in the key because the same server loads as a connector or as a
+// plugin depending on it. A local listing (executor "") also keys on the
+// child's config dir and a hash of its env overrides: two children in one cwd
+// with different Claude accounts can load different servers, so one account's
+// inventory must never answer for the other. An executor listing reads the
+// executor's own environment, so its key carries neither.
 type claudeToolListingKey struct {
 	executor    string
 	cwd         string
@@ -322,8 +325,10 @@ func inventoryFromAdmin(msg *adminpb.ListClaudeToolsResponse) *claudetools.Inven
 // listClaudeToolsLocally runs the listing in the daemon with the environment
 // the local launch uses: the daemon's own environment, the child's env
 // overrides and config dir, and the managed-child Claude settings pointed at
-// the stand-in API. No launch credential reaches the listing: the token is the
-// placeholder the stand-in API never checks.
+// the stand-in API. The listing runs in the auth mode the launch uses: a
+// proxied local launch always carries the proxy token, so the listing carries
+// the placeholder the stand-in API never checks, while an unproxied launch
+// uses Claude Code's own login, so the listing is passthrough with no token.
 func (c *Controller) listClaudeToolsLocally(ctx context.Context, target claudeListingTarget) (*claudetools.Inventory, error) {
 	bin, err := resolveClaudeBinary(target.binary)
 	if err != nil {
@@ -346,13 +351,19 @@ func (c *Controller) listClaudeToolsLocally(ctx context.Context, target claudeLi
 			if target.configDir != "" {
 				base = append(base, "CLAUDE_CONFIG_DIR="+target.configDir)
 			}
-			env, _ := proxyenv.ClaudeEnv(base, proxyenv.ClaudeOptions{
-				ManagedChild: true,
-				URL:          baseURL,
-				Token:        "listing",
-				Model:        target.model,
-				EagerTools:   true,
-			})
+			opts := proxyenv.ClaudeOptions{
+				ManagedChild:    true,
+				URL:             baseURL,
+				Model:           target.model,
+				EagerTools:      true,
+				PassthroughAuth: target.key.passthrough,
+			}
+			if !target.key.passthrough {
+				// No launch credential reaches the listing: the token is the
+				// placeholder the stand-in API never checks.
+				opts.Token = "listing"
+			}
+			env, _ := proxyenv.ClaudeEnv(base, opts)
 			return env
 		},
 	})
@@ -405,24 +416,44 @@ func chooseClaudeTools(kind, parentChildID, workspaceTools string, servers, tool
 	return servers, tools, nil
 }
 
-// claudeFlagsInExtraArgs reports whether ExtraArgs already carries one of the
-// flags a tool selection would set. Any spelling a flag parser accepts
-// counts: one or two leading dashes, and the --flag=value form.
-func claudeFlagsInExtraArgs(extra []string) bool {
+// claudeFlagInExtraArgs reports whether extra already carries flag. Any
+// spelling a flag parser accepts counts: one or two leading dashes, and the
+// --flag=value form. A positional value is not a flag: requiring a leading
+// dash before comparing keeps "--some-flag tools" from reading as --tools.
+func claudeFlagInExtraArgs(extra []string, flag string) bool {
 	for _, a := range extra {
-		// A positional value is not a flag: require a leading dash before
-		// comparing, so "--some-flag tools" never reads as --tools.
 		if !strings.HasPrefix(a, "-") {
 			continue
 		}
 		bare := strings.TrimLeft(a, "-")
-		for _, flag := range []string{"tools", "strict-mcp-config", "mcp-config"} {
-			if bare == flag || strings.HasPrefix(bare, flag+"=") {
-				return true
-			}
+		if bare == flag || strings.HasPrefix(bare, flag+"=") {
+			return true
 		}
 	}
 	return false
+}
+
+// claudeFlagsInExtraArgs reports whether ExtraArgs already carries one of the
+// flags a tool selection would set.
+func claudeFlagsInExtraArgs(extra []string) bool {
+	for _, flag := range []string{"tools", "strict-mcp-config", "mcp-config"} {
+		if claudeFlagInExtraArgs(extra, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeToolSelectionOverrideFlag returns the flag in extra that makes the
+// selection's own --tools or --strict-mcp-config ineffective: ExtraArgs is
+// appended last, so the caller's flag wins. --mcp-config is not one of them.
+func claudeToolSelectionOverrideFlag(extra []string) string {
+	for _, flag := range []string{"tools", "strict-mcp-config"} {
+		if claudeFlagInExtraArgs(extra, flag) {
+			return "--" + flag
+		}
+	}
+	return ""
 }
 
 // resolveClaudeLaunch resolves req's claude_mcp_servers and claude_tools into
@@ -466,10 +497,7 @@ func (c *Controller) resolveClaudeLaunch(ctx context.Context, req *protocol.Spaw
 	var inv *claudetools.Inventory
 	if claudetools.NeedsInventory(sel) {
 		target := claudeListingTarget{
-			key: claudeListingKeyFor(executorID, req.Cwd,
-				// A local launch always carries the proxy token, so only an
-				// executor-bound child's listing follows the billing choice.
-				executorID != "" && claudePassthroughAuth(*req), req.ConfigDir, req.Env),
+			key:       claudeListingKeyFor(executorID, req.Cwd, c.claudeListingPassthrough(executorID, *req), req.ConfigDir, req.Env),
 			model:     req.Model,
 			binary:    req.PiBinary,
 			configDir: req.ConfigDir,
@@ -484,12 +512,22 @@ func (c *Controller) resolveClaudeLaunch(ctx context.Context, req *protocol.Spaw
 			inv = nil
 		}
 	}
-	gateway := make([]string, 0, 1)
-	gateway = append(gateway, "rafiki")
-	names, _ := c.claudeMCPServerNames(*req, childID, credentialOwner)
-	gateway = append(gateway, names...)
+	// Only a live gateway serves these names: on a daemon with no proxy URL
+	// or with claude outside RAFIKI_PROXY_KINDS there is no gateway to exempt,
+	// so a Claude Code server that happens to share a name is denied like any
+	// other.
+	var gateway []string
+	if c.claudeMCPEnabled(protocol.KindClaude) {
+		gateway = append(gateway, "rafiki")
+		names, _ := c.claudeMCPServerNames(*req, childID, credentialOwner)
+		gateway = append(gateway, names...)
+	}
 
 	launch, warnings := claudetools.Resolve(sel, inv, gateway)
+	if len(launch.Deny) > 0 && claudeFlagInExtraArgs(req.ExtraArgs, "disallowedTools") {
+		warnings = append(warnings,
+			"extra_args --disallowedTools replaces the claude_mcp_servers deny list; Claude Code MCP servers this agent was not chosen to use can load")
+	}
 	req.ClaudeLaunch = &protocol.ClaudeLaunchTools{
 		Tools:     claudeListPtr(launch.Tools),
 		StrictMCP: launch.StrictMCP,
@@ -513,6 +551,57 @@ func claudePassthroughAuth(req protocol.SpawnRequest) bool {
 		mode = proxyenv.PassthroughAuto
 	}
 	return proxyenv.PassthroughAuthFor(mode, req.Model)
+}
+
+// claudeListingPassthrough is the auth mode a claude listing must run in: the
+// mode the launch itself uses. An unproxied daemon (no proxy URL, or claude
+// outside RAFIKI_PROXY_KINDS) launches through Claude Code's own login on both
+// the local and executor paths, so the listing is passthrough there. A proxied
+// local launch always carries the proxy token, while a proxied executor launch
+// follows the billing choice.
+func (c *Controller) claudeListingPassthrough(executorID string, req protocol.SpawnRequest) bool {
+	if !c.claudeMCPEnabled(protocol.KindClaude) {
+		return true
+	}
+	if executorID == "" {
+		return false
+	}
+	return claudePassthroughAuth(req)
+}
+
+// warmClaudeToolListing warms the cached listing a relaunch is about to need
+// while the old process is still running, so a cold 45-second listing never
+// sits between the stop and the resume. It is best effort: the resume resolves
+// again and answers a listing failure with strict as before.
+func (c *Controller) warmClaudeToolListing(ctx context.Context, snap childstore.Snapshot, model string) {
+	if snap.Kind != protocol.KindClaude {
+		return
+	}
+	sel := claudetools.Selection{
+		Servers: copyClaudeListValue(snap.ClaudeMCPServers),
+		Tools:   copyClaudeListValue(snap.ClaudeTools),
+	}
+	if !claudetools.NeedsInventory(sel) {
+		return
+	}
+	executorID := snap.Labels["rafiki/executor"]
+	if executorID != "" && (c.execPoolConn == nil || !c.execPoolConn.SupportsClaudeToolSelection(executorID)) {
+		return
+	}
+	if model == "" {
+		model = snap.Model
+	}
+	target := claudeListingTarget{
+		key: claudeListingKeyFor(executorID, snap.Cwd,
+			c.claudeListingPassthrough(executorID, protocol.SpawnRequest{Kind: protocol.KindClaude, Model: model}),
+			snap.ConfigDir, nil),
+		model:     model,
+		binary:    snap.PiBinary,
+		configDir: snap.ConfigDir,
+	}
+	if _, _, err := c.claudeToolInventory(ctx, target, false); err != nil {
+		slog.Warn("claude tool listing warm-up failed", "child", snap.ChildID, "executor", executorID)
+	}
 }
 
 // ListClaudeTools lists what Claude Code would load for a claude child on the
@@ -543,7 +632,8 @@ func (c *Controller) ListClaudeTools(ctx context.Context, childID string, refres
 	}
 	target := claudeListingTarget{
 		key: claudeListingKeyFor(executorID, snap.Cwd,
-			executorID != "" && claudePassthroughAuth(protocol.SpawnRequest{Model: snap.Model}), snap.ConfigDir, nil),
+			c.claudeListingPassthrough(executorID, protocol.SpawnRequest{Kind: protocol.KindClaude, Model: snap.Model}),
+			snap.ConfigDir, nil),
 		model:     snap.Model,
 		binary:    snap.PiBinary,
 		configDir: snap.ConfigDir,

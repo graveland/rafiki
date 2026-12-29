@@ -603,8 +603,9 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 		// ChildSummary. A fork to any other kind leaves both fields out.
 		if p.kind == protocol.KindClaude {
 			if src, ok := c.rail.Get(p.forkFrom.ChildID); ok {
-				req.ClaudeMcpServers = claudeStringList(src.ClaudeMCPServers, src.ClaudeMCPServersKnown)
-				req.ClaudeTools = claudeStringList(src.ClaudeTools, src.ClaudeToolsKnown)
+				fromClaude := src.Kind == protocol.KindClaude
+				req.ClaudeMcpServers = claudeCarriedStringList(src.ClaudeMCPServers, src.ClaudeMCPServersKnown, fromClaude)
+				req.ClaudeTools = claudeCarriedStringList(src.ClaudeTools, src.ClaudeToolsKnown, fromClaude)
 			}
 		}
 	}
@@ -767,32 +768,36 @@ func (c *Cockpit) switchRequest(ctx context.Context, p spawnParams) (*rafikiv1.S
 	return req, src, nil
 }
 
-// claudeStringList maps a tri-state stored list onto the wire: unknown is
-// absent, a known empty list is a present empty StringList, and a list is
-// copied.
-func claudeStringList(list []string, known bool) *rafikiv1.StringList {
+// claudeCarriedStringList maps a source's tri-state stored list onto the wire
+// for a claude destination. A known empty list stays present empty and a list
+// is copied. Unknown is absent, except on a claude source: NULL on a claude
+// row means everything Claude Code loads, while an absent spawn field means
+// the daemon's default, so carrying nothing would shrink a pre-0115 child to
+// the defaults; it is carried as all instead.
+func claudeCarriedStringList(list []string, known, fromClaude bool) *rafikiv1.StringList {
 	if !known {
+		if fromClaude {
+			return &rafikiv1.StringList{Items: []string{"all"}}
+		}
 		return nil
 	}
 	return &rafikiv1.StringList{Items: append([]string{}, list...)}
 }
 
 // carryClaudeToolSelection copies a claude source's stored tool selection onto
-// a spawn request for a claude destination. It carries the tri-state verbatim:
-// an absent list stays absent, a present empty one stays empty, and a list is
-// copied. Another destination kind leaves both fields unset.
+// a spawn request for a claude destination. A present empty list stays empty
+// and a list is copied; a list absent on a claude source is carried as all,
+// because NULL on the row means everything. Another destination kind leaves
+// both fields unset.
 func carryClaudeToolSelection(req *rafikiv1.SpawnRequest, kind string, src *rafikiv1.ChildSummary) {
 	req.ClaudeMcpServers = nil
 	req.ClaudeTools = nil
 	if kind != protocol.KindClaude || src == nil {
 		return
 	}
-	if set := src.GetClaudeMcpServers(); set != nil {
-		req.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, set.GetItems()...)}
-	}
-	if set := src.GetClaudeTools(); set != nil {
-		req.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, set.GetItems()...)}
-	}
+	fromClaude := src.GetKind() == protocol.KindClaude
+	req.ClaudeMcpServers = claudeCarriedStringList(src.GetClaudeMcpServers().GetItems(), src.GetClaudeMcpServers() != nil, fromClaude)
+	req.ClaudeTools = claudeCarriedStringList(src.GetClaudeTools().GetItems(), src.GetClaudeTools() != nil, fromClaude)
 }
 
 // switchSpawnCmd is a model switch's FIRST step: read the source child (its

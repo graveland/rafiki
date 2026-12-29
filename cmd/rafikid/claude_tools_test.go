@@ -702,6 +702,7 @@ func TestClaudeToolsGatewayNameIsNotDenied(t *testing.T) {
 		"rafiki":{"url":"https://mcp.example.invalid/other"}
 	}}`))
 	ctrl := newTestController(t)
+	ctrl.proxyURL, ctrl.proxyToken = "http://127.0.0.1:1/", "tok"
 	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
 		return &claudetools.Inventory{Servers: []claudetools.Server{
 			{Name: "linear", Status: "connected", Tools: []claudetools.Tool{{Name: "list"}}},
@@ -724,6 +725,212 @@ func TestClaudeToolsGatewayNameIsNotDenied(t *testing.T) {
 		ck.NotEq("mcp__rafiki", denied, "the gateway's own server must not be denied")
 		ck.NotEq("mcp__linear", denied, "a gateway-provided server name must not be denied")
 	}
+}
+
+// A daemon with no gateway serving claude MCP exempts no gateway name: a
+// Claude Code server sharing one of those names is denied like any other.
+func TestClaudeToolsGatewayNamesAreNotExemptWithoutAGateway(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_URL", "")
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{
+		"linear":{"url":"https://mcp.example.invalid/mcp"},
+		"rafiki":{"url":"https://mcp.example.invalid/other"}
+	}}`))
+	for _, tc := range []struct {
+		name     string
+		proxyURL string
+		kinds    string
+	}{
+		{"no proxy URL", "", ""},
+		{"claude outside RAFIKI_PROXY_KINDS", "http://127.0.0.1:1/", "fundi"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RAFIKI_PROXY_KINDS", tc.kinds)
+			ctrl := newTestController(t)
+			ctrl.proxyURL, ctrl.proxyToken = tc.proxyURL, "tok"
+			ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+				return &claudetools.Inventory{Servers: []claudetools.Server{
+					{Name: "linear", Status: "connected", Tools: []claudetools.Tool{{Name: "list"}}},
+					{Name: "rafiki", Status: "connected", Tools: []claudetools.Tool{{Name: "agent_spawn"}}},
+					{Name: "claude_ai_Claude_Docs", Status: "connected", Tools: []claudetools.Tool{{Name: "search_docs"}}},
+				}}, nil
+			}
+			servers := []string{"claude_docs"}
+			req := protocol.SpawnRequest{
+				Kind:             protocol.KindClaude,
+				Cwd:              t.TempDir(),
+				Model:            "anthropic/sonnet-latest",
+				MCPChain:         [][]string{{"all"}},
+				ClaudeMCPServers: &servers,
+			}
+			var warnings []string
+			ctrl.resolveClaudeLaunch(context.Background(), &req, "c_nogw", "", nil, &warnings)
+			ck.Require().NotNil(req.ClaudeLaunch, "the selection resolved")
+			deny := map[string]bool{}
+			for _, denied := range req.ClaudeLaunch.Deny {
+				deny[denied] = true
+			}
+			ck.True(deny["mcp__rafiki"], "no gateway serves rafiki, so it must be denied: %v", req.ClaudeLaunch.Deny)
+			ck.True(deny["mcp__linear"], "no gateway serves linear, so it must be denied: %v", req.ClaudeLaunch.Deny)
+		})
+	}
+}
+
+// claudeListingPassthrough is the auth mode a listing must use, derived from
+// the mode the launch itself will run in.
+func TestClaudeListingAuthModeFollowsTheLaunch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_URL", "")
+	for _, tc := range []struct {
+		name        string
+		proxyURL    string
+		kinds       string
+		executorID  string
+		model       string
+		passthrough string
+		want        bool
+	}{
+		{"unproxied local is passthrough even with passthrough_auth off", "", "", "", "anthropic/sonnet-latest", "off", true},
+		{"unproxied executor with a non-anthropic model is passthrough", "", "", "e1", "openai/gpt-4o", "auto", true},
+		{"proxied local always carries the proxy token", "http://127.0.0.1:1/", "", "", "anthropic/sonnet-latest", "on", false},
+		{"proxied executor auto anthropic is passthrough", "http://127.0.0.1:1/", "claude", "e1", "anthropic/sonnet-latest", "auto", true},
+		{"proxied executor passthrough off uses the token", "http://127.0.0.1:1/", "claude", "e1", "anthropic/sonnet-latest", "off", false},
+		{"proxied executor auto non-anthropic uses the token", "http://127.0.0.1:1/", "claude", "e1", "openai/gpt-4o", "auto", false},
+		{"claude outside RAFIKI_PROXY_KINDS is unproxied", "http://127.0.0.1:1/", "fundi", "e1", "anthropic/sonnet-latest", "off", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("RAFIKI_PROXY_KINDS", tc.kinds)
+			ctrl := &Controller{proxyURL: tc.proxyURL, proxyToken: "tok"}
+			got := ctrl.claudeListingPassthrough(tc.executorID, protocol.SpawnRequest{
+				Kind: protocol.KindClaude, Model: tc.model, PassthroughAuth: tc.passthrough,
+			})
+			ck.Eq(tc.want, got, "passthrough auth mode")
+		})
+	}
+}
+
+// authLoggingClaude logs the ANTHROPIC_AUTH_TOKEN each invocation sees, for a
+// launch (stream-json) and a tool listing (-p with no input format), and
+// answers a listing with a minimal init line and tools request.
+func authLoggingClaude(t *testing.T) (script, logPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	script = filepath.Join(dir, "authclaude.sh")
+	logPath = filepath.Join(dir, "auth.log")
+	body := "#!/bin/bash\n" +
+		"AUTH=\"${ANTHROPIC_AUTH_TOKEN:-UNSET}\"\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) printf 'listing token=%s\\n' \"$AUTH\" >> '" + logPath + "'; " +
+		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"listing\",\"mcp_servers\":[{\"name\":\"claude_ai_Claude_Docs\",\"status\":\"connected\"}]}'; " +
+		"curl -s -o /dev/null -X POST \"$ANTHROPIC_BASE_URL/v1/messages\" -H 'Content-Type: application/json' -d '{\"tools\":[{\"name\":\"Skill\"},{\"name\":\"mcp__claude_ai_Claude_Docs__search_docs\"}]}' || true; exit 0 ;; esac ;; esac\n" +
+		"printf 'launch token=%s\\n' \"$AUTH\" >> '" + logPath + "'\n" +
+		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-auth\",\"model\":\"claude-opus-4-8\"}'\n" +
+		"while IFS= read -r line; do :; done\n" +
+		"while true; do sleep 0.05; done\n"
+	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake claude")
+	return script, logPath
+}
+
+// waitLogLines waits until path has at least n non-empty lines.
+func waitLogLines(t *testing.T, path string, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var lines []string
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(path)
+		if err == nil {
+			lines = lines[:0]
+			for _, l := range strings.Split(string(raw), "\n") {
+				if strings.TrimSpace(l) != "" {
+					lines = append(lines, l)
+				}
+			}
+			if len(lines) >= n {
+				return lines
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d auth log lines; saw %v", n, lines)
+	return nil
+}
+
+// The local listing runs in the child's actual auth mode: an unproxied daemon
+// launches with no ANTHROPIC_AUTH_TOKEN (Claude Code's own login), so the
+// listing carries none either, and a proxied launch's listing still uses the
+// placeholder token.
+func TestClaudeListingAuthModeMatchesTheLocalLaunch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_URL", "")
+	t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
+	for _, tc := range []struct {
+		name        string
+		proxyURL    string
+		wantListing string
+		wantLaunch  string
+	}{
+		{"unproxied local daemon", "", "UNSET", "UNSET"},
+		{"proxied local daemon", "http://127.0.0.1:1/", "listing", "boot-secret"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, logPath := authLoggingClaude(t)
+			ctrl := newTestController(t)
+			ctrl.proxyURL, ctrl.proxyToken = tc.proxyURL, "boot-secret"
+			servers := []string{"claude_docs"}
+			tools := []string{"Skill"}
+			res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+				Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+				Model: "anthropic/sonnet-latest", ClaudeMCPServers: &servers, ClaudeTools: &tools,
+			}, users.Identity{})
+			ck.Require().NoError(err, "spawn claude child")
+			lines := waitLogLines(t, logPath, 2)
+			ck.Eq("listing token="+tc.wantListing, lines[0], "the listing auth mode matches the launch")
+			ck.Eq("launch token="+tc.wantLaunch, lines[1], "the launch auth mode")
+
+			// ListClaudeTools uses the same auth mode when it lists again.
+			ctrl.claudeListings.mu.Lock()
+			ctrl.claudeListings.entries = nil
+			ctrl.claudeListings.mu.Unlock()
+			_, err = ctrl.ListClaudeTools(t.Context(), res.ChildID, true)
+			ck.Require().NoError(err, "ListClaudeTools")
+			lines = waitLogLines(t, logPath, 3)
+			ck.Eq("listing token="+tc.wantListing, lines[2], "ListClaudeTools runs in the same auth mode")
+		})
+	}
+}
+
+// ExtraArgs carrying --disallowedTools is last-wins and replaces the deny list
+// the selection resolved, so the launch warns about it.
+func TestClaudeToolsExtraArgsDisallowedToolsWarns(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_URL", "")
+	ctrl := newTestController(t)
+	stubClaudeListing(ctrl, claudeListingInventory())
+	servers := []string{"claude_docs"}
+	tools := []string{"Skill"}
+	_, warnings, err := spawnLocalClaude(t, ctrl, func(req *protocol.SpawnRequest) {
+		req.ClaudeMCPServers = &servers
+		req.ClaudeTools = &tools
+		req.ExtraArgs = []string{"--disallowedTools", "WebSearch"}
+	})
+	ck.Require().NoError(err, "spawn")
+	want := "extra_args --disallowedTools replaces the claude_mcp_servers deny list; Claude Code MCP servers this agent was not chosen to use can load"
+	ck.True(containsString(warnings, want), "spawn warnings = %v, want the override warning", warnings)
+
+	// No deny list resolved, or no flag in extra_args, means no warning.
+	all := []string{"all"}
+	req := protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+		ClaudeMCPServers: &all, ExtraArgs: []string{"--disallowedTools=WebSearch"},
+	}
+	var quiet []string
+	ctrl.resolveClaudeLaunch(context.Background(), &req, "c_all", "", nil, &quiet)
+	ck.Len(quiet, 0, "an empty deny list has nothing to warn about")
+	req2 := protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), Model: "anthropic/sonnet-latest",
+		ClaudeMCPServers: &servers,
+	}
+	ctrl.resolveClaudeLaunch(context.Background(), &req2, "c_noflag", "", nil, &quiet)
+	ck.Len(quiet, 0, "without the flag there is no warning")
 }
 
 // TestListClaudeTools pins the Control RPC's daemon side: only a claude child

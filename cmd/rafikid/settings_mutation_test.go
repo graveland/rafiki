@@ -1021,6 +1021,62 @@ func TestSetChildSettingsClaudeSelectionStoresAndEchoes(t *testing.T) {
 	ck.Nil(writer.last().ClaudeMCPServers, "absent servers write no server column")
 }
 
+// An extra_args flag that wins over the selection flags makes a tool-selection
+// edit a stored choice the process would not run with, so the edit is refused
+// naming the flag; --mcp-config still allows the edit.
+func TestSetChildSettingsClaudeSelectionRefusedWhileExtraArgsOwnsTheFlags(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+	servers := []string{"linear"}
+	tools := []string{"Skill"}
+	for _, tc := range []struct {
+		name   string
+		status protocol.Status
+		extra  []string
+		change protocol.SettingsChange
+		want   string
+	}{
+		{"servers with --tools", protocol.StatusIdle, []string{"--tools=Skill"},
+			protocol.SettingsChange{ClaudeMCPServers: &servers},
+			"claude_mcp_servers cannot be changed while extra_args carries --tools"},
+		{"tools with --strict-mcp-config", protocol.StatusIdle, []string{"--strict-mcp-config"},
+			protocol.SettingsChange{ClaudeTools: &tools},
+			"claude_tools cannot be changed while extra_args carries --strict-mcp-config"},
+		{"exited child keeps its extra_args", protocol.StatusExited, []string{"--tools", "Skill"},
+			protocol.SettingsChange{ClaudeTools: &tools},
+			"claude_tools cannot be changed while extra_args carries --tools"},
+		{"both lists names the servers field", protocol.StatusIdle, []string{"-strict-mcp-config"},
+			protocol.SettingsChange{ClaudeMCPServers: &servers, ClaudeTools: &tools},
+			"claude_mcp_servers cannot be changed while extra_args carries --strict-mcp-config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			id := "c_extra_" + strings.ReplaceAll(tc.name, " ", "_")
+			c.st.Insert(&childstore.Session{
+				ChildID: id, Kind: protocol.KindClaude, Status: tc.status,
+				StartedAt: time.Now(), ExtraArgs: tc.extra,
+				ClaudeMCPServers: []string{"claude_docs"}, ClaudeTools: []string{"Skill"},
+			})
+			_, err := c.SetChildSettings(context.Background(), id, tc.change)
+			ck.Eq(tc.want, wantInvalidArgs(t, err), "refusal")
+			ck.Eq(0, writer.calls(), "a refused edit writes nothing")
+			snap := settingsSnapshot(t, c, id)
+			ck.EqDeep([]string{"claude_docs"}, snap.ClaudeMCPServers, "servers left as stored")
+		})
+	}
+
+	// --mcp-config does not replace the selection flags, so an edit is stored.
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_extra_mcp_config", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		StartedAt: time.Now(), ExtraArgs: []string{"--mcp-config", "/tmp/mcp.json"},
+	})
+	_, err := c.SetChildSettings(context.Background(), "c_extra_mcp_config", protocol.SettingsChange{ClaudeTools: &tools})
+	ck.Require().NoError(err, "--mcp-config leaves the selection flags in charge")
+	ck.EqDeep([]string{"Skill"}, settingsSnapshot(t, c, "c_extra_mcp_config").ClaudeTools, "tools stored")
+	ck.Eq(1, writer.calls(), "the allowed edit persisted")
+}
+
 // TestSetChildSettingsClaudeSelectionRefusals pins the kind gate and the
 // validation: both happen before anything is stored.
 func TestSetChildSettingsClaudeSelectionRefusals(t *testing.T) {

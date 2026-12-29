@@ -1481,6 +1481,150 @@ func TestClaudeRelaunchTailRowStaysHeldAcrossTheTurnsIdle(t *testing.T) {
 	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), "tail-row"), "the tail frame is delivered exactly once")
 }
 
+// A daemon-pushed row whose delivery passed the hold check before a relaunch
+// set it must not be written to the process about to stop: the mark rechecks
+// the hold, leaves the row pending, and the replacement receives it once.
+func TestClaudeRelaunchPushedMessagePastHoldCheckIsNotLost(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchStdinClaude(t)
+	raw, rerr := os.ReadFile(script)
+	ck.Require().NoError(rerr, "read fake")
+	body := strings.Replace(string(raw), `printf '%s\n' "$line" >>`, `printf '%s %s\n' "$$" "$line" >>`, 1)
+	ck.NotEq(string(raw), body, "the fake logs the writing pid")
+	ck.Require().NoError(os.WriteFile(script, []byte(body), 0o755), "rewrite fake")
+	ctrl := newTestController(t)
+	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	gate := &blockingCompactStore{blockAt: 3, entered: make(chan struct{}), release: make(chan struct{})}
+	ctrl.compactions = gate
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	inSend, goSend := make(chan struct{}), make(chan struct{})
+	first := true
+	ctrl.sendFrameFn = func(childID string, f json.RawMessage) error {
+		if first {
+			first = false
+			close(inSend)
+			<-goSend
+		}
+		return ctrl.sendFrame(childID, f)
+	}
+	const marker = "job-exit-notice"
+	_, err = ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{
+		ChildID: id, Mode: inbox.ModePrompt, Text: marker, Source: "subagents",
+	})
+	ck.Require().NoError(err, "accept a pushed row")
+	done := make(chan error, 1)
+	go func() { done <- ctrl.inbox.Deliver(context.Background(), id, "subagents") }()
+	<-inSend // past deliverInbox's hold check, before the mark
+	gate.armed.Store(true)
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit claude_tools")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never reached its claim window")
+	}
+	// prepare has already read userFramePending=false; let the parked write try.
+	close(goSend)
+	ck.ErrorIs(<-done, errInboxRelaunchHeld, "the write is refused once the hold is seen")
+	ck.NotStrContains(readFileOrEmpty(stdinLog), marker, "nothing is written to the process about to stop")
+	close(gate.release)
+
+	newPid := relaunchWaitIdle(t, ctrl, id, oldPid)
+	wroteBy := func(pid int) bool {
+		for _, line := range strings.Split(readFileOrEmpty(stdinLog), "\n") {
+			if strings.HasPrefix(line, fmt.Sprintf("%d ", pid)) && strings.Contains(line, marker) {
+				return true
+			}
+		}
+		return false
+	}
+	awaitWithin(t, 15*time.Second, "the pushed row reaches the replacement", func() bool { return wroteBy(newPid) })
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the pushed row is delivered exactly once")
+	ck.False(wroteBy(oldPid), "the stopped process never received the row")
+	pend, perr := ctrl.inboxStore.Pending(context.Background(), id)
+	ck.Require().NoError(perr, "pending rows")
+	ck.Len(pend, 0, "the row is consumed once the replacement took it")
+}
+
+// A cold listing is warmed before the old process is stopped, so the child is
+// not down while a 45-second listing runs; the relaunch proceeds when it ends.
+func TestClaudeRelaunchWarmsListingBeforeStopping(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog := argvLoggingClaude(t)
+	ctrl := newTestController(t)
+	var calls atomic.Int32
+	var block atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	ctrl.claudeToolListingFetch = func(ctx context.Context, target claudeListingTarget) (*claudetools.Inventory, error) {
+		calls.Add(1)
+		if block.Load() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	ctrl.claudeListings.mu.Lock()
+	ctrl.claudeListings.entries = nil
+	ctrl.claudeListings.mu.Unlock()
+	block.Store(true)
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit claude_tools")
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never started its listing")
+	}
+	time.Sleep(250 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, ctrl, id), "the old process stays alive while the listing runs")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "nothing is stopped or launched while the listing runs")
+	close(release)
+
+	newPid := relaunchWaitIdle(t, ctrl, id, oldPid)
+	ck.NotEq(oldPid, newPid, "the relaunch proceeds after the listing")
+	lines := relaunchArgvLines(t, argvLog, 2)
+	ck.Eq("Skill,WebSearch", relaunchArgvFlag(lines[1], "--tools"), "the relaunch runs the new tools")
+	ck.StrContains(lines[1], "mcp__claude_ai_Notion", "the relaunch keeps denying the unselected servers")
+	ck.Eq(int32(2), calls.Load(), "the listing ran once at spawn and once warmed before the stop")
+}
+
 // A daemon-pushed row deferred by the hold is delivered once after a
 // successful resume (every source is drained, not only direct messages).
 func TestClaudeRelaunchPushedRowDeferredThenResumed(t *testing.T) {

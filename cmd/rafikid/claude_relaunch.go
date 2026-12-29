@@ -281,6 +281,9 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 	if !remote && c.claudeExecutorRouted() {
 		return false, errors.New("original local Claude execution mode is no longer available")
 	}
+	// Warm the listing this launch will need before the stop, so a cold
+	// listing does not hold the child down between the stop and the resume.
+	c.warmClaudeToolListing(ctx, snap, change.model)
 	// The stop is the first half of a restart: a pending rate-limit
 	// auto-resume must survive it and fire against the resumed child.
 	ctx = context.WithValue(ctx, claudeRelaunchStopKey{}, true)

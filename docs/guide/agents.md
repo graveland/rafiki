@@ -476,6 +476,12 @@ provides to the child (your definitions and the daemon's central entries,
 reached through the `/mcp/s/<name>` gateway, see [MCP servers and
 OAuth](#mcp-servers-and-oauth)), never the ones Claude Code loads itself.
 
+`extra_args` is appended after the selection's flags: `--tools` or
+`--strict-mcp-config` there wins, so editing `claude_mcp_servers` or
+`claude_tools` on that child is refused naming the flag, and `--disallowedTools`
+there replaces the resolved server deny list (the launch warns about it). See
+[Claude Code's own tools](claude-code.md#claude-codes-own-tools).
+
 ## Context breakdown
 
 `rafiki context <id|name>` prints what the agent's last completed request

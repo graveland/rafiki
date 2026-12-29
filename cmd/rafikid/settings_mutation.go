@@ -118,12 +118,25 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		newClaudeTools   []string
 	)
 	if change.ClaudeMCPServers != nil || change.ClaudeTools != nil {
+		field := "claude_mcp_servers"
+		if change.ClaudeMCPServers == nil {
+			field = "claude_tools"
+		}
 		if snap.Kind != protocol.KindClaude {
-			msg := "claude_mcp_servers applies only to claude children"
-			if change.ClaudeMCPServers == nil {
-				msg = "claude_tools applies only to claude children"
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrInvalidArgs,
+				Message: field + " applies only to claude children",
 			}
-			return protocol.SettingsResult{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: msg}
+		}
+		// ExtraArgs is appended last, so a caller's --tools or
+		// --strict-mcp-config wins over the selection flags a relaunch would
+		// emit. Refuse the edit rather than store a selection the process does
+		// not run with; --mcp-config does not override either flag.
+		if flag := claudeToolSelectionOverrideFlag(snap.ExtraArgs); flag != "" {
+			return protocol.SettingsResult{}, &connectapi.ControllerError{
+				Code:    protocol.ErrInvalidArgs,
+				Message: fmt.Sprintf("%s cannot be changed while extra_args carries %s", field, flag),
+			}
 		}
 		if change.ClaudeMCPServers != nil {
 			newClaudeServers = claudeOptionList(change.ClaudeMCPServers)
