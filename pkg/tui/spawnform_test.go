@@ -2216,7 +2216,7 @@ func TestSpawnFormClaudeToolsChecklistWithoutBaselineAdoptsListingChosen(t *test
 	ck.Nil(req.GetClaudeTools(), "an unchanged checklist sends nothing")
 
 	// Unchecking the chosen server keeps an explicit none, not all-but-one.
-	p = openPlannedChecklist(t, c)
+	openPlannedChecklist(t, c)
 	c.handleKey(keyMsg("down"))
 	c.handleKey(keyMsg("space"))
 	_, _ = c.handleKey(ctrlKey('s'))
