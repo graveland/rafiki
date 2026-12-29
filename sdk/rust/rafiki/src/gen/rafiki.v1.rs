@@ -1453,17 +1453,19 @@ pub struct SpawnRequest {
     /// claude_mcp_servers names which of Claude Code's own MCP servers a claude
     /// child gets: server names, or server/tool. TRI-STATE: absent (no
     /// StringList) takes the preset's, then the daemon's default, which is
-    /// everything Claude Code loads; present-and-empty is none; a list is those
-    /// servers and tools; the single entry "all" keeps everything. Refused for
-    /// other kinds. Child-allowed because it grants nothing the launch account
-    /// does not already have.
+    /// claude_docs for a top-level child and none for a subagent;
+    /// present-and-empty is none; a list is those servers and tools; the single
+    /// entry "all" keeps everything. Refused for other kinds. Child-allowed
+    /// because it grants nothing the launch account does not already have.
     #[prost(message, optional, tag = "45")]
     pub claude_mcp_servers: ::core::option::Option<StringList>,
     /// claude_tools names which of Claude Code's built-in tools a claude child
     /// gets. TRI-STATE: absent takes the preset's, then the daemon's default,
-    /// which is every built-in; present-and-empty is none; a list is those
-    /// tools; "all" keeps everything. Refused for other kinds. Child-allowed
-    /// because it grants nothing the launch account does not already have.
+    /// which is Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's file
+    /// and shell tools when the child uses the native workspace mode;
+    /// present-and-empty is none; a list is those tools; "all" keeps everything.
+    /// Refused for other kinds. Child-allowed because it grants nothing the
+    /// launch account does not already have.
     #[prost(message, optional, tag = "46")]
     pub claude_tools: ::core::option::Option<StringList>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
@@ -2108,8 +2110,10 @@ pub struct ListClaudeToolsRequest {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ClaudeTool {
+    /// name is the tool's name without the mcp__<server>__ prefix.
     #[prost(string, tag = "1")]
     pub name: ::prost::alloc::string::String,
+    /// bytes is the length of the compact tool schema JSON in bytes.
     #[prost(int64, tag = "2")]
     pub bytes: i64,
 }

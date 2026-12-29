@@ -50,8 +50,8 @@ type Record struct {
 	MCPServers  []string          // TRI-STATE, same rule
 	// ClaudeMCPServers and ClaudeTools are the claude child's selection of
 	// Claude Code's own MCP servers and built-in tools. TRI-STATE, same rule as
-	// the allowlists above: nil = no choice stored (the child keeps everything
-	// Claude Code loads), non-nil empty = none, non-empty = those names.
+	// the allowlists above: nil = the preset does not state it (the spawn
+	// default applies), non-nil empty = none, non-empty = those names.
 	ClaudeMCPServers []string // TRI-STATE, same rule
 	ClaudeTools      []string // TRI-STATE, same rule
 	// Pins are unresolved and additive at spawn; nil and empty are equivalent.

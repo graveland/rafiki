@@ -270,10 +270,12 @@ impl Client {
     /// `claude_mcp_servers` names which of Claude Code's own MCP servers a
     /// claude child gets: server names, or `server/tool`. TRI-STATE through
     /// the `StringList` wrapper: absent takes the preset's, then the daemon's
-    /// default (everything Claude Code loads), an empty one means none, a list
-    /// is that selection, and `all` keeps everything. `claude_tools` makes the
-    /// same choice for Claude Code's built-in tools. Both are refused for
-    /// other kinds.
+    /// default (`claude_docs` for a top-level child, none for a subagent), an
+    /// empty one means none, a list is that selection, and `all` keeps
+    /// everything. `claude_tools` makes the same choice for Claude Code's
+    /// built-in tools; its default is `Skill`, `WebSearch`, `WebFetch` and
+    /// `TaskStop`, plus Claude Code's file and shell tools in native workspace
+    /// mode. Both are refused for other kinds.
     ///
     /// Set `req.pins` to a list of [`pb::PinSpec`] values to pass pinned
     /// instructions to the child. Each sets exactly one of `text` and

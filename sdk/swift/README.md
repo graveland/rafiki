@@ -114,8 +114,11 @@ A claude child's own tool selection is `claudeMcpServers` and `claudeTools` on
 `Rafiki_V1_SetSettingsRequest` (7 and 8), and `Rafiki_V1_ChildSummary` reports
 the stored selection (40 and 41). Each is a `StringList` message whose presence
 is the tri-state: absent takes the preset's value and then the daemon's
-default (everything Claude Code loads), an empty message means none, and a list
-means exactly those servers or tools (`all` keeps everything).
+default (`claude_docs` for a top-level child and none for a subagent for
+servers; `Skill`, `WebSearch`, `WebFetch` and `TaskStop`, plus Claude Code's
+file and shell tools in native workspace mode, for tools), an empty message
+means none, and a list means exactly those servers or tools (`all` keeps
+everything).
 
 `stream` opens one server stream and yields `StreamItem`: `.opened` with the
 `Date` header parsed when there is one, then `.message` for each message.

@@ -216,10 +216,12 @@ that set. Child-allowed: a child can only narrow what it inherited.
 `SpawnRequest.claude_mcp_servers` (45) names which of Claude Code's own MCP
 servers a claude child gets: server names, or `server/tool`. TRI-STATE through
 the same `StringList` wrapper: `None` takes the preset's, then the daemon's
-default (everything Claude Code loads); an empty `items` list means none; a
-list is that selection; and `["all"]` keeps everything. `claude_tools` (46)
-makes the same choice for Claude Code's built-in tools. Both are refused for
-other kinds. `PresetRow.claude_mcp_servers` (28) and `claude_tools` (29) hold
+default (`claude_docs` for a top-level child, none for a subagent); an empty
+`items` list means none; a list is that selection; and `["all"]` keeps
+everything. `claude_tools` (46) makes the same choice for Claude Code's
+built-in tools; its default is `Skill`, `WebSearch`, `WebFetch` and `TaskStop`,
+plus Claude Code's file and shell tools in native workspace mode. Both are
+refused for other kinds. `PresetRow.claude_mcp_servers` (28) and `claude_tools` (29) hold
 the preset's selection, `SetSettingsRequest.claude_mcp_servers` (7) and
 `claude_tools` (8) change a child's, and `ChildSummary.claude_mcp_servers`
 (40) and `claude_tools` (41) report the stored selection with the same

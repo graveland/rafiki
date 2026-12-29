@@ -3382,16 +3382,18 @@ type SpawnRequest struct {
 	// claude_mcp_servers names which of Claude Code's own MCP servers a claude
 	// child gets: server names, or server/tool. TRI-STATE: absent (no
 	// StringList) takes the preset's, then the daemon's default, which is
-	// everything Claude Code loads; present-and-empty is none; a list is those
-	// servers and tools; the single entry "all" keeps everything. Refused for
-	// other kinds. Child-allowed because it grants nothing the launch account
-	// does not already have.
+	// claude_docs for a top-level child and none for a subagent;
+	// present-and-empty is none; a list is those servers and tools; the single
+	// entry "all" keeps everything. Refused for other kinds. Child-allowed
+	// because it grants nothing the launch account does not already have.
 	ClaudeMcpServers *StringList `protobuf:"bytes,45,opt,name=claude_mcp_servers,json=claudeMcpServers,proto3" json:"claude_mcp_servers,omitempty"`
 	// claude_tools names which of Claude Code's built-in tools a claude child
 	// gets. TRI-STATE: absent takes the preset's, then the daemon's default,
-	// which is every built-in; present-and-empty is none; a list is those
-	// tools; "all" keeps everything. Refused for other kinds. Child-allowed
-	// because it grants nothing the launch account does not already have.
+	// which is Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's file
+	// and shell tools when the child uses the native workspace mode;
+	// present-and-empty is none; a list is those tools; "all" keeps everything.
+	// Refused for other kinds. Child-allowed because it grants nothing the
+	// launch account does not already have.
 	ClaudeTools *StringList `protobuf:"bytes,46,opt,name=claude_tools,json=claudeTools,proto3" json:"claude_tools,omitempty"`
 	// The three budgets are optional because zero and unset differ, in OPPOSITE
 	// directions per field: unset max_depth means 1 and zero means "may not
@@ -6598,9 +6600,11 @@ func (x *ListClaudeToolsRequest) GetRefresh() bool {
 }
 
 type ClaudeTool struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Bytes         int64                  `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// name is the tool's name without the mcp__<server>__ prefix.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// bytes is the length of the compact tool schema JSON in bytes.
+	Bytes         int64 `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

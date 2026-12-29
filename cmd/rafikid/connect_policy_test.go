@@ -607,6 +607,62 @@ func TestProviderLoginRPCsAreUserOnly(t *testing.T) {
 	}
 }
 
+// TestListClaudeToolsIsUserOnly pins the VALUE of the ListClaudeTools policy
+// row: the completeness walk accepts any in-range class, so a flip to
+// childScoped would keep it green while letting a child credential list another
+// agent's Claude Code tools. The owner-isolation half is
+// TestListClaudeToolsIsOwnerGuarded (connect_ownerguard_test.go).
+func TestListClaudeToolsIsUserOnly(t *testing.T) {
+	c := assert.NewCollecting(t)
+	got := policyFor(controlProcedurePrefix + "ListClaudeTools")
+	c.Eq(policyUserOnly, got, "policyFor(Control.ListClaudeTools) = %v, want policyUserOnly", got)
+}
+
+// TestListClaudeToolsRefusesEveryChildCredential checks the gate and the
+// mounted proxy-face route: every child credential shape, a {notify} token and
+// the empty identity are refused, while a user credential reaches the handler
+// (Unavailable, because no lister is wired here).
+func TestListClaudeToolsRefusesEveryChildCredential(t *testing.T) {
+	c := assert.NewCollecting(t)
+	procedure := controlProcedurePrefix + "ListClaudeTools"
+	for _, id := range []*server.Identity{
+		{UserID: "u1", ChildID: "c_child", Via: server.ProvenanceChildToken},
+		{UserID: "u1", Via: server.ProvenanceChildAttributed},
+		{},
+	} {
+		ctx := server.WithIdentity(context.Background(), id)
+		err := authorizeControlProcedure(ctx, procedure)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s with a %s credential: %v, want", procedure, childCredentialKind(id), err)
+	}
+	notifyCtx := server.WithIdentity(context.Background(),
+		&server.Identity{UserID: "u1", TokenID: "tok-1", Via: server.ProvenanceNotify})
+	err := authorizeControlProcedure(notifyCtx, procedure)
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s with a notify-scoped token: %v, want", procedure, err)
+	c.NoError(authorizeControlProcedure(server.WithIdentity(context.Background(),
+		&server.Identity{UserID: "u1", Username: "brent", Via: server.ProvenanceUser}), procedure),
+		"%s must admit a real user credential", procedure)
+	c.NoError(authorizeControlProcedure(context.Background(), procedure),
+		"%s must admit the unix socket's nil identity", procedure)
+
+	client := proxyFaceConnectRoute(t)
+	call := func(set func(h http.Header)) error {
+		req := connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{ChildId: "c_child"})
+		set(req.Header())
+		_, err := client.ListClaudeTools(context.Background(), req)
+		return err
+	}
+	for _, cred := range childCredentials() {
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(call(cred.set)),
+			"ListClaudeTools over the mounted route with %s", cred.name)
+	}
+	err = call(func(h http.Header) {})
+	c.Eq(connect.CodeUnauthenticated, connect.CodeOf(err),
+		"ListClaudeTools over the mounted route with no credential")
+	err = call(func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) })
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(err),
+		"ListClaudeTools over the mounted route with the user token")
+}
+
 // TestMcpLoginRPCsRefuseEveryChildCredential is the same gate-level assertion
 // for the three MCP OAuth verbs, and it matters for a sharper reason: an MCP
 // grant is spendable by the owner's CHILDREN, so a child that got past this gate

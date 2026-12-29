@@ -523,15 +523,17 @@ type SpawnRequest struct {
 	// ClaudeMCPServers, for a claude child, selects which of Claude Code's own
 	// MCP servers the child gets: server names, or server/tool. TRI-STATE, the
 	// rule the preset allowlists follow: nil means no choice (the preset's value,
-	// then the daemon's default, everything Claude Code loads); non-nil empty
-	// means none; a list means those names or tools; the single entry "all"
-	// keeps everything. Refused for other kinds. Child-allowed on the Connect
-	// wire (SpawnRequest.claude_mcp_servers = 45): it grants nothing the launch
-	// account does not already have.
+	// then the daemon's default, claude_docs for a top-level child and none for
+	// a subagent); non-nil empty means none; a list means those names or tools;
+	// the single entry "all" keeps everything. Refused for other kinds.
+	// Child-allowed on the Connect wire (SpawnRequest.claude_mcp_servers = 45):
+	// it grants nothing the launch account does not already have.
 	ClaudeMCPServers *[]string `json:"claudeMcpServers,omitempty"`
 
 	// ClaudeTools, for a claude child, selects which of Claude Code's built-in
-	// tools the child gets, with the same tri-state as ClaudeMCPServers.
+	// tools the child gets, with the same tri-state as ClaudeMCPServers. Its
+	// default is Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's
+	// file and shell tools when the child uses the native workspace mode.
 	// Refused for other kinds. Child-allowed on the Connect wire
 	// (SpawnRequest.claude_tools = 46): it grants nothing the launch account
 	// does not already have.

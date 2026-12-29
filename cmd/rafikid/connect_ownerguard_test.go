@@ -86,6 +86,17 @@ func TestMcpLoginRPCsAreOwnerExempt(t *testing.T) {
 	}
 }
 
+// TestListClaudeToolsIsOwnerGuarded pins the VALUE of ListClaudeTools's
+// owner-isolation class: the completeness walk accepts any in-range class, so a
+// flip to ownerExempt would leave it green while a non-admin user could list
+// another user's agents. The policy half is TestListClaudeToolsIsUserOnly
+// (connect_policy_test.go).
+func TestListClaudeToolsIsOwnerGuarded(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Eq(ownerGuarded, ownerIsolationTable["ListClaudeTools"],
+		"ownerIsolationTable[%q] = %v, want ownerGuarded", "ListClaudeTools", ownerIsolationTable["ListClaudeTools"])
+}
+
 // TestProviderKeyRPCsOwnerIsolation pins the owner-isolation class and reason
 // of the five provider-key verbs: all five are ownerExempt because the owner is
 // the caller's own user id and no request field names one, while the policy

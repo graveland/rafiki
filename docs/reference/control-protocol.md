@@ -2430,9 +2430,11 @@ does not already have. `claude_mcp_servers` names which of Claude Code's own
 MCP servers a claude child gets: server names, or `server/tool`.
 `claude_tools` names its built-in tools. Both are TRI-STATE through the
 wrapper: absent takes the preset's selection, then the daemon's default
-(everything Claude Code loads); present-and-empty means none; a list is that
-selection; and the single entry `all` keeps everything. Both are refused for
-a kind other than claude. `buildProtocolSpawnRequest`
+(`claude_docs` for a top-level child and none for a subagent for servers;
+`Skill`, `WebSearch`, `WebFetch` and `TaskStop`, plus Claude Code's file and
+shell tools in native workspace mode, for tools); present-and-empty means
+none; a list is that selection; and the single entry `all` keeps everything.
+Both are refused for a kind other than claude. `buildProtocolSpawnRequest`
 (`cmd/rafikid/connect_adapters.go`) copies both pointers verbatim onto
 `protocol.SpawnRequest`, and the snapshot-to-summary mapping copies the
 stored selection back onto `ChildSummary` (§"Claude's own tools").
@@ -3518,8 +3520,9 @@ child's own tool selection (`claude_mcp_servers` 28, `claude_tools` 29) and
 its `secrets` (25) are tri-state through the `StringList` wrapper: proto3
 cannot mark a
 repeated field optional, so an ABSENT message means unset (for the allowlists
-the kind's default, everything; for `secrets` the preset does not set it, so
-the spawn inherits its spawner's set), PRESENT-AND-EMPTY means none, and a
+the kind's default, everything; for `secrets`, `claude_mcp_servers` and
+`claude_tools` the preset does not set it, so the spawn default applies),
+PRESENT-AND-EMPTY means none, and a
 list means exactly those. `secrets` is stored as patterns and resolved once at
 spawn, never expanded (§"Secret definitions"). Collapsing the
 first two turns "all tools" into "no tools", so the daemon's conversions
@@ -4417,9 +4420,12 @@ It is carried as two `StringList` fields everywhere: `SpawnRequest` (45, 46),
 and `ChildSummary` (40, 41). `claude_mcp_servers` names Claude Code's own MCP
 servers by server name, or by `server/tool`; `claude_tools` names its built-in
 tools. Both are TRI-STATE through the wrapper: absent takes the preset's
-selection, then the daemon's default (everything Claude Code loads), and
-present-and-empty means none; a list is that selection, and the single entry
-`all` keeps everything. Both are refused for a kind other than claude.
+selection, then the daemon's default (`claude_docs` for a top-level child and
+none for a subagent for servers; `Skill`, `WebSearch`, `WebFetch` and
+`TaskStop`, plus Claude Code's file and shell tools in native workspace mode,
+for tools), and present-and-empty means none; a list is that selection, and
+the single entry `all` keeps everything. Both are refused for a kind other
+than claude.
 `ListClaudeTools` lists what Claude Code would load for a claude child on the
 machine it runs on, with `refresh` asking the machine again rather than
 answering from the last listing; no model is called. `buildProtocolSpawnRequest`

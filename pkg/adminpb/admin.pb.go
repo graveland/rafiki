@@ -614,10 +614,13 @@ func (x *QueryLaunchResponse) GetOutcome() LaunchOutcome {
 	return LaunchOutcome_LAUNCH_OUTCOME_UNKNOWN
 }
 
+// ClaudeTool is one tool of a server or one built-in tool.
 type ClaudeTool struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
-	Bytes         int64                  `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// name is the tool's name without the mcp__<server>__ prefix.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// bytes is the length of the compact tool schema JSON in bytes.
+	Bytes         int64 `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -666,11 +669,14 @@ func (x *ClaudeTool) GetBytes() int64 {
 	return 0
 }
 
+// ClaudeMcpServer is one MCP server Claude Code would load on the machine.
 type ClaudeMcpServer struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// name is Claude Code's own name for the server.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
 	// status is Claude Code's own word, such as connected or needs-auth.
-	Status        string        `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	Status string `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	// tools are the tools the server exposes.
 	Tools         []*ClaudeTool `protobuf:"bytes,3,rep,name=tools,proto3" json:"tools,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -728,10 +734,14 @@ func (x *ClaudeMcpServer) GetTools() []*ClaudeTool {
 }
 
 type ListClaudeToolsRequest struct {
-	state           protoimpl.MessageState `protogen:"open.v1"`
-	Cwd             string                 `protobuf:"bytes,1,opt,name=cwd,proto3" json:"cwd,omitempty"`
-	Model           string                 `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
-	PassthroughAuth bool                   `protobuf:"varint,3,opt,name=passthrough_auth,json=passthroughAuth,proto3" json:"passthrough_auth,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// cwd is the directory whose Claude Code configuration is listed.
+	Cwd string `protobuf:"bytes,1,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	// model is the model the child would run with.
+	Model string `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
+	// passthrough_auth says whether the listing uses Claude Code's own
+	// subscription credential as the child would.
+	PassthroughAuth bool `protobuf:"varint,3,opt,name=passthrough_auth,json=passthroughAuth,proto3" json:"passthrough_auth,omitempty"`
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -788,9 +798,11 @@ func (x *ListClaudeToolsRequest) GetPassthroughAuth() bool {
 }
 
 type ListClaudeToolsResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Servers       []*ClaudeMcpServer     `protobuf:"bytes,1,rep,name=servers,proto3" json:"servers,omitempty"`
-	Builtins      []*ClaudeTool          `protobuf:"bytes,2,rep,name=builtins,proto3" json:"builtins,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// servers are the MCP servers Claude Code would load.
+	Servers []*ClaudeMcpServer `protobuf:"bytes,1,rep,name=servers,proto3" json:"servers,omitempty"`
+	// builtins are Claude Code's built-in tools.
+	Builtins      []*ClaudeTool `protobuf:"bytes,2,rep,name=builtins,proto3" json:"builtins,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

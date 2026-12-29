@@ -205,8 +205,9 @@ c.stop(child)                             # graceful, then the kill ladder;
 
 # Presets (owner-scoped; a child credential may read, only a user may put).
 # put_preset takes a PresetRow or `rafiki preset get -j`'s dict shape:
-# tools/skills/mcp_servers/claude_mcp_servers/claude_tools/secrets absent = the
-# kind's default, [] = none.
+# tools/skills/mcp_servers absent = the kind's default, [] = none.
+# claude_mcp_servers/claude_tools/secrets absent = the preset does not set it
+# (the spawn default applies), [] = none.
 # provider_keys absent = the preset does not set it, {} = an explicit empty
 # selection; a child credential never sees a preset's key names.
 seats = c.list_presets("review:")         # latest live row per name
@@ -254,8 +255,10 @@ mcp_child = c.spawn(preset="impl", mcp_servers=["all", "linear-*"])
 
 # `claude_mcp_servers` names which of Claude Code's own MCP servers a claude
 # child gets: server names, or server/tool. None takes the preset's, then the
-# daemon's default (everything Claude Code loads), [] means none, and ["all"]
-# keeps everything. `claude_tools` does the same for its built-in tools.
+# daemon's default (claude_docs for a top-level child, none for a subagent),
+# [] means none, and ["all"] keeps everything. `claude_tools` does the same for
+# its built-in tools (default Skill, WebSearch, WebFetch and TaskStop, plus
+# Claude Code's file and shell tools in native workspace mode).
 claude_child = c.spawn(preset="impl", kind="claude", claude_mcp_servers=["linear", "docs/tool"],
                        claude_tools=["all"])
 

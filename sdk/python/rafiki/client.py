@@ -588,10 +588,13 @@ class Client:
         ``claude_mcp_servers`` names which of Claude Code's own MCP servers a
         claude child gets: server names, or ``server/tool``. TRI-STATE:
         ``None`` leaves the field absent (the preset's, then the daemon's
-        default, everything Claude Code loads); ``[]`` means none; a list is
-        that selection; ``["all"]`` keeps everything. Refused for other
-        kinds. ``claude_tools`` makes the same choice for Claude Code's
-        built-in tools. A bare string raises ``TypeError``.
+        default: ``claude_docs`` for a top-level child, none for a subagent);
+        ``[]`` means none; a list is that selection; ``["all"]`` keeps
+        everything. Refused for other kinds. ``claude_tools`` makes the same
+        choice for Claude Code's built-in tools; its default is ``Skill``,
+        ``WebSearch``, ``WebFetch`` and ``TaskStop``, plus Claude Code's file
+        and shell tools in native workspace mode. A bare string raises
+        ``TypeError``.
 
         ``provider_keys`` selects which stored key each provider uses, as a
         dict mapping provider name to key name (or ``"central"`` for the
@@ -2815,8 +2818,9 @@ def _preset_from_dict(d: dict) -> _gen.control_pb.PresetRow:
         raise ValueError("preset: unknown field(s) %s" % ", ".join(unknown))
     kw = {k: v for k, v in d.items() if k not in _PRESET_READ_ONLY}
     for k in _PRESET_LISTS:
-        # Tri-state: absent/None stays None (the kind's default, everything);
-        # a list — empty included — is an explicit allowlist.
+        # Tri-state: absent/None stays None (the kind's default for the
+        # allowlists; the preset does not set it for secrets and claude tools);
+        # a list, empty included, is an explicit allowlist.
         if kw.get(k) is not None:
             kw[k] = _gen.control_pb.StringList(items=[str(x) for x in kw[k]])
     if kw.get("pins") is not None:

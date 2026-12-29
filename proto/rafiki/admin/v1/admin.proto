@@ -139,19 +139,36 @@ message QueryLaunchResponse {
   LaunchOutcome outcome = 3;
 }
 
-message ClaudeTool { string name = 1; int64 bytes = 2; }
+// ClaudeTool is one tool of a server or one built-in tool.
+message ClaudeTool {
+  // name is the tool's name without the mcp__<server>__ prefix.
+  string name = 1;
+  // bytes is the length of the compact tool schema JSON in bytes.
+  int64 bytes = 2;
+}
+
+// ClaudeMcpServer is one MCP server Claude Code would load on the machine.
 message ClaudeMcpServer {
+  // name is Claude Code's own name for the server.
   string name = 1;
   // status is Claude Code's own word, such as connected or needs-auth.
   string status = 2;
+  // tools are the tools the server exposes.
   repeated ClaudeTool tools = 3;
 }
+
 message ListClaudeToolsRequest {
+  // cwd is the directory whose Claude Code configuration is listed.
   string cwd = 1;
+  // model is the model the child would run with.
   string model = 2;
+  // passthrough_auth says whether the listing uses Claude Code's own
+  // subscription credential as the child would.
   bool passthrough_auth = 3;
 }
 message ListClaudeToolsResponse {
+  // servers are the MCP servers Claude Code would load.
   repeated ClaudeMcpServer servers = 1;
+  // builtins are Claude Code's built-in tools.
   repeated ClaudeTool builtins = 2;
 }

@@ -2199,10 +2199,10 @@ public nonisolated struct Rafiki_V1_SpawnRequest: @unchecked Sendable {
   /// claude_mcp_servers names which of Claude Code's own MCP servers a claude
   /// child gets: server names, or server/tool. TRI-STATE: absent (no
   /// StringList) takes the preset's, then the daemon's default, which is
-  /// everything Claude Code loads; present-and-empty is none; a list is those
-  /// servers and tools; the single entry "all" keeps everything. Refused for
-  /// other kinds. Child-allowed because it grants nothing the launch account
-  /// does not already have.
+  /// claude_docs for a top-level child and none for a subagent;
+  /// present-and-empty is none; a list is those servers and tools; the single
+  /// entry "all" keeps everything. Refused for other kinds. Child-allowed
+  /// because it grants nothing the launch account does not already have.
   public var claudeMcpServers: Rafiki_V1_StringList {
     get {_storage._claudeMcpServers ?? Rafiki_V1_StringList()}
     set {_uniqueStorage()._claudeMcpServers = newValue}
@@ -2214,9 +2214,11 @@ public nonisolated struct Rafiki_V1_SpawnRequest: @unchecked Sendable {
 
   /// claude_tools names which of Claude Code's built-in tools a claude child
   /// gets. TRI-STATE: absent takes the preset's, then the daemon's default,
-  /// which is every built-in; present-and-empty is none; a list is those
-  /// tools; "all" keeps everything. Refused for other kinds. Child-allowed
-  /// because it grants nothing the launch account does not already have.
+  /// which is Skill, WebSearch, WebFetch and TaskStop, plus Claude Code's file
+  /// and shell tools when the child uses the native workspace mode;
+  /// present-and-empty is none; a list is those tools; "all" keeps everything.
+  /// Refused for other kinds. Child-allowed because it grants nothing the
+  /// launch account does not already have.
   public var claudeTools: Rafiki_V1_StringList {
     get {_storage._claudeTools ?? Rafiki_V1_StringList()}
     set {_uniqueStorage()._claudeTools = newValue}
@@ -3519,8 +3521,10 @@ public nonisolated struct Rafiki_V1_ClaudeTool: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  /// name is the tool's name without the mcp__<server>__ prefix.
   public var name: String = String()
 
+  /// bytes is the length of the compact tool schema JSON in bytes.
   public var bytes: Int64 = 0
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
