@@ -323,7 +323,12 @@ Tasks live in the database, survive restarts, and are queryable.
   anything you will want to select on later in it at add time — it cannot be
   added afterwards. `task_update` changes status only.
 - `agent_spawn(task: "2.1")` assigns that row to the new agent **atomically**,
-  so `agent_list` and `task_list` agree on who owns what.
+  so `agent_list` and `task_list` agree on who owns what. The status stays
+  `pending`: set it to `in_progress` with `task_update`.
+- `task_block(ref: "4", blocked_by: ["2", "3"])` records what a task waits
+  for, and replaces the list it had. `task_frontier` and the operator's
+  clients use it to tell a task that waits from one that can start, so record
+  it when you add the tasks, not when you reach them.
 - Statuses mean what they say: `blocked` when you are waiting on something
   nameable, `failed` when you tried and could not, `task_drop` (with a reason)
   only when the work should not happen at all.

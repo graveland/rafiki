@@ -122,7 +122,9 @@ You run **in the main repo**. You never `cd` into a worktree.
 7. `task_add` every task with `metadata: {plan: "<basename>"}`. Metadata is
    write-once — it cannot be added later. Add children one call per parent:
    two parallel `task_add` calls against one parent race and swap content onto
-   handles.
+   handles. Then `task_block` every task that depends on others, from the
+   waves and dependencies in the plan: the ledger and the operator's clients
+   call a task without blockers ready to start.
 
 ## Dispatching a wave
 
