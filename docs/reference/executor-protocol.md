@@ -412,9 +412,9 @@ it must never be the store's own text for the same DSN reason.
 
 All RPCs documented below belong to the `rafiki.executor.v1.ExecutorService`
 service.
-`rafiki.admin.v1.AdminService` adds five more (`Launch`, `Reap`, `ReapLaunch`,
-`Status`, `QueryLaunch`) on the same connection. See
-[AdminService: Launch, Reap, Status and QueryLaunch](#adminservice-launch-reap-status-and-querylaunch).
+`rafiki.admin.v1.AdminService` adds six more (`Launch`, `Reap`, `ReapLaunch`,
+`Status`, `QueryLaunch`, `ListClaudeTools`) on the same connection. See
+[AdminService: Launch, Reap, Status, QueryLaunch and ListClaudeTools](#adminservice-launch-reap-status-querylaunch-and-listclaudetools).
 
 ### Describe
 
@@ -423,7 +423,8 @@ Describe() → { executorId, platform, roots[], concurrency, isolation,
                workspaceMode, tools[], version, selfReportedLabels,
                proxies[], launchKinds[], skillsSync, pymodulesSync,
                sandboxMountRoots[], sandboxRelayDir, sandboxRelayVolume,
-               mcpCommands[], callEnv, mcpDefinitions, mcpChildServers }
+               mcpCommands[], callEnv, mcpDefinitions, mcpChildServers,
+               claudeToolSelection }
 ```
 
 Unary. Called at startup and periodically to discover the executor's
@@ -468,7 +469,11 @@ it, or remove --mcp-declared-only` (the executor is named by its machine label,
 or its id when it has none). `mcpChildServers`
 (`DescribeResponse.mcp_child_servers`, field 23) is always true: a claude launch
 honours `ClaudeParams.mcp_servers` even on a `--mcp-declared-only` executor, so
-one bit cannot say both. A machine volunteering to host other people's children because
+one bit cannot say both. `claudeToolSelection`
+(`DescribeResponse.claude_tool_selection`, field 24) reports that this
+executor honours `ClaudeParams.tool_selection` and answers
+`AdminService.ListClaudeTools`. It is safe to self-report for the same
+narrowing reason: it only ever NARROWS what a launched child receives. A machine volunteering to host other people's children because
 someone forgot a flag is the self-report-gates-placement shape the isolation and
 workspace_mode rules exist to forbid — unlike those two fields, which the
 executor does not report at all. `skillsSync` and `pymodulesSync` self-report
@@ -1460,7 +1465,7 @@ Every call sweeps regular `*.bundle`/`*.bundle.lock` files and `.verify-*`
 directories older than one hour; other names are left alone, so a caller's own
 bookkeeping survives.
 
-## AdminService: Launch, Reap, Status and QueryLaunch
+## AdminService: Launch, Reap, Status, QueryLaunch and ListClaudeTools
 
 `rafiki.admin.v1.AdminService` is the machine-admin surface: starting and
 ending daraja hosts and checking their status and exact launch proof. It is
@@ -1529,6 +1534,12 @@ which daraja puts into `ClaudeOptions.MCPServers` (the per-child `/mcp/s/<name>`
 entries its Claude config lists). The names are normalized MCP server names
 and are not secret; no target URL, header, environment variable or argv of a
 server travels with them.
+
+`tool_selection` (`ClaudeToolSelection`, field 14) is argv-shaped, so a
+`Restart` must carry it again: absent leaves everything Claude Code loads,
+`tools` is the built-in allowlist (absent leaves the built-ins alone),
+`strict_mcp` drops every MCP server rafiki did not configure, and `deny` names
+servers (`mcp__<server>`) and tools (`mcp__<server>__<tool>`).
 
 `workspace_tools` (`"rafiki"`, or empty/`"native"` — the daemon resolves the
 mode before the spec is built, so the empty spelling only reaches here when the
@@ -1677,6 +1688,20 @@ It takes or adopts the instance flock before the sweep and holds it through
 Admin shutdown. Script-only and launch-disabled foreground executors neither
 acquire this lock nor sweep; the detached install handshake still uses its
 inherited lock for launcher idempotence.
+
+### ListClaudeTools
+
+```
+ListClaudeTools(cwd, model, passthrough_auth)
+  → { servers: [{ name, status, tools: [{ name, bytes }] }], builtins: [{ name, bytes }] }
+```
+
+Lists what Claude Code would load for a claude child on this machine. No model
+is called. It returns names, sizes and status only, never a request header or
+body; an executor that does not launch claude answers `FailedPrecondition`, and
+a directory that does not exist is `InvalidArgument`. This binary does not
+yet honour `ClaudeParams.tool_selection`, so its `ListClaudeTools` answers
+`CodeUnimplemented`.
 
 ### The `socket` field is retired
 

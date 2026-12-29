@@ -726,6 +726,8 @@ class ChildSummary:
     closed_at: Optional[datetime.datetime] = None
     context_overhead_tokens: Optional[int] = None
     context_overhead_warning: str = ""
+    claude_mcp_servers: Optional[StringList] = None
+    claude_tools: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -803,6 +805,10 @@ class ChildSummary:
             out["contextOverheadTokens"] = str(self.context_overhead_tokens)
         if self.context_overhead_warning != "":
             out["contextOverheadWarning"] = self.context_overhead_warning
+        if self.claude_mcp_servers is not None:
+            out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
+        if self.claude_tools is not None:
+            out["claudeTools"] = self.claude_tools.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ChildSummary":
@@ -918,6 +924,12 @@ class ChildSummary:
         _v = _d.get("contextOverheadWarning")
         if _v is not None:
             obj.context_overhead_warning = _v
+        _v = _d.get("claudeMcpServers")
+        if _v is not None:
+            obj.claude_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("claudeTools")
+        if _v is not None:
+            obj.claude_tools = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -1301,6 +1313,8 @@ class SpawnRequest:
     adopt_children_from: str = ""
     provider_keys: Optional[ProviderKeys] = None
     mcp_servers: Optional[StringList] = None
+    claude_mcp_servers: Optional[StringList] = None
+    claude_tools: Optional[StringList] = None
     max_depth: Optional[int] = None
     max_cost: Optional[float] = None
     max_children: Optional[int] = None
@@ -1389,6 +1403,10 @@ class SpawnRequest:
             out["providerKeys"] = self.provider_keys.to_dict()
         if self.mcp_servers is not None:
             out["mcpServers"] = self.mcp_servers.to_dict()
+        if self.claude_mcp_servers is not None:
+            out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
+        if self.claude_tools is not None:
+            out["claudeTools"] = self.claude_tools.to_dict()
         if self.max_depth is not None:
             out["maxDepth"] = self.max_depth
         if self.max_cost is not None:
@@ -1522,6 +1540,12 @@ class SpawnRequest:
         _v = _d.get("mcpServers")
         if _v is not None:
             obj.mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("claudeMcpServers")
+        if _v is not None:
+            obj.claude_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("claudeTools")
+        if _v is not None:
+            obj.claude_tools = StringList.from_dict(_v)
         _v = _d.get("maxDepth")
         if _v is not None:
             obj.max_depth = _int_in(_v)
@@ -1826,6 +1850,8 @@ class SetSettingsRequest:
     notify: Optional[str] = None
     context_warning: Optional[str] = None
     provider_keys: Optional[ProviderKeys] = None
+    claude_mcp_servers: Optional[StringList] = None
+    claude_tools: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1841,6 +1867,10 @@ class SetSettingsRequest:
             out["contextWarning"] = self.context_warning
         if self.provider_keys is not None:
             out["providerKeys"] = self.provider_keys.to_dict()
+        if self.claude_mcp_servers is not None:
+            out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
+        if self.claude_tools is not None:
+            out["claudeTools"] = self.claude_tools.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsRequest":
@@ -1863,6 +1893,12 @@ class SetSettingsRequest:
         _v = _d.get("providerKeys")
         if _v is not None:
             obj.provider_keys = ProviderKeys.from_dict(_v)
+        _v = _d.get("claudeMcpServers")
+        if _v is not None:
+            obj.claude_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("claudeTools")
+        if _v is not None:
+            obj.claude_tools = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -1873,6 +1909,8 @@ class SetSettingsResponse:
     notify: Optional[str] = None
     context_warning: Optional[str] = None
     provider_keys: Optional[ProviderKeys] = None
+    claude_mcp_servers: Optional[StringList] = None
+    claude_tools: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1888,6 +1926,10 @@ class SetSettingsResponse:
             out["contextWarning"] = self.context_warning
         if self.provider_keys is not None:
             out["providerKeys"] = self.provider_keys.to_dict()
+        if self.claude_mcp_servers is not None:
+            out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
+        if self.claude_tools is not None:
+            out["claudeTools"] = self.claude_tools.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsResponse":
@@ -1910,6 +1952,12 @@ class SetSettingsResponse:
         _v = _d.get("providerKeys")
         if _v is not None:
             obj.provider_keys = ProviderKeys.from_dict(_v)
+        _v = _d.get("claudeMcpServers")
+        if _v is not None:
+            obj.claude_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("claudeTools")
+        if _v is not None:
+            obj.claude_tools = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -2855,6 +2903,116 @@ class ListModelsResponse:
         _v = _d.get("models")
         if _v is not None:
             obj.models = [ModelRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ListClaudeToolsRequest:
+    child_id: str = ""
+    refresh: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.child_id != "":
+            out["childId"] = self.child_id
+        if self.refresh != False:
+            out["refresh"] = self.refresh
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListClaudeToolsRequest":
+        obj = cls()
+        _v = _d.get("childId")
+        if _v is not None:
+            obj.child_id = _v
+        _v = _d.get("refresh")
+        if _v is not None:
+            obj.refresh = _v
+        return obj
+
+@dataclasses.dataclass
+class ClaudeTool:
+    name: str = ""
+    bytes: int = 0
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.bytes != 0:
+            out["bytes"] = str(self.bytes)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ClaudeTool":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("bytes")
+        if _v is not None:
+            obj.bytes = _int_in(_v)
+        return obj
+
+@dataclasses.dataclass
+class ClaudeMcpServer:
+    name: str = ""
+    short_name: str = ""
+    status: str = ""
+    tools: list[ClaudeTool] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.short_name != "":
+            out["shortName"] = self.short_name
+        if self.status != "":
+            out["status"] = self.status
+        if self.tools:
+            out["tools"] = [x.to_dict() for x in self.tools]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ClaudeMcpServer":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("shortName")
+        if _v is not None:
+            obj.short_name = _v
+        _v = _d.get("status")
+        if _v is not None:
+            obj.status = _v
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = [ClaudeTool.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ListClaudeToolsResponse:
+    servers: list[ClaudeMcpServer] = dataclasses.field(default_factory=list)
+    builtins: list[ClaudeTool] = dataclasses.field(default_factory=list)
+    listed_at: Optional[datetime.datetime] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.servers:
+            out["servers"] = [x.to_dict() for x in self.servers]
+        if self.builtins:
+            out["builtins"] = [x.to_dict() for x in self.builtins]
+        if self.listed_at is not None:
+            out["listedAt"] = _ts_out(self.listed_at)
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListClaudeToolsResponse":
+        obj = cls()
+        _v = _d.get("servers")
+        if _v is not None:
+            obj.servers = [ClaudeMcpServer.from_dict(x) for x in _v]
+        _v = _d.get("builtins")
+        if _v is not None:
+            obj.builtins = [ClaudeTool.from_dict(x) for x in _v]
+        _v = _d.get("listedAt")
+        if _v is not None:
+            obj.listed_at = _ts_in(_v, "listedAt")
         return obj
 
 @dataclasses.dataclass
@@ -5800,6 +5958,8 @@ class PresetRow:
     secrets: Optional[StringList] = None
     pins: list[PinSpec] = dataclasses.field(default_factory=list)
     provider_keys: Optional[ProviderKeys] = None
+    claude_mcp_servers: Optional[StringList] = None
+    claude_tools: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -5853,6 +6013,10 @@ class PresetRow:
             out["pins"] = [x.to_dict() for x in self.pins]
         if self.provider_keys is not None:
             out["providerKeys"] = self.provider_keys.to_dict()
+        if self.claude_mcp_servers is not None:
+            out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
+        if self.claude_tools is not None:
+            out["claudeTools"] = self.claude_tools.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "PresetRow":
@@ -5932,6 +6096,12 @@ class PresetRow:
         _v = _d.get("providerKeys")
         if _v is not None:
             obj.provider_keys = ProviderKeys.from_dict(_v)
+        _v = _d.get("claudeMcpServers")
+        if _v is not None:
+            obj.claude_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("claudeTools")
+        if _v is not None:
+            obj.claude_tools = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass

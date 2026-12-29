@@ -29,6 +29,11 @@ public protocol Rafiki_V1_ControlClientInterface: Sendable {
     @available(iOS 13, *)
     func `getContextBreakdown`(request: Rafiki_V1_GetContextBreakdownRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_GetContextBreakdownResponse>
 
+    /// ListClaudeTools lists what Claude Code would load for a claude child on the
+    /// machine it runs on. No model is called.
+    @available(iOS 13, *)
+    func `listClaudeTools`(request: Rafiki_V1_ListClaudeToolsRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_ListClaudeToolsResponse>
+
     @available(iOS 13, *)
     func `spawn`(request: Rafiki_V1_SpawnRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_SpawnResponse>
 
@@ -653,6 +658,11 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
     @available(iOS 13, *)
     public func `getContextBreakdown`(request: Rafiki_V1_GetContextBreakdownRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_GetContextBreakdownResponse> {
         return await self.client.unary(path: "/rafiki.v1.Control/GetContextBreakdown", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `listClaudeTools`(request: Rafiki_V1_ListClaudeToolsRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ListClaudeToolsResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/ListClaudeTools", idempotencyLevel: .unknown, request: request, headers: headers)
     }
 
     @available(iOS 13, *)
@@ -1453,6 +1463,7 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
             public static let listChildren = Connect.MethodSpec(name: "ListChildren", service: "rafiki.v1.Control", type: .unary)
             public static let getChild = Connect.MethodSpec(name: "GetChild", service: "rafiki.v1.Control", type: .unary)
             public static let getContextBreakdown = Connect.MethodSpec(name: "GetContextBreakdown", service: "rafiki.v1.Control", type: .unary)
+            public static let listClaudeTools = Connect.MethodSpec(name: "ListClaudeTools", service: "rafiki.v1.Control", type: .unary)
             public static let spawn = Connect.MethodSpec(name: "Spawn", service: "rafiki.v1.Control", type: .unary)
             public static let kill = Connect.MethodSpec(name: "Kill", service: "rafiki.v1.Control", type: .unary)
             public static let close = Connect.MethodSpec(name: "Close", service: "rafiki.v1.Control", type: .unary)

@@ -614,6 +614,231 @@ func (x *QueryLaunchResponse) GetOutcome() LaunchOutcome {
 	return LaunchOutcome_LAUNCH_OUTCOME_UNKNOWN
 }
 
+type ClaudeTool struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Bytes         int64                  `protobuf:"varint,2,opt,name=bytes,proto3" json:"bytes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaudeTool) Reset() {
+	*x = ClaudeTool{}
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaudeTool) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaudeTool) ProtoMessage() {}
+
+func (x *ClaudeTool) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaudeTool.ProtoReflect.Descriptor instead.
+func (*ClaudeTool) Descriptor() ([]byte, []int) {
+	return file_rafiki_admin_v1_admin_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *ClaudeTool) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ClaudeTool) GetBytes() int64 {
+	if x != nil {
+		return x.Bytes
+	}
+	return 0
+}
+
+type ClaudeMcpServer struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Name  string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// status is Claude Code's own word, such as connected or needs-auth.
+	Status        string        `protobuf:"bytes,2,opt,name=status,proto3" json:"status,omitempty"`
+	Tools         []*ClaudeTool `protobuf:"bytes,3,rep,name=tools,proto3" json:"tools,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaudeMcpServer) Reset() {
+	*x = ClaudeMcpServer{}
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaudeMcpServer) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaudeMcpServer) ProtoMessage() {}
+
+func (x *ClaudeMcpServer) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaudeMcpServer.ProtoReflect.Descriptor instead.
+func (*ClaudeMcpServer) Descriptor() ([]byte, []int) {
+	return file_rafiki_admin_v1_admin_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *ClaudeMcpServer) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *ClaudeMcpServer) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *ClaudeMcpServer) GetTools() []*ClaudeTool {
+	if x != nil {
+		return x.Tools
+	}
+	return nil
+}
+
+type ListClaudeToolsRequest struct {
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	Cwd             string                 `protobuf:"bytes,1,opt,name=cwd,proto3" json:"cwd,omitempty"`
+	Model           string                 `protobuf:"bytes,2,opt,name=model,proto3" json:"model,omitempty"`
+	PassthroughAuth bool                   `protobuf:"varint,3,opt,name=passthrough_auth,json=passthroughAuth,proto3" json:"passthrough_auth,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
+}
+
+func (x *ListClaudeToolsRequest) Reset() {
+	*x = ListClaudeToolsRequest{}
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListClaudeToolsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListClaudeToolsRequest) ProtoMessage() {}
+
+func (x *ListClaudeToolsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListClaudeToolsRequest.ProtoReflect.Descriptor instead.
+func (*ListClaudeToolsRequest) Descriptor() ([]byte, []int) {
+	return file_rafiki_admin_v1_admin_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *ListClaudeToolsRequest) GetCwd() string {
+	if x != nil {
+		return x.Cwd
+	}
+	return ""
+}
+
+func (x *ListClaudeToolsRequest) GetModel() string {
+	if x != nil {
+		return x.Model
+	}
+	return ""
+}
+
+func (x *ListClaudeToolsRequest) GetPassthroughAuth() bool {
+	if x != nil {
+		return x.PassthroughAuth
+	}
+	return false
+}
+
+type ListClaudeToolsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Servers       []*ClaudeMcpServer     `protobuf:"bytes,1,rep,name=servers,proto3" json:"servers,omitempty"`
+	Builtins      []*ClaudeTool          `protobuf:"bytes,2,rep,name=builtins,proto3" json:"builtins,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListClaudeToolsResponse) Reset() {
+	*x = ListClaudeToolsResponse{}
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListClaudeToolsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListClaudeToolsResponse) ProtoMessage() {}
+
+func (x *ListClaudeToolsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_admin_v1_admin_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListClaudeToolsResponse.ProtoReflect.Descriptor instead.
+func (*ListClaudeToolsResponse) Descriptor() ([]byte, []int) {
+	return file_rafiki_admin_v1_admin_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *ListClaudeToolsResponse) GetServers() []*ClaudeMcpServer {
+	if x != nil {
+		return x.Servers
+	}
+	return nil
+}
+
+func (x *ListClaudeToolsResponse) GetBuiltins() []*ClaudeTool {
+	if x != nil {
+		return x.Builtins
+	}
+	return nil
+}
+
 var File_rafiki_admin_v1_admin_proto protoreflect.FileDescriptor
 
 const file_rafiki_admin_v1_admin_proto_rawDesc = "" +
@@ -653,17 +878,33 @@ const file_rafiki_admin_v1_admin_proto_rawDesc = "" +
 	"\x13QueryLaunchResponse\x12\x19\n" +
 	"\bchild_id\x18\x01 \x01(\tR\achildId\x12\x1b\n" +
 	"\tlaunch_id\x18\x02 \x01(\tR\blaunchId\x128\n" +
-	"\aoutcome\x18\x03 \x01(\x0e2\x1e.rafiki.admin.v1.LaunchOutcomeR\aoutcome*F\n" +
+	"\aoutcome\x18\x03 \x01(\x0e2\x1e.rafiki.admin.v1.LaunchOutcomeR\aoutcome\"6\n" +
+	"\n" +
+	"ClaudeTool\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
+	"\x05bytes\x18\x02 \x01(\x03R\x05bytes\"p\n" +
+	"\x0fClaudeMcpServer\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x16\n" +
+	"\x06status\x18\x02 \x01(\tR\x06status\x121\n" +
+	"\x05tools\x18\x03 \x03(\v2\x1b.rafiki.admin.v1.ClaudeToolR\x05tools\"k\n" +
+	"\x16ListClaudeToolsRequest\x12\x10\n" +
+	"\x03cwd\x18\x01 \x01(\tR\x03cwd\x12\x14\n" +
+	"\x05model\x18\x02 \x01(\tR\x05model\x12)\n" +
+	"\x10passthrough_auth\x18\x03 \x01(\bR\x0fpassthroughAuth\"\x8e\x01\n" +
+	"\x17ListClaudeToolsResponse\x12:\n" +
+	"\aservers\x18\x01 \x03(\v2 .rafiki.admin.v1.ClaudeMcpServerR\aservers\x127\n" +
+	"\bbuiltins\x18\x02 \x03(\v2\x1b.rafiki.admin.v1.ClaudeToolR\bbuiltins*F\n" +
 	"\rLaunchOutcome\x12\x1a\n" +
 	"\x16LAUNCH_OUTCOME_UNKNOWN\x10\x00\x12\x19\n" +
-	"\x15LAUNCH_OUTCOME_REAPED\x10\x012\x94\x03\n" +
+	"\x15LAUNCH_OUTCOME_REAPED\x10\x012\xfa\x03\n" +
 	"\fAdminService\x12I\n" +
 	"\x06Launch\x12\x1e.rafiki.admin.v1.LaunchRequest\x1a\x1f.rafiki.admin.v1.LaunchResponse\x12C\n" +
 	"\x04Reap\x12\x1c.rafiki.admin.v1.ReapRequest\x1a\x1d.rafiki.admin.v1.ReapResponse\x12O\n" +
 	"\n" +
 	"ReapLaunch\x12\".rafiki.admin.v1.ReapLaunchRequest\x1a\x1d.rafiki.admin.v1.ReapResponse\x12I\n" +
 	"\x06Status\x12\x1e.rafiki.admin.v1.StatusRequest\x1a\x1f.rafiki.admin.v1.StatusResponse\x12X\n" +
-	"\vQueryLaunch\x12#.rafiki.admin.v1.QueryLaunchRequest\x1a$.rafiki.admin.v1.QueryLaunchResponseB-Z+go.graveland.dev/rafiki/pkg/adminpb;adminpbb\x06proto3"
+	"\vQueryLaunch\x12#.rafiki.admin.v1.QueryLaunchRequest\x1a$.rafiki.admin.v1.QueryLaunchResponse\x12d\n" +
+	"\x0fListClaudeTools\x12'.rafiki.admin.v1.ListClaudeToolsRequest\x1a(.rafiki.admin.v1.ListClaudeToolsResponseB-Z+go.graveland.dev/rafiki/pkg/adminpb;adminpbb\x06proto3"
 
 var (
 	file_rafiki_admin_v1_admin_proto_rawDescOnce sync.Once
@@ -678,40 +919,49 @@ func file_rafiki_admin_v1_admin_proto_rawDescGZIP() []byte {
 }
 
 var file_rafiki_admin_v1_admin_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rafiki_admin_v1_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
+var file_rafiki_admin_v1_admin_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
 var file_rafiki_admin_v1_admin_proto_goTypes = []any{
-	(LaunchOutcome)(0),          // 0: rafiki.admin.v1.LaunchOutcome
-	(*LaunchRequest)(nil),       // 1: rafiki.admin.v1.LaunchRequest
-	(*LaunchResponse)(nil),      // 2: rafiki.admin.v1.LaunchResponse
-	(*ReapRequest)(nil),         // 3: rafiki.admin.v1.ReapRequest
-	(*ReapLaunchRequest)(nil),   // 4: rafiki.admin.v1.ReapLaunchRequest
-	(*ReapResponse)(nil),        // 5: rafiki.admin.v1.ReapResponse
-	(*StatusRequest)(nil),       // 6: rafiki.admin.v1.StatusRequest
-	(*StatusResponse)(nil),      // 7: rafiki.admin.v1.StatusResponse
-	(*QueryLaunchRequest)(nil),  // 8: rafiki.admin.v1.QueryLaunchRequest
-	(*QueryLaunchResponse)(nil), // 9: rafiki.admin.v1.QueryLaunchResponse
-	(*darajapb.ChildSpec)(nil),  // 10: rafiki.daraja.v1.ChildSpec
-	(*durationpb.Duration)(nil), // 11: google.protobuf.Duration
+	(LaunchOutcome)(0),              // 0: rafiki.admin.v1.LaunchOutcome
+	(*LaunchRequest)(nil),           // 1: rafiki.admin.v1.LaunchRequest
+	(*LaunchResponse)(nil),          // 2: rafiki.admin.v1.LaunchResponse
+	(*ReapRequest)(nil),             // 3: rafiki.admin.v1.ReapRequest
+	(*ReapLaunchRequest)(nil),       // 4: rafiki.admin.v1.ReapLaunchRequest
+	(*ReapResponse)(nil),            // 5: rafiki.admin.v1.ReapResponse
+	(*StatusRequest)(nil),           // 6: rafiki.admin.v1.StatusRequest
+	(*StatusResponse)(nil),          // 7: rafiki.admin.v1.StatusResponse
+	(*QueryLaunchRequest)(nil),      // 8: rafiki.admin.v1.QueryLaunchRequest
+	(*QueryLaunchResponse)(nil),     // 9: rafiki.admin.v1.QueryLaunchResponse
+	(*ClaudeTool)(nil),              // 10: rafiki.admin.v1.ClaudeTool
+	(*ClaudeMcpServer)(nil),         // 11: rafiki.admin.v1.ClaudeMcpServer
+	(*ListClaudeToolsRequest)(nil),  // 12: rafiki.admin.v1.ListClaudeToolsRequest
+	(*ListClaudeToolsResponse)(nil), // 13: rafiki.admin.v1.ListClaudeToolsResponse
+	(*darajapb.ChildSpec)(nil),      // 14: rafiki.daraja.v1.ChildSpec
+	(*durationpb.Duration)(nil),     // 15: google.protobuf.Duration
 }
 var file_rafiki_admin_v1_admin_proto_depIdxs = []int32{
-	10, // 0: rafiki.admin.v1.LaunchRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
-	11, // 1: rafiki.admin.v1.ReapRequest.grace:type_name -> google.protobuf.Duration
+	14, // 0: rafiki.admin.v1.LaunchRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
+	15, // 1: rafiki.admin.v1.ReapRequest.grace:type_name -> google.protobuf.Duration
 	0,  // 2: rafiki.admin.v1.QueryLaunchResponse.outcome:type_name -> rafiki.admin.v1.LaunchOutcome
-	1,  // 3: rafiki.admin.v1.AdminService.Launch:input_type -> rafiki.admin.v1.LaunchRequest
-	3,  // 4: rafiki.admin.v1.AdminService.Reap:input_type -> rafiki.admin.v1.ReapRequest
-	4,  // 5: rafiki.admin.v1.AdminService.ReapLaunch:input_type -> rafiki.admin.v1.ReapLaunchRequest
-	6,  // 6: rafiki.admin.v1.AdminService.Status:input_type -> rafiki.admin.v1.StatusRequest
-	8,  // 7: rafiki.admin.v1.AdminService.QueryLaunch:input_type -> rafiki.admin.v1.QueryLaunchRequest
-	2,  // 8: rafiki.admin.v1.AdminService.Launch:output_type -> rafiki.admin.v1.LaunchResponse
-	5,  // 9: rafiki.admin.v1.AdminService.Reap:output_type -> rafiki.admin.v1.ReapResponse
-	5,  // 10: rafiki.admin.v1.AdminService.ReapLaunch:output_type -> rafiki.admin.v1.ReapResponse
-	7,  // 11: rafiki.admin.v1.AdminService.Status:output_type -> rafiki.admin.v1.StatusResponse
-	9,  // 12: rafiki.admin.v1.AdminService.QueryLaunch:output_type -> rafiki.admin.v1.QueryLaunchResponse
-	8,  // [8:13] is the sub-list for method output_type
-	3,  // [3:8] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	10, // 3: rafiki.admin.v1.ClaudeMcpServer.tools:type_name -> rafiki.admin.v1.ClaudeTool
+	11, // 4: rafiki.admin.v1.ListClaudeToolsResponse.servers:type_name -> rafiki.admin.v1.ClaudeMcpServer
+	10, // 5: rafiki.admin.v1.ListClaudeToolsResponse.builtins:type_name -> rafiki.admin.v1.ClaudeTool
+	1,  // 6: rafiki.admin.v1.AdminService.Launch:input_type -> rafiki.admin.v1.LaunchRequest
+	3,  // 7: rafiki.admin.v1.AdminService.Reap:input_type -> rafiki.admin.v1.ReapRequest
+	4,  // 8: rafiki.admin.v1.AdminService.ReapLaunch:input_type -> rafiki.admin.v1.ReapLaunchRequest
+	6,  // 9: rafiki.admin.v1.AdminService.Status:input_type -> rafiki.admin.v1.StatusRequest
+	8,  // 10: rafiki.admin.v1.AdminService.QueryLaunch:input_type -> rafiki.admin.v1.QueryLaunchRequest
+	12, // 11: rafiki.admin.v1.AdminService.ListClaudeTools:input_type -> rafiki.admin.v1.ListClaudeToolsRequest
+	2,  // 12: rafiki.admin.v1.AdminService.Launch:output_type -> rafiki.admin.v1.LaunchResponse
+	5,  // 13: rafiki.admin.v1.AdminService.Reap:output_type -> rafiki.admin.v1.ReapResponse
+	5,  // 14: rafiki.admin.v1.AdminService.ReapLaunch:output_type -> rafiki.admin.v1.ReapResponse
+	7,  // 15: rafiki.admin.v1.AdminService.Status:output_type -> rafiki.admin.v1.StatusResponse
+	9,  // 16: rafiki.admin.v1.AdminService.QueryLaunch:output_type -> rafiki.admin.v1.QueryLaunchResponse
+	13, // 17: rafiki.admin.v1.AdminService.ListClaudeTools:output_type -> rafiki.admin.v1.ListClaudeToolsResponse
+	12, // [12:18] is the sub-list for method output_type
+	6,  // [6:12] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_rafiki_admin_v1_admin_proto_init() }
@@ -726,7 +976,7 @@ func file_rafiki_admin_v1_admin_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rafiki_admin_v1_admin_proto_rawDesc), len(file_rafiki_admin_v1_admin_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   9,
+			NumMessages:   13,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

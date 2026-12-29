@@ -93,6 +93,7 @@ Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
 idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `get_child`, `get_context_breakdown`, `list_children`, `kill`, `close`,
 `resume`, `rename`, `set_budget`, `set_settings`, `list_presets`, `list_models`,
+`list_claude_tools`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
@@ -211,6 +212,25 @@ definition or central entry name, or a glob), TRI-STATE through the same
 `StringList` wrapper: `None` leaves the field unset (the preset, profile and
 inheritance apply), an empty `items` list means none, and a non-empty one is
 that set. Child-allowed: a child can only narrow what it inherited.
+
+`SpawnRequest.claude_mcp_servers` (45) names which of Claude Code's own MCP
+servers a claude child gets: server names, or `server/tool`. TRI-STATE through
+the same `StringList` wrapper: `None` takes the preset's, then the daemon's
+default (everything Claude Code loads); an empty `items` list means none; a
+list is that selection; and `["all"]` keeps everything. `claude_tools` (46)
+makes the same choice for Claude Code's built-in tools. Both are refused for
+other kinds. `PresetRow.claude_mcp_servers` (28) and `claude_tools` (29) hold
+the preset's selection, `SetSettingsRequest.claude_mcp_servers` (7) and
+`claude_tools` (8) change a child's, and `ChildSummary.claude_mcp_servers`
+(40) and `claude_tools` (41) report the stored selection with the same
+tri-state.
+
+`list_claude_tools` answers what Claude Code would load for a claude child on
+the machine it runs on: `servers` (each with `name`, `short_name`, `status`
+and `tools` of `name` and `bytes`), `builtins` and `listed_at`. No model is
+called; `refresh` asks the machine again instead of answering from the last
+listing. Operator-only: a child credential is refused, and a non-admin user
+credential sees only the agents it owns.
 
 `SpawnRequest.provider_keys` selects which stored key each provider uses as a
 `pb::ProviderKeys { keys: HashMap<String, String> }` mapping provider name to key
@@ -347,8 +367,11 @@ below the live count kills nothing: the next spawn under it is refused
 `at_capacity`. `ChildSummary.max_children` (31) reports the stored cap.
 
 `set_settings` takes a `SetSettingsRequest` naming the child and any of
-`executors`, `secrets`, `provider_keys`, `notify` and `context_warning`; an
-omitted field is left unchanged, and a present-empty `secrets` list means none.
+`executors`, `secrets`, `claude_mcp_servers`, `claude_tools`,
+`provider_keys`, `notify` and `context_warning`; an
+omitted field is left unchanged, a present-empty `secrets` list means none,
+and `claude_mcp_servers` and `claude_tools` carry the same tri-state for a
+claude child's own MCP servers and built-in tools (`["all"]` keeps everything).
 A present `provider_keys` map replaces the listed providers and keeps the
 others.
 `context_warning` is `"default"` to clear the setting, or a decimal fraction

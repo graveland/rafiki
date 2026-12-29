@@ -155,6 +155,10 @@ var controlPolicyTable = map[string]controlPolicy{
 	"SetBudget": policyChildScoped,
 	// Operator only: a child must never widen or rewrite another agent's executor or secret set.
 	"SetSettings": policyUserOnly,
+	// ListClaudeTools reads what Claude Code would load for a claude child on its
+	// machine. A child credential must not ask for another agent's listing, and
+	// the owner guard bounds a non-admin user to the children it owns.
+	"ListClaudeTools": policyUserOnly,
 
 	// Task scopes are bound to the caller's owner.
 	"AddTasks":         policyUserOnly,

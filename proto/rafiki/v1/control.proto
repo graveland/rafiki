@@ -403,6 +403,14 @@ message ChildSummary {
   // context_overhead_warning says why the overhead needs attention, empty when
   // it does not.
   string context_overhead_warning = 39;
+  // claude_mcp_servers is the claude child's selection of Claude Code's own
+  // MCP servers. TRI-STATE through the StringList wrapper: absent means the
+  // stored selection is unset, present-and-empty means none, and a list means
+  // those names.
+  StringList claude_mcp_servers = 40;
+  // claude_tools is the claude child's selection of Claude Code's built-in
+  // tools, with the same tri-state as claude_mcp_servers.
+  StringList claude_tools = 41;
 }
 
 // ListScope picks which agents a child credential's ListChildren returns.
@@ -556,8 +564,9 @@ message SpawnRequest {
   ScriptSpec script = 14;
 
   // Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-  // This is enforced as a child-ALLOWED set (fields 1-14, 30-39, see verbs.go's
-  // childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
+  // This is enforced as a child-ALLOWED set (fields 1-14, 30-40, 44-46, see
+  // verbs.go's childAllowedSpawnFields), not a literal list of these 15 -- so
+  // a NEW
   // SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
   // explicit decision: either add its number to childAllowedSpawnFields (and
   // to this comment's child-allowed range) if a child should be able to set
@@ -715,6 +724,22 @@ message SpawnRequest {
   // Child-allowed: a child can only narrow what it inherited.
   StringList mcp_servers = 44;
 
+  // claude_mcp_servers names which of Claude Code's own MCP servers a claude
+  // child gets: server names, or server/tool. TRI-STATE: absent (no
+  // StringList) takes the preset's, then the daemon's default, which is
+  // everything Claude Code loads; present-and-empty is none; a list is those
+  // servers and tools; the single entry "all" keeps everything. Refused for
+  // other kinds. Child-allowed because it grants nothing the launch account
+  // does not already have.
+  StringList claude_mcp_servers = 45;
+
+  // claude_tools names which of Claude Code's built-in tools a claude child
+  // gets. TRI-STATE: absent takes the preset's, then the daemon's default,
+  // which is every built-in; present-and-empty is none; a list is those
+  // tools; "all" keeps everything. Refused for other kinds. Child-allowed
+  // because it grants nothing the launch account does not already have.
+  StringList claude_tools = 46;
+
   // The three budgets are optional because zero and unset differ, in OPPOSITE
   // directions per field: unset max_depth means 1 and zero means "may not
   // spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -851,11 +876,19 @@ message SetSettingsRequest {
   // provider_keys replaces the listed providers of the child's selection and
   // keeps the others. Absent means unchanged.
   ProviderKeys provider_keys = 6;
+  // claude_mcp_servers selects which of Claude Code's own MCP servers a
+  // claude child gets. TRI-STATE: absent leaves it unchanged, present-and-empty
+  // means none, a list means those names, and "all" keeps everything.
+  StringList claude_mcp_servers = 7;
+  // claude_tools selects which of Claude Code's built-in tools a claude child
+  // gets, with the same tri-state as claude_mcp_servers.
+  StringList claude_tools = 8;
 }
 // SetSettingsResponse echoes only the fields the request carried, holding
 // the value now stored: executors as ids (or ["all"]), secrets as
 // patterns, notify as "all" or "result", context_warning as "default" or
-// the stored fraction, provider_keys as the selection after the change.
+// the stored fraction, provider_keys as the selection after the change,
+// claude_mcp_servers and claude_tools as the stored selection.
 message SetSettingsResponse {
   string child_id = 1;
   optional StringList executors = 2;
@@ -863,6 +896,8 @@ message SetSettingsResponse {
   optional string notify = 4;
   optional string context_warning = 5;
   ProviderKeys provider_keys = 6;
+  StringList claude_mcp_servers = 7;
+  StringList claude_tools = 8;
 }
 
 // RenameRequest renames a live child and every conversation linked to it
@@ -1163,6 +1198,29 @@ message ListModelsRequest {
 
 message ListModelsResponse {
   repeated ModelRow models = 1;
+}
+
+// ListClaudeTools lists what Claude Code would load for a claude child on the
+// machine it runs on. No model is called.
+message ListClaudeToolsRequest {
+  string child_id = 1;
+  // refresh asks the machine again instead of answering from the last listing.
+  bool refresh = 2;
+}
+message ClaudeTool { string name = 1; int64 bytes = 2; }
+message ClaudeMcpServer {
+  string name = 1;
+  // short_name is what a selection may call it: "linear" for both the
+  // connector and the plugin.
+  string short_name = 2;
+  // status is Claude Code's own word, such as connected or needs-auth.
+  string status = 3;
+  repeated ClaudeTool tools = 4;
+}
+message ListClaudeToolsResponse {
+  repeated ClaudeMcpServer servers = 1;
+  repeated ClaudeTool builtins = 2;
+  google.protobuf.Timestamp listed_at = 3;
 }
 
 // ConversationSearchRequest mirrors insights.SearchFilter. It carries a
@@ -1838,6 +1896,9 @@ service Control {
   rpc ListChildren(ListChildrenRequest) returns (ListChildrenResponse);
   rpc GetChild(GetChildRequest) returns (GetChildResponse);
   rpc GetContextBreakdown(GetContextBreakdownRequest) returns (GetContextBreakdownResponse);
+  // ListClaudeTools lists what Claude Code would load for a claude child on the
+  // machine it runs on. No model is called.
+  rpc ListClaudeTools(ListClaudeToolsRequest) returns (ListClaudeToolsResponse);
   rpc Spawn(SpawnRequest) returns (SpawnResponse);
   rpc Kill(KillRequest) returns (KillResponse);
   rpc Close(CloseRequest) returns (CloseResponse);
@@ -2379,6 +2440,14 @@ message PresetRow {
   // name to key name. Absent means the preset does not set it; present-empty
   // is an explicit empty selection. Omitted from reads for a child credential.
   ProviderKeys provider_keys = 27;
+  // claude_mcp_servers is the preset's selection of Claude Code's own MCP
+  // servers for a claude child, tri-state through the StringList wrapper:
+  // absent means the preset does not set it, present-and-empty means none, a
+  // list means those names, and "all" keeps everything.
+  StringList claude_mcp_servers = 28;
+  // claude_tools is the preset's selection of Claude Code's built-in tools,
+  // with the same tri-state as claude_mcp_servers.
+  StringList claude_tools = 29;
 
   reserved 20, 21;
 }

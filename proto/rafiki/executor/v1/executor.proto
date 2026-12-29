@@ -243,6 +243,11 @@ message DescribeResponse {
   // ClaudeParams.mcp_servers. Always true. Safe to self-report for the same
   // reason as proxies: it only ever NARROWS what a launched child receives.
   bool mcp_child_servers = 23;
+  // claude_tool_selection reports that this executor honours
+  // ClaudeParams.tool_selection and answers ListClaudeTools. Safe to
+  // self-report for the same reason as mcp_child_servers: it only ever NARROWS
+  // what a launched child receives.
+  bool claude_tool_selection = 24;
 }
 
 message HealthRequest {}

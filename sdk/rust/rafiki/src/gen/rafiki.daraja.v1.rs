@@ -120,6 +120,27 @@ pub struct ClaudeParams {
     /// MCP config, and a Restart's ClaudeParams may leave them unset.
     #[prost(string, repeated, tag = "13")]
     pub mcp_servers: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// tool_selection is argv, so a Restart must carry it again. Absent leaves
+    /// everything Claude Code loads.
+    #[prost(message, optional, tag = "14")]
+    pub tool_selection: ::core::option::Option<ClaudeToolSelection>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClaudeToolSelection {
+    /// tools is the built-in allowlist; absent leaves the built-ins alone.
+    #[prost(message, optional, tag = "1")]
+    pub tools: ::core::option::Option<ClaudeToolList>,
+    /// strict_mcp drops every MCP server that rafiki did not configure.
+    #[prost(bool, tag = "2")]
+    pub strict_mcp: bool,
+    /// deny names servers (mcp__<server>) and tools (mcp__<server>__<tool>).
+    #[prost(string, repeated, tag = "3")]
+    pub deny: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClaudeToolList {
+    #[prost(string, repeated, tag = "1")]
+    pub names: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// ScriptParams is the script variant of a ChildSpec: a saved pymodule run
 /// hosted on the executor the way pymodule_run runs one.

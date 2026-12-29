@@ -53,6 +53,8 @@ const (
 	// ControlGetContextBreakdownProcedure is the fully-qualified name of the Control's
 	// GetContextBreakdown RPC.
 	ControlGetContextBreakdownProcedure = "/rafiki.v1.Control/GetContextBreakdown"
+	// ControlListClaudeToolsProcedure is the fully-qualified name of the Control's ListClaudeTools RPC.
+	ControlListClaudeToolsProcedure = "/rafiki.v1.Control/ListClaudeTools"
 	// ControlSpawnProcedure is the fully-qualified name of the Control's Spawn RPC.
 	ControlSpawnProcedure = "/rafiki.v1.Control/Spawn"
 	// ControlKillProcedure is the fully-qualified name of the Control's Kill RPC.
@@ -419,6 +421,9 @@ type ControlClient interface {
 	ListChildren(context.Context, *connect.Request[v1.ListChildrenRequest]) (*connect.Response[v1.ListChildrenResponse], error)
 	GetChild(context.Context, *connect.Request[v1.GetChildRequest]) (*connect.Response[v1.GetChildResponse], error)
 	GetContextBreakdown(context.Context, *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error)
+	// ListClaudeTools lists what Claude Code would load for a claude child on the
+	// machine it runs on. No model is called.
+	ListClaudeTools(context.Context, *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error)
 	Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error)
 	Kill(context.Context, *connect.Request[v1.KillRequest]) (*connect.Response[v1.KillResponse], error)
 	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
@@ -736,6 +741,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlGetContextBreakdownProcedure,
 			connect.WithSchema(controlMethods.ByName("GetContextBreakdown")),
+			connect.WithClientOptions(opts...),
+		),
+		listClaudeTools: connect.NewClient[v1.ListClaudeToolsRequest, v1.ListClaudeToolsResponse](
+			httpClient,
+			baseURL+ControlListClaudeToolsProcedure,
+			connect.WithSchema(controlMethods.ByName("ListClaudeTools")),
 			connect.WithClientOptions(opts...),
 		),
 		spawn: connect.NewClient[v1.SpawnRequest, v1.SpawnResponse](
@@ -1697,6 +1708,7 @@ type controlClient struct {
 	listChildren             *connect.Client[v1.ListChildrenRequest, v1.ListChildrenResponse]
 	getChild                 *connect.Client[v1.GetChildRequest, v1.GetChildResponse]
 	getContextBreakdown      *connect.Client[v1.GetContextBreakdownRequest, v1.GetContextBreakdownResponse]
+	listClaudeTools          *connect.Client[v1.ListClaudeToolsRequest, v1.ListClaudeToolsResponse]
 	spawn                    *connect.Client[v1.SpawnRequest, v1.SpawnResponse]
 	kill                     *connect.Client[v1.KillRequest, v1.KillResponse]
 	close                    *connect.Client[v1.CloseRequest, v1.CloseResponse]
@@ -1885,6 +1897,11 @@ func (c *controlClient) GetChild(ctx context.Context, req *connect.Request[v1.Ge
 // GetContextBreakdown calls rafiki.v1.Control.GetContextBreakdown.
 func (c *controlClient) GetContextBreakdown(ctx context.Context, req *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error) {
 	return c.getContextBreakdown.CallUnary(ctx, req)
+}
+
+// ListClaudeTools calls rafiki.v1.Control.ListClaudeTools.
+func (c *controlClient) ListClaudeTools(ctx context.Context, req *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error) {
+	return c.listClaudeTools.CallUnary(ctx, req)
 }
 
 // Spawn calls rafiki.v1.Control.Spawn.
@@ -2685,6 +2702,9 @@ type ControlHandler interface {
 	ListChildren(context.Context, *connect.Request[v1.ListChildrenRequest]) (*connect.Response[v1.ListChildrenResponse], error)
 	GetChild(context.Context, *connect.Request[v1.GetChildRequest]) (*connect.Response[v1.GetChildResponse], error)
 	GetContextBreakdown(context.Context, *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error)
+	// ListClaudeTools lists what Claude Code would load for a claude child on the
+	// machine it runs on. No model is called.
+	ListClaudeTools(context.Context, *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error)
 	Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error)
 	Kill(context.Context, *connect.Request[v1.KillRequest]) (*connect.Response[v1.KillResponse], error)
 	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
@@ -2998,6 +3018,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlGetContextBreakdownProcedure,
 		svc.GetContextBreakdown,
 		connect.WithSchema(controlMethods.ByName("GetContextBreakdown")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListClaudeToolsHandler := connect.NewUnaryHandler(
+		ControlListClaudeToolsProcedure,
+		svc.ListClaudeTools,
+		connect.WithSchema(controlMethods.ByName("ListClaudeTools")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlSpawnHandler := connect.NewUnaryHandler(
@@ -3962,6 +3988,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlGetChildHandler.ServeHTTP(w, r)
 		case ControlGetContextBreakdownProcedure:
 			controlGetContextBreakdownHandler.ServeHTTP(w, r)
+		case ControlListClaudeToolsProcedure:
+			controlListClaudeToolsHandler.ServeHTTP(w, r)
 		case ControlSpawnProcedure:
 			controlSpawnHandler.ServeHTTP(w, r)
 		case ControlKillProcedure:
@@ -4309,6 +4337,10 @@ func (UnimplementedControlHandler) GetChild(context.Context, *connect.Request[v1
 
 func (UnimplementedControlHandler) GetContextBreakdown(context.Context, *connect.Request[v1.GetContextBreakdownRequest]) (*connect.Response[v1.GetContextBreakdownResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.GetContextBreakdown is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListClaudeTools(context.Context, *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListClaudeTools is not implemented"))
 }
 
 func (UnimplementedControlHandler) Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error) {

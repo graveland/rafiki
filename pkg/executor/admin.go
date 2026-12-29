@@ -975,3 +975,13 @@ func (a *AdminServer) Status(
 	a.mu.Unlock()
 	return connect.NewResponse(resp), nil
 }
+
+// ListClaudeTools lists what Claude Code would load for a claude child on the
+// machine it runs on. This executor does not yet report
+// claude_tool_selection, so it answers Unimplemented.
+func (a *AdminServer) ListClaudeTools(
+	ctx context.Context, req *connect.Request[adminpb.ListClaudeToolsRequest],
+) (*connect.Response[adminpb.ListClaudeToolsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented,
+		errors.New("claude tool listing is not implemented on this executor"))
+}

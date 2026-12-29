@@ -273,6 +273,8 @@ async fn spawn_and_set_settings_provider_keys_keep_their_tri_state() {
             provider_keys: None,
             notify: None,
             context_warning: None,
+            claude_mcp_servers: None,
+            claude_tools: None,
         })
         .await
         .expect("set_settings without provider_keys");
@@ -286,6 +288,8 @@ async fn spawn_and_set_settings_provider_keys_keep_their_tri_state() {
             }),
             notify: None,
             context_warning: None,
+            claude_mcp_servers: None,
+            claude_tools: None,
         })
         .await
         .expect("set_settings with provider_keys");

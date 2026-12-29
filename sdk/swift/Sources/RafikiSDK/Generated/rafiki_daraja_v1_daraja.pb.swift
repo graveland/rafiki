@@ -252,6 +252,59 @@ public nonisolated struct Rafiki_Daraja_V1_ClaudeParams: Sendable {
   /// MCP config, and a Restart's ClaudeParams may leave them unset.
   public var mcpServers: [String] = []
 
+  /// tool_selection is argv, so a Restart must carry it again. Absent leaves
+  /// everything Claude Code loads.
+  public var toolSelection: Rafiki_Daraja_V1_ClaudeToolSelection {
+    get {_toolSelection ?? Rafiki_Daraja_V1_ClaudeToolSelection()}
+    set {_toolSelection = newValue}
+  }
+  /// Returns true if `toolSelection` has been explicitly set.
+  public var hasToolSelection: Bool {self._toolSelection != nil}
+  /// Clears the value of `toolSelection`. Subsequent reads from it will return its default value.
+  public mutating func clearToolSelection() {self._toolSelection = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _toolSelection: Rafiki_Daraja_V1_ClaudeToolSelection? = nil
+}
+
+public nonisolated struct Rafiki_Daraja_V1_ClaudeToolSelection: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// tools is the built-in allowlist; absent leaves the built-ins alone.
+  public var tools: Rafiki_Daraja_V1_ClaudeToolList {
+    get {_tools ?? Rafiki_Daraja_V1_ClaudeToolList()}
+    set {_tools = newValue}
+  }
+  /// Returns true if `tools` has been explicitly set.
+  public var hasTools: Bool {self._tools != nil}
+  /// Clears the value of `tools`. Subsequent reads from it will return its default value.
+  public mutating func clearTools() {self._tools = nil}
+
+  /// strict_mcp drops every MCP server that rafiki did not configure.
+  public var strictMcp: Bool = false
+
+  /// deny names servers (mcp__<server>) and tools (mcp__<server>__<tool>).
+  public var deny: [String] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _tools: Rafiki_Daraja_V1_ClaudeToolList? = nil
+}
+
+public nonisolated struct Rafiki_Daraja_V1_ClaudeToolList: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var names: [String] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -666,7 +719,7 @@ nonisolated extension Rafiki_Daraja_V1_ProcessExited: SwiftProtobuf.Message, Swi
 
 nonisolated extension Rafiki_Daraja_V1_ClaudeParams: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ClaudeParams"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}model\0\u{3}resume_session\0\u{3}permission_mode\0\u{3}proxy_url\0\u{3}proxy_token\0\u{3}passthrough_auth\0\u{3}auto_compact_window\0\u{3}record_requests\0\u{3}append_system_prompt\0\u{3}extra_args\0\u{3}mcp_token\0\u{3}workspace_tools\0\u{3}mcp_servers\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}model\0\u{3}resume_session\0\u{3}permission_mode\0\u{3}proxy_url\0\u{3}proxy_token\0\u{3}passthrough_auth\0\u{3}auto_compact_window\0\u{3}record_requests\0\u{3}append_system_prompt\0\u{3}extra_args\0\u{3}mcp_token\0\u{3}workspace_tools\0\u{3}mcp_servers\0\u{3}tool_selection\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -687,12 +740,17 @@ nonisolated extension Rafiki_Daraja_V1_ClaudeParams: SwiftProtobuf.Message, Swif
       case 11: try { try decoder.decodeSingularStringField(value: &self.mcpToken) }()
       case 12: try { try decoder.decodeSingularStringField(value: &self.workspaceTools) }()
       case 13: try { try decoder.decodeRepeatedStringField(value: &self.mcpServers) }()
+      case 14: try { try decoder.decodeSingularMessageField(value: &self._toolSelection) }()
       default: break
       }
     }
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
     if !self.model.isEmpty {
       try visitor.visitSingularStringField(value: self.model, fieldNumber: 1)
     }
@@ -732,6 +790,9 @@ nonisolated extension Rafiki_Daraja_V1_ClaudeParams: SwiftProtobuf.Message, Swif
     if !self.mcpServers.isEmpty {
       try visitor.visitRepeatedStringField(value: self.mcpServers, fieldNumber: 13)
     }
+    try { if let v = self._toolSelection {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 14)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -749,6 +810,81 @@ nonisolated extension Rafiki_Daraja_V1_ClaudeParams: SwiftProtobuf.Message, Swif
     if lhs.mcpToken != rhs.mcpToken {return false}
     if lhs.workspaceTools != rhs.workspaceTools {return false}
     if lhs.mcpServers != rhs.mcpServers {return false}
+    if lhs._toolSelection != rhs._toolSelection {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_Daraja_V1_ClaudeToolSelection: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ClaudeToolSelection"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tools\0\u{3}strict_mcp\0\u{1}deny\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularMessageField(value: &self._tools) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.strictMcp) }()
+      case 3: try { try decoder.decodeRepeatedStringField(value: &self.deny) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    try { if let v = self._tools {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 1)
+    } }()
+    if self.strictMcp != false {
+      try visitor.visitSingularBoolField(value: self.strictMcp, fieldNumber: 2)
+    }
+    if !self.deny.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.deny, fieldNumber: 3)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_Daraja_V1_ClaudeToolSelection, rhs: Rafiki_Daraja_V1_ClaudeToolSelection) -> Bool {
+    if lhs._tools != rhs._tools {return false}
+    if lhs.strictMcp != rhs.strictMcp {return false}
+    if lhs.deny != rhs.deny {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_Daraja_V1_ClaudeToolList: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ClaudeToolList"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}names\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedStringField(value: &self.names) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.names.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.names, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_Daraja_V1_ClaudeToolList, rhs: Rafiki_Daraja_V1_ClaudeToolList) -> Bool {
+    if lhs.names != rhs.names {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

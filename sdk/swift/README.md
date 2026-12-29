@@ -89,6 +89,34 @@ let breakdown = try await client.call {
 }
 ```
 
+`listClaudeTools` lists what Claude Code would load for a claude child on the
+machine it runs on: its own MCP servers (`name`, `shortName`, `status` and
+`tools` with `name` and `bytes`), its `builtins`, and when the listing was made
+(`listedAt`). No model is called; `refresh` asks the machine again instead of
+answering from the last listing. It needs a user credential (a child credential
+is refused), and a non-admin user credential sees only the agents it owns. A
+daemon that does not serve the verb fails `unimplemented`.
+
+```swift
+let listing = try await client.call {
+    await $0.listClaudeTools(request: .with {
+        $0.childID = childID
+        $0.refresh = true
+    })
+}
+for server in listing.servers {
+    print(server.shortName, server.status, server.tools.count)
+}
+```
+
+A claude child's own tool selection is `claudeMcpServers` and `claudeTools` on
+`Rafiki_V1_SpawnRequest` (45 and 46), `Rafiki_V1_PresetRow` (28 and 29) and
+`Rafiki_V1_SetSettingsRequest` (7 and 8), and `Rafiki_V1_ChildSummary` reports
+the stored selection (40 and 41). Each is a `StringList` message whose presence
+is the tri-state: absent takes the preset's value and then the daemon's
+default (everything Claude Code loads), an empty message means none, and a list
+means exactly those servers or tools (`all` keeps everything).
+
 `stream` opens one server stream and yields `StreamItem`: `.opened` with the
 `Date` header parsed when there is one, then `.message` for each message.
 URLSession delivers response headers only with the first body byte, so

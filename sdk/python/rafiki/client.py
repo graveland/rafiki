@@ -480,6 +480,8 @@ class Client:
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
         mcp_servers: "list[str] | None" = None,
+        claude_mcp_servers: "list[str] | None" = None,
+        claude_tools: "list[str] | None" = None,
         provider_keys: "dict | _gen.control_pb.ProviderKeys | None" = None,
         pins: "list[dict | _gen.control_pb.PinSpec] | None" = None,
         home_executor: "str | None" = None,
@@ -583,6 +585,14 @@ class Client:
         apply); ``[]`` means none; a list is that set. A bare string raises
         ``TypeError``.
 
+        ``claude_mcp_servers`` names which of Claude Code's own MCP servers a
+        claude child gets: server names, or ``server/tool``. TRI-STATE:
+        ``None`` leaves the field absent (the preset's, then the daemon's
+        default, everything Claude Code loads); ``[]`` means none; a list is
+        that selection; ``["all"]`` keeps everything. Refused for other
+        kinds. ``claude_tools`` makes the same choice for Claude Code's
+        built-in tools. A bare string raises ``TypeError``.
+
         ``provider_keys`` selects which stored key each provider uses, as a
         dict mapping provider name to key name (or ``"central"`` for the
         daemon's own key), or a generated ``ProviderKeys``. ``None`` leaves the
@@ -619,6 +629,10 @@ class Client:
             raise TypeError("secrets must be a list of strings, not a single string")
         if isinstance(mcp_servers, (str, bytes)):
             raise TypeError("mcp_servers must be a list of strings, not a single string")
+        if isinstance(claude_mcp_servers, (str, bytes)):
+            raise TypeError("claude_mcp_servers must be a list of strings, not a single string")
+        if isinstance(claude_tools, (str, bytes)):
+            raise TypeError("claude_tools must be a list of strings, not a single string")
         req = _gen.control_pb.SpawnRequest(
             cwd=cwd if cwd else os.getcwd(),
             name=name or "",
@@ -670,6 +684,12 @@ class Client:
             # Tri-state: None stays absent (not stated), [] becomes an EMPTY
             # StringList (none), a list becomes those patterns.
             req.mcp_servers = _gen.control_pb.StringList(items=[str(s) for s in mcp_servers])
+        if claude_mcp_servers is not None:
+            req.claude_mcp_servers = _gen.control_pb.StringList(
+                items=[str(s) for s in claude_mcp_servers]
+            )
+        if claude_tools is not None:
+            req.claude_tools = _gen.control_pb.StringList(items=[str(s) for s in claude_tools])
         if provider_keys is not None:
             # Tri-state: None stays absent, {} becomes a present empty message.
             req.provider_keys = _provider_keys(provider_keys)
@@ -701,17 +721,22 @@ class Client:
         *,
         executors: "list[str] | None" = None,
         secrets: "list[str] | None" = None,
+        claude_mcp_servers: "list[str] | None" = None,
+        claude_tools: "list[str] | None" = None,
         provider_keys: "dict | _gen.control_pb.ProviderKeys | None" = None,
         notify: "str | None" = None,
         context_warning: "str | None" = None,
     ) -> _gen.control_pb.SetSettingsResponse:
-        """Replace a child's executor set, secret set, provider key selection,
-        notify policy and/or context warning level.
+        """Replace a child's executor set, secret set, claude tool selection,
+        provider key selection, notify policy and/or context warning level.
 
         Operator credential only: a child credential is refused. ``None``
-        leaves a field unchanged. ``executors`` and ``secrets`` are lists:
-        ``secrets=[]`` is a PRESENT EMPTY set meaning none (distinct from
-        ``None``, which leaves the set unchanged). ``provider_keys`` is a dict
+        leaves a field unchanged. ``executors``, ``secrets``,
+        ``claude_mcp_servers`` and ``claude_tools`` are lists: ``[]`` is a
+        PRESENT EMPTY set meaning none (distinct from ``None``, which leaves
+        the set unchanged). ``claude_mcp_servers`` names Claude Code's own
+        MCP servers a claude child gets (names or ``server/tool``, or
+        ``["all"]``), and ``claude_tools`` its built-in tools. ``provider_keys`` is a dict
         mapping provider name to key name (or ``"central"``), or a generated
         ``ProviderKeys``: a present map replaces the listed providers and keeps
         the others. ``notify`` is ``"all"`` or
@@ -719,18 +744,21 @@ class Client:
         setting, or a decimal fraction of the model window from 0.3 to 0.9:
         the level at which the daemon warns the child to compact, and the
         response echoes ``"default"`` or the stored fraction. At least one of
-        the five fields is required and raises ValueError before any request.
+        the seven fields is required and raises ValueError before any request.
         The write is atomic across the fields given, and the response echoes
         only those fields, holding the values now stored."""
         if (
             executors is None
             and secrets is None
+            and claude_mcp_servers is None
+            and claude_tools is None
             and provider_keys is None
             and notify is None
             and context_warning is None
         ):
             raise ValueError(
-                "set at least one of executors, secrets, provider_keys, notify, context_warning"
+                "set at least one of executors, secrets, claude_mcp_servers, "
+                "claude_tools, provider_keys, notify, context_warning"
             )
         if isinstance(executors, (str, bytes)):
             # list("greyshift") would silently address one-letter executors.
@@ -738,11 +766,21 @@ class Client:
         if isinstance(secrets, (str, bytes)):
             # list("all") would silently become ["a", "l", "l"].
             raise TypeError("secrets must be a list of strings, not a single string")
+        if isinstance(claude_mcp_servers, (str, bytes)):
+            raise TypeError("claude_mcp_servers must be a list of strings, not a single string")
+        if isinstance(claude_tools, (str, bytes)):
+            raise TypeError("claude_tools must be a list of strings, not a single string")
         req = _gen.control_pb.SetSettingsRequest(child_id=child_id)
         if executors is not None:
             req.executors = _gen.control_pb.StringList(items=[str(s) for s in executors])
         if secrets is not None:
             req.secrets = _gen.control_pb.StringList(items=[str(s) for s in secrets])
+        if claude_mcp_servers is not None:
+            req.claude_mcp_servers = _gen.control_pb.StringList(
+                items=[str(s) for s in claude_mcp_servers]
+            )
+        if claude_tools is not None:
+            req.claude_tools = _gen.control_pb.StringList(items=[str(s) for s in claude_tools])
         if provider_keys is not None:
             req.provider_keys = _provider_keys(provider_keys)
         if notify is not None:
@@ -1170,10 +1208,10 @@ class Client:
     def put_preset(self, preset) -> _gen.control_pb.PresetRow:
         """Save a new version of a preset (a user credential only). ``preset``
         is a PresetRow or a dict in ``rafiki preset get -j``'s shape: snake_case
-        fields, and tools/skills/mcp_servers/secrets as plain lists. For the
+        fields, and tools/skills/mcp_servers/claude_mcp_servers/claude_tools/secrets as plain lists. For the
         three allowlists, absent means the kind's default (all) and ``[]`` means
-        none; for ``secrets``, absent means the preset does not set it, so a
-        spawn inherits its spawner's set, and ``[]`` means none. Returns the
+        none; for ``claude_mcp_servers``, ``claude_tools`` and ``secrets``,
+        absent means the preset does not set it, and ``[]`` means none. Returns the
         stored row."""
         row = preset if isinstance(preset, _gen.control_pb.PresetRow) else _preset_from_dict(preset)
         req = _gen.control_pb.PutPresetRequest(preset=row)
@@ -2270,6 +2308,20 @@ class Client:
 
     # ── model catalog ────────────────────────────────────────────────────────
 
+    def list_claude_tools(
+        self, child_id: str, refresh: bool = False
+    ) -> _gen.control_pb.ListClaudeToolsResponse:
+        """What Claude Code would load for a claude child on the machine it
+        runs on: its MCP servers (each with a short name, status and tools)
+        and its built-in tools, with ``listed_at``. No model is called.
+        ``refresh=True`` asks the machine again instead of answering from the
+        last listing. Operator credential only; a non-admin user credential
+        sees only the agents it owns."""
+        req = _gen.control_pb.ListClaudeToolsRequest(child_id=child_id, refresh=refresh)
+        return self._call(
+            "ListClaudeTools", req, _gen.control_pb.ListClaudeToolsResponse
+        )
+
     def list_models(self, provider: str = "", kind: str = "") -> "list":
         """The daemon's model catalog as ``ModelRow``s (``id`` is the
         ``provider/model`` string ``spawn`` takes). ``context_window`` and
@@ -2741,7 +2793,7 @@ class Client:
 # Fields a stored preset row carries that a put never sets: accepted (so a
 # `rafiki preset get -j` document round-trips) and dropped.
 _PRESET_READ_ONLY = ("version", "written_by_child", "created_at", "deleted_at")
-_PRESET_LISTS = ("tools", "skills", "mcp_servers", "secrets")
+_PRESET_LISTS = ("tools", "skills", "mcp_servers", "claude_mcp_servers", "claude_tools", "secrets")
 
 
 def _pin_specs(pins: "list[dict | _gen.control_pb.PinSpec]") -> "list[_gen.control_pb.PinSpec]":

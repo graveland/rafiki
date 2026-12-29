@@ -44,6 +44,9 @@ const (
 	// AdminServiceQueryLaunchProcedure is the fully-qualified name of the AdminService's QueryLaunch
 	// RPC.
 	AdminServiceQueryLaunchProcedure = "/rafiki.admin.v1.AdminService/QueryLaunch"
+	// AdminServiceListClaudeToolsProcedure is the fully-qualified name of the AdminService's
+	// ListClaudeTools RPC.
+	AdminServiceListClaudeToolsProcedure = "/rafiki.admin.v1.AdminService/ListClaudeTools"
 )
 
 // AdminServiceClient is a client for the rafiki.admin.v1.AdminService service.
@@ -65,6 +68,9 @@ type AdminServiceClient interface {
 	Status(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error)
 	// QueryLaunch checks only the exact managed Claude launch for terminal proof.
 	QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error)
+	// ListClaudeTools lists what Claude Code would load for a claude child on the
+	// machine it runs on. No model is called.
+	ListClaudeTools(context.Context, *connect.Request[adminpb.ListClaudeToolsRequest]) (*connect.Response[adminpb.ListClaudeToolsResponse], error)
 }
 
 // NewAdminServiceClient constructs a client for the rafiki.admin.v1.AdminService service. By
@@ -108,16 +114,23 @@ func NewAdminServiceClient(httpClient connect.HTTPClient, baseURL string, opts .
 			connect.WithSchema(adminServiceMethods.ByName("QueryLaunch")),
 			connect.WithClientOptions(opts...),
 		),
+		listClaudeTools: connect.NewClient[adminpb.ListClaudeToolsRequest, adminpb.ListClaudeToolsResponse](
+			httpClient,
+			baseURL+AdminServiceListClaudeToolsProcedure,
+			connect.WithSchema(adminServiceMethods.ByName("ListClaudeTools")),
+			connect.WithClientOptions(opts...),
+		),
 	}
 }
 
 // adminServiceClient implements AdminServiceClient.
 type adminServiceClient struct {
-	launch      *connect.Client[adminpb.LaunchRequest, adminpb.LaunchResponse]
-	reap        *connect.Client[adminpb.ReapRequest, adminpb.ReapResponse]
-	reapLaunch  *connect.Client[adminpb.ReapLaunchRequest, adminpb.ReapResponse]
-	status      *connect.Client[adminpb.StatusRequest, adminpb.StatusResponse]
-	queryLaunch *connect.Client[adminpb.QueryLaunchRequest, adminpb.QueryLaunchResponse]
+	launch          *connect.Client[adminpb.LaunchRequest, adminpb.LaunchResponse]
+	reap            *connect.Client[adminpb.ReapRequest, adminpb.ReapResponse]
+	reapLaunch      *connect.Client[adminpb.ReapLaunchRequest, adminpb.ReapResponse]
+	status          *connect.Client[adminpb.StatusRequest, adminpb.StatusResponse]
+	queryLaunch     *connect.Client[adminpb.QueryLaunchRequest, adminpb.QueryLaunchResponse]
+	listClaudeTools *connect.Client[adminpb.ListClaudeToolsRequest, adminpb.ListClaudeToolsResponse]
 }
 
 // Launch calls rafiki.admin.v1.AdminService.Launch.
@@ -145,6 +158,11 @@ func (c *adminServiceClient) QueryLaunch(ctx context.Context, req *connect.Reque
 	return c.queryLaunch.CallUnary(ctx, req)
 }
 
+// ListClaudeTools calls rafiki.admin.v1.AdminService.ListClaudeTools.
+func (c *adminServiceClient) ListClaudeTools(ctx context.Context, req *connect.Request[adminpb.ListClaudeToolsRequest]) (*connect.Response[adminpb.ListClaudeToolsResponse], error) {
+	return c.listClaudeTools.CallUnary(ctx, req)
+}
+
 // AdminServiceHandler is an implementation of the rafiki.admin.v1.AdminService service.
 type AdminServiceHandler interface {
 	// Launch starts one daraja hosting one child and returns the handles needed
@@ -164,6 +182,9 @@ type AdminServiceHandler interface {
 	Status(context.Context, *connect.Request[adminpb.StatusRequest]) (*connect.Response[adminpb.StatusResponse], error)
 	// QueryLaunch checks only the exact managed Claude launch for terminal proof.
 	QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error)
+	// ListClaudeTools lists what Claude Code would load for a claude child on the
+	// machine it runs on. No model is called.
+	ListClaudeTools(context.Context, *connect.Request[adminpb.ListClaudeToolsRequest]) (*connect.Response[adminpb.ListClaudeToolsResponse], error)
 }
 
 // NewAdminServiceHandler builds an HTTP handler from the service implementation. It returns the
@@ -203,6 +224,12 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 		connect.WithSchema(adminServiceMethods.ByName("QueryLaunch")),
 		connect.WithHandlerOptions(opts...),
 	)
+	adminServiceListClaudeToolsHandler := connect.NewUnaryHandler(
+		AdminServiceListClaudeToolsProcedure,
+		svc.ListClaudeTools,
+		connect.WithSchema(adminServiceMethods.ByName("ListClaudeTools")),
+		connect.WithHandlerOptions(opts...),
+	)
 	return "/rafiki.admin.v1.AdminService/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case AdminServiceLaunchProcedure:
@@ -215,6 +242,8 @@ func NewAdminServiceHandler(svc AdminServiceHandler, opts ...connect.HandlerOpti
 			adminServiceStatusHandler.ServeHTTP(w, r)
 		case AdminServiceQueryLaunchProcedure:
 			adminServiceQueryLaunchHandler.ServeHTTP(w, r)
+		case AdminServiceListClaudeToolsProcedure:
+			adminServiceListClaudeToolsHandler.ServeHTTP(w, r)
 		default:
 			http.NotFound(w, r)
 		}
@@ -242,4 +271,8 @@ func (UnimplementedAdminServiceHandler) Status(context.Context, *connect.Request
 
 func (UnimplementedAdminServiceHandler) QueryLaunch(context.Context, *connect.Request[adminpb.QueryLaunchRequest]) (*connect.Response[adminpb.QueryLaunchResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.admin.v1.AdminService.QueryLaunch is not implemented"))
+}
+
+func (UnimplementedAdminServiceHandler) ListClaudeTools(context.Context, *connect.Request[adminpb.ListClaudeToolsRequest]) (*connect.Response[adminpb.ListClaudeToolsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.admin.v1.AdminService.ListClaudeTools is not implemented"))
 }

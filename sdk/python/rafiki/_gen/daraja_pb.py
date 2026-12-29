@@ -131,6 +131,7 @@ class ClaudeParams:
     mcp_token: str = ""
     workspace_tools: str = ""
     mcp_servers: list[str] = dataclasses.field(default_factory=list)
+    tool_selection: Optional[ClaudeToolSelection] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -160,6 +161,8 @@ class ClaudeParams:
             out["workspaceTools"] = self.workspace_tools
         if self.mcp_servers:
             out["mcpServers"] = [x for x in self.mcp_servers]
+        if self.tool_selection is not None:
+            out["toolSelection"] = self.tool_selection.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "ClaudeParams":
@@ -203,6 +206,55 @@ class ClaudeParams:
         _v = _d.get("mcpServers")
         if _v is not None:
             obj.mcp_servers = [x for x in _v]
+        _v = _d.get("toolSelection")
+        if _v is not None:
+            obj.tool_selection = ClaudeToolSelection.from_dict(_v)
+        return obj
+
+@dataclasses.dataclass
+class ClaudeToolSelection:
+    tools: Optional[ClaudeToolList] = None
+    strict_mcp: bool = False
+    deny: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tools is not None:
+            out["tools"] = self.tools.to_dict()
+        if self.strict_mcp != False:
+            out["strictMcp"] = self.strict_mcp
+        if self.deny:
+            out["deny"] = [x for x in self.deny]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ClaudeToolSelection":
+        obj = cls()
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = ClaudeToolList.from_dict(_v)
+        _v = _d.get("strictMcp")
+        if _v is not None:
+            obj.strict_mcp = _v
+        _v = _d.get("deny")
+        if _v is not None:
+            obj.deny = [x for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ClaudeToolList:
+    names: list[str] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.names:
+            out["names"] = [x for x in self.names]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ClaudeToolList":
+        obj = cls()
+        _v = _d.get("names")
+        if _v is not None:
+            obj.names = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

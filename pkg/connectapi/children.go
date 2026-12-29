@@ -101,6 +101,15 @@ func toProtoChild(c protocol.ChildSummary, elog eventlog.Store, ctx context.Cont
 		out.ExecutorSet = &rafikiv1.StringList{Items: append([]string{}, (*c.ExecutorSet)...)}
 	}
 	out.SecretSet = c.SecretSet
+	// claude_mcp_servers and claude_tools are TRI-STATE through the StringList
+	// wrapper: a nil slice stays absent, a non-nil empty slice stays present
+	// and empty ("none"), and a list carries its items.
+	if c.ClaudeMCPServers != nil {
+		out.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, (*c.ClaudeMCPServers)...)}
+	}
+	if c.ClaudeTools != nil {
+		out.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*c.ClaudeTools)...)}
+	}
 	out.Notify = c.Notify
 	out.ContextWarning = c.ContextWarning
 	out.ContextOverheadWarning = c.ContextOverheadWarning
@@ -166,6 +175,14 @@ type SpawnParams struct {
 	// Secrets: nil is "not stated" (the preset, profile and inheritance apply),
 	// a non-nil empty slice is none and a non-empty slice is that set.
 	MCPServers *[]string
+	// ClaudeMCPServers: see SpawnRequest.claude_mcp_servers; child-allowed.
+	// TRI-STATE like Secrets: nil is no choice (the preset's value, then the
+	// daemon's default), a non-nil empty slice is none and a non-empty slice
+	// is that selection.
+	ClaudeMCPServers *[]string
+	// ClaudeTools: see SpawnRequest.claude_tools; child-allowed. TRI-STATE like
+	// ClaudeMCPServers.
+	ClaudeTools *[]string
 	// ProviderKeys: see SpawnRequest.provider_keys; operator-only. TRI-STATE,
 	// nil when the wire carried no ProviderKeys message and a non-nil map
 	// (even empty) when it did, so an explicit empty selection stays distinct

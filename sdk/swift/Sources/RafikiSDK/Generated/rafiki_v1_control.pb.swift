@@ -1588,6 +1588,30 @@ public nonisolated struct Rafiki_V1_ChildSummary: @unchecked Sendable {
     set {_uniqueStorage()._contextOverheadWarning = newValue}
   }
 
+  /// claude_mcp_servers is the claude child's selection of Claude Code's own
+  /// MCP servers. TRI-STATE through the StringList wrapper: absent means the
+  /// stored selection is unset, present-and-empty means none, and a list means
+  /// those names.
+  public var claudeMcpServers: Rafiki_V1_StringList {
+    get {_storage._claudeMcpServers ?? Rafiki_V1_StringList()}
+    set {_uniqueStorage()._claudeMcpServers = newValue}
+  }
+  /// Returns true if `claudeMcpServers` has been explicitly set.
+  public var hasClaudeMcpServers: Bool {_storage._claudeMcpServers != nil}
+  /// Clears the value of `claudeMcpServers`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeMcpServers() {_uniqueStorage()._claudeMcpServers = nil}
+
+  /// claude_tools is the claude child's selection of Claude Code's built-in
+  /// tools, with the same tri-state as claude_mcp_servers.
+  public var claudeTools: Rafiki_V1_StringList {
+    get {_storage._claudeTools ?? Rafiki_V1_StringList()}
+    set {_uniqueStorage()._claudeTools = newValue}
+  }
+  /// Returns true if `claudeTools` has been explicitly set.
+  public var hasClaudeTools: Bool {_storage._claudeTools != nil}
+  /// Clears the value of `claudeTools`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeTools() {_uniqueStorage()._claudeTools = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1898,8 +1922,9 @@ public nonisolated struct Rafiki_V1_SpawnRequest: @unchecked Sendable {
   public mutating func clearScript() {_uniqueStorage()._script = nil}
 
   /// Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-  /// This is enforced as a child-ALLOWED set (fields 1-14, 30-39, see verbs.go's
-  /// childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
+  /// This is enforced as a child-ALLOWED set (fields 1-14, 30-40, 44-46, see
+  /// verbs.go's childAllowedSpawnFields), not a literal list of these 15 -- so
+  /// a NEW
   /// SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
   /// explicit decision: either add its number to childAllowedSpawnFields (and
   /// to this comment's child-allowed range) if a child should be able to set
@@ -2170,6 +2195,36 @@ public nonisolated struct Rafiki_V1_SpawnRequest: @unchecked Sendable {
   public var hasMcpServers: Bool {_storage._mcpServers != nil}
   /// Clears the value of `mcpServers`. Subsequent reads from it will return its default value.
   public mutating func clearMcpServers() {_uniqueStorage()._mcpServers = nil}
+
+  /// claude_mcp_servers names which of Claude Code's own MCP servers a claude
+  /// child gets: server names, or server/tool. TRI-STATE: absent (no
+  /// StringList) takes the preset's, then the daemon's default, which is
+  /// everything Claude Code loads; present-and-empty is none; a list is those
+  /// servers and tools; the single entry "all" keeps everything. Refused for
+  /// other kinds. Child-allowed because it grants nothing the launch account
+  /// does not already have.
+  public var claudeMcpServers: Rafiki_V1_StringList {
+    get {_storage._claudeMcpServers ?? Rafiki_V1_StringList()}
+    set {_uniqueStorage()._claudeMcpServers = newValue}
+  }
+  /// Returns true if `claudeMcpServers` has been explicitly set.
+  public var hasClaudeMcpServers: Bool {_storage._claudeMcpServers != nil}
+  /// Clears the value of `claudeMcpServers`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeMcpServers() {_uniqueStorage()._claudeMcpServers = nil}
+
+  /// claude_tools names which of Claude Code's built-in tools a claude child
+  /// gets. TRI-STATE: absent takes the preset's, then the daemon's default,
+  /// which is every built-in; present-and-empty is none; a list is those
+  /// tools; "all" keeps everything. Refused for other kinds. Child-allowed
+  /// because it grants nothing the launch account does not already have.
+  public var claudeTools: Rafiki_V1_StringList {
+    get {_storage._claudeTools ?? Rafiki_V1_StringList()}
+    set {_uniqueStorage()._claudeTools = newValue}
+  }
+  /// Returns true if `claudeTools` has been explicitly set.
+  public var hasClaudeTools: Bool {_storage._claudeTools != nil}
+  /// Clears the value of `claudeTools`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeTools() {_uniqueStorage()._claudeTools = nil}
 
   /// The three budgets are optional because zero and unset differ, in OPPOSITE
   /// directions per field: unset max_depth means 1 and zero means "may not
@@ -2559,6 +2614,29 @@ public nonisolated struct Rafiki_V1_SetSettingsRequest: Sendable {
   /// Clears the value of `providerKeys`. Subsequent reads from it will return its default value.
   public mutating func clearProviderKeys() {self._providerKeys = nil}
 
+  /// claude_mcp_servers selects which of Claude Code's own MCP servers a
+  /// claude child gets. TRI-STATE: absent leaves it unchanged, present-and-empty
+  /// means none, a list means those names, and "all" keeps everything.
+  public var claudeMcpServers: Rafiki_V1_StringList {
+    get {_claudeMcpServers ?? Rafiki_V1_StringList()}
+    set {_claudeMcpServers = newValue}
+  }
+  /// Returns true if `claudeMcpServers` has been explicitly set.
+  public var hasClaudeMcpServers: Bool {self._claudeMcpServers != nil}
+  /// Clears the value of `claudeMcpServers`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeMcpServers() {self._claudeMcpServers = nil}
+
+  /// claude_tools selects which of Claude Code's built-in tools a claude child
+  /// gets, with the same tri-state as claude_mcp_servers.
+  public var claudeTools: Rafiki_V1_StringList {
+    get {_claudeTools ?? Rafiki_V1_StringList()}
+    set {_claudeTools = newValue}
+  }
+  /// Returns true if `claudeTools` has been explicitly set.
+  public var hasClaudeTools: Bool {self._claudeTools != nil}
+  /// Clears the value of `claudeTools`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeTools() {self._claudeTools = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2568,12 +2646,15 @@ public nonisolated struct Rafiki_V1_SetSettingsRequest: Sendable {
   fileprivate var _notify: String? = nil
   fileprivate var _contextWarning: String? = nil
   fileprivate var _providerKeys: Rafiki_V1_ProviderKeys? = nil
+  fileprivate var _claudeMcpServers: Rafiki_V1_StringList? = nil
+  fileprivate var _claudeTools: Rafiki_V1_StringList? = nil
 }
 
 /// SetSettingsResponse echoes only the fields the request carried, holding
 /// the value now stored: executors as ids (or ["all"]), secrets as
 /// patterns, notify as "all" or "result", context_warning as "default" or
-/// the stored fraction, provider_keys as the selection after the change.
+/// the stored fraction, provider_keys as the selection after the change,
+/// claude_mcp_servers and claude_tools as the stored selection.
 public nonisolated struct Rafiki_V1_SetSettingsResponse: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -2626,6 +2707,24 @@ public nonisolated struct Rafiki_V1_SetSettingsResponse: Sendable {
   /// Clears the value of `providerKeys`. Subsequent reads from it will return its default value.
   public mutating func clearProviderKeys() {self._providerKeys = nil}
 
+  public var claudeMcpServers: Rafiki_V1_StringList {
+    get {_claudeMcpServers ?? Rafiki_V1_StringList()}
+    set {_claudeMcpServers = newValue}
+  }
+  /// Returns true if `claudeMcpServers` has been explicitly set.
+  public var hasClaudeMcpServers: Bool {self._claudeMcpServers != nil}
+  /// Clears the value of `claudeMcpServers`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeMcpServers() {self._claudeMcpServers = nil}
+
+  public var claudeTools: Rafiki_V1_StringList {
+    get {_claudeTools ?? Rafiki_V1_StringList()}
+    set {_claudeTools = newValue}
+  }
+  /// Returns true if `claudeTools` has been explicitly set.
+  public var hasClaudeTools: Bool {self._claudeTools != nil}
+  /// Clears the value of `claudeTools`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeTools() {self._claudeTools = nil}
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -2635,6 +2734,8 @@ public nonisolated struct Rafiki_V1_SetSettingsResponse: Sendable {
   fileprivate var _notify: String? = nil
   fileprivate var _contextWarning: String? = nil
   fileprivate var _providerKeys: Rafiki_V1_ProviderKeys? = nil
+  fileprivate var _claudeMcpServers: Rafiki_V1_StringList? = nil
+  fileprivate var _claudeTools: Rafiki_V1_StringList? = nil
 }
 
 /// RenameRequest renames a live child and every conversation linked to it
@@ -3394,6 +3495,83 @@ public nonisolated struct Rafiki_V1_ListModelsResponse: Sendable {
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
+}
+
+/// ListClaudeTools lists what Claude Code would load for a claude child on the
+/// machine it runs on. No model is called.
+public nonisolated struct Rafiki_V1_ListClaudeToolsRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var childID: String = String()
+
+  /// refresh asks the machine again instead of answering from the last listing.
+  public var refresh: Bool = false
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Rafiki_V1_ClaudeTool: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String = String()
+
+  public var bytes: Int64 = 0
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Rafiki_V1_ClaudeMcpServer: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var name: String = String()
+
+  /// short_name is what a selection may call it: "linear" for both the
+  /// connector and the plugin.
+  public var shortName: String = String()
+
+  /// status is Claude Code's own word, such as connected or needs-auth.
+  public var status: String = String()
+
+  public var tools: [Rafiki_V1_ClaudeTool] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Rafiki_V1_ListClaudeToolsResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var servers: [Rafiki_V1_ClaudeMcpServer] = []
+
+  public var builtins: [Rafiki_V1_ClaudeTool] = []
+
+  public var listedAt: SwiftProtobuf.Google_Protobuf_Timestamp {
+    get {_listedAt ?? SwiftProtobuf.Google_Protobuf_Timestamp()}
+    set {_listedAt = newValue}
+  }
+  /// Returns true if `listedAt` has been explicitly set.
+  public var hasListedAt: Bool {self._listedAt != nil}
+  /// Clears the value of `listedAt`. Subsequent reads from it will return its default value.
+  public mutating func clearListedAt() {self._listedAt = nil}
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+
+  fileprivate var _listedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
 }
 
 /// ConversationSearchRequest mirrors insights.SearchFilter. It carries a
@@ -6069,6 +6247,30 @@ public nonisolated struct Rafiki_V1_PresetRow: @unchecked Sendable {
   public var hasProviderKeys: Bool {_storage._providerKeys != nil}
   /// Clears the value of `providerKeys`. Subsequent reads from it will return its default value.
   public mutating func clearProviderKeys() {_uniqueStorage()._providerKeys = nil}
+
+  /// claude_mcp_servers is the preset's selection of Claude Code's own MCP
+  /// servers for a claude child, tri-state through the StringList wrapper:
+  /// absent means the preset does not set it, present-and-empty means none, a
+  /// list means those names, and "all" keeps everything.
+  public var claudeMcpServers: Rafiki_V1_StringList {
+    get {_storage._claudeMcpServers ?? Rafiki_V1_StringList()}
+    set {_uniqueStorage()._claudeMcpServers = newValue}
+  }
+  /// Returns true if `claudeMcpServers` has been explicitly set.
+  public var hasClaudeMcpServers: Bool {_storage._claudeMcpServers != nil}
+  /// Clears the value of `claudeMcpServers`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeMcpServers() {_uniqueStorage()._claudeMcpServers = nil}
+
+  /// claude_tools is the preset's selection of Claude Code's built-in tools,
+  /// with the same tri-state as claude_mcp_servers.
+  public var claudeTools: Rafiki_V1_StringList {
+    get {_storage._claudeTools ?? Rafiki_V1_StringList()}
+    set {_uniqueStorage()._claudeTools = newValue}
+  }
+  /// Returns true if `claudeTools` has been explicitly set.
+  public var hasClaudeTools: Bool {_storage._claudeTools != nil}
+  /// Clears the value of `claudeTools`. Subsequent reads from it will return its default value.
+  public mutating func clearClaudeTools() {_uniqueStorage()._claudeTools = nil}
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -12949,7 +13151,7 @@ nonisolated extension Rafiki_V1_SetResultResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ChildSummary"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}name\0\u{1}kind\0\u{1}status\0\u{1}model\0\u{1}cwd\0\u{1}pid\0\u{4}\u{3}exit_code\0\u{1}labels\0\u{3}session_id\0\u{3}context_window\0\u{3}latest_ordinal\0\u{3}cost_usd\0\u{3}max_cost\0\u{1}result\0\u{3}session_file\0\u{3}exit_signal\0\u{3}slash_commands\0\u{3}max_completion_tokens\0\u{1}routing\0\u{3}started_at\0\u{3}last_activity\0\u{3}display_state\0\u{3}waiting_on\0\u{3}display_msg\0\u{3}parent_child_id\0\u{3}in_subtree\0\u{3}workspace_tools\0\u{3}max_children\0\u{3}executor_set\0\u{3}secret_set\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}closed_at\0\u{3}context_overhead_tokens\0\u{3}context_overhead_warning\0\u{c}\u{8}\u{1}\u{c}\u{9}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}name\0\u{1}kind\0\u{1}status\0\u{1}model\0\u{1}cwd\0\u{1}pid\0\u{4}\u{3}exit_code\0\u{1}labels\0\u{3}session_id\0\u{3}context_window\0\u{3}latest_ordinal\0\u{3}cost_usd\0\u{3}max_cost\0\u{1}result\0\u{3}session_file\0\u{3}exit_signal\0\u{3}slash_commands\0\u{3}max_completion_tokens\0\u{1}routing\0\u{3}started_at\0\u{3}last_activity\0\u{3}display_state\0\u{3}waiting_on\0\u{3}display_msg\0\u{3}parent_child_id\0\u{3}in_subtree\0\u{3}workspace_tools\0\u{3}max_children\0\u{3}executor_set\0\u{3}secret_set\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}closed_at\0\u{3}context_overhead_tokens\0\u{3}context_overhead_warning\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0\u{c}\u{8}\u{1}\u{c}\u{9}\u{1}")
 
   fileprivate class _StorageClass {
     var _childID: String = String()
@@ -12989,6 +13191,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
     var _closedAt: SwiftProtobuf.Google_Protobuf_Timestamp? = nil
     var _contextOverheadTokens: Int64? = nil
     var _contextOverheadWarning: String = String()
+    var _claudeMcpServers: Rafiki_V1_StringList? = nil
+    var _claudeTools: Rafiki_V1_StringList? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -13036,6 +13240,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
       _closedAt = source._closedAt
       _contextOverheadTokens = source._contextOverheadTokens
       _contextOverheadWarning = source._contextOverheadWarning
+      _claudeMcpServers = source._claudeMcpServers
+      _claudeTools = source._claudeTools
     }
   }
 
@@ -13091,6 +13297,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
         case 37: try { try decoder.decodeSingularMessageField(value: &_storage._closedAt) }()
         case 38: try { try decoder.decodeSingularInt64Field(value: &_storage._contextOverheadTokens) }()
         case 39: try { try decoder.decodeSingularStringField(value: &_storage._contextOverheadWarning) }()
+        case 40: try { try decoder.decodeSingularMessageField(value: &_storage._claudeMcpServers) }()
+        case 41: try { try decoder.decodeSingularMessageField(value: &_storage._claudeTools) }()
         default: break
         }
       }
@@ -13214,6 +13422,12 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
       if !_storage._contextOverheadWarning.isEmpty {
         try visitor.visitSingularStringField(value: _storage._contextOverheadWarning, fieldNumber: 39)
       }
+      try { if let v = _storage._claudeMcpServers {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 40)
+      } }()
+      try { if let v = _storage._claudeTools {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 41)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -13260,6 +13474,8 @@ nonisolated extension Rafiki_V1_ChildSummary: SwiftProtobuf.Message, SwiftProtob
         if _storage._closedAt != rhs_storage._closedAt {return false}
         if _storage._contextOverheadTokens != rhs_storage._contextOverheadTokens {return false}
         if _storage._contextOverheadWarning != rhs_storage._contextOverheadWarning {return false}
+        if _storage._claudeMcpServers != rhs_storage._claudeMcpServers {return false}
+        if _storage._claudeTools != rhs_storage._claudeTools {return false}
         return true
       }
       if !storagesAreEqual {return false}
@@ -13719,7 +13935,7 @@ nonisolated extension Rafiki_V1_PrefillRead: SwiftProtobuf.Message, SwiftProtobu
 
 nonisolated extension Rafiki_V1_SpawnRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SpawnRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cwd\0\u{1}name\0\u{1}model\0\u{1}kind\0\u{1}labels\0\u{3}parent_child_id\0\u{3}executor_selector\0\u{3}max_depth\0\u{3}max_cost\0\u{3}max_children\0\u{3}executor_ref\0\u{1}preset\0\u{1}prefill\0\u{1}script\0\u{3}config_dir\0\u{3}append_system_prompt\0\u{1}thinking\0\u{3}no_session\0\u{3}resume_session\0\u{3}fork_session\0\u{1}extensions\0\u{3}no_extensions\0\u{1}verbose\0\u{3}extra_args\0\u{3}skills_dirs\0\u{3}mcp_config\0\u{1}env\0\u{3}record_requests\0\u{3}passthrough_auth\0\u{3}skip_derived_index\0\u{1}sandbox\0\u{3}fork_from\0\u{3}from_tag\0\u{1}notify\0\u{3}home_executor\0\u{3}workspace_tools\0\u{1}executors\0\u{1}secrets\0\u{3}preset_kind_override\0\u{1}pins\0\u{3}carry_schedules_from\0\u{3}adopt_children_from\0\u{3}provider_keys\0\u{3}mcp_servers\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}cwd\0\u{1}name\0\u{1}model\0\u{1}kind\0\u{1}labels\0\u{3}parent_child_id\0\u{3}executor_selector\0\u{3}max_depth\0\u{3}max_cost\0\u{3}max_children\0\u{3}executor_ref\0\u{1}preset\0\u{1}prefill\0\u{1}script\0\u{3}config_dir\0\u{3}append_system_prompt\0\u{1}thinking\0\u{3}no_session\0\u{3}resume_session\0\u{3}fork_session\0\u{1}extensions\0\u{3}no_extensions\0\u{1}verbose\0\u{3}extra_args\0\u{3}skills_dirs\0\u{3}mcp_config\0\u{1}env\0\u{3}record_requests\0\u{3}passthrough_auth\0\u{3}skip_derived_index\0\u{1}sandbox\0\u{3}fork_from\0\u{3}from_tag\0\u{1}notify\0\u{3}home_executor\0\u{3}workspace_tools\0\u{1}executors\0\u{1}secrets\0\u{3}preset_kind_override\0\u{1}pins\0\u{3}carry_schedules_from\0\u{3}adopt_children_from\0\u{3}provider_keys\0\u{3}mcp_servers\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0")
 
   fileprivate class _StorageClass {
     var _cwd: String = String()
@@ -13763,6 +13979,8 @@ nonisolated extension Rafiki_V1_SpawnRequest: SwiftProtobuf.Message, SwiftProtob
     var _adoptChildrenFrom: String = String()
     var _providerKeys: Rafiki_V1_ProviderKeys? = nil
     var _mcpServers: Rafiki_V1_StringList? = nil
+    var _claudeMcpServers: Rafiki_V1_StringList? = nil
+    var _claudeTools: Rafiki_V1_StringList? = nil
     var _maxDepth: Int32? = nil
     var _maxCost: Double? = nil
     var _maxChildren: Int32? = nil
@@ -13817,6 +14035,8 @@ nonisolated extension Rafiki_V1_SpawnRequest: SwiftProtobuf.Message, SwiftProtob
       _adoptChildrenFrom = source._adoptChildrenFrom
       _providerKeys = source._providerKeys
       _mcpServers = source._mcpServers
+      _claudeMcpServers = source._claudeMcpServers
+      _claudeTools = source._claudeTools
       _maxDepth = source._maxDepth
       _maxCost = source._maxCost
       _maxChildren = source._maxChildren
@@ -13882,6 +14102,8 @@ nonisolated extension Rafiki_V1_SpawnRequest: SwiftProtobuf.Message, SwiftProtob
         case 42: try { try decoder.decodeSingularStringField(value: &_storage._adoptChildrenFrom) }()
         case 43: try { try decoder.decodeSingularMessageField(value: &_storage._providerKeys) }()
         case 44: try { try decoder.decodeSingularMessageField(value: &_storage._mcpServers) }()
+        case 45: try { try decoder.decodeSingularMessageField(value: &_storage._claudeMcpServers) }()
+        case 46: try { try decoder.decodeSingularMessageField(value: &_storage._claudeTools) }()
         default: break
         }
       }
@@ -14026,6 +14248,12 @@ nonisolated extension Rafiki_V1_SpawnRequest: SwiftProtobuf.Message, SwiftProtob
       try { if let v = _storage._mcpServers {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 44)
       } }()
+      try { if let v = _storage._claudeMcpServers {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 45)
+      } }()
+      try { if let v = _storage._claudeTools {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 46)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -14076,6 +14304,8 @@ nonisolated extension Rafiki_V1_SpawnRequest: SwiftProtobuf.Message, SwiftProtob
         if _storage._adoptChildrenFrom != rhs_storage._adoptChildrenFrom {return false}
         if _storage._providerKeys != rhs_storage._providerKeys {return false}
         if _storage._mcpServers != rhs_storage._mcpServers {return false}
+        if _storage._claudeMcpServers != rhs_storage._claudeMcpServers {return false}
+        if _storage._claudeTools != rhs_storage._claudeTools {return false}
         if _storage._maxDepth != rhs_storage._maxDepth {return false}
         if _storage._maxCost != rhs_storage._maxCost {return false}
         if _storage._maxChildren != rhs_storage._maxChildren {return false}
@@ -14486,7 +14716,7 @@ nonisolated extension Rafiki_V1_SetBudgetResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Rafiki_V1_SetSettingsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SetSettingsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}executors\0\u{1}secrets\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}executors\0\u{1}secrets\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14500,6 +14730,8 @@ nonisolated extension Rafiki_V1_SetSettingsRequest: SwiftProtobuf.Message, Swift
       case 4: try { try decoder.decodeSingularStringField(value: &self._notify) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self._contextWarning) }()
       case 6: try { try decoder.decodeSingularMessageField(value: &self._providerKeys) }()
+      case 7: try { try decoder.decodeSingularMessageField(value: &self._claudeMcpServers) }()
+      case 8: try { try decoder.decodeSingularMessageField(value: &self._claudeTools) }()
       default: break
       }
     }
@@ -14527,6 +14759,12 @@ nonisolated extension Rafiki_V1_SetSettingsRequest: SwiftProtobuf.Message, Swift
     } }()
     try { if let v = self._providerKeys {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
+    } }()
+    try { if let v = self._claudeMcpServers {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    } }()
+    try { if let v = self._claudeTools {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
     } }()
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -14538,6 +14776,8 @@ nonisolated extension Rafiki_V1_SetSettingsRequest: SwiftProtobuf.Message, Swift
     if lhs._notify != rhs._notify {return false}
     if lhs._contextWarning != rhs._contextWarning {return false}
     if lhs._providerKeys != rhs._providerKeys {return false}
+    if lhs._claudeMcpServers != rhs._claudeMcpServers {return false}
+    if lhs._claudeTools != rhs._claudeTools {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -14545,7 +14785,7 @@ nonisolated extension Rafiki_V1_SetSettingsRequest: SwiftProtobuf.Message, Swift
 
 nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".SetSettingsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}executors\0\u{1}secrets\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}executors\0\u{1}secrets\0\u{1}notify\0\u{3}context_warning\0\u{3}provider_keys\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14559,6 +14799,8 @@ nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, Swif
       case 4: try { try decoder.decodeSingularStringField(value: &self._notify) }()
       case 5: try { try decoder.decodeSingularStringField(value: &self._contextWarning) }()
       case 6: try { try decoder.decodeSingularMessageField(value: &self._providerKeys) }()
+      case 7: try { try decoder.decodeSingularMessageField(value: &self._claudeMcpServers) }()
+      case 8: try { try decoder.decodeSingularMessageField(value: &self._claudeTools) }()
       default: break
       }
     }
@@ -14587,6 +14829,12 @@ nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, Swif
     try { if let v = self._providerKeys {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 6)
     } }()
+    try { if let v = self._claudeMcpServers {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 7)
+    } }()
+    try { if let v = self._claudeTools {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 8)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -14597,6 +14845,8 @@ nonisolated extension Rafiki_V1_SetSettingsResponse: SwiftProtobuf.Message, Swif
     if lhs._notify != rhs._notify {return false}
     if lhs._contextWarning != rhs._contextWarning {return false}
     if lhs._providerKeys != rhs._providerKeys {return false}
+    if lhs._claudeMcpServers != rhs._claudeMcpServers {return false}
+    if lhs._claudeTools != rhs._claudeTools {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -15999,6 +16249,165 @@ nonisolated extension Rafiki_V1_ListModelsResponse: SwiftProtobuf.Message, Swift
 
   public static func ==(lhs: Rafiki_V1_ListModelsResponse, rhs: Rafiki_V1_ListModelsResponse) -> Bool {
     if lhs.models != rhs.models {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ListClaudeToolsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ListClaudeToolsRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{1}refresh\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.childID) }()
+      case 2: try { try decoder.decodeSingularBoolField(value: &self.refresh) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.childID.isEmpty {
+      try visitor.visitSingularStringField(value: self.childID, fieldNumber: 1)
+    }
+    if self.refresh != false {
+      try visitor.visitSingularBoolField(value: self.refresh, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ListClaudeToolsRequest, rhs: Rafiki_V1_ListClaudeToolsRequest) -> Bool {
+    if lhs.childID != rhs.childID {return false}
+    if lhs.refresh != rhs.refresh {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ClaudeTool: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ClaudeTool"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}bytes\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularInt64Field(value: &self.bytes) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if self.bytes != 0 {
+      try visitor.visitSingularInt64Field(value: self.bytes, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ClaudeTool, rhs: Rafiki_V1_ClaudeTool) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.bytes != rhs.bytes {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ClaudeMcpServer: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ClaudeMcpServer"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{3}short_name\0\u{1}status\0\u{1}tools\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.shortName) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.status) }()
+      case 4: try { try decoder.decodeRepeatedMessageField(value: &self.tools) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if !self.shortName.isEmpty {
+      try visitor.visitSingularStringField(value: self.shortName, fieldNumber: 2)
+    }
+    if !self.status.isEmpty {
+      try visitor.visitSingularStringField(value: self.status, fieldNumber: 3)
+    }
+    if !self.tools.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.tools, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ClaudeMcpServer, rhs: Rafiki_V1_ClaudeMcpServer) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.shortName != rhs.shortName {return false}
+    if lhs.status != rhs.status {return false}
+    if lhs.tools != rhs.tools {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ListClaudeToolsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ListClaudeToolsResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}servers\0\u{1}builtins\0\u{3}listed_at\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.servers) }()
+      case 2: try { try decoder.decodeRepeatedMessageField(value: &self.builtins) }()
+      case 3: try { try decoder.decodeSingularMessageField(value: &self._listedAt) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    // The use of inline closures is to circumvent an issue where the compiler
+    // allocates stack space for every if/case branch local when no optimizations
+    // are enabled. https://github.com/apple/swift-protobuf/issues/1034 and
+    // https://github.com/apple/swift-protobuf/issues/1182
+    if !self.servers.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.servers, fieldNumber: 1)
+    }
+    if !self.builtins.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.builtins, fieldNumber: 2)
+    }
+    try { if let v = self._listedAt {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 3)
+    } }()
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ListClaudeToolsResponse, rhs: Rafiki_V1_ListClaudeToolsResponse) -> Bool {
+    if lhs.servers != rhs.servers {return false}
+    if lhs.builtins != rhs.builtins {return false}
+    if lhs._listedAt != rhs._listedAt {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -20201,7 +20610,7 @@ nonisolated extension Rafiki_V1_PinSpec: SwiftProtobuf.Message, SwiftProtobuf._M
 
 nonisolated extension Rafiki_V1_PresetRow: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".PresetRow"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}version\0\u{1}name\0\u{1}description\0\u{1}kind\0\u{1}provider\0\u{1}model\0\u{1}thinking\0\u{1}executor\0\u{1}labels\0\u{1}tools\0\u{1}skills\0\u{3}mcp_servers\0\u{3}context_files\0\u{3}system_prompt\0\u{3}append_system_prompt\0\u{3}max_cost\0\u{3}max_depth\0\u{3}max_children\0\u{3}written_by_child\0\u{4}\u{3}created_at\0\u{3}deleted_at\0\u{3}workspace_tools\0\u{1}secrets\0\u{1}pins\0\u{3}provider_keys\0\u{c}\u{14}\u{1}\u{c}\u{15}\u{1}")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}version\0\u{1}name\0\u{1}description\0\u{1}kind\0\u{1}provider\0\u{1}model\0\u{1}thinking\0\u{1}executor\0\u{1}labels\0\u{1}tools\0\u{1}skills\0\u{3}mcp_servers\0\u{3}context_files\0\u{3}system_prompt\0\u{3}append_system_prompt\0\u{3}max_cost\0\u{3}max_depth\0\u{3}max_children\0\u{3}written_by_child\0\u{4}\u{3}created_at\0\u{3}deleted_at\0\u{3}workspace_tools\0\u{1}secrets\0\u{1}pins\0\u{3}provider_keys\0\u{3}claude_mcp_servers\0\u{3}claude_tools\0\u{c}\u{14}\u{1}\u{c}\u{15}\u{1}")
 
   fileprivate class _StorageClass {
     var _version: Int64 = 0
@@ -20229,6 +20638,8 @@ nonisolated extension Rafiki_V1_PresetRow: SwiftProtobuf.Message, SwiftProtobuf.
     var _secrets: Rafiki_V1_StringList? = nil
     var _pins: [Rafiki_V1_PinSpec] = []
     var _providerKeys: Rafiki_V1_ProviderKeys? = nil
+    var _claudeMcpServers: Rafiki_V1_StringList? = nil
+    var _claudeTools: Rafiki_V1_StringList? = nil
 
       // This property is used as the initial default value for new instances of the type.
       // The type itself is protecting the reference to its storage via CoW semantics.
@@ -20264,6 +20675,8 @@ nonisolated extension Rafiki_V1_PresetRow: SwiftProtobuf.Message, SwiftProtobuf.
       _secrets = source._secrets
       _pins = source._pins
       _providerKeys = source._providerKeys
+      _claudeMcpServers = source._claudeMcpServers
+      _claudeTools = source._claudeTools
     }
   }
 
@@ -20307,6 +20720,8 @@ nonisolated extension Rafiki_V1_PresetRow: SwiftProtobuf.Message, SwiftProtobuf.
         case 25: try { try decoder.decodeSingularMessageField(value: &_storage._secrets) }()
         case 26: try { try decoder.decodeRepeatedMessageField(value: &_storage._pins) }()
         case 27: try { try decoder.decodeSingularMessageField(value: &_storage._providerKeys) }()
+        case 28: try { try decoder.decodeSingularMessageField(value: &_storage._claudeMcpServers) }()
+        case 29: try { try decoder.decodeSingularMessageField(value: &_storage._claudeTools) }()
         default: break
         }
       }
@@ -20394,6 +20809,12 @@ nonisolated extension Rafiki_V1_PresetRow: SwiftProtobuf.Message, SwiftProtobuf.
       try { if let v = _storage._providerKeys {
         try visitor.visitSingularMessageField(value: v, fieldNumber: 27)
       } }()
+      try { if let v = _storage._claudeMcpServers {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 28)
+      } }()
+      try { if let v = _storage._claudeTools {
+        try visitor.visitSingularMessageField(value: v, fieldNumber: 29)
+      } }()
     }
     try unknownFields.traverse(visitor: &visitor)
   }
@@ -20428,6 +20849,8 @@ nonisolated extension Rafiki_V1_PresetRow: SwiftProtobuf.Message, SwiftProtobuf.
         if _storage._secrets != rhs_storage._secrets {return false}
         if _storage._pins != rhs_storage._pins {return false}
         if _storage._providerKeys != rhs_storage._providerKeys {return false}
+        if _storage._claudeMcpServers != rhs_storage._claudeMcpServers {return false}
+        if _storage._claudeTools != rhs_storage._claudeTools {return false}
         return true
       }
       if !storagesAreEqual {return false}

@@ -267,6 +267,14 @@ impl Client {
     /// an absent `StringList` leaves the field unset (the preset, profile and
     /// inheritance apply), an empty one means none, and a list is that set.
     ///
+    /// `claude_mcp_servers` names which of Claude Code's own MCP servers a
+    /// claude child gets: server names, or `server/tool`. TRI-STATE through
+    /// the `StringList` wrapper: absent takes the preset's, then the daemon's
+    /// default (everything Claude Code loads), an empty one means none, a list
+    /// is that selection, and `all` keeps everything. `claude_tools` makes the
+    /// same choice for Claude Code's built-in tools. Both are refused for
+    /// other kinds.
+    ///
     /// Set `req.pins` to a list of [`pb::PinSpec`] values to pass pinned
     /// instructions to the child. Each sets exactly one of `text` and
     /// `memory_path` and a nonempty `why`. Supply at most 32 entries. The new
@@ -387,11 +395,13 @@ impl Client {
         self.unary("SetBudget", req).await
     }
 
-    /// Replace a child's executor set, secret set, notify policy and/or
-    /// context warning level.
+    /// Replace a child's executor set, secret set, claude tool selection,
+    /// notify policy and/or context warning level.
     /// Operator-only: a child credential is refused. An absent field is
-    /// unchanged; a present-empty `secrets` list means none. At least one
-    /// field must be present, and the write is atomic across the present
+    /// unchanged; a present-empty `secrets` list means none, and
+    /// `claude_mcp_servers` and `claude_tools` carry the same tri-state for a
+    /// claude child's own MCP servers and built-in tools (`all` keeps
+    /// everything). At least one field must be present, and the write is atomic across the present
     /// fields. `context_warning` is `"default"` (clear the setting) or a
     /// fraction of the model window from 0.3 to 0.9, where the daemon warns
     /// the child to compact; an empty or zero value is refused. The request
@@ -416,6 +426,19 @@ impl Client {
         req: &pb::ListModelsRequest,
     ) -> Result<pb::ListModelsResponse, Error> {
         self.unary("ListModels", req).await
+    }
+
+    /// List what Claude Code would load for a claude child on the machine it
+    /// runs on: its own MCP servers (each with a short name, status and
+    /// tools) and its built-in tools, with `listed_at`. No model is called.
+    /// `refresh` asks the machine again instead of answering from the last
+    /// listing. Operator-only: a child credential is refused, and a non-admin
+    /// user credential sees only the agents it owns.
+    pub async fn list_claude_tools(
+        &self,
+        req: &pb::ListClaudeToolsRequest,
+    ) -> Result<pb::ListClaudeToolsResponse, Error> {
+        self.unary("ListClaudeTools", req).await
     }
 
     /// The calling connection owner's model aliases, ordered by name. An

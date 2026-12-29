@@ -392,7 +392,7 @@ func (s *Server) GetChild(
 }
 
 // childAllowedSpawnFields is the set of SpawnRequest field numbers a caller
-// with child provenance may set: fields 1-14, 30-40 and 44. Any other set
+// with child provenance may set: fields 1-14, 30-40 and 44-46. Any other set
 // field — including one added in the future — is refused
 // to a child credential by default: firstOperatorOnlySet fails CLOSED on
 // everything not in this set, rather than open on a literal operator-only list
@@ -439,6 +439,10 @@ var childAllowedSpawnFields = map[protoreflect.FieldNumber]bool{
 	// 44 (mcp_servers) is child-allowed: a child can only narrow what it
 	// inherited. The daemon's use-time ancestor chain bounds it.
 	44: true,
+	// 45 (claude_mcp_servers) and 46 (claude_tools) are child-allowed: they
+	// grant nothing the launch account does not already have.
+	45: true,
+	46: true,
 }
 
 // firstOperatorOnlySet returns the wire name of the lowest-numbered field req
@@ -626,6 +630,8 @@ func connectapiSpawnParams(m *rafikiv1.SpawnRequest) SpawnParams {
 		ProviderKeys:       providerKeysFromProto(m.GetProviderKeys()),
 		Secrets:            stringListPtr(m.GetSecrets()),
 		MCPServers:         stringListPtr(m.GetMcpServers()),
+		ClaudeMCPServers:   stringListPtr(m.GetClaudeMcpServers()),
+		ClaudeTools:        stringListPtr(m.GetClaudeTools()),
 		Pins:               presets.PinsFromProto(m.GetPins()),
 		SkipDerivedIndex:   m.GetSkipDerivedIndex(),
 		Notify:             m.GetNotify(),

@@ -37,6 +37,10 @@ service AdminService {
 
   // QueryLaunch checks only the exact managed Claude launch for terminal proof.
   rpc QueryLaunch(QueryLaunchRequest) returns (QueryLaunchResponse);
+
+  // ListClaudeTools lists what Claude Code would load for a claude child on the
+  // machine it runs on. No model is called.
+  rpc ListClaudeTools(ListClaudeToolsRequest) returns (ListClaudeToolsResponse);
 }
 
 message LaunchRequest {
@@ -133,4 +137,21 @@ message QueryLaunchResponse {
   string child_id = 1;
   string launch_id = 2;
   LaunchOutcome outcome = 3;
+}
+
+message ClaudeTool { string name = 1; int64 bytes = 2; }
+message ClaudeMcpServer {
+  string name = 1;
+  // status is Claude Code's own word, such as connected or needs-auth.
+  string status = 2;
+  repeated ClaudeTool tools = 3;
+}
+message ListClaudeToolsRequest {
+  string cwd = 1;
+  string model = 2;
+  bool passthrough_auth = 3;
+}
+message ListClaudeToolsResponse {
+  repeated ClaudeMcpServer servers = 1;
+  repeated ClaudeTool builtins = 2;
 }

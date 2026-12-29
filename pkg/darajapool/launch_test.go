@@ -62,6 +62,10 @@ func (f *fakeAdminClient) Reap(ctx context.Context, req *connect.Request[adminpb
 	return f.reapFn(ctx, req)
 }
 
+func (f *fakeAdminClient) ListClaudeTools(context.Context, *connect.Request[adminpb.ListClaudeToolsRequest]) (*connect.Response[adminpb.ListClaudeToolsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, nil)
+}
+
 // fakeExecPool implements adminLauncher, handing back a fixed client for any
 // executor ID.
 type fakeExecPool struct {

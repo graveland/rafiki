@@ -67,6 +67,7 @@ type Server struct {
 	sendSteps       atomic.Pointer[SendStepRunner]
 	pymodules       atomic.Pointer[PymoduleManager]
 	breakdown       atomic.Pointer[ContextBreakdowner]
+	claudeTools     atomic.Pointer[ClaudeToolLister]
 	presets         atomic.Pointer[PresetManager]
 	modelAliases    atomic.Pointer[ModelAliasManager]
 	recall          atomic.Pointer[RecallManager]

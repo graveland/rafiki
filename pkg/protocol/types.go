@@ -520,6 +520,23 @@ type SpawnRequest struct {
 	// Child-allowed on the Connect wire (SpawnRequest.workspace_tools = 36).
 	WorkspaceTools string `json:"workspaceTools,omitempty"`
 
+	// ClaudeMCPServers, for a claude child, selects which of Claude Code's own
+	// MCP servers the child gets: server names, or server/tool. TRI-STATE, the
+	// rule the preset allowlists follow: nil means no choice (the preset's value,
+	// then the daemon's default, everything Claude Code loads); non-nil empty
+	// means none; a list means those names or tools; the single entry "all"
+	// keeps everything. Refused for other kinds. Child-allowed on the Connect
+	// wire (SpawnRequest.claude_mcp_servers = 45): it grants nothing the launch
+	// account does not already have.
+	ClaudeMCPServers *[]string `json:"claudeMcpServers,omitempty"`
+
+	// ClaudeTools, for a claude child, selects which of Claude Code's built-in
+	// tools the child gets, with the same tri-state as ClaudeMCPServers.
+	// Refused for other kinds. Child-allowed on the Connect wire
+	// (SpawnRequest.claude_tools = 46): it grants nothing the launch account
+	// does not already have.
+	ClaudeTools *[]string `json:"claudeTools,omitempty"`
+
 	// WorkspaceMode selects how the child's workspace is provisioned:
 	// "ephemeral" (reschedulable) or "pinned" (existing tree).
 	WorkspaceMode string `json:"workspaceMode,omitempty"`
@@ -592,32 +609,40 @@ type BudgetChange struct {
 }
 
 // SettingsChange is a partial update to a child's executor set, secret set,
-// notify policy, context warning level and provider key selection. A nil
-// field is left as stored. Executors holds machine labels or ids, or the
-// single entry "all". A non-nil empty Secrets is the empty set (none). Notify
-// is "", "all" or "result". ContextWarning is "default" to clear, or a number
-// from 0.3 to 0.9 as a fraction of the model window. ProviderKeys is a pointer
-// to a map: a nil pointer leaves the child's selection unchanged, and a
-// non-nil map replaces the listed providers while keeping the others (a
-// partial update, never a whole-selection overwrite).
+// notify policy, context warning level, provider key selection and claude
+// child tool selection. A nil field is left as stored. Executors holds machine
+// labels or ids, or the single entry "all". A non-nil empty Secrets is the
+// empty set (none). Notify is "", "all" or "result". ContextWarning is
+// "default" to clear, or a number from 0.3 to 0.9 as a fraction of the model
+// window. ProviderKeys is a pointer to a map: a nil pointer leaves the child's
+// selection unchanged, and a non-nil map replaces the listed providers while
+// keeping the others (a partial update, never a whole-selection overwrite).
+// ClaudeMCPServers and ClaudeTools are TRI-STATE like Secrets: nil leaves the
+// stored selection unchanged, a non-nil empty slice is none, and a list is
+// that selection.
 type SettingsChange struct {
-	Executors      *[]string
-	Secrets        *[]string
-	Notify         *string
-	ContextWarning *string
-	ProviderKeys   *map[string]string
+	Executors        *[]string
+	Secrets          *[]string
+	Notify           *string
+	ContextWarning   *string
+	ProviderKeys     *map[string]string
+	ClaudeMCPServers *[]string
+	ClaudeTools      *[]string
 }
 
 // SettingsResult echoes what SettingsChange stored, field for field: a nil
 // field was not part of the change. Executors holds ids or "all"; Notify is
 // the normalized "all" or "result"; ContextWarning is "default" or the
-// stored fraction; ProviderKeys is the child's selection after the change.
+// stored fraction; ProviderKeys is the child's selection after the change;
+// ClaudeMCPServers and ClaudeTools are the stored selection after the change.
 type SettingsResult struct {
-	Executors      *[]string
-	Secrets        *[]string
-	Notify         *string
-	ContextWarning *string
-	ProviderKeys   *map[string]string
+	Executors        *[]string
+	Secrets          *[]string
+	Notify           *string
+	ContextWarning   *string
+	ProviderKeys     *map[string]string
+	ClaudeMCPServers *[]string
+	ClaudeTools      *[]string
 }
 
 // NormalizeNotify resolves a spawn's notify value: "" and "all" are NotifyAll,
@@ -758,6 +783,13 @@ type ChildSummary struct {
 	ExecutorSet *[]string `json:"executorSet,omitempty"`
 	// SecretSet is the child's stored secret patterns.
 	SecretSet []string `json:"secretSet,omitempty"`
+	// ClaudeMCPServers is the child's stored selection of Claude Code's own
+	// MCP servers. TRI-STATE: nil is unset, a non-nil empty slice is none, and
+	// a list is those names or tools.
+	ClaudeMCPServers *[]string `json:"claudeMcpServers,omitempty"`
+	// ClaudeTools is the child's stored selection of Claude Code's built-in
+	// tools, with the same tri-state as ClaudeMCPServers.
+	ClaudeTools *[]string `json:"claudeTools,omitempty"`
 	// Notify is the child's stored notify policy: "" or "result".
 	Notify string `json:"notify,omitempty"`
 	// ContextWarning is the child's stored warning level: "" for the adaptive

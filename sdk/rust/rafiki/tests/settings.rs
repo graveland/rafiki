@@ -51,6 +51,8 @@ async fn set_settings_sends_present_fields_only() {
             provider_keys: None,
             notify: Some("result".to_string()),
             context_warning: None,
+            claude_mcp_servers: None,
+            claude_tools: None,
         }
         .encode_to_vec()
     });
@@ -66,6 +68,8 @@ async fn set_settings_sends_present_fields_only() {
         provider_keys: None,
         notify: Some("result".to_string()),
         context_warning: None,
+        claude_mcp_servers: None,
+        claude_tools: None,
     };
     let response = client.set_settings(&request).await.expect("set_settings");
     assert_eq!(response.child_id, "c_1");
@@ -99,6 +103,8 @@ async fn set_settings_present_empty_secrets_is_present() {
             provider_keys: None,
             notify: None,
             context_warning: None,
+            claude_mcp_servers: None,
+            claude_tools: None,
         }
         .encode_to_vec()
     });
@@ -112,6 +118,8 @@ async fn set_settings_present_empty_secrets_is_present() {
         provider_keys: None,
         notify: None,
         context_warning: None,
+        claude_mcp_servers: None,
+        claude_tools: None,
     };
     let response = client.set_settings(&request).await.expect("set_settings");
     assert_eq!(response.child_id, "c_1");
@@ -148,6 +156,8 @@ async fn set_settings_context_warning_is_sent_and_echoed() {
             provider_keys: None,
             notify: None,
             context_warning: Some("0.6".to_string()),
+            claude_mcp_servers: None,
+            claude_tools: None,
         }
         .encode_to_vec()
     });
@@ -161,6 +171,8 @@ async fn set_settings_context_warning_is_sent_and_echoed() {
         provider_keys: None,
         notify: None,
         context_warning: Some("0.6".to_string()),
+        claude_mcp_servers: None,
+        claude_tools: None,
     };
     let response = client.set_settings(&request).await.expect("set_settings");
     assert_eq!(response.context_warning.as_deref(), Some("0.6"));
@@ -191,6 +203,8 @@ async fn set_settings_context_warning_default_clears() {
             provider_keys: None,
             notify: None,
             context_warning: Some("default".to_string()),
+            claude_mcp_servers: None,
+            claude_tools: None,
         }
         .encode_to_vec()
     });
@@ -204,6 +218,8 @@ async fn set_settings_context_warning_default_clears() {
         provider_keys: None,
         notify: None,
         context_warning: Some("default".to_string()),
+        claude_mcp_servers: None,
+        claude_tools: None,
     };
     let response = client.set_settings(&request).await.expect("set_settings");
     assert_eq!(response.context_warning.as_deref(), Some("default"));

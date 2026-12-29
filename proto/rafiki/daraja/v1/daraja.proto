@@ -145,7 +145,20 @@ message ClaudeParams {
   // like proxy_url: daraja reads them once at startup to build the child's
   // MCP config, and a Restart's ClaudeParams may leave them unset.
   repeated string mcp_servers = 13;
+  // tool_selection is argv, so a Restart must carry it again. Absent leaves
+  // everything Claude Code loads.
+  ClaudeToolSelection tool_selection = 14;
 }
+
+message ClaudeToolSelection {
+  // tools is the built-in allowlist; absent leaves the built-ins alone.
+  ClaudeToolList tools = 1;
+  // strict_mcp drops every MCP server that rafiki did not configure.
+  bool strict_mcp = 2;
+  // deny names servers (mcp__<server>) and tools (mcp__<server>__<tool>).
+  repeated string deny = 3;
+}
+message ClaudeToolList { repeated string names = 1; }
 
 // ScriptParams is the script variant of a ChildSpec: a saved pymodule run
 // hosted on the executor the way pymodule_run runs one.

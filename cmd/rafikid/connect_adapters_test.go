@@ -524,6 +524,58 @@ func TestChildSummaryCarriesProviderKeys(t *testing.T) {
 	ck.EqDeep(map[string]string{"openrouter": "acme"}, cs.ProviderKeys, "ProviderKeys")
 }
 
+// TestChildSummaryCarriesClaudeTools pins that snapshotToSummary copies the
+// claude child's stored tool selection with its tri-state intact: nil stays
+// absent, a non-nil empty slice stays present and empty (none), and a list
+// carries its items.
+func TestChildSummaryCarriesClaudeTools(t *testing.T) {
+	ck := assert.NewAborting(t)
+	snap := childstore.Snapshot{ChildID: "c_1", Status: protocol.StatusIdle}
+	cs := snapshotToSummary(snap, nil, nil)
+	ck.Nil(cs.ClaudeMCPServers, "a nil stored selection stays absent")
+	ck.Nil(cs.ClaudeTools, "a nil stored selection stays absent")
+
+	snap.ClaudeMCPServers = []string{}
+	snap.ClaudeTools = []string{}
+	cs = snapshotToSummary(snap, nil, nil)
+	ck.Require().NotNil(cs.ClaudeMCPServers, "a present empty selection stays present")
+	ck.Len(*cs.ClaudeMCPServers, 0, "ClaudeMCPServers")
+	ck.Require().NotNil(cs.ClaudeTools, "a present empty selection stays present")
+	ck.Len(*cs.ClaudeTools, 0, "ClaudeTools")
+
+	snap.ClaudeMCPServers = []string{"linear", "docs/tool"}
+	snap.ClaudeTools = []string{"Read"}
+	cs = snapshotToSummary(snap, nil, nil)
+	ck.EqDeep([]string{"linear", "docs/tool"}, *cs.ClaudeMCPServers, "ClaudeMCPServers")
+	ck.EqDeep([]string{"Read"}, *cs.ClaudeTools, "ClaudeTools")
+}
+
+// TestClaudeToolsSpawnWireCarriesTheTriState pins the last hop of the
+// claude_mcp_servers and claude_tools wire fields: the Connect handler's
+// SpawnParams pointer is copied verbatim, so nil stays nil and a present empty
+// set stays non-nil and empty.
+func TestClaudeToolsSpawnWireCarriesTheTriState(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	absent := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp"})
+	ck.Nil(absent.ClaudeMCPServers, "an absent set must stay nil")
+	ck.Nil(absent.ClaudeTools, "an absent set must stay nil")
+
+	none := []string{}
+	empty := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", ClaudeMCPServers: &none, ClaudeTools: &none})
+	ck.Require().NotNil(empty.ClaudeMCPServers, "a present empty set must stay non-nil")
+	ck.Len(*empty.ClaudeMCPServers, 0, "ClaudeMCPServers")
+	ck.Require().NotNil(empty.ClaudeTools, "a present empty set must stay non-nil")
+	ck.Len(*empty.ClaudeTools, 0, "ClaudeTools")
+
+	servers := []string{"all", "linear/tool"}
+	tools := []string{"Read"}
+	got := buildProtocolSpawnRequest(connectapi.SpawnParams{Cwd: "/tmp", ClaudeMCPServers: &servers, ClaudeTools: &tools})
+	ck.Require().NotNil(got.ClaudeMCPServers, "a set must arrive non-nil")
+	ck.EqDeep(servers, *got.ClaudeMCPServers, "claude_mcp_servers")
+	ck.Require().NotNil(got.ClaudeTools, "a set must arrive non-nil")
+	ck.EqDeep(tools, *got.ClaudeTools, "claude_tools")
+}
+
 // connectLifecycle routes by provenance: a per-child credential goes through
 // SetChildBudget (direct child only, bounded by the caller's grant) with the
 // whole change intact, and nil identity goes through the operator path, which

@@ -86,10 +86,11 @@ func isOperatorOnlyField(n protoreflect.FieldNumber) bool {
 }
 
 // childAllowedFieldNumbers mirrors verbs.go's childAllowedSpawnFields (fields
-// 1-14, 30-40 and 44: cwd through script, the three budget fields,
+// 1-14, 30-40 and 44-46: cwd through script, the three budget fields,
 // skip_derived_index, sandbox, the two fork fields, notify, home_executor,
-// workspace_tools, executors, secrets, preset_kind_override, pins and
-// mcp_servers). It is kept as its own copy, not an import of the
+// workspace_tools, executors, secrets, preset_kind_override, pins,
+// mcp_servers, claude_mcp_servers and claude_tools). It is kept as its own
+// copy, not an import of the
 // unexported production set, because this file is package connectapi_test --
 // and duplicating it here is the point: TestSpawnRequestFieldsAreClassified
 // fails the moment a field number exists that this list and
@@ -110,6 +111,8 @@ var childAllowedFieldNumbers = map[protoreflect.FieldNumber]bool{
 	39: true,
 	40: true,
 	44: true,
+	45: true,
+	46: true,
 }
 
 // TestSpawnRefusesEveryOperatorOnlyFieldToAChildCaller walks SpawnRequest's

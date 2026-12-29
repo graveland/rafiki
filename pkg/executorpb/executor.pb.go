@@ -242,8 +242,13 @@ type DescribeResponse struct {
 	// ClaudeParams.mcp_servers. Always true. Safe to self-report for the same
 	// reason as proxies: it only ever NARROWS what a launched child receives.
 	McpChildServers bool `protobuf:"varint,23,opt,name=mcp_child_servers,json=mcpChildServers,proto3" json:"mcp_child_servers,omitempty"`
-	unknownFields   protoimpl.UnknownFields
-	sizeCache       protoimpl.SizeCache
+	// claude_tool_selection reports that this executor honours
+	// ClaudeParams.tool_selection and answers ListClaudeTools. Safe to
+	// self-report for the same reason as mcp_child_servers: it only ever NARROWS
+	// what a launched child receives.
+	ClaudeToolSelection bool `protobuf:"varint,24,opt,name=claude_tool_selection,json=claudeToolSelection,proto3" json:"claude_tool_selection,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *DescribeResponse) Reset() {
@@ -426,6 +431,13 @@ func (x *DescribeResponse) GetMcpDefinitions() bool {
 func (x *DescribeResponse) GetMcpChildServers() bool {
 	if x != nil {
 		return x.McpChildServers
+	}
+	return false
+}
+
+func (x *DescribeResponse) GetClaudeToolSelection() bool {
+	if x != nil {
+		return x.ClaudeToolSelection
 	}
 	return false
 }
@@ -6596,7 +6608,7 @@ var File_executor_proto protoreflect.FileDescriptor
 const file_executor_proto_rawDesc = "" +
 	"\n" +
 	"\x0eexecutor.proto\x12\x12rafiki.executor.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1fgoogle/protobuf/timestamp.proto\"\x11\n" +
-	"\x0fDescribeRequest\"\x99\a\n" +
+	"\x0fDescribeRequest\"\xcd\a\n" +
 	"\x10DescribeResponse\x12\x1f\n" +
 	"\vexecutor_id\x18\x01 \x01(\tR\n" +
 	"executorId\x12\x1a\n" +
@@ -6622,7 +6634,8 @@ const file_executor_proto_rawDesc = "" +
 	"\fmcp_commands\x18\x13 \x03(\tR\vmcpCommands\x12\x19\n" +
 	"\bcall_env\x18\x15 \x01(\bR\acallEnv\x12'\n" +
 	"\x0fmcp_definitions\x18\x16 \x01(\bR\x0emcpDefinitions\x12*\n" +
-	"\x11mcp_child_servers\x18\x17 \x01(\bR\x0fmcpChildServers\x1aE\n" +
+	"\x11mcp_child_servers\x18\x17 \x01(\bR\x0fmcpChildServers\x122\n" +
+	"\x15claude_tool_selection\x18\x18 \x01(\bR\x13claudeToolSelection\x1aE\n" +
 	"\x17SelfReportedLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01J\x04\b\x14\x10\x15\"\x0f\n" +

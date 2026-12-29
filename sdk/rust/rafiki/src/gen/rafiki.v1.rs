@@ -1091,6 +1091,16 @@ pub struct ChildSummary {
     /// it does not.
     #[prost(string, tag = "39")]
     pub context_overhead_warning: ::prost::alloc::string::String,
+    /// claude_mcp_servers is the claude child's selection of Claude Code's own
+    /// MCP servers. TRI-STATE through the StringList wrapper: absent means the
+    /// stored selection is unset, present-and-empty means none, and a list means
+    /// those names.
+    #[prost(message, optional, tag = "40")]
+    pub claude_mcp_servers: ::core::option::Option<StringList>,
+    /// claude_tools is the claude child's selection of Claude Code's built-in
+    /// tools, with the same tri-state as claude_mcp_servers.
+    #[prost(message, optional, tag = "41")]
+    pub claude_tools: ::core::option::Option<StringList>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListChildrenRequest {
@@ -1273,8 +1283,9 @@ pub struct SpawnRequest {
     #[prost(message, optional, tag = "14")]
     pub script: ::core::option::Option<spawn_request::ScriptSpec>,
     /// Fields 15-29 are OPERATOR-ONLY: Spawn refuses them with PermissionDenied when the caller has child provenance.
-    /// This is enforced as a child-ALLOWED set (fields 1-14, 30-39, see verbs.go's
-    /// childAllowedSpawnFields), not a literal list of these 15 -- so a NEW
+    /// This is enforced as a child-ALLOWED set (fields 1-14, 30-40, 44-46, see
+    /// verbs.go's childAllowedSpawnFields), not a literal list of these 15 -- so
+    /// a NEW
     /// SpawnRequest field is OPERATOR-ONLY by default. Adding one requires an
     /// explicit decision: either add its number to childAllowedSpawnFields (and
     /// to this comment's child-allowed range) if a child should be able to set
@@ -1439,6 +1450,22 @@ pub struct SpawnRequest {
     /// Child-allowed: a child can only narrow what it inherited.
     #[prost(message, optional, tag = "44")]
     pub mcp_servers: ::core::option::Option<StringList>,
+    /// claude_mcp_servers names which of Claude Code's own MCP servers a claude
+    /// child gets: server names, or server/tool. TRI-STATE: absent (no
+    /// StringList) takes the preset's, then the daemon's default, which is
+    /// everything Claude Code loads; present-and-empty is none; a list is those
+    /// servers and tools; the single entry "all" keeps everything. Refused for
+    /// other kinds. Child-allowed because it grants nothing the launch account
+    /// does not already have.
+    #[prost(message, optional, tag = "45")]
+    pub claude_mcp_servers: ::core::option::Option<StringList>,
+    /// claude_tools names which of Claude Code's built-in tools a claude child
+    /// gets. TRI-STATE: absent takes the preset's, then the daemon's default,
+    /// which is every built-in; present-and-empty is none; a list is those
+    /// tools; "all" keeps everything. Refused for other kinds. Child-allowed
+    /// because it grants nothing the launch account does not already have.
+    #[prost(message, optional, tag = "46")]
+    pub claude_tools: ::core::option::Option<StringList>,
     /// The three budgets are optional because zero and unset differ, in OPPOSITE
     /// directions per field: unset max_depth means 1 and zero means "may not
     /// spawn"; unset max_cost means UNLIMITED and zero means "spend nothing";
@@ -1634,11 +1661,21 @@ pub struct SetSettingsRequest {
     /// keeps the others. Absent means unchanged.
     #[prost(message, optional, tag = "6")]
     pub provider_keys: ::core::option::Option<ProviderKeys>,
+    /// claude_mcp_servers selects which of Claude Code's own MCP servers a
+    /// claude child gets. TRI-STATE: absent leaves it unchanged, present-and-empty
+    /// means none, a list means those names, and "all" keeps everything.
+    #[prost(message, optional, tag = "7")]
+    pub claude_mcp_servers: ::core::option::Option<StringList>,
+    /// claude_tools selects which of Claude Code's built-in tools a claude child
+    /// gets, with the same tri-state as claude_mcp_servers.
+    #[prost(message, optional, tag = "8")]
+    pub claude_tools: ::core::option::Option<StringList>,
 }
 /// SetSettingsResponse echoes only the fields the request carried, holding
 /// the value now stored: executors as ids (or \["all"\]), secrets as
 /// patterns, notify as "all" or "result", context_warning as "default" or
-/// the stored fraction, provider_keys as the selection after the change.
+/// the stored fraction, provider_keys as the selection after the change,
+/// claude_mcp_servers and claude_tools as the stored selection.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsResponse {
     #[prost(string, tag = "1")]
@@ -1653,6 +1690,10 @@ pub struct SetSettingsResponse {
     pub context_warning: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "6")]
     pub provider_keys: ::core::option::Option<ProviderKeys>,
+    #[prost(message, optional, tag = "7")]
+    pub claude_mcp_servers: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "8")]
+    pub claude_tools: ::core::option::Option<StringList>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).
@@ -2054,6 +2095,46 @@ pub struct ListModelsRequest {
 pub struct ListModelsResponse {
     #[prost(message, repeated, tag = "1")]
     pub models: ::prost::alloc::vec::Vec<ModelRow>,
+}
+/// ListClaudeTools lists what Claude Code would load for a claude child on the
+/// machine it runs on. No model is called.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListClaudeToolsRequest {
+    #[prost(string, tag = "1")]
+    pub child_id: ::prost::alloc::string::String,
+    /// refresh asks the machine again instead of answering from the last listing.
+    #[prost(bool, tag = "2")]
+    pub refresh: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClaudeTool {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub bytes: i64,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ClaudeMcpServer {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// short_name is what a selection may call it: "linear" for both the
+    /// connector and the plugin.
+    #[prost(string, tag = "2")]
+    pub short_name: ::prost::alloc::string::String,
+    /// status is Claude Code's own word, such as connected or needs-auth.
+    #[prost(string, tag = "3")]
+    pub status: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "4")]
+    pub tools: ::prost::alloc::vec::Vec<ClaudeTool>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListClaudeToolsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub servers: ::prost::alloc::vec::Vec<ClaudeMcpServer>,
+    #[prost(message, repeated, tag = "2")]
+    pub builtins: ::prost::alloc::vec::Vec<ClaudeTool>,
+    #[prost(message, optional, tag = "3")]
+    pub listed_at: ::core::option::Option<::prost_types::Timestamp>,
 }
 /// ConversationSearchRequest mirrors insights.SearchFilter. It carries a
 /// caller-chosen OWNER FILTER (widens nothing -- the daemon ANDs its own
@@ -3347,6 +3428,16 @@ pub struct PresetRow {
     /// is an explicit empty selection. Omitted from reads for a child credential.
     #[prost(message, optional, tag = "27")]
     pub provider_keys: ::core::option::Option<ProviderKeys>,
+    /// claude_mcp_servers is the preset's selection of Claude Code's own MCP
+    /// servers for a claude child, tri-state through the StringList wrapper:
+    /// absent means the preset does not set it, present-and-empty means none, a
+    /// list means those names, and "all" keeps everything.
+    #[prost(message, optional, tag = "28")]
+    pub claude_mcp_servers: ::core::option::Option<StringList>,
+    /// claude_tools is the preset's selection of Claude Code's built-in tools,
+    /// with the same tri-state as claude_mcp_servers.
+    #[prost(message, optional, tag = "29")]
+    pub claude_tools: ::core::option::Option<StringList>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListPresetsRequest {

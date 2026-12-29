@@ -53,8 +53,17 @@ func (s *Server) SetSettings(
 		keys := providerKeysFromProto(req.Msg.ProviderKeys)
 		change.ProviderKeys = &keys
 	}
+	if req.Msg.ClaudeMcpServers != nil {
+		servers := append([]string{}, req.Msg.ClaudeMcpServers.GetItems()...)
+		change.ClaudeMCPServers = &servers
+	}
+	if req.Msg.ClaudeTools != nil {
+		tools := append([]string{}, req.Msg.ClaudeTools.GetItems()...)
+		change.ClaudeTools = &tools
+	}
 	if change.Executors == nil && change.Secrets == nil && change.Notify == nil &&
-		change.ContextWarning == nil && change.ProviderKeys == nil {
+		change.ContextWarning == nil && change.ProviderKeys == nil &&
+		change.ClaudeMCPServers == nil && change.ClaudeTools == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
 			errors.New("set at least one of executors, secrets, notify, context_warning, provider_keys"))
 	}
@@ -99,6 +108,12 @@ func (s *Server) SetSettings(
 	}
 	if result.ProviderKeys != nil {
 		resp.ProviderKeys = providerKeysToProto(*result.ProviderKeys)
+	}
+	if result.ClaudeMCPServers != nil {
+		resp.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, (*result.ClaudeMCPServers)...)}
+	}
+	if result.ClaudeTools != nil {
+		resp.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*result.ClaudeTools)...)}
 	}
 	return connect.NewResponse(resp), nil
 }

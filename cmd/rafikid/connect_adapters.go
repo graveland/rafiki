@@ -305,6 +305,17 @@ func snapshotToSummary(snap childstore.Snapshot, contextWindow func(model string
 		set := append([]string{}, snap.ExecutorSet...)
 		cs.ExecutorSet = &set
 	}
+	// claude_mcp_servers and claude_tools are TRI-STATE: a nil stored slice
+	// stays nil (unset), a non-nil empty one stays present and empty (none),
+	// and a list carries its items.
+	if snap.ClaudeMCPServers != nil {
+		servers := append([]string{}, snap.ClaudeMCPServers...)
+		cs.ClaudeMCPServers = &servers
+	}
+	if snap.ClaudeTools != nil {
+		tools := append([]string{}, snap.ClaudeTools...)
+		cs.ClaudeTools = &tools
+	}
 	if len(snap.SecretSet) > 0 {
 		cs.SecretSet = append([]string{}, snap.SecretSet...)
 	}
@@ -564,6 +575,11 @@ func buildProtocolSpawnRequest(p connectapi.SpawnParams) protocol.SpawnRequest {
 		// child inherits its spawner's", which Controller.Spawn resolves once at
 		// spawn. Dereferencing it here would collapse that into "none".
 		Secrets: p.Secrets,
+		// TRI-STATE, copied as pointers: nil is "not stated" and resolves at
+		// spawn from the preset and the daemon's default; a non-nil empty slice
+		// is none. Dereferencing here would collapse the two.
+		ClaudeMCPServers: p.ClaudeMCPServers,
+		ClaudeTools:      p.ClaudeTools,
 		// TRI-STATE as a pointer-valued map: nil means no explicit choice, a
 		// non-nil map (even empty) is an explicit selection.
 		ProviderKeys:     p.ProviderKeys,

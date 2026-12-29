@@ -69,3 +69,27 @@ func TestChildSummaryCarriesWorkspaceTools(t *testing.T) {
 	ck.Eq("", toProtoChild(protocol.ChildSummary{ChildID: "c1"}, nil, nil).GetWorkspaceTools(),
 		"a native child's workspace_tools stays empty")
 }
+
+// TestChildSummaryClaudeToolsTriState pins the tri-state mapping of the claude
+// child's stored tool selection through the StringList wrapper: nil stays
+// absent, a non-nil empty slice stays present and empty ("none"), and a list
+// carries its items.
+func TestChildSummaryClaudeToolsTriState(t *testing.T) {
+	c := assert.NewCollecting(t)
+	absent := toProtoChild(protocol.ChildSummary{ChildID: "c1"}, nil, nil)
+	c.Nil(absent.ClaudeMcpServers, "a nil selection must leave claude_mcp_servers absent")
+	c.Nil(absent.ClaudeTools, "a nil selection must leave claude_tools absent")
+
+	none := []string{}
+	empty := toProtoChild(protocol.ChildSummary{ChildID: "c1", ClaudeMCPServers: &none, ClaudeTools: &none}, nil, nil)
+	c.Require().NotNil(empty.ClaudeMcpServers, "a present empty selection must stay present")
+	c.Len(empty.ClaudeMcpServers.GetItems(), 0, "claude_mcp_servers")
+	c.Require().NotNil(empty.ClaudeTools, "a present empty selection must stay present")
+	c.Len(empty.ClaudeTools.GetItems(), 0, "claude_tools")
+
+	servers := []string{"linear", "docs/tool"}
+	tools := []string{"Read", "Bash"}
+	set := toProtoChild(protocol.ChildSummary{ChildID: "c1", ClaudeMCPServers: &servers, ClaudeTools: &tools}, nil, nil)
+	c.EqDeep(servers, set.GetClaudeMcpServers().GetItems(), "claude_mcp_servers")
+	c.EqDeep(tools, set.GetClaudeTools().GetItems(), "claude_tools")
+}

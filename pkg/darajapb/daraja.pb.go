@@ -401,7 +401,10 @@ type ClaudeParams struct {
 	// travel here: a URL, argv or header never rides this field. LAUNCH-ONLY,
 	// like proxy_url: daraja reads them once at startup to build the child's
 	// MCP config, and a Restart's ClaudeParams may leave them unset.
-	McpServers    []string `protobuf:"bytes,13,rep,name=mcp_servers,json=mcpServers,proto3" json:"mcp_servers,omitempty"`
+	McpServers []string `protobuf:"bytes,13,rep,name=mcp_servers,json=mcpServers,proto3" json:"mcp_servers,omitempty"`
+	// tool_selection is argv, so a Restart must carry it again. Absent leaves
+	// everything Claude Code loads.
+	ToolSelection *ClaudeToolSelection `protobuf:"bytes,14,opt,name=tool_selection,json=toolSelection,proto3" json:"tool_selection,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -527,6 +530,120 @@ func (x *ClaudeParams) GetMcpServers() []string {
 	return nil
 }
 
+func (x *ClaudeParams) GetToolSelection() *ClaudeToolSelection {
+	if x != nil {
+		return x.ToolSelection
+	}
+	return nil
+}
+
+type ClaudeToolSelection struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// tools is the built-in allowlist; absent leaves the built-ins alone.
+	Tools *ClaudeToolList `protobuf:"bytes,1,opt,name=tools,proto3" json:"tools,omitempty"`
+	// strict_mcp drops every MCP server that rafiki did not configure.
+	StrictMcp bool `protobuf:"varint,2,opt,name=strict_mcp,json=strictMcp,proto3" json:"strict_mcp,omitempty"`
+	// deny names servers (mcp__<server>) and tools (mcp__<server>__<tool>).
+	Deny          []string `protobuf:"bytes,3,rep,name=deny,proto3" json:"deny,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaudeToolSelection) Reset() {
+	*x = ClaudeToolSelection{}
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaudeToolSelection) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaudeToolSelection) ProtoMessage() {}
+
+func (x *ClaudeToolSelection) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaudeToolSelection.ProtoReflect.Descriptor instead.
+func (*ClaudeToolSelection) Descriptor() ([]byte, []int) {
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *ClaudeToolSelection) GetTools() *ClaudeToolList {
+	if x != nil {
+		return x.Tools
+	}
+	return nil
+}
+
+func (x *ClaudeToolSelection) GetStrictMcp() bool {
+	if x != nil {
+		return x.StrictMcp
+	}
+	return false
+}
+
+func (x *ClaudeToolSelection) GetDeny() []string {
+	if x != nil {
+		return x.Deny
+	}
+	return nil
+}
+
+type ClaudeToolList struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Names         []string               `protobuf:"bytes,1,rep,name=names,proto3" json:"names,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ClaudeToolList) Reset() {
+	*x = ClaudeToolList{}
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ClaudeToolList) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ClaudeToolList) ProtoMessage() {}
+
+func (x *ClaudeToolList) ProtoReflect() protoreflect.Message {
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ClaudeToolList.ProtoReflect.Descriptor instead.
+func (*ClaudeToolList) Descriptor() ([]byte, []int) {
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *ClaudeToolList) GetNames() []string {
+	if x != nil {
+		return x.Names
+	}
+	return nil
+}
+
 // ScriptParams is the script variant of a ChildSpec: a saved pymodule run
 // hosted on the executor the way pymodule_run runs one.
 //
@@ -573,7 +690,7 @@ type ScriptParams struct {
 
 func (x *ScriptParams) Reset() {
 	*x = ScriptParams{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[5]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -585,7 +702,7 @@ func (x *ScriptParams) String() string {
 func (*ScriptParams) ProtoMessage() {}
 
 func (x *ScriptParams) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[5]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -598,7 +715,7 @@ func (x *ScriptParams) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScriptParams.ProtoReflect.Descriptor instead.
 func (*ScriptParams) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{5}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ScriptParams) GetRepo() string {
@@ -664,7 +781,7 @@ type ChildSpec struct {
 
 func (x *ChildSpec) Reset() {
 	*x = ChildSpec{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[6]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -676,7 +793,7 @@ func (x *ChildSpec) String() string {
 func (*ChildSpec) ProtoMessage() {}
 
 func (x *ChildSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[6]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -689,7 +806,7 @@ func (x *ChildSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ChildSpec.ProtoReflect.Descriptor instead.
 func (*ChildSpec) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{6}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ChildSpec) GetKind() Kind {
@@ -728,7 +845,7 @@ type RestartRequest struct {
 
 func (x *RestartRequest) Reset() {
 	*x = RestartRequest{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[7]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -740,7 +857,7 @@ func (x *RestartRequest) String() string {
 func (*RestartRequest) ProtoMessage() {}
 
 func (x *RestartRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[7]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -753,7 +870,7 @@ func (x *RestartRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartRequest.ProtoReflect.Descriptor instead.
 func (*RestartRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{7}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *RestartRequest) GetSpec() *ChildSpec {
@@ -779,7 +896,7 @@ type RestartResponse struct {
 
 func (x *RestartResponse) Reset() {
 	*x = RestartResponse{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[8]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -791,7 +908,7 @@ func (x *RestartResponse) String() string {
 func (*RestartResponse) ProtoMessage() {}
 
 func (x *RestartResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[8]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -804,7 +921,7 @@ func (x *RestartResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RestartResponse.ProtoReflect.Descriptor instead.
 func (*RestartResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{8}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *RestartResponse) GetPid() int32 {
@@ -825,7 +942,7 @@ type ShutdownRequest struct {
 
 func (x *ShutdownRequest) Reset() {
 	*x = ShutdownRequest{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[9]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -837,7 +954,7 @@ func (x *ShutdownRequest) String() string {
 func (*ShutdownRequest) ProtoMessage() {}
 
 func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[9]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -850,7 +967,7 @@ func (x *ShutdownRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownRequest.ProtoReflect.Descriptor instead.
 func (*ShutdownRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{9}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *ShutdownRequest) GetGrace() *durationpb.Duration {
@@ -873,7 +990,7 @@ type ShutdownResponse struct {
 
 func (x *ShutdownResponse) Reset() {
 	*x = ShutdownResponse{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[10]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -885,7 +1002,7 @@ func (x *ShutdownResponse) String() string {
 func (*ShutdownResponse) ProtoMessage() {}
 
 func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[10]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -898,7 +1015,7 @@ func (x *ShutdownResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShutdownResponse.ProtoReflect.Descriptor instead.
 func (*ShutdownResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{10}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ShutdownResponse) GetExitCode() int32 {
@@ -937,7 +1054,7 @@ type HealthRequest struct {
 
 func (x *HealthRequest) Reset() {
 	*x = HealthRequest{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[11]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -949,7 +1066,7 @@ func (x *HealthRequest) String() string {
 func (*HealthRequest) ProtoMessage() {}
 
 func (x *HealthRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[11]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -962,7 +1079,7 @@ func (x *HealthRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthRequest.ProtoReflect.Descriptor instead.
 func (*HealthRequest) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{11}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{13}
 }
 
 type HealthResponse struct {
@@ -975,7 +1092,7 @@ type HealthResponse struct {
 
 func (x *HealthResponse) Reset() {
 	*x = HealthResponse{}
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[12]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -987,7 +1104,7 @@ func (x *HealthResponse) String() string {
 func (*HealthResponse) ProtoMessage() {}
 
 func (x *HealthResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[12]
+	mi := &file_rafiki_daraja_v1_daraja_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1000,7 +1117,7 @@ func (x *HealthResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthResponse.ProtoReflect.Descriptor instead.
 func (*HealthResponse) Descriptor() ([]byte, []int) {
-	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{12}
+	return file_rafiki_daraja_v1_daraja_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *HealthResponse) GetPid() int32 {
@@ -1034,7 +1151,7 @@ const file_rafiki_daraja_v1_daraja_proto_rawDesc = "" +
 	"\x03pid\x18\x01 \x01(\x05R\x03pid\"D\n" +
 	"\rProcessExited\x12\x1b\n" +
 	"\texit_code\x18\x01 \x01(\x05R\bexitCode\x12\x16\n" +
-	"\x06signal\x18\x02 \x01(\tR\x06signal\"\xee\x03\n" +
+	"\x06signal\x18\x02 \x01(\tR\x06signal\"\xbc\x04\n" +
 	"\fClaudeParams\x12\x14\n" +
 	"\x05model\x18\x01 \x01(\tR\x05model\x12%\n" +
 	"\x0eresume_session\x18\x02 \x01(\tR\rresumeSession\x12'\n" +
@@ -1052,7 +1169,15 @@ const file_rafiki_daraja_v1_daraja_proto_rawDesc = "" +
 	"\tmcp_token\x18\v \x01(\tR\bmcpToken\x12'\n" +
 	"\x0fworkspace_tools\x18\f \x01(\tR\x0eworkspaceTools\x12\x1f\n" +
 	"\vmcp_servers\x18\r \x03(\tR\n" +
-	"mcpServers\"\xfe\x01\n" +
+	"mcpServers\x12L\n" +
+	"\x0etool_selection\x18\x0e \x01(\v2%.rafiki.daraja.v1.ClaudeToolSelectionR\rtoolSelection\"\x80\x01\n" +
+	"\x13ClaudeToolSelection\x126\n" +
+	"\x05tools\x18\x01 \x01(\v2 .rafiki.daraja.v1.ClaudeToolListR\x05tools\x12\x1d\n" +
+	"\n" +
+	"strict_mcp\x18\x02 \x01(\bR\tstrictMcp\x12\x12\n" +
+	"\x04deny\x18\x03 \x03(\tR\x04deny\"&\n" +
+	"\x0eClaudeToolList\x12\x14\n" +
+	"\x05names\x18\x01 \x03(\tR\x05names\"\xfe\x01\n" +
 	"\fScriptParams\x12\x12\n" +
 	"\x04repo\x18\x01 \x01(\tR\x04repo\x12\x16\n" +
 	"\x06script\x18\x02 \x01(\tR\x06script\x12\x18\n" +
@@ -1106,7 +1231,7 @@ func file_rafiki_daraja_v1_daraja_proto_rawDescGZIP() []byte {
 }
 
 var file_rafiki_daraja_v1_daraja_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_rafiki_daraja_v1_daraja_proto_msgTypes = make([]protoimpl.MessageInfo, 14)
+var file_rafiki_daraja_v1_daraja_proto_msgTypes = make([]protoimpl.MessageInfo, 16)
 var file_rafiki_daraja_v1_daraja_proto_goTypes = []any{
 	(Kind)(0),                   // 0: rafiki.daraja.v1.Kind
 	(*RelayRequest)(nil),        // 1: rafiki.daraja.v1.RelayRequest
@@ -1114,40 +1239,44 @@ var file_rafiki_daraja_v1_daraja_proto_goTypes = []any{
 	(*ProcessRestarted)(nil),    // 3: rafiki.daraja.v1.ProcessRestarted
 	(*ProcessExited)(nil),       // 4: rafiki.daraja.v1.ProcessExited
 	(*ClaudeParams)(nil),        // 5: rafiki.daraja.v1.ClaudeParams
-	(*ScriptParams)(nil),        // 6: rafiki.daraja.v1.ScriptParams
-	(*ChildSpec)(nil),           // 7: rafiki.daraja.v1.ChildSpec
-	(*RestartRequest)(nil),      // 8: rafiki.daraja.v1.RestartRequest
-	(*RestartResponse)(nil),     // 9: rafiki.daraja.v1.RestartResponse
-	(*ShutdownRequest)(nil),     // 10: rafiki.daraja.v1.ShutdownRequest
-	(*ShutdownResponse)(nil),    // 11: rafiki.daraja.v1.ShutdownResponse
-	(*HealthRequest)(nil),       // 12: rafiki.daraja.v1.HealthRequest
-	(*HealthResponse)(nil),      // 13: rafiki.daraja.v1.HealthResponse
-	nil,                         // 14: rafiki.daraja.v1.ScriptParams.EnvEntry
-	(*durationpb.Duration)(nil), // 15: google.protobuf.Duration
+	(*ClaudeToolSelection)(nil), // 6: rafiki.daraja.v1.ClaudeToolSelection
+	(*ClaudeToolList)(nil),      // 7: rafiki.daraja.v1.ClaudeToolList
+	(*ScriptParams)(nil),        // 8: rafiki.daraja.v1.ScriptParams
+	(*ChildSpec)(nil),           // 9: rafiki.daraja.v1.ChildSpec
+	(*RestartRequest)(nil),      // 10: rafiki.daraja.v1.RestartRequest
+	(*RestartResponse)(nil),     // 11: rafiki.daraja.v1.RestartResponse
+	(*ShutdownRequest)(nil),     // 12: rafiki.daraja.v1.ShutdownRequest
+	(*ShutdownResponse)(nil),    // 13: rafiki.daraja.v1.ShutdownResponse
+	(*HealthRequest)(nil),       // 14: rafiki.daraja.v1.HealthRequest
+	(*HealthResponse)(nil),      // 15: rafiki.daraja.v1.HealthResponse
+	nil,                         // 16: rafiki.daraja.v1.ScriptParams.EnvEntry
+	(*durationpb.Duration)(nil), // 17: google.protobuf.Duration
 }
 var file_rafiki_daraja_v1_daraja_proto_depIdxs = []int32{
 	3,  // 0: rafiki.daraja.v1.RelayResponse.restarted:type_name -> rafiki.daraja.v1.ProcessRestarted
 	4,  // 1: rafiki.daraja.v1.RelayResponse.exited:type_name -> rafiki.daraja.v1.ProcessExited
-	14, // 2: rafiki.daraja.v1.ScriptParams.env:type_name -> rafiki.daraja.v1.ScriptParams.EnvEntry
-	0,  // 3: rafiki.daraja.v1.ChildSpec.kind:type_name -> rafiki.daraja.v1.Kind
-	5,  // 4: rafiki.daraja.v1.ChildSpec.claude:type_name -> rafiki.daraja.v1.ClaudeParams
-	6,  // 5: rafiki.daraja.v1.ChildSpec.script:type_name -> rafiki.daraja.v1.ScriptParams
-	7,  // 6: rafiki.daraja.v1.RestartRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
-	15, // 7: rafiki.daraja.v1.RestartRequest.grace:type_name -> google.protobuf.Duration
-	15, // 8: rafiki.daraja.v1.ShutdownRequest.grace:type_name -> google.protobuf.Duration
-	1,  // 9: rafiki.daraja.v1.DarajaService.Relay:input_type -> rafiki.daraja.v1.RelayRequest
-	8,  // 10: rafiki.daraja.v1.DarajaService.Restart:input_type -> rafiki.daraja.v1.RestartRequest
-	10, // 11: rafiki.daraja.v1.DarajaService.Shutdown:input_type -> rafiki.daraja.v1.ShutdownRequest
-	12, // 12: rafiki.daraja.v1.DarajaService.Health:input_type -> rafiki.daraja.v1.HealthRequest
-	2,  // 13: rafiki.daraja.v1.DarajaService.Relay:output_type -> rafiki.daraja.v1.RelayResponse
-	9,  // 14: rafiki.daraja.v1.DarajaService.Restart:output_type -> rafiki.daraja.v1.RestartResponse
-	11, // 15: rafiki.daraja.v1.DarajaService.Shutdown:output_type -> rafiki.daraja.v1.ShutdownResponse
-	13, // 16: rafiki.daraja.v1.DarajaService.Health:output_type -> rafiki.daraja.v1.HealthResponse
-	13, // [13:17] is the sub-list for method output_type
-	9,  // [9:13] is the sub-list for method input_type
-	9,  // [9:9] is the sub-list for extension type_name
-	9,  // [9:9] is the sub-list for extension extendee
-	0,  // [0:9] is the sub-list for field type_name
+	6,  // 2: rafiki.daraja.v1.ClaudeParams.tool_selection:type_name -> rafiki.daraja.v1.ClaudeToolSelection
+	7,  // 3: rafiki.daraja.v1.ClaudeToolSelection.tools:type_name -> rafiki.daraja.v1.ClaudeToolList
+	16, // 4: rafiki.daraja.v1.ScriptParams.env:type_name -> rafiki.daraja.v1.ScriptParams.EnvEntry
+	0,  // 5: rafiki.daraja.v1.ChildSpec.kind:type_name -> rafiki.daraja.v1.Kind
+	5,  // 6: rafiki.daraja.v1.ChildSpec.claude:type_name -> rafiki.daraja.v1.ClaudeParams
+	8,  // 7: rafiki.daraja.v1.ChildSpec.script:type_name -> rafiki.daraja.v1.ScriptParams
+	9,  // 8: rafiki.daraja.v1.RestartRequest.spec:type_name -> rafiki.daraja.v1.ChildSpec
+	17, // 9: rafiki.daraja.v1.RestartRequest.grace:type_name -> google.protobuf.Duration
+	17, // 10: rafiki.daraja.v1.ShutdownRequest.grace:type_name -> google.protobuf.Duration
+	1,  // 11: rafiki.daraja.v1.DarajaService.Relay:input_type -> rafiki.daraja.v1.RelayRequest
+	10, // 12: rafiki.daraja.v1.DarajaService.Restart:input_type -> rafiki.daraja.v1.RestartRequest
+	12, // 13: rafiki.daraja.v1.DarajaService.Shutdown:input_type -> rafiki.daraja.v1.ShutdownRequest
+	14, // 14: rafiki.daraja.v1.DarajaService.Health:input_type -> rafiki.daraja.v1.HealthRequest
+	2,  // 15: rafiki.daraja.v1.DarajaService.Relay:output_type -> rafiki.daraja.v1.RelayResponse
+	11, // 16: rafiki.daraja.v1.DarajaService.Restart:output_type -> rafiki.daraja.v1.RestartResponse
+	13, // 17: rafiki.daraja.v1.DarajaService.Shutdown:output_type -> rafiki.daraja.v1.ShutdownResponse
+	15, // 18: rafiki.daraja.v1.DarajaService.Health:output_type -> rafiki.daraja.v1.HealthResponse
+	15, // [15:19] is the sub-list for method output_type
+	11, // [11:15] is the sub-list for method input_type
+	11, // [11:11] is the sub-list for extension type_name
+	11, // [11:11] is the sub-list for extension extendee
+	0,  // [0:11] is the sub-list for field type_name
 }
 
 func init() { file_rafiki_daraja_v1_daraja_proto_init() }
@@ -1167,7 +1296,7 @@ func file_rafiki_daraja_v1_daraja_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_rafiki_daraja_v1_daraja_proto_rawDesc), len(file_rafiki_daraja_v1_daraja_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   14,
+			NumMessages:   16,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

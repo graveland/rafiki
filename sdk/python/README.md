@@ -52,11 +52,15 @@ following `StreamEvents` can also receive child-scoped `warning` events. A
 memory omission warning means that relaunch withheld a saved, eligible,
 nonempty block, not that the child started without one.
 
-`client.set_settings(child_id, executors=..., secrets=..., provider_keys=...,
-notify=..., context_warning=...)` is operator-credential-only (a child credential
+`client.set_settings(child_id, executors=..., secrets=..., claude_mcp_servers=...,
+claude_tools=..., provider_keys=..., notify=..., context_warning=...)` is
+operator-credential-only (a child credential
 is refused). It replaces only the fields you pass: `None` leaves a field
-unchanged, `executors` and `secrets` are lists (`secrets=[]` is a present
-empty set meaning none), `provider_keys` is a dict mapping provider name to key
+unchanged, `executors`, `secrets`, `claude_mcp_servers` and `claude_tools`
+are lists (`[]` is a present
+empty set meaning none); `claude_mcp_servers` names Claude Code's own MCP
+servers a claude child gets (server names or `server/tool`, or `["all"]`),
+and `claude_tools` its built-in tools. `provider_keys` is a dict mapping provider name to key
 name (or `"central"`) and a present map replaces the listed providers while
 keeping the others, `notify` is `"all"` or `"result"`, and
 `context_warning` is `"default"` to clear the setting, or a decimal fraction
@@ -161,6 +165,11 @@ older = c.get_history(child, limit=50, before=page[0].ts)
                                           #   page backwards with the oldest ts held (an empty page is
                                           #   the start; a page never splits events sharing a ts)
 models = c.list_models()                 # catalog rows: context_window etc., before you spawn
+tools = c.list_claude_tools(child)       # what Claude Code would load for a claude
+                                          # child on its machine: servers (name,
+                                          # short_name, status, tools), builtins,
+                                          # listed_at; refresh=True asks again.
+                                          # No model is called.
 transcript = c.export_conversation(conv)  # any readable conversation, by its id
 rows = c.conversation_search(text="x", source="claude", limit=50)
                                           # conversations (id, name, turns, cost,
@@ -196,7 +205,8 @@ c.stop(child)                             # graceful, then the kill ladder;
 
 # Presets (owner-scoped; a child credential may read, only a user may put).
 # put_preset takes a PresetRow or `rafiki preset get -j`'s dict shape:
-# tools/skills/mcp_servers/secrets absent = the kind's default, [] = none.
+# tools/skills/mcp_servers/claude_mcp_servers/claude_tools/secrets absent = the
+# kind's default, [] = none.
 # provider_keys absent = the preset does not set it, {} = an explicit empty
 # selection; a child credential never sees a preset's key names.
 seats = c.list_presets("review:")         # latest live row per name
@@ -241,6 +251,13 @@ remote = c.spawn(preset="impl", secrets=["github", "aws-*"])
 # preset, profile and inheritance apply), [] means none, and a list is that
 # set. A child can only narrow what it inherited.
 mcp_child = c.spawn(preset="impl", mcp_servers=["all", "linear-*"])
+
+# `claude_mcp_servers` names which of Claude Code's own MCP servers a claude
+# child gets: server names, or server/tool. None takes the preset's, then the
+# daemon's default (everything Claude Code loads), [] means none, and ["all"]
+# keeps everything. `claude_tools` does the same for its built-in tools.
+claude_child = c.spawn(preset="impl", kind="claude", claude_mcp_servers=["linear", "docs/tool"],
+                       claude_tools=["all"])
 
 # MCP definitions (user credentials only; the owner is always the caller).
 # Header and env values may hold {secret:name.field} references, never a
