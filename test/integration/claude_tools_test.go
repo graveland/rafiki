@@ -36,19 +36,10 @@ func claudeToolsTempDir(t *testing.T) string {
 	return dir
 }
 
-// claudeToolsListingLaunch reports whether a fakeclaude launch event is the
-// child's own launch (stream-json input), not a claudetools.List run (headless
-// -p with no input format).
+// claudeToolsChildLaunch reports whether a fakeclaude event is the child's own
+// launch; a claudetools.List run is recorded as a "listing" event instead.
 func claudeToolsChildLaunch(e fakeEvent) bool {
-	if e.Event != "launch" {
-		return false
-	}
-	for _, a := range e.Argv {
-		if a == "--input-format" {
-			return true
-		}
-	}
-	return false
+	return e.Event == "launch"
 }
 
 // claudeToolsLaunch waits for the fixture to record the child's launch in cwd
@@ -223,7 +214,7 @@ func TestClaudeToolsSubagentLaunchesStrict(t *testing.T) {
 
 	// No listing ran for the subagent: its server list needs no inventory.
 	for _, e := range fakeEvents(t, events) {
-		if e.Event != "launch" || e.Cwd != childCwd || claudeToolsChildLaunch(e) {
+		if e.Event != "listing" || e.Cwd != childCwd {
 			continue
 		}
 		t.Fatalf("a subagent with no Claude Code servers ran a listing: argv = %v", e.Argv)

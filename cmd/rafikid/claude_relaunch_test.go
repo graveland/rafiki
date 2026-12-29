@@ -37,10 +37,20 @@ import (
 // selection against the shared listing fixture, and returns the controller,
 // the child id and the argv log the fake binary writes one line per launch to.
 func relaunchClaudeFixture(t *testing.T, servers, tools *[]string) (*Controller, string, string) {
+	return relaunchClaudeFixtureWith(t, servers, tools, nil)
+}
+
+// relaunchClaudeFixtureWith is relaunchClaudeFixture with a hook that runs on
+// the fresh controller before the child is spawned, so a field the display
+// worker reads can be installed without racing it.
+func relaunchClaudeFixtureWith(t *testing.T, servers, tools *[]string, setup func(*Controller)) (*Controller, string, string) {
 	t.Helper()
 	ck := assert.NewAborting(t)
 	script, argvLog := argvLoggingClaude(t)
 	ctrl := newTestController(t)
+	if setup != nil {
+		setup(ctrl)
+	}
 	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
 		return claudeListingInventory(), nil
 	}
@@ -99,9 +109,13 @@ func relaunchChildPid(t *testing.T, c *Controller, childID string) int {
 	return ch.PID()
 }
 
-func relaunchWaitIdle(t *testing.T, c *Controller, childID string, oldPid int) int {
+func relaunchWaitIdle(t *testing.T, c *Controller, childID string, oldPid int, grace ...time.Duration) int {
 	t.Helper()
-	awaitWithin(t, 15*time.Second, "the relaunched child is idle under a new pid", func() bool {
+	wait := 15 * time.Second
+	if len(grace) > 0 && grace[0] > 0 {
+		wait = grace[0]
+	}
+	awaitWithin(t, wait, "the relaunched child is idle under a new pid", func() bool {
 		ch, ok := c.cm.Get(childID)
 		return ok && ch.PID() != oldPid && ch.Status() == protocol.StatusIdle
 	})
@@ -801,6 +815,8 @@ func TestClaudeRelaunchHoldsInboxDuringTheClaimWindow(t *testing.T) {
 	}
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	ctrl.compactions = gate
 	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
 		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
 		ClaudeMCPServers: &servers, ClaudeTools: &tools,
@@ -814,9 +830,7 @@ func TestClaudeRelaunchHoldsInboxDuringTheClaimWindow(t *testing.T) {
 	relaunchArgvLines(t, argvLog, 1)
 	oldPid := relaunchChildPid(t, ctrl, id)
 
-	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	gate.armed.Store(true)
-	ctrl.compactions = gate
 	edited := []string{"Skill", "WebSearch"}
 	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
 	ck.Require().NoError(err, "edit claude_tools")
@@ -1150,6 +1164,8 @@ func TestClaudeRelaunchPutBackDeliversTheDeferredMessageOnce(t *testing.T) {
 	}
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	ctrl.compactions = gate
 	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
 		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
 		ClaudeMCPServers: &servers, ClaudeTools: &tools,
@@ -1163,9 +1179,7 @@ func TestClaudeRelaunchPutBackDeliversTheDeferredMessageOnce(t *testing.T) {
 	relaunchArgvLines(t, argvLog, 1)
 	oldPid := relaunchChildPid(t, ctrl, id)
 
-	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	gate.armed.Store(true)
-	ctrl.compactions = gate
 	edited := []string{"Skill", "WebSearch"}
 	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
 	ck.Require().NoError(err, "edit claude_tools")
@@ -1195,15 +1209,16 @@ func TestClaudeRelaunchPutBackDeliversTheDeferredMessageOnce(t *testing.T) {
 	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "a put-back edit launches nothing")
 }
 
-// relaunchSlowAnswerClaude logs stdin and, for each line, waits before
-// answering with an assistant frame and a result frame, so a test can see the
-// gap between the write and claude's own answer.
-func relaunchSlowAnswerClaude(t *testing.T) (script, argvLog, stdinLog string) {
+// relaunchSlowAnswerClaude logs stdin and, for each line, waits for a release
+// file before answering with an assistant frame and a result frame, so a test
+// can hold the gap between the write and claude's own answer without a sleep.
+func relaunchSlowAnswerClaude(t *testing.T) (script, argvLog, stdinLog, release string) {
 	t.Helper()
 	dir := t.TempDir()
 	script = filepath.Join(dir, "slowanswer.sh")
 	argvLog = filepath.Join(dir, "argv.log")
 	stdinLog = filepath.Join(dir, "stdin.log")
+	release = filepath.Join(dir, "release-answer")
 	body := "#!/bin/bash\n" +
 		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
 		"echo \"$*\" >> " + argvLog + "\n" +
@@ -1212,13 +1227,13 @@ func relaunchSlowAnswerClaude(t *testing.T) (script, argvLog, stdinLog string) {
 		"while IFS= read -r line; do\n" +
 		"  printf '%s\\n' \"$line\" >> " + stdinLog + "\n" +
 		"  n=$((n+1))\n" +
-		"  sleep 0.6\n" +
+		"  while [ ! -f " + release + " ]; do sleep 0.02; done\n" +
 		"  printf '%s\\n' \"{\\\"type\\\":\\\"assistant\\\",\\\"message\\\":{\\\"id\\\":\\\"msg-$n\\\",\\\"role\\\":\\\"assistant\\\",\\\"model\\\":\\\"claude-opus-4-8\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"working\\\"}]}}\"\n" +
 		"  printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"fresh\",\"model\":\"claude-opus-4-8\"}'\n" +
 		"done\n" +
 		"while true; do sleep 0.05; done\n"
 	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
-	return script, argvLog, stdinLog
+	return script, argvLog, stdinLog, release
 }
 
 // A daemon-pushed row (no delivery uuid) written just before the hold is not
@@ -1226,7 +1241,7 @@ func relaunchSlowAnswerClaude(t *testing.T) (script, argvLog, stdinLog string) {
 // relaunch stops it, and the row is delivered exactly once.
 func TestClaudeRelaunchPushedRowHoldsUntilTheProcessAnswers(t *testing.T) {
 	ck := assert.NewAborting(t)
-	script, argvLog, stdinLog := relaunchSlowAnswerClaude(t)
+	script, argvLog, stdinLog, release := relaunchSlowAnswerClaude(t)
 	ctrl := newTestController(t)
 	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
 	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
@@ -1263,9 +1278,10 @@ func TestClaudeRelaunchPushedRowHoldsUntilTheProcessAnswers(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	ck.Eq(oldPid, relaunchChildPid(t, ctrl, id), "the process handed a pushed row must answer before the relaunch")
 
-	// The fake answers (assistant clears the mark, result ends the turn) and the
-	// idle transition then relaunches.
-	relaunchWaitIdle(t, ctrl, id, oldPid)
+	// The fake now answers (assistant clears the mark, result ends the turn)
+	// and the idle transition then relaunches.
+	ck.NoError(os.WriteFile(release, nil, 0o600))
+	relaunchWaitIdle(t, ctrl, id, oldPid, 30*time.Second)
 	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the pushed row is delivered exactly once")
 }
 
@@ -1304,13 +1320,11 @@ func TestClaudeRelaunchRateLimitTimerMidRelaunchNudgesOnce(t *testing.T) {
 	ck := assert.NewAborting(t)
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
-	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	c, id, argvLog := relaunchClaudeFixtureWith(t, &servers, &tools, func(c *Controller) { c.compactions = gate })
 	shrinkRateWatch(t, c)
 	oldPid := relaunchChildPid(t, c, id)
-
-	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	gate.armed.Store(true)
-	c.compactions = gate
 	c.RateLimited(id, time.Now().Add(30*time.Millisecond))
 	edited := []string{"Skill", "WebSearch"}
 	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
@@ -1449,6 +1463,8 @@ func TestClaudeRelaunchPushedRowDeferredThenResumed(t *testing.T) {
 	}
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	ctrl.compactions = gate
 	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
 		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
 		ClaudeMCPServers: &servers, ClaudeTools: &tools,
@@ -1462,9 +1478,7 @@ func TestClaudeRelaunchPushedRowDeferredThenResumed(t *testing.T) {
 	relaunchArgvLines(t, argvLog, 1)
 	oldPid := relaunchChildPid(t, ctrl, id)
 
-	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	gate.armed.Store(true)
-	ctrl.compactions = gate
 	edited := []string{"Skill", "WebSearch"}
 	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
 	ck.Require().NoError(err, "edit")
@@ -1504,6 +1518,8 @@ func TestClaudeRelaunchPushedRowDeferredThenPutBack(t *testing.T) {
 	}
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	ctrl.compactions = gate
 	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
 		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
 		ClaudeMCPServers: &servers, ClaudeTools: &tools,
@@ -1517,9 +1533,7 @@ func TestClaudeRelaunchPushedRowDeferredThenPutBack(t *testing.T) {
 	relaunchArgvLines(t, argvLog, 1)
 	oldPid := relaunchChildPid(t, ctrl, id)
 
-	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	gate.armed.Store(true)
-	ctrl.compactions = gate
 	edited := []string{"Skill", "WebSearch"}
 	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
 	ck.Require().NoError(err, "edit")
@@ -1578,13 +1592,11 @@ func TestClaudeRelaunchPutBackKeepsPendingRateLimitResume(t *testing.T) {
 	ck := assert.NewAborting(t)
 	servers := []string{"claude_ai_Linear"}
 	tools := []string{"Skill"}
-	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	c, id, argvLog := relaunchClaudeFixtureWith(t, &servers, &tools, func(c *Controller) { c.compactions = gate })
 	shrinkRateWatch(t, c)
 	oldPid := relaunchChildPid(t, c, id)
-
-	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
 	gate.armed.Store(true)
-	c.compactions = gate
 	c.RateLimited(id, time.Now().Add(30*time.Millisecond))
 	edited := []string{"Skill", "WebSearch"}
 	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})

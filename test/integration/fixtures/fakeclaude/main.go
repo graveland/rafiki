@@ -74,6 +74,7 @@
 // those lines (never on a sleep) to know what the child has actually done.
 //
 //	{"event":"launch","pid":…,"argv":[…],"replay_flag":true}
+//	{"event":"listing","pid":…,"argv":[…],"replay_flag":true}  (claudetools.List run)
 //	{"event":"echo","uuid":"…","text":"…","mid_turn":false}
 //	{"event":"stale_echo","uuid":"…"}                 (a resumed launch's replay)
 //	{"event":"request","n":1,"messages":[…]}          (before the POST)
@@ -122,14 +123,16 @@ func run() int {
 	argv := os.Args[1:]
 	replay := hasFlag(argv, replayFlag)
 	cwd, _ := os.Getwd()
-	record(map[string]any{"event": "launch", "pid": os.Getpid(), "argv": argv, "replay_flag": replay, "cwd": cwd})
-
 	// claudetools.List runs the binary headless with -p and no stream-json
 	// input, against a stand-in API that refuses the first tools request. It
-	// answers a listing from that shape, never a turn.
+	// answers a listing from that shape, never a turn; it is recorded as a
+	// "listing" event so a test that waits on the child's own launch never
+	// mistakes the listing run for it.
 	if isListingInvocation(argv) {
+		record(map[string]any{"event": "listing", "pid": os.Getpid(), "argv": argv, "replay_flag": replay, "cwd": cwd})
 		return runListing(argv)
 	}
+	record(map[string]any{"event": "launch", "pid": os.Getpid(), "argv": argv, "replay_flag": replay, "cwd": cwd})
 
 	// The deliberate rejection. An old binary dies on argv; so does this one, in
 	// both shapes: the flag genuinely absent, or the flag present but the build

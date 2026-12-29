@@ -86,7 +86,10 @@ func TestMemoryBlockClaudeRelaunchLossAndRestore(t *testing.T) {
 	ck.NoError(err)
 	defer ln.Close()
 	client := rafikiv1connect.NewControlClient(udsHTTPClient(sock), "http://connect.rafiki.invalid")
-	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: binary, NoSession: true, AppendSystemPrompt: "operator appendix"}, users.Identity{UserID: f.owner})
+	// Select every server so the spawn needs no Claude Code listing; this test
+	// is about the memory block, not the tool selection.
+	allServers := []string{"all"}
+	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: binary, NoSession: true, AppendSystemPrompt: "operator appendix", ClaudeMCPServers: &allServers}, users.Identity{UserID: f.owner})
 	ck.NoError(err)
 	id := res.ChildID
 	block := readSpawnMemoryBlock(t, f, id)
@@ -180,7 +183,10 @@ func TestMemoryBlockClaudeRelaunchKeepsStoredEmptyArtifact(t *testing.T) {
 	c.evlog = eventlog.NewMemory()
 	binary, prompt, _ := memoryClaudeWitness(t)
 	t.Setenv("RAFIKI_PROXY_KINDS", "none")
-	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: binary, NoSession: true, AppendSystemPrompt: "operator appendix"}, users.Identity{UserID: f.owner})
+	// Select every server so the spawn and its relaunches need no Claude Code
+	// listing; this test is about the memory block, not the tool selection.
+	allServers := []string{"all"}
+	res, err := c.Spawn(t.Context(), protocol.SpawnRequest{Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: binary, NoSession: true, AppendSystemPrompt: "operator appendix", ClaudeMCPServers: &allServers}, users.Identity{UserID: f.owner})
 	ck.NoError(err)
 	id := res.ChildID
 	block := readSpawnMemoryBlock(t, f, id)
