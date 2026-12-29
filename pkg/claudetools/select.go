@@ -169,6 +169,11 @@ func NeedsInventory(s Selection) bool {
 // warning names one subject once, and Deny is sorted with no duplicates, so the
 // same selection always produces the same argv.
 //
+// StrictMCP is set for an empty server list and for a needed inventory that
+// could not be listed, and nowhere else: --strict-mcp-config drops every server
+// not in --mcp-config, including the ones a partial selection asked for. A
+// partial selection is enforced by Deny alone.
+//
 // inv may be nil when NeedsInventory is false. When it is needed and nil,
 // Resolve answers strict with a warning: a child gets no Claude Code servers
 // rather than all of them.
@@ -181,11 +186,12 @@ func Resolve(s Selection, inv *Inventory, gateway []string) (Launch, []string) {
 	if s.Servers == nil || (len(s.Servers) == 1 && s.Servers[0] == All) {
 		return launch, w.list
 	}
-	launch.StrictMCP = true
 	if len(s.Servers) == 0 {
+		launch.StrictMCP = true
 		return launch, w.list
 	}
 	if inv == nil {
+		launch.StrictMCP = true
 		w.add("could not list Claude Code's MCP servers; this agent starts without them")
 		return launch, w.list
 	}
@@ -229,10 +235,12 @@ func serverMatches(entry, name string) bool {
 
 // inGateway reports whether the gateway supplies this server. A server rafiki
 // itself serves is never denied, whole or in part, because the child's own
-// control surface rides it.
+// control surface rides it. The match is the exact name only: a gateway server
+// named "linear" is a different tool name (mcp__linear__) from Claude Code's
+// claude_ai_Linear connector, and denying the connector cannot touch it.
 func inGateway(gateway []string, name string) bool {
 	for _, g := range gateway {
-		if g == name || strings.EqualFold(g, name) || strings.EqualFold(g, ShortName(name)) {
+		if g == name {
 			return true
 		}
 	}
@@ -277,7 +285,7 @@ func resolveDeny(entries []string, inv *Inventory, gateway []string, w *warner) 
 			}
 		}
 		if len(srv.Tools) == 0 {
-			w.add(fmt.Sprintf("MCP server %q is not connected (%s)", srv.Name, srv.Status))
+			w.add(notConnectedWarning(srv.Name, srv.Status))
 		}
 		if whole {
 			continue
@@ -317,6 +325,16 @@ func resolveDeny(entries []string, inv *Inventory, gateway []string, w *warner) 
 
 	sort.Strings(deny)
 	return slices.Compact(deny)
+}
+
+// notConnectedWarning words a matched server that sent no tools from its own
+// status, so a connected server with an empty tool list is not called "not
+// connected".
+func notConnectedWarning(name, status string) string {
+	if status == "" || strings.EqualFold(status, "connected") {
+		return fmt.Sprintf("MCP server %q returned no tools", name)
+	}
+	return fmt.Sprintf("MCP server %q is not connected (%s)", name, status)
 }
 
 // warner collects warnings in first-seen order and drops repeats, so one

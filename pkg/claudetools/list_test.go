@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,8 +23,8 @@ import (
 
 // The test binary doubles as the fake claude each listing test drives: the
 // package's TestMain sees this variable before the testing flags are parsed,
-// so the binary behaves as Claude Code does — writes a stream-json init line,
-// posts a request to ANTHROPIC_BASE_URL, and waits.
+// so the binary behaves as Claude Code does: it writes a stream-json init
+// line, posts a request to ANTHROPIC_BASE_URL, and waits.
 const fakeClaudeEnv = "CLAUDETOOLS_FAKE_CLAUDE"
 
 // Tool objects as Claude Code sends them. fakeSkill carries whitespace on
@@ -175,14 +176,55 @@ func fakeClaude(mode string) int {
 		return 0
 	case "leak":
 		fmt.Printf("Authorization: Bearer %s\n", secretToken)
+		fmt.Println(fakeInitLine(fakeServer{Name: "claude_ai_Linear", Status: "connected"}))
 		fakeRequest(base, fakeBody(fakeSkill, fakeListIss), "Bearer "+secretToken)
 		return 1
 	case "leakfail":
 		fmt.Printf("Authorization: Bearer %s\n", secretToken)
 		fmt.Fprintf(os.Stderr, "ANTHROPIC_AUTH_TOKEN=%s\n", secretToken)
 		return 2
+	case "notools":
+		// A clean exit with no request at all.
+		fmt.Println(fakeInitLine(fakeServer{Name: "claude_ai_Linear", Status: "connected"}))
+		return 0
+	case "noinit":
+		// Tools, but no init line: the servers that sent no tools are unknown.
+		fakeRequest(base, fakeBody(fakeSkill, fakeListIss), "")
+		return 1
+	case "selfexit":
+		fakeSpawnHoldingStdout(false, 30)
+		fmt.Println(fakeInitLine(fakeServer{Name: "claude_ai_Linear", Status: "connected"}))
+		return 0
+	case "escaped":
+		fakeSpawnHoldingStdout(true, 8)
+		fmt.Println(fakeInitLine(fakeServer{Name: "claude_ai_Linear", Status: "connected"}))
+		return 0
+	case "hangafter":
+		status := "pending"
+		if bumpRuns() > 0 {
+			time.Sleep(2 * time.Minute)
+		}
+		fmt.Println(fakeInitLine(fakeServer{Name: "claude_ai_Linear", Status: status}))
+		fakeRequest(base, fakeBody(fakeSkill, fakeListIss), "")
+		return 1
 	}
 	return 3
+}
+
+// fakeSpawnHoldingStdout starts a descendant that inherits stdout and outlives
+// the fake. With escape set it leaves the process group, so only closing the
+// read end can free a listing waiting on it.
+func fakeSpawnHoldingStdout(escape bool, seconds int) {
+	marker := os.Getenv("CLAUDETOOLS_FAKE_MARKER")
+	if marker == "" {
+		return
+	}
+	g := exec.Command("sh", "-c", fmt.Sprintf(`sleep %d; echo alive > "$0"`, seconds), marker)
+	g.Stdout = os.Stdout
+	if escape {
+		g.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	}
+	_ = g.Start()
 }
 
 // fakeList runs List against this test binary as the fake claude, returning
@@ -402,4 +444,100 @@ func TestListLeaksNoCredential(t *testing.T) {
 	c.StrContains(err.Error(), "exit status 2", "the error holds the exit status")
 	c.NotStrContains(err.Error(), secretToken, "the error carries the credential")
 	c.NotStrContains(err.Error(), "ANTHROPIC_AUTH_TOKEN", "the error carries the environment")
+}
+
+func TestListNoToolsRequestIsAnError(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	inv, err, _ := fakeList(context.Background(), "notools", dir)
+	c.Error(err, "a clean exit with no request is a failed listing")
+	c.True(inv == nil, "no inventory without a request")
+	c.ErrorContains(err, "sent no tools request", "the reason")
+}
+
+func TestListMissingInitLineIsAnError(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	inv, err, _ := fakeList(context.Background(), "noinit", dir)
+	c.Error(err, "a run without an init line is a failed listing")
+	c.True(inv == nil, "no inventory without an init line")
+	c.ErrorContains(err, "printed no init line", "the reason")
+}
+
+func TestListSelfExitKillsDescendants(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "descendant.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	inv, err, _ := fakeList(ctx, "selfexit", dir, "CLAUDETOOLS_FAKE_MARKER="+marker)
+	elapsed := time.Since(start)
+
+	c.Error(err, "a run that exited with no request is a failed listing")
+	c.True(inv == nil, "no inventory")
+	c.ErrorContains(err, "sent no tools request", "the reason")
+	c.True(elapsed < 5*time.Second, "the listing must not wait on a descendant holding stdout, took %s", elapsed)
+
+	// The descendant inherited stdout and was in the child's process group: it
+	// must have been killed with it rather than outliving the listing.
+	time.Sleep(1500 * time.Millisecond)
+	_, statErr := os.Stat(marker)
+	c.True(os.IsNotExist(statErr), "descendant survived the listing's exit")
+}
+
+func TestListEscapedDescendantDoesNotBlock(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "escaped.txt")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	inv, err, _ := fakeList(ctx, "escaped", dir, "CLAUDETOOLS_FAKE_MARKER="+marker)
+	elapsed := time.Since(start)
+
+	c.Error(err, "a run that exited with no request is a failed listing")
+	c.True(inv == nil, "no inventory")
+	c.ErrorContains(err, "sent no tools request", "the reason")
+	// The descendant left the process group, so only closing the read end
+	// frees the listing: it must not wait for the descendant's eight seconds.
+	c.True(elapsed < 4*time.Second, "the listing waited on a descendant outside its group, took %s", elapsed)
+}
+
+func TestListNilEnvIsRefused(t *testing.T) {
+	c := assert.NewAborting(t)
+	inv, err := claudetools.List(context.Background(), claudetools.ListOptions{
+		Binary: filepath.Join(t.TempDir(), "no-such-claude"),
+		Cwd:    t.TempDir(),
+		Env:    nil,
+		Model:  "claude-test",
+	})
+	c.Error(err, "no environment means no base URL")
+	c.True(inv == nil, "no inventory")
+	c.ErrorContains(err, "Env", "the reason")
+}
+
+func TestListKeepsLastListingWhenARerunFails(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	state := filepath.Join(dir, "runs")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	inv, err, _ := fakeList(ctx, "hangafter", dir, "CLAUDETOOLS_FAKE_STATE="+state)
+	c.NoError(err, "the earlier listing stands when the re-run fails")
+	c.NotEmpty(inv.Servers, "an inventory is returned")
+	c.Eq(2, runCount(t, state), "the pending first run caused one re-run")
+	c.EqDiff([]claudetools.Server{
+		{
+			Name:   "claude_ai_Linear",
+			Status: "pending",
+			Tools:  []claudetools.Tool{{Name: "list_issues", Bytes: compactLen(t, fakeListIss)}},
+		},
+	}, inv.Servers, "the first run's inventory")
+	c.EqDiff([]claudetools.Tool{
+		{Name: "Skill", Bytes: compactLen(t, fakeSkill)},
+	}, inv.Builtins, "builtins")
 }

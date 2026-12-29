@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -28,9 +29,9 @@ type ListOptions struct {
 	// discovery are read from there.
 	Cwd string
 	// Env returns the complete child environment, given the URL to point
-	// Claude Code's API base at. It is the caller's job to keep credentials
-	// out; nothing this package does reaches the child's environment except
-	// this function.
+	// Claude Code's API base at. It is required: without it the child has no
+	// base URL and would reach the real API with whatever credentials the
+	// process holds. It is the caller's job to keep credentials out.
 	Env func(baseURL string) []string
 	// Model is the model the run asks for, when one is known.
 	Model string
@@ -44,6 +45,10 @@ const (
 	// again before its last result is returned as it is: one run plus up to
 	// three re-runs.
 	listReruns = 3
+	// exitDrainTimeout is how long the reader gets to consume what the child
+	// wrote before it exited. A descendant that left the child's process group
+	// can hold stdout open forever, so the wait cannot be unbounded.
+	exitDrainTimeout = 1 * time.Second
 	// maxListBody is the largest request body read from the child. A full tool
 	// list runs to several megabytes; nothing bigger than a real one is read.
 	maxListBody = 32 << 20
@@ -60,8 +65,13 @@ const (
 //
 // Nothing from the request reaches the caller but tool names and sizes: the
 // body is read only to decode tools, the headers are never touched, and a
-// failed run reports its exit status alone.
+// failed run reports its exit status alone. A run that sent no tools request,
+// or printed no init line, is an error rather than an empty inventory: an
+// empty inventory would deny nothing and hand the child every server.
 func List(ctx context.Context, o ListOptions) (*Inventory, error) {
+	if o.Env == nil {
+		return nil, errors.New("claude tool listing: ListOptions.Env is required")
+	}
 	ctx, cancel := context.WithTimeout(ctx, listTimeout)
 	defer cancel()
 
@@ -69,10 +79,15 @@ func List(ctx context.Context, o ListOptions) (*Inventory, error) {
 	for attempt := 0; ; attempt++ {
 		inv, incomplete, err := listOnce(ctx, o)
 		if err != nil {
+			// A re-run that fails still leaves the earlier listing: an
+			// incomplete one is closer to the truth than none at all.
+			if last != nil {
+				return last, nil
+			}
 			return nil, err
 		}
 		last = inv
-		if !incomplete || attempt >= listReruns {
+		if !incomplete || attempt >= listReruns || ctx.Err() != nil {
 			break
 		}
 	}
@@ -84,6 +99,9 @@ func List(ctx context.Context, o ListOptions) (*Inventory, error) {
 // WaitForMcpServers built-in, which Claude Code sends while connectors are
 // still connecting.
 func listOnce(ctx context.Context, o ListOptions) (*Inventory, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, fmt.Errorf("claude tool listing: %w", err)
+	}
 	collector := newCollector()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -103,10 +121,7 @@ func listOnce(ctx context.Context, o ListOptions) (*Inventory, bool, error) {
 		<-served
 	}()
 
-	env := os.Environ()
-	if o.Env != nil {
-		env = o.Env("http://" + ln.Addr().String())
-	}
+	env := o.Env("http://" + ln.Addr().String())
 
 	args := []string{
 		"-p",
@@ -142,25 +157,34 @@ func listOnce(ctx context.Context, o ListOptions) (*Inventory, bool, error) {
 	}
 	_ = stdoutW.Close()
 
-	lines := make(chan string)
-	stopRead := make(chan struct{})
+	// The init line is parsed here, as lines arrive, so the run does not
+	// depend on the main loop reading stdout before the child exits.
+	var (
+		initMu   sync.Mutex
+		gotInit  bool
+		initList []initServer
+	)
+	stdoutDone := make(chan struct{})
 	go func() {
-		defer close(lines)
-		defer stdout.Close()
+		defer close(stdoutDone)
 		sc := bufio.NewScanner(stdout)
 		sc.Buffer(make([]byte, 0, 64*1024), maxListLine)
 		for sc.Scan() {
-			select {
-			case lines <- sc.Text():
-			case <-stopRead:
-				return
+			servers, ok := parseInitLine(sc.Text())
+			if !ok {
+				continue
 			}
+			initMu.Lock()
+			if !gotInit {
+				initList = servers
+				gotInit = true
+			}
+			initMu.Unlock()
 		}
 		// Whatever the scanner stopped on, drain so the child never blocks
 		// writing to a full pipe while we are shutting it down.
 		_, _ = io.Copy(io.Discard, stdout)
 	}()
-	defer close(stopRead)
 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()
@@ -170,56 +194,35 @@ func listOnce(ctx context.Context, o ListOptions) (*Inventory, bool, error) {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 	}
-
-	var (
-		gotInit  bool
-		initList []initServer
-		toolList []listedTool
-	)
+	// Every return path leaves the group dead and the read end closed: a
+	// stdio server the child started must not outlive the listing, and a
+	// descendant that left the group must not hold the reader blocked.
+	defer func() {
+		killGroup()
+		_ = stdout.Close()
+	}()
 
 	toolsCh := collector.ready
-	linesCh := lines
 	var exitErr error
 
 readLoop:
 	for {
 		select {
-		case line, ok := <-linesCh:
-			if !ok {
-				linesCh = nil
-				continue
-			}
-			if !gotInit {
-				if servers, ok := parseInitLine(line); ok {
-					initList = servers
-					gotInit = true
-				}
-			}
 		case <-toolsCh:
 			// The first request carrying tools is the whole answer: stop the
-			// child and read out what it printed before it asked.
+			// child now; the exit path below finishes the run.
 			toolsCh = nil
-			toolList = collector.snapshot()
 			killGroup()
 		case exitErr = <-exited:
-			// Drain stdout to its end first: the init line is written before
-			// the request, and the pipe may still hold it.
-			for linesCh != nil {
-				select {
-				case line, ok := <-linesCh:
-					if !ok {
-						linesCh = nil
-						continue
-					}
-					if !gotInit {
-						if servers, ok := parseInitLine(line); ok {
-							initList = servers
-							gotInit = true
-						}
-					}
-				case <-ctx.Done():
-					return nil, false, fmt.Errorf("claude tool listing: %w", ctx.Err())
-				}
+			// The child is gone. Take the rest of its process group with it,
+			// so a descendant still holding stdout closes it.
+			killGroup()
+			// Give the reader what the child wrote before it exited, bounded:
+			// a descendant that left the group can hold the write end open.
+			select {
+			case <-stdoutDone:
+			case <-time.After(exitDrainTimeout):
+			case <-ctx.Done():
 			}
 			break readLoop
 		case <-ctx.Done():
@@ -229,16 +232,22 @@ readLoop:
 		}
 	}
 
-	// The exit and the request race: a process that read the error and quit
-	// can win the select above, so look at what the collector recorded rather
-	// than trusting which case fired.
-	if recorded, ok := collector.recorded(); ok {
-		toolList = recorded
-	} else if exitErr != nil {
+	recorded, gotTools := collector.recorded()
+	initMu.Lock()
+	gotLine := gotInit
+	servers := initList
+	initMu.Unlock()
+
+	switch {
+	case !gotTools && exitErr != nil:
 		return nil, false, fmt.Errorf("claude tool listing: %w", exitErr)
+	case !gotTools:
+		return nil, false, errors.New("claude tool listing: the run sent no tools request")
+	case !gotLine:
+		return nil, false, errors.New("claude tool listing: the run printed no init line")
 	}
 
-	inv, incomplete := buildInventory(initList, toolList)
+	inv, incomplete := buildInventory(servers, recorded)
 	return inv, incomplete, nil
 }
 

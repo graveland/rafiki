@@ -176,7 +176,6 @@ func TestResolveTable(t *testing.T) {
 			sel:  claudetools.Selection{Servers: []string{"linear"}},
 			inv:  inv,
 			want: claudetools.Launch{
-				StrictMCP: true,
 				Deny: []string{
 					"mcp__claude_ai_Notion",
 					"mcp__claude_ai_Slack",
@@ -189,7 +188,6 @@ func TestResolveTable(t *testing.T) {
 			sel:  claudetools.Selection{Servers: []string{"claude_ai_Linear"}},
 			inv:  inv,
 			want: claudetools.Launch{
-				StrictMCP: true,
 				Deny: []string{
 					"mcp__claude_ai_Notion",
 					"mcp__claude_ai_Slack",
@@ -203,7 +201,6 @@ func TestResolveTable(t *testing.T) {
 			sel:  claudetools.Selection{Servers: []string{"linear/list_issues"}},
 			inv:  inv,
 			want: claudetools.Launch{
-				StrictMCP: true,
 				Deny: []string{
 					"mcp__claude_ai_Linear__create_issue",
 					"mcp__claude_ai_Notion",
@@ -224,7 +221,6 @@ func TestResolveTable(t *testing.T) {
 				"rafiki",
 			},
 			want: claudetools.Launch{
-				StrictMCP: true,
 				Deny: []string{
 					"mcp__claude_ai_Notion",
 					"mcp__claude_ai_Slack",
@@ -239,7 +235,6 @@ func TestResolveTable(t *testing.T) {
 				"rafiki",
 			},
 			want: claudetools.Launch{
-				StrictMCP: true,
 				Deny: []string{
 					"mcp__claude_ai_Notion",
 					"mcp__claude_ai_Slack",
@@ -247,10 +242,24 @@ func TestResolveTable(t *testing.T) {
 			},
 		},
 		{
+			name:    "a gateway short name does not exempt a Claude server",
+			sel:     claudetools.Selection{Servers: []string{"notion"}},
+			inv:     inv,
+			gateway: []string{"linear"},
+			want: claudetools.Launch{
+				Deny: []string{
+					"mcp__claude_ai_Linear",
+					"mcp__claude_ai_Slack",
+					"mcp__plugin_linear_linear",
+					"mcp__rafiki",
+				},
+			},
+		},
+		{
 			name: "an unknown server warns and every other server is denied",
 			sel:  claudetools.Selection{Servers: []string{"linear", "mystery"}},
 			inv:  &claudetools.Inventory{Servers: []claudetools.Server{linearConnector}},
-			want: claudetools.Launch{StrictMCP: true},
+			want: claudetools.Launch{},
 			wantWarn: []string{
 				`Claude Code has no MCP server "mystery" here`,
 			},
@@ -260,8 +269,7 @@ func TestResolveTable(t *testing.T) {
 			sel:  claudetools.Selection{Servers: []string{"linear/list_issues", "linear/delete_issue"}},
 			inv:  &claudetools.Inventory{Servers: []claudetools.Server{linearConnector}},
 			want: claudetools.Launch{
-				StrictMCP: true,
-				Deny:      []string{"mcp__claude_ai_Linear__create_issue"},
+				Deny: []string{"mcp__claude_ai_Linear__create_issue"},
 			},
 			wantWarn: []string{
 				`MCP server "claude_ai_Linear" has no tool "delete_issue"`,
@@ -271,14 +279,14 @@ func TestResolveTable(t *testing.T) {
 			name:     "when no selected tool exists the whole server is denied",
 			sel:      claudetools.Selection{Servers: []string{"linear/delete_issue"}},
 			inv:      &claudetools.Inventory{Servers: []claudetools.Server{linearConnector}},
-			want:     claudetools.Launch{StrictMCP: true, Deny: []string{"mcp__claude_ai_Linear"}},
+			want:     claudetools.Launch{Deny: []string{"mcp__claude_ai_Linear"}},
 			wantWarn: []string{`MCP server "claude_ai_Linear" has no tool "delete_issue"`},
 		},
 		{
 			name: "a needs-auth server warns once and denies nothing of itself",
 			sel:  claudetools.Selection{Servers: []string{"slack"}},
 			inv:  &claudetools.Inventory{Servers: []claudetools.Server{needsAuth, linearConnector}},
-			want: claudetools.Launch{StrictMCP: true, Deny: []string{"mcp__claude_ai_Linear"}},
+			want: claudetools.Launch{Deny: []string{"mcp__claude_ai_Linear"}},
 			wantWarn: []string{
 				`MCP server "claude_ai_Slack" is not connected (needs-auth)`,
 			},
@@ -287,10 +295,21 @@ func TestResolveTable(t *testing.T) {
 			name: "a tool entry on a needs-auth server denies it whole",
 			sel:  claudetools.Selection{Servers: []string{"slack/post_message"}},
 			inv:  &claudetools.Inventory{Servers: []claudetools.Server{needsAuth}},
-			want: claudetools.Launch{StrictMCP: true, Deny: []string{"mcp__claude_ai_Slack"}},
+			want: claudetools.Launch{Deny: []string{"mcp__claude_ai_Slack"}},
 			wantWarn: []string{
 				`MCP server "claude_ai_Slack" is not connected (needs-auth)`,
 				`MCP server "claude_ai_Slack" has no tool "post_message"`,
+			},
+		},
+		{
+			name: "a connected server with no tools is not called disconnected",
+			sel:  claudetools.Selection{Servers: []string{"plugin_empty"}},
+			inv: &claudetools.Inventory{Servers: []claudetools.Server{
+				{Name: "plugin_empty", Status: "connected", Tools: []claudetools.Tool{}},
+			}},
+			want: claudetools.Launch{},
+			wantWarn: []string{
+				`MCP server "plugin_empty" returned no tools`,
 			},
 		},
 		{
@@ -300,15 +319,14 @@ func TestResolveTable(t *testing.T) {
 			}},
 			inv: &claudetools.Inventory{Servers: []claudetools.Server{linearConnector}},
 			want: claudetools.Launch{
-				StrictMCP: true,
-				Deny:      []string{"mcp__claude_ai_Linear__create_issue"},
+				Deny: []string{"mcp__claude_ai_Linear__create_issue"},
 			},
 		},
 		{
 			name: "two unknown servers warn in entry order",
 			sel:  claudetools.Selection{Servers: []string{"zeta", "alpha"}},
 			inv:  &claudetools.Inventory{Servers: []claudetools.Server{}},
-			want: claudetools.Launch{StrictMCP: true},
+			want: claudetools.Launch{},
 			wantWarn: []string{
 				`Claude Code has no MCP server "zeta" here`,
 				`Claude Code has no MCP server "alpha" here`,
