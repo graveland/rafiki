@@ -28,7 +28,7 @@ let package = Package(
     name: "YourTarget",
     platforms: [.iOS(.v18), .macOS(.v15)],
     dependencies: [
-        .package(url: "https://github.com/graveland/rafiki.git", exact: "0.9.28"),
+        .package(url: "https://github.com/graveland/rafiki.git", exact: "0.9.29"),
     ],
     targets: [
         .target(
