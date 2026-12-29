@@ -464,7 +464,7 @@ func claudeTaskFinished(c *Controller, childID string, gen uint64, taskID, statu
 
 // A background Task subagent between its requests has an open task: the edit
 // waits, and the task's end does not relaunch at once (the completion wakes a
-// follow-up turn that reports it) — the follow-up turn's end does.
+// follow-up turn that reports it); the follow-up turn's end does.
 func TestClaudeRelaunchWaitsForABackgroundTask(t *testing.T) {
 	ck := assert.NewAborting(t)
 	servers := []string{"claude_ai_Linear"}
