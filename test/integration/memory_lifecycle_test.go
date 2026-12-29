@@ -796,6 +796,23 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	humanStream, childStream := subscribe(h.token), subscribe(childToken)
 	defer humanStream.Close()
 	defer childStream.Close()
+	// A proposal that is made, replaced or decided is announced on the owner's
+	// stream alone, with the path and no text. The child stream never sees one.
+	proposal := func(name string) {
+		t.Helper()
+		ck.True(humanStream.Receive(), "stream ended: %v", humanStream.Err())
+		ck.Eq(recall.OpProposal, humanStream.Msg().GetOp())
+		ck.Eq(name, recall.Leaf(humanStream.Msg().GetPath()))
+		ck.Eq("", humanStream.Msg().GetFirstLine())
+	}
+	next := func(name, line string) {
+		t.Helper()
+		for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{humanStream, childStream} {
+			ck.True(stream.Receive(), "stream ended: %v", stream.Err())
+			ck.Eq(name, recall.Leaf(stream.Msg().GetPath()))
+			ck.Eq(line, stream.Msg().GetFirstLine())
+		}
+	}
 	var err error
 	render := func(pending bool, profile *pb.MemoryPreviewProfile) *pb.RenderMemoryResponse {
 		r, err := h.c.RenderMemory(h.ctx, authorize(h.token, connect.NewRequest(&pb.RenderMemoryRequest{IncludePending: pending, PreviewProfile: profile})))
@@ -813,6 +830,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 		ck.Len(result.Msg.GetHits(), n)
 	}
 	stage()
+	proposal("note")
 	first := h.onePending(t)
 	ck.StrContains(byID(first), live)
 	ck.NotStrContains(byID(first), proposed)
@@ -832,19 +850,23 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	ck.Eq("", emptyBlock.Body)
 	ck.NotStrContains(h.block(t, h.spawn(t, h.token, "claude")).Body, proposed)
 	h.reject(t, first)
+	proposal("note")
 	ck.Len(h.pending(t, h.token), 0)
 	search(0)
 	ck.StrContains(byID(first), live)
 	ck.NotStrContains(byID(first), proposed)
-	// Pending deletion keeps the live id and does not emit a watch event.
+	// Pending deletion keeps the live id and decides a proposal at that path.
 	mcpOK(t, sess, "memory_delete", map[string]any{"path": lifecyclePath + ".note"})
+	proposal("note")
 	del := h.onePending(t)
 	ck.True(del.GetPendingDelete())
 	ck.Eq(first.GetId(), del.GetId())
 	ck.StrContains(byID(del), live)
 	search(0)
 	h.reject(t, del)
+	proposal("note")
 	stage()
+	proposal("note")
 	second := h.onePending(t)
 	ck.True(second.GetReviewGeneration() > first.GetReviewGeneration())
 	_, err = h.approve(h.token, first)
@@ -864,18 +886,11 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	// Delay the install of this fake result across the committed approval.
 	old := embeds(live)
 	ck.NotStrContains(old[0].Text, proposed)
-	// A committed marker must be first for both mounted streams AND reach
-	// the separately registered child inbox. Query the persisted rows before
-	// approving the note so there is no coalescing with a legitimate note event.
+	// A committed marker must be the first live event on both mounted streams
+	// AND reach the separately registered child inbox. Query the persisted rows
+	// before approving the note so there is no coalescing with a legitimate note
+	// event.
 	putRecallMemory(t, h.c, h.ctx, h.token, lifecyclePath, "watch-barrier", "watch ready")
-	next := func(name, line string) {
-		t.Helper()
-		for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{humanStream, childStream} {
-			ck.True(stream.Receive(), "stream ended: %v", stream.Err())
-			ck.Eq(name, recall.Leaf(stream.Msg().GetPath()))
-			ck.Eq(line, stream.Msg().GetFirstLine())
-		}
-	}
 	next("watch-barrier", "watch ready")
 	inboxKeys := func(want string) []string {
 		t.Helper()
@@ -904,6 +919,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	ck.NoError(err)
 	ck.Eq(proposed, ack.Msg.GetMemory().GetBody())
 	next("note", proposed)
+	proposal("note")
 	noteKey := lifecyclePath + ".note"
 	ck.EqDeep([]string{barrierKey, noteKey}, inboxKeys(noteKey))
 	ck.StrContains(byID(second), proposed)
@@ -928,6 +944,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	// Approving a delete publishes the tombstone; staging it must retain
 	// both live text and the installed vector until the review commits.
 	mcpOK(t, sess, "memory_delete", map[string]any{"path": lifecyclePath + ".note"})
+	proposal("note")
 	approvedDelete := h.onePending(t)
 	ck.True(approvedDelete.GetPendingDelete())
 	ck.StrContains(byID(approvedDelete), proposed)
@@ -943,6 +960,7 @@ func TestMemoryLifecyclePreview(t *testing.T) {
 	for _, stream := range []*connect.ServerStreamForClient[pb.TreeChange]{humanStream, childStream} {
 		ck.Eq("delete", stream.Msg().GetOp())
 	}
+	proposal("note")
 	search(0)
 	gone, err := h.c.RecallContext(h.ctx, authorize(h.token, connect.NewRequest(&pb.RecallContextRequest{Id: "m:" + second.GetId()})))
 	if err != nil {
