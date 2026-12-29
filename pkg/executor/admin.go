@@ -1027,7 +1027,13 @@ func (a *AdminServer) ListClaudeTools(
 	case a.listSem <- struct{}{}:
 		defer func() { <-a.listSem }()
 	case <-ctx.Done():
-		return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
+		// A plain select over ctx.Done() cannot tell a deadline from a cancel;
+		// the caller's code must, so a timeout is not reported as a cancel.
+		code := connect.CodeCanceled
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			code = connect.CodeDeadlineExceeded
+		}
+		return nil, connect.NewError(code, ctx.Err())
 	}
 
 	// The listing runs with the executor's own base environment minus the
@@ -1054,7 +1060,9 @@ func (a *AdminServer) ListClaudeTools(
 		},
 	})
 	if err != nil {
-		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("claude tool listing: %w", err))
+		// claudetools.List already prefixes every error with "claude tool
+		// listing: "; pass it through rather than doubling the prefix.
+		return nil, connect.NewError(connect.CodeInternal, err)
 	}
 	resp := &adminpb.ListClaudeToolsResponse{
 		Servers:  make([]*adminpb.ClaudeMcpServer, 0, len(inv.Servers)),

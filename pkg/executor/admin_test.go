@@ -1658,3 +1658,88 @@ func TestListClaudeToolsRunsAtMostTwoAtOnce(t *testing.T) {
 	}
 	c.Eq(3, countStarted(), "all three listings must run once slots free up")
 }
+
+// A listing that gives up while waiting for a slot reports why: a deadline is
+// CodeDeadlineExceeded and an explicit cancel is CodeCanceled; a plain
+// select over ctx.Done() cannot tell the two apart.
+func TestListClaudeToolsSlotWaitReportsDeadlineAndCancel(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "runs.log")
+	a := NewAdminServer(AdminOptions{
+		ChildBinary: buildFakeClaudeStub(t),
+		LaunchKinds: []string{"claude"},
+		SocketDir:   t.TempDir(),
+		Env: []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + dir,
+			"FAKE_CLAUDE_LOG=" + logPath,
+			"FAKE_CLAUDE_SLEEP_MS=1500",
+		},
+	})
+	defer a.Close()
+
+	countStarted := func() int {
+		b, err := os.ReadFile(logPath)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = a.ListClaudeTools(context.Background(), connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+				Cwd: dir, Model: "claude-test",
+			}))
+		}()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && countStarted() < 2 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.Eq(2, countStarted(), "both slots must be held before the waiting calls")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	_, err := a.ListClaudeTools(ctx, connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+		Cwd: dir, Model: "claude-test",
+	}))
+	c.Require().Error(err, "a listing past its deadline waited out its timeout")
+	c.Eq(connect.CodeDeadlineExceeded, connect.CodeOf(err), "code for a deadline while waiting for a slot")
+
+	canceled, stop := context.WithCancel(context.Background())
+	stop()
+	_, err = a.ListClaudeTools(canceled, connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+		Cwd: dir, Model: "claude-test",
+	}))
+	c.Require().Error(err, "a canceled listing was admitted")
+	c.Eq(connect.CodeCanceled, connect.CodeOf(err), "code for a cancel while waiting for a slot")
+
+	wg.Wait()
+}
+
+// A listing failure carries the claudetools prefix exactly once: the handler
+// passes the error through rather than wrapping it in a second prefix.
+func TestListClaudeToolsFailureKeepsASinglePrefix(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	a := NewAdminServer(AdminOptions{
+		ChildBinary: "/usr/bin/false",
+		LaunchKinds: []string{"claude"},
+		SocketDir:   t.TempDir(),
+		Env:         []string{"PATH=" + os.Getenv("PATH"), "HOME=" + dir},
+	})
+	defer a.Close()
+
+	_, err := a.ListClaudeTools(context.Background(), connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+		Cwd: dir, Model: "claude-test",
+	}))
+	c.Require().Error(err, "a listing whose child failed must fail")
+	c.Eq(connect.CodeInternal, connect.CodeOf(err), "code")
+	c.Eq(1, strings.Count(err.Error(), "claude tool listing:"),
+		"the listing prefix appears %d times in %q, want once", strings.Count(err.Error(), "claude tool listing:"), err.Error())
+}
