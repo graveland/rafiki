@@ -276,14 +276,16 @@ dispatch workers to that seat will be refused.
 The form edits one preset, one row per field: name (fixed while editing), a
 description, the kind (`fundi`, `claude`, `script`), the model (`ctrl+f` picks
 one from the catalog for the kind, and a new model clears the provider), the
-provider, thinking (fundi), workspace tools (claude), instruction files
-(fundi), the executor rule (a label selector such as `os=linux`), a USD budget
-(blank is unset, `0` is no limit), the subagent level and live-subagent caps,
-the secret set, the tools, skills and MCP servers allowlists, and the provider
-key selection. Changing the kind hides the rows that kind does not take, and
-the save clears them; changing it back before saving keeps them. `↑`/`↓` and
-`⇥` walk the rows, `←`/`→` change a choice row, `ctrl+s` saves, `esc` closes and
-asks `discard the changes? y/n` when something was edited.
+provider, thinking (fundi), workspace tools (claude), Claude's own tools and
+its "list tools in" directory (claude), instruction files (fundi), the
+executor rule (a label selector such as `os=linux`), a USD budget (blank is
+unset, `0` is no limit), the subagent level and live-subagent caps, the secret
+set, the tools, skills and MCP servers allowlists, the provider key selection,
+the system prompt (fundi), extra instructions (every kind), labels and pins.
+Changing the kind hides the rows that kind does not take, and the save clears
+them; changing it back before saving keeps them. `↑`/`↓` and `⇥` walk the rows,
+`←`/`→` change a choice row, `ctrl+s` saves, `esc` closes and asks `discard the
+changes? y/n` when something was edited.
 
 A list row has three states: blank is unset (the kind's default decides), the
 word `none` is an explicit empty list, and a comma list is exactly those names.
@@ -292,10 +294,41 @@ works the same way (`provider/name` pairs, `none` for none). A list an operator
 did not touch is sent back as it came, even when a name in it is one this
 machine does not know.
 
-The form also carries four things it does not show: the system prompt, the
-appended prompt, labels and pins, and for a claude preset its own MCP servers
-and built-in tools. A dim line under the rows counts what it keeps, so a save is
-never a silent drop.
+A claude preset's **Claude's own tools** row takes no text: it reads `default`
+when neither list is set, and otherwise both parts with an unset part reading
+`default servers` or `default built-in` (for example
+`claude_docs, default built-in`). `⏎` or `space` opens the tool checklist for
+a planned claude agent in the directory of the **list tools in** row below it
+(prefilled with the cockpit's working directory; it is not part of the preset)
+with the preset's executor rule and workspace tools rows, never the preset's
+name. The checklist is titled `preset X` and names the machine from the
+daemon's answer, with no restart line and no confirmation. It starts from the
+preset's stored list and, for an unset list, from the daemon's default, ticked.
+`ctrl+s` keeps a list only when that list changed in the pane, compared with
+what the pane started from and not with the daemon's default: a changed list is
+kept also when it equals the default, an untouched list stays what it was
+(unset stays unset, and stored names stay byte for byte, also names this
+machine lacks), `d` makes both lists unset, and an explicit none is a present
+empty list. On an older daemon that cannot plan the list the row reads `needs a
+newer daemon`, does not open, and the stored lists are kept.
+
+The **system prompt** (fundi) and **extra instructions** (every kind) rows show
+the text's first line and its number of lines, or `not set`. `⏎` opens
+`$VISUAL`, `$EDITOR` or `vi` on the text in a private file.
+
+The **labels** row shows how many labels are set; `⏎` opens the editor on one
+`name=value` per line. A line without `=`, an empty name and a name that
+appears twice are refused. The **pins** row shows how many pins are set; `⏎`
+opens the editor on a plain text form: blocks separated by a line `---`, each
+block starting with `why: <reason>` and then either `memory: <path>` alone or
+the text to pin, with `#` comment lines on top of the file ignored (a `#` line
+inside a block is part of the pinned text). A pinned text that contains a line
+`---` cannot be shown in this form: opening refuses and says to edit it with
+`rafiki preset get` and `rafiki preset put`. An editor that ends with an error
+changes nothing and says so, and a closed form drops the editor's answer; a
+file closed without a change leaves the field exactly as it was. A refused
+labels or pins text is kept in the row with its error, `⏎` opens it again, and
+a save is refused until it parses.
 
 A save applies to the NEXT agent, never to a running one: the daemon resolves a
 preset once, when an agent is spawned, and the cockpit says so when it

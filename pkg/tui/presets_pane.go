@@ -5,6 +5,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -310,18 +311,18 @@ func (c *Cockpit) handlePresetsKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "n":
 		p.form = newPresetForm(nil)
 		p.notice, p.err = "", ""
-		return textinput.Blink
+		return tea.Batch(textinput.Blink, c.presetClaudeToolsPlanAsk(p.form, true))
 	case "e", "enter":
 		if cur := p.current(); cur != nil {
 			p.form = newPresetForm(cur)
 			p.notice, p.err = "", ""
-			return textinput.Blink
+			return tea.Batch(textinput.Blink, c.presetClaudeToolsPlanAsk(p.form, true))
 		}
 	case "D":
 		if cur := p.current(); cur != nil {
 			p.form = duplicatePresetForm(cur)
 			p.notice, p.err = "", ""
-			return textinput.Blink
+			return tea.Batch(textinput.Blink, c.presetClaudeToolsPlanAsk(p.form, true))
 		}
 	case "d":
 		if cur := p.current(); cur != nil {
@@ -350,6 +351,11 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 		f.becomeDuplicate()
 		return textinput.Blink
 	}
+	// Space on the Claude's-own-tools row opens its checklist, as ⏎ does; on
+	// every other row it is a character typed into a text row or swallowed.
+	if key == "space" && f.focusRow() == presetFieldClaudeTools {
+		return c.activatePresetRow(f)
+	}
 	switch key {
 	case "esc":
 		if f.hasChanges() {
@@ -361,9 +367,15 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "ctrl+c":
 		c.presets.form = nil
 		return nil
-	case "tab", "down", "enter":
+	case "enter":
+		if f.focusRow().actionRow() {
+			return c.activatePresetRow(f)
+		}
 		// ⏎ walks the rows rather than saving: a preset has many fields, and
 		// a save on ⏎ would submit a form barely started.
+		f.moveFocus(+1)
+		return nil
+	case "tab", "down":
 		f.moveFocus(+1)
 		return nil
 	case "shift+tab", "up":
@@ -371,10 +383,10 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	case "left":
 		f.cycleChoice(-1)
-		return nil
+		return c.presetClaudeToolsPlanAsk(f, false)
 	case "right":
 		f.cycleChoice(+1)
-		return nil
+		return c.presetClaudeToolsPlanAsk(f, false)
 	case "ctrl+s":
 		if f.busy {
 			return nil
@@ -401,9 +413,9 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 		return tea.Batch(c.fetchModelsCmd(f.kind()), textinput.Blink)
 	}
 	row := f.focusRow()
-	if row.choiceRow() || f.locked(row) {
-		// A choice row and the fixed name take no text: a printable key there
-		// must not vanish into an input nobody can see.
+	if row.choiceRow() || row.actionRow() || f.locked(row) {
+		// A choice row, an action row and the fixed name take no text: a
+		// printable key there must not vanish into an input nobody can see.
 		return nil
 	}
 	before := f.inputs[presetFieldModel].Value()
@@ -411,6 +423,9 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 	f.inputs[row], cmd = f.inputs[row].Update(msg)
 	if row == presetFieldModel && f.inputs[presetFieldModel].Value() != before {
 		f.inputs[presetFieldProvider].SetValue("")
+	}
+	if row == presetFieldExecutor || row == presetFieldClaudeToolsDir {
+		cmd = tea.Batch(cmd, c.presetClaudeToolsPlanAsk(f, false))
 	}
 	return cmd
 }
@@ -626,4 +641,121 @@ func (c *Cockpit) applyPresetsDelete(m presetsDeleteMsg) tea.Cmd {
 	p.notice = "deleted " + m.name
 	p.busy = true
 	return c.fetchPresetsCmd(p)
+}
+
+// ── the operator's editors ──────────────────────────────────────────────────
+
+// presetEditorKind names which field an editor run belongs to.
+type presetEditorKind int
+
+const (
+	presetEditorSystemPrompt presetEditorKind = iota
+	presetEditorAppendPrompt
+	presetEditorLabels
+	presetEditorPins
+)
+
+// presetEditorResult is one editor run for the preset form, fenced by the form
+// that opened it and the text handed to the editor (an unchanged file is a
+// no-op, not a re-parse).
+type presetEditorResult struct {
+	form     *presetForm
+	kind     presetEditorKind
+	original string
+	body     string
+	err      error
+}
+
+// preparePresetEditor writes text to a private .md file and prepares the
+// editor command. Its callback reports the text read back with the form and
+// kind that asked.
+func preparePresetEditor(form *presetForm, kind presetEditorKind, text string) (*exec.Cmd, tea.ExecCallback, error) {
+	cmd, done, err := prepareTextEditor("rafiki-preset-*", text)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cmd, func(runErr error) tea.Msg {
+		res := done(runErr).(textEditorResult)
+		return presetEditorResult{form: form, kind: kind, original: text, body: res.body, err: res.err}
+	}, nil
+}
+
+// openPresetEditor launches the operator's editor on a preset field's text. A
+// prepare failure changes nothing and says so on the form.
+func (c *Cockpit) openPresetEditor(f *presetForm, kind presetEditorKind, text string) tea.Cmd {
+	cmd, done, err := preparePresetEditor(f, kind, text)
+	if err != nil {
+		f.err = "editor: " + err.Error()
+		return nil
+	}
+	return func() tea.Msg { return textEditorLaunch{cmd: cmd, done: done} }
+}
+
+// activatePresetRow runs the focused action row's verb: opening the tool
+// checklist or the operator's editor on a prompt, labels or pins.
+func (c *Cockpit) activatePresetRow(f *presetForm) tea.Cmd {
+	switch f.focusRow() {
+	case presetFieldClaudeTools:
+		return c.openClaudeToolsFromPreset(f)
+	case presetFieldSystemPrompt:
+		return c.openPresetEditor(f, presetEditorSystemPrompt, f.systemPrompt)
+	case presetFieldAppendPrompt:
+		return c.openPresetEditor(f, presetEditorAppendPrompt, f.appendPrompt)
+	case presetFieldLabels:
+		if f.labelsErr != "" {
+			return c.openPresetEditor(f, presetEditorLabels, f.labelsRaw)
+		}
+		return c.openPresetEditor(f, presetEditorLabels, formatPresetLabels(f.labels))
+	case presetFieldPins:
+		if f.pinsErr != "" {
+			return c.openPresetEditor(f, presetEditorPins, f.pinsRaw)
+		}
+		if err := presetPinsEditorRefusal(f.pins); err != nil {
+			f.err = err.Error()
+			return nil
+		}
+		return c.openPresetEditor(f, presetEditorPins, formatPresetPins(f.pins))
+	}
+	return nil
+}
+
+// applyPresetEditor folds one editor run into the form that opened it. An
+// answer for a closed form is dropped; an editor that ended with an error
+// changes nothing and says so; an unchanged file leaves the field byte for
+// byte as it was, not re-parsed; a refused labels or pins text is kept with its
+// error so Enter opens it again and a save is refused until it parses.
+func (c *Cockpit) applyPresetEditor(m presetEditorResult) tea.Cmd {
+	if c.presets == nil || c.presets.form == nil || c.presets.form != m.form {
+		return nil
+	}
+	f := c.presets.form
+	if m.err != nil {
+		f.err = "editor: " + m.err.Error()
+		return nil
+	}
+	if m.body == m.original {
+		return nil
+	}
+	f.err = ""
+	switch m.kind {
+	case presetEditorSystemPrompt:
+		f.systemPrompt = m.body
+	case presetEditorAppendPrompt:
+		f.appendPrompt = m.body
+	case presetEditorLabels:
+		labels, err := parsePresetLabels(m.body)
+		if err != nil {
+			f.labelsRaw, f.labelsErr = m.body, err.Error()
+			return nil
+		}
+		f.labels, f.labelsRaw, f.labelsErr = labels, "", ""
+	case presetEditorPins:
+		pins, err := parsePresetPins(m.body)
+		if err != nil {
+			f.pinsRaw, f.pinsErr = m.body, err.Error()
+			return nil
+		}
+		f.pins, f.pinsRaw, f.pinsErr = pins, "", ""
+	}
+	return nil
 }

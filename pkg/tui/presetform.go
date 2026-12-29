@@ -4,6 +4,8 @@ package tui
 
 import (
 	"fmt"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -38,6 +40,8 @@ const (
 	presetFieldProvider
 	presetFieldThinking
 	presetFieldWorkspaceTools
+	presetFieldClaudeTools
+	presetFieldClaudeToolsDir
 	presetFieldInstructionFiles
 	presetFieldExecutor
 	presetFieldBudget
@@ -48,6 +52,10 @@ const (
 	presetFieldSkills
 	presetFieldMCPServers
 	presetFieldProviderKeys
+	presetFieldSystemPrompt
+	presetFieldAppendPrompt
+	presetFieldLabels
+	presetFieldPins
 	presetFieldCount
 )
 
@@ -67,6 +75,10 @@ func (f presetField) label() string {
 		return "thinking"
 	case presetFieldWorkspaceTools:
 		return "workspace tools"
+	case presetFieldClaudeTools:
+		return "Claude's own tools"
+	case presetFieldClaudeToolsDir:
+		return "list tools in"
 	case presetFieldInstructionFiles:
 		return "instruction files"
 	case presetFieldExecutor:
@@ -87,6 +99,14 @@ func (f presetField) label() string {
 		return "MCP servers"
 	case presetFieldProviderKeys:
 		return "provider keys"
+	case presetFieldSystemPrompt:
+		return "system prompt"
+	case presetFieldAppendPrompt:
+		return "extra instructions"
+	case presetFieldLabels:
+		return "labels"
+	case presetFieldPins:
+		return "pins"
 	}
 	return "?"
 }
@@ -96,6 +116,16 @@ func (f presetField) label() string {
 func (f presetField) choiceRow() bool {
 	switch f {
 	case presetFieldKind, presetFieldThinking, presetFieldWorkspaceTools, presetFieldInstructionFiles:
+		return true
+	}
+	return false
+}
+
+// actionRow reports whether the row takes no text but a key opens something:
+// the tool checklist on ⏎ or space, and the operator's editor on ⏎.
+func (f presetField) actionRow() bool {
+	switch f {
+	case presetFieldClaudeTools, presetFieldSystemPrompt, presetFieldAppendPrompt, presetFieldLabels, presetFieldPins:
 		return true
 	}
 	return false
@@ -159,6 +189,29 @@ type presetForm struct {
 	thinkingIx    int
 	workspaceIx   int
 	instructionIx int
+
+	// systemPrompt and appendPrompt are the prompt values the form edits. They
+	// are seeded from the draft and only written to row() for the kinds that
+	// can carry them, so changing the kind and changing it back keeps them.
+	systemPrompt string
+	appendPrompt string
+	// labels and pins are the parsed values a save writes. A text whose parse
+	// was refused is kept in labelsRaw/pinsRaw with labelsErr/pinsErr: the row
+	// still shows it, Enter opens it again, and a save is refused until it
+	// parses.
+	labels    map[string]string
+	labelsRaw string
+	labelsErr string
+	pins      []protocol.PinSpec
+	pinsRaw   string
+	pinsErr   string
+
+	// claudeTools is the Claude's-own-tools row's state: the lists the
+	// operator kept in the checklist and the daemon's choice_only answer for
+	// the planned spawn's values. Unlike the new-agent form, a kept list is
+	// never normalized against the answer: in a preset a chosen list is a
+	// decision that survives the default changing.
+	claudeTools spawnClaudeTools
 
 	focus presetField
 	err   string
@@ -236,6 +289,15 @@ func presetFormFor(original, draft *rafikiv1.PresetRow) *presetForm {
 	f.inputs[presetFieldSkills].SetValue(presetListText(draft.GetSkills()))
 	f.inputs[presetFieldMCPServers].SetValue(presetListText(draft.GetMcpServers()))
 	f.inputs[presetFieldProviderKeys].SetValue(presetProviderKeysText(draft.GetProviderKeys()))
+	// The tool checklist asks about a directory: it is not part of the preset,
+	// so it starts where the create form's cwd row starts.
+	if wd, err := os.Getwd(); err == nil {
+		f.inputs[presetFieldClaudeToolsDir].SetValue(wd)
+	}
+	f.systemPrompt = draft.GetSystemPrompt()
+	f.appendPrompt = draft.GetAppendSystemPrompt()
+	f.labels = cloneStringMap(draft.GetLabels())
+	f.pins = presets.PinsFromProto(draft.GetPins())
 
 	f.kindIx = indexOfString(presetKinds, draft.GetKind())
 	f.thinkingIx = indexOfString(presetThinkingLevels, draft.GetThinking())
@@ -342,9 +404,9 @@ func (f *presetForm) skipped(row presetField) bool {
 	switch row {
 	case presetFieldModel, presetFieldProvider:
 		return kind == presets.KindScript
-	case presetFieldThinking, presetFieldInstructionFiles, presetFieldTools, presetFieldSkills:
+	case presetFieldThinking, presetFieldInstructionFiles, presetFieldTools, presetFieldSkills, presetFieldSystemPrompt:
 		return kind != presets.KindFundi
-	case presetFieldWorkspaceTools:
+	case presetFieldWorkspaceTools, presetFieldClaudeTools, presetFieldClaudeToolsDir:
 		return kind != presets.KindClaude
 	case presetFieldMCPServers:
 		return kind == presets.KindScript
@@ -371,7 +433,7 @@ func (f *presetForm) syncFocus() {
 		f.inputs[i].Blur()
 	}
 	row := f.focusRow()
-	if !row.choiceRow() && !f.locked(row) {
+	if !row.choiceRow() && !row.actionRow() && !f.locked(row) {
 		f.inputs[row].Focus()
 	}
 }
@@ -452,9 +514,27 @@ func (f *presetForm) becomeDuplicate() {
 // it cannot be built. It never mutates the draft, so a field hidden by the kind
 // comes back when the kind is changed back before saving.
 func (f *presetForm) row() (*rafikiv1.PresetRow, string) {
+	if f.labelsErr != "" {
+		return nil, f.labelsErr
+	}
+	if f.pinsErr != "" {
+		return nil, f.pinsErr
+	}
 	row := proto.Clone(f.draft).(*rafikiv1.PresetRow)
 	kind := f.kind()
 	row.Kind = kind
+	row.SystemPrompt = f.systemPrompt
+	row.AppendSystemPrompt = f.appendPrompt
+	row.Labels = cloneStringMap(f.labels)
+	row.Pins = presets.PinsToProto(f.pins)
+	if kind == presets.KindClaude {
+		if f.claudeTools.servers != nil {
+			row.ClaudeMcpServers = &rafikiv1.StringList{Items: append([]string{}, (*f.claudeTools.servers)...)}
+		}
+		if f.claudeTools.tools != nil {
+			row.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*f.claudeTools.tools)...)}
+		}
+	}
 
 	if f.original == nil {
 		row.Name = strings.TrimSpace(f.inputs[presetFieldName].Value())
@@ -588,39 +668,6 @@ func (f *presetForm) hasChanges() bool {
 	return !proto.Equal(row, f.initial)
 }
 
-// keptLine counts what the form carries through untouched, so the operator
-// knows the save keeps them rather than dropping them.
-func (f *presetForm) keptLine() string {
-	var parts []string
-	if n := len(f.draft.GetLabels()); n > 0 {
-		parts = append(parts, pluralCount(n, "label"))
-	}
-	if n := len(f.draft.GetPins()); n > 0 {
-		parts = append(parts, pluralCount(n, "pin"))
-	}
-	// row() clears the system prompt for the kinds that cannot carry one, so
-	// the line must not promise to keep it there. The appended prompt survives
-	// every kind.
-	if f.draft.GetSystemPrompt() != "" && f.kind() == presets.KindFundi {
-		parts = append(parts, "a system prompt")
-	}
-	if f.draft.GetAppendSystemPrompt() != "" {
-		parts = append(parts, "an appended prompt")
-	}
-	if f.kind() == presets.KindClaude {
-		if n := len(f.draft.GetClaudeMcpServers().GetItems()); n > 0 {
-			parts = append(parts, pluralCount(n, "Claude MCP server"))
-		}
-		if n := len(f.draft.GetClaudeTools().GetItems()); n > 0 {
-			parts = append(parts, pluralCount(n, "Claude tool"))
-		}
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return "kept: " + strings.Join(parts, ", ")
-}
-
 func pluralCount(n int, noun string) string {
 	if n == 1 {
 		return "1 " + noun
@@ -652,6 +699,16 @@ func (f *presetForm) rowHint() string {
 		if f.workspaceIx == 0 {
 			return "the spawn's own choice stands"
 		}
+	case presetFieldClaudeTools:
+		return "⏎ or space opens the checklist; d there makes both lists unset"
+	case presetFieldClaudeToolsDir:
+		return "the directory the checklist asks about; not part of the preset"
+	case presetFieldSystemPrompt, presetFieldAppendPrompt:
+		return "⏎ edits in your editor"
+	case presetFieldLabels:
+		return "⏎ edits one name=value per line"
+	case presetFieldPins:
+		return "⏎ edits why:, then memory: or the text, blocks split by ---"
 	case presetFieldInstructionFiles:
 		if f.instructionIx == 0 {
 			return "the kind's default"
@@ -667,7 +724,7 @@ func (f *presetForm) rowHint() string {
 // dropped rather than vanishing into an input nobody can see.
 func (f *presetForm) paste(content string) tea.Cmd {
 	row := f.focusRow()
-	if f.discard || row.choiceRow() || f.locked(row) {
+	if f.discard || row.choiceRow() || row.actionRow() || f.locked(row) {
 		return nil
 	}
 	before := f.inputs[presetFieldModel].Value()
@@ -718,17 +775,22 @@ func (f *presetForm) view(width int) string {
 			row(i, cycleView(presetWorkspaceLabels(), f.workspaceIx))
 		case presetFieldInstructionFiles:
 			row(i, cycleView(presetInstructionLabels, f.instructionIx))
+		case presetFieldClaudeTools:
+			row(i, f.actionValue(i, f.claudeToolsSummary()))
+		case presetFieldSystemPrompt:
+			row(i, f.actionValue(i, presetPromptSummary(f.systemPrompt)))
+		case presetFieldAppendPrompt:
+			row(i, f.actionValue(i, presetPromptSummary(f.appendPrompt)))
+		case presetFieldLabels:
+			row(i, f.labelsRowValue())
+		case presetFieldPins:
+			row(i, f.pinsRowValue())
 		default:
 			row(i, f.inputs[i].View())
 		}
 	}
 	if hint := f.rowHint(); hint != "" {
 		b.WriteString(dim("  " + hint))
-		b.WriteString("\n")
-	}
-	if kept := f.keptLine(); kept != "" {
-		b.WriteString("\n")
-		b.WriteString(dim("  " + kept))
 		b.WriteString("\n")
 	}
 	if f.err != "" {
@@ -748,4 +810,302 @@ func (f *presetForm) view(width int) string {
 	b.WriteString("\n")
 	b.WriteString(styleMeta.Render(hint))
 	return clipBody(width, b.String())
+}
+
+// actionValue renders a row that takes no text, focused or in the meta style.
+func (f *presetForm) actionValue(i presetField, text string) string {
+	text = sanitizeControlChars(text)
+	if i == f.focus {
+		return styleRailFocused.Render(text)
+	}
+	return styleMeta.Render(text)
+}
+
+// labelsRowValue draws the labels row: its count, or the refused text's error.
+func (f *presetForm) labelsRowValue() string {
+	if f.labelsErr != "" {
+		return styleError.Render(sanitizeControlChars(f.labelsErr))
+	}
+	return f.actionValue(presetFieldLabels, pluralCount(len(f.labels), "label"))
+}
+
+// pinsRowValue draws the pins row: its count, or the refused text's error.
+func (f *presetForm) pinsRowValue() string {
+	if f.pinsErr != "" {
+		return styleError.Render(sanitizeControlChars(f.pinsErr))
+	}
+	return f.actionValue(presetFieldPins, pluralCount(len(f.pins), "pin"))
+}
+
+// presetPromptSummary is a prompt row's one line: the text's first line and
+// how many lines it has, or "not set".
+func presetPromptSummary(text string) string {
+	if text == "" {
+		return "not set"
+	}
+	body := strings.TrimSuffix(text, "\n")
+	first, rest, found := strings.Cut(body, "\n")
+	lines := 1
+	if found {
+		lines += strings.Count(rest, "\n") + 1
+	}
+	return first + " · " + pluralCount(lines, "line")
+}
+
+// claudeToolsSummary is the Claude's-own-tools row's one line: "needs a newer
+// daemon", the daemon's refusal, "default" when neither list is set, or both
+// parts with an unset part reading "default servers" or "default built-in".
+func (f *presetForm) claudeToolsSummary() string {
+	if f.claudeTools.unimplemented {
+		return "needs a newer daemon"
+	}
+	if f.claudeTools.errText != "" {
+		return f.claudeTools.errText
+	}
+	servers, tools := f.effectiveClaudeLists()
+	if servers == nil && tools == nil {
+		return "default"
+	}
+	serversText := "default servers"
+	if servers != nil {
+		serversText = claudeServersSummary(servers.GetItems(), true)
+	}
+	toolsText := "default built-in"
+	if tools != nil {
+		toolsText = claudeBuiltinRowPart(tools.GetItems(), true)
+	}
+	return serversText + ", " + toolsText
+}
+
+// effectiveClaudeLists is what a save would write for the two claude lists: a
+// list kept in the checklist when there is one, else the draft's stored value.
+func (f *presetForm) effectiveClaudeLists() (servers, tools *rafikiv1.StringList) {
+	servers = f.draft.GetClaudeMcpServers()
+	if f.claudeTools.servers != nil {
+		servers = &rafikiv1.StringList{Items: append([]string{}, (*f.claudeTools.servers)...)}
+	}
+	tools = f.draft.GetClaudeTools()
+	if f.claudeTools.tools != nil {
+		tools = &rafikiv1.StringList{Items: append([]string{}, (*f.claudeTools.tools)...)}
+	}
+	return servers, tools
+}
+
+// claudeToolsPlannedSpawn is the SpawnRequest the preset form's checklist asks
+// about: a claude child in the "list tools in" directory, with the executor
+// rule and workspace tools rows as the spawn would carry them. It never names
+// the preset, because the row being edited is not the stored one.
+func (f *presetForm) claudeToolsPlannedSpawn() *rafikiv1.SpawnRequest {
+	return &rafikiv1.SpawnRequest{
+		Kind:             protocol.KindClaude,
+		Cwd:              strings.TrimSpace(f.inputs[presetFieldClaudeToolsDir].Value()),
+		ExecutorSelector: strings.TrimSpace(f.inputs[presetFieldExecutor].Value()),
+		WorkspaceTools:   presetWorkspaceOptions[f.workspaceIx],
+	}
+}
+
+// claudeToolsDisplayName names the preset in the checklist's title.
+func (f *presetForm) claudeToolsDisplayName() string {
+	if f.original != nil && f.original.GetName() != "" {
+		return f.original.GetName()
+	}
+	if name := strings.TrimSpace(f.inputs[presetFieldName].Value()); name != "" {
+		return name
+	}
+	return "new preset"
+}
+
+// keepClaudeTools stores the lists ctrl+s kept in the checklist and returns to
+// the form. A nil list was not changed in the pane and stays as the draft has
+// it; a changed list is kept even when it equals the daemon's default.
+func (f *presetForm) keepClaudeTools(c *Cockpit, servers, tools *[]string) tea.Cmd {
+	c.claudeTools = nil
+	if c.presets == nil || c.presets.form != f {
+		return nil
+	}
+	f.claudeTools.servers = servers
+	f.claudeTools.tools = tools
+	return nil
+}
+
+// resetClaudeTools makes both lists unset (d) and returns to the form.
+func (f *presetForm) resetClaudeTools(c *Cockpit) tea.Cmd {
+	c.claudeTools = nil
+	if c.presets == nil || c.presets.form != f {
+		return nil
+	}
+	f.claudeTools.servers, f.claudeTools.tools = nil, nil
+	f.draft.ClaudeMcpServers, f.draft.ClaudeTools = nil, nil
+	return nil
+}
+
+func (f *presetForm) claudeToolsClosed(c *Cockpit) { c.claudeTools = nil }
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if m == nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
+
+// formatPresetLabels renders labels as one name=value per line, sorted by name
+// so the same map always opens the same text.
+func formatPresetLabels(labels map[string]string) string {
+	if len(labels) == 0 {
+		return ""
+	}
+	names := make([]string, 0, len(labels))
+	for name := range labels {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	var b strings.Builder
+	for _, name := range names {
+		b.WriteString(name)
+		b.WriteByte('=')
+		b.WriteString(labels[name])
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// parsePresetLabels parses one name=value per line. A line without =, an empty
+// name and a name twice are refused; blank lines carry no label and are
+// ignored.
+func parsePresetLabels(text string) (map[string]string, error) {
+	labels := map[string]string{}
+	for i, line := range strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("labels: line %d has no =", i+1)
+		}
+		name = strings.TrimSpace(name)
+		if name == "" {
+			return nil, fmt.Errorf("labels: line %d has an empty name", i+1)
+		}
+		if _, dup := labels[name]; dup {
+			return nil, fmt.Errorf("labels: %q appears twice", name)
+		}
+		labels[name] = strings.TrimSpace(value)
+	}
+	return labels, nil
+}
+
+// presetPinsHeader explains the pins text format on top of the file. Only
+// comment lines before the first block are ignored, because a pinned text may
+// start with #.
+const presetPinsHeader = `# One pin per block; blocks are separated by a line ---.
+# Each block starts with why: <reason>, then either memory: <path> alone or the text to pin.
+`
+
+// formatPresetPins renders pins in the plain text form the editor shows.
+func formatPresetPins(pins []protocol.PinSpec) string {
+	var b strings.Builder
+	b.WriteString(presetPinsHeader)
+	for i, spec := range pins {
+		if i > 0 {
+			b.WriteString("---\n")
+		}
+		b.WriteString("why: " + spec.Why + "\n")
+		if spec.MemoryPath != "" {
+			b.WriteString("memory: " + spec.MemoryPath + "\n")
+			continue
+		}
+		b.WriteString(spec.Text)
+		if !strings.HasSuffix(spec.Text, "\n") {
+			b.WriteString("\n")
+		}
+	}
+	return b.String()
+}
+
+// parsePresetPins parses the plain text form into pins and checks them with
+// presets.ValidatePinSpecs. A block starts with why: <reason>, then either
+// memory: <path> alone or the text to pin; blocks are split by a line ---.
+// Leading comment lines are ignored; a # line inside a block is text.
+func parsePresetPins(text string) ([]protocol.PinSpec, error) {
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if n := len(lines); n > 0 && lines[n-1] == "" {
+		lines = lines[:n-1]
+	}
+	// Comment lines on top of the file explain the format. Only those before
+	// the first block are ignored: a pinned text may start with #.
+	i := 0
+	for i < len(lines) {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			i++
+			continue
+		}
+		break
+	}
+	lines = lines[i:]
+	if len(lines) == 0 {
+		return nil, nil
+	}
+	var blocks [][]string
+	var cur []string
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "---" {
+			if len(cur) == 0 {
+				return nil, fmt.Errorf("pins: empty block before a --- line")
+			}
+			blocks = append(blocks, cur)
+			cur = nil
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) == 0 && len(blocks) > 0 {
+		return nil, fmt.Errorf("pins: a --- line ends the file with no pin after it")
+	}
+	if len(cur) > 0 {
+		blocks = append(blocks, cur)
+	}
+	var specs []protocol.PinSpec
+	for bi, block := range blocks {
+		for len(block) > 0 && strings.TrimSpace(block[len(block)-1]) == "" {
+			block = block[:len(block)-1]
+		}
+		first := ""
+		if len(block) > 0 {
+			first = block[0]
+		}
+		if !strings.HasPrefix(strings.TrimSpace(first), "why:") {
+			return nil, fmt.Errorf("pins: block %d must start with why: <reason>", bi+1)
+		}
+		spec := protocol.PinSpec{Why: strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(first), "why:"))}
+		rest := block[1:]
+		if len(rest) == 1 && strings.HasPrefix(strings.TrimSpace(rest[0]), "memory:") {
+			spec.MemoryPath = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(rest[0]), "memory:"))
+		} else if len(rest) > 0 {
+			spec.Text = strings.Join(rest, "\n")
+		}
+		specs = append(specs, spec)
+	}
+	if err := presets.ValidatePinSpecs(specs); err != nil {
+		return nil, err
+	}
+	return specs, nil
+}
+
+// presetPinsEditorRefusal reports a pin whose text cannot be shown in the
+// plain text form, because a line --- is its block separator.
+func presetPinsEditorRefusal(pins []protocol.PinSpec) error {
+	for _, spec := range pins {
+		for _, line := range strings.Split(spec.Text, "\n") {
+			if strings.TrimSpace(line) == "---" {
+				return fmt.Errorf("a pinned text contains a line ---; edit pins with rafiki preset get and rafiki preset put")
+			}
+		}
+	}
+	return nil
 }

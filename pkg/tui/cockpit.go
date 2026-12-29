@@ -1252,6 +1252,16 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case presetsDeleteMsg:
 		return c, c.applyPresetsDelete(msg)
 
+	case presetEditorResult:
+		return c, c.applyPresetEditor(msg)
+
+	case presetClaudeToolsPlanTickMsg:
+		return c, c.presetClaudeToolsPlanSettle(msg)
+
+	case presetClaudeToolsPlanMsg:
+		c.applyPresetClaudeToolsPlan(msg)
+		return c, nil
+
 	case contextBreakdownMsg:
 		return c, c.applyContextBreakdown(msg)
 
@@ -1791,6 +1801,8 @@ func (c *Cockpit) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return c, tea.ExecProcess(msg.cmd, msg.done)
 	case treeEditorResult:
 		return c, c.applyTreeEditor(msg)
+	case textEditorLaunch:
+		return c, tea.ExecProcess(msg.cmd, msg.done)
 
 	case questionsWatchOpened:
 		return c, c.applyQuestionsWatchOpen(msg)
@@ -3688,7 +3700,13 @@ func (c *Cockpit) pasteToModal(content string) (tea.Cmd, bool) {
 	case c.picker != nil:
 		return c.picker.paste(content, c.modelView), true
 	case c.presets != nil:
-		return c.presets.paste(content), true
+		cmd := c.presets.paste(content)
+		if f := c.presets.form; f != nil && (f.focus == presetFieldExecutor || f.focus == presetFieldClaudeToolsDir) {
+			// Pasting an executor or the tools directory changes a value the
+			// planned-spawn answer depends on, exactly as typing it does.
+			cmd = tea.Batch(cmd, c.presetClaudeToolsPlanAsk(f, false))
+		}
+		return cmd, true
 	case c.compactAsk != nil:
 		return nil, true
 	case c.form != nil:

@@ -112,40 +112,14 @@ type treeSaveResult struct {
 
 // prepareTreeEditor owns the file until the editor's completion callback.
 func prepareTreeEditor(attempt uint64, edit treeEdit) (*exec.Cmd, tea.ExecCallback, error) {
-	dir, err := os.MkdirTemp("", "rafiki-memory-*")
+	cmd, done, err := prepareTextEditor("rafiki-memory-*", edit.body)
 	if err != nil {
 		return nil, nil, err
 	}
-	file := filepath.Join(dir, "memory.txt")
-	if err := os.WriteFile(file, []byte(edit.body), 0600); err != nil {
-		return nil, nil, errors.Join(err, os.RemoveAll(dir))
-	}
-	editor := strings.TrimSpace(os.Getenv("VISUAL"))
-	if editor == "" {
-		editor = strings.TrimSpace(os.Getenv("EDITOR"))
-	}
-	if editor == "" {
-		editor = "vi"
-	}
-	argv := []string{editor}
-	if _, err := exec.LookPath(editor); err != nil {
-		argv = strings.Fields(editor)
-	}
-	cmd := exec.Command(argv[0], append(argv[1:], file)...)
 	return cmd, func(runErr error) tea.Msg {
-		result := treeEditorResult{attempt: attempt, edit: edit, err: runErr}
-		body, readErr := os.ReadFile(file)
-		if readErr != nil {
-			// Without a readable copy in memory, leave the directory for recovery.
-			result.err = errors.Join(runErr, fmt.Errorf("could not read edited body; recover files in %s: %w", dir, readErr))
-		} else {
-			// Some editors append one final newline even without an edit. Do
-			// not normalize any other bytes, including a second added newline.
-			if text := string(body); text != edit.body+"\n" {
-				result.edit.body = text
-			}
-			result.err = errors.Join(runErr, os.RemoveAll(dir))
-		}
+		base := done(runErr).(textEditorResult)
+		result := treeEditorResult{attempt: attempt, edit: edit, err: base.err}
+		result.edit.body = base.body
 		// Compare to the saved base, not the text handed to the editor: an
 		// unchanged recovered draft can still be a change to the server row.
 		result.changed = result.edit.body != edit.base.GetBody()

@@ -3,6 +3,8 @@
 package tui
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -398,43 +400,6 @@ func TestPresetFormDuplicateClearsTheIdentity(t *testing.T) {
 	ck.True(proto.Equal(row.GetTools(), got.GetTools()), "the duplicate lost its tools")
 }
 
-// The kept line counts what the form carries through untouched, so an operator
-// knows a save keeps them rather than dropping them.
-func TestPresetFormKeptLineCountsUntouchedFields(t *testing.T) {
-	ck := assert.NewAborting(t)
-	row := filledPresetRow(t, presets.KindFundi)
-	f := newPresetForm(row)
-	line := f.keptLine()
-	ck.StrContains(line, "1 label", "kept line does not count labels: %q", line)
-	ck.StrContains(line, "1 pin", "kept line does not count pins: %q", line)
-	ck.StrContains(line, "system prompt", "kept line does not name the system prompt: %q", line)
-	ck.StrContains(line, "appended prompt", "kept line does not name the appended prompt: %q", line)
-	ck.Eq("", newPresetForm(nil).keptLine(), "a fresh form claims it keeps something")
-}
-
-// The kept line names only what the save really keeps: row() clears the system
-// prompt for the kinds that cannot carry one, so the line must not promise it
-// there.
-func TestPresetFormKeptLineFollowsTheKindsClearingOfTheSystemPrompt(t *testing.T) {
-	ck := assert.NewAborting(t)
-	row := filledPresetRow(t, presets.KindFundi)
-	row.SystemPrompt = "be brief"
-	f := newPresetForm(row)
-	ck.StrContains(f.keptLine(), "a system prompt", "the fundi form hides the prompt it keeps")
-
-	for _, kind := range []string{presets.KindClaude, presets.KindScript} {
-		f.kindIx = indexOfString(presetKinds, kind)
-		line := f.keptLine()
-		ck.NotStrContains(line, "system prompt",
-			"the %s form promises a system prompt its save clears: %q", kind, line)
-		ck.StrContains(line, "appended prompt",
-			"the %s form lost the appended prompt, which every kind keeps: %q", kind, line)
-	}
-
-	f.kindIx = indexOfString(presetKinds, presets.KindFundi)
-	ck.StrContains(f.keptLine(), "a system prompt", "changing the kind back did not restore the kept system prompt")
-}
-
 // A kind's hidden rows are not drawn, and the ring steps over them.
 func TestPresetFormSkipsRowsTheKindDoesNotTake(t *testing.T) {
 	ck := assert.NewAborting(t)
@@ -467,5 +432,210 @@ func TestPresetFormNamesWhatBlankMeansForTheFocusedListRow(t *testing.T) {
 	} {
 		f.focus = tc.row
 		ck.StrContains(f.rowHint(), tc.want, "%s does not name what blank means", tc.row.label())
+	}
+}
+
+// The full-row survival test with the newly editable fields: editing one at a
+// time changes that field and nothing else, so a save cannot lose a neighbour.
+func TestPresetFormNewFieldsEditedOneAtATimeChangeOnlyThatField(t *testing.T) {
+	cases := []struct {
+		name string
+		kind string
+		edit func(*presetForm)
+		want func(*rafikiv1.PresetRow)
+	}{
+		{
+			name: "system prompt", kind: presets.KindFundi,
+			edit: func(f *presetForm) { f.systemPrompt = "be brief\nsecond line" },
+			want: func(r *rafikiv1.PresetRow) { r.SystemPrompt = "be brief\nsecond line" },
+		},
+		{
+			name: "extra instructions", kind: presets.KindClaude,
+			edit: func(f *presetForm) { f.appendPrompt = "more context" },
+			want: func(r *rafikiv1.PresetRow) { r.AppendSystemPrompt = "more context" },
+		},
+		{
+			name: "labels", kind: presets.KindFundi,
+			edit: func(f *presetForm) { f.labels = map[string]string{"team": "core"} },
+			want: func(r *rafikiv1.PresetRow) { r.Labels = map[string]string{"team": "core"} },
+		},
+		{
+			name: "pins", kind: presets.KindScript,
+			edit: func(f *presetForm) {
+				f.pins = []protocol.PinSpec{{Text: "review before merge", Why: "the operator asked"}}
+			},
+			want: func(r *rafikiv1.PresetRow) {
+				r.Pins = presets.PinsToProto([]protocol.PinSpec{{Text: "review before merge", Why: "the operator asked"}})
+			},
+		},
+		{
+			name: "claude mcp servers", kind: presets.KindClaude,
+			edit: func(f *presetForm) { v := []string{"linear"}; f.claudeTools.servers = &v },
+			want: func(r *rafikiv1.PresetRow) {
+				r.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"linear"}}
+			},
+		},
+		{
+			name: "claude built-in tools", kind: presets.KindClaude,
+			edit: func(f *presetForm) { v := []string{"Skill"}; f.claudeTools.tools = &v },
+			want: func(r *rafikiv1.PresetRow) {
+				r.ClaudeTools = &rafikiv1.StringList{Items: []string{"Skill"}}
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			row := filledPresetRow(t, tc.kind)
+			f := newPresetForm(row)
+			tc.edit(f)
+			got, problem := f.row()
+			ck.Eq("", problem, "row() refused the edit")
+			want := proto.Clone(row).(*rafikiv1.PresetRow)
+			tc.want(want)
+			ck.True(proto.Equal(want, got), "the edit touched another field:\n got: %v\nwant: %v", got, want)
+			ck.True(f.hasChanges(), "an edited form reports no changes")
+		})
+	}
+}
+
+// A prompt row shows its first line and how many lines it has, or not set.
+func TestPresetFormPromptSummaryShowsFirstLineAndLineCount(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ck.Eq("not set", presetPromptSummary(""), "an empty prompt")
+	ck.Eq("be brief · 1 line", presetPromptSummary("be brief"), "one line")
+	ck.Eq("one · 3 lines", presetPromptSummary("one\ntwo\nthree"), "three lines")
+	ck.Eq("one · 2 lines", presetPromptSummary("one\ntwo\n"), "a trailing newline is not a line")
+}
+
+// The Claude's-own-tools row reads default only when neither list is set; an
+// unset part reads default servers or default built-in, and the daemon's
+// refusal is what a row shows over that.
+func TestPresetFormClaudeToolsRowSummaryNamesTheUnsetPart(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, tc := range []struct {
+		name           string
+		servers, tools *rafikiv1.StringList
+		want           string
+	}{
+		{"both unset", nil, nil, "default"},
+		{"servers set", &rafikiv1.StringList{Items: []string{"docs", "linear"}}, nil, "docs, linear, default built-in"},
+		{"tools none", nil, &rafikiv1.StringList{}, "default servers, none built-in"},
+		{"both none", &rafikiv1.StringList{}, &rafikiv1.StringList{}, "none, none built-in"},
+		{"both set", &rafikiv1.StringList{Items: []string{"claude_docs"}}, &rafikiv1.StringList{Items: []string{"Skill", "WebSearch"}}, "claude_docs, 2 built-in"},
+	} {
+		f := newPresetForm(&rafikiv1.PresetRow{Kind: presets.KindClaude, ClaudeMcpServers: tc.servers, ClaudeTools: tc.tools})
+		ck.Eq(tc.want, f.claudeToolsSummary(), tc.name)
+	}
+
+	f := newPresetForm(&rafikiv1.PresetRow{Kind: presets.KindClaude})
+	f.claudeTools.unimplemented = true
+	ck.Eq("needs a newer daemon", f.claudeToolsSummary(), "an older daemon")
+	f.claudeTools.unimplemented = false
+	f.claudeTools.errText = "listing exploded"
+	ck.Eq("listing exploded", f.claudeToolsSummary(), "a failed ask")
+}
+
+// Labels are one name=value per line; a line without =, an empty name and a
+// name twice are refused.
+func TestPresetFormLabelsParseAndFormat(t *testing.T) {
+	ck := assert.NewAborting(t)
+	got, err := parsePresetLabels("team=core\nenv=prod\n\n")
+	ck.NoError(err, "valid labels")
+	ck.EqDeep(map[string]string{"team": "core", "env": "prod"}, got, "parsed labels")
+	ck.Eq("env=prod\nteam=core\n", formatPresetLabels(got), "labels format sorted by name")
+	ck.Eq("", formatPresetLabels(map[string]string{}), "no labels")
+
+	for _, tc := range []struct{ text, want string }{
+		{"team", "no ="},
+		{"=core", "empty name"},
+		{"team=core\nteam=other", "appears twice"},
+	} {
+		if _, err := parsePresetLabels(tc.text); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("labels %q: got err %v, want %q", tc.text, err, tc.want)
+		}
+	}
+}
+
+// Pins are why: plus memory: or the text, blocks split by ---; only comment
+// lines on top of the file are ignored, so a pinned text may start with #.
+func TestPresetFormPinsParseAndFormat(t *testing.T) {
+	ck := assert.NewAborting(t)
+	pins := []protocol.PinSpec{
+		{Text: "# a heading\nalways review before merge", Why: "the operator asked for it"},
+		{MemoryPath: "user.rules", Why: "rules pin"},
+	}
+	text := formatPresetPins(pins)
+	got, err := parsePresetPins(text)
+	ck.NoError(err, "formatPresetPins output must parse")
+	ck.EqDeep(pins, got, "round trip through the text form")
+	ck.StrContains(text, "# One pin per block", "the format is explained in a leading comment")
+
+	// Comment lines before the first block are ignored; a # line inside a
+	// block is the pinned text.
+	got, err = parsePresetPins("# header comment\nwhy: w\n# it starts with hash\nbody\n")
+	ck.NoError(err, "a pinned text starting with #")
+	ck.EqDeep([]protocol.PinSpec{{Text: "# it starts with hash\nbody", Why: "w"}}, got, "the # line is text")
+	// An empty file is no pins.
+	got, err = parsePresetPins("# only comments\n")
+	ck.NoError(err, "comments only")
+	ck.Len(got, 0, "comments only")
+}
+
+// Every refused pins text names what is wrong and keeps the operator from
+// saving it.
+func TestPresetFormPinsRefuseBadText(t *testing.T) {
+	ck := assert.NewAborting(t)
+	for _, tc := range []struct{ text, want string }{
+		{"a block without a why line", "must start with why:"},
+		{"why: w", "set exactly one of text or memory_path"},
+		{"why: \nmemory: user.rules", "why is required"},
+		{"why: w\ntext\n---\n", "no pin after it"},
+		{"---\nwhy: w\ntext", "empty block before a --- line"},
+		{"why: w\nmemory:", "set exactly one of text or memory_path"},
+	} {
+		if _, err := parsePresetPins(tc.text); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("pins %q: got err %v, want %q", tc.text, err, tc.want)
+		}
+	}
+	var many strings.Builder
+	for i := 0; i < 33; i++ {
+		if i > 0 {
+			many.WriteString("---\n")
+		}
+		fmt.Fprintf(&many, "why: w\npin %d\n", i)
+	}
+	if _, err := parsePresetPins(many.String()); err == nil || !strings.Contains(err.Error(), "at most 32") {
+		t.Errorf("33 pins were not refused by presets.ValidatePinSpecs: %v", err)
+	}
+
+	// A pinned text that is a line --- cannot be drawn in the text form.
+	err := presetPinsEditorRefusal([]protocol.PinSpec{{Text: "keep\n---\ndrop", Why: "w"}})
+	ck.True(err != nil, "a --- line in a pinned text is refused")
+	if err != nil {
+		ck.StrContains(err.Error(), "rafiki preset get", "the refusal names the CLI way out")
+		ck.StrContains(err.Error(), "rafiki preset put", "the refusal names the CLI way out")
+	}
+	ck.NoError(presetPinsEditorRefusal([]protocol.PinSpec{{Text: "# hash\nbody", Why: "w"}}),
+		"a pinned text starting with # is editable")
+}
+
+// A refused labels or pins text is kept with its error and refuses the save
+// until the field parses again.
+func TestPresetFormRefusedTextRefusesTheSaveUntilItParses(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := filledPresetRow(t, presets.KindFundi)
+
+	f := newPresetForm(row)
+	f.labelsRaw, f.labelsErr = "team", "labels: line 1 has no ="
+	if _, problem := f.row(); problem == "" || !strings.Contains(problem, "labels") {
+		t.Fatalf("a refused labels text did not refuse row(): %q", problem)
+	}
+	ck.True(f.hasChanges(), "a refused text reports no changes")
+
+	f = newPresetForm(row)
+	f.pinsRaw, f.pinsErr = "why: w", "pins[0]: set exactly one of text or memory_path"
+	if _, problem := f.row(); !strings.Contains(problem, "pins") {
+		t.Fatalf("a refused pins text did not refuse row(): %q", problem)
 	}
 }

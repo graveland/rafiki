@@ -5,8 +5,12 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -17,6 +21,7 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	rafikiv1connect "go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/presets"
+	"go.graveland.dev/rafiki/pkg/protocol"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -41,6 +46,14 @@ type fakePresets struct {
 	getErr  error
 	putErr  error
 	delErr  error
+
+	// The Claude-tools checklist's daemon side: a child listing, a planned
+	// listing and the choice_only baseline answer (which can fail alone).
+	listResp      *rafikiv1.ListClaudeToolsResponse
+	planResp      *rafikiv1.ListClaudeToolsResponse
+	planErr       error
+	planChoiceErr error
+	plans         []*rafikiv1.ListClaudeToolsRequest
 }
 
 func (f *fakePresets) ListPresets(context.Context, *connect.Request[rafikiv1.ListPresetsRequest]) (*connect.Response[rafikiv1.ListPresetsResponse], error) {
@@ -94,6 +107,35 @@ func (f *fakePresets) PutPreset(_ context.Context, req *connect.Request[rafikiv1
 		f.rows = append(f.rows, stored)
 	}
 	return connect.NewResponse(&rafikiv1.PutPresetResponse{Preset: stored}), nil
+}
+
+func (f *fakePresets) ListClaudeTools(_ context.Context, req *connect.Request[rafikiv1.ListClaudeToolsRequest]) (*connect.Response[rafikiv1.ListClaudeToolsResponse], error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if req.Msg.GetSpawn() == nil {
+		if f.listResp == nil {
+			return nil, connect.NewError(connect.CodeUnimplemented, errors.New("no listing"))
+		}
+		return connect.NewResponse(proto.Clone(f.listResp).(*rafikiv1.ListClaudeToolsResponse)), nil
+	}
+	f.plans = append(f.plans, req.Msg)
+	err := f.planErr
+	if req.Msg.GetChoiceOnly() && f.planChoiceErr != nil {
+		err = f.planChoiceErr
+	}
+	if err != nil {
+		return nil, err
+	}
+	if f.planResp == nil {
+		return nil, connect.NewError(connect.CodeUnimplemented, errors.New("no plan answer"))
+	}
+	return connect.NewResponse(proto.Clone(f.planResp).(*rafikiv1.ListClaudeToolsResponse)), nil
+}
+
+func (f *fakePresets) planRequests() []*rafikiv1.ListClaudeToolsRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*rafikiv1.ListClaudeToolsRequest{}, f.plans...)
 }
 
 func (f *fakePresets) DeletePreset(_ context.Context, req *connect.Request[rafikiv1.DeletePresetRequest]) (*connect.Response[rafikiv1.DeletePresetResponse], error) {
@@ -710,4 +752,787 @@ func presetPress(c *Cockpit, key string) tea.Cmd {
 func presetCtrl(c *Cockpit, r rune) tea.Cmd {
 	_, cmd := c.Update(ctrlKey(r))
 	return cmd
+}
+
+// ── Claude's own tools, prompts, labels and pins in the preset form ─────────
+//
+// The preset form edits a clone of the preset row, and these drive the real
+// Update path against a fake Control server, so what PutPreset is handed is
+// what the operator chose.
+
+// claudePresetRow is a claude preset fixture with the fields the tool
+// checklist and prompts read.
+func claudePresetRow(name string) *rafikiv1.PresetRow {
+	return &rafikiv1.PresetRow{
+		Name: name, Kind: presets.KindClaude, Version: 1,
+		Model: "anthropic/sonnet", Description: "a claude preset", Executor: "os=linux",
+	}
+}
+
+// focusPresetField moves the form's focus onto row.
+func focusPresetField(t *testing.T, c *Cockpit, row presetField) {
+	t.Helper()
+	f := c.presets.form
+	ck := assert.NewAborting(t)
+	ck.Require().NotNil(f, "no preset form is open")
+	for range presetFieldCount {
+		if f.focus == row {
+			return
+		}
+		f.moveFocus(+1)
+	}
+	ck.Eq(row, f.focus, "could not focus the %s row", row.label())
+}
+
+// deliverPresetCmd folds a command into the cockpit, dropping cursor-blink
+// messages: their Update reschedules another blink, so running them recursively
+// never ends.
+func deliverPresetCmd(t *testing.T, c *Cockpit, cmd tea.Cmd) {
+	t.Helper()
+	if cmd == nil {
+		return
+	}
+	switch m := cmd().(type) {
+	case tea.BatchMsg:
+		for _, sub := range m {
+			deliverPresetCmd(t, c, sub)
+		}
+	case nil:
+	default:
+		if typ := fmt.Sprintf("%T", m); strings.Contains(strings.ToLower(typ), "blink") {
+			return
+		}
+		_, next := c.Update(m)
+		deliverPresetCmd(t, c, next)
+	}
+}
+
+// openPresetEdit opens the edit form for a named preset through the e key and
+// lets its planned-spawn answer land.
+func openPresetEdit(t *testing.T, c *Cockpit, name string) *presetForm {
+	t.Helper()
+	selectPreset(t, c, name)
+	deliverPresetCmd(t, c, presetPress(c, "e"))
+	ck := assert.NewAborting(t)
+	ck.Require().NotNil(c.presets.form, "e did not open the edit form")
+	return c.presets.form
+}
+
+// openPresetClaudeChecklist opens the tool checklist from the form's row and
+// lets its listing land.
+func openPresetClaudeChecklist(t *testing.T, c *Cockpit) *claudeToolsPane {
+	t.Helper()
+	focusPresetField(t, c, presetFieldClaudeTools)
+	deliverPresetCmd(t, c, presetPress(c, "enter"))
+	ck := assert.NewAborting(t)
+	ck.Require().NotNil(c.claudeTools, "⏎ on the Claude's-own-tools row did not open the checklist")
+	ck.Require().NotNil(c.claudeTools.resp, "the checklist's listing did not land")
+	return c.claudeTools
+}
+
+// selectChecklistRow parks the checklist cursor on the first row match picks.
+func selectChecklistRow(t *testing.T, c *Cockpit, match func(claudeToolsRow) bool) {
+	t.Helper()
+	p := c.claudeTools
+	ck := assert.NewAborting(t)
+	ck.Require().NotNil(p, "the checklist is not open")
+	for i, r := range p.rows() {
+		if match(r) {
+			p.cur = i
+			return
+		}
+	}
+	ck.Require().True(false, "the checklist has no matching row")
+}
+
+func selectServerRow(t *testing.T, c *Cockpit, name string) {
+	selectChecklistRow(t, c, func(r claudeToolsRow) bool {
+		return r.kind == claudeRowServer && r.server.GetName() == name
+	})
+}
+
+func selectBuiltinRow(t *testing.T, c *Cockpit, name string) {
+	selectChecklistRow(t, c, func(r claudeToolsRow) bool {
+		return r.kind == claudeRowBuiltin && r.builtin == name
+	})
+}
+
+func presetToolAnswer(servers, tools []string) *rafikiv1.ListClaudeToolsResponse {
+	return claudeToolsPlanAnswer(claudeChoiceSourceDefault, servers, tools)
+}
+
+// claudePresetFake answers both the planned listing and the choice_only ask
+// with the same full listing, so a test can set the daemon's default lists.
+func claudePresetFake(rows []*rafikiv1.PresetRow, defaults *rafikiv1.ListClaudeToolsResponse) *fakePresets {
+	listing := planListingOf(defaults)
+	return &fakePresets{rows: rows, planResp: listing, listResp: listing}
+}
+
+// Rule 1: the checklist starts from the preset's stored list, and for an unset
+// list from the daemon's default, ticked.
+func TestPresetClaudeToolsChecklistStartsFromStoredAndDefaultLists(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"linear"}}
+	// Tools unset: starts from the daemon's default.
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill", "WebSearch"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	openPresetEdit(t, c, "solo")
+	p := openPresetClaudeChecklist(t, c)
+
+	linear := claudeListingServer(p.resp, "claude_ai_Linear")
+	docs := claudeListingServer(p.resp, "claude_docs")
+	ck.Require().True(linear != nil && docs != nil, "the listing has both servers")
+	ck.Eq(boxOn, p.sel.serverState(linear), "the stored server is ticked")
+	ck.Eq(boxOff, p.sel.serverState(docs), "the default server is not ticked when the preset states servers")
+	ck.Eq(boxOn, p.sel.builtinState("Skill"), "the default built-in is ticked for an unset list")
+	ck.Eq(boxOn, p.sel.builtinState("WebSearch"), "the default built-in is ticked for an unset list")
+	ck.Eq(boxOff, p.sel.builtinState("TaskStop"), "an unchosen built-in is not ticked")
+}
+
+// Rule 2: an untouched stored list stays byte for byte (also a name the
+// machine lacks), and an unset list stays unset; changing the other list
+// leaves them alone.
+func TestPresetClaudeToolsUntouchedListStaysAsStored(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_ai_Linear"}}
+	row.ClaudeTools = &rafikiv1.StringList{Items: []string{"Skill"}}
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill", "WebSearch"})
+	c := presetsCockpit(t, claudePresetFake([]*rafikiv1.PresetRow{row}, defaults))
+	openPresets(t, c)
+	f := openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+
+	// An unchanged checklist keeps both stored lists byte for byte.
+	presetCtrl(c, 's')
+	ck.Nil(c.claudeTools, "ctrl+s returns to the form")
+	got, problem := f.row()
+	ck.Eq("", problem, "row() after an unchanged checklist")
+	ck.EqDeep([]string{"claude_ai_Linear"}, got.GetClaudeMcpServers().GetItems(), "the stored servers keep their exact spelling")
+	ck.EqDeep([]string{"Skill"}, got.GetClaudeTools().GetItems(), "the stored tools stay")
+	ck.False(f.hasChanges(), "an untouched checklist reported a change")
+
+	// Changing one list leaves the other stored byte for byte.
+	openPresetClaudeChecklist(t, c)
+	selectBuiltinRow(t, c, "WebSearch")
+	presetPress(c, "space")
+	presetCtrl(c, 's')
+	got, problem = f.row()
+	ck.Eq("", problem, "row() after changing only tools")
+	ck.EqDeep([]string{"claude_ai_Linear"}, got.GetClaudeMcpServers().GetItems(), "the untouched servers stay byte for byte")
+	ck.EqDeep([]string{"Skill", "WebSearch"}, got.GetClaudeTools().GetItems(), "the changed tools")
+}
+
+// A stored list with a name the machine lacks is kept byte for byte and drawn
+// as a not-here row; an unset list stays unset on an untouched save.
+func TestPresetClaudeToolsUnknownStoredNameAndUnsetListStay(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"ghost"}}
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	c := presetsCockpit(t, claudePresetFake([]*rafikiv1.PresetRow{row}, defaults))
+	openPresets(t, c)
+	f := openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+
+	selectChecklistRow(t, c, func(r claudeToolsRow) bool {
+		return r.kind == claudeRowNotHereServer && r.entry == "ghost"
+	})
+	presetCtrl(c, 's')
+	got, problem := f.row()
+	ck.Eq("", problem, "row() after an unchanged checklist with an unknown name")
+	ck.EqDeep([]string{"ghost"}, got.GetClaudeMcpServers().GetItems(), "an unknown stored name is kept byte for byte")
+	ck.True(got.GetClaudeTools() == nil, "an unset tools list stayed unset: %v", got.GetClaudeTools())
+
+	// A stored list equal to the default stays present as it was.
+	row2 := claudePresetRow("matches")
+	row2.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_docs"}}
+	c2 := presetsCockpit(t, claudePresetFake([]*rafikiv1.PresetRow{row2}, defaults))
+	openPresets(t, c2)
+	f2 := openPresetEdit(t, c2, "matches")
+	openPresetClaudeChecklist(t, c2)
+	presetCtrl(c2, 's')
+	got2, problem := f2.row()
+	ck.Eq("", problem, "row() after an unchanged checklist")
+	ck.EqDeep([]string{"claude_docs"}, got2.GetClaudeMcpServers().GetItems(), "a stored list equal to the default stays stored")
+	ck.True(got2.GetClaudeTools() == nil, "the unset tools list stayed unset: %v", got2.GetClaudeTools())
+}
+
+// Rule 2 (second half): a CHANGED list is kept also when it equals the default.
+func TestPresetClaudeToolsChangedListEqualToTheDefaultIsKept(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"claude_ai_Linear"}}
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	c := presetsCockpit(t, claudePresetFake([]*rafikiv1.PresetRow{row}, defaults))
+	openPresets(t, c)
+	f := openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+
+	// Move the choice to the daemon's default: uncheck linear, check docs.
+	selectServerRow(t, c, "claude_ai_Linear")
+	presetPress(c, "space")
+	selectServerRow(t, c, "claude_docs")
+	presetPress(c, "space")
+	presetCtrl(c, 's')
+
+	got, problem := f.row()
+	ck.Eq("", problem, "row() after keeping the default list")
+	ck.EqDeep([]string{"claude_docs"}, got.GetClaudeMcpServers().GetItems(), "a changed list is kept even when it equals the default")
+	ck.True(got.GetClaudeTools() == nil, "the untouched unset tools list stayed unset: %v", got.GetClaudeTools())
+	ck.True(f.hasChanges(), "a kept change is a change")
+}
+
+// Rule 4: an explicit none is a present empty list, never unset.
+func TestPresetClaudeToolsExplicitNoneIsAPresentEmptyList(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"linear"}}
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+
+	selectServerRow(t, c, "claude_ai_Linear")
+	presetPress(c, "space")
+	presetCtrl(c, 's')
+
+	got, problem := form.row()
+	ck.Eq("", problem, "row() with an explicit none")
+	ck.Require().True(got.GetClaudeMcpServers() != nil, "an explicit none is a present list, not unset")
+	ck.Eq(0, len(got.GetClaudeMcpServers().GetItems()), "an explicit none has no entries")
+	ck.True(got.GetClaudeTools() == nil, "the untouched tools list stayed unset")
+
+	delivered(t, c, presetCtrl(c, 's'))
+	ck.Require().Len(f.puts, 1, "the save did not reach PutPreset")
+	ck.Require().True(f.puts[0].GetClaudeMcpServers() != nil, "PutPreset got an unset servers list for an explicit none")
+	ck.Eq(0, len(f.puts[0].GetClaudeMcpServers().GetItems()), "PutPreset's explicit none is empty")
+	ck.True(f.puts[0].GetClaudeTools() == nil, "PutPreset changed the untouched tools list")
+}
+
+// Rule 3: d makes both lists unset.
+func TestPresetClaudeToolsDUnsetsBothLists(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"linear"}}
+	row.ClaudeTools = &rafikiv1.StringList{Items: []string{"Skill"}}
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+
+	// Change something first, then d must still make both unset.
+	selectBuiltinRow(t, c, "WebSearch")
+	presetPress(c, "space")
+	_, cmd := c.Update(keyMsg("d"))
+	ck.Nil(cmd, "d asks nothing new")
+	ck.Nil(c.claudeTools, "d returns to the form")
+	got, problem := form.row()
+	ck.Eq("", problem, "row() after d")
+	ck.True(got.GetClaudeMcpServers() == nil, "d did not make the servers unset: %v", got.GetClaudeMcpServers())
+	ck.True(got.GetClaudeTools() == nil, "d did not make the tools unset: %v", got.GetClaudeTools())
+	ck.True(form.hasChanges(), "d cleared stored lists: %v", form.hasChanges())
+
+	delivered(t, c, presetCtrl(c, 's'))
+	ck.Require().Len(f.puts, 1, "the save did not reach PutPreset")
+	ck.True(f.puts[0].GetClaudeMcpServers() == nil, "PutPreset got servers after d")
+	ck.True(f.puts[0].GetClaudeTools() == nil, "PutPreset got tools after d")
+}
+
+// The planned spawn the checklist asks about is the preset form's kind,
+// directory, executor rule and workspace tools, never the preset's own name,
+// and the baseline ask leaves both lists out.
+func TestPresetClaudeToolsAskedSpawnUsesTheFormRowsNotThePresetName(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	row.Executor = "os=linux"
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+
+	form.inputs[presetFieldClaudeToolsDir].SetValue("/tmp/preset-work")
+	ck.False(form.hasChanges(), "the list tools in directory is not part of the preset")
+	form.workspaceIx = indexOfString(presetWorkspaceOptions, protocol.WorkspaceToolsNative)
+	delivered(t, c, c.presetClaudeToolsPlanAsk(form, true))
+	plans := f.planRequests()
+	ck.Require().True(len(plans) > 0, "no planned ask reached the daemon")
+	ask := plans[len(plans)-1]
+	ck.True(ask.GetChoiceOnly(), "the baseline ask is choice_only")
+	spawn := ask.GetSpawn()
+	ck.Require().NotNil(spawn, "the ask carries a planned spawn")
+	ck.Eq(protocol.KindClaude, spawn.GetKind(), "planned kind")
+	ck.Eq("/tmp/preset-work", spawn.GetCwd(), "the directory row is the cwd")
+	ck.Eq("os=linux", spawn.GetExecutorSelector(), "the executor rule row is the selector")
+	ck.Eq(protocol.WorkspaceToolsNative, spawn.GetWorkspaceTools(), "the workspace tools row rides verbatim")
+	ck.Eq("", spawn.GetPreset(), "the planned spawn never names the preset")
+	ck.True(spawn.GetClaudeMcpServers() == nil && spawn.GetClaudeTools() == nil, "the baseline ask leaves both lists out")
+
+	// The listing itself names the same planned spawn.
+	focusPresetField(t, c, presetFieldClaudeTools)
+	presetPress(c, "enter")
+	delivered(t, c, c.fetchClaudeToolsCmd(c.claudeTools, c.claudeTools.seq, false))
+	plans = f.planRequests()
+	listing := plans[len(plans)-1]
+	ck.False(listing.GetChoiceOnly(), "the listing is not choice_only")
+	ck.Eq("/tmp/preset-work", listing.GetSpawn().GetCwd(), "the listing is for the same directory")
+	ck.Eq("", listing.GetSpawn().GetPreset(), "the listing never names the preset")
+	ck.True(listing.GetSpawn().GetClaudeMcpServers() == nil && listing.GetSpawn().GetClaudeTools() == nil, "the listing leaves both lists out")
+}
+
+// The checklist title says "preset X" and names the machine from the answer;
+// a save keeps the choice with no restart line and no confirmation.
+func TestPresetClaudeToolsTitleAndNoRestartLineOrConfirmation(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	c := presetsCockpit(t, claudePresetFake([]*rafikiv1.PresetRow{row}, defaults))
+	openPresets(t, c)
+	openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+
+	out := paneScreen(c)
+	ck.StrContains(out, "Claude tools  preset solo", "the title names the preset")
+	ck.StrContains(out, "greyshift", "the title names the machine from the answer")
+	ck.NotStrContains(out, claudeToolsRestartLine, "a preset checklist shows no restart line")
+	ck.StrContains(out, "ctrl+s keep", "the preset checklist footer says ctrl+s keeps")
+
+	// An unchanged ctrl+s closes and asks for no confirmation.
+	_, cmd := c.Update(ctrlKey('s'))
+	ck.Nil(cmd, "keeping a preset choice asks nothing")
+	ck.Nil(c.claudeTools, "ctrl+s returns to the form")
+	ck.Eq("", c.presets.form.err, "no confirmation or refusal was raised")
+
+	// Space on the row opens the checklist as ⏎ does.
+	deliverPresetCmd(t, c, presetPress(c, "space"))
+	ck.Require().NotNil(c.claudeTools, "space on the Claude's-own-tools row opens the checklist")
+	presetPress(c, "esc")
+	ck.Nil(c.claudeTools, "esc closes the checklist")
+}
+
+// An older daemon cannot plan the checklist: the row says so, neither ⏎ nor
+// space opens it, and the stored lists stay what they were.
+func TestPresetClaudeToolsOlderDaemonRowSaysSoAndKeepsStoredLists(t *testing.T) {
+	for name, answer := range map[string]error{
+		"without the verb":           connect.NewError(connect.CodeUnimplemented, errors.New("unknown method")),
+		"for an existing agent only": connect.NewError(connect.CodeInvalidArgument, errors.New("child_id is required")),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			row := claudePresetRow("solo")
+			row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"linear"}}
+			row.ClaudeTools = &rafikiv1.StringList{Items: []string{"Skill"}}
+			f := claudePresetFake([]*rafikiv1.PresetRow{row}, presetToolAnswer([]string{"claude_docs"}, nil))
+			f.planErr = answer
+			c := presetsCockpit(t, f)
+			openPresets(t, c)
+			form := openPresetEdit(t, c, "solo")
+
+			ck.True(form.claudeTools.unimplemented, "the daemon cannot plan the checklist")
+			ck.Eq("needs a newer daemon", form.claudeToolsSummary(), "the row's value")
+			ck.StrContains(paneScreen(c), "needs a newer daemon", "the row says so")
+
+			focusPresetField(t, c, presetFieldClaudeTools)
+			ck.Nil(presetPress(c, "enter"), "⏎ opened nothing on an older daemon")
+			ck.Nil(c.claudeTools, "no checklist on an older daemon")
+			ck.Nil(presetPress(c, "space"), "space opened nothing on an older daemon")
+			ck.Nil(c.claudeTools, "no checklist on an older daemon")
+
+			got, problem := form.row()
+			ck.Eq("", problem, "row() on an older daemon")
+			ck.EqDeep([]string{"linear"}, got.GetClaudeMcpServers().GetItems(), "the stored servers were kept")
+			ck.EqDeep([]string{"Skill"}, got.GetClaudeTools().GetItems(), "the stored tools were kept")
+		})
+	}
+}
+
+// A baseline answer for older values, or for a closed form, is dropped.
+func TestPresetClaudeToolsStaleAnswersAreDropped(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+	ck.True(form.claudeTools.answer() != nil, "the first answer landed")
+
+	// A change starts a newer ask; an answer for the old seq is dropped.
+	form.inputs[presetFieldClaudeToolsDir].SetValue("/tmp/other")
+	ck.Require().NotNil(c.presetClaudeToolsPlanAsk(form, false), "the changed directory re-asks")
+	oldSeq := form.claudeTools.seq - 1
+	ck.Nil(form.claudeTools.answer(), "an answer for older values is no longer shown")
+	late := presetToolAnswer([]string{"linear"}, []string{"all"})
+	c.Update(presetClaudeToolsPlanMsg{origin: form, seq: oldSeq, resp: late})
+	ck.Nil(form.claudeTools.answer(), "a late answer for older values was installed")
+
+	// The answer for the current values lands.
+	f.mu.Lock()
+	f.planResp = planListingOf(late)
+	f.mu.Unlock()
+	_, cmd := c.Update(presetClaudeToolsPlanTickMsg{origin: form, seq: form.claudeTools.seq})
+	delivered(t, c, cmd)
+	ck.Require().NotNil(form.claudeTools.answer(), "the answer for the current values")
+	ck.Require().NotNil(form.claudeTools.answer().GetChosenMcpServers(), "the current answer's chosen servers")
+	ck.EqDeep([]string{"linear"}, form.claudeTools.answer().GetChosenMcpServers().GetItems(), "the current answer")
+
+	// A closed form's answer is dropped.
+	closed := form
+	presetPress(c, "esc")
+	presetPress(c, "y")
+	ck.Nil(c.presets.form, "the form did not close")
+	ck.NotPanics(func() {
+		c.Update(presetClaudeToolsPlanMsg{origin: closed, seq: closed.claudeTools.seq, resp: late})
+	})
+	ck.Nil(c.presets.form, "an answer for a closed form reopened it")
+}
+
+// ── prompts, labels and pins through the operator's editor ──────────────────
+
+// launchPresetEditor presses ⏎ on the focused action row and returns its
+// editor launch.
+func launchPresetEditor(t *testing.T, c *Cockpit) textEditorLaunch {
+	t.Helper()
+	_, cmd := c.Update(keyMsg("enter"))
+	ck := assert.NewAborting(t)
+	ck.Require().NotNil(cmd, "⏎ on the row did not open the editor")
+	msg := cmd()
+	launch, ok := msg.(textEditorLaunch)
+	ck.Require().True(ok, "the command did not launch an editor: %T", msg)
+	return launch
+}
+
+// completePresetEditor runs the editor command and its callback, checking the
+// private .md file and its removed directory.
+func completePresetEditor(t *testing.T, launch textEditorLaunch) presetEditorResult {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	cmd := launch.cmd
+	file := cmd.Args[len(cmd.Args)-1]
+	ck.True(strings.HasSuffix(file, ".md"), "the editor file has the .md suffix: %s", file)
+	info, err := os.Stat(file)
+	ck.NoError(err, "the editor file exists before editing")
+	ck.Eq(os.FileMode(0600), info.Mode().Perm(), "the editor file is private")
+	result, ok := launch.done(cmd.Run()).(presetEditorResult)
+	ck.Require().True(ok, "the editor callback returned another message")
+	_, err = os.Stat(filepath.Dir(file))
+	ck.True(os.IsNotExist(err), "the editor's temporary directory was removed")
+	return result
+}
+
+func fundiPresetRow(name string) *rafikiv1.PresetRow {
+	return &rafikiv1.PresetRow{
+		Name: name, Kind: presets.KindFundi, Version: 1,
+		Model: "deepseek/chat", Description: "a fundi preset",
+		SystemPrompt: "be brief", AppendSystemPrompt: "extra",
+		Labels: map[string]string{"team": "value-1"},
+		Pins:   presets.PinsToProto([]protocol.PinSpec{{Text: "always review", Why: "asked"}}),
+	}
+}
+
+// Prompts open the operator's editor, show the first line and line count, and
+// save the edited text.
+func TestPresetFormEditsPromptsThroughTheEditor(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+	ck.StrContains(paneScreen(c), "be brief · 1 line", "the system prompt row shows its first line and count")
+	ck.StrContains(paneScreen(c), "extra · 1 line", "the extra instructions row shows its first line and count")
+
+	writeTreeEditorScript(t, `printf 'be brief\nsecond line\n' > "$1"`)
+	focusPresetField(t, c, presetFieldSystemPrompt)
+	launch := launchPresetEditor(t, c)
+	result := completePresetEditor(t, launch)
+	c.Update(result)
+	ck.Eq("be brief\nsecond line\n", form.systemPrompt, "the system prompt took the editor's text")
+	ck.StrContains(paneScreen(c), "be brief · 2 lines", "the prompt row redrew after the edit")
+
+	writeTreeEditorScript(t, `printf 'more instructions' > "$1"`)
+	focusPresetField(t, c, presetFieldAppendPrompt)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("more instructions", form.appendPrompt, "extra instructions took the editor's text")
+
+	got, problem := form.row()
+	ck.Eq("", problem, "row() after the prompt edits")
+	ck.Eq("be brief\nsecond line\n", got.GetSystemPrompt(), "the edited system prompt")
+	ck.Eq("more instructions", got.GetAppendSystemPrompt(), "the edited extra instructions")
+
+	delivered(t, c, presetCtrl(c, 's'))
+	ck.Require().Len(f.puts, 1, "the save did not reach PutPreset")
+	ck.Eq("be brief\nsecond line\n", f.puts[0].GetSystemPrompt(), "PutPreset got the edited system prompt")
+	ck.Eq("more instructions", f.puts[0].GetAppendSystemPrompt(), "PutPreset got the edited extra instructions")
+}
+
+// Labels and pins open a plain text editor, parse on return, and save; a
+// pinned text may begin with # and a memory pin keeps its path.
+func TestPresetFormEditsLabelsAndPinsThroughTheEditor(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+	ck.StrContains(paneScreen(c), "1 label", "the labels row shows its count")
+	ck.StrContains(paneScreen(c), "1 pin", "the pins row shows its count")
+
+	writeTreeEditorScript(t, `printf 'team=core\nenv=prod\n' > "$1"`)
+	focusPresetField(t, c, presetFieldLabels)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.EqDeep(map[string]string{"team": "core", "env": "prod"}, form.labels, "parsed labels")
+	ck.StrContains(paneScreen(c), "2 labels", "the labels row redrew its count")
+
+	writeTreeEditorScript(t, `cat > "$1" <<'EOF'
+# a leading comment explains the format
+why: first
+# a pinned text can start with a hash
+body line
+---
+why: second
+memory: user.rules
+EOF`)
+	focusPresetField(t, c, presetFieldPins)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.EqDeep([]protocol.PinSpec{
+		{Text: "# a pinned text can start with a hash\nbody line", Why: "first"},
+		{MemoryPath: "user.rules", Why: "second"},
+	}, form.pins, "parsed pins")
+	ck.StrContains(paneScreen(c), "2 pins", "the pins row redrew its count")
+
+	// A text that begins with # inside the block is text only when it is not
+	// on top of the file. Here the header comment was skipped and the block's
+	// own # line stayed.
+	writeTreeEditorScript(t, `printf 'why: w\n# kept\nbody\n' > "$1"`)
+	focusPresetField(t, c, presetFieldPins)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.EqDeep([]protocol.PinSpec{{Text: "# kept\nbody", Why: "w"}}, form.pins, "a pinned text starting with #")
+
+	got, problem := form.row()
+	ck.Eq("", problem, "row() after editing labels and pins")
+	ck.EqDeep(map[string]string{"team": "core", "env": "prod"}, got.GetLabels(), "the edited labels")
+	ck.EqDeep(presets.PinsToProto([]protocol.PinSpec{{Text: "# kept\nbody", Why: "w"}}), got.GetPins(), "the edited pins")
+
+	delivered(t, c, presetCtrl(c, 's'))
+	ck.Require().Len(f.puts, 1, "the save did not reach PutPreset")
+	ck.EqDeep(map[string]string{"team": "core", "env": "prod"}, f.puts[0].GetLabels(), "PutPreset got the edited labels")
+	ck.EqDeep(presets.PinsToProto([]protocol.PinSpec{{Text: "# kept\nbody", Why: "w"}}), f.puts[0].GetPins(), "PutPreset got the edited pins")
+}
+
+// An editor closed without a change leaves the field byte for byte as it was,
+// not re-parsed (also when the editor adds one final newline).
+func TestPresetFormEditorUnchangedFileLeavesFieldsUntouched(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+
+	// The pins text is offered in a canonical form; an unchanged file must not
+	// rewrite the stored pins, and a labels file whose text differs from the
+	// formatting is not re-parsed either.
+	form.labelsRaw, form.labelsErr = "", ""
+	writeTreeEditorScript(t, `exit 0`)
+	focusPresetField(t, c, presetFieldLabels)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.EqDeep(map[string]string{"team": "value-1"}, form.labels, "an unchanged labels file left the map alone")
+	focusPresetField(t, c, presetFieldPins)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.EqDeep([]protocol.PinSpec{{Text: "always review", Why: "asked"}}, form.pins, "an unchanged pins file left the pins alone")
+	focusPresetField(t, c, presetFieldSystemPrompt)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("be brief", form.systemPrompt, "an unchanged system prompt file left the prompt alone")
+	ck.False(form.hasChanges(), "an unchanged editor reported a change")
+
+	// Exactly one added final newline is unchanged too.
+	writeTreeEditorScript(t, `printf '\n' >> "$1"`)
+	focusPresetField(t, c, presetFieldAppendPrompt)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("extra", form.appendPrompt, "one added newline is not a change")
+	ck.False(form.hasChanges(), "a single added newline reported a change")
+}
+
+// An editor that ends with an error changes nothing and says so.
+func TestPresetFormEditorFailureChangesNothingAndSaysSo(t *testing.T) {
+	for name, script := range map[string]string{
+		"nonzero exit after writing": `printf 'edited\n' > "$1"; exit 7`,
+		"unchanged with an error":    `exit 1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			row := fundiPresetRow("alpha")
+			f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+			c := presetsCockpit(t, f)
+			openPresets(t, c)
+			form := openPresetEdit(t, c, "alpha")
+			writeTreeEditorScript(t, script)
+			focusPresetField(t, c, presetFieldSystemPrompt)
+			c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+
+			ck.Eq("be brief", form.systemPrompt, "a failed editor changed the field")
+			ck.StrContains(form.err, "editor:", "a failed editor did not say so")
+			ck.False(form.hasChanges(), "a failed editor reported a change")
+			ck.Len(f.puts, 0, "a failed editor wrote a preset")
+		})
+	}
+
+	// A missing editor is the same failure shape.
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+	t.Setenv("VISUAL", "")
+	t.Setenv("EDITOR", filepath.Join(t.TempDir(), "missing-editor"))
+	focusPresetField(t, c, presetFieldSystemPrompt)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("be brief", form.systemPrompt, "a missing editor changed the field")
+	ck.StrContains(form.err, "editor:", "a missing editor did not say so")
+}
+
+// An answer for a closed form (and for a form closed then replaced) is
+// dropped.
+func TestPresetFormEditorAnswerForAClosedFormIsDropped(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+	writeTreeEditorScript(t, `printf 'changed\n' > "$1"`)
+	focusPresetField(t, c, presetFieldSystemPrompt)
+	launch := launchPresetEditor(t, c)
+	result := completePresetEditor(t, launch)
+
+	// Close the form before the answer lands.
+	presetPress(c, "ctrl+c")
+	ck.Nil(c.presets.form, "ctrl+c did not close the form")
+	c.Update(result)
+	ck.Nil(c.presets.form, "an answer for a closed form reopened the form")
+	ck.Eq("be brief", form.systemPrompt, "an answer for a closed form changed it")
+
+	// A replaced form: open a duplicate under another name and deliver the
+	// old form's answer.
+	openPresetEdit(t, c, "alpha")
+	other := c.presets.form
+	ck.Require().True(other != nil && other != form, "the second form did not open")
+	c.Update(result)
+	ck.True(c.presets.form == other, "the old answer replaced the open form")
+	ck.Eq("be brief", other.systemPrompt, "the old answer changed the open form")
+}
+
+// A refused labels or pins text is kept with its error, Enter opens it again,
+// and a save is refused until it parses.
+func TestPresetFormRefusedLabelsAndPinsTextIsKeptAndSaveRefused(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+
+	// Refused labels: a line without =.
+	writeTreeEditorScript(t, `printf 'team\n' > "$1"`)
+	focusPresetField(t, c, presetFieldLabels)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("team\n", form.labelsRaw, "the refused labels text is kept")
+	ck.StrContains(form.labelsErr, "no =", "the labels row carries its error")
+	ck.StrContains(paneScreen(c), "no =", "the refused error is drawn on the row")
+
+	// A save is refused until it parses.
+	delivered(t, c, presetCtrl(c, 's'))
+	ck.Len(f.puts, 0, "a save was sent with refused labels text")
+	ck.Require().NotNil(c.presets.form, "the refused save closed the form")
+	ck.StrContains(form.err, "labels", "the refused save did not explain")
+	ck.StrContains(paneScreen(c), "labels", "the refused save error is drawn")
+
+	// Enter opens the editor again on the refused text, unchanged.
+	writeTreeEditorScript(t, `exit 0`)
+	focusPresetField(t, c, presetFieldLabels)
+	launch := launchPresetEditor(t, c)
+	file := launch.cmd.Args[len(launch.cmd.Args)-1]
+	contents, err := os.ReadFile(file)
+	ck.NoError(err, "read editor input")
+	ck.Eq("team\n", string(contents), "the refused text is what the editor opens")
+	result := completePresetEditor(t, launch)
+	c.Update(result)
+	ck.Eq("team\n", form.labelsRaw, "an unchanged editor left the refused text alone")
+
+	// Refused pins: why without text or memory.
+	writeTreeEditorScript(t, `printf 'why: w\n' > "$1"`)
+	focusPresetField(t, c, presetFieldPins)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.StrContains(form.pinsErr, "set exactly one of text or memory_path", "the pins row carries its error")
+	delivered(t, c, presetCtrl(c, 's'))
+	ck.Len(f.puts, 0, "a save was sent with refused pins text")
+
+	// Fixing the labels clears the error and saves.
+	writeTreeEditorScript(t, `printf 'team=core\n' > "$1"`)
+	focusPresetField(t, c, presetFieldLabels)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("", form.labelsErr, "valid labels did not clear the error")
+	ck.EqDeep(map[string]string{"team": "core"}, form.labels, "the fixed labels")
+}
+
+// A pinned text that contains a line --- cannot be shown in the text form:
+// opening refuses and names the CLI commands that edit it.
+func TestPresetFormPinsWithSeparatorLineRefuseToOpen(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	row.Pins = presets.PinsToProto([]protocol.PinSpec{{Text: "keep\n---\ndrop", Why: "w"}})
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+
+	focusPresetField(t, c, presetFieldPins)
+	cmd := presetPress(c, "enter")
+	ck.Nil(cmd, "the pins editor opened on text it cannot show")
+	ck.StrContains(form.err, "rafiki preset get", "the refusal names rafiki preset get")
+	ck.StrContains(form.err, "rafiki preset put", "the refusal names rafiki preset put")
+	ck.StrContains(paneScreen(c), "rafiki preset get", "the refusal is on screen")
+
+	// Editing another field is still possible, and the pins stay as stored.
+	focusPresetField(t, c, presetFieldDescription)
+	typeText(c, "x")
+	got, problem := form.row()
+	ck.Eq("", problem, "row() after refusing the pins editor")
+	ck.EqDeep(presets.PinsToProto([]protocol.PinSpec{{Text: "keep\n---\ndrop", Why: "w"}}), got.GetPins(), "the pins stayed as stored")
+}
+
+// Pasting into the "list tools in" directory row edits it and re-asks the
+// planned-spawn answer, exactly as typing does.
+func TestPresetFormPasteIntoTheToolsDirectoryAsksAgain(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+	focusPresetField(t, c, presetFieldClaudeToolsDir)
+	form.inputs[presetFieldClaudeToolsDir].SetValue("")
+	before := form.claudeTools.asked
+
+	c.Update(tea.PasteMsg{Content: "/tmp/pasted"})
+	ck.Eq("/tmp/pasted", form.inputs[presetFieldClaudeToolsDir].Value(), "the paste did not reach the directory row")
+	ck.NotEq(before, form.claudeTools.asked, "the paste did not re-ask the planned spawn")
+	ck.Eq("", c.ta.Value(), "the paste leaked into the prompt box behind the pane")
+
+	_, cmd := c.Update(presetClaudeToolsPlanTickMsg{origin: form, seq: form.claudeTools.seq})
+	delivered(t, c, cmd)
+	plans := f.planRequests()
+	ck.Require().True(len(plans) > 0, "the paste's ask did not reach the daemon")
+	ck.Eq("/tmp/pasted", plans[len(plans)-1].GetSpawn().GetCwd(), "the pasted directory is the planned cwd")
 }

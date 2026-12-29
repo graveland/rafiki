@@ -945,3 +945,41 @@ func TestClaudeToolsChecklistSaveShowsThePendingWarning(t *testing.T) {
 	delivered(t, c, cmd)
 	ck.StrContains(c.notice, "the new tools apply when claude's background tasks end", "the notice carries the daemon's warning")
 }
+
+// ── the preset form's checklist owner ───────────────────────────────────────
+
+// A preset's checklist starts from the preset's stored list and from the
+// daemon's default for an unset one, is titled "preset X" with the machine from
+// the answer, shows no restart line, and compares changes against its start
+// rather than the daemon's default.
+func TestClaudeToolsPresetPaneStartsFromStoredOrDefaultAndTitledPreset(t *testing.T) {
+	ck := assert.NewAborting(t)
+	base := &rafikiv1.ListClaudeToolsResponse{
+		ChosenMcpServers: &rafikiv1.StringList{Items: []string{"claude_docs"}},
+		ChosenTools:      &rafikiv1.StringList{Items: []string{"Skill"}},
+		Machine:          "greyshift",
+	}
+	req := &rafikiv1.SpawnRequest{Kind: protocol.KindClaude, Cwd: "/tmp/work"}
+	p := newPresetClaudeToolsPane("alpha", nil, req,
+		&rafikiv1.StringList{Items: []string{"linear"}}, nil, base)
+	listing := claudeToolsListing(time.Now())
+	listing.Machine = "greyshift"
+	p.installFirstListing(listing)
+
+	linear := claudeListingServer(p.resp, "claude_ai_Linear")
+	docs := claudeListingServer(p.resp, "claude_docs")
+	ck.Require().True(linear != nil && docs != nil, "the listing has both servers")
+	ck.Eq(boxOn, p.sel.serverState(linear), "the stored server is ticked")
+	ck.Eq(boxOff, p.sel.serverState(docs), "the default server does not overwrite the stored list")
+	ck.Eq(boxOn, p.sel.builtinState("Skill"), "an unset list starts from the default")
+	ck.Eq(boxOff, p.sel.builtinState("WebSearch"), "an unchosen default built-in is not ticked")
+
+	out := ansi.Strip(p.view(140, 40))
+	ck.StrContains(out, "Claude tools  preset alpha", "the title names the preset")
+	ck.StrContains(out, "greyshift", "the title names the machine from the answer")
+	ck.NotStrContains(out, claudeToolsRestartLine, "a preset checklist shows no restart line")
+
+	if servers, tools := p.changes(); servers != nil || tools != nil {
+		t.Fatalf("an untouched preset checklist reported changes: servers=%v tools=%v", servers, tools)
+	}
+}

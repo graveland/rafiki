@@ -51,6 +51,20 @@ type claudeToolsListMsg struct {
 	err     error
 }
 
+// claudeToolsOwner is the form a planned checklist belongs to: the new-agent
+// form or the edit form of a preset. The checklist keeps the operator's
+// choice in it (ctrl+s), resets both lists to the default (d), and returns to
+// it when closed (esc).
+type claudeToolsOwner interface {
+	// keepClaudeTools stores the lists the operator changed (nil is a list
+	// left untouched) and closes the checklist.
+	keepClaudeTools(c *Cockpit, servers, tools *[]string) tea.Cmd
+	// resetClaudeTools makes both lists unset again and closes the checklist.
+	resetClaudeTools(c *Cockpit) tea.Cmd
+	// claudeToolsClosed reports that the checklist closed without keeping.
+	claudeToolsClosed(c *Cockpit)
+}
+
 // claudeToolsPane is the checklist modal's state.
 type claudeToolsPane struct {
 	childID   string
@@ -61,10 +75,10 @@ type claudeToolsPane struct {
 	// checklist lists for the machine, directory and preset it would use
 	// instead of for an existing child, and childID is empty for that target.
 	planned *rafikiv1.SpawnRequest
-	// form is the create form whose checklist this is when planned is set:
-	// ctrl+s keeps the choice there, d goes back to the daemon's choice and
-	// closing returns to the form.
-	form *spawnForm
+	// owner is the form whose checklist this is when planned is set: ctrl+s
+	// keeps the choice there, d goes back to the daemon's choice and closing
+	// returns to the form.
+	owner claudeToolsOwner
 
 	// storedServers and storedTools are the selection the checklist STARTS
 	// from, tri-state through their Known flags: the child's stored row, or
@@ -667,11 +681,11 @@ func newClaudeToolsPane(childID, childName, machine string, storedServers []stri
 // any, else from the daemon's baseline answer, and changes are compared
 // against the baseline either way. base may be nil before the baseline answer
 // arrives, which reads as everything, as an unlisted old row does.
-func newPlannedClaudeToolsPane(name string, form *spawnForm, planned *rafikiv1.SpawnRequest, keptServers, keptTools *[]string, base *rafikiv1.ListClaudeToolsResponse) *claudeToolsPane {
+func newPlannedClaudeToolsPane(name string, owner claudeToolsOwner, planned *rafikiv1.SpawnRequest, keptServers, keptTools *[]string, base *rafikiv1.ListClaudeToolsResponse) *claudeToolsPane {
 	p := &claudeToolsPane{
 		childName: name,
 		planned:   planned,
-		form:      form,
+		owner:     owner,
 		expanded:  map[string]bool{},
 	}
 	p.baseServers = append([]string{}, base.GetChosenMcpServers().GetItems()...)
@@ -694,6 +708,45 @@ func newPlannedClaudeToolsPane(name string, form *spawnForm, planned *rafikiv1.S
 		p.storedTools, p.storedToolsKnown = append([]string{}, p.baseTools...), p.baseToolsKnown
 	}
 	return p
+}
+
+// newPresetClaudeToolsPane opens a checklist for a preset's edit form. Each
+// list starts from the preset's stored list, and for an unset list from the
+// daemon's default (base), ticked; changes are compared with that start, so a
+// changed list is kept also when it equals the default and an untouched stored
+// list stays byte for byte. The planned spawn never names the preset: the row
+// being edited is not the stored one.
+func newPresetClaudeToolsPane(presetName string, owner claudeToolsOwner, planned *rafikiv1.SpawnRequest, storedServers, storedTools *rafikiv1.StringList, base *rafikiv1.ListClaudeToolsResponse) *claudeToolsPane {
+	p := &claudeToolsPane{
+		childName: "preset " + presetName,
+		planned:   planned,
+		owner:     owner,
+		expanded:  map[string]bool{},
+	}
+	servers, serversKnown, adoptServers := presetClaudeListStart(storedServers, base.GetChosenMcpServers(), base != nil)
+	p.storedServers, p.storedServersKnown, p.adoptServers = append([]string{}, servers...), serversKnown, adoptServers
+	p.baseServers, p.baseServersKnown = append([]string{}, servers...), serversKnown
+	tools, toolsKnown, adoptTools := presetClaudeListStart(storedTools, base.GetChosenTools(), base != nil)
+	p.storedTools, p.storedToolsKnown, p.adoptTools = append([]string{}, tools...), toolsKnown, adoptTools
+	p.baseTools, p.baseToolsKnown = append([]string{}, tools...), toolsKnown
+	return p
+}
+
+// presetClaudeListStart is the list a preset's checklist starts from: the
+// stored list when the preset states it, else the daemon's default (the
+// baseline answer's chosen list). With no baseline answer yet, an unset list is
+// adopted from the listing's chosen list once it arrives.
+func presetClaudeListStart(stored, chosen *rafikiv1.StringList, baseKnown bool) (list []string, known, adopt bool) {
+	if stored != nil {
+		return append([]string{}, stored.GetItems()...), true, false
+	}
+	if !baseKnown {
+		return nil, false, true
+	}
+	if chosen == nil {
+		return nil, false, false
+	}
+	return append([]string{}, chosen.GetItems()...), true, false
 }
 
 // adoptChosenListing fills a side with no baseline answer and no kept list from
@@ -913,6 +966,132 @@ func (c *Cockpit) openClaudeToolsFromForm() tea.Cmd {
 	p.seq = 1
 	c.claudeTools = p
 	return tea.Batch(c.fetchClaudeToolsCmd(p, p.seq, false), c.claudeToolsPlanAsk(true))
+}
+
+// openClaudeToolsFromPreset opens the checklist for the planned spawn a
+// preset's edit form describes: a claude child in the form's "list tools in"
+// directory, with the form's executor rule and workspace tools and never the
+// preset's name, because the row being edited is not the stored one. The
+// checklist starts from the preset's stored lists or the daemon's default.
+func (c *Cockpit) openClaudeToolsFromPreset(f *presetForm) tea.Cmd {
+	if f == nil || f.kind() != protocol.KindClaude || f.claudeTools.unimplemented {
+		return nil
+	}
+	req := f.claudeToolsPlannedSpawn()
+	servers, tools := f.effectiveClaudeLists()
+	p := newPresetClaudeToolsPane(f.claudeToolsDisplayName(), f, req, servers, tools, f.claudeTools.answer())
+	p.loading = true
+	p.seq = 1
+	c.claudeTools = p
+	return tea.Batch(c.fetchClaudeToolsCmd(p, p.seq, false), c.presetClaudeToolsPlanAsk(f, true))
+}
+
+// presetClaudeToolsPlanTickMsg fires claudeToolsPlanDebounce after a preset
+// form value the baseline answer depends on changed. A seq that no longer
+// matches the form's means a newer change owns the ask.
+type presetClaudeToolsPlanTickMsg struct {
+	origin *presetForm
+	seq    int
+}
+
+// presetClaudeToolsPlanMsg is one choice_only answer for a preset form's
+// planned spawn. origin and seq fence it: an answer for a closed form or for
+// values the form has since changed is dropped.
+type presetClaudeToolsPlanMsg struct {
+	origin *presetForm
+	seq    int
+	resp   *rafikiv1.ListClaudeToolsResponse
+	err    error
+}
+
+// presetClaudeToolsForm is the open preset form, nil when the presets pane or
+// its form is not up.
+func (c *Cockpit) presetClaudeToolsForm() *presetForm {
+	if c.presets == nil {
+		return nil
+	}
+	return c.presets.form
+}
+
+// presetClaudeToolsPlanAsk asks the daemon what a claude agent with the preset
+// form's planned spawn would get as its default lists, when those values
+// changed since the last ask. The ask leaves both preset lists out, so the
+// answer is the daemon's default. Nothing is asked while the kind is not
+// claude or the daemon cannot plan.
+func (c *Cockpit) presetClaudeToolsPlanAsk(f *presetForm, immediate bool) tea.Cmd {
+	if f == nil || c.presetClaudeToolsForm() != f || f.kind() != protocol.KindClaude || f.claudeTools.unimplemented {
+		return nil
+	}
+	req := f.claudeToolsPlannedSpawn()
+	key := claudeToolsPlanKey(req)
+	if key == f.claudeTools.asked {
+		return nil
+	}
+	f.claudeTools.asked = key
+	f.claudeTools.errText = ""
+	f.claudeTools.seq++
+	seq := f.claudeTools.seq
+	first := !f.claudeTools.hasAsked
+	f.claudeTools.hasAsked = true
+	if immediate || first {
+		return c.fetchPresetClaudeToolsPlanCmd(f, seq, req)
+	}
+	return tea.Tick(claudeToolsPlanDebounce, func(time.Time) tea.Msg {
+		return presetClaudeToolsPlanTickMsg{origin: f, seq: seq}
+	})
+}
+
+// presetClaudeToolsPlanSettle is the debounce firing: the preset form still
+// holds the values the tick was armed under, so the ask goes out now.
+func (c *Cockpit) presetClaudeToolsPlanSettle(m presetClaudeToolsPlanTickMsg) tea.Cmd {
+	f := c.presetClaudeToolsForm()
+	if f == nil || f != m.origin || f.claudeTools.seq != m.seq || f.kind() != protocol.KindClaude {
+		return nil
+	}
+	return c.fetchPresetClaudeToolsPlanCmd(f, m.seq, f.claudeToolsPlannedSpawn())
+}
+
+// fetchPresetClaudeToolsPlanCmd asks the daemon what the preset form's planned
+// spawn would get, without asking any machine: choice_only answers the chosen
+// lists and where they came from.
+func (c *Cockpit) fetchPresetClaudeToolsPlanCmd(origin *presetForm, seq int, req *rafikiv1.SpawnRequest) tea.Cmd {
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), claudeToolsListTimeout)
+		defer cancel()
+		resp, err := c.client.ListClaudeTools(ctx, connect.NewRequest(&rafikiv1.ListClaudeToolsRequest{
+			Spawn:      req,
+			ChoiceOnly: true,
+		}))
+		if err != nil {
+			return presetClaudeToolsPlanMsg{origin: origin, seq: seq, err: err}
+		}
+		return presetClaudeToolsPlanMsg{origin: origin, seq: seq, resp: resp.Msg}
+	}
+}
+
+// applyPresetClaudeToolsPlan installs a choice_only answer for the preset
+// form's planned spawn, dropping one for a closed form or for values the form
+// has changed. The lists are NOT normalized against the answer: in a preset a
+// chosen list is a decision that survives the default changing, and an unset
+// list stays unset.
+func (c *Cockpit) applyPresetClaudeToolsPlan(m presetClaudeToolsPlanMsg) {
+	f := c.presetClaudeToolsForm()
+	if f == nil || f != m.origin || f.claudeTools.seq != m.seq {
+		return
+	}
+	if m.err != nil {
+		if cannotPlanClaudeTools(m.err) {
+			f.claudeTools.unimplemented = true
+			return
+		}
+		f.claudeTools.asked = ""
+		f.claudeTools.answered = ""
+		f.claudeTools.errText = claudeToolsListErrorText(m.err)
+		return
+	}
+	f.claudeTools.resp = m.resp
+	f.claudeTools.errText = ""
+	f.claudeTools.answered = f.claudeTools.asked
 }
 
 // openClaudeToolsAt opens the checklist already holding a listing, with the
@@ -1377,7 +1556,7 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 	if p.busy {
 		switch key {
 		case "esc", "ctrl+c":
-			c.claudeTools = nil
+			c.closeClaudeTools()
 		}
 		return nil
 	}
@@ -1386,7 +1565,7 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "y", "ctrl+s":
 			return c.saveClaudeTools(p)
 		case "esc", "ctrl+c":
-			c.claudeTools = nil
+			c.closeClaudeTools()
 			return nil
 		default:
 			p.confirm = false
@@ -1399,7 +1578,7 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 	if p.loading {
 		switch key {
 		case "esc", "ctrl+c":
-			c.claudeTools = nil
+			c.closeClaudeTools()
 		}
 		return nil
 	}
@@ -1411,7 +1590,7 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 				p.filtering = false
 				p.cur = 0
 			} else {
-				c.claudeTools = nil
+				c.closeClaudeTools()
 			}
 			return nil
 		case "enter":
@@ -1440,29 +1619,33 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 	}
 	switch key {
 	case "esc", "ctrl+c":
-		c.claudeTools = nil
+		c.closeClaudeTools()
 	case "ctrl+s":
 		if p.busy || p.resp == nil {
 			return nil
 		}
 		serversChange, toolsChange := p.changes()
 		if p.planned != nil {
-			// A planned spawn saves nothing: the choice stays in the form and
-			// rides the spawn that is still to come.
-			return c.keepPlannedClaudeTools(p, serversChange, toolsChange)
+			// A planned spawn saves nothing: the choice stays in the form it
+			// belongs to and rides the spawn that is still to come.
+			if p.owner == nil {
+				c.closeClaudeTools()
+				return nil
+			}
+			return p.owner.keepClaudeTools(c, serversChange, toolsChange)
 		}
 		if serversChange == nil && toolsChange == nil {
-			c.claudeTools = nil
+			c.closeClaudeTools()
 			c.setNotice("no Claude tool change for " + p.childName)
 			return nil
 		}
 		p.confirm = true
 		p.err = ""
 	case "d":
-		if p.planned == nil {
+		if p.planned == nil || p.owner == nil {
 			return nil
 		}
-		return c.resetPlannedClaudeTools(p)
+		return p.owner.resetClaudeTools(c)
 	case "up", "k":
 		p.move(-1)
 	case "down", "j":
@@ -1520,7 +1703,7 @@ func (c *Cockpit) saveClaudeTools(p *claudeToolsPane) tea.Cmd {
 	serversChange, toolsChange := p.changes()
 	if serversChange == nil && toolsChange == nil {
 		p.confirm = false
-		c.claudeTools = nil
+		c.closeClaudeTools()
 		c.setNotice("no Claude tool change for " + p.childName)
 		return nil
 	}
@@ -1530,35 +1713,13 @@ func (c *Cockpit) saveClaudeTools(p *claudeToolsPane) tea.Cmd {
 	return c.setClaudeToolsCmd(p, settingsChange{claudeMCPServers: serversChange, claudeTools: toolsChange})
 }
 
-// keepPlannedClaudeTools takes the checklist's choice for a planned spawn back
-// to the form: the lists that differ from the daemon's baseline choice, which
-// ride the spawn that is still to come (nil for a list returned to the
-// baseline). Nothing is saved and nothing restarts, because no agent exists
-// yet.
-func (c *Cockpit) keepPlannedClaudeTools(p *claudeToolsPane, servers, tools *[]string) tea.Cmd {
-	f := p.form
+// closeClaudeTools closes the checklist and tells its owner, when it has one.
+func (c *Cockpit) closeClaudeTools() {
+	p := c.claudeTools
 	c.claudeTools = nil
-	if f == nil || c.form != f {
-		return nil
+	if p != nil && p.owner != nil {
+		p.owner.claudeToolsClosed(c)
 	}
-	f.claudeTools.servers = servers
-	f.claudeTools.tools = tools
-	// A baseline that failed before is retried now.
-	return c.claudeToolsPlanAsk(true)
-}
-
-// resetPlannedClaudeTools sends a planned-spawn checklist back to the daemon's
-// choice: the form keeps neither list, so the spawn sends nothing and the row
-// shows the baseline again (Default or Preset, or a fork's source lists).
-func (c *Cockpit) resetPlannedClaudeTools(p *claudeToolsPane) tea.Cmd {
-	f := p.form
-	c.claudeTools = nil
-	if f == nil || c.form != f {
-		return nil
-	}
-	f.claudeTools.servers = nil
-	f.claudeTools.tools = nil
-	return c.claudeToolsPlanAsk(true)
 }
 
 func (p *claudeToolsPane) move(delta int) {

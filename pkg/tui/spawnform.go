@@ -679,6 +679,35 @@ func (c *spawnClaudeTools) normalize(base *rafikiv1.ListClaudeToolsResponse) {
 	}
 }
 
+// keepClaudeTools stores the lists ctrl+s kept from the checklist and returns
+// to the form. The kept lists ride the spawn; nothing is saved because no
+// agent exists yet.
+func (f *spawnForm) keepClaudeTools(c *Cockpit, servers, tools *[]string) tea.Cmd {
+	c.claudeTools = nil
+	if c.form != f {
+		return nil
+	}
+	f.claudeTools.servers = servers
+	f.claudeTools.tools = tools
+	// A baseline that failed before is retried now.
+	return c.claudeToolsPlanAsk(true)
+}
+
+// resetClaudeTools sends a planned-spawn checklist back to the daemon's
+// choice (d): the form keeps neither list, so the spawn sends nothing and the
+// row shows the baseline again (Default or Preset, or a fork's source lists).
+func (f *spawnForm) resetClaudeTools(c *Cockpit) tea.Cmd {
+	c.claudeTools = nil
+	if c.form != f {
+		return nil
+	}
+	f.claudeTools.servers = nil
+	f.claudeTools.tools = nil
+	return c.claudeToolsPlanAsk(true)
+}
+
+func (f *spawnForm) claudeToolsClosed(c *Cockpit) { c.claudeTools = nil }
+
 // claudeEntriesSame reports whether two selection lists mean the same choice:
 // an absent or ["all"] list is the everything sentinel, and otherwise the
 // entries are compared as multisets of canonical entries, so a server named by

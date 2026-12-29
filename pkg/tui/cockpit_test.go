@@ -3762,3 +3762,25 @@ func TestHistoryDoesNotBackfillAParentedChildsResult(t *testing.T) {
 		ck.NotEq(session.KindResult, b.Kind, "parented child's summary result must not become a result block")
 	}
 }
+
+// A checklist opened from the preset form is modal over the presets pane: keys
+// and pastes go to the checklist, and esc closes only the checklist, leaving
+// the form underneath.
+func TestPresetClaudeToolsChecklistOwnsKeysAndPastesOverThePresetsPane(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := claudePresetRow("solo")
+	defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+	c := presetsCockpit(t, claudePresetFake([]*rafikiv1.PresetRow{row}, defaults))
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "solo")
+	openPresetClaudeChecklist(t, c)
+	before := form.inputs[presetFieldDescription].Value()
+
+	c.Update(tea.PasteMsg{Content: "not for the form"})
+	ck.Eq(before, form.inputs[presetFieldDescription].Value(), "the paste reached the preset form behind the checklist")
+	ck.Eq("", c.ta.Value(), "the paste leaked into the prompt box")
+
+	presetPress(c, "esc")
+	ck.Nil(c.claudeTools, "esc did not close the checklist")
+	ck.True(c.presets.form == form, "esc closed the preset form too")
+}
