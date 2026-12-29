@@ -656,7 +656,11 @@ func (c *Controller) ContextBreakdown(ctx context.Context, childID string) (*raf
 	// compaction floor even when the last prompt was below the base level.
 	warningTokens := int64(0)
 	if level, _, ok := c.contextWarningLevel(ctx, snap, childID, -1); ok && level > 0 {
-		warningTokens = int64(level)
+		// The level is a float because the sample fires on
+		// float64(prompt) >= threshold, so a fractional threshold fires on
+		// its ceiling. Reporting the truncated floor would name a prompt at
+		// which nothing fires.
+		warningTokens = int64(math.Ceil(level))
 	}
 	out := &rafikiv1.GetContextBreakdownResponse{
 		PromptTokens:         report.PromptTokens,

@@ -874,3 +874,29 @@ func TestContextWarningSampleAndBreakdownAgree(t *testing.T) {
 	ck.Eq(int64(0), n, "the sample does not warn below the breakdown's level")
 	ck.Eq(0, w, "no window when not warned")
 }
+
+// A fractional threshold fires on the first integer prompt at or above it, so
+// the breakdown must report its ceiling rather than the truncated floor.
+func TestContextWarningBreakdownCeilsFractionalThreshold(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, _, childID, _ := breakdownFixture(t)
+	// 0.5000005 of the 1,000,000-token window is 500000.5.
+	c.contextWarning = 0.5000005
+
+	snap, ok := c.st.Get(childID)
+	ck.Require().True(ok, "child in store")
+	level, _, ok := c.contextWarningLevel(t.Context(), snap, childID, -1)
+	ck.Require().True(ok, "level resolved")
+	ck.True(level > 500_000 && level < 500_001, "the threshold is fractional: %v", level)
+
+	resp, err := c.ContextBreakdown(t.Context(), childID)
+	ck.NoError(err, "breakdown")
+	ck.Eq(int64(500_001), resp.GetContextWarningTokens(), "breakdown reports the ceiling")
+
+	n, w := c.contextWarningSample(childID, usageTokensEvent(childID, 500_001))
+	ck.Eq(int64(500_001), n, "the sample fires at the breakdown's threshold")
+	ck.Eq(floorTestWindow, w, "sample window")
+	n, w = c.contextWarningSample(childID, usageTokensEvent(childID, 500_000))
+	ck.Eq(int64(0), n, "the sample does not fire below the breakdown's threshold")
+	ck.Eq(0, w, "no window when not warned")
+}
