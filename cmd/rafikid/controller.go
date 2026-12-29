@@ -7075,9 +7075,11 @@ func (c *Controller) finishChildExit(childID string, snap childstore.Snapshot, r
 	}
 	// A relaunch stops the process and not the child's work: the workspaces its
 	// jobs run in are kept, recorded before cm.Remove so that a relaunch that
-	// then fails finds and releases them.
+	// then fails finds and releases them. A relaunch that gave up on an
+	// unconfirmed stop holds no claim any more and releases nothing later: its
+	// child's exit is an ordinary one.
 	leftover := c.jobWorkspacesOf(childID)
-	if mark.relaunch {
+	if mark.relaunch && c.spawnClaims.relaunching(childID) {
 		c.keptWorkspaces.keep(childID, leftover)
 		leftover = nil
 	} else {

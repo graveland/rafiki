@@ -731,6 +731,78 @@ func TestClaudeRelaunchMessageDuringTheRelaunchIsDeliveredOnce(t *testing.T) {
 	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the message is delivered exactly once")
 }
 
+// A job that ends between the stop and the resume finds its owner exited. The
+// replacement is told of it, once.
+func TestClaudeRelaunchJobExitWhileStoppedIsDeliveredOnce(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchStdinClaude(t)
+	ctrl := newTestController(t)
+	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl.evbuf = eventbuf.New(eventbuf.Config{}, clock.RealClock())
+	ctrl.evbuf.SetAccepter(notifyAccepter{c: ctrl})
+	ctrl.claudeListings.ttl = time.Nanosecond
+	var id string
+	var once sync.Once
+	ended := make(chan struct{})
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		if snap, ok := ctrl.st.Get(id); ok && snap.Status == protocol.StatusExited {
+			once.Do(func() {
+				ctrl.handleJobEvent(jobExitedEvent("exec-1", "h1", id, "make check", 0))
+				close(ended)
+			})
+		}
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id = res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+	relaunchWithJob(t, ctrl, id)
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err)
+	relaunchWaitIdle(t, ctrl, id, oldPid)
+	select {
+	case <-ended:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the job did not end while the child was stopped")
+	}
+	const marker = "background job h1"
+	awaitWithin(t, 15*time.Second, "the notice reaches the replacement", func() bool {
+		return strings.Contains(readFileOrEmpty(stdinLog), marker)
+	})
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the notice is delivered exactly once")
+}
+
+// An exit that comes after its relaunch gave up is an ordinary one: nobody is
+// left to release a workspace that it would keep.
+func TestClaudeExitAfterAnAbandonedRelaunchReleasesTheJobsWorkspace(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, _ := relaunchClaudeFixture(t, &servers, &tools)
+	pool := relaunchWithJob(t, c, id)
+
+	c.selfKilled.set(id, killMark{parent: true, relaunch: true})
+	_, err := c.Kill(t.Context(), id, 0, 0)
+	ck.Require().NoError(err)
+	awaitWithin(t, 5*time.Second, "the job's workspace is released", func() bool {
+		return slices.Contains(pool.releases(), wsRelease{"exec-1", "ws-job"})
+	})
+}
+
 // relaunchStdinClaude writes a fake claude that logs its argv per launch and
 // every stdin line, and stays alive reading stdin.
 func relaunchStdinClaude(t *testing.T) (script, argvLog, stdinLog string) {
