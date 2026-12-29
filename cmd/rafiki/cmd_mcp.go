@@ -236,10 +236,14 @@ func runMCPLogin(cmd *cobra.Command, args []string) error {
 
 	ctx := cmdCtx(cmd)
 	ctrl := ep.control()
+	stdin := cmd.InOrStdin()
 	ui := loginIO{
 		noBrowser: noBrowser,
-		stdin:     cmd.InOrStdin(),
+		stdin:     stdin,
 		stderr:    cmd.ErrOrStderr(),
+		// One paste reader serves every consent round, so a round cannot leave
+		// a scanner behind to consume the next round's line.
+		paste: scanPasteLines(stdin),
 	}
 
 	// With no explicit config file, a name that matches one of the caller's
@@ -270,6 +274,7 @@ func runMCPLogin(cmd *cobra.Command, args []string) error {
 		if err != nil {
 			return err
 		}
+		ui.answered = append(ui.answered, query)
 		query = normalizeCallbackQuery(query)
 		complete, err := ctrl.CompleteMcpLogin(ctx, connect.NewRequest(&rafikiv1.CompleteMcpLoginRequest{
 			LoginId:       descriptor.GetLoginId(),

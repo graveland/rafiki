@@ -178,6 +178,33 @@ func (f *fakeMcpLoginRPC) completeCount() int {
 	return len(f.compReqs)
 }
 
+// waitCompleteCount waits until the daemon has seen want CompleteMcpLogin
+// calls. After a round's Complete the client has already shut that round's
+// callback listener down, so this is the event that says the previous round's
+// server can no longer answer a request aimed at the next round.
+func (f *fakeMcpLoginRPC) waitCompleteCount(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for f.completeCount() < want {
+		if time.Now().After(deadline) {
+			t.Fatalf("daemon saw %d CompleteMcpLogin call(s), want at least %d", f.completeCount(), want)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// completeQueries returns the callback query of every CompleteMcpLogin call
+// the fake saw, in order.
+func (f *fakeMcpLoginRPC) completeQueries() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]string, 0, len(f.compReqs))
+	for _, req := range f.compReqs {
+		out = append(out, req.Msg.GetCallbackQuery())
+	}
+	return out
+}
+
 func (f *fakeMcpLoginRPC) lastDelete(t *testing.T) *rafikiv1.DeleteMcpCredentialRequest {
 	t.Helper()
 	f.mu.Lock()
@@ -362,6 +389,12 @@ func TestMcpOAuthLoginConsentRounds(t *testing.T) {
 
 	client := &http.Client{Timeout: 2 * time.Second}
 	for round := 1; round <= 2; round++ {
+		if round > 1 {
+			// Wait for round one's Complete before the next GET: that completes
+			// the shutdown of round one's listener, which would otherwise still
+			// answer this request and drop its query as a later callback.
+			fake.waitCompleteCount(t, round-1)
+		}
 		url := fmt.Sprintf("http://%s:%d/mcp/oauth/callback?code=round-%d&state=s", loopbackHost, port, round)
 		// The listener is bound only after Begin returns (and again for round
 		// two), so the browser's GET can arrive first; retrying is what a
@@ -414,6 +447,115 @@ func TestMcpOAuthLoginPasteFallback(t *testing.T) {
 	c.StrContains(stderr.String(), "logged in to linear", "success line")
 	c.False(strings.Contains(stderr.String(), "pasted"), "the pasted query must not be echoed: %s", stderr.String())
 	c.Eq("", stdout.String(), "stdout stays silent")
+}
+
+// TestMcpOAuthLoginPasteContinuesAcrossRounds supplies both consent rounds on
+// one stdin: both redirect URLs are present before the flow starts, and each
+// round must consume its own line. One reader owns stdin for the whole flow,
+// so the first round cannot buffer or consume the second round's line.
+func TestMcpOAuthLoginPasteContinuesAcrossRounds(t *testing.T) {
+	c := assert.NewAborting(t)
+	port := freeCallbackPort(t)
+	fake := newFakeMcpLoginRPC()
+	fake.beginResp = &rafikiv1.BeginMcpLoginResponse{
+		LoginId:       "ml-paste-rounds",
+		AuthorizeUrl:  "https://auth.example.net/authorize?round=1",
+		RedirectPort:  port,
+		CallbackPath:  "/mcp/oauth/callback",
+		RedirectHosts: []string{loopbackHost},
+	}
+	fake.compResps = []*rafikiv1.CompleteMcpLoginResponse{
+		{
+			Continuation: &rafikiv1.BeginMcpLoginResponse{
+				LoginId:       "ml-paste-rounds",
+				AuthorizeUrl:  "https://auth.example.net/authorize?round=2",
+				RedirectPort:  port,
+				CallbackPath:  "/mcp/oauth/callback",
+				RedirectHosts: []string{loopbackHost},
+			},
+		},
+		{Server: "linear", Resource: "https://mcp.example.net/mcp", Tools: []string{"list_issues"}},
+	}
+	serveMcpScratch(t, fake)
+
+	stdin := strings.NewReader(
+		"http://localhost:1/mcp/oauth/callback?code=round-1&state=s\n" +
+			"http://localhost:1/mcp/oauth/callback?code=round-2&state=s\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	root, stdout, stderr := mcpCLIRoot(t, ctx, stdin, "mcp", "login", "linear",
+		"--mcp-config", writeClientMCPConfig(t, `{"mcpServers":{"linear":{"url":"https://mcp.example.net/mcp"}}}`), "--no-browser")
+	c.Require().NoError(root.Execute(), "mcp login with two pasted redirects:\n%s", stderr.String())
+
+	c.Eq(2, fake.completeCount(), "each consent round is completed once")
+	c.EqDeep([]string{"code=round-1&state=s", "code=round-2&state=s"}, fake.completeQueries(),
+		"each round consumes its own pasted line")
+	out := stderr.String()
+	c.StrContains(out, "round=2", "the continuation's authorize URL")
+	c.StrContains(out, "logged in to linear", "the final round is the success")
+	c.Eq("", stdout.String(), "stdout stays silent")
+}
+
+// TestMcpOAuthLoginSkipsAURLAnEarlierRoundUsed leaves round one's redirect URL
+// on stdin when round two starts, once because it was pasted twice and once
+// because the browser had answered already. The daemon ends a login that gets a
+// callback a second time, so round two must wait for its own.
+func TestMcpOAuthLoginSkipsAURLAnEarlierRoundUsed(t *testing.T) {
+	const pastedOne = "http://localhost:1/mcp/oauth/callback?code=round-1&state=s1\n"
+	const pastedTwo = "http://localhost:1/mcp/oauth/callback?code=round-2&state=s2\n"
+	for _, tc := range []struct {
+		name    string
+		browser bool
+		stdin   string
+	}{
+		{name: "pasted twice", stdin: pastedOne + pastedOne + pastedTwo},
+		{name: "browser answered", browser: true, stdin: pastedOne + pastedTwo},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			port := freeCallbackPort(t)
+			descriptor := func(round int) *rafikiv1.BeginMcpLoginResponse {
+				return &rafikiv1.BeginMcpLoginResponse{
+					LoginId:       "ml-stale",
+					AuthorizeUrl:  fmt.Sprintf("https://auth.example.net/authorize?round=%d", round),
+					RedirectPort:  port,
+					CallbackPath:  "/mcp/oauth/callback",
+					RedirectHosts: []string{loopbackHost},
+				}
+			}
+			fake := newFakeMcpLoginRPC()
+			fake.beginResp = descriptor(1)
+			fake.compResps = []*rafikiv1.CompleteMcpLoginResponse{
+				{Continuation: descriptor(2)},
+				{Server: "linear", Resource: "https://mcp.example.net/mcp", Tools: []string{"list_issues"}},
+			}
+			serveMcpScratch(t, fake)
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			stdin, paste := io.Pipe()
+			defer func() { _ = paste.Close() }()
+			root, _, stderr := mcpCLIRoot(t, ctx, stdin, "mcp", "login", "linear",
+				"--mcp-config", writeClientMCPConfig(t, `{"mcpServers":{"linear":{"url":"https://mcp.example.net/mcp"}}}`), "--no-browser")
+			exec := make(chan error, 1)
+			go func() { exec <- root.Execute() }()
+
+			if tc.browser {
+				resp := getCallbackWhenServing(t, &http.Client{Timeout: 2 * time.Second},
+					fmt.Sprintf("http://%s:%d/mcp/oauth/callback?code=round-1&state=s1", loopbackHost, port))
+				_ = resp.Body.Close()
+				fake.waitCompleteCount(t, 1)
+			}
+			// A login that ends early stops reading; the deferred Close then ends
+			// this write.
+			go func() { _, _ = io.WriteString(paste, tc.stdin) }()
+
+			c.Require().NoError(<-exec, "mcp login failed:\n%s", stderr.String())
+			c.EqDeep([]string{"code=round-1&state=s1", "code=round-2&state=s2"}, fake.completeQueries(),
+				"round two skips the URL round one used")
+			c.StrContains(stderr.String(), "already used", "the skipped line is reported")
+		})
+	}
 }
 
 // TestMcpOAuthLoginOccupiedPort pins the fixed-port rule: the port comes

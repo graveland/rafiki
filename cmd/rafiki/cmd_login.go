@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,8 +64,9 @@ const loginPastePrompt = "…or paste the URL your browser was redirected to:"
 
 // loginIO is the flow's outside world: where prompts and progress go, where a
 // pasted redirect URL comes from, and whether a browser may be opened. stdin
-// and stderr ride it so tests can drive the flow without a terminal. Both
-// browser-login flows (`rafiki login` and `rafiki providers login`) take it.
+// and stderr ride it so tests can drive the flow without a terminal. Every
+// browser-login flow (`rafiki login`, `rafiki providers login` and
+// `rafiki mcp login`) takes it.
 type loginIO struct {
 	// noBrowser suppresses the platform opener and nothing else: the callback
 	// listener still binds, which is what lets a headless run deliver the
@@ -73,6 +75,15 @@ type loginIO struct {
 	noBrowser bool
 	stdin     io.Reader
 	stderr    io.Writer
+	// paste carries pasted redirect lines for a flow with several consent
+	// rounds: the caller starts it once so one reader owns stdin for the whole
+	// flow. A nil channel starts one reader from stdin for this single round.
+	paste <-chan string
+	// answered holds the callback queries earlier consent rounds submitted. A
+	// line pasted twice, or pasted while the browser's redirect was already
+	// answering, stays in paste for the next round, and the daemon ends the
+	// whole login when it sees a callback a second time.
+	answered []string
 }
 
 // newLoginCmd builds `rafiki login`.
@@ -217,7 +228,11 @@ func loopbackCallback(ctx context.Context, ui loginIO, hosts []string, port uint
 	}
 	fmt.Fprintln(ui.stderr, loginPastePrompt)
 
-	query, err := awaitCallback(ctx, queries, ui.stdin, serveErr, ui.stderr, path, retryHint)
+	lines := ui.paste
+	if lines == nil {
+		lines = scanPasteLines(ui.stdin)
+	}
+	query, err := awaitCallback(ctx, queries, lines, ui.answered, serveErr, ui.stderr, path, retryHint)
 	// One Server serves every listener, so Shutdown stops all of them (it
 	// closes the listeners each Serve call registered) before the query is
 	// returned to a caller about to act on it.
@@ -325,32 +340,41 @@ func shutdownLoginServer(srv *http.Server) {
 	}
 }
 
-// awaitCallback waits for the redirect query to arrive: over the local
-// listener, or as a URL pasted on stdin. A nil queries or serveErr channel
-// never fires, which is how a caller (or a test) waits on the paste path and
-// the deadline alone.
-//
-// A pasted line is parsed with url.Parse and only its RawQuery is used, and
-// only when it carried the callback path the daemon asked for: a URL that
-// parses to nothing, or to some other path, is warned about and the wait
-// continues, because the listener may still deliver and the pasted line may
-// simply have been a stray one. stdin EOF only retires the paste path: a
-// browser-mode login behind an ssh -L forward has no local stdin, and its
-// listener is exactly what still answers.
-func awaitCallback(ctx context.Context, queries <-chan string, stdin io.Reader, serveErr <-chan error, stderr io.Writer, path, retryHint string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, loginCallbackDeadline)
-	defer cancel()
-
+// scanPasteLines reads non-empty pasted lines from stdin on one goroutine
+// until EOF and closes the channel. A flow with several consent rounds starts
+// it once and shares it across rounds: a reader per round would leave the
+// previous round's scanner on stdin, where it can buffer or consume the next
+// round's line.
+func scanPasteLines(stdin io.Reader) <-chan string {
 	lines := make(chan string, 1)
 	go func() {
+		defer close(lines)
 		sc := bufio.NewScanner(stdin)
 		for sc.Scan() {
 			if line := strings.TrimSpace(sc.Text()); line != "" {
 				lines <- line
 			}
 		}
-		close(lines)
 	}()
+	return lines
+}
+
+// awaitCallback waits for the redirect query to arrive: over the local
+// listener, or as a URL pasted on stdin, delivered through lines. A nil
+// queries, lines or serveErr channel never fires, which is how a caller (or a
+// test) waits on the paste path and the deadline alone.
+//
+// A pasted line is parsed with url.Parse and only its RawQuery is used, and
+// only when it carried the callback path the daemon asked for: a URL that
+// parses to nothing, or to some other path, is warned about and the wait
+// continues, because the listener may still deliver and the pasted line may
+// simply have been a stray one. A URL whose query is in answered is skipped the
+// same way. EOF on lines only retires the paste path: a
+// browser-mode login behind an ssh -L forward has no local stdin, and its
+// listener is exactly what still answers.
+func awaitCallback(ctx context.Context, queries <-chan string, lines <-chan string, answered []string, serveErr <-chan error, stderr io.Writer, path, retryHint string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, loginCallbackDeadline)
+	defer cancel()
 
 	for {
 		select {
@@ -364,6 +388,10 @@ func awaitCallback(ctx context.Context, queries <-chan string, stdin io.Reader, 
 			u, err := url.Parse(line)
 			if err != nil || u.RawQuery == "" || u.Path != path {
 				fmt.Fprintf(stderr, "ignoring %q: not a login redirect URL\n", line)
+				continue
+			}
+			if slices.Contains(answered, u.RawQuery) {
+				fmt.Fprintln(stderr, "ignoring a redirect URL that an earlier step of this login already used")
 				continue
 			}
 			return u.RawQuery, nil

@@ -447,7 +447,7 @@ func TestLoginTimeoutNamesTheVerb(t *testing.T) {
 	for _, hint := range []string{loginRetryHint, providerRetryHint("chatgpt")} {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 		var stderr bytes.Buffer
-		_, err := awaitCallback(ctx, nil, strings.NewReader(""), nil, &stderr, "/auth/callback", hint)
+		_, err := awaitCallback(ctx, nil, scanPasteLines(strings.NewReader("")), nil, nil, &stderr, "/auth/callback", hint)
 		cancel()
 		c.Require().Error(err, "%s: the wait must not outlive its context", hint)
 		c.StrContains(err.Error(), "timed out waiting for the login callback", "%s: error text:", hint)
