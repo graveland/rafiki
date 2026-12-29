@@ -5,20 +5,35 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/adminpb"
+	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/claudetools"
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/daraja"
+	"go.graveland.dev/rafiki/pkg/darajapb"
+	"go.graveland.dev/rafiki/pkg/darajapb/darajapbconnect"
+	"go.graveland.dev/rafiki/pkg/darajapool"
 	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/executor"
+	"go.graveland.dev/rafiki/pkg/executorpb"
+	"go.graveland.dev/rafiki/pkg/executorpb/executorpbconnect"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
+	"go.graveland.dev/rafiki/pkg/upgradeconn"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"connectrpc.com/connect"
@@ -807,4 +822,395 @@ func TestClaudeToolsListingKeyedByCwd(t *testing.T) {
 		ck.Require().NoError(err, "listing for %s", cwd)
 	}
 	ck.Eq(int32(2), calls.Load(), "one listing per cwd")
+}
+
+// claudeFlagsInExtraArgs only matches a flag, never a positional value that
+// happens to spell one, and accepts both the one- and two-dash spellings.
+func TestClaudeFlagsInExtraArgs(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		want  bool
+	}{
+		{"--tools", []string{"--tools"}, true},
+		{"--tools=Skill", []string{"--tools=Skill"}, true},
+		{"-tools", []string{"-tools"}, true},
+		{"--strict-mcp-config", []string{"--strict-mcp-config"}, true},
+		{"--mcp-config with a value", []string{"--mcp-config", "/tmp/x.json"}, true},
+		{"--mcp-config=path", []string{"--mcp-config=/tmp/x.json"}, true},
+		{"a positional value named tools is not the flag", []string{"--some-flag", "tools"}, false},
+		{"a positional value named mcp-config is not the flag", []string{"prompt", "mcp-config"}, false},
+		{"a dashless strict-mcp-config is not the flag", []string{"strict-mcp-config"}, false},
+		{"--toolsets is a different flag", []string{"--toolsets"}, false},
+		{"a value looks like --tools but is positional", []string{"prompt", "--", "tools"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			ck.Eq(tc.want, claudeFlagsInExtraArgs(tc.extra), "claudeFlagsInExtraArgs(%v)", tc.extra)
+		})
+	}
+}
+
+// The cache key covers the local listing's config dir and env overrides: two
+// children in one cwd with different Claude accounts must never share an
+// inventory or a deny list, while identical spawns still share one listing.
+func TestClaudeToolsListingKeyedByConfigDirAndEnv(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	calls := stubClaudeListing(ctrl, claudeListingInventory())
+	cwd := t.TempDir()
+
+	spawn := func(configDir string, env map[string]string) string {
+		id, _, err := spawnLocalClaude(t, ctrl, func(req *protocol.SpawnRequest) {
+			req.Cwd = cwd
+			req.ConfigDir = configDir
+			req.Env = env
+		})
+		ck.Require().NoError(err, "spawn")
+		return id
+	}
+
+	spawn("/tmp/claude-a", nil)
+	ck.Eq(int32(1), calls.Load(), "first config dir lists")
+	spawn("/tmp/claude-a", nil)
+	ck.Eq(int32(1), calls.Load(), "an identical spawn shares the listing")
+	spawn("/tmp/claude-b", nil)
+	ck.Eq(int32(2), calls.Load(), "a different config dir must not share a listing")
+
+	spawn("/tmp/claude-a", map[string]string{"ANTHROPIC_AUTH_TOKEN": "token-a"})
+	ck.Eq(int32(3), calls.Load(), "an env override must not share a plain listing")
+	spawn("/tmp/claude-a", map[string]string{"ANTHROPIC_AUTH_TOKEN": "token-b"})
+	ck.Eq(int32(4), calls.Load(), "different env values must not share a listing")
+	spawn("/tmp/claude-a", map[string]string{"ANTHROPIC_AUTH_TOKEN": "token-a"})
+	ck.Eq(int32(4), calls.Load(), "the same env override shares its listing")
+
+	// nil and empty env hash and key alike, the hash is order-independent,
+	// and an executor target keys on neither config dir nor env.
+	ck.Eq(claudeListingEnvHash(nil), claudeListingEnvHash(map[string]string{}), "nil and empty env hash the same")
+	ck.Eq(claudeListingKeyFor("", "/w", false, "/cfg", nil), claudeListingKeyFor("", "/w", false, "/cfg", map[string]string{}),
+		"nil and empty env key the same")
+	ck.Eq(claudeListingEnvHash(map[string]string{"A": "1", "B": "2"}), claudeListingEnvHash(map[string]string{"B": "2", "A": "1"}),
+		"the env hash must not depend on map order")
+	ck.NotEq(claudeListingKeyFor("", "/w", false, "/cfg", map[string]string{"A": "1"}),
+		claudeListingKeyFor("", "/w", false, "/cfg", map[string]string{"A": "2"}), "different env keys differ")
+	ck.NotEq(claudeListingKeyFor("", "/w", false, "/cfg-a", nil),
+		claudeListingKeyFor("", "/w", false, "/cfg-b", nil), "different config dirs differ")
+	ck.Eq(claudeListingKeyFor("e1", "/w", false, "/cfg-a", map[string]string{"A": "1"}),
+		claudeListingKeyFor("e1", "/w", false, "/cfg-b", map[string]string{"A": "2"}),
+		"an executor listing keys on neither config dir nor env")
+}
+
+// writtenArgvClaude is a local claude stand-in that leaves a tool listing
+// alone (exit 0, not logged), records each launch's argv, announces a fixed
+// session and lives until killed.
+func writtenArgvClaude(t *testing.T) (script, logPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	script = filepath.Join(dir, "fakeclaude.sh")
+	logPath = filepath.Join(dir, "argv.log")
+	body := "#!/bin/bash\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
+		"echo \"$*\" >> \"" + logPath + "\"\n" +
+		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"sess-local\",\"model\":\"claude-opus-4-8\"}'\n" +
+		"while IFS= read -r line; do :; done\n" +
+		"while true; do sleep 0.05; done\n"
+	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake claude")
+	return script, logPath
+}
+
+// waitClaudeArgvLines waits until the fake claude has logged n launches and
+// returns them in order.
+func waitClaudeArgvLines(t *testing.T, logPath string, n int) []string {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var lines []string
+	for time.Now().Before(deadline) {
+		raw, err := os.ReadFile(logPath)
+		if err == nil {
+			lines = lines[:0]
+			for _, l := range strings.Split(string(raw), "\n") {
+				if strings.TrimSpace(l) != "" {
+					lines = append(lines, l)
+				}
+			}
+			if len(lines) >= n {
+				return lines
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %d claude launches; saw %v", n, lines)
+	return nil
+}
+
+// TestClaudeToolsLocalResumeAndRespawnKeepTheStoredSelection drives the local
+// Resume and RespawnChild call sites: each must resolve the row's stored lists
+// into argv, and a NULL row must launch with no tool flags at all.
+func TestClaudeToolsLocalResumeAndRespawnKeepTheStoredSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	stubClaudeListing(ctrl, claudeListingInventory())
+	script, logPath := writtenArgvClaude(t)
+	servers := []string{"linear/get_issue"}
+	tools := []string{"Skill"}
+	id, _, err := spawnLocalClaude(t, ctrl, func(req *protocol.SpawnRequest) {
+		req.PiBinary = script
+		req.ClaudeMCPServers = &servers
+		req.ClaudeTools = &tools
+	})
+	ck.Require().NoError(err, "spawn")
+
+	assertSelected := func(line, phase string) {
+		t.Helper()
+		ck.StrContains(line, "--tools=Skill ", "%s: --tools", phase)
+		ck.StrContains(line, "mcp__claude_ai_Claude_Docs", "%s: the unselected server is denied", phase)
+		ck.StrContains(line, "mcp__claude_ai_Linear__list_issues", "%s: the other Linear tools are denied", phase)
+		ck.NotStrContains(line, "mcp__claude_ai_Linear__get_issue", "%s: the chosen Linear tool stays", phase)
+		ck.NotStrContains(line, "--strict-mcp-config", "%s: a partial selection is deny-only", phase)
+	}
+	assertUnchanged := func(line, phase string) {
+		t.Helper()
+		ck.NotStrContains(line, "--tools", "%s: a NULL row carries no --tools", phase)
+		ck.NotStrContains(line, "--strict-mcp-config", "%s: a NULL row carries no --strict-mcp-config", phase)
+		ck.NotStrContains(line, "mcp__", "%s: a NULL row denies no MCP server", phase)
+		ck.StrContains(line, "--disallowedTools AskUserQuestion", "%s: only AskUserQuestion is disallowed", phase)
+	}
+	awaitSession := func() {
+		t.Helper()
+		awaitWithin(t, 5*time.Second, "the child session id is recorded", func() bool {
+			snap, ok := ctrl.st.Get(id)
+			return ok && snap.SessionID != ""
+		})
+	}
+	killAndWait := func() {
+		t.Helper()
+		killCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, err := ctrl.Kill(killCtx, id, time.Second, 500*time.Millisecond)
+		ck.Require().NoError(err, "kill")
+		waitForExited(t, ctrl.st, id, 5*time.Second)
+	}
+
+	assertSelected(waitClaudeArgvLines(t, logPath, 1)[0], "spawn")
+	awaitSession()
+
+	killAndWait()
+	_, err = ctrl.Resume(t.Context(), id, "")
+	ck.Require().NoError(err, "resume")
+	assertSelected(waitClaudeArgvLines(t, logPath, 2)[1], "resume")
+	awaitSession()
+
+	killAndWait()
+	_, err = ctrl.RespawnChild(t.Context(), id, "")
+	ck.Require().NoError(err, "respawn")
+	assertSelected(waitClaudeArgvLines(t, logPath, 3)[2], "respawn")
+	awaitSession()
+
+	// A row written before the feature carries nil lists and launches unchanged.
+	killAndWait()
+	ck.Require().NoError(ctrl.st.Update(id, func(s *childstore.Session) {
+		s.ClaudeMCPServers = nil
+		s.ClaudeTools = nil
+	}), "clear the stored selection")
+	_, err = ctrl.Resume(t.Context(), id, "")
+	ck.Require().NoError(err, "resume of a NULL row")
+	assertUnchanged(waitClaudeArgvLines(t, logPath, 4)[3], "NULL row resume")
+}
+
+// claudeIntentOnlyStore is a ChildStore that accepts daraja launch intents:
+// enough for claudeRunnerWithContext's commitDarajaLaunch without a database.
+type claudeIntentOnlyStore struct{}
+
+func (claudeIntentOnlyStore) Upsert(context.Context, childstore.ChildRecord) error { return nil }
+func (claudeIntentOnlyStore) Delete(context.Context, string) error                 { return nil }
+func (claudeIntentOnlyStore) List(context.Context) ([]childstore.ChildRecord, error) {
+	return nil, nil
+}
+func (claudeIntentOnlyStore) NameHolder(context.Context, string, string, string) (string, string, bool, error) {
+	return "", "", false, nil
+}
+func (claudeIntentOnlyStore) AdoptOwnership(context.Context, string, string) error { return nil }
+func (claudeIntentOnlyStore) IsClosed(context.Context, string) (bool, error)       { return false, nil }
+func (claudeIntentOnlyStore) CommitDarajaIntent(context.Context, childstore.ChildRecord, string, bool) error {
+	return nil
+}
+
+// claudeToolsFakeAdmin serves a routed launch's AdminService: a canned tool
+// listing and a Launch that captures the ChildSpec and completes the reverse
+// dial so darajapool.Launch succeeds.
+type claudeToolsFakeAdmin struct {
+	adminpbconnect.UnimplementedAdminServiceHandler
+	addr  string
+	pool  *darajapool.Pool
+	mu    sync.Mutex
+	specs []*darajapb.ClaudeParams
+	conns []net.Conn
+}
+
+func (a *claudeToolsFakeAdmin) ListClaudeTools(context.Context, *connect.Request[adminpb.ListClaudeToolsRequest]) (*connect.Response[adminpb.ListClaudeToolsResponse], error) {
+	return connect.NewResponse(&adminpb.ListClaudeToolsResponse{
+		Servers: []*adminpb.ClaudeMcpServer{
+			{Name: "claude_ai_Claude_Docs", Status: "connected", Tools: []*adminpb.ClaudeTool{{Name: "search_docs", Bytes: 11}}},
+			{Name: "claude_ai_Linear", Status: "connected", Tools: []*adminpb.ClaudeTool{
+				{Name: "list_issues", Bytes: 10}, {Name: "get_issue", Bytes: 9},
+			}},
+		},
+	}), nil
+}
+
+func (a *claudeToolsFakeAdmin) Launch(ctx context.Context, req *connect.Request[adminpb.LaunchRequest]) (*connect.Response[adminpb.LaunchResponse], error) {
+	a.mu.Lock()
+	a.specs = append(a.specs, req.Msg.GetSpec().GetClaude())
+	a.mu.Unlock()
+	id := req.Msg.GetChildId()
+	ready := make(chan struct{}, 1)
+	unsub := a.pool.OnConnect(func(cid string) {
+		if cid == id {
+			select {
+			case ready <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsub()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", a.addr)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	hdr := http.Header{"Authorization": {"Ticket " + req.Msg.GetTicket()}}
+	hdr.Set(upgradeconn.HeaderChildID, id)
+	up, _, err := upgradeconn.Dial(conn, upgradeconn.Daraja, a.addr, hdr)
+	if err != nil {
+		_ = conn.Close()
+		return nil, connect.NewError(connect.CodeUnavailable, err)
+	}
+	a.mu.Lock()
+	a.conns = append(a.conns, conn)
+	a.mu.Unlock()
+	p, h := darajapbconnect.NewDarajaServiceHandler(claudeToolsFakeRelay{})
+	mux := http.NewServeMux()
+	mux.Handle(p, h)
+	go func() { defer conn.Close(); _ = daraja.ServeInverted(up, mux) }()
+	select {
+	case <-ready:
+	case <-ctx.Done():
+		return nil, connect.NewError(connect.CodeDeadlineExceeded, ctx.Err())
+	case <-time.After(5 * time.Second):
+		return nil, connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
+	}
+	return connect.NewResponse(&adminpb.LaunchResponse{Pid: 100, Pgid: 100}), nil
+}
+
+func (a *claudeToolsFakeAdmin) launchSpecs() []*darajapb.ClaudeParams {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]*darajapb.ClaudeParams(nil), a.specs...)
+}
+
+func (a *claudeToolsFakeAdmin) closeConns() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, c := range a.conns {
+		_ = c.Close()
+	}
+	a.conns = nil
+}
+
+type claudeToolsFakeRelay struct {
+	darajapbconnect.UnimplementedDarajaServiceHandler
+}
+
+func (claudeToolsFakeRelay) Relay(ctx context.Context, stream *connect.BidiStream[darajapb.RelayRequest, darajapb.RelayResponse]) error {
+	if err := stream.Send(&darajapb.RelayResponse{}); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection drives
+// claudeRunnerWithContext through the executor-routed path: the ChildSpec the
+// executor receives must carry the resolved ToolSelection, and the launch
+// record an abort restart reads must hold the same selection.
+func TestClaudeToolsRoutedLaunchResolvesAndRecordsSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_URL", "")
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{}}`))
+	ctrl := newTestController(t)
+	ctrl.children = claudeIntentOnlyStore{}
+	root := t.TempDir()
+	const execID = "exec-tools"
+	const ownerID = "owner-1"
+
+	reg := darajapool.NewRegistry()
+	remote := darajapool.New(reg)
+	relayHTTP := httptest.NewServer(remote.UpgradeHandler())
+	t.Cleanup(relayHTTP.Close)
+	addr := strings.TrimPrefix(relayHTTP.URL, "http://")
+	ctrl.WireDaraja(remote, reg, addr)
+
+	admin := &claudeToolsFakeAdmin{addr: addr, pool: remote}
+	t.Cleanup(admin.closeConns)
+	execSrv := executor.NewServer(executor.Options{Root: root, LaunchKinds: []string{"claude"}, NoLSP: true})
+	t.Cleanup(func() { _ = execSrv.Close() })
+	mux := http.NewServeMux()
+	mux.Handle(adminpbconnect.NewAdminServiceHandler(admin))
+	mux.Handle(executorpbconnect.NewExecutorServiceHandler(execSrv))
+	pool := execpool.New(nil)
+	ctrl.execPoolConn = pool
+	ctrl.execPool = &fakePool{live: []execpool.LiveExecutor{{
+		Executor: executors.Executor{ID: execID, OwnerUserID: ownerID, Enabled: true},
+		Describe: &executorpb.DescribeResponse{LaunchKinds: []string{"claude"}},
+	}}}
+	connected := make(chan struct{}, 1)
+	pool.SetOnConnect(func(string) {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+	})
+	ticket, err := pool.Tickets().Mint(execpool.TicketGrant{
+		ExecutorID: execID, Owner: ownerID, OwnerUserID: ownerID, MachineName: "tools-machine",
+	})
+	ck.Require().NoError(err, "mint ticket")
+	host, guest := net.Pipe()
+	t.Cleanup(func() { _ = host.Close(); _ = guest.Close() })
+	go func() { _ = pool.ServeConn(t.Context(), host) }()
+	go func() {
+		_ = execpool.Connect(t.Context(), execpool.ConnectOptions{Conn: guest, Ticket: ticket, Handler: mux})
+	}()
+	select {
+	case <-connected:
+	case <-time.After(5 * time.Second):
+		t.Fatal("executor did not connect")
+	}
+
+	servers := []string{"claude_docs"}
+	tools := []string{"Skill"}
+	req := protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: root, NoSession: true,
+		Executors:        []string{childstore.ExecutorSetAll},
+		ClaudeMCPServers: &servers,
+		ClaudeTools:      &tools,
+	}
+	childID := uniqueForkName("routed-tools")
+	runner, err := ctrl.claudeRunnerWithContext(t.Context(), req, childID, "owner-1", ownerID, nil, nil)
+	ck.Require().NoError(err, "routed claude launch")
+	ck.Require().NotNil(runner, "routed launch returned no runner")
+
+	specs := admin.launchSpecs()
+	ck.Require().Len(specs, 1, "admin Launch specs")
+	ts := specs[0].GetToolSelection()
+	ck.Require().NotNil(ts, "ChildSpec.Claude.ToolSelection must carry the resolved selection")
+	ck.Require().NotNil(ts.GetTools(), "the tools allowlist")
+	ck.EqDiff([]string{"Skill"}, ts.GetTools().GetNames(), "tools")
+	ck.False(ts.GetStrictMcp(), "a partial selection is deny-only")
+	ck.EqDiff([]string{"mcp__claude_ai_Linear"}, ts.GetDeny(), "deny")
+
+	rec := ctrl.launchedClaudeToolSelection(childID)
+	ck.Require().NotNil(rec, "the routed launch must record its selection for an abort restart")
+	ck.Require().NotNil(rec.Tools, "recorded tools")
+	ck.EqDiff([]string{"Skill"}, *rec.Tools, "recorded tools")
+	ck.False(rec.StrictMCP, "recorded strict_mcp")
+	ck.EqDiff([]string{"mcp__claude_ai_Linear"}, rec.Deny, "recorded deny")
 }

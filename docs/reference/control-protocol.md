@@ -4464,7 +4464,10 @@ selection rides `ClaudeParams.tool_selection` and is recorded per live child
 (`Controller.darajaClaudeAbortSpec`) without running a new listing.
 
 The listing cache lives on the Controller: key is executor id, cwd and
-passthrough; an entry answers until it is 10 minutes old; concurrent requests
+passthrough, plus, for a local listing (no executor), the child's config dir
+and a sorted sha256 of its env overrides (nil and empty hash alike), because
+two children in one cwd with different Claude accounts can load different
+servers. An entry answers until it is 10 minutes old; concurrent requests
 for one key share one run; the run is bounded by 45 seconds and is not attached
 to any one caller's cancellation, so a caller that gives up leaves it running
 for the others; a failure is never cached; an executor's entries drop when it

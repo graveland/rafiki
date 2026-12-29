@@ -10,6 +10,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -45,11 +47,53 @@ const (
 // claudeToolListingKey identifies one cached listing: which machine (an
 // executor id, or "" for the daemon's own), the directory whose Claude Code
 // configuration is read, and whether the listing uses the subscription
-// credential.
+// credential. A local listing (executor "") also keys on the child's config
+// dir and a hash of its env overrides: two children in one cwd with different
+// Claude accounts can load different servers, so one account's inventory must
+// never answer for the other. An executor listing reads the executor's own
+// environment, so its key carries neither.
 type claudeToolListingKey struct {
 	executor    string
 	cwd         string
 	passthrough bool
+	configDir   string
+	envHash     string
+}
+
+// claudeListingKeyFor builds the key for one listing target. For a local
+// target (executor "") it includes the config dir and a hash of the env
+// overrides, sorted so the same map always hashes the same and nil and empty
+// hash alike.
+func claudeListingKeyFor(executorID, cwd string, passthrough bool, configDir string, env map[string]string) claudeToolListingKey {
+	key := claudeToolListingKey{executor: executorID, cwd: cwd, passthrough: passthrough}
+	if executorID == "" {
+		key.configDir = configDir
+		key.envHash = claudeListingEnvHash(env)
+	}
+	return key
+}
+
+// claudeListingEnvHash hashes the child's env overrides: names sorted, each
+// name and value separated by NUL (an env value cannot contain NUL). A nil or
+// empty map hashes the same, the empty string.
+func claudeListingEnvHash(env map[string]string) string {
+	if len(env) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(env))
+	for k := range env {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte(0)
+		b.WriteString(env[k])
+		b.WriteByte(0)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return hex.EncodeToString(sum[:])
 }
 
 // claudeListingTarget is everything one listing run needs: the cache key,
@@ -366,6 +410,11 @@ func chooseClaudeTools(kind, parentChildID, workspaceTools string, servers, tool
 // counts: one or two leading dashes, and the --flag=value form.
 func claudeFlagsInExtraArgs(extra []string) bool {
 	for _, a := range extra {
+		// A positional value is not a flag: require a leading dash before
+		// comparing, so "--some-flag tools" never reads as --tools.
+		if !strings.HasPrefix(a, "-") {
+			continue
+		}
 		bare := strings.TrimLeft(a, "-")
 		for _, flag := range []string{"tools", "strict-mcp-config", "mcp-config"} {
 			if bare == flag || strings.HasPrefix(bare, flag+"=") {
@@ -417,13 +466,10 @@ func (c *Controller) resolveClaudeLaunch(ctx context.Context, req *protocol.Spaw
 	var inv *claudetools.Inventory
 	if claudetools.NeedsInventory(sel) {
 		target := claudeListingTarget{
-			key: claudeToolListingKey{
-				executor: executorID,
-				cwd:      req.Cwd,
+			key: claudeListingKeyFor(executorID, req.Cwd,
 				// A local launch always carries the proxy token, so only an
 				// executor-bound child's listing follows the billing choice.
-				passthrough: executorID != "" && claudePassthroughAuth(*req),
-			},
+				executorID != "" && claudePassthroughAuth(*req), req.ConfigDir, req.Env),
 			model:     req.Model,
 			binary:    req.PiBinary,
 			configDir: req.ConfigDir,
@@ -432,9 +478,9 @@ func (c *Controller) resolveClaudeLaunch(ctx context.Context, req *protocol.Spaw
 		var err error
 		inv, _, err = c.claudeToolInventory(ctx, target, false)
 		if err != nil {
-			// The listing's own details stay in the log; the spawn warning
+			// The listing's own details stay out of the log; the spawn warning
 			// Resolve adds is the generic one a caller should act on.
-			slog.Warn("claude tool listing failed", "child", childID, "executor", executorID, "error", err)
+			slog.Warn("claude tool listing failed", "child", childID, "executor", executorID)
 			inv = nil
 		}
 	}
@@ -496,11 +542,8 @@ func (c *Controller) ListClaudeTools(ctx context.Context, childID string, refres
 		}
 	}
 	target := claudeListingTarget{
-		key: claudeToolListingKey{
-			executor:    executorID,
-			cwd:         snap.Cwd,
-			passthrough: executorID != "" && claudePassthroughAuth(protocol.SpawnRequest{Model: snap.Model}),
-		},
+		key: claudeListingKeyFor(executorID, snap.Cwd,
+			executorID != "" && claudePassthroughAuth(protocol.SpawnRequest{Model: snap.Model}), snap.ConfigDir, nil),
 		model:     snap.Model,
 		binary:    snap.PiBinary,
 		configDir: snap.ConfigDir,
