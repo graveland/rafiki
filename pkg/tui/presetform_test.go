@@ -316,10 +316,19 @@ func TestPresetFormBudgetBlankZeroAndRefusal(t *testing.T) {
 	ck.Eq("", problem, "row() refused a zero budget")
 	ck.True(got.MaxCost != nil && *got.MaxCost == 0, "0 did not survive as no limit: %v", got.MaxCost)
 
-	f = newPresetForm(base)
 	f.inputs[presetFieldBudget].SetValue("lots")
 	_, problem = f.row()
 	ck.StrContains(problem, "budget", "a non-numeric budget was not refused")
+}
+
+// The budget hint keeps the three states apart: blank is unset, 0 is no limit.
+func TestPresetFormNamesWhatBlankMeansForTheBudgetRow(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newPresetForm(filledPresetRow(t, presets.KindFundi))
+	f.focus = presetFieldBudget
+	hint := f.rowHint()
+	ck.StrContains(hint, "blank: unset", "the budget hint does not say blank is unset: %q", hint)
+	ck.StrContains(hint, "0: no limit", "the budget hint does not say 0 is no limit: %q", hint)
 }
 
 // A whole-number row takes a blank (unset) or a number from 0, and refuses
@@ -401,6 +410,29 @@ func TestPresetFormKeptLineCountsUntouchedFields(t *testing.T) {
 	ck.StrContains(line, "system prompt", "kept line does not name the system prompt: %q", line)
 	ck.StrContains(line, "appended prompt", "kept line does not name the appended prompt: %q", line)
 	ck.Eq("", newPresetForm(nil).keptLine(), "a fresh form claims it keeps something")
+}
+
+// The kept line names only what the save really keeps: row() clears the system
+// prompt for the kinds that cannot carry one, so the line must not promise it
+// there.
+func TestPresetFormKeptLineFollowsTheKindsClearingOfTheSystemPrompt(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := filledPresetRow(t, presets.KindFundi)
+	row.SystemPrompt = "be brief"
+	f := newPresetForm(row)
+	ck.StrContains(f.keptLine(), "a system prompt", "the fundi form hides the prompt it keeps")
+
+	for _, kind := range []string{presets.KindClaude, presets.KindScript} {
+		f.kindIx = indexOfString(presetKinds, kind)
+		line := f.keptLine()
+		ck.NotStrContains(line, "system prompt",
+			"the %s form promises a system prompt its save clears: %q", kind, line)
+		ck.StrContains(line, "appended prompt",
+			"the %s form lost the appended prompt, which every kind keeps: %q", kind, line)
+	}
+
+	f.kindIx = indexOfString(presetKinds, presets.KindFundi)
+	ck.StrContains(f.keptLine(), "a system prompt", "changing the kind back did not restore the kept system prompt")
 }
 
 // A kind's hidden rows are not drawn, and the ring steps over them.

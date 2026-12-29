@@ -626,6 +626,75 @@ func TestPresetsPaneEnterDoesNotSaveAndASaveInFlightIgnoresKeys(t *testing.T) {
 	ck.True(c.presets.form == nil, "the save's answer did not close the form")
 }
 
+// A capital D is a character the operator is typing, not a verb, on every
+// form but the gone refusal: a text row that cannot receive it loses text.
+func TestPresetsPaneCapitalDIsTypableInATextRow(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakePresets{rows: presetRowFixture()}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+
+	// A new form starts on the name row, which takes text.
+	presetPress(c, "n")
+	ck.Require().NotNil(c.presets.form, "n did not open the form")
+	typeText(c, "Draft a roster")
+	ck.Eq("Draft a roster", c.presets.form.inputs[presetFieldName].Value(),
+		"a capital D did not reach the name row")
+
+	// An ordinary edit form: the description row takes text, and D must not
+	// turn the form into a duplicate.
+	presetPress(c, "esc")
+	presetPress(c, "y")
+	ck.Require().True(c.presets.form == nil, "esc then y did not discard the new form")
+	selectPreset(t, c, "alpha")
+	presetPress(c, "e")
+	ck.Require().NotNil(c.presets.form, "e did not open the edit form")
+	form := c.presets.form
+	ck.Eq(presetFieldDescription, form.focus, "the edit form does not open on the description row")
+	before := form.inputs[presetFieldDescription].Value()
+	typeText(c, "Draft")
+	ck.Eq(before+"Draft", form.inputs[presetFieldDescription].Value(), "a capital D did not reach the description row")
+	ck.True(c.presets.form == form && form.original != nil,
+		"a capital D turned the edit form into a duplicate")
+	ck.Eq("alpha", form.original.GetName(), "the edit form's original changed")
+
+	// A duplicated form: the name is text again.
+	presetPress(c, "esc")
+	presetPress(c, "y")
+	ck.Require().True(c.presets.form == nil, "esc then y did not discard the edit")
+	selectPreset(t, c, "alpha")
+	presetPress(c, "D")
+	ck.Require().NotNil(c.presets.form, "D on the list did not duplicate")
+	typeText(c, "D")
+	ck.Eq("D", c.presets.form.inputs[presetFieldName].Value(), "a capital D did not reach the duplicate's name row")
+	ck.True(c.presets.form.original == nil, "typing a capital D turned the duplicate back into an edit")
+}
+
+// A paste is a second way into the form's inputs, so it is dropped while a
+// save runs exactly as the keys are.
+func TestPresetsPanePasteIsIgnoredWhileASaveRuns(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := &fakePresets{rows: presetRowFixture()}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	selectPreset(t, c, "alpha")
+	presetPress(c, "e")
+	ck.Require().NotNil(c.presets.form, "e did not open the edit form")
+	form := c.presets.form
+	before := form.inputs[form.focusRow()].Value()
+
+	_, save := c.Update(ctrlKey('s'))
+	ck.Require().NotNil(save, "ctrl+s issued no save")
+	ck.True(c.presets.busy, "the pane is not busy while a save runs")
+
+	c.Update(tea.PasteMsg{Content: "pasted-mid-save"})
+
+	ck.Eq(before, form.inputs[form.focusRow()].Value(), "a paste edited the form while its save ran")
+	ck.Eq("", c.ta.Value(), "the paste leaked into the prompt box behind the pane")
+	delivered(t, c, save)
+	ck.True(c.presets.form == nil, "the save's answer did not close the form")
+}
+
 // ── helpers ─────────────────────────────────────────────────────────────────
 
 // presetPress sends one key through the cockpit's own Update path, so the modal

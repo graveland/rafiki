@@ -598,7 +598,10 @@ func (f *presetForm) keptLine() string {
 	if n := len(f.draft.GetPins()); n > 0 {
 		parts = append(parts, pluralCount(n, "pin"))
 	}
-	if f.draft.GetSystemPrompt() != "" {
+	// row() clears the system prompt for the kinds that cannot carry one, so
+	// the line must not promise to keep it there. The appended prompt survives
+	// every kind.
+	if f.draft.GetSystemPrompt() != "" && f.kind() == presets.KindFundi {
 		parts = append(parts, "a system prompt")
 	}
 	if f.draft.GetAppendSystemPrompt() != "" {
@@ -631,7 +634,7 @@ func (f *presetForm) rowHint() string {
 	switch f.focusRow() {
 	case presetFieldName:
 		if f.original != nil {
-			return "the name is fixed while editing; duplicate to save under another name"
+			return "the name is fixed while editing"
 		}
 	case presetFieldSecrets:
 		return "blank: not set · none: no secrets · a comma list: those patterns"
@@ -640,7 +643,7 @@ func (f *presetForm) rowHint() string {
 	case presetFieldProviderKeys:
 		return "blank: not set · none: no provider key · provider/name pairs"
 	case presetFieldBudget:
-		return "blank: no limit · 0: no limit"
+		return "blank: unset · 0: no limit"
 	case presetFieldMaxDepth, presetFieldMaxChildren:
 		return "blank: not set"
 	case presetFieldExecutor:
@@ -739,7 +742,7 @@ func (f *presetForm) view(width int) string {
 		b.WriteString("\n")
 	}
 	hint := "⏎ next row · ctrl+s save · ⇥ next row · ←/→ change a choice · ctrl+f pick a model · esc cancel"
-	if f.original != nil || f.gone {
+	if f.gone {
 		hint += " · D duplicate"
 	}
 	b.WriteString("\n")

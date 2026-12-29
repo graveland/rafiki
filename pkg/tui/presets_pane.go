@@ -342,6 +342,14 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		return nil
 	}
+	// D duplicates the draft into a new preset, but ONLY on the gone refusal
+	// the save raised: on every other form a capital D is a character the
+	// operator is typing into a text row, and swallowing it would make it
+	// untypeable in every field of the form.
+	if key == "D" && f.gone {
+		f.becomeDuplicate()
+		return textinput.Blink
+	}
 	switch key {
 	case "esc":
 		if f.hasChanges() {
@@ -391,12 +399,6 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 		c.picker = newModelPicker(f.kind(), strings.TrimSpace(f.inputs[presetFieldModel].Value()),
 			rows, loaded, c.modelsErr[f.kind()], c.modelView, pickerPresetForm)
 		return tea.Batch(c.fetchModelsCmd(f.kind()), textinput.Blink)
-	case "D":
-		if f.original != nil || f.gone {
-			f.becomeDuplicate()
-			return textinput.Blink
-		}
-		return nil
 	}
 	row := f.focusRow()
 	if row.choiceRow() || f.locked(row) {
@@ -433,6 +435,11 @@ func (c *Cockpit) answerPresetDelete(answer string) tea.Cmd {
 // a choice row and the delete confirmation swallow it rather than let it land
 // in the prompt box behind the pane.
 func (p *presetsPane) paste(content string) tea.Cmd {
+	if p.busy {
+		// A save is in flight: its answer belongs to the row already sent, so
+		// a paste into the form behind it is dropped exactly as a keystroke is.
+		return nil
+	}
 	switch {
 	case p.form != nil:
 		return p.form.paste(content)
