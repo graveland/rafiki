@@ -138,7 +138,7 @@ connector calls are how a claude child creates them.
 Add a server for one agent with `rafiki create --claude-mcp-servers` (or
 `rafiki settings <id>` for a live one), and for a preset's seats in the preset
 file's `claude_mcp_servers`/`claude_tools` or with `rafiki preset put
---claude-mcp-servers`/`--claude-tools`. See [Calling up Claude Code's own
+--claude-mcp-servers`/`--claude-tools`. See [Claude Code's own
 tools](agents.md#claude-codes-own-tools) for the precedence and the examples.
 `mcp_servers` is a different setting: it selects the MCP servers rafiki
 provides to the child, never Claude Code's own.
