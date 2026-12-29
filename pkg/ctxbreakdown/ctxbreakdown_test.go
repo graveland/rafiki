@@ -381,6 +381,49 @@ func TestToolResultsNamedByCall(t *testing.T) {
 	c.True(labels["unknown"], "Largest labels an unmatched result unknown")
 }
 
+func TestToolResultNestedOpaqueIsReported(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	document := json.RawMessage(`{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"QUJD"}}`)
+	toolRef := json.RawMessage(`{"type":"tool_reference","tool_name":"search"}`)
+	path := []*conv.Node{
+		node(0, msg.Assistant,
+			msg.ToolUse{ID: "t1", Name: "read_file", Input: json.RawMessage(`{"path":"a"}`)},
+			msg.ToolUse{ID: "t2", Name: "search", Input: json.RawMessage(`{"q":"x"}`)},
+		),
+		node(1, msg.User,
+			msg.ToolResult{ToolUseID: "t1", Content: []msg.Block{
+				msg.Text{Text: "file body"},
+				msg.Opaque{Provider: msg.DialectAnthropic, Raw: document},
+			}},
+			msg.ToolResult{ToolUseID: "t2", Content: []msg.Block{
+				msg.Opaque{Provider: msg.DialectAnthropic, Raw: toolRef},
+			}},
+		),
+	}
+
+	rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+	c.NoError(err, "Measure")
+
+	results := findGroup(rep, "conversation", "tool-results", "")
+	c.NotNil(results, "tool-results group")
+	c.Eq(2, results.Count, "result count")
+	read := findItem(results, "read_file")
+	c.NotNil(read, "read_file item")
+	wantRead := int64(len("file body") + len(document))
+	c.Eq(wantRead, read.Bytes, "nested opaque bytes are included in the result size")
+	search := findItem(results, "search")
+	c.NotNil(search, "a nested opaque-only result is reported, not dropped")
+	c.Eq(int64(len(toolRef)), search.Bytes, "opaque-only result bytes are its Raw length")
+	wantTotal := wantRead + int64(len(toolRef))
+	c.Eq(wantTotal, results.Bytes, "group bytes include every nested opaque block")
+	c.Eq(wantTotal/4, results.Tokens, "group tokens reflect the nested opaque size")
+	c.True(search.Tokens > 0, "opaque-only result has tokens")
+
+	other := findGroup(rep, "conversation", "other", "")
+	c.Nil(other, "a nested opaque block stays in tool-results, not other")
+}
+
 func TestClearBoundaryNotCounted(t *testing.T) {
 	c := assert.NewAborting(t)
 
@@ -417,7 +460,10 @@ func TestNoContentInReport(t *testing.T) {
 			msg.Thinking{Text: secret + " think"},
 			msg.ToolUse{ID: "t1", Name: "bash", Input: json.RawMessage(`{"cmd":"` + secret + `"}`)},
 		),
-		node(2, msg.User, msg.ToolResult{ToolUseID: "t1", Content: []msg.Block{msg.Text{Text: secret + " result"}}}),
+		node(2, msg.User, msg.ToolResult{ToolUseID: "t1", Content: []msg.Block{
+			msg.Text{Text: secret + " result"},
+			msg.Opaque{Provider: msg.DialectAnthropic, Raw: json.RawMessage(`{"x":"` + secret + `"}`)},
+		}}),
 		node(3, msg.User, msg.Opaque{Provider: msg.DialectAnthropic, Raw: json.RawMessage(`{"x":"` + secret + `"}`)}),
 	}
 

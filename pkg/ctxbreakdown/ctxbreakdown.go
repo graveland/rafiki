@@ -433,18 +433,14 @@ func (m *measurer) toolResult(node *conv.Node, t msg.ToolResult) {
 	var size int64
 	for _, b := range t.Content {
 		switch v := b.(type) {
-		case msg.Text:
-			size += int64(len(v.Text))
-		case *msg.Text:
-			if v != nil {
-				size += int64(len(v.Text))
-			}
 		case msg.Image:
 			m.image()
 		case *msg.Image:
 			if v != nil {
 				m.image()
 			}
+		default:
+			size += toolResultBlockSize(b)
 		}
 	}
 	g := m.table.add(sectionConversation, "tool-results", "", size)
@@ -455,6 +451,55 @@ func (m *measurer) toolResult(node *conv.Node, t msg.ToolResult) {
 		bytes:   size,
 		key:     groupKey{section: sectionConversation, kind: "tool-results"},
 	})
+}
+
+// toolResultBlockSize measures one block nested in a tool result. Images are
+// counted as images by toolResult and contribute no bytes; every other block
+// type contributes its measurable text or raw size so unrecognised content
+// (a document or tool_reference decoded as Opaque) is reported, never dropped.
+func toolResultBlockSize(b msg.Block) int64 {
+	switch v := b.(type) {
+	case msg.Text:
+		return int64(len(v.Text))
+	case *msg.Text:
+		if v != nil {
+			return int64(len(v.Text))
+		}
+	case msg.Opaque:
+		return int64(len(v.Raw))
+	case *msg.Opaque:
+		if v != nil {
+			return int64(len(v.Raw))
+		}
+	case msg.Thinking:
+		return int64(len(v.Text))
+	case *msg.Thinking:
+		if v != nil {
+			return int64(len(v.Text))
+		}
+	case msg.ToolUse:
+		return int64(len(v.Name) + len(v.Input))
+	case *msg.ToolUse:
+		if v != nil {
+			return int64(len(v.Name) + len(v.Input))
+		}
+	case msg.ToolResult:
+		return toolResultContentSize(v.Content)
+	case *msg.ToolResult:
+		if v != nil {
+			return toolResultContentSize(v.Content)
+		}
+	}
+	return 0
+}
+
+// toolResultContentSize sums toolResultBlockSize over a nested block list.
+func toolResultContentSize(blocks []msg.Block) int64 {
+	var size int64
+	for _, b := range blocks {
+		size += toolResultBlockSize(b)
+	}
+	return size
 }
 
 func (m *measurer) image() {
