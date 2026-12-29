@@ -317,6 +317,12 @@ client.untag(&pb::UntagRequest { tag_id: tag.tag_id }).await?; // tombstone
 `get_child` and `list_children` return `ChildSummary`; its `parent_child_id` names the
 child that spawned it and is empty for a top-level child.
 
+`get_context_breakdown` describes an agent's last completed request:
+`prompt_tokens`, `overhead_tokens`, `context_window`, `context_warning_tokens`
+(the prompt size at which the existing context warning fires; 0 when it is off
+or the window is unknown), the groups it splits into, the largest single blocks
+of the conversation, and the current overhead warning.
+
 `list_children` takes the raw `ListChildrenRequest`, so `scope` is whatever the
 caller sets on it: `ListScope::Subtree` (a child credential's own subtree, the
 default for `Unspecified`), or `ListScope::Owner` (every agent its owner owns —

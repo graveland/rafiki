@@ -775,7 +775,10 @@ class Client:
 
         ``prompt_tokens`` is what the provider reported (0 when it reported
         nothing), ``overhead_tokens`` is what the request carried before any
-        conversation, and each group's ``tokens`` is an estimate sharing the
+        conversation, ``context_window`` is the model's window (0 when unknown),
+        ``context_warning_tokens`` is the prompt size at which the existing
+        context warning fires (0 when that warning is off or the window is
+        unknown), and each group's ``tokens`` is an estimate sharing the
         reported total out by size. ``warning`` is the current overhead
         warning, empty when there is none.
 

@@ -3047,9 +3047,15 @@ type GetContextBreakdownResponse struct {
 	Groups        []*ContextGroup   `protobuf:"bytes,4,rep,name=groups,proto3" json:"groups,omitempty"`
 	Largest       []*ContextLargest `protobuf:"bytes,5,rep,name=largest,proto3" json:"largest,omitempty"`
 	// warning is the current overhead warning, empty when there is none.
-	Warning       string `protobuf:"bytes,6,opt,name=warning,proto3" json:"warning,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Warning string `protobuf:"bytes,6,opt,name=warning,proto3" json:"warning,omitempty"`
+	// context_warning_tokens is the prompt size at which the daemon warns the
+	// agent that its context is filling up; 0 when the warning is off or the
+	// model's window is unknown. This is the existing context warning
+	// (agents.context_warning, the child's own ContextWarning or the adaptive
+	// default), not the overhead warning above.
+	ContextWarningTokens int64 `protobuf:"varint,7,opt,name=context_warning_tokens,json=contextWarningTokens,proto3" json:"context_warning_tokens,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *GetContextBreakdownResponse) Reset() {
@@ -3122,6 +3128,13 @@ func (x *GetContextBreakdownResponse) GetWarning() string {
 		return x.Warning
 	}
 	return ""
+}
+
+func (x *GetContextBreakdownResponse) GetContextWarningTokens() int64 {
+	if x != nil {
+		return x.ContextWarningTokens
+	}
+	return 0
 }
 
 // PrefillRead is one pre-fill entry; start/end are 1-based inclusive
@@ -28617,14 +28630,15 @@ const file_rafiki_v1_control_proto_rawDesc = "" +
 	"\aordinal\x18\x01 \x01(\x05R\aordinal\x12\x14\n" +
 	"\x05label\x18\x02 \x01(\tR\x05label\x12\x14\n" +
 	"\x05bytes\x18\x03 \x01(\x03R\x05bytes\x12\x16\n" +
-	"\x06tokens\x18\x04 \x01(\x03R\x06tokens\"\x92\x02\n" +
+	"\x06tokens\x18\x04 \x01(\x03R\x06tokens\"\xc8\x02\n" +
 	"\x1bGetContextBreakdownResponse\x12#\n" +
 	"\rprompt_tokens\x18\x01 \x01(\x03R\fpromptTokens\x12'\n" +
 	"\x0foverhead_tokens\x18\x02 \x01(\x03R\x0eoverheadTokens\x12%\n" +
 	"\x0econtext_window\x18\x03 \x01(\x05R\rcontextWindow\x12/\n" +
 	"\x06groups\x18\x04 \x03(\v2\x17.rafiki.v1.ContextGroupR\x06groups\x123\n" +
 	"\alargest\x18\x05 \x03(\v2\x19.rafiki.v1.ContextLargestR\alargest\x12\x18\n" +
-	"\awarning\x18\x06 \x01(\tR\awarning\"I\n" +
+	"\awarning\x18\x06 \x01(\tR\awarning\x124\n" +
+	"\x16context_warning_tokens\x18\a \x01(\x03R\x14contextWarningTokens\"I\n" +
 	"\vPrefillRead\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x14\n" +
 	"\x05start\x18\x02 \x01(\x05R\x05start\x12\x10\n" +

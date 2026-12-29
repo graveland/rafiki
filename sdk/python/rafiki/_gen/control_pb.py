@@ -1184,6 +1184,7 @@ class GetContextBreakdownResponse:
     groups: list[ContextGroup] = dataclasses.field(default_factory=list)
     largest: list[ContextLargest] = dataclasses.field(default_factory=list)
     warning: str = ""
+    context_warning_tokens: int = 0
 
     def to_dict(self) -> dict:
         out = {}
@@ -1199,6 +1200,8 @@ class GetContextBreakdownResponse:
             out["largest"] = [x.to_dict() for x in self.largest]
         if self.warning != "":
             out["warning"] = self.warning
+        if self.context_warning_tokens != 0:
+            out["contextWarningTokens"] = str(self.context_warning_tokens)
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "GetContextBreakdownResponse":
@@ -1221,6 +1224,9 @@ class GetContextBreakdownResponse:
         _v = _d.get("warning")
         if _v is not None:
             obj.warning = _v
+        _v = _d.get("contextWarningTokens")
+        if _v is not None:
+            obj.context_warning_tokens = _int_in(_v)
         return obj
 
 @dataclasses.dataclass

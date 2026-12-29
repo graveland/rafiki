@@ -1793,6 +1793,13 @@ public nonisolated struct Rafiki_V1_GetContextBreakdownResponse: Sendable {
   /// warning is the current overhead warning, empty when there is none.
   public var warning: String = String()
 
+  /// context_warning_tokens is the prompt size at which the daemon warns the
+  /// agent that its context is filling up; 0 when the warning is off or the
+  /// model's window is unknown. This is the existing context warning
+  /// (agents.context_warning, the child's own ContextWarning or the adaptive
+  /// default), not the overhead warning above.
+  public var contextWarningTokens: Int64 = 0
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -13612,7 +13619,7 @@ nonisolated extension Rafiki_V1_ContextLargest: SwiftProtobuf.Message, SwiftProt
 
 nonisolated extension Rafiki_V1_GetContextBreakdownResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GetContextBreakdownResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}prompt_tokens\0\u{3}overhead_tokens\0\u{3}context_window\0\u{1}groups\0\u{1}largest\0\u{1}warning\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}prompt_tokens\0\u{3}overhead_tokens\0\u{3}context_window\0\u{1}groups\0\u{1}largest\0\u{1}warning\0\u{3}context_warning_tokens\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -13626,6 +13633,7 @@ nonisolated extension Rafiki_V1_GetContextBreakdownResponse: SwiftProtobuf.Messa
       case 4: try { try decoder.decodeRepeatedMessageField(value: &self.groups) }()
       case 5: try { try decoder.decodeRepeatedMessageField(value: &self.largest) }()
       case 6: try { try decoder.decodeSingularStringField(value: &self.warning) }()
+      case 7: try { try decoder.decodeSingularInt64Field(value: &self.contextWarningTokens) }()
       default: break
       }
     }
@@ -13650,6 +13658,9 @@ nonisolated extension Rafiki_V1_GetContextBreakdownResponse: SwiftProtobuf.Messa
     if !self.warning.isEmpty {
       try visitor.visitSingularStringField(value: self.warning, fieldNumber: 6)
     }
+    if self.contextWarningTokens != 0 {
+      try visitor.visitSingularInt64Field(value: self.contextWarningTokens, fieldNumber: 7)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -13660,6 +13671,7 @@ nonisolated extension Rafiki_V1_GetContextBreakdownResponse: SwiftProtobuf.Messa
     if lhs.groups != rhs.groups {return false}
     if lhs.largest != rhs.largest {return false}
     if lhs.warning != rhs.warning {return false}
+    if lhs.contextWarningTokens != rhs.contextWarningTokens {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

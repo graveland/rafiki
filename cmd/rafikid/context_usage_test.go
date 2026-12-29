@@ -360,6 +360,71 @@ func TestAdaptiveContextWarning(t *testing.T) {
 	c.Eq(0.0, resolveContextWarning())
 }
 
+// TestContextWarningLevelShared pins the one level calculation that both
+// contextWarningSample and ContextBreakdown use.
+func TestContextWarningLevelShared(t *testing.T) {
+	a := assert.NewAborting(t)
+	t.Run("adaptive default", func(t *testing.T) {
+		f := newFloorFixture(t)
+		id, _ := f.addChild(t, nil)
+		f.ctrl.contextWarning = adaptiveContextWarning
+		snap := f.snapshot(t, id)
+		level, window, ok := f.ctrl.contextWarningLevel(t.Context(), snap, id, -1)
+		a.True(ok, "adaptive warning must be enabled")
+		a.Eq(floorTestWindow, window, "window")
+		a.Eq(500_000.0, level, "adaptive default level")
+	})
+	t.Run("child-set level", func(t *testing.T) {
+		f := newFloorFixture(t)
+		id, _ := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.6 })
+		f.ctrl.contextWarning = adaptiveContextWarning
+		snap := f.snapshot(t, id)
+		level, window, ok := f.ctrl.contextWarningLevel(t.Context(), snap, id, -1)
+		a.True(ok, "child-level warning must be enabled")
+		a.Eq(floorTestWindow, window, "window")
+		a.Eq(600_000.0, level, "the child's own level")
+	})
+	t.Run("off even with a child level", func(t *testing.T) {
+		f := newFloorFixture(t)
+		id, _ := f.addChild(t, func(s *childstore.Session) { s.ContextWarning = 0.6 })
+		f.ctrl.contextWarning = 0
+		snap := f.snapshot(t, id)
+		level, window, ok := f.ctrl.contextWarningLevel(t.Context(), snap, id, -1)
+		a.False(ok, "c.contextWarning == 0 must turn the warning off even with a child level")
+		a.Eq(0.0, level, "off level")
+		a.Eq(0, window, "off window")
+	})
+	t.Run("unknown window", func(t *testing.T) {
+		f := newFloorFixture(t)
+		id, _ := f.addChild(t, func(s *childstore.Session) {
+			s.Provider = "anthropic"
+			s.Model = "no-such-model"
+		})
+		f.ctrl.contextWarning = adaptiveContextWarning
+		snap := f.snapshot(t, id)
+		level, window, ok := f.ctrl.contextWarningLevel(t.Context(), snap, id, -1)
+		a.False(ok, "an unknown window has no warning level")
+		a.Eq(0.0, level, "unknown window level")
+		a.Eq(0, window, "unknown window")
+	})
+	t.Run("raised after compaction", func(t *testing.T) {
+		f := newFloorFixture(t)
+		id, convID := f.addChild(t, nil)
+		f.ctrl.contextWarning = adaptiveContextWarning
+		at := time.Now().Add(-time.Hour)
+		f.insertOp(t, id, "done", "handover", at)
+		insertFloorTurn(t, f.pool, convID, "complete", int64Ptr(560_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+		snap := f.snapshot(t, id)
+		level, window, ok := f.ctrl.contextWarningLevel(t.Context(), snap, id, -1)
+		a.True(ok, "raised warning must be enabled")
+		a.Eq(floorTestWindow, window, "window")
+		a.Eq(710_000.0, level, "compaction floor raises the level")
+		below, _, ok := f.ctrl.contextWarningLevel(t.Context(), snap, id, 499_999)
+		a.True(ok, "below base remains enabled")
+		a.Eq(500_000.0, below, "a prompt below the base level does not query the floor")
+	})
+}
+
 func TestContextWarningSampleUsesTheChildLevel(t *testing.T) {
 	a := assert.NewAborting(t)
 	f := newFloorFixture(t)

@@ -10,7 +10,9 @@ package integration_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -53,6 +55,28 @@ func waitForContextBreakdown(
 	}
 	t.Fatalf("GetContextBreakdown(%s) never succeeded: %v", childID, lastErr)
 	return nil
+}
+
+func writeClaudeBreakdownProviders(t *testing.T, baseURL string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "providers.toml")
+	body := fmt.Sprintf(`default_provider = "anthropic"
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = %q
+api_key_env = "ANTHROPIC_API_KEY"
+
+[providers.anthropic.models.sonnet]
+id = "sonnet"
+context_window = 200000
+
+[providers.anthropic.models."claude-haiku-4-5"]
+id = "claude-haiku-4-5"
+context_window = 200000
+`, baseURL)
+	assert.NewAborting(t).NoError(os.WriteFile(path, []byte(body), 0o600), "write claude breakdown providers")
+	return path
 }
 
 func waitForOverheadSummary(
@@ -169,6 +193,8 @@ func TestContextBreakdown(t *testing.T) {
 	ck.Eq(resp.GetPromptTokens(), contextBreakdownGroupTokens(resp),
 		"group tokens must sum to prompt_tokens")
 	ck.True(len(resp.GetGroups()) > 0, "the breakdown must carry groups")
+	ck.Eq(int32(0), resp.GetContextWindow(), "the fake model's window is unknown")
+	ck.Eq(int64(0), resp.GetContextWarningTokens(), "an unknown window reports 0 warning tokens")
 	sum := waitForOverheadSummary(t, client, ownerToken, childID, 30*time.Second)
 	ck.Eq(resp.GetOverheadTokens(), sum.GetContextOverheadTokens(),
 		"the child summary must carry the measured overhead tokens")
@@ -181,7 +207,7 @@ func TestContextBreakdownClaude(t *testing.T) {
 	ck := assert.NewAborting(t)
 	up := newCaptureUpstream(t)
 	d, _ := claudeDeliveryDaemon(t,
-		"RAFIKI_PROVIDERS="+writeAnthropicBaseProviders(t, up.srv.URL),
+		"RAFIKI_PROVIDERS="+writeClaudeBreakdownProviders(t, up.srv.URL),
 		"FAKE_CLAUDE_TURNS=1",
 		"FAKE_CLAUDE_REQUEST_MODEL=claude-haiku-4-5",
 	)
@@ -190,8 +216,8 @@ func TestContextBreakdownClaude(t *testing.T) {
 	otherToken := d.createMCPUser(t)
 	client := peerSendClient(d)
 
-	childID := spawnBreakdownChild(t, client, ownerToken, protocol.KindClaude, "anthropic/sonnet-latest")
-	quietChildID := spawnBreakdownChild(t, client, ownerToken, protocol.KindClaude, "anthropic/sonnet-latest")
+	childID := spawnBreakdownChild(t, client, ownerToken, protocol.KindClaude, "anthropic/sonnet")
+	quietChildID := spawnBreakdownChild(t, client, ownerToken, protocol.KindClaude, "anthropic/sonnet")
 	t.Cleanup(func() { killChildren(t, d.control(t), childID, quietChildID) })
 
 	sendBreakdownPrompt(t, client, ownerToken, childID, "Describe the request breakdown.")
@@ -210,6 +236,12 @@ func TestContextBreakdownClaude(t *testing.T) {
 	}
 	ck.Require().NotNil(tools, "the claude request's tools must appear as an overhead tools group")
 	ck.True(tools.GetBytes() > 0, "the tools group must carry the size of the tool definitions")
+	ck.True(resp.GetContextWindow() > 0, "the seeded providers declare the child's window: %d", resp.GetContextWindow())
+	ck.True(resp.GetContextWarningTokens() > 0,
+		"context_warning_tokens must be non-zero when the warning is enabled and the window known: %d",
+		resp.GetContextWarningTokens())
+	ck.True(resp.GetContextWarningTokens() < int64(resp.GetContextWindow()),
+		"the warning threshold lies inside the window")
 	sum := waitForOverheadSummary(t, client, ownerToken, childID, 30*time.Second)
 	ck.Eq(resp.GetOverheadTokens(), sum.GetContextOverheadTokens(),
 		"the child summary must carry the measured overhead tokens")

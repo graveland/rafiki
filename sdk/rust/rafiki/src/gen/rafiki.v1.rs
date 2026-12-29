@@ -1216,6 +1216,13 @@ pub struct GetContextBreakdownResponse {
     /// warning is the current overhead warning, empty when there is none.
     #[prost(string, tag = "6")]
     pub warning: ::prost::alloc::string::String,
+    /// context_warning_tokens is the prompt size at which the daemon warns the
+    /// agent that its context is filling up; 0 when the warning is off or the
+    /// model's window is unknown. This is the existing context warning
+    /// (agents.context_warning, the child's own ContextWarning or the adaptive
+    /// default), not the overhead warning above.
+    #[prost(int64, tag = "7")]
+    pub context_warning_tokens: i64,
 }
 /// PrefillRead is one pre-fill entry; start/end are 1-based inclusive
 /// line numbers, 0 = open. See protocol.PrefillRead.

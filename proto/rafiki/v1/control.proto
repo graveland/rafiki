@@ -502,6 +502,12 @@ message GetContextBreakdownResponse {
   repeated ContextLargest largest = 5;
   // warning is the current overhead warning, empty when there is none.
   string warning = 6;
+  // context_warning_tokens is the prompt size at which the daemon warns the
+  // agent that its context is filling up; 0 when the warning is off or the
+  // model's window is unknown. This is the existing context warning
+  // (agents.context_warning, the child's own ContextWarning or the adaptive
+  // default), not the overhead warning above.
+  int64 context_warning_tokens = 7;
 }
 
 // PrefillRead is one pre-fill entry; start/end are 1-based inclusive

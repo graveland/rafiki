@@ -72,8 +72,10 @@ Every method maps to one Connect RPC of `rafiki.v1.Control` — see
 `client.get_context_breakdown(child_id)` describes an agent's last completed
 request: `prompt_tokens` (what the provider reported; 0 means it reported
 nothing), `overhead_tokens` (what the request carried before any
-conversation), `context_window`, the `groups` it splits into, the `largest`
-single blocks of the conversation, and the current overhead `warning`. An
+conversation), `context_window`, `context_warning_tokens` (the prompt size at
+which the existing context warning fires, 0 when it is off or the window is
+unknown), the `groups` it splits into, the `largest` single blocks of the
+conversation, and the current overhead `warning`. An
 agent that has not completed a request yet raises `ConnectError` with code
 `failed_precondition`, and an older daemon that does not serve the verb raises
 `unimplemented`. A child credential reads what `AuthorizeRead` admits and a

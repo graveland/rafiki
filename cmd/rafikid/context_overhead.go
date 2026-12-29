@@ -648,11 +648,18 @@ func (c *Controller) ContextBreakdown(ctx context.Context, childID string) (*raf
 		window = 0
 	}
 	_, warning, _ := c.overhead.state(childID)
+	// The warning threshold is independent of the measured request: resolve the
+	// compaction floor even when the last prompt was below the base level.
+	warningTokens := int64(0)
+	if level, _, ok := c.contextWarningLevel(ctx, snap, childID, -1); ok && level > 0 {
+		warningTokens = int64(level)
+	}
 	out := &rafikiv1.GetContextBreakdownResponse{
-		PromptTokens:   report.PromptTokens,
-		OverheadTokens: report.OverheadTokens,
-		ContextWindow:  int32(window),
-		Warning:        warning,
+		PromptTokens:         report.PromptTokens,
+		OverheadTokens:       report.OverheadTokens,
+		ContextWindow:        int32(window),
+		ContextWarningTokens: warningTokens,
+		Warning:              warning,
 	}
 	for _, g := range report.Groups {
 		cg := &rafikiv1.ContextGroup{

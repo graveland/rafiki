@@ -806,3 +806,71 @@ func TestContextOverheadSummaryCarriesTokensAndWarning(t *testing.T) {
 	ck.Nil(none.ContextOverheadTokens, "unmeasured tokens stay absent")
 	ck.Eq("", none.ContextOverheadWarning, "unmeasured warning is empty")
 }
+
+// breakdownFixture builds a child whose completed request is stored, so
+// ContextBreakdown has a report and a known model window to work with.
+func breakdownFixture(t *testing.T) (*Controller, *pgxpool.Pool, string, string) {
+	t.Helper()
+	c, pool := overheadMeasureFixture(t)
+	c.SetCatalog(seedTestCatalog(t, map[string]int{floorTestModel: floorTestWindow}))
+	c.contextWarningMinTokens = 0
+	convID := insertOverheadConversation(t, pool, "")
+	childID := uniqueForkName("breakdown")
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindFundi,
+		Provider: "anthropic", Model: "claude-opus-5",
+		SessionID: convID, Status: protocol.StatusIdle, StartedAt: time.Now(),
+	})
+	appendOverheadUser(t, pool, convID, "hi")
+	appendOverheadAssistant(t, pool, convID, "a1")
+	appendOverheadAssistant(t, pool, convID, "a2")
+	head := appendOverheadAssistant(t, pool, convID, "a3")
+	envelope := overheadEnvelope(t, map[string]any{
+		"name": "mcp__linear__issue", "description": "short",
+	})
+	insertOverheadTurn(t, pool, convID, head, "prefix-cb", envelope, 1000, time.Now())
+	return c, pool, childID, convID
+}
+
+func TestContextOverheadBreakdownFloorErrorUsesBaseLevel(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, pool, childID, convID := breakdownFixture(t)
+	c.contextWarning = adaptiveContextWarning
+	at := time.Now().Add(-time.Hour)
+	insertFloorOp(t, pool, childID, "done", "handover", at)
+	insertFloorTurn(t, pool, convID, "complete", int64Ptr(560_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+
+	resp, err := c.ContextBreakdown(t.Context(), childID)
+	ck.NoError(err, "breakdown")
+	ck.Eq(int64(710_000), resp.GetContextWarningTokens(), "raised level with the compaction floor")
+
+	_, err = pool.Exec(t.Context(), `ALTER TABLE conversations.child_compaction RENAME TO child_compaction_breakdown_lookup_failure`)
+	ck.NoError(err, "rename compaction table")
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `ALTER TABLE conversations.child_compaction_breakdown_lookup_failure RENAME TO child_compaction`)
+	})
+	resp, err = c.ContextBreakdown(t.Context(), childID)
+	ck.NoError(err, "a floor lookup error must not fail the breakdown")
+	ck.Eq(int64(500_000), resp.GetContextWarningTokens(), "floor lookup error leaves the base level")
+}
+
+func TestContextWarningSampleAndBreakdownAgree(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, pool, childID, convID := breakdownFixture(t)
+	c.contextWarning = adaptiveContextWarning
+	at := time.Now().Add(-time.Hour)
+	insertFloorOp(t, pool, childID, "done", "handover", at)
+	insertFloorTurn(t, pool, convID, "complete", int64Ptr(560_000), int64Ptr(0), int64Ptr(0), at.Add(time.Minute))
+
+	resp, err := c.ContextBreakdown(t.Context(), childID)
+	ck.NoError(err, "breakdown")
+	level := resp.GetContextWarningTokens()
+	ck.Eq(int64(710_000), level, "raised warning level")
+
+	n, w := c.contextWarningSample(childID, usageTokensEvent(childID, level))
+	ck.Eq(level, n, "the sample warns at the breakdown's level")
+	ck.Eq(floorTestWindow, w, "sample window")
+	n, w = c.contextWarningSample(childID, usageTokensEvent(childID, level-1))
+	ck.Eq(int64(0), n, "the sample does not warn below the breakdown's level")
+	ck.Eq(0, w, "no window when not warned")
+}

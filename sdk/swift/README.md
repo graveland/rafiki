@@ -77,10 +77,11 @@ let child = response.child
 
 `getContextBreakdown` describes an agent's last completed request: what its
 prompt carried before any conversation (`overheadTokens`), how the provider's
-reported total splits into groups, and the largest single blocks of the
-conversation. An agent that has not completed a request yet fails
-`failed_precondition`; an older daemon that does not serve the verb fails
-`unimplemented`.
+reported total splits into groups, the prompt size at which the existing
+context warning fires (`contextWarningTokens`, 0 when it is off or the window
+is unknown), and the largest single blocks of the conversation. An agent that
+has not completed a request yet fails `failed_precondition`; an older daemon
+that does not serve the verb fails `unimplemented`.
 
 ```swift
 let breakdown = try await client.call {

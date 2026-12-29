@@ -141,6 +141,43 @@ func contextWarningThreshold(setting float64, window, minTokens int) float64 {
 	return setting * float64(window)
 }
 
+// contextWarningLevel returns the prompt-token threshold at which the existing
+// context warning fires for this child, as a float so comparisons with the
+// caller's prompt match the sample path exactly. ok is false when warnings are
+// off or the model window is unknown; the threshold is then 0.
+//
+// prompt, when non-negative, is the call's prompt size. A prompt below the
+// unraised level never consults the compaction floor, matching the sample
+// path; pass a negative prompt to resolve the raised level regardless. A floor
+// lookup failure logs and leaves the unraised level.
+func (c *Controller) contextWarningLevel(ctx context.Context, snap childstore.Snapshot, childID string, prompt int64) (threshold float64, window int, ok bool) {
+	if c.pool == nil || c.contextWarning == 0 {
+		return 0, 0, false
+	}
+	w, _, known := c.childContextWindow(snap)
+	if !known {
+		return 0, 0, false
+	}
+	base := contextWarningThreshold(c.contextWarning, w, c.contextWarningMinTokens)
+	if snap.ContextWarning > 0 {
+		base = snap.ContextWarning * float64(w)
+	}
+	if prompt >= 0 && float64(prompt) < base {
+		return base, w, true
+	}
+	fctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	f, err := c.contextFloorFor(fctx, childID)
+	if err != nil {
+		warnDBFailure("context floor lookup", err, "childId", childID)
+		return base, w, true
+	}
+	if f.Found && f.Baseline > 0 {
+		return raisedWarningThreshold(base, w, f.Baseline), w, true
+	}
+	return base, w, true
+}
+
 // Resolve the runtime window before entering publishLocks: owner model
 // discovery may read files. Only the ordinal-ordered flag write happens
 // under that lock, and only after a successful durable append.
@@ -156,25 +193,8 @@ func (c *Controller) contextWarningSample(childID string, ev *rafikiv1.Event) (n
 	if !ok {
 		return 0, 0
 	}
-	w, _, known := c.childContextWindow(snap)
-	if !known {
-		return 0, 0
-	}
-	base := contextWarningThreshold(c.contextWarning, w, c.contextWarningMinTokens)
-	if snap.ContextWarning > 0 {
-		base = snap.ContextWarning * float64(w)
-	}
-	if float64(n) < base {
-		return 0, 0
-	}
-	fctx, cancel := context.WithTimeout(c.controlContext(), time.Second)
-	defer cancel()
-	f, err := c.contextFloorFor(fctx, childID)
-	if err != nil {
-		warnDBFailure("context floor lookup", err, "childId", childID)
-		return n, w
-	}
-	if f.Found && f.Baseline > 0 && float64(n) < raisedWarningThreshold(base, w, f.Baseline) {
+	threshold, w, ok := c.contextWarningLevel(c.controlContext(), snap, childID, n)
+	if !ok || float64(n) < threshold {
 		return 0, 0
 	}
 	return n, w
