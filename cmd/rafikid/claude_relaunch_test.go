@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -1341,4 +1342,267 @@ func TestClaudeRelaunchRateLimitTimerMidRelaunchNudgesOnce(t *testing.T) {
 	if _, _, attempts := rateWatchSnapshot(c, id); attempts > 1 {
 		t.Fatalf("a second rate-limit attempt was spent: %d", attempts)
 	}
+}
+
+// The user-frame mark counts writes against assistant answers, so a frame
+// written after the previous turn's assistant frame stays pending across that
+// turn's idle transition.
+func TestClaudeUserFramePendingCountsEachWrite(t *testing.T) {
+	ck := assert.NewAborting(t)
+	var r claudeDeliveryRegistry
+	r.markUserWritten("c_1")
+	r.answerUserWritten("c_1")
+	ck.False(r.userFramePending("c_1"), "an answered write is not pending")
+	r.markUserWritten("c_1")
+	ck.True(r.userFramePending("c_1"), "a write during the previous turn's tail is still pending")
+	r.markUserWritten("c_1")
+	r.answerUserWritten("c_1")
+	ck.False(r.userFramePending("c_1"), "a later assistant frame answers every write so far")
+}
+
+// relaunchTailClaude answers each stdin line with an assistant frame and a
+// result frame, and waits before reading the next line, so a test can write a
+// second frame in the tail of the first turn and edit while the child is idle.
+func relaunchTailClaude(t *testing.T) (script, argvLog, stdinLog string) {
+	t.Helper()
+	dir := t.TempDir()
+	script = filepath.Join(dir, "tailclaude.sh")
+	argvLog = filepath.Join(dir, "argv.log")
+	stdinLog = filepath.Join(dir, "stdin.log")
+	body := "#!/bin/bash\n" +
+		"case \"$1\" in -p) case \" $* \" in *\" --input-format \"*) ;; *) exit 0 ;; esac ;; esac\n" +
+		"echo \"$*\" >> " + argvLog + "\n" +
+		"printf '%s\\n' '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"fresh\",\"model\":\"claude-opus-4-8\"}'\n" +
+		"n=0\n" +
+		"while IFS= read -r line; do\n" +
+		"  n=$((n+1))\n" +
+		"  printf '%s\\n' \"$line\" >> " + stdinLog + "\n" +
+		"  printf '%s\\n' \"{\\\"type\\\":\\\"assistant\\\",\\\"message\\\":{\\\"id\\\":\\\"msg-$n\\\",\\\"role\\\":\\\"assistant\\\",\\\"model\\\":\\\"claude-opus-4-8\\\",\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"working\\\"}]}}\"\n" +
+		"  sleep 0.4\n" +
+		"  printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"session_id\":\"fresh\",\"model\":\"claude-opus-4-8\"}'\n" +
+		"  if [ \"$n\" = 1 ]; then sleep 1.5; fi\n" +
+		"done\n" +
+		"while true; do sleep 0.05; done\n"
+	assert.NewAborting(t).NoError(os.WriteFile(script, []byte(body), 0o755), "write fake")
+	return script, argvLog, stdinLog
+}
+
+// A frame written in a turn's tail stays pending after that turn ends: an edit
+// at idle waits for it instead of stopping the process before it reads it.
+func TestClaudeRelaunchTailRowStaysHeldAcrossTheTurnsIdle(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchTailClaude(t)
+	ctrl := newTestController(t)
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+	const tailLine = `{"type":"prompt","message":"tail-row","id":"p2"}`
+	ck.Require().NoError(ctrl.sendFrame(id, json.RawMessage(`{"type":"prompt","message":"first","id":"p1"}`)), "first prompt")
+	awaitWithin(t, 5*time.Second, "the first turn is streaming", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Status() == protocol.StatusStreaming
+	})
+	// Written in the tail of the first turn: after its assistant frame, before
+	// its result frame.
+	ck.Require().NoError(ctrl.sendFrame(id, json.RawMessage(tailLine)), "tail prompt")
+
+	awaitWithin(t, 5*time.Second, "the first turn ends", func() bool {
+		snap, ok := ctrl.st.Get(id)
+		return ok && snap.Status == protocol.StatusIdle
+	})
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit at idle with a tail frame pending")
+	time.Sleep(300 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, ctrl, id), "a tail frame keeps the process alive until claude answers it")
+
+	awaitWithin(t, 15*time.Second, "the tail turn ends and the edit applies", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.PID() != oldPid && ch.Status() == protocol.StatusIdle
+	})
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), "tail-row"), "the tail frame is delivered exactly once")
+}
+
+// A daemon-pushed row deferred by the hold is delivered once after a
+// successful resume (every source is drained, not only direct messages).
+func TestClaudeRelaunchPushedRowDeferredThenResumed(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchStdinClaude(t)
+	ctrl := newTestController(t)
+	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	gate.armed.Store(true)
+	ctrl.compactions = gate
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never reached its claim window")
+	}
+	const marker = "pushed-during-hold"
+	_, err = ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{
+		ChildID: id, Mode: inbox.ModePrompt, Text: marker, Source: "subagents",
+	})
+	ck.Require().NoError(err, "accept a pushed row during the hold")
+	if derr := ctrl.inbox.Deliver(t.Context(), id, "subagents"); derr != nil && !errors.Is(derr, errInboxRelaunchHeld) {
+		ck.NoError(derr, "the pushed row is deferred, not failed")
+	}
+	ck.NotStrContains(readFileOrEmpty(stdinLog), marker, "the pushed row is deferred while the hold is set")
+	close(gate.release)
+
+	relaunchWaitIdle(t, ctrl, id, oldPid)
+	awaitWithin(t, 15*time.Second, "the pushed row reaches the replacement", func() bool {
+		return strings.Contains(readFileOrEmpty(stdinLog), marker)
+	})
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the pushed row is delivered exactly once after the resume")
+}
+
+// The same pushed row, deferred by a hold that is abandoned by a put-back,
+// delivers once when the hold is released without resuming.
+func TestClaudeRelaunchPushedRowDeferredThenPutBack(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog, stdinLog := relaunchStdinClaude(t)
+	ctrl := newTestController(t)
+	ctrl.inbox = ctrl.newInboxQueue(inbox.NewMemory())
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	gate.armed.Store(true)
+	ctrl.compactions = gate
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never reached its claim window")
+	}
+	const marker = "pushed-put-back"
+	_, err = ctrl.inboxStore.Accept(t.Context(), inbox.Inbound{
+		ChildID: id, Mode: inbox.ModePrompt, Text: marker, Source: "subagents",
+	})
+	ck.Require().NoError(err, "accept a pushed row during the hold")
+	if derr := ctrl.inbox.Deliver(t.Context(), id, "subagents"); derr != nil && !errors.Is(derr, errInboxRelaunchHeld) {
+		ck.NoError(derr, "the pushed row is deferred, not failed")
+	}
+	ck.NotStrContains(readFileOrEmpty(stdinLog), marker, "deferred while the hold is set")
+	original := []string{"Skill"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &original})
+	ck.Require().NoError(err, "put the edit back")
+	close(gate.release)
+
+	awaitWithin(t, 15*time.Second, "the pushed row reaches the still-live child", func() bool {
+		return strings.Contains(readFileOrEmpty(stdinLog), marker)
+	})
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(1, strings.Count(readFileOrEmpty(stdinLog), marker), "the pushed row is delivered exactly once after the put-back")
+	ck.Eq(oldPid, relaunchChildPid(t, ctrl, id), "a put-back edit must not restart the child")
+}
+
+// A capture flight's Done landing after the idle check triggers the check
+// again when the last request completes.
+func TestClaudeRelaunchCaptureDoneAfterIdleTriggersTheCheck(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	oldPid := relaunchChildPid(t, c, id)
+	permit, ok := c.ReserveCapture(t.Context(), server.CaptureIntake{Session: id, HasStore: true})
+	ck.Require().True(ok, "reserve a capture in flight")
+
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit with a request in flight")
+	time.Sleep(300 * time.Millisecond)
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a request in flight holds the relaunch")
+
+	permit.Done() // the permit's Done lands after the idle check saw it in flight
+	relaunchWaitIdle(t, c, id, oldPid)
+	relaunchArgvLines(t, argvLog, 2)
+}
+
+// A rate-limit auto-resume whose timer fired while a relaunch held the claim
+// stays pending when the edit is put back and the relaunch is abandoned.
+func TestClaudeRelaunchPutBackKeepsPendingRateLimitResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	c, id, argvLog := relaunchClaudeFixture(t, &servers, &tools)
+	shrinkRateWatch(t, c)
+	oldPid := relaunchChildPid(t, c, id)
+
+	gate := &blockingCompactStore{blockAt: 2, entered: make(chan struct{}), release: make(chan struct{})}
+	gate.armed.Store(true)
+	c.compactions = gate
+	c.RateLimited(id, time.Now().Add(30*time.Millisecond))
+	edited := []string{"Skill", "WebSearch"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit")
+	select {
+	case <-gate.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never reached its claim window")
+	}
+	time.Sleep(120 * time.Millisecond) // the timer fires while the relaunch holds the claim
+	original := []string{"Skill"}
+	_, err = c.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &original})
+	ck.Require().NoError(err, "put the edit back")
+	close(gate.release)
+
+	ck.GreaterOrEqual(1, waitForResumePrompts(t, c, id, 1, 10*time.Second), "a put-back relaunch dropped the pending rate-limit resume")
+	time.Sleep(300 * time.Millisecond)
+	ck.Eq(1, waitForResumePrompts(t, c, id, 1, time.Second), "exactly one continuation prompt is delivered")
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a put-back edit must not restart the child")
+	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "a put-back edit launches nothing")
 }

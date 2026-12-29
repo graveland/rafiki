@@ -133,40 +133,57 @@ type claudeDeliveryRegistry struct {
 	// dying.
 	aborting map[string]bool
 	carried  map[string][]undelivered
-	// userWritten holds childIDs whose claude process was handed a user frame
-	// (a direct message or a daemon-pushed row) and has not yet answered it:
-	// an assistant frame or an idle transition clears it. A pushed row carries
-	// no delivery uuid, so awaitingAnswer cannot see it, and this mark is what
-	// keeps an idle relaunch from stopping the process before it reads one.
-	userWritten map[string]bool
+	// userWritten counts the user frames childID's claude process was handed
+	// (a direct message or a daemon-pushed row) and userSeen is the count an
+	// assistant frame has answered: a frame is pending while written > seen. A
+	// pushed row carries no delivery uuid, so awaitingAnswer cannot see it,
+	// and this is what keeps an idle relaunch from stopping the process before
+	// it reads one. A count, not a flag: a frame written during the previous
+	// turn's tail stays pending after that turn's assistant frame answered the
+	// earlier count. An idle transition does not move seen, because a turn can
+	// end while its last frame is still unread.
+	userWritten map[string]uint64
+	userSeen    map[string]uint64
 }
 
 // markUserWritten records that childID's claude process is being handed a user
 // frame. Call it BEFORE the write so an assistant frame racing the write
-// cannot clear a mark that lands after it.
+// cannot answer a count that lands after it.
 func (r *claudeDeliveryRegistry) markUserWritten(childID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.userWritten == nil {
-		r.userWritten = make(map[string]bool)
+		r.userWritten = make(map[string]uint64)
 	}
-	r.userWritten[childID] = true
+	r.userWritten[childID]++
 }
 
-// clearUserWritten drops the mark: claude answered (an assistant frame) or the
-// turn ended (an idle transition).
-func (r *claudeDeliveryRegistry) clearUserWritten(childID string) {
+// answerUserWritten records that an assistant frame answered every user frame
+// written so far; a frame written after this is still pending.
+func (r *claudeDeliveryRegistry) answerUserWritten(childID string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	delete(r.userWritten, childID)
+	if r.userSeen == nil {
+		r.userSeen = make(map[string]uint64)
+	}
+	r.userSeen[childID] = r.userWritten[childID]
 }
 
-// userFramePending reports whether childID was handed a user frame whose turn
-// has produced no assistant frame or idle transition yet.
+// unmarkUserWritten drops one failed write's mark.
+func (r *claudeDeliveryRegistry) unmarkUserWritten(childID string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.userWritten[childID] > 0 {
+		r.userWritten[childID]--
+	}
+}
+
+// userFramePending reports whether childID was handed a user frame no
+// assistant frame has answered yet.
 func (r *claudeDeliveryRegistry) userFramePending(childID string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.userWritten[childID]
+	return r.userWritten[childID] > r.userSeen[childID]
 }
 
 // undelivered is a message a claude process was handed but never took into a
@@ -214,6 +231,7 @@ func (r *claudeDeliveryRegistry) beginLaunch(childID string) uint64 {
 	delete(r.lastResponse, childID)
 	delete(r.reported, childID)
 	delete(r.userWritten, childID)
+	delete(r.userSeen, childID)
 	return gen
 }
 
@@ -639,8 +657,8 @@ func (c *Controller) publishClaudeDelivery(childID, rowID string) {
 // and for the same reason it only takes the registry's lock and logs after.
 func (c *Controller) claudeAssistantHook(childID string, gen uint64) func(string) {
 	return func(messageID string) {
-		// An assistant frame means claude read the user frame it was handed.
-		c.claudeDeliveries.clearUserWritten(childID)
+		// An assistant frame answers the user frames written so far.
+		c.claudeDeliveries.answerUserWritten(childID)
 		logLinks(childID, c.claudeDeliveries.bind(childID, gen, messageID))
 	}
 }

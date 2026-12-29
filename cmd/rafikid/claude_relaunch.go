@@ -225,6 +225,9 @@ func (e *claudeRelaunchResumeError) Unwrap() error { return e.err }
 // stored row is unchanged.
 func (c *Controller) relaunchClaude(ctx context.Context, childID string, change claudeRelaunchOverride) (bool, error) {
 	if !c.spawnClaims.tryClaim(childID) {
+		// Nothing was stopped and nothing held; a rate-limit resume that fired
+		// while another operation held the claim is still owed.
+		c.maybeRateLimitResume(childID)
 		return false, &claudeRelaunchBusyError{err: closeLifecycleBusy(childID)}
 	}
 	defer func() {
@@ -241,8 +244,9 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 			// delivery. Deliver it now when the child is still live; an exited
 			// child's rows stay pending for a resume.
 			if _, live := c.cm.Get(childID); live {
-				go c.drainInbox(c.inbox, childID)
+				go c.deliverClaudeInbox(childID)
 			}
+			c.maybeRateLimitResume(childID)
 		}
 	}()
 	if err := c.checkCompactionOpen(ctx, childID, false); err != nil {
@@ -316,15 +320,16 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 		c.notifySubagentSettled(childID, "exited", "", "")
 		return false, &claudeRelaunchResumeError{err: err}
 	}
-	// Anything the stop left armed for the old process is re-armed against the
-	// resumed child (a no-op when a timer is still pending).
-	c.maybeRateLimitResume(childID)
-	// A message accepted while the child was stopping stayed in the durable
-	// inbox, because no live process could take it. Release the hold first, then
-	// deliver from that same queue now the replacement runs, so it goes out once.
+	// Rows accepted while the child was stopping stayed in the durable inbox,
+	// because no live process could take them. Release the hold first, then
+	// deliver every pending row (pushed rows too) now the replacement runs, so
+	// each goes out once. A rate-limit resume whose timer fired while the
+	// relaunch held the claim is re-armed against the resumed child (a no-op
+	// when a timer is still pending).
 	releaseHold()
 	holding = false
-	c.drainInbox(c.inbox, childID)
+	c.deliverClaudeInbox(childID)
+	c.maybeRateLimitResume(childID)
 	c.registerSchedules(ctx, childID, false)
 	return true, nil
 }
@@ -661,6 +666,22 @@ func (t *claudeTasks) openCounts(childID string) (commands, subagents int) {
 func (c *Controller) resetClaudeTasksForRestart(childID string) {
 	c.claudeTasks.end(childID, 0)
 	c.cancelClaudeTaskEndFallback(childID)
+}
+
+// deliverClaudeInbox delivers every pending row for childID, whatever its
+// source: the relaunch hold defers daemon-pushed rows (subagent reports, job
+// notices, schedule fires) as well as direct messages, and drainInbox retries
+// direct rows only.
+func (c *Controller) deliverClaudeInbox(childID string) {
+	if c.inbox == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(c.controlContext(), 30*time.Second)
+	defer cancel()
+	if err := c.inbox.DeliverAll(ctx, childID); err != nil {
+		slog.Warn("claude relaunch inbox drain failed; messages stay queued", "childId", childID, "error", err)
+	}
+	c.kickPeerInbox(childID)
 }
 
 // claudeTaskFallbackKey is the timer key of childID's task-end fallback.

@@ -137,7 +137,14 @@ func (c *Controller) ReserveCapture(ctx context.Context, in server.CaptureIntake
 	f.mu.Unlock()
 	return server.CapturePermit{
 		Generation: s.generation, Replacement: s.pendingHandover(), Handover: s.handover.Text,
-		Done: sync.OnceFunc(func() { f.complete(child) }),
+		Done: sync.OnceFunc(func() {
+			if f.complete(child) {
+				// The last request of this child finished: a turn whose status
+				// has not flipped yet is over, and a relaunch waiting on it
+				// (the in-flight hold) checks again now.
+				c.checkClaudeRelaunch(child)
+			}
+		}),
 	}, true
 }
 
@@ -151,7 +158,9 @@ func (f *captureFlights) inFlight(child string) bool {
 	return f.byChild[child].count > 0
 }
 
-func (f *captureFlights) complete(child string) {
+// complete releases one reservation and reports whether it was the child's
+// last in-flight request (the count reached zero).
+func (f *captureFlights) complete(child string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	s := f.flight(child)
@@ -161,10 +170,13 @@ func (f *captureFlights) complete(child string) {
 		s.drained = nil
 		if s.cut == nil && s.closing == nil && s.generation == firstCaptureGeneration && len(s.compactCalls) == 0 {
 			delete(f.byChild, child)
-			return
+			return true
 		}
+		f.save(child, s)
+		return true
 	}
 	f.save(child, s)
+	return false
 }
 
 // closeCaptureIntake waits outside both locks. On timeout/cancel it restores

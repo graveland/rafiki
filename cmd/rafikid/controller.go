@@ -5958,7 +5958,7 @@ func (c *Controller) sendFrame(childID string, frame json.RawMessage) error {
 	}
 	if err := ch.Send(frame); err != nil {
 		if claudeFrame {
-			c.claudeDeliveries.clearUserWritten(childID)
+			c.claudeDeliveries.unmarkUserWritten(childID)
 		}
 		msg := err.Error()
 		if strings.Contains(msg, "backpressure") {
@@ -6558,8 +6558,6 @@ func (c *Controller) handleStatusChange(childID string, newStatus, prev protocol
 		// stdout TurnEnd is published before the store shows this idle
 		// transition, so the TurnEnd hook can find the child still working.
 		c.cancelClaudeTaskEndFallback(childID)
-		// An idle transition ends the turn a marked user frame started.
-		c.claudeDeliveries.clearUserWritten(childID)
 		c.checkClaudeRelaunch(childID)
 		if c.evbuf != nil {
 			if isWorkingStatus(storePrev) {
