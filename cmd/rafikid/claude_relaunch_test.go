@@ -1625,6 +1625,106 @@ func TestClaudeRelaunchWarmsListingBeforeStopping(t *testing.T) {
 	ck.Eq(int32(2), calls.Load(), "the listing ran once at spawn and once warmed before the stop")
 }
 
+// blockedWarmUp is a claude child whose listing cache was cleared and whose
+// next listing fetch blocks until release, so a test can act inside the
+// warm-up window that runs while the old process is still live.
+type blockedWarmUp struct {
+	ctrl    *Controller
+	id      string
+	oldPid  int
+	argvLog string
+	release func()
+}
+
+// blockedWarmUpFixture spawns a claude child, clears its listing cache and
+// starts an edit that reaches the blocked listing warm-up, returning once the
+// warm-up has entered the fetch.
+func blockedWarmUpFixture(t *testing.T) blockedWarmUp {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	script, argvLog := argvLoggingClaude(t)
+	ctrl := newTestController(t)
+	var block atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	ctrl.claudeToolListingFetch = func(ctx context.Context, target claudeListingTarget) (*claudetools.Inventory, error) {
+		if block.Load() {
+			once.Do(func() {
+				close(entered)
+				<-release
+			})
+		}
+		return claudeListingInventory(), nil
+	}
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn claude child")
+	id := res.ChildID
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(id)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	oldPid := relaunchChildPid(t, ctrl, id)
+
+	ctrl.claudeListings.mu.Lock()
+	ctrl.claudeListings.entries = nil
+	ctrl.claudeListings.mu.Unlock()
+	block.Store(true)
+	edited := []string{"Skill", "WebSearch"}
+	_, err = ctrl.SetChildSettings(t.Context(), id, protocol.SettingsChange{ClaudeTools: &edited})
+	ck.Require().NoError(err, "edit claude_tools")
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the relaunch never started its listing")
+	}
+	return blockedWarmUp{ctrl: ctrl, id: id, oldPid: oldPid, argvLog: argvLog, release: func() { close(release) }}
+}
+
+// A turn that starts during the listing warm-up (the old process stays live
+// for the whole cold listing) must not be stopped by the relaunch that
+// follows: the conditions are re-read after the warm-up and the attempt ends
+// with no stop, leaving the edit to apply at the turn's end.
+func TestClaudeRelaunchTurnStartDuringWarmUpSkipsTheStop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := blockedWarmUpFixture(t)
+	_, ok := f.ctrl.st.SetStatus(f.id, protocol.StatusStreaming)
+	ck.Require().True(ok, "seed a turn starting during the warm-up")
+	f.release()
+	time.Sleep(400 * time.Millisecond)
+	ck.Eq(f.oldPid, relaunchChildPid(t, f.ctrl, f.id), "a turn started during the warm-up keeps the old process")
+	ck.Len(relaunchArgvLines(t, f.argvLog, 1), 1, "nothing is stopped or launched")
+
+	// The edit was deferred, not dropped: it applies at the turn's end.
+	_, ok = f.ctrl.st.SetStatus(f.id, protocol.StatusIdle)
+	ck.Require().True(ok, "seed the turn's end")
+	publishTurnEnd(f.ctrl, f.id)
+	newPid := relaunchWaitIdle(t, f.ctrl, f.id, f.oldPid)
+	ck.NotEq(f.oldPid, newPid, "the deferred edit applies once the turn ends")
+	lines := relaunchArgvLines(t, f.argvLog, 2)
+	ck.Eq("Skill,WebSearch", relaunchArgvFlag(lines[1], "--tools"), "the deferred relaunch runs the new tools")
+}
+
+// An edit put back during the listing warm-up cancels the relaunch before the
+// stop: the old process survives and nothing is launched.
+func TestClaudeRelaunchPutBackDuringWarmUpSkipsTheStop(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := blockedWarmUpFixture(t)
+	original := []string{"Skill"}
+	_, err := f.ctrl.SetChildSettings(t.Context(), f.id, protocol.SettingsChange{ClaudeTools: &original})
+	ck.Require().NoError(err, "put the edit back during the warm-up")
+	f.release()
+	time.Sleep(500 * time.Millisecond)
+	ck.Eq(f.oldPid, relaunchChildPid(t, f.ctrl, f.id), "a put-back edit must not restart the child")
+	ck.Len(relaunchArgvLines(t, f.argvLog, 1), 1, "a put-back edit launches nothing")
+	ck.EqDeep(original, f.ctrl.launchedClaudeSelection(f.id).tools, "the launch keeps its tools")
+}
+
 // A daemon-pushed row deferred by the hold is delivered once after a
 // successful resume (every source is drained, not only direct messages).
 func TestClaudeRelaunchPushedRowDeferredThenResumed(t *testing.T) {

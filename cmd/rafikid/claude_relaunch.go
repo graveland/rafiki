@@ -58,9 +58,11 @@ type claudeRelaunchOverride struct {
 	// invented.
 	session string
 	// prepare, when set, runs under the lifecycle claim and the inbox hold,
-	// before anything is stopped. It re-reads the conditions that made the
-	// caller ask for the relaunch and returns the session id to resume. A nil
-	// result with errClaudeRelaunchNotNeeded ends the attempt silently.
+	// before anything is stopped, and again after the listing warm-up (the
+	// child stays live for that whole window). It re-reads the conditions that
+	// made the caller ask for the relaunch and returns the session id to
+	// resume. errClaudeRelaunchNotNeeded ends the attempt silently, with no
+	// stop.
 	prepare func(snap childstore.Snapshot) (string, error)
 }
 
@@ -275,15 +277,35 @@ func (c *Controller) relaunchClaude(ctx context.Context, childID string, change 
 		}
 		change.session = session
 	}
+	// Warm the listing this launch will need before the stop, so a cold
+	// listing does not hold the child down between the stop and the resume.
+	c.warmClaudeToolListing(ctx, snap, change.model)
+	// The child stayed live for the whole warm-up, which a cold listing can
+	// hold for up to claudeToolListingTimeout: a follow-up turn may have
+	// started, a task begun, or the edit been put back. Re-read the conditions
+	// on a fresh snapshot so that window cannot cost a running turn its
+	// process; anything no longer true ends the attempt without a stop.
+	if change.prepare != nil {
+		fresh, ok := c.st.Get(childID)
+		if !ok {
+			return false, nil
+		}
+		snap = fresh
+		session, err := change.prepare(snap)
+		if err != nil {
+			if errors.Is(err, errClaudeRelaunchNotNeeded) {
+				return false, nil
+			}
+			return false, err
+		}
+		change.session = session
+	}
 	ch, _ := c.cm.Get(childID)
 	b := bindingOf(snap)
 	remote := childstore.IsDaraja(snap.Labels) || b.executor != ""
 	if !remote && c.claudeExecutorRouted() {
 		return false, errors.New("original local Claude execution mode is no longer available")
 	}
-	// Warm the listing this launch will need before the stop, so a cold
-	// listing does not hold the child down between the stop and the resume.
-	c.warmClaudeToolListing(ctx, snap, change.model)
 	// The stop is the first half of a restart: a pending rate-limit
 	// auto-resume must survive it and fire against the resumed child.
 	ctx = context.WithValue(ctx, claudeRelaunchStopKey{}, true)
