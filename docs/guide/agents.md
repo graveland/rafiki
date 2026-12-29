@@ -416,9 +416,13 @@ reads them back). The JSON fields: `description, kind, provider, model,
 thinking, executor, labels, tools, skills, mcp_servers, claude_mcp_servers,
 claude_tools, context_files, system_prompt, append_system_prompt, max_cost,
 max_depth, max_children, workspace_tools`.
-`tools`/`skills`/`mcp_servers`/`claude_mcp_servers`/`claude_tools` are
-tri-state: omitted = the kind's default (everything), `[]` = none, a list =
-exactly those.
+`tools`/`skills`/`mcp_servers` are tri-state: omitted = the kind's default
+(everything), `[]` = none, a list = exactly those. `claude_mcp_servers` and
+`claude_tools` are tri-state too, but omitted means not stated rather than
+everything: the spawn resolves the default, which is no claude MCP servers for
+a subagent and `claude_docs` for a top-level child, and the built-ins `Skill`,
+`WebSearch`, `WebFetch` and `TaskStop` (the built-in file and shell tools join
+them in native workspace mode); `[]` = none, a list = exactly those.
 
 Agents spawn by `agent_spawn`'s `preset` argument. Spawn-time fields may
 override `model`/`thinking`/budgets, append to the system prompt, and only

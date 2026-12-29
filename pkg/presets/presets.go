@@ -303,6 +303,8 @@ var thinkingLevels = map[string]bool{
 //   - every entry in ClaudeMCPServers passes claudeMCPServerRe and every entry
 //     in ClaudeTools passes claudeToolRe, so a name Claude Code could never
 //     carry is refused at write
+//   - neither ClaudeMCPServers nor ClaudeTools mixes "all" with other names,
+//     because "all" already means everything
 //   - MaxCost/MaxDepth/MaxChildren, when non-nil, are >= 0
 //   - every entry in Secrets passes secrets.ValidPattern, so a typo or a `**`
 //     is refused at write rather than stored and failing at spawn
@@ -391,6 +393,17 @@ func Validate(r Record) error {
 	for _, tool := range r.ClaudeTools {
 		if !claudeToolRe.MatchString(tool) {
 			return fmt.Errorf("field %q entry %q must be 1-64 letters, digits, underscores or dashes", "claude_tools", tool)
+		}
+	}
+	for _, list := range []struct {
+		field string
+		names []string
+	}{
+		{"claude_mcp_servers", r.ClaudeMCPServers},
+		{"claude_tools", r.ClaudeTools},
+	} {
+		if len(list.names) > 1 && slices.Contains(list.names, "all") {
+			return fmt.Errorf("field %q: \"all\" cannot be combined with other names", list.field)
 		}
 	}
 	if r.MaxCost != nil && *r.MaxCost < 0 {

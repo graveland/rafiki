@@ -696,3 +696,36 @@ func TestStaleFullRowUpsertNeverReplacesClaudeTools(t *testing.T) {
 	c.EqDiff([]string{"Read"}, got.ClaudeTools, "the stale snapshot must not undo the tool update")
 	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
 }
+
+// TestSetChildSettingsWritesANilClaudeListAsNull pins the nil half of the
+// pointer write: a pointer to a nil list stores SQL NULL, not an empty array,
+// and reads back nil.
+func TestSetChildSettingsWritesANilClaudeListAsNull(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	id := "c_claudetools_null_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindClaude,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		ClaudeMCPServers: []string{"github"}, ClaudeTools: []string{"Bash"},
+	}), "seed row")
+
+	var nilServers, nilTools []string
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{
+		ClaudeMCPServers: &nilServers, ClaudeTools: &nilTools,
+	}), "nil write")
+
+	var serversNull, toolsNull bool
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT claude_mcp_servers IS NULL, claude_tools IS NULL FROM conversations.child WHERE child_id = $1`, id).
+		Scan(&serversNull, &toolsNull), "read raw columns")
+	c.True(serversNull, "a nil claude_mcp_servers write must store SQL NULL")
+	c.True(toolsNull, "a nil claude_tools write must store SQL NULL")
+	got := findRecord(t, s, id)
+	c.Nil(got.ClaudeMCPServers, "a nil write must read back nil, not an empty list: %#v", got.ClaudeMCPServers)
+	c.Nil(got.ClaudeTools, "a nil write must read back nil, not an empty list: %#v", got.ClaudeTools)
+}

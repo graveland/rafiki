@@ -423,3 +423,29 @@ func TestPresetClaudeToolSelectionJSONRoundTrip(t *testing.T) {
 	c.NotStrContains(string(out), "claude_mcp_servers", "a nil selection must be omitted")
 	c.NotStrContains(string(out), "claude_tools", "a nil selection must be omitted")
 }
+
+// TestPresetClaudeToolAllCannotBeCombined pins the refusal of a list mixing
+// "all" with other names, in both selections, with the shared wording; "all"
+// alone is still how a preset asks for everything.
+func TestPresetClaudeToolAllCannotBeCombined(t *testing.T) {
+	c := assert.NewAborting(t)
+	for _, tc := range []struct {
+		field string
+		rec   Record
+	}{
+		{"claude_mcp_servers", Record{Name: "seat", Kind: KindClaude, ClaudeMCPServers: []string{"all", "github"}}},
+		{"claude_tools", Record{Name: "seat", Kind: KindClaude, ClaudeTools: []string{"all", "Bash"}}},
+	} {
+		err := Validate(tc.rec)
+		c.Error(err, "%s with all plus a name = nil, want a refusal", tc.field)
+		if err == nil {
+			continue
+		}
+		c.StrContains(err.Error(), tc.field, "the refusal names the field")
+		c.StrContains(err.Error(), `"all" cannot be combined with other names`, "the refusal uses the shared wording")
+	}
+	c.NoError(Validate(Record{
+		Name: "seat", Kind: KindClaude,
+		ClaudeMCPServers: []string{"all"}, ClaudeTools: []string{"all"},
+	}), "all alone keeps everything and validates")
+}
