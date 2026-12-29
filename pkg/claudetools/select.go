@@ -161,7 +161,7 @@ func NeedsInventory(s Selection) bool {
 	if len(s.Servers) == 0 {
 		return false
 	}
-	return !(len(s.Servers) == 1 && s.Servers[0] == All)
+	return len(s.Servers) != 1 || s.Servers[0] != All
 }
 
 // Resolve turns a selection into the flags claude's command line carries, and

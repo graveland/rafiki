@@ -186,8 +186,18 @@ func listOnce(ctx context.Context, o ListOptions) (*Inventory, bool, error) {
 		_, _ = io.Copy(io.Discard, stdout)
 	}()
 
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+	var (
+		waitMu  sync.Mutex
+		waitErr error
+	)
+	exited := make(chan struct{}, 1)
+	go func() {
+		err := cmd.Wait()
+		waitMu.Lock()
+		waitErr = err
+		waitMu.Unlock()
+		exited <- struct{}{}
+	}()
 
 	killGroup := func() {
 		if cmd.Process != nil {
@@ -213,7 +223,10 @@ readLoop:
 			// child now; the exit path below finishes the run.
 			toolsCh = nil
 			killGroup()
-		case exitErr = <-exited:
+		case <-exited:
+			waitMu.Lock()
+			exitErr = waitErr
+			waitMu.Unlock()
 			// The child is gone. Take the rest of its process group with it,
 			// so a descendant still holding stdout closes it.
 			killGroup()
@@ -326,11 +339,6 @@ func (c *toolCollector) record(tools []listedTool, ok bool) {
 		c.once.Do(func() { close(c.ready) })
 	}
 	c.mu.Unlock()
-}
-
-func (c *toolCollector) snapshot() []listedTool {
-	tools, _ := c.recorded()
-	return tools
 }
 
 func (c *toolCollector) recorded() ([]listedTool, bool) {

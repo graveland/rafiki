@@ -228,8 +228,8 @@ func fakeSpawnHoldingStdout(escape bool, seconds int) {
 }
 
 // fakeList runs List against this test binary as the fake claude, returning
-// the inventory, the error and the base URL the fake was handed.
-func fakeList(ctx context.Context, mode, cwd string, extra ...string) (*claudetools.Inventory, error, string) {
+// the inventory, the base URL the fake was handed and the error.
+func fakeList(ctx context.Context, mode, cwd string, extra ...string) (*claudetools.Inventory, string, error) {
 	var base string
 	env := func(baseURL string) []string {
 		base = baseURL
@@ -248,7 +248,7 @@ func fakeList(ctx context.Context, mode, cwd string, extra ...string) (*claudeto
 		Env:    env,
 		Model:  "claude-test",
 	})
-	return inv, err, base
+	return inv, base, err
 }
 
 // compactLen is the length of a JSON value with its whitespace removed: what a
@@ -285,7 +285,7 @@ func TestListNamesAndSizes(t *testing.T) {
 	dir := t.TempDir()
 	report := filepath.Join(dir, "report.txt")
 
-	inv, err, base := fakeList(context.Background(), "ok", dir, "CLAUDETOOLS_FAKE_REPORT="+report)
+	inv, base, err := fakeList(context.Background(), "ok", dir, "CLAUDETOOLS_FAKE_REPORT="+report)
 	c.NoError(err, "list")
 	c.StrContains(base, "http://127.0.0.1:", "the stand-in API is on loopback")
 
@@ -338,7 +338,7 @@ func TestListRetriesWhilePending(t *testing.T) {
 
 	dir := t.TempDir()
 	state := filepath.Join(dir, "runs")
-	inv, err, _ := fakeList(context.Background(), "pending", dir, "CLAUDETOOLS_FAKE_STATE="+state)
+	inv, _, err := fakeList(context.Background(), "pending", dir, "CLAUDETOOLS_FAKE_STATE="+state)
 	c.NoError(err, "list")
 	c.Eq(2, runCount(t, state), "a pending server causes one retry")
 	c.EqDiff([]claudetools.Server{
@@ -355,7 +355,7 @@ func TestListRetriesWhilePending(t *testing.T) {
 	// WaitForMcpServers marks the listing incomplete every time: the first run
 	// and at most three re-runs, and the built-in is never part of the result.
 	state2 := filepath.Join(dir, "runs-wait")
-	inv, err, _ = fakeList(context.Background(), "waiting", dir, "CLAUDETOOLS_FAKE_STATE="+state2)
+	inv, _, err = fakeList(context.Background(), "waiting", dir, "CLAUDETOOLS_FAKE_STATE="+state2)
 	c.NoError(err, "list waiting")
 	c.Eq(4, runCount(t, state2), "at most three re-runs after the first")
 	c.EqDiff([]claudetools.Tool{
@@ -373,7 +373,7 @@ func TestListRetriesWhilePending(t *testing.T) {
 func TestListKeepsServersWithoutTools(t *testing.T) {
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
-	inv, err, _ := fakeList(context.Background(), "keep", dir)
+	inv, _, err := fakeList(context.Background(), "keep", dir)
 	c.NoError(err, "list")
 	c.EqDiff([]claudetools.Server{
 		{
@@ -394,7 +394,7 @@ func TestListKillsTheProcessGroup(t *testing.T) {
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "grandchild.txt")
 
-	inv, err, _ := fakeList(context.Background(), "group", dir,
+	inv, _, err := fakeList(context.Background(), "group", dir,
 		"CLAUDETOOLS_FAKE_MARKER="+marker)
 	c.NoError(err, "list")
 	c.NotEmpty(inv.Servers, "listing returned")
@@ -413,7 +413,7 @@ func TestListTimeout(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	inv, err, _ := fakeList(ctx, "timeout", dir)
+	inv, _, err := fakeList(ctx, "timeout", dir)
 	elapsed := time.Since(start)
 
 	c.Error(err, "a listing that never answers must fail")
@@ -427,7 +427,7 @@ func TestListLeaksNoCredential(t *testing.T) {
 	dir := t.TempDir()
 
 	// The fake sends the bearer and prints it; the listing must return neither.
-	inv, err, _ := fakeList(context.Background(), "leak", dir,
+	inv, _, err := fakeList(context.Background(), "leak", dir,
 		"ANTHROPIC_AUTH_TOKEN="+secretToken)
 	c.NoError(err, "list")
 	c.NotEmpty(inv.Servers, "listing returned")
@@ -437,7 +437,7 @@ func TestListLeaksNoCredential(t *testing.T) {
 
 	// A failing fake prints the credential to stdout and stderr: the error
 	// names the exit status alone.
-	inv, err, _ = fakeList(context.Background(), "leakfail", dir,
+	inv, _, err = fakeList(context.Background(), "leakfail", dir,
 		"ANTHROPIC_AUTH_TOKEN="+secretToken)
 	c.Error(err, "a failed listing must fail")
 	c.True(inv == nil, "no inventory on failure")
@@ -449,7 +449,7 @@ func TestListLeaksNoCredential(t *testing.T) {
 func TestListNoToolsRequestIsAnError(t *testing.T) {
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
-	inv, err, _ := fakeList(context.Background(), "notools", dir)
+	inv, _, err := fakeList(context.Background(), "notools", dir)
 	c.Error(err, "a clean exit with no request is a failed listing")
 	c.True(inv == nil, "no inventory without a request")
 	c.ErrorContains(err, "sent no tools request", "the reason")
@@ -458,7 +458,7 @@ func TestListNoToolsRequestIsAnError(t *testing.T) {
 func TestListMissingInitLineIsAnError(t *testing.T) {
 	c := assert.NewAborting(t)
 	dir := t.TempDir()
-	inv, err, _ := fakeList(context.Background(), "noinit", dir)
+	inv, _, err := fakeList(context.Background(), "noinit", dir)
 	c.Error(err, "a run without an init line is a failed listing")
 	c.True(inv == nil, "no inventory without an init line")
 	c.ErrorContains(err, "printed no init line", "the reason")
@@ -472,7 +472,7 @@ func TestListSelfExitKillsDescendants(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	inv, err, _ := fakeList(ctx, "selfexit", dir, "CLAUDETOOLS_FAKE_MARKER="+marker)
+	inv, _, err := fakeList(ctx, "selfexit", dir, "CLAUDETOOLS_FAKE_MARKER="+marker)
 	elapsed := time.Since(start)
 
 	c.Error(err, "a run that exited with no request is a failed listing")
@@ -495,7 +495,7 @@ func TestListEscapedDescendantDoesNotBlock(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	inv, err, _ := fakeList(ctx, "escaped", dir, "CLAUDETOOLS_FAKE_MARKER="+marker)
+	inv, _, err := fakeList(ctx, "escaped", dir, "CLAUDETOOLS_FAKE_MARKER="+marker)
 	elapsed := time.Since(start)
 
 	c.Error(err, "a run that exited with no request is a failed listing")
@@ -526,7 +526,7 @@ func TestListKeepsLastListingWhenARerunFails(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
-	inv, err, _ := fakeList(ctx, "hangafter", dir, "CLAUDETOOLS_FAKE_STATE="+state)
+	inv, _, err := fakeList(ctx, "hangafter", dir, "CLAUDETOOLS_FAKE_STATE="+state)
 	c.NoError(err, "the earlier listing stands when the re-run fails")
 	c.NotEmpty(inv.Servers, "an inventory is returned")
 	c.Eq(2, runCount(t, state), "the pending first run caused one re-run")
