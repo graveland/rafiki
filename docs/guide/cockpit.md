@@ -323,7 +323,8 @@ opens the editor on a plain text form: blocks separated by a line `---`, each
 block starting with `why: <reason>` and then either `memory: <path>` alone or
 the text to pin, with `#` comment lines on top of the file ignored (a `#` line
 inside a block is part of the pinned text). A pinned text that contains a line
-`---` cannot be shown in this form: opening refuses and says to edit it with
+`---`, a one-line text starting with `memory:`, or a `why` containing a
+newline cannot be shown in this form: opening refuses and says to edit it with
 `rafiki preset get` and `rafiki preset put`. An editor that ends with an error
 changes nothing and says so, and a closed form drops the editor's answer; a
 file closed without a change leaves the field exactly as it was. A refused

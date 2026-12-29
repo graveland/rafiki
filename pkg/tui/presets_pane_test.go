@@ -1482,12 +1482,93 @@ func TestPresetFormRefusedLabelsAndPinsTextIsKeptAndSaveRefused(t *testing.T) {
 	focusPresetField(t, c, presetFieldLabels)
 	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
 	ck.Eq("", form.labelsErr, "valid labels did not clear the error")
+	ck.Eq("", form.err, "valid labels did not clear the field's save error")
 	ck.EqDeep(map[string]string{"team": "core"}, form.labels, "the fixed labels")
 }
 
-// A pinned text that contains a line --- cannot be shown in the text form:
-// opening refuses and names the CLI commands that edit it.
-func TestPresetFormPinsWithSeparatorLineRefuseToOpen(t *testing.T) {
+// A stored pin the plain text form cannot show faithfully (a text with a ---
+// line, a one-line text starting with memory:, a why with a newline) refuses
+// to open, names the CLI commands, and leaves the rest of the form editable
+// with the pins as stored.
+func TestPresetFormUnrepresentablePinsRefuseToOpenAndKeepTheRestEditable(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		pin  protocol.PinSpec
+	}{
+		{"separator line", protocol.PinSpec{Text: "keep\n---\ndrop", Why: "w"}},
+		{"one-line memory text", protocol.PinSpec{Text: "memory: user.rules", Why: "w"}},
+		{"why with a newline", protocol.PinSpec{Text: "body", Why: "first\nsecond"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			row := fundiPresetRow("alpha")
+			row.Pins = presets.PinsToProto([]protocol.PinSpec{tc.pin})
+			f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+			c := presetsCockpit(t, f)
+			openPresets(t, c)
+			form := openPresetEdit(t, c, "alpha")
+
+			focusPresetField(t, c, presetFieldPins)
+			cmd := presetPress(c, "enter")
+			ck.Nil(cmd, "the pins editor opened on a pin it cannot show")
+			ck.StrContains(form.err, "rafiki preset get", "the refusal names rafiki preset get")
+			ck.StrContains(form.err, "rafiki preset put", "the refusal names rafiki preset put")
+			ck.StrContains(paneScreen(c), "rafiki preset get", "the refusal is on screen")
+
+			// Another field is still editable and the pins stay as stored.
+			focusPresetField(t, c, presetFieldDescription)
+			typeText(c, "x")
+			got, problem := form.row()
+			ck.Eq("", problem, "row() after refusing the pins editor")
+			ck.EqDeep(presets.PinsToProto([]protocol.PinSpec{tc.pin}), got.GetPins(), "the pins stayed as stored")
+			ck.StrContains(got.GetDescription(), "x", "the description edit was kept")
+		})
+	}
+}
+
+// A failed baseline ask is retried when the checklist keeps or resets the
+// choice, so a transient ListClaudeTools refusal does not leave the row stuck.
+func TestPresetClaudeToolsKeepAndResetRetryAFailedBaselineAsk(t *testing.T) {
+	for _, key := range []string{"ctrl+s", "d"} {
+		t.Run(key, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			row := claudePresetRow("solo")
+			row.ClaudeMcpServers = &rafikiv1.StringList{Items: []string{"linear"}}
+			defaults := presetToolAnswer([]string{"claude_docs"}, []string{"Skill"})
+			f := claudePresetFake([]*rafikiv1.PresetRow{row}, defaults)
+			f.planChoiceErr = connect.NewError(connect.CodeInternal, errors.New("listing exploded"))
+			c := presetsCockpit(t, f)
+			openPresets(t, c)
+			form := openPresetEdit(t, c, "solo")
+			ck.Eq("listing exploded", form.claudeToolsSummary(), "the failed baseline ask is shown")
+			ck.Eq("", form.claudeTools.asked, "the failed ask is cleared")
+
+			openPresetClaudeChecklist(t, c)
+			ck.Nil(form.claudeTools.answer(), "the baseline ask is still failing")
+			ck.Eq("", form.claudeTools.asked, "the failed ask is cleared again")
+
+			// The daemon recovers: keeping (ctrl+s) or resetting (d) asks again.
+			f.mu.Lock()
+			f.planChoiceErr = nil
+			f.mu.Unlock()
+			var cmd tea.Cmd
+			if key == "ctrl+s" {
+				_, cmd = c.Update(ctrlKey('s'))
+			} else {
+				_, cmd = c.Update(keyMsg("d"))
+			}
+			ck.Require().NotNil(cmd, "%s did not retry the failed baseline ask", key)
+			delivered(t, c, cmd)
+			ck.Nil(c.claudeTools, "%s returns to the form", key)
+			ck.Require().NotNil(form.claudeTools.answer(), "%s did not recover the baseline answer", key)
+			ck.Eq("", form.claudeTools.errText, "the retried ask cleared the refusal")
+		})
+	}
+}
+
+// An unrelated refusal (the pins --- refusal) survives a successful editor
+// edit of another field, and is recomputed when the pins row is opened again.
+func TestPresetFormUnrelatedRefusalSurvivesAnotherFieldsEditorEdit(t *testing.T) {
 	ck := assert.NewAborting(t)
 	row := fundiPresetRow("alpha")
 	row.Pins = presets.PinsToProto([]protocol.PinSpec{{Text: "keep\n---\ndrop", Why: "w"}})
@@ -1497,18 +1578,45 @@ func TestPresetFormPinsWithSeparatorLineRefuseToOpen(t *testing.T) {
 	form := openPresetEdit(t, c, "alpha")
 
 	focusPresetField(t, c, presetFieldPins)
-	cmd := presetPress(c, "enter")
-	ck.Nil(cmd, "the pins editor opened on text it cannot show")
-	ck.StrContains(form.err, "rafiki preset get", "the refusal names rafiki preset get")
-	ck.StrContains(form.err, "rafiki preset put", "the refusal names rafiki preset put")
-	ck.StrContains(paneScreen(c), "rafiki preset get", "the refusal is on screen")
+	ck.Nil(presetPress(c, "enter"), "the pins editor opened on a pin it cannot show")
+	ck.StrContains(form.err, "rafiki preset get", "the pins refusal is shown")
 
-	// Editing another field is still possible, and the pins stay as stored.
-	focusPresetField(t, c, presetFieldDescription)
-	typeText(c, "x")
-	got, problem := form.row()
-	ck.Eq("", problem, "row() after refusing the pins editor")
-	ck.EqDeep(presets.PinsToProto([]protocol.PinSpec{{Text: "keep\n---\ndrop", Why: "w"}}), got.GetPins(), "the pins stayed as stored")
+	writeTreeEditorScript(t, `printf 'new prompt' > "$1"`)
+	focusPresetField(t, c, presetFieldSystemPrompt)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("new prompt", form.systemPrompt, "the system prompt edit applied")
+	ck.StrContains(form.err, "rafiki preset get", "a system prompt edit wiped the pins refusal")
+
+	writeTreeEditorScript(t, `printf 'team=core\n' > "$1"`)
+	focusPresetField(t, c, presetFieldLabels)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.EqDeep(map[string]string{"team": "core"}, form.labels, "the labels edit applied")
+	ck.StrContains(form.err, "rafiki preset get", "a labels edit wiped the pins refusal")
+
+	// The refusal is recomputed when the pins row is re-triggered.
+	focusPresetField(t, c, presetFieldPins)
+	ck.Nil(presetPress(c, "enter"), "the pins editor opened again")
+	ck.StrContains(form.err, "rafiki preset get", "the refusal is still reported")
+}
+
+// An editor failure is cleared by the next successful editor run.
+func TestPresetFormEditorErrorClearedByASuccessfulEdit(t *testing.T) {
+	ck := assert.NewAborting(t)
+	row := fundiPresetRow("alpha")
+	f := &fakePresets{rows: []*rafikiv1.PresetRow{row}}
+	c := presetsCockpit(t, f)
+	openPresets(t, c)
+	form := openPresetEdit(t, c, "alpha")
+
+	writeTreeEditorScript(t, `exit 1`)
+	focusPresetField(t, c, presetFieldSystemPrompt)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.StrContains(form.err, "editor:", "the editor failure is shown")
+
+	writeTreeEditorScript(t, `printf 'team=core\n' > "$1"`)
+	focusPresetField(t, c, presetFieldLabels)
+	c.Update(completePresetEditor(t, launchPresetEditor(t, c)))
+	ck.Eq("", form.err, "a successful edit did not clear the editor failure")
 }
 
 // Pasting into the "list tools in" directory row edits it and re-asks the

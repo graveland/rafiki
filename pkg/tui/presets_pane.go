@@ -393,14 +393,22 @@ func (c *Cockpit) handlePresetFormKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		row, problem := f.row()
 		if problem != "" {
-			f.err = problem
+			switch {
+			case f.labelsErr != "" && problem == f.labelsErr:
+				f.setErrFor(presetFieldLabels, problem)
+			case f.pinsErr != "" && problem == f.pinsErr:
+				f.setErrFor(presetFieldPins, problem)
+			default:
+				f.setErr(problem)
+			}
 			return nil
 		}
 		if err := presets.Validate(presets.FromProto(row)); err != nil {
-			f.err = err.Error()
+			f.setErr(err.Error())
 			return nil
 		}
-		f.busy, f.err = true, ""
+		f.busy = true
+		f.clearErr()
 		c.presets.busy = true
 		return c.savePresetCmd(c.presets, f, row)
 	case "ctrl+f":
@@ -606,7 +614,7 @@ func (c *Cockpit) applyPresetsSave(m presetsSaveMsg) tea.Cmd {
 				text = trimRPCError(m.err)
 			}
 			m.form.busy = false
-			m.form.err = text
+			m.form.setErr(text)
 			m.form.gone = m.gone
 		}
 		return nil
@@ -655,6 +663,21 @@ const (
 	presetEditorPins
 )
 
+// field is the preset form row an editor run edits.
+func (k presetEditorKind) field() presetField {
+	switch k {
+	case presetEditorSystemPrompt:
+		return presetFieldSystemPrompt
+	case presetEditorAppendPrompt:
+		return presetFieldAppendPrompt
+	case presetEditorLabels:
+		return presetFieldLabels
+	case presetEditorPins:
+		return presetFieldPins
+	}
+	return presetFieldName
+}
+
 // presetEditorResult is one editor run for the preset form, fenced by the form
 // that opened it and the text handed to the editor (an unchanged file is a
 // no-op, not a re-parse).
@@ -685,7 +708,7 @@ func preparePresetEditor(form *presetForm, kind presetEditorKind, text string) (
 func (c *Cockpit) openPresetEditor(f *presetForm, kind presetEditorKind, text string) tea.Cmd {
 	cmd, done, err := preparePresetEditor(f, kind, text)
 	if err != nil {
-		f.err = "editor: " + err.Error()
+		f.setEditorErr("editor: " + err.Error())
 		return nil
 	}
 	return func() tea.Msg { return textEditorLaunch{cmd: cmd, done: done} }
@@ -711,7 +734,7 @@ func (c *Cockpit) activatePresetRow(f *presetForm) tea.Cmd {
 			return c.openPresetEditor(f, presetEditorPins, f.pinsRaw)
 		}
 		if err := presetPinsEditorRefusal(f.pins); err != nil {
-			f.err = err.Error()
+			f.setErrFor(presetFieldPins, err.Error())
 			return nil
 		}
 		return c.openPresetEditor(f, presetEditorPins, formatPresetPins(f.pins))
@@ -730,13 +753,17 @@ func (c *Cockpit) applyPresetEditor(m presetEditorResult) tea.Cmd {
 	}
 	f := c.presets.form
 	if m.err != nil {
-		f.err = "editor: " + m.err.Error()
+		f.setEditorErr("editor: " + m.err.Error())
 		return nil
 	}
 	if m.body == m.original {
 		return nil
 	}
-	f.err = ""
+	// A successful editor run clears only its own field's error (or an earlier
+	// editor failure): another row's refusal must stay visible until that row
+	// is re-triggered.
+	f.clearEditorErr()
+	f.clearErrFor(m.kind.field())
 	switch m.kind {
 	case presetEditorSystemPrompt:
 		f.systemPrompt = m.body

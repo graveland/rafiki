@@ -609,15 +609,30 @@ func TestPresetFormPinsRefuseBadText(t *testing.T) {
 		t.Errorf("33 pins were not refused by presets.ValidatePinSpecs: %v", err)
 	}
 
-	// A pinned text that is a line --- cannot be drawn in the text form.
-	err := presetPinsEditorRefusal([]protocol.PinSpec{{Text: "keep\n---\ndrop", Why: "w"}})
-	ck.True(err != nil, "a --- line in a pinned text is refused")
-	if err != nil {
-		ck.StrContains(err.Error(), "rafiki preset get", "the refusal names the CLI way out")
-		ck.StrContains(err.Error(), "rafiki preset put", "the refusal names the CLI way out")
+	// A stored pin that cannot round-trip through the text form is refused,
+	// naming the CLI commands that edit it instead.
+	for _, tc := range []struct {
+		name string
+		pin  protocol.PinSpec
+	}{
+		{"a --- line in the text", protocol.PinSpec{Text: "keep\n---\ndrop", Why: "w"}},
+		{"a one-line text starting with memory:", protocol.PinSpec{Text: "memory: user.rules", Why: "w"}},
+		{"a one-line text starting with memory: and a newline", protocol.PinSpec{Text: "memory: user.rules\n", Why: "w"}},
+		{"a why containing a newline", protocol.PinSpec{Text: "body", Why: "first\nsecond"}},
+	} {
+		err := presetPinsEditorRefusal([]protocol.PinSpec{tc.pin})
+		ck.True(err != nil, "%s was not refused", tc.name)
+		if err != nil {
+			ck.StrContains(err.Error(), "rafiki preset get", "%s refusal names rafiki preset get", tc.name)
+			ck.StrContains(err.Error(), "rafiki preset put", "%s refusal names rafiki preset put", tc.name)
+		}
 	}
 	ck.NoError(presetPinsEditorRefusal([]protocol.PinSpec{{Text: "# hash\nbody", Why: "w"}}),
 		"a pinned text starting with # is editable")
+	ck.NoError(presetPinsEditorRefusal([]protocol.PinSpec{{Text: "memory: user.rules\nbody", Why: "w"}}),
+		"a multi-line text starting with memory: is text and stays editable")
+	ck.NoError(presetPinsEditorRefusal([]protocol.PinSpec{{MemoryPath: "user.rules", Why: "w"}}),
+		"a memory pin is editable")
 }
 
 // A refused labels or pins text is kept with its error and refuses the save

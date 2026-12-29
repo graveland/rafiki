@@ -214,8 +214,14 @@ type presetForm struct {
 	claudeTools spawnClaudeTools
 
 	focus presetField
-	err   string
-	busy  bool
+	// err is the form-level error line. errField/errFieldSet and
+	// errFromEditor say which row it belongs to, so a successful edit of
+	// another field cannot wipe a refusal the operator still needs to see.
+	err           string
+	errField      presetField
+	errFieldSet   bool
+	errFromEditor bool
+	busy          bool
 	// gone marks a preset the daemon no longer has: the save said so, and D
 	// duplicates the draft into a new name so the typed values still land.
 	gone bool
@@ -395,6 +401,40 @@ func presetProviderKeysFromText(raw string) (*rafikiv1.ProviderKeys, string) {
 	return &rafikiv1.ProviderKeys{Keys: parsed}, ""
 }
 
+// setErr sets a form-level error that belongs to no single row.
+func (f *presetForm) setErr(message string) {
+	f.err, f.errFieldSet, f.errFromEditor = message, false, false
+}
+
+// setErrFor sets a form-level error that belongs to one row.
+func (f *presetForm) setErrFor(field presetField, message string) {
+	f.err, f.errField, f.errFieldSet, f.errFromEditor = message, field, true, false
+}
+
+// setEditorErr sets the operator's editor's failure, which any later
+// successful editor run clears.
+func (f *presetForm) setEditorErr(message string) {
+	f.err, f.errFieldSet, f.errFromEditor = message, false, true
+}
+
+func (f *presetForm) clearErr() {
+	f.err, f.errFieldSet, f.errFromEditor = "", false, false
+}
+
+// clearErrFor clears the form-level error when it belongs to field.
+func (f *presetForm) clearErrFor(field presetField) {
+	if f.errFieldSet && f.errField == field {
+		f.clearErr()
+	}
+}
+
+// clearEditorErr clears an editor failure after a successful editor run.
+func (f *presetForm) clearEditorErr() {
+	if f.errFromEditor {
+		f.clearErr()
+	}
+}
+
 func (f *presetForm) kind() string { return presetKinds[f.kindIx] }
 
 // skipped reports the rows the current kind does not take, so the ring steps
@@ -506,7 +546,7 @@ func (f *presetForm) becomeDuplicate() {
 	f.opened[presetFieldName] = ""
 	f.focus = presetFieldName
 	f.gone = false
-	f.err = ""
+	f.clearErr()
 	f.syncFocus()
 }
 
@@ -925,7 +965,8 @@ func (f *presetForm) keepClaudeTools(c *Cockpit, servers, tools *[]string) tea.C
 	}
 	f.claudeTools.servers = servers
 	f.claudeTools.tools = tools
-	return nil
+	// A baseline that failed before is retried now.
+	return c.presetClaudeToolsPlanAsk(f, true)
 }
 
 // resetClaudeTools makes both lists unset (d) and returns to the form.
@@ -936,7 +977,8 @@ func (f *presetForm) resetClaudeTools(c *Cockpit) tea.Cmd {
 	}
 	f.claudeTools.servers, f.claudeTools.tools = nil, nil
 	f.draft.ClaudeMcpServers, f.draft.ClaudeTools = nil, nil
-	return nil
+	// A baseline that failed before is retried now.
+	return c.presetClaudeToolsPlanAsk(f, true)
 }
 
 func (f *presetForm) claudeToolsClosed(c *Cockpit) { c.claudeTools = nil }
@@ -1097,13 +1139,29 @@ func parsePresetPins(text string) ([]protocol.PinSpec, error) {
 	return specs, nil
 }
 
-// presetPinsEditorRefusal reports a pin whose text cannot be shown in the
-// plain text form, because a line --- is its block separator.
+// presetPinsEditorRefusal reports a stored pin that cannot round-trip through
+// the plain text form: a line --- is its block separator, a one-line text
+// starting with memory: formats identically to a memory pin, and a why with a
+// newline folds its remaining lines into the text on re-parse. Each names the
+// CLI commands that edit such a pin instead.
 func presetPinsEditorRefusal(pins []protocol.PinSpec) error {
+	const wayOut = "; edit pins with rafiki preset get and rafiki preset put"
 	for _, spec := range pins {
+		if strings.ContainsAny(spec.Why, "\r\n") {
+			return fmt.Errorf("a pin's why contains a newline, which this form cannot show%s", wayOut)
+		}
 		for _, line := range strings.Split(spec.Text, "\n") {
 			if strings.TrimSpace(line) == "---" {
-				return fmt.Errorf("a pinned text contains a line ---; edit pins with rafiki preset get and rafiki preset put")
+				return fmt.Errorf("a pinned text contains a line ---%s", wayOut)
+			}
+		}
+		if spec.Text != "" {
+			lines := strings.Split(spec.Text, "\n")
+			for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+				lines = lines[:len(lines)-1]
+			}
+			if len(lines) == 1 && strings.HasPrefix(strings.TrimSpace(lines[0]), "memory:") {
+				return fmt.Errorf("a one-line pinned text starting with memory: reads back as a memory pin%s", wayOut)
 			}
 		}
 	}
