@@ -98,6 +98,7 @@ func TestDescribeMCPDefinitionCapabilities(t *testing.T) {
 			cc.Require().NoError(err, "Describe")
 			cc.Eq(!declaredOnly, resp.Msg.McpDefinitions, "McpDefinitions")
 			cc.True(resp.Msg.McpChildServers, "McpChildServers is always true")
+			cc.True(resp.Msg.ClaudeToolSelection, "ClaudeToolSelection is always true")
 		})
 	}
 }

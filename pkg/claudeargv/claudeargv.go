@@ -295,6 +295,13 @@ type Params struct {
 	// RafikiWorkspaceDisallowed to the one --disallowedTools element, so the
 	// child has no built-in that acts on the launch host.
 	WorkspaceTools string
+
+	// ToolSelection is the resolved claude tool selection: the built-in
+	// allowlist (--tools=), strict MCP config (--strict-mcp-config) and server
+	// and tool names to deny (appended to the single --disallowedTools
+	// element). Nil changes nothing. Headless only: an interactive session
+	// keeps its built-ins and a human answers for them.
+	ToolSelection *protocol.ClaudeLaunchTools
 }
 
 // Build returns argv EXCLUDING the binary itself, matching
@@ -308,7 +315,10 @@ type Params struct {
 // parsed, or one that parses and can never be acknowledged. They — along with
 // the permission default and the --disallowedTools pair — are emitted only in
 // ModeHeadless: ModeInteractive keeps the TTY, a human answers permission
-// prompts, and AskUserQuestion has a renderer.
+// prompts, and AskUserQuestion has a renderer. The resolved tool selection
+// (Params.ToolSelection) rides that same headless block: --tools= and
+// --strict-mcp-config sit before ExtraArgs, and its deny names are appended to
+// the one --disallowedTools element.
 func Build(p Params) []string {
 	var argv []string
 	if p.Mode == ModeHeadless {
@@ -349,6 +359,17 @@ func Build(p Params) []string {
 		default:
 			argv = append(argv, "--permission-mode", p.PermissionMode)
 		}
+		if ts := p.ToolSelection; ts != nil {
+			if ts.Tools != nil {
+				// The = form is required: --tools takes several values, so a
+				// two-element pair risks swallowing whatever follows it. An
+				// empty list is --tools=, which leaves no built-in on offer.
+				argv = append(argv, "--tools="+strings.Join(*ts.Tools, ","))
+			}
+			if ts.StrictMCP {
+				argv = append(argv, "--strict-mcp-config")
+			}
+		}
 		// AskUserQuestion has no interactive renderer in headless -p mode: claude
 		// self-resolves it with an error in the same turn, then the agent falls
 		// back to asking in prose, which round-trips fine over the prompt/steer
@@ -367,6 +388,12 @@ func Build(p Params) []string {
 		// AskUserQuestion along with the schedulers.
 		if p.WorkspaceTools == protocol.WorkspaceToolsRafiki {
 			disallowed = append(disallowed, RafikiWorkspaceDisallowed...)
+		}
+		if ts := p.ToolSelection; ts != nil {
+			// A server or tool a selection did not choose is denied here, in
+			// the SAME single --disallowedTools element: a second element
+			// would be last-wins and drop AskUserQuestion and the rest.
+			disallowed = append(disallowed, ts.Deny...)
 		}
 		argv = append(argv, "--disallowedTools", strings.Join(disallowed, ","))
 	}
@@ -404,6 +431,7 @@ func ParamsFromSpawnRequest(req protocol.SpawnRequest, vals proxyenv.Values) Par
 		MCPConfig:          vals.MCPConfig,
 		ModelArgs:          vals.ModelArgs,
 		WorkspaceTools:     req.WorkspaceTools,
+		ToolSelection:      req.ClaudeLaunch,
 	}
 }
 

@@ -786,6 +786,20 @@ func (p *Pool) SupportsMCPChildServers(executorID string) bool {
 	return lc.describe.GetMcpChildServers()
 }
 
+// SupportsClaudeToolSelection reports whether executorID's live connection
+// advertised claude_tool_selection in its Describe: it honours
+// ClaudeParams.tool_selection and answers ListClaudeTools. An executor with no
+// live connection answers false.
+func (p *Pool) SupportsClaudeToolSelection(executorID string) bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	lc, ok := p.live[executorID]
+	if !ok {
+		return false
+	}
+	return lc.describe.GetClaudeToolSelection()
+}
+
 // OwnerOf returns the user id executorID serves, or "" when it has no live
 // connection or is unowned. It is the secrets path's re-check of what
 // selection already decided: values go only to an executor of the child's own

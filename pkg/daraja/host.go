@@ -20,6 +20,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/claudeargv"
 	"go.graveland.dev/rafiki/pkg/promptfile"
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // defaultGrace is how long Restart and Shutdown wait after the first signal
@@ -99,6 +100,13 @@ type ChildSpec struct {
 	// off silently restores the built-ins on a child whose replacements are the
 	// only way to reach its work.
 	WorkspaceTools string
+
+	// ToolSelection is the claude child's resolved tool selection: the built-in
+	// allowlist, strict MCP config and the server and tool names to deny. Nil
+	// leaves everything Claude Code loads. It is argv-shaped too, so every
+	// Restart must carry it: a Restart that left it off silently regains every
+	// MCP server and built-in.
+	ToolSelection *protocol.ClaudeLaunchTools
 }
 
 // IsZero reports whether spec carries nothing, which Restart reads as "reuse
@@ -107,7 +115,7 @@ type ChildSpec struct {
 func (s ChildSpec) IsZero() bool {
 	return s.Kind == "" && s.Model == "" && s.ResumeSession == "" &&
 		s.PermissionMode == "" && s.AppendSystemPrompt == "" && len(s.ExtraArgs) == 0 &&
-		s.WorkspaceTools == ""
+		s.WorkspaceTools == "" && s.ToolSelection == nil
 }
 
 // KindClaude and KindScript are the child protocols daraja hosts. The relay is
@@ -160,6 +168,7 @@ func (s ChildSpec) params(mcpConfig string, modelArgs []string) claudeargv.Param
 		MCPConfig:          mcpConfig,
 		ModelArgs:          modelArgs,
 		WorkspaceTools:     s.WorkspaceTools,
+		ToolSelection:      s.ToolSelection,
 	}
 }
 

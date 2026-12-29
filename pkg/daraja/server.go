@@ -116,6 +116,9 @@ func SpecFromProto(p *darajapb.ChildSpec) ChildSpec {
 			// paragraph), so a Restart must re-read it — unlike the launch-only
 			// proxy block, which daraja never touches here.
 			WorkspaceTools: c.GetWorkspaceTools(),
+			// ToolSelection is argv too, and re-read by every Restart, so a
+			// restart that carried none cannot regain every server and built-in.
+			ToolSelection: ToolSelectionFromProto(c.GetToolSelection()),
 		}
 	case darajapb.Kind_KIND_SCRIPT:
 		return ChildSpec{Kind: KindScript}

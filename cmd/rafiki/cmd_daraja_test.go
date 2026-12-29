@@ -21,6 +21,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.graveland.dev/rafiki/pkg/daraja"
+	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/proxyenv"
 
 	"github.com/multigres/testkit/assert"
@@ -49,7 +50,7 @@ func TestDarajaServeRequiresConnectAndBinary(t *testing.T) {
 		}
 	}
 	ck.Require().NotNil(serve, "darja has no `serve` subcommand")
-	for _, flag := range []string{"connect-socket", "binary", "child-id", "append-system-prompt", "append-system-prompt-file"} {
+	for _, flag := range []string{"connect-socket", "binary", "child-id", "append-system-prompt", "append-system-prompt-file", "tool-selection"} {
 		ck.NotNil(serve.Flags().Lookup(flag), "daraja serve is missing the --%s flag", flag)
 	}
 	// The old --socket flag must be gone.
@@ -147,6 +148,45 @@ func TestResolveWorkspaceTools(t *testing.T) {
 	_, _, err := resolveWorkspaceTools("claude-native")
 	c.Require().Error(err, "resolveWorkspaceTools(unknown)")
 	c.StrContains(err.Error(), "claude-native", "the refusal must name the value it rejected")
+}
+
+// --tool-selection carries the resolved claude tool selection across the
+// executor hop as JSON: {"tools":[...],"strict_mcp":true,"deny":[...]}, with
+// tools left out when absent. Empty means no selection was resolved; any other
+// value that does not decode is refused at startup rather than launching a
+// child whose flags were silently dropped.
+func TestDarajaResolveToolSelection(t *testing.T) {
+	c := assert.NewCollecting(t)
+	got, err := resolveToolSelection("")
+	c.Require().NoError(err, "empty value")
+	c.True(got == nil, "empty value must mean no selection")
+
+	empty := []string{}
+	raw, err := json.Marshal(&protocol.ClaudeLaunchTools{
+		Tools: &empty, StrictMCP: true, Deny: []string{"mcp__notion__search"},
+	})
+	c.Require().NoError(err, "Marshal")
+	c.Eq(`{"tools":[],"strict_mcp":true,"deny":["mcp__notion__search"]}`, string(raw), "wire shape")
+
+	back, err := resolveToolSelection(string(raw))
+	c.Require().NoError(err, "resolveToolSelection")
+	c.Require().NotNil(back, "parsed selection")
+	c.Require().NotNil(back.Tools, "an empty tools list must survive the round trip")
+	c.Empty(*back.Tools, "tools")
+	c.True(back.StrictMCP, "strict_mcp")
+	c.EqDiff([]string{"mcp__notion__search"}, back.Deny, "deny")
+
+	// tools is LEFT OUT when absent, so "no choice" stays distinct from "none".
+	raw, err = json.Marshal(&protocol.ClaudeLaunchTools{StrictMCP: true})
+	c.Require().NoError(err, "Marshal")
+	c.Eq(`{"strict_mcp":true}`, string(raw), "wire shape with no tools")
+	back, err = resolveToolSelection(string(raw))
+	c.Require().NoError(err, "resolveToolSelection without tools")
+	c.True(back.Tools == nil, "an absent tools list must stay absent")
+
+	_, err = resolveToolSelection("{not json")
+	c.Require().Error(err, "an unparsable value must be refused")
+	c.StrContains(err.Error(), "tool-selection", "the refusal must name the flag")
 }
 
 // The fake Claude reports its actual process environment before the fake

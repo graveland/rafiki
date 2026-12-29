@@ -53,3 +53,38 @@ func TestClaudeParamsForRequestCarriesWorkspaceTools(t *testing.T) {
 	c.Eq("", got.WorkspaceTools, "native: WorkspaceTools")
 	c.Eq(claudeargv.CoordinationPrompt+"\n\nbe terse", got.AppendSystemPrompt, "native: AppendSystemPrompt")
 }
+
+// The resolved tool selection is argv-shaped on the wire too, so the req->wire
+// mapping must carry it. The Tools tri-state survives the hop: nil stays
+// absent, and an EMPTY list stays a PRESENT list, because collapsing the two
+// would turn "no built-ins" back into "all built-ins".
+func TestClaudeParamsForRequestCarriesToolSelection(t *testing.T) {
+	c := assert.NewCollecting(t)
+	empty := []string{}
+	names := []string{"Skill", "WebSearch"}
+
+	got := ClaudeParamsForRequest(protocol.SpawnRequest{}, true)
+	c.True(got.GetToolSelection() == nil, "a nil selection must stay absent")
+
+	got = ClaudeParamsForRequest(protocol.SpawnRequest{ClaudeLaunch: &protocol.ClaudeLaunchTools{
+		Tools: &names, StrictMCP: true, Deny: []string{"mcp__notion"},
+	}}, true)
+	ts := got.GetToolSelection()
+	c.Require().NotNil(ts, "tool selection")
+	c.Require().NotNil(ts.GetTools(), "tools list")
+	c.EqDiff(names, ts.GetTools().GetNames(), "tools")
+	c.True(ts.GetStrictMcp(), "strict_mcp")
+	c.EqDiff([]string{"mcp__notion"}, ts.GetDeny(), "deny")
+
+	got = ClaudeParamsForRequest(protocol.SpawnRequest{ClaudeLaunch: &protocol.ClaudeLaunchTools{Tools: &empty}}, true)
+	c.Require().NotNil(got.GetToolSelection(), "selection")
+	c.Require().NotNil(got.GetToolSelection().GetTools(), "an empty tools list must be present, not absent")
+	c.Empty(got.GetToolSelection().GetTools().GetNames(), "tools")
+
+	// The wire -> host half keeps the same distinction.
+	back := ToolSelectionFromProto(got.GetToolSelection())
+	c.Require().NotNil(back, "round trip")
+	c.Require().NotNil(back.Tools, "an empty tools list must survive the round trip")
+	c.Empty(*back.Tools, "tools")
+	c.True(ToolSelectionFromProto(nil) == nil, "absent stays absent")
+}

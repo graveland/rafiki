@@ -404,6 +404,25 @@ func TestManagedClaudeDisablesAutoMemory(t *testing.T) {
 	}
 }
 
+// A managed child also disables Claude Code's artifact feature, by REPLACING
+// any inherited value the same way as auto-memory: an ambient setting must not
+// undo a supervised launch's environment.
+func TestManagedClaudeDisablesArtifact(t *testing.T) {
+	ck := assert.NewAborting(t)
+	const key = "CLAUDE_CODE_DISABLE_ARTIFACT="
+	for _, url := range []string{"", "http://proxy.example"} {
+		in := []string{key + "0", "HOME=/h"}
+		env, _ := ClaudeEnv(in, ClaudeOptions{ManagedChild: true, URL: url})
+		joined := strings.Join(env, "\n")
+		ck.StrContains(joined, key+"1")
+		ck.Eq(1, strings.Count(joined, key))
+		ck.Eq(key+"0", in[0], "do not mutate the ambient environment")
+		// An unmanaged launch inherits whatever the caller has.
+		interactive, _ := ClaudeEnv(in, ClaudeOptions{URL: url})
+		ck.NotStrContains(strings.Join(interactive, "\n"), key+"1")
+	}
+}
+
 // When no valid named server is passed, the MCP config document holds only
 // the rafiki entry. The literal below pins that document's bytes, so a child
 // with no user MCP servers gets exactly the rafiki-only config.

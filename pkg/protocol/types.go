@@ -253,6 +253,18 @@ type ForkFrom struct {
 	Cursor  string `json:"cursor,omitempty"`
 }
 
+// ClaudeLaunchTools is a claude child's resolved launch: the built-in tool
+// allowlist, whether to drop every MCP server rafiki did not configure, and
+// the server and tool names to deny. Tools is tri-state: nil leaves Claude
+// Code's built-ins alone, a non-nil empty list leaves it none, and a list is
+// the allowlist. Deny names servers (mcp__<server>) and tools
+// (mcp__<server>__<tool>).
+type ClaudeLaunchTools struct {
+	Tools     *[]string `json:"tools,omitempty"`
+	StrictMCP bool      `json:"strict_mcp,omitempty"`
+	Deny      []string  `json:"deny,omitempty"`
+}
+
 // SpawnRequest starts a new child (§6.3).
 // cwd is required; all other fields are optional and forwarded to the child
 // as flags. apiKey is used at spawn time only and is never written to the
@@ -538,6 +550,12 @@ type SpawnRequest struct {
 	// (SpawnRequest.claude_tools = 46): it grants nothing the launch account
 	// does not already have.
 	ClaudeTools *[]string `json:"claudeTools,omitempty"`
+
+	// ClaudeLaunch is the RESOLVED launch for a claude child, set by the
+	// daemon after it lists the machine the child runs on and resolves the
+	// spawn's claude_mcp_servers and claude_tools selections into flags. No
+	// caller sends it: it is not on the wire and no RPC field maps to it.
+	ClaudeLaunch *ClaudeLaunchTools `json:"-"`
 
 	// WorkspaceMode selects how the child's workspace is provisioned:
 	// "ephemeral" (reschedulable) or "pinned" (existing tree).

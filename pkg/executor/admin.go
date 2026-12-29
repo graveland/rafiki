@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,8 +30,11 @@ import (
 	"go.graveland.dev/rafiki/pkg/adminpb"
 	"go.graveland.dev/rafiki/pkg/adminpb/adminpbconnect"
 	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/claudetools"
+	"go.graveland.dev/rafiki/pkg/daraja"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/promptfile"
+	"go.graveland.dev/rafiki/pkg/proxyenv"
 )
 
 // defaultReapGrace is the window between SIGTERM and SIGKILL, matching
@@ -207,14 +211,23 @@ type AdminServer struct {
 	// slice can. supervise removes its own entry when it closes its channel,
 	// so the slice holds only channels still worth waiting on.
 	supDoneChannels []chan struct{}
+	// listSem bounds the claude tool listings running on this machine at
+	// once: each one starts a Claude Code process, and listing several
+	// children must not fork a tree of them.
+	listSem chan struct{}
 }
+
+// maxClaudeListings is how many ListClaudeTools runs may overlap on one
+// executor. A wider one waits for a slot rather than being refused: the
+// listing is read-only and the daemon asked for it.
+const maxClaudeListings = 2
 
 func NewAdminServer(o AdminOptions) *AdminServer {
 	reaped := make(map[launchevidence.Key]struct{})
 	if o.LaunchDir != "" {
 		reaped = sweepLaunches(o.LaunchDir)
 	}
-	return &AdminServer{opts: o, m: map[string]*launched{}, records: map[string]*launchRecord{}, reapedLaunches: reaped}
+	return &AdminServer{opts: o, m: map[string]*launched{}, records: map[string]*launchRecord{}, reapedLaunches: reaped, listSem: make(chan struct{}, maxClaudeListings)}
 }
 
 // environBase is the environment a launched child inherits from this process
@@ -411,6 +424,22 @@ func (a *AdminServer) Launch(
 		// unlike the proxy and MCP credentials below.
 		if w := c.GetWorkspaceTools(); w != "" {
 			argv = append(argv, "--workspace-tools", w)
+		}
+		// The resolved claude tool selection is argv-shaped for the grandchild
+		// (--tools=, --strict-mcp-config and the disallowed names) and crosses
+		// this hop as one JSON flag, absent when nothing was resolved.
+		if ts := c.GetToolSelection(); ts != nil {
+			raw, jerr := json.Marshal(daraja.ToolSelectionFromProto(ts))
+			if jerr != nil {
+				a.mu.Lock()
+				if a.m[childID] == claim {
+					delete(a.m, childID)
+				}
+				a.mu.Unlock()
+				return nil, connect.NewError(connect.CodeInternal,
+					fmt.Errorf("executor: encode claude tool selection: %w", jerr))
+			}
+			argv = append(argv, "--tool-selection", string(raw))
 		}
 		// The user MCP server names the child's injected config points at. Only
 		// the normalized names cross this hop; nothing else about a server
@@ -977,11 +1006,73 @@ func (a *AdminServer) Status(
 }
 
 // ListClaudeTools lists what Claude Code would load for a claude child on the
-// machine it runs on. This executor does not yet report
-// claude_tool_selection, so it answers Unimplemented.
+// machine it runs on. No model is called: the listing runs Claude Code as a
+// managed child against a stand-in API that refuses every request, and only
+// tool names, sizes and statuses come back, never a request header or body.
+// It refuses FailedPrecondition when this machine does not launch claude, and
+// InvalidArgument when the directory does not exist.
 func (a *AdminServer) ListClaudeTools(
 	ctx context.Context, req *connect.Request[adminpb.ListClaudeToolsRequest],
 ) (*connect.Response[adminpb.ListClaudeToolsResponse], error) {
-	return nil, connect.NewError(connect.CodeUnimplemented,
-		errors.New("claude tool listing is not implemented on this executor"))
+	if !slices.Contains(a.opts.LaunchKinds, "claude") {
+		return nil, connect.NewError(connect.CodeFailedPrecondition,
+			errors.New("this executor does not launch claude; start it with --launch claude"))
+	}
+	cwd := req.Msg.GetCwd()
+	if fi, err := os.Stat(cwd); err != nil || !fi.IsDir() {
+		return nil, connect.NewError(connect.CodeInvalidArgument,
+			fmt.Errorf("cwd %q is not a directory this executor can list", cwd))
+	}
+	select {
+	case a.listSem <- struct{}{}:
+		defer func() { <-a.listSem }()
+	case <-ctx.Done():
+		return nil, connect.NewError(connect.CodeCanceled, ctx.Err())
+	}
+
+	// The listing runs with the executor's own base environment minus the
+	// credential names a Launch removes, and nothing else: the child's PATH
+	// and credential store stay, so a passthrough listing uses the same
+	// subscription credential a real child would. ClaudeEnv strips the
+	// Anthropic and OpenRouter keys and sets the proxy base URL.
+	environ := scrubRafikiCredentialEnv(a.opts.environBase())
+	model := req.Msg.GetModel()
+	inv, err := claudetools.List(ctx, claudetools.ListOptions{
+		Binary: a.opts.ChildBinary,
+		Cwd:    cwd,
+		Model:  model,
+		Env: func(baseURL string) []string {
+			env, _ := proxyenv.ClaudeEnv(environ, proxyenv.ClaudeOptions{
+				ManagedChild:    true,
+				URL:             baseURL,
+				Token:           "listing",
+				PassthroughAuth: req.Msg.GetPassthroughAuth(),
+				Model:           model,
+				EagerTools:      true,
+			})
+			return env
+		},
+	})
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInternal, fmt.Errorf("claude tool listing: %w", err))
+	}
+	resp := &adminpb.ListClaudeToolsResponse{
+		Servers:  make([]*adminpb.ClaudeMcpServer, 0, len(inv.Servers)),
+		Builtins: make([]*adminpb.ClaudeTool, 0, len(inv.Builtins)),
+	}
+	for _, s := range inv.Servers {
+		srv := &adminpb.ClaudeMcpServer{
+			Name:   s.Name,
+			Status: s.Status,
+			Tools:  make([]*adminpb.ClaudeTool, 0, len(s.Tools)),
+		}
+		for _, t := range s.Tools {
+			srv.Tools = append(srv.Tools, &adminpb.ClaudeTool{Name: t.Name, Bytes: t.Bytes})
+		}
+		resp.Servers = append(resp.Servers, srv)
+	}
+	for _, t := range inv.Builtins {
+		resp.Builtins = append(resp.Builtins, &adminpb.ClaudeTool{Name: t.Name, Bytes: t.Bytes})
+	}
+	return connect.NewResponse(resp), nil
 }

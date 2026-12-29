@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1406,4 +1407,254 @@ func TestLaunchCarriesMCPServerNamesAndNoServerURLs(t *testing.T) {
 	c.NotStrContains(cmdline, token, "proxy token")
 	c.NotStrContains(cmdline, "/mcp/s/", "a per-server URL reached the host argv")
 	c.Eq(1, strings.Count(cmdline, "http"), "argv holds a URL beyond the proxy's own: %q", cmdline)
+}
+
+// The resolved claude tool selection is argv-shaped for the claude grandchild,
+// so it crosses the Launch hop as one JSON flag, and stays absent when nothing
+// was resolved: daraja serve's --tool-selection reads the exact shape
+// {"tools":[...],"strict_mcp":true,"deny":[...]}, tools left out when absent.
+func TestLaunchForwardsToolSelection(t *testing.T) {
+	c := assert.NewCollecting(t)
+	a := NewAdminServer(AdminOptions{
+		SelfBinary:  buildSelfStub(t),
+		ChildBinary: "/usr/bin/true",
+		LaunchKinds: []string{"claude"},
+		SocketDir:   t.TempDir(),
+	})
+	defer a.Close()
+
+	cmdlineFor := func(childID string, ts *darajapb.ClaudeToolSelection) []string {
+		resp, err := a.Launch(context.Background(), connect.NewRequest(&adminpb.LaunchRequest{
+			ChildId:  childID,
+			Cwd:      t.TempDir(),
+			DialAddr: "127.0.0.1:9999",
+			Spec: &darajapb.ChildSpec{
+				Kind:   darajapb.Kind_KIND_CLAUDE,
+				Claude: &darajapb.ClaudeParams{ToolSelection: ts},
+			},
+		}))
+		c.Require().NoError(err, "Launch(%q)", childID)
+		out, err := exec.Command("ps", "-o", "command=", "-p", fmt.Sprint(int(resp.Msg.GetPid()))).CombinedOutput()
+		c.Require().NoError(err, "ps launch(%q): %v (output: %s)", childID, err, out)
+		return strings.Fields(string(out))
+	}
+
+	fields := cmdlineFor("c-tools", &darajapb.ClaudeToolSelection{
+		Tools:     &darajapb.ClaudeToolList{Names: []string{"Skill", "WebSearch"}},
+		StrictMcp: true,
+		Deny:      []string{"mcp__claude_ai_Linear"},
+	})
+	i := slices.Index(fields, "--tool-selection")
+	c.Require().True(i >= 0, "--tool-selection missing; cmdline:\n%v", fields)
+	c.Require().True(i+1 < len(fields), "--tool-selection has no value; cmdline:\n%v", fields)
+	c.Eq(`{"tools":["Skill","WebSearch"],"strict_mcp":true,"deny":["mcp__claude_ai_Linear"]}`,
+		fields[i+1], "--tool-selection value")
+
+	// tools left out when absent: an empty list is NOT the same selection.
+	fields = cmdlineFor("c-tools-no-tools", &darajapb.ClaudeToolSelection{StrictMcp: true})
+	i = slices.Index(fields, "--tool-selection")
+	c.Require().True(i >= 0 && i+1 < len(fields), "--tool-selection missing; cmdline:\n%v", fields)
+	c.Eq(`{"strict_mcp":true}`, fields[i+1], "--tool-selection value with no tools")
+
+	fields = cmdlineFor("c-tools-none", nil)
+	c.False(slices.Contains(fields, "--tool-selection"), "a launch with no selection still rode --tool-selection:\n%v", fields)
+}
+
+// buildFakeClaudeStub compiles a stand-in for the claude binary that behaves as
+// claudetools.List drives one: it logs its start, optionally dumps its
+// environment and sleeps, prints a system/init line, posts one request carrying
+// a tools array to ANTHROPIC_BASE_URL, and exits nonzero.
+func buildFakeClaudeStub(t *testing.T) string {
+	t.Helper()
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	c.NoError(os.WriteFile(src, []byte(`package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+)
+
+func logEvent(event string) {
+	path := os.Getenv("FAKE_CLAUDE_LOG")
+	if path == "" {
+		return
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err == nil {
+		_, _ = f.WriteString(event + "\n")
+		_ = f.Close()
+	}
+}
+
+func main() {
+	logEvent("S")
+	if path := os.Getenv("FAKE_CLAUDE_ENV_OUT"); path != "" {
+		_ = os.WriteFile(path, []byte(strings.Join(os.Environ(), "\n")+"\n"), 0o600)
+	}
+	if ms := os.Getenv("FAKE_CLAUDE_SLEEP_MS"); ms != "" {
+		var n int
+		if _, err := fmt.Sscanf(ms, "%d", &n); err == nil && n > 0 {
+			time.Sleep(time.Duration(n) * time.Millisecond)
+		}
+	}
+	fmt.Println("{\"type\":\"system\",\"subtype\":\"init\",\"mcp_servers\":[{\"name\":\"claude_ai_Linear\",\"status\":\"connected\"}]}")
+	body := "{\"model\":\"claude-test\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"Skill\"},{\"name\":\"mcp__claude_ai_Linear__list_issues\"}]}"
+	req, err := http.NewRequest(http.MethodPost,
+		strings.TrimRight(os.Getenv("ANTHROPIC_BASE_URL"), "/")+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		os.Exit(2)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	os.Exit(1)
+}
+`), 0o600))
+	bin := filepath.Join(dir, "fakeclaude")
+	out, err := exec.Command("go", "build", "-o", bin, src).CombinedOutput()
+	c.NoError(err, "build fake claude: %v\n%s", err, out)
+	return bin
+}
+
+// A listing runs Claude Code as a managed child against a stand-in API, with
+// the executor's base environment minus the credential names a Launch removes,
+// and answers the servers, their tools and the built-ins with names, sizes and
+// statuses only.
+func TestListClaudeToolsListsWithAFakeClaude(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	envOut := filepath.Join(dir, "env.txt")
+	a := NewAdminServer(AdminOptions{
+		ChildBinary: buildFakeClaudeStub(t),
+		LaunchKinds: []string{"claude"},
+		SocketDir:   t.TempDir(),
+		Env: []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + dir,
+			"FAKE_CLAUDE_ENV_OUT=" + envOut,
+			"RAFIKI_DARAJA_TICKET=stale-ticket",
+			"RAFIKI_DARAJA_PROXY_TOKEN=stale-proxy",
+			"RAFIKI_MCP_TOKEN=stale-mcp",
+			"RAFIKI_CHILD_SECRET=stale-secret",
+			"ANTHROPIC_API_KEY=stale-key",
+		},
+	})
+	defer a.Close()
+
+	resp, err := a.ListClaudeTools(context.Background(), connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+		Cwd:   dir,
+		Model: "claude-test",
+	}))
+	c.Require().NoError(err, "ListClaudeTools")
+	c.Require().Eq(1, len(resp.Msg.GetServers()), "servers")
+	srv := resp.Msg.GetServers()[0]
+	c.Eq("claude_ai_Linear", srv.GetName(), "server name")
+	c.Eq("connected", srv.GetStatus(), "server status")
+	c.Require().Eq(1, len(srv.GetTools()), "server tools")
+	c.Eq("list_issues", srv.GetTools()[0].GetName(), "server tool name")
+	c.Eq(int64(len(`{"name":"mcp__claude_ai_Linear__list_issues"}`)), srv.GetTools()[0].GetBytes(), "server tool bytes")
+	c.Require().Eq(1, len(resp.Msg.GetBuiltins()), "builtins")
+	c.Eq("Skill", resp.Msg.GetBuiltins()[0].GetName(), "builtin name")
+	c.Eq(int64(len(`{"name":"Skill"}`)), resp.Msg.GetBuiltins()[0].GetBytes(), "builtin bytes")
+
+	dump, rerr := os.ReadFile(envOut)
+	c.Require().NoError(rerr, "read env dump")
+	joined := string(dump)
+	for _, stale := range []string{"stale-ticket", "stale-proxy", "stale-mcp", "stale-secret", "stale-key"} {
+		c.NotStrContains(joined, stale, "the listing inherited a stale credential value %q", stale)
+	}
+	for _, name := range []string{
+		"RAFIKI_DARAJA_TICKET", "RAFIKI_DARAJA_PROXY_TOKEN", "RAFIKI_CHILD_SECRET", "ANTHROPIC_API_KEY",
+	} {
+		c.NotStrContains(joined, name, "the listing inherited %s", name)
+	}
+	c.StrContains(joined, "ANTHROPIC_BASE_URL=http://127.0.0.1:", "the listing was not pointed at the stand-in API")
+	c.StrContains(joined, "CLAUDE_CODE_DISABLE_ARTIFACT=1", "the listing did not run as a managed child")
+}
+
+// A listing is refused when this machine does not launch claude, and when the
+// directory does not exist. Both refusals come before any process is started.
+func TestListClaudeToolsRefusals(t *testing.T) {
+	c := assert.NewCollecting(t)
+	noLaunch := NewAdminServer(AdminOptions{SocketDir: t.TempDir(), LaunchKinds: []string{"script"}})
+	defer noLaunch.Close()
+	_, err := noLaunch.ListClaudeTools(context.Background(), connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+		Cwd: t.TempDir(),
+	}))
+	c.Require().Error(err, "an executor that does not launch claude answered a listing")
+	c.Eq(connect.CodeFailedPrecondition, connect.CodeOf(err), "code")
+
+	a := NewAdminServer(AdminOptions{ChildBinary: "/usr/bin/true", LaunchKinds: []string{"claude"}, SocketDir: t.TempDir()})
+	defer a.Close()
+	_, err = a.ListClaudeTools(context.Background(), connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+		Cwd: filepath.Join(t.TempDir(), "missing"),
+	}))
+	c.Require().Error(err, "a missing directory answered a listing")
+	c.Eq(connect.CodeInvalidArgument, connect.CodeOf(err), "code")
+}
+
+// At most two listings run on one executor at once: each starts a Claude Code
+// process, so a third waits for a slot rather than overlapping the first two.
+func TestListClaudeToolsRunsAtMostTwoAtOnce(t *testing.T) {
+	c := assert.NewAborting(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "runs.log")
+	a := NewAdminServer(AdminOptions{
+		ChildBinary: buildFakeClaudeStub(t),
+		LaunchKinds: []string{"claude"},
+		SocketDir:   t.TempDir(),
+		Env: []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + dir,
+			"FAKE_CLAUDE_LOG=" + logPath,
+			"FAKE_CLAUDE_SLEEP_MS=600",
+		},
+	})
+	defer a.Close()
+
+	countStarted := func() int {
+		b, err := os.ReadFile(logPath)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := a.ListClaudeTools(context.Background(), connect.NewRequest(&adminpb.ListClaudeToolsRequest{
+				Cwd: dir, Model: "claude-test",
+			}))
+			errs <- err
+		}()
+	}
+	gotTwo := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if countStarted() >= 2 {
+			gotTwo = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	c.True(gotTwo, "fewer than two listings started: %d", countStarted())
+	c.Eq(2, countStarted(), "a third listing overlapped the first two while both were still running")
+
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		c.NoError(err, "ListClaudeTools")
+	}
+	c.Eq(3, countStarted(), "all three listings must run once slots free up")
 }

@@ -297,9 +297,11 @@ type Values struct {
 // list.
 func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	if o.ManagedChild {
-		const key = "CLAUDE_CODE_DISABLE_AUTO_MEMORY="
-		environ = slices.DeleteFunc(slices.Clone(environ), func(e string) bool { return strings.HasPrefix(e, key) })
-		environ = append(environ, key+"1")
+		// Both disable a Claude Code feature a supervised child must not use,
+		// and both REPLACE an inherited value so an ambient setting cannot
+		// undo them.
+		environ = overrideEnv(environ, "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1")
+		environ = overrideEnv(environ, "CLAUDE_CODE_DISABLE_ARTIFACT", "1")
 	}
 	if o.URL == "" {
 		return slices.Clone(environ), Values{} // no proxy settings
@@ -402,6 +404,16 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 		}
 	}
 	return env, v
+}
+
+// overrideEnv drops any inherited copy of key and appends key=value, so the
+// environ carries the variable exactly once with the required value.
+func overrideEnv(environ []string, key, value string) []string {
+	prefix := key + "="
+	environ = slices.DeleteFunc(slices.Clone(environ), func(e string) bool {
+		return strings.HasPrefix(e, prefix)
+	})
+	return append(environ, prefix+value)
 }
 
 // FormatHeaders renders headers for ANTHROPIC_CUSTOM_HEADERS.

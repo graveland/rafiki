@@ -1539,7 +1539,10 @@ server travels with them.
 `Restart` must carry it again: absent leaves everything Claude Code loads,
 `tools` is the built-in allowlist (absent leaves the built-ins alone),
 `strict_mcp` drops every MCP server rafiki did not configure, and `deny` names
-servers (`mcp__<server>`) and tools (`mcp__<server>__<tool>`).
+servers (`mcp__<server>`) and tools (`mcp__<server>__<tool>`). The executor
+forwards it to `rafiki daraja serve` as `--tool-selection <json>` with the shape
+`{"tools":[...],"strict_mcp":true,"deny":[...]}`, `tools` left out when absent;
+daraja refuses an unparsable value at startup.
 
 `workspace_tools` (`"rafiki"`, or empty/`"native"` — the daemon resolves the
 mode before the spec is built, so the empty spelling only reaches here when the
@@ -1699,9 +1702,12 @@ ListClaudeTools(cwd, model, passthrough_auth)
 Lists what Claude Code would load for a claude child on this machine. No model
 is called. It returns names, sizes and status only, never a request header or
 body; an executor that does not launch claude answers `FailedPrecondition`, and
-a directory that does not exist is `InvalidArgument`. This binary does not
-yet honour `ClaudeParams.tool_selection`, so its `ListClaudeTools` answers
-`CodeUnimplemented`.
+a directory that does not exist is `InvalidArgument`. The listing runs Claude
+Code as a managed child against a local stand-in API that refuses every
+request, in the executor's own base environment with the credential names a
+launch removes stripped, and at most two listings run on one executor at once:
+a wider request waits for a slot rather than overlapping. A listing that fails
+answers `Internal`.
 
 ### The `socket` field is retired
 

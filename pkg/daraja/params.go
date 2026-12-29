@@ -57,5 +57,48 @@ func ClaudeParamsForRequest(req protocol.SpawnRequest, mcpAgentControl bool) *da
 		// The disallow list is argv, so it must be re-read by every Restart like
 		// AppendSystemPrompt above, not fixed at launch like the proxy block.
 		WorkspaceTools: req.WorkspaceTools,
+		// The resolved tool selection is argv too (--tools=,
+		// --strict-mcp-config and the disallowed names), so every Restart must
+		// carry it again.
+		ToolSelection: ToolSelectionToProto(req.ClaudeLaunch),
 	}
+}
+
+// ToolSelectionToProto maps a resolved claude tool selection onto the wire
+// ClaudeParams.tool_selection. A nil selection stays absent; a present Tools
+// pointer becomes a present ClaudeToolList even when its names are empty, so
+// "no built-ins" never collapses into "no choice".
+func ToolSelectionToProto(ts *protocol.ClaudeLaunchTools) *darajapb.ClaudeToolSelection {
+	if ts == nil {
+		return nil
+	}
+	out := &darajapb.ClaudeToolSelection{
+		StrictMcp: ts.StrictMCP,
+		Deny:      append([]string(nil), ts.Deny...),
+	}
+	if ts.Tools != nil {
+		names := make([]string, 0, len(*ts.Tools))
+		names = append(names, (*ts.Tools)...)
+		out.Tools = &darajapb.ClaudeToolList{Names: names}
+	}
+	return out
+}
+
+// ToolSelectionFromProto is ToolSelectionToProto's inverse. A nil selection
+// stays nil; a present tools message becomes a NON-NIL slice even when its
+// names are empty.
+func ToolSelectionFromProto(ts *darajapb.ClaudeToolSelection) *protocol.ClaudeLaunchTools {
+	if ts == nil {
+		return nil
+	}
+	out := &protocol.ClaudeLaunchTools{
+		StrictMCP: ts.GetStrictMcp(),
+		Deny:      append([]string(nil), ts.GetDeny()...),
+	}
+	if tl := ts.GetTools(); tl != nil {
+		names := make([]string, 0, len(tl.GetNames()))
+		names = append(names, tl.GetNames()...)
+		out.Tools = &names
+	}
+	return out
 }

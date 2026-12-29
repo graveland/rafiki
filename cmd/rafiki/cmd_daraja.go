@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -79,6 +80,7 @@ func newDarajaServeCmd() *cobra.Command {
 	cmd.Flags().Int("auto-compact-window", 0, "override Claude Code's assumed context window for a proxied model (0: leave its default)")
 	cmd.Flags().Bool("record-requests", false, "ask the proxy to record this conversation's raw HTTP traffic")
 	cmd.Flags().String("workspace-tools", "", "workspace tools mode: rafiki replaces Claude Code's built-in file and shell tools with rafiki's MCP ones (empty or native: leave them alone)")
+	cmd.Flags().String("tool-selection", "", "resolved claude tool selection as JSON: {\"tools\":[...],\"strict_mcp\":true,\"deny\":[...]} (empty: everything Claude Code loads)")
 	cmd.Flags().StringArray("mcp-server", nil, "normalized MCP server name the proxy serves at /mcp/s/<name> (repeatable)")
 	cmd.Flags().String("pin-cert", "", "SHA-256 fingerprint of the daemon's leaf certificate (TLS target only)")
 	cmd.Flags().String("server-name", "", "TLS server name (SNI) when it differs from --connect's host")
@@ -133,6 +135,10 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	autoCompact, _ := cmd.Flags().GetInt("auto-compact-window")
 	recordRequests, _ := cmd.Flags().GetBool("record-requests")
 	workspaceTools, eagerTools, err := resolveWorkspaceTools(mustGetString(cmd, "workspace-tools"))
+	if err != nil {
+		return err
+	}
+	toolSelection, err := resolveToolSelection(mustGetString(cmd, "tool-selection"))
 	if err != nil {
 		return err
 	}
@@ -217,6 +223,7 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 			PermissionMode:     permMode,
 			AppendSystemPrompt: appendPrompt,
 			WorkspaceTools:     workspaceTools,
+			ToolSelection:      toolSelection,
 			// Positional args (everything after the "--" the executor puts
 			// before the spec's ExtraArgs) are the operator escape hatch and
 			// are handed to the child verbatim, appended last by
@@ -499,6 +506,21 @@ func resolveWorkspaceTools(raw string) (mode string, eagerTools bool, err error)
 			raw, protocol.WorkspaceToolsRafiki, protocol.WorkspaceToolsNative)
 	}
 	return mode, mode == protocol.WorkspaceToolsRafiki, nil
+}
+
+// resolveToolSelection parses the JSON a `rafiki daraja serve --tool-selection`
+// flag carries. Empty means no selection was resolved, so Claude Code loads
+// everything; a non-empty value that does not decode is refused at startup
+// rather than launching a child whose flags were silently dropped.
+func resolveToolSelection(raw string) (*protocol.ClaudeLaunchTools, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var ts protocol.ClaudeLaunchTools
+	if err := json.Unmarshal([]byte(raw), &ts); err != nil {
+		return nil, fmt.Errorf("--tool-selection %q: %w", raw, err)
+	}
+	return &ts, nil
 }
 
 // resolveAppendPrompt returns the system-prompt appendix from whichever of

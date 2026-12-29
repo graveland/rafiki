@@ -289,6 +289,7 @@ func TestChildSpecIsZero(t *testing.T) {
 	c.True((ChildSpec{}).IsZero(), "the zero ChildSpec should report IsZero()")
 	c.False((ChildSpec{ExtraArgs: []string{"--foo"}}).IsZero(), "a ChildSpec with only ExtraArgs set should not report IsZero()")
 	c.False((ChildSpec{WorkspaceTools: protocol.WorkspaceToolsRafiki}).IsZero(), "a ChildSpec with only WorkspaceTools set should not report IsZero()")
+	c.False((ChildSpec{ToolSelection: &protocol.ClaudeLaunchTools{StrictMCP: true}}).IsZero(), "a ChildSpec with only ToolSelection set should not report IsZero()")
 }
 
 // stdin reaches the process.
@@ -614,6 +615,58 @@ func TestDarajaHostAppliesWorkspaceToolsOnRebuild(t *testing.T) {
 	c.Require().NoError(err, "Restart")
 	second := collectStdout(t, h, "--disallowedTools "+wantList, 5*time.Second)
 	c.StrContains(second, "--model m2", "restart argv")
+}
+
+// A resolved claude tool selection is argv on EVERY build of the daraja path,
+// not only the first: the wire -> host hop must carry it and daraja rebuilds
+// argv from the spec on each Restart, so a selection that rode the launch
+// alone would leave a restarted child every MCP server and built-in the
+// selection denied, silently.
+func TestDarajaHostAppliesToolSelectionOnRebuild(t *testing.T) {
+	c := assert.NewCollecting(t)
+	names := []string{"Skill", "WebSearch"}
+	sel := &protocol.ClaudeLaunchTools{
+		Tools: &names, StrictMCP: true, Deny: []string{"mcp__claude_ai_Linear"},
+	}
+
+	spec := SpecFromProto(&darajapb.ChildSpec{
+		Kind:   darajapb.Kind_KIND_CLAUDE,
+		Claude: &darajapb.ClaudeParams{ToolSelection: ToolSelectionToProto(sel)},
+	})
+	c.Require().NotNil(spec.ToolSelection, "SpecFromProto: ToolSelection")
+	c.Require().NotNil(spec.ToolSelection.Tools, "SpecFromProto: Tools")
+	c.EqDiff(names, *spec.ToolSelection.Tools, "SpecFromProto: Tools")
+	c.True(spec.ToolSelection.StrictMCP, "SpecFromProto: StrictMCP")
+	c.EqDiff([]string{"mcp__claude_ai_Linear"}, spec.ToolSelection.Deny, "SpecFromProto: Deny")
+	argv := spec.Argv("", nil)
+	c.Contains(argv, "--tools=Skill,WebSearch", "argv %v", argv)
+	c.Contains(argv, "--strict-mcp-config", "argv %v", argv)
+	assertPair(t, argv, "--disallowedTools", "AskUserQuestion,mcp__claude_ai_Linear")
+
+	// A wire spec with no selection leaves everything Claude Code loads.
+	none := SpecFromProto(&darajapb.ChildSpec{Kind: darajapb.Kind_KIND_CLAUDE, Claude: &darajapb.ClaudeParams{}})
+	c.True(none.ToolSelection == nil, "SpecFromProto(no selection): ToolSelection")
+	c.NotContains(none.Argv("", nil), "--strict-mcp-config", "argv with no selection")
+
+	// And the live rebuild: Start launches with the selection, Restart keeps it.
+	h := NewHost(HostOptions{
+		Binary: testEchoBinary(t),
+		Spec:   ChildSpec{Kind: KindClaude, ToolSelection: sel},
+	})
+	c.Require().NoError(h.Start(), "Start")
+	defer func() { _, _, _ = h.Shutdown(time.Second) }()
+
+	first := collectStdout(t, h, "--strict-mcp-config", 5*time.Second)
+	c.StrContains(first, "--tools=Skill,WebSearch", "launch argv")
+	_, err := h.Restart(ChildSpec{
+		Kind:          KindClaude,
+		Model:         "m2",
+		ToolSelection: sel,
+	}, time.Second)
+	c.Require().NoError(err, "Restart")
+	second := collectStdout(t, h, "--strict-mcp-config", 5*time.Second)
+	c.StrContains(second, "--tools=Skill,WebSearch", "restart argv")
+	c.StrContains(second, "mcp__claude_ai_Linear", "restart argv deny")
 }
 
 func TestHostTerminalStopWitness(t *testing.T) {

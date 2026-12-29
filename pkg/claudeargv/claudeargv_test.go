@@ -400,6 +400,125 @@ func TestCoordinationPromptNamesExecutorInstall(t *testing.T) {
 	}
 }
 
+// A resolved claude tool selection is argv on BOTH launch paths: --tools= for
+// the built-in allowlist (the = form, because the flag takes several values
+// and a two-element pair would swallow what follows), and --strict-mcp-config
+// for an empty server list. Nil changes nothing.
+func TestBuildToolSelectionFlags(t *testing.T) {
+	c := assert.NewCollecting(t)
+	empty := []string{}
+	names := []string{"Skill", "WebSearch"}
+	cases := []struct {
+		name       string
+		selection  *protocol.ClaudeLaunchTools
+		wantTools  string // "" means no --tools element
+		wantStrict bool
+	}{
+		{"nil selection", nil, "", false},
+		{"absent tools", &protocol.ClaudeLaunchTools{StrictMCP: true}, "", true},
+		{"empty tools", &protocol.ClaudeLaunchTools{Tools: &empty}, "--tools=", false},
+		{"named tools", &protocol.ClaudeLaunchTools{Tools: &names}, "--tools=Skill,WebSearch", false},
+		{"all three", &protocol.ClaudeLaunchTools{
+			Tools: &names, StrictMCP: true, Deny: []string{"mcp__claude_ai_Linear"},
+		}, "--tools=Skill,WebSearch", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			argv := Build(Params{ToolSelection: tc.selection, ExtraArgs: []string{"--extra"}})
+			var toolsElems []string
+			strict := 0
+			for _, a := range argv {
+				switch {
+				case strings.HasPrefix(a, "--tools"):
+					toolsElems = append(toolsElems, a)
+				case a == "--strict-mcp-config":
+					strict++
+				}
+			}
+			if tc.wantTools == "" {
+				c.Eq(0, len(toolsElems), "argv %v: unexpected --tools element", argv)
+			} else {
+				c.Require().Eq(1, len(toolsElems), "argv %v: want one --tools element", argv)
+				c.Eq(tc.wantTools, toolsElems[0], "--tools element")
+			}
+			if tc.wantStrict {
+				c.Eq(1, strict, "argv %v: --strict-mcp-config count", argv)
+			} else {
+				c.Eq(0, strict, "argv %v: --strict-mcp-config count", argv)
+			}
+			// Every tool-selection flag rides before ExtraArgs, so the operator
+			// escape hatch stays last.
+			extra := slices.Index(argv, "--extra")
+			c.Require().True(extra >= 0, "argv %v: ExtraArgs missing", argv)
+			for i, a := range argv {
+				if strings.HasPrefix(a, "--tools") || a == "--strict-mcp-config" || a == "--disallowedTools" {
+					c.True(i < extra, "argv %v: %q sits after ExtraArgs", argv, a)
+				}
+			}
+		})
+	}
+}
+
+// The deny names join the SAME single --disallowedTools element that carries
+// AskUserQuestion and the scheduler and workspace lists: a second element
+// would be last-wins and drop everything in the first one.
+func TestBuildToolSelectionDenyJoinsTheOneDisallowedElement(t *testing.T) {
+	c := assert.NewCollecting(t)
+	deny := []string{"mcp__claude_ai_Linear", "mcp__notion__search"}
+	argv := Build(Params{
+		MCPConfig:      "{}",
+		WorkspaceTools: protocol.WorkspaceToolsRafiki,
+		ToolSelection:  &protocol.ClaudeLaunchTools{Deny: deny},
+	})
+	var values []string
+	for i, a := range argv {
+		if a == "--disallowedTools" {
+			c.Require().True(i+1 < len(argv), "argv %v: --disallowedTools has no value", argv)
+			values = append(values, argv[i+1])
+		}
+	}
+	c.Require().Eq(1, len(values), "argv %v: want exactly one --disallowedTools element, got", argv)
+	names := strings.Split(values[0], ",")
+	c.Eq("AskUserQuestion", names[0], "disallowed list must still start with AskUserQuestion")
+	for _, want := range deny {
+		c.Contains(names, want, "disallowed names %q", names)
+	}
+	c.Require().Greater(len(deny), len(names), "disallowed names %q carry nothing but the deny list", names)
+	c.EqDeep(deny, names[len(names)-len(deny):], "the deny names must be the tail of the disallowed list")
+}
+
+// ModeInteractive keeps the TTY, keeps the built-ins and emits no
+// --disallowedTools: the tool selection is headless only.
+func TestBuildToolSelectionIsHeadlessOnly(t *testing.T) {
+	c := assert.NewCollecting(t)
+	names := []string{"Skill"}
+	argv := Build(Params{
+		Mode: ModeInteractive,
+		ToolSelection: &protocol.ClaudeLaunchTools{
+			Tools: &names, StrictMCP: true, Deny: []string{"mcp__notion"},
+		},
+	})
+	c.NotStrContains(strings.Join(argv, " "), "--tools", "interactive argv %v", argv)
+	c.NotContains(argv, "--strict-mcp-config", "interactive argv %v", argv)
+	c.NotContains(argv, "--disallowedTools", "interactive argv %v", argv)
+}
+
+// ParamsFromSpawnRequest maps the daemon's resolved SpawnRequest.ClaudeLaunch
+// onto Params.ToolSelection; dropping it would launch a child with every
+// server and built-in the selection denied.
+func TestParamsFromSpawnRequestCarriesToolSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	sel := &protocol.ClaudeLaunchTools{
+		Tools: &[]string{"Skill"}, StrictMCP: true, Deny: []string{"mcp__notion"},
+	}
+	got := ParamsFromSpawnRequest(protocol.SpawnRequest{ClaudeLaunch: sel}, proxyenv.Values{})
+	c.True(got.ToolSelection == sel, "ParamsFromSpawnRequest dropped ClaudeLaunch")
+	argv := Build(got)
+	c.Contains(argv, "--tools=Skill", "argv %v", argv)
+	c.Contains(argv, "--strict-mcp-config", "argv %v", argv)
+	c.Contains(argv, "--disallowedTools", "argv %v", argv)
+}
+
 func shaName(text, ext string) string {
 	sum := sha256.Sum256([]byte(text))
 	return hex.EncodeToString(sum[:]) + ext
