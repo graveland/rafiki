@@ -276,7 +276,7 @@ func (t *agentSpawnTool) Execute(ctx context.Context, input ToolInput) (ToolResu
 	// "ephemeral" and "pinned" mean genuinely different things about whether
 	// the worker's uncommitted work can survive a machine going away.
 	if params.Workspace != "" && params.Workspace != "ephemeral" && params.Workspace != "pinned" {
-		return ToolResult{}, fmt.Errorf("agent_spawn: unknown workspace mode %q — must be \"ephemeral\" or \"pinned\"", params.Workspace)
+		return ToolResult{}, fmt.Errorf("agent_spawn: unknown workspace mode %q: must be \"ephemeral\" or \"pinned\"", params.Workspace)
 	}
 
 	// A pre-fill list is parsed at the tool, so a malformed entry fails the

@@ -483,7 +483,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// (newControllerSpawner).
 	isChild := id.Via == server.ProvenanceChildToken
 	// A top-level child has no parent to settle to. agent_result still
-	// materializes for it — as an optional verdict channel clients surface —
+	// materializes for it, as an optional verdict channel clients surface,
 	// but its description is the top-level spelling rather than the parent-framed
 	// text that promises a notification no parent will receive.
 	topLevel := isChild && topLevelChild(ctrl.st, id.ChildID)

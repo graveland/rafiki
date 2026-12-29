@@ -171,7 +171,7 @@ type jobExitFlight struct {
 	orphaned bool       // Guarded by Controller.jobExitMu.
 	// gone marks a flight carrying a GONE notice rather than an exit notice.
 	// The machinery is shared — retry until accepted, then the in-memory
-	// fallback — but a gone flight is never acked: the executor has just
+	// fallback, but a gone flight is never acked: the executor has just
 	// reported it does not know the handle, so there is no record to protect
 	// and no replay to back the retry. The flight holds the only copy of the
 	// fact, which is why the retry matters at all.
@@ -280,8 +280,8 @@ func (c *Controller) attemptJobExit(ctx context.Context, flight *jobExitFlight) 
 	return nil
 }
 
-// finishJobExit removes the flight from the map it was registered in —
-// jobExits for an exit notice, jobGones for a gone notice — and closes done,
+// finishJobExit removes the flight from the map it was registered in:
+// jobExits for an exit notice, jobGones for a gone notice, and closes done,
 // which ends any retry worker. A finished gone flight drops the last in-memory
 // copy of the fact with it: acceptance means the durable row holds it now.
 func (c *Controller) finishJobExit(flight *jobExitFlight) {
@@ -308,8 +308,8 @@ func (c *Controller) claimJobExitFallbackLocked(flight *jobExitFlight) bool {
 	return true
 }
 
-// claimJobNoticeFallbacksLocked claims every in-flight notice for childID —
-// exit flights and gone flights alike — whose durable acceptance last failed,
+// claimJobNoticeFallbacksLocked claims every in-flight notice for childID,
+// exit flights and gone flights alike, whose durable acceptance last failed,
 // so the caller can push the orphan fallback the moment the child can receive
 // notices again. A resume calls this as it replaces the row: the replacement
 // can receive job notices now, and neither a blocked retry nor the resume's
@@ -362,7 +362,7 @@ func (c *Controller) retryJobExit(ctx context.Context, flight *jobExitFlight) {
 // contract as an exit notice (deliverJobExit), minus the ack: the executor has
 // just reported that it does not know the handle, so there is no record to
 // protect, no replay to back the retry, and nothing to acknowledge. The flight
-// now holds the only copy of the fact — which is why the retry matters: a
+// now holds the only copy of the fact, which is why the retry matters: a
 // job-waiting child's compensating settle (notifyTurnEnd) hangs on this notice
 // reaching the child, and unlike an exit there is no second layer to catch a
 // lost copy. The fact lives only in daemon memory, so the retry window is this

@@ -4017,7 +4017,7 @@ func (c *Cockpit) historyCmd(childID string) tea.Cmd {
 // report. ChildSummary.result is the daemon's stored copy of the latest
 // verdict (cleared when the child's next turn starts), and the rail row
 // carries it from ListChildren. Only a top-level child publishes its result
-// this way — a parented child's rides its parent's settle fragment — so the
+// this way: a parented child's rides its parent's settle fragment, so the
 // parentless check mirrors the daemon's publication rule and a parented child
 // never grows a result block that no live event would ever have produced.
 func (c *Cockpit) seedResultFromSummary(childID string, s *session.Session) {

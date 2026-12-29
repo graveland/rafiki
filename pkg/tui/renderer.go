@@ -432,7 +432,7 @@ var (
 	styleToolResult = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))                                   // grey
 	styleToolArg    = lipgloss.NewStyle().Foreground(lipgloss.Color("7"))                                   // arg summary
 
-	// styleResult tags a recorded agent_result verdict — the one block that is
+	// styleResult tags a recorded agent_result verdict, the one block that is
 	// the verdict itself rather than commentary. Green, unlike every other
 	// gutter colour, so a result is findable in a long transcript at a glance.
 	styleResult = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
@@ -607,7 +607,7 @@ func (r *renderer) renderBlock(b session.Block) string {
 // renderResult draws a top-level agent's recorded verdict: the same flush-left
 // markdown prose an assistant reply gets, under its own tag row so it is never
 // mistaken for a turn the model wrote. It is the one block type that says
-// "this was the answer" — a live result arrives mid-turn, before the turn's
+// "this was the answer": a live result arrives mid-turn, before the turn's
 // own final assistant text, which is why it cannot simply be that text.
 func (r *renderer) renderResult(b session.Block) string {
 	var sb strings.Builder

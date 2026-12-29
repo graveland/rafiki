@@ -185,7 +185,7 @@ func scriptReportFragment(childID, name, kind, dataJSON string) string {
 // written and never read: SetResult also publishes it to the child's own
 // durable event log as a ScriptReport of protocol.ResultKind, the event every
 // client already decodes, so the TUI and API consumers can surface the verdict
-// — live and again on a cursor replay. A parented child's result stays off the
+// live and again on a cursor replay. A parented child's result stays off the
 // log: its parent's settle fragment is the one delivery, and a second copy
 // would duplicate it in the child's own transcript.
 //

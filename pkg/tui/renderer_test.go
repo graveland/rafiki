@@ -850,7 +850,7 @@ func TestAssistantProseHasBlankLinesAboveAndBelow(t *testing.T) {
 
 // ── injected messages are decorated by kind ─────────────────────────────────
 
-// Every injected message used to render identically — one grey ↳ — which made a
+// Every injected message used to render identically (one grey ↳), which made a
 // daemon restart, a settled subagent and a third-party notification
 // indistinguishable in a transcript full of them. Each kind now carries its own
 // glyph and names itself on the first row, so the reader can tell what the

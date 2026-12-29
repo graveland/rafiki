@@ -699,9 +699,9 @@ func TestJobEventDuplicateExitCollapses(t *testing.T) {
 	assert.NewAborting(t).Len(acks.calls(), 2, "each exit is acked; got")
 }
 
-// A gone notice is the only copy of a fact that exists nowhere else — the
+// A gone notice is the only copy of a fact that exists nowhere else: the
 // executor has just reported it does not know the handle, so replay can never
-// back the retry — and a job-waiting child's compensating settle hangs on it
+// back the retry, and a job-waiting child's compensating settle hangs on it
 // (notifyTurnEnd). So it retries until accepted like an exit notice, and it is
 // NEVER acked: there is no executor record to protect.
 func TestJobEventGoneNoticeRetriesFailedAccept(t *testing.T) {

@@ -175,7 +175,7 @@ func prRunTopLevel(t *testing.T, rep *prFakeReporter, name, input string) (strin
 
 // TestAgentResultTopLevelDescriptionIsNotParentFramed pins the top-level
 // split: the tool stays (clients surface its verdict), but neither its
-// description nor its result-field schema may promise a parent notification —
+// description nor its result-field schema may promise a parent notification:
 // a top-level agent has no parent and its ordinary reply already ends its
 // turn. The parented spelling is asserted beside it so the split is two-sided.
 func TestAgentResultTopLevelDescriptionIsNotParentFramed(t *testing.T) {
@@ -203,7 +203,7 @@ func TestAgentResultTopLevelDescriptionIsNotParentFramed(t *testing.T) {
 // TestAgentResultTopLevelTellsTheModelClientsSurfaceIt pins the execution half
 // of the top-level split: the tool result says what actually happens (clients
 // surface it), not the parented settle-notification promise. agent_report
-// stays available to the same caller — a top-level note reaches the operator.
+// stays available to the same caller: a top-level note reaches the operator.
 func TestAgentResultTopLevelTellsTheModelClientsSurfaceIt(t *testing.T) {
 	c := assert.NewCollecting(t)
 	rep := &prFakeReporter{}

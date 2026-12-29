@@ -153,7 +153,7 @@ func TestReportOtherKindsAccumulate(t *testing.T) {
 // TestReportFragmentWording pins the exact fragment wording and payload
 // rendering: a JSON-string payload is shown decoded (newlines are newlines),
 // any other JSON value verbatim, and the wording is kind-neutral ("agent",
-// not "script" — any child may report).
+// not "script"; any child may report).
 func TestReportFragmentWording(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	// A JSON string decodes: the escaped newline becomes a real newline.
@@ -340,7 +340,7 @@ func TestScriptReceiveStreamsInboxAndStops(t *testing.T) {
 // TestSetResultTopLevelPublishesAResultReport: a top-level child has no parent
 // to settle to, so a stored result would be read by nobody. SetResult publishes
 // it to the child's own durable event log as a ScriptReport of
-// protocol.ResultKind, carrying the stored JSON verbatim — the event clients
+// protocol.ResultKind, carrying the stored JSON verbatim, the event clients
 // surface as the agent's result.
 func TestSetResultTopLevelPublishesAResultReport(t *testing.T) {
 	ck := assert.NewAborting(t)
@@ -368,7 +368,7 @@ func TestSetResultTopLevelPublishesAResultReport(t *testing.T) {
 }
 
 // TestSetResultParentedDoesNotPublishAResultReport: a parented child's result
-// rides its parent's settle fragment — the one delivery. Publishing it on the
+// rides its parent's settle fragment, the one delivery. Publishing it on the
 // child's own log as well would put a second copy in its transcript and wake
 // nothing.
 func TestSetResultParentedDoesNotPublishAResultReport(t *testing.T) {

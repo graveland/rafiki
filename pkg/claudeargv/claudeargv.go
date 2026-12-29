@@ -193,7 +193,7 @@ var RafikiWorkspaceDisallowed = []string{"Bash", "Read", "Write", "Edit", "Noteb
 // prompt describes Bash/Read/Write/Edit at length, and the MCP tools that
 // replace them are named mcp__rafiki__Read and so on. A child that is not told
 // tries the built-ins first, gets a "not available" refusal, and spends turns
-// rediscovering the mapping — or, worse, when an executor is the only way to
+// rediscovering the mapping, or, worse, when an executor is the only way to
 // reach the work, concludes it cannot reach it at all.
 const RafikiWorkspacePrompt = "Your built-in file and shell tools are replaced by rafiki's: " +
 	"mcp__rafiki__Read, Write, Edit, Bash, Grep and Glob take the same arguments as the built-ins plus " +
@@ -384,7 +384,7 @@ func Build(p Params) []string {
 		}
 		// See RafikiWorkspaceDisallowed: the replacements live on an executor, so
 		// the local-effect built-ins must not be on offer. One flag carries all of
-		// them — a second --disallowedTools would be last-wins and drop
+		// them: a second --disallowedTools would be last-wins and drop
 		// AskUserQuestion along with the schedulers.
 		if p.WorkspaceTools == protocol.WorkspaceToolsRafiki {
 			disallowed = append(disallowed, RafikiWorkspaceDisallowed...)

@@ -22,8 +22,8 @@ import (
 // spawner asleep while it thinks (see Controller.askedSinceSettle).
 //
 // This function is the POLICY half only: notifyTurnEnd adds one more reason to
-// drop a settle under either policy — a child waiting on its own background job
-// or children has not settled — and reads those facts there, not through this
+// drop a settle under either policy: a child waiting on its own background job
+// or children has not settled, and reads those facts there, not through this
 // signature.
 func wakesSpawner(snap childstore.Snapshot, turnFailed, ownCapBreached, newQuestion bool) bool {
 	if snap.NotifyPolicy != protocol.NotifyResult {
@@ -165,7 +165,7 @@ func (c *Controller) releaseWithheld(childID string) {
 // child (either policy) that ended its turn while a background job it started
 // is still running or one of its children still has work. That child is
 // waiting, not settled: the job's exit notice or the child's settle starts its
-// next turn, and THAT turn's settle is the one the spawner needs — notifying
+// next turn, and THAT turn's settle is the one the spawner needs, notifying
 // here wakes the spawner (steering it, if it is mid-turn) just to watch the
 // child wait. A waiting child that left something actionable (actionableSettle)
 // still wakes its spawner under either policy. An open schedule or queued

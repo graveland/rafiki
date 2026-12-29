@@ -458,7 +458,7 @@ func jobWaitFixture(t *testing.T, childID string) (*Controller, *clock.FakeClock
 
 // TestNotifyTurnEndWaitingOnJobDoesNotWakeSpawner: a default-policy child that
 // ended its turn with its own background job still running is waiting, not
-// settled — the job's exit notice starts its next turn, whose settle is what
+// settled: the job's exit notice starts its next turn, whose settle is what
 // the spawner needs. Notifying here would wake the spawner (steering it, if it
 // is mid-turn) just to watch the child wait.
 func TestNotifyTurnEndWaitingOnJobDoesNotWakeSpawner(t *testing.T) {

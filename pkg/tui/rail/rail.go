@@ -123,7 +123,7 @@ type Node struct {
 	WorkspaceTools string
 
 	// Result is the child's stored verdict (ChildSummary.result) as ListChildren
-	// reports it — a top-level agent's latest agent_result, cleared by the
+	// reports it: a top-level agent's latest agent_result, cleared by the
 	// daemon when its next turn starts. It seeds the transcript's result block
 	// when the client attached after the verdict was recorded: the verdict
 	// event is live on the event log only for a session already watching, so

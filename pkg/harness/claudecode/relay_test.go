@@ -93,7 +93,7 @@ func TestSplitRelaysTakesTheLastOccurrence(t *testing.T) {
 	c := assert.NewAborting(t)
 
 	// An earlier relay followed by the final one: only the final one is the
-	// user's message, and everything before it — the earlier relay too — is
+	// user's message, and everything before it (the earlier relay too) is
 	// what is left in place.
 	got, relays := claudecode.Harness{}.SplitRelays(relayToolResult(relayAlone + "\n\n" + relayIn("a second message")))
 	tr, ok := got.Content[0].(msg.ToolResult)

@@ -1162,8 +1162,8 @@ func TestUserMessageAfterASettleReopensTheWatermark(t *testing.T) {
 // injected-only message (or a results-only one) still inserts its blocks ahead
 // of the settled placeholder, so its caller must leave the reopened watermark
 // where it is. Recomputing there walks the watermark forward past the rows that
-// just moved, and renderer.Lines — which only drops its cache when the
-// watermark moves BACK — then serves the frame it cached before the insert:
+// just moved, and renderer.Lines (which only drops its cache when the
+// watermark moves BACK) then serves the frame it cached before the insert:
 // the injected line missing, the placeholder still where it was.
 func TestInjectedOnlyMessageAfterASettleReopensTheWatermark(t *testing.T) {
 	c := assert.NewCollecting(t)
@@ -1183,7 +1183,7 @@ func TestInjectedOnlyMessageAfterASettleReopensTheWatermark(t *testing.T) {
 }
 
 // A result-kind ScriptReport is a top-level agent's recorded verdict: it lands
-// as a KindResult block with its JSON-string payload decoded — not as a
+// as a KindResult block with its JSON-string payload decoded, not as a
 // "report: result" system line and not as an assistant block (the model did
 // not write a conversation turn here).
 func TestApplyResultReportIsAResultBlock(t *testing.T) {

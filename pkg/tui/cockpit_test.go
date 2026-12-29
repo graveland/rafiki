@@ -2024,7 +2024,7 @@ func TestKindArrivingLaterNeverRetiresAnUnmatchedSend(t *testing.T) {
 // A send can be captured BEFORE the rail knows the child's kind: a daemon that
 // predates ChildSpawned.kind sends no kind on the spawn event, so the row is
 // Kind-less until a re-list fills it. ackMode then records the conservative
-// receipt path — and a fundi child never sends the receipt that path waits for,
+// receipt path, and a fundi child never sends the receipt that path waits for,
 // so the ghost of a message typed into a freshly spawned agent stood until the
 // child left the rail. The kind is static for the child's life, so the kind the
 // rail knows NOW retires the row just as well.
@@ -2057,7 +2057,7 @@ func TestFundiEchoRetiresASendCapturedBeforeTheRailKnewTheKind(t *testing.T) {
 // The FIRST message to a newly spawned agent is the common case, and it is the
 // one that used to strand its ghost: child_spawned introduced the rail row with
 // no kind, ackMode read that as "not fundi" and captured the send on the receipt
-// path — and a fundi child never sends a receipt, so nothing ever retired it.
+// path, and a fundi child never sends a receipt, so nothing ever retired it.
 // The event carries the kind now, so the row is right from birth and the very
 // first send takes the text path.
 func TestFirstMessageToASpawnedFundiChildRetiresOnItsEcho(t *testing.T) {

@@ -409,7 +409,7 @@ type ToolOpts struct {
 
 	// TopLevel marks the calling agent as having no parent in the agent tree
 	// (spawned by an operator or an MCP client). agent_result still
-	// materializes for it — as an optional verdict channel clients surface —
+	// materializes for it, as an optional verdict channel clients surface,
 	// but its description is the top-level one rather than the parent-framed
 	// one, which promises a notification no parent will ever receive.
 	TopLevel bool

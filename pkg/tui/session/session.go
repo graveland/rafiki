@@ -616,8 +616,8 @@ func scriptReportText(sr *rafikiv1.ScriptReport) string {
 
 // ResultText unwraps a stored result's JSON payload for display: the
 // agent_result tool stores its verdict as a JSON string, so the decoded string
-// is what a reader should see; any other JSON value — a script's structured
-// result — stays verbatim.
+// is what a reader should see; any other JSON value (a script's structured
+// result) stays verbatim.
 func ResultText(data string) string {
 	var text string
 	if err := json.Unmarshal([]byte(data), &text); err == nil {
