@@ -865,18 +865,12 @@ func (c *Child) supervise() {
 					"frame_type", frameType(frame))
 				continue
 			}
-			if _, err := c.stdin.Write(out); err != nil {
-				slog.Warn("stdin write failed", "child", c.ID, "error", err)
-				goto cleanup
-			}
-			if _, err := c.stdin.Write([]byte{'\n'}); err != nil {
-				slog.Warn("stdin newline write failed", "child", c.ID, "error", err)
-				goto cleanup
-			}
 			// Publish any provider-synthesized echo (e.g. the user message for a
 			// claude child, which never echoes the prompt on its own stdout) so the
-			// user's turn reaches the bus. Done after the stdin write but before the
-			// child can respond, so it lands ahead of the assistant frames.
+			// user's turn reaches the bus. Done BEFORE the stdin write: readStdout
+			// publishes the child's reply concurrently, and the only happens-before
+			// edge that keeps the echo ahead of the assistant frames is the echo
+			// landing before the child can see the prompt on its stdin.
 			echoTS := time.Now().UnixMilli()
 			for _, f := range c.provider.OutboundEcho(frame, echoTS) {
 				c.publishBus(f, echoTS)
@@ -886,6 +880,14 @@ func (c *Child) supervise() {
 					ev.ChildId = c.ID
 					c.emitNative(ev)
 				}
+			}
+			if _, err := c.stdin.Write(out); err != nil {
+				slog.Warn("stdin write failed", "child", c.ID, "error", err)
+				goto cleanup
+			}
+			if _, err := c.stdin.Write([]byte{'\n'}); err != nil {
+				slog.Warn("stdin newline write failed", "child", c.ID, "error", err)
+				goto cleanup
 			}
 			c.in.append(frame) // capture the original (normalized) frame for log dumps
 		case <-c.processDone:

@@ -643,9 +643,10 @@ func (p *claudeProvider) openNativeTurn(frameModel string, ts int64) []*rafikiv1
 
 // toolNameFor recovers the tool name for a tool_use id from the accumulated
 // assistant messages so a tool_result frame (which lacks the name) can be paired.
-// Returns "" if no matching tool call has been seen.
+// Returns "" if no matching tool call has been seen. Reads a lock-taking
+// snapshot: the supervise goroutine appends via OutboundEcho concurrently.
 func (p *claudeProvider) toolNameFor(toolUseID string) string {
-	for _, raw := range p.st.messages {
+	for _, raw := range p.snapshotMessages() {
 		var m struct {
 			Role    string `json:"role"`
 			Content []struct {
