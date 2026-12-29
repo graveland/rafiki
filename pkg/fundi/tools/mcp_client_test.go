@@ -29,16 +29,6 @@ func TestMCPStdioHelperProcess(t *testing.T) {
 	if os.Getenv("RAFIKI_MCP_STDIO_HELPER") != "1" {
 		return
 	}
-	if os.Getenv("RAFIKI_MCP_STDIO_HUGE") == "1" {
-		_, _ = os.Stdout.WriteString(`{"jsonrpc":"2.0","id":1,"result":"`)
-		chunk := bytes.Repeat([]byte("a"), 64<<10)
-		for i := 0; i < 300; i++ {
-			if _, err := os.Stdout.Write(chunk); err != nil {
-				break
-			}
-		}
-		os.Exit(0)
-	}
 	server := mcp.NewServer(&mcp.Implementation{Name: "stdio-helper"}, nil)
 	mcp.AddTool(server, &mcp.Tool{Name: "add", Description: "add two integers"},
 		func(_ context.Context, _ *mcp.CallToolRequest, args addArgs) (*mcp.CallToolResult, any, error) {
@@ -973,24 +963,30 @@ func (f *rawMCPFixture) dial(context.Context) (mcp.Transport, error) {
 	return NewMCPHTTPTransport(f.srv.URL+"/mcp", nil, nil, http.DefaultClient)
 }
 
-// A direct stdio server inherits the SDK's 16 MiB line cap.
+// A direct stdio server inherits the SDK's 16 MiB line cap. A shell emits the
+// frame instead of the Go test binary: the shell starts in milliseconds, so the
+// case does not wait on how long a busy machine takes to start a
+// race-instrumented test binary. The frame runs just past the cap so the child
+// exits instead of blocking in the pipe, which would hold Close for its
+// terminate wait.
 func TestMCPServerBoundsDirectStdioLine(t *testing.T) {
 	c := assert.NewAborting(t)
-	exe, err := os.Executable()
-	c.Require().NoError(err, "os.Executable")
+	if _, err := os.Stat("/bin/sh"); err != nil {
+		t.Skip("/bin/sh not available: this test needs a shell to emit the oversized frame")
+	}
+	const head = `{"jsonrpc":"2.0","id":1,"result":"`
+	script := fmt.Sprintf(
+		`printf '%%s' '%s'; dd if=/dev/zero bs=65536 count=%d 2>/dev/null | tr '\000' a`,
+		head, mcp.DefaultMaxLineLength/(64<<10))
 	srv := NewMCPServer("huge-stdio", MCPServerConfig{
-		Command: exe,
-		Args:    []string{"-test.run=^TestMCPStdioHelperProcess$"},
-		Env: map[string]string{
-			"RAFIKI_MCP_STDIO_HELPER": "1",
-			"RAFIKI_MCP_STDIO_HUGE":   "1",
-		},
+		Command: "/bin/sh",
+		Args:    []string{"-c", script},
 	}, nil, nil, nil)
 	client := NewMCPClient(srv, nil)
 	t.Cleanup(client.Close)
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	_, _, err = client.Tools(ctx)
+	_, _, err := client.Tools(ctx)
 	c.Require().Error(err, "an oversized stdio line must fail")
 	c.StrContains(err.Error(), "maximum line length", "error names the line limit")
 }
