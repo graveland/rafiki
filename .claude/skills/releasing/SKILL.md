@@ -32,14 +32,16 @@ A tool whose arguments changed breaks a scene: fix `pkg/demo/scene.go`, which `T
 1. For a new rafiki version, set it in `README.md`, `docs/development.md` and `RafikiKit/Package.swift`
    and resolve both `Package.resolved` files (`docs/development.md`, "Versions"), without
    `RAFIKI_SDK_PATH` in the environment.
-2. Add the section of the next tag to `CHANGELOG.md`, stage named paths, write the message to
+2. Add the section of the next tag to `CHANGELOG.md`. The tag is `v<major.minor of rafiki>-<build>`,
+   as in `v0.10-140`, and the build is `git rev-list --count HEAD` plus one for the commit to make. Stage named paths, write the message to
    `build/msg`.
-3. `build/ship.sh build/msg` runs the gate, commits, tags `vX-N`, uploads to TestFlight and installs on
+3. `build/ship.sh build/msg` runs the gate, commits, tags, uploads to TestFlight and installs on
    this Mac. Its log ends with `ship done 0`. Do not edit the tree while it runs.
-4. The public Mac app comes from the tag's workflow. Done when `gh release view vX-N -R
+4. The public Mac app comes from the tag's workflow. Done when `gh release view <tag> -R
    graveland/rafiki-client` lists the zip and `appcast.xml`.
 
-Every new version (not build) needs another review for external TestFlight.
+Every new version needs another review for external TestFlight. A new build of the same version often
+passes without a full one, so a rafiki patch release costs no review and a new minor does.
 
 ## Push relay (`~/home/rafiki-relay`)
 
