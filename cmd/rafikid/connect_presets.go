@@ -70,6 +70,17 @@ func (m connectPresets) authoringChild(ctx context.Context) (string, error) {
 	return id.ChildID, nil
 }
 
+// presetValidationError attaches connectapi.ErrInvalidPreset to a putPreset
+// validation failure without repeating the "invalid preset:" prefix twice:
+// the text is the underlying error's, and errors.Is matches both sentinels.
+type presetValidationError struct{ err error }
+
+func (e presetValidationError) Error() string { return e.err.Error() }
+func (e presetValidationError) Unwrap() error { return e.err }
+func (e presetValidationError) Is(target error) bool {
+	return target == connectapi.ErrInvalidPreset
+}
+
 // PutPreset validates and stores spec as a new version, attributed to the
 // top-level child that wrote it or to the operator (childID ""). A validation
 // failure wraps connectapi.ErrInvalidPreset — presetError maps that to
@@ -83,7 +94,7 @@ func (m connectPresets) PutPreset(ctx context.Context, spec presets.Spec) (prese
 	rec, err := m.c.putPreset(ctx, spawnOwner(ctx).UserID, childID, spec)
 	if err != nil {
 		if errors.Is(err, errPresetInvalid) {
-			return presets.Record{}, fmt.Errorf("%w: %v", connectapi.ErrInvalidPreset, err)
+			return presets.Record{}, presetValidationError{err: err}
 		}
 		return presets.Record{}, err
 	}

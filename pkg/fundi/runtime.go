@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -737,8 +736,25 @@ func filterMCPServers(cfg map[string]tools.MCPServerConfig, allowlist string) ma
 
 // AllowsBuiltin reports whether the built-in allowlist retains an available tool.
 // Materialization may still decline tools whose capabilities were not wired.
+// Names are canonicalized case-insensitively ("glob" admits "Glob") through
+// the blueprint registry, so a fold collision such as read/Read never admits
+// the wrong one.
 func (opts RuntimeOptions) AllowsBuiltin(name string) bool {
-	return !opts.NoBuiltinTools && (opts.Tools == "" || slices.Contains(splitToolList(opts.Tools), name))
+	if opts.NoBuiltinTools {
+		return false
+	}
+	if opts.Tools == "" {
+		return true
+	}
+	for _, entry := range splitToolList(opts.Tools) {
+		if entry == name {
+			return true
+		}
+		if canonical, ok := tools.DefaultBlueprint.CanonicalName(entry); ok && canonical == name {
+			return true
+		}
+	}
+	return false
 }
 
 // splitToolList splits a comma-separated tool list into names, trimming
@@ -1017,7 +1033,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	case opts.NoBuiltinTools:
 		registry.Retain(nil)
 	case opts.Tools != "":
-		if missing := registry.Retain(splitToolList(opts.Tools)); len(missing) > 0 {
+		if missing := registry.Retain(tools.CanonicalNames(splitToolList(opts.Tools))); len(missing) > 0 {
 			slog.Warn("runtime: tool allowlist names tools this agent does not have",
 				"missing", missing)
 		}

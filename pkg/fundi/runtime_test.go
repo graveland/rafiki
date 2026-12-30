@@ -398,6 +398,29 @@ func TestRuntimeToolAllowlistFiltersBuiltinsOnly(t *testing.T) {
 	}
 }
 
+// Tool allowlists match names case-insensitively, both when the registry is
+// filtered and in AllowsBuiltin: a preset or spawn naming "glob" must reach
+// the "Glob" tool rather than silently leaving the agent with no search tool.
+func TestRuntimeToolAllowlistMatchesNamesCaseInsensitively(t *testing.T) {
+	c := assert.NewCollecting(t)
+	opts := fakeRuntimeOptions(t, t.TempDir())
+	opts.InProcessWorkspace = true
+	opts.Tools = "glob,GREP"
+	fe := NewFrontend(strings.NewReader(""), io.Discard, nil)
+	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
+	c.Require().NoError(err, "BuildRuntime")
+	t.Cleanup(shutdown)
+	var names []string
+	for _, def := range eng.tools.Definitions() {
+		names = append(names, def.Name)
+	}
+	slices.Sort(names)
+	c.EqDiff([]string{"Glob", "Grep"}, names, "Tools=%q left %v, want [Glob Grep]", opts.Tools, names)
+	c.True(opts.AllowsBuiltin("Glob"), "AllowsBuiltin(\"Glob\") with Tools=%q", opts.Tools)
+	c.True(opts.AllowsBuiltin("Grep"), "AllowsBuiltin(\"Grep\") with Tools=%q", opts.Tools)
+	c.False(opts.AllowsBuiltin("read"), "AllowsBuiltin(\"read\") with Tools=%q", opts.Tools)
+}
+
 // wantsLSP reports whether BuildRuntime should construct a language-server
 // manager. Only a process that is its own workspace can reach the lsp_* tools
 // through opts.LSP; everywhere else they are proxied to the executor or not

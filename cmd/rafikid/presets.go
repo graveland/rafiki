@@ -72,6 +72,10 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 			Message: fmt.Sprintf("no preset %q; %s%s", req.Preset, where, shown),
 		}
 	}
+	// A stored row may still carry a tool name from before the Glob/Grep
+	// rename; resolve it through the blueprint registry so the spawn (and the
+	// record returned for labels) uses the registered spelling.
+	rec.Tools = tools.CanonicalNames(rec.Tools)
 
 	// Kind: the preset supplies it, the request may confirm it, and it may
 	// not contradict it — later steps branch on the resolved kind. The one
@@ -221,16 +225,18 @@ func (c *Controller) applyPreset(ctx context.Context, req protocol.SpawnRequest,
 	// An override applies these only to a fundi target: a claude child honours
 	// none of them, and its own spawn refuses them.
 	if !override || fundiTarget {
-		toolList, toolOff, err := narrowAllowlist("tools", req.Preset, rec.Tools, splitComma(req.Tools), req.NoBuiltinTools)
+		// Built-in tool names are matched case-insensitively: a request written
+		// in another case still matches the preset's canonical list.
+		reqTools := tools.CanonicalNames(splitComma(req.Tools))
+		toolList, toolOff, err := narrowAllowlist("tools", req.Preset, rec.Tools, reqTools, req.NoBuiltinTools)
 		if err != nil {
 			return req, nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
 		}
 		if rec.Tools == nil && len(toolList) > 0 {
 			// An open preset leaves the kind's full tool surface available; a
 			// request may pick from it, but only by names that exist.
-			known := knownToolNames()
 			for _, name := range toolList {
-				if !known[name] {
+				if _, ok := tools.DefaultBlueprint.CanonicalName(name); !ok {
 					return req, nil, &connectapi.ControllerError{
 						Code:    protocol.ErrInvalidArgs,
 						Message: fmt.Sprintf("unknown tool %q", name),
@@ -366,18 +372,12 @@ func stampPresetLabels(labels map[string]string, rec *presets.Record) {
 	labels["rafiki/preset-id"] = strconv.FormatInt(rec.ID, 10)
 }
 
-// knownToolNames is the set of built-in tool names (tools.DefaultBlueprint).
-func knownToolNames() map[string]bool {
-	out := make(map[string]bool)
-	for _, t := range tools.DefaultBlueprint.All() {
-		out[t.Name()] = true
-	}
-	return out
-}
-
 // putPreset validates and stores spec for ownerUserID, stamping childID as
 // written_by_child ("" for the operator). Validation failures wrap
 // errPresetInvalid so a surface can tell them from store failures.
+//
+// A built-in tool name is accepted in any case and stored in its registered
+// spelling, so "glob" becomes "Glob" and a later spawn matches the real tool.
 //
 // A child caller may not set provider_keys: the field is refused when present.
 // When omitted, the new version carries the value forward from the latest
@@ -405,12 +405,12 @@ func (c *Controller) putPreset(ctx context.Context, ownerUserID, childID string,
 		}
 	}
 	if rec.Tools != nil {
-		known := knownToolNames()
 		for _, name := range rec.Tools {
-			if !known[name] {
+			if _, ok := tools.DefaultBlueprint.CanonicalName(name); !ok {
 				return presets.Record{}, fmt.Errorf("%w: unknown tool %q", errPresetInvalid, name)
 			}
 		}
+		rec.Tools = tools.CanonicalNames(rec.Tools)
 	}
 	for i, pin := range rec.Pins {
 		for _, text := range []string{pin.Text, pin.MemoryPath, pin.Why} {
@@ -526,11 +526,15 @@ func (c *Controller) presetStoreForChild(ownerUserID, childID string) tools.Pres
 	return childPresetBinding{b}
 }
 
-// A stored pin can become secret after admission. Do not edit the stored
-// preset or hand an invented pin back to a caller that may round-trip it.
+// checkedPresetPins returns a fresh copy of records with two read-time
+// normalizations: a stored pin that has become secret is withheld, and stored
+// tool names are rendered in the blueprint registry's canonical spelling so a
+// client (which derives its tool checklist from preset rows) never seeds the
+// checklist with a retired lowercase name. The store is never rewritten.
 func (b presetBinding) checkedPresetPins(records []presets.Record) []presets.Record {
 	records = slices.Clone(records)
 	for i := range records {
+		records[i].Tools = tools.CanonicalNames(records[i].Tools)
 		for _, pin := range records[i].Pins {
 			if b.c.refuseSecretInput(b.owner, pin.Text) != nil || b.c.refuseSecretInput(b.owner, pin.MemoryPath) != nil || b.c.refuseSecretInput(b.owner, pin.Why) != nil {
 				records[i].Pins = nil

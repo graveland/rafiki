@@ -3535,6 +3535,22 @@ first two turns "all tools" into "no tools", so the daemon's conversions
 unset-vs-zero reason. `created_at` and `deleted_at` are `Timestamp`s; an unset
 `deleted_at` means the row is live.
 
+Built-in tool names in `tools` are matched CASE-INSENSITIVELY through the
+blueprint registry (`tools.BlueprintRegistry.CanonicalName`) and stored in the
+registered spelling, so a `PutPreset` naming `glob` stores `Glob` and an older
+row that still holds a lowercase name reaches the same tool when applied.
+`ListPresets` and `GetPreset` return the canonical spelling (a read does not
+rewrite the stored row), which is what keeps rafiki-client's tool checklist
+from seeding itself with a retired name. An exact spelling wins; a case fold
+matching two registered tools (`read` and `Read`) prefers the lowercase one.
+The fundi tool allowlist matches names the same way
+(`RuntimeOptions.AllowsBuiltin`, `registry.Retain`), pinned by
+`TestBlueprintCanonicalNameMatchesCaseInsensitively`,
+`TestPresetReadsCanonicalizeToolNames`,
+`TestPutPresetRejectsUnknownToolAndWrapsInvalid`,
+`TestApplyPresetToolNamesAreCaseInsensitive` and
+`TestRuntimeToolAllowlistMatchesNamesCaseInsensitively`.
+
 `PresetRow.provider_keys` (27, `ProviderKeys`) is the preset's provider key
 selection: provider name to key name. Absent means the preset does not set it;
 present-empty is an explicit empty selection. Preset reads omit it for a child

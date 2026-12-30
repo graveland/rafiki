@@ -554,6 +554,33 @@ func TestApplyPresetUnknownToolWithOpenPreset(t *testing.T) {
 	assert.NewAborting(t).StrContains(msg, `unknown tool "nosuchtool"`, "message =")
 }
 
+// Built-in tool names are matched case-insensitively at apply time: a preset
+// row stored before the Glob/Grep rename keeps its lowercase spelling and
+// still reaches the tools, and a request narrowing it matches in any case.
+func TestApplyPresetToolNamesAreCaseInsensitive(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctx := context.Background()
+
+	store := newFakePresetStore("owner-1", presets.Record{
+		ID: 7, Name: "p", Kind: presets.KindFundi, Labels: map[string]string{},
+		Tools: []string{"glob", "grep", "read"},
+	})
+	c := presetController(store)
+	got, _, err := c.applyPreset(ctx, protocol.SpawnRequest{Preset: "p"}, "owner-1")
+	ck.Require().NoError(err, "applyPreset")
+	ck.Eq("Glob,Grep,read", got.Tools, "Tools")
+
+	got, _, err = c.applyPreset(ctx, protocol.SpawnRequest{Preset: "p", Tools: "GLOB,READ"}, "owner-1")
+	ck.Require().NoError(err, "applyPreset narrowing with a different case")
+	ck.Eq("Glob,read", got.Tools, "Tools")
+
+	open := newFakePresetStore("owner-1", presetFixture("open"))
+	c2 := presetController(open)
+	got, _, err = c2.applyPreset(ctx, protocol.SpawnRequest{Preset: "open", Tools: "glob"}, "owner-1")
+	ck.Require().NoError(err, "applyPreset open preset")
+	ck.Eq("Glob", got.Tools, "Tools")
+}
+
 func TestPresetLabelsStamped(t *testing.T) {
 	c := assert.NewAborting(t)
 	labels := map[string]string{}
@@ -577,6 +604,15 @@ func TestPutPresetRejectsUnknownToolAndWrapsInvalid(t *testing.T) {
 	ck.Error(err, "expected an error for an unknown tool")
 	ck.ErrorIs(err, errPresetInvalid, "error does not wrap errPresetInvalid")
 	ck.StrContains(err.Error(), `unknown tool "nosuchtool"`, "error does not name the tool: %v", err)
+
+	// A built-in tool name is accepted in any case and stored in its
+	// registered spelling, so "glob" from an older client or row matches
+	// the "Glob" tool.
+	lowercase := []string{"glob", "GREP", "read"}
+	rec, err := c.putPreset(ctx, "owner-1", "", presets.Spec{Name: "p", Tools: &lowercase})
+	ck.Require().NoError(err, "putPreset with lowercase tool names must succeed")
+	ck.EqDiff([]string{"Glob", "Grep", "read"}, rec.Tools, "stored Tools")
+	ck.EqDiff([]string{"glob", "GREP", "read"}, lowercase, "the caller's slice must not be rewritten")
 
 	// A Validate failure wraps the same sentinel.
 	_, err = c.putPreset(ctx, "owner-1", "", presets.Spec{Name: "has space"})
@@ -947,4 +983,38 @@ func TestPutPresetChildCannotClearProviderKeysByDeleteAndRecreate(t *testing.T) 
 	got, err := store.Get(ctx, "owner-1", "seat")
 	ck.Require().NoError(err, "Get recreated preset")
 	ck.Eq("acme", got.ProviderKeys["openrouter"], "stored recreated preset keeps the operator's choice")
+}
+
+// Preset reads canonicalize tool names: rafiki-client's preset editor derives
+// its tool checklist from preset rows, so a row saved before the Glob/Grep
+// rename must not seed the checklist with "glob".
+func TestPresetReadsCanonicalizeToolNames(t *testing.T) {
+	ck := assert.NewAborting(t)
+	store := newFakePresetStore("owner-1",
+		presets.Record{
+			ID: 7, Name: "lower", Kind: presets.KindFundi, Labels: map[string]string{},
+			Tools: []string{"glob", "grep", "read"},
+		},
+		presets.Record{
+			ID: 8, Name: "open", Kind: presets.KindFundi, Labels: map[string]string{},
+		})
+	b := newPresetBinding(presetController(store), "owner-1", "")
+	ctx := context.Background()
+
+	rec, err := b.Get(ctx, "lower")
+	ck.Require().NoError(err, "Get lower")
+	ck.EqDiff([]string{"Glob", "Grep", "read"}, rec.Tools, "Get Tools")
+
+	rows, err := b.List(ctx, "")
+	ck.Require().NoError(err, "List")
+	byName := map[string]presets.Record{}
+	for _, r := range rows {
+		byName[r.Name] = r
+	}
+	ck.EqDiff([]string{"Glob", "Grep", "read"}, byName["lower"].Tools, "List Tools")
+	ck.Nil(byName["open"].Tools, "an open preset's nil allowlist must stay nil after read")
+
+	stored, err := store.Get(ctx, "owner-1", "lower")
+	ck.Require().NoError(err, "store Get")
+	ck.EqDiff([]string{"glob", "grep", "read"}, stored.Tools, "readback must not rewrite the stored row")
 }

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
@@ -32,6 +33,7 @@ func TestPresetWiringConnectPutMapsInvalid(t *testing.T) {
 	})
 	ck.Error(err, "PutPreset naming an unknown tool: got nil error")
 	ck.ErrorIs(err, connectapi.ErrInvalidPreset, "PutPreset error does not wrap connectapi.ErrInvalidPreset")
+	ck.Eq(1, strings.Count(err.Error(), "invalid preset"), "the validation prefix must not be repeated: %v", err)
 
 	// A secret pattern is stored as written and checked at use, so a bad one is
 	// the same class of failure: refused by presets.Validate before the store,

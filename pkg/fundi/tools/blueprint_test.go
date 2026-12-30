@@ -217,3 +217,37 @@ func (readOnlyProbeTool) InputSchema() Schema { return Schema{Type: "object"} }
 func (readOnlyProbeTool) Execute(context.Context, ToolInput) (ToolResult, error) {
 	return NewTextResult("unused"), nil
 }
+
+// Tool names in allowlists are matched case-insensitively through
+// CanonicalName/CanonicalNames, so "glob" reaches the "Glob" tool.
+func TestBlueprintCanonicalNameMatchesCaseInsensitively(t *testing.T) {
+	c := assert.NewAborting(t)
+	br := &BlueprintRegistry{}
+	br.Register(&testEchoTool{name: "Glob", schema: Schema{Type: "object"}})
+	br.Register(&testEchoTool{name: "read", schema: Schema{Type: "object"}})
+
+	got, ok := br.CanonicalName("glob")
+	c.True(ok, "CanonicalName(\"glob\") must match Glob")
+	c.Eq("Glob", got, "canonical spelling")
+	got, ok = br.CanonicalName("READ")
+	c.True(ok, "CanonicalName(\"READ\") must match read")
+	c.Eq("read", got, "canonical spelling")
+	got, ok = br.CanonicalName("nosuch")
+	c.False(ok, "CanonicalName(\"nosuch\") must not match")
+	c.Eq("nosuch", got, "an unknown name is kept verbatim for reporting")
+
+	// A fold matching two registered tools prefers the lowercase spelling,
+	// while an exact spelling still wins.
+	br.Register(&testEchoTool{name: "Read", schema: Schema{Type: "object"}})
+	got, ok = br.CanonicalName("READ")
+	c.True(ok, "CanonicalName(\"READ\") must match")
+	c.Eq("read", got, "ambiguous fold prefers the lowercase spelling")
+	got, ok = br.CanonicalName("Read")
+	c.True(ok, "CanonicalName(\"Read\") must match")
+	c.Eq("Read", got, "exact spelling wins over the fold")
+
+	c.EqDiff([]string{"Glob", "Grep", "nosuch"}, CanonicalNames([]string{"glob", "GREP", "nosuch"}), "CanonicalNames")
+	if got := CanonicalNames(nil); got != nil {
+		t.Fatalf("CanonicalNames(nil) = %#v, want nil (tri-state unset must stay unset)", got)
+	}
+}

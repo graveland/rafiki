@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -40,6 +41,49 @@ func (br *BlueprintRegistry) All() []Tool {
 	defer br.mu.RUnlock()
 	out := make([]Tool, len(br.defs))
 	copy(out, br.defs)
+	return out
+}
+
+// CanonicalName returns the registered spelling of the blueprint whose Name
+// matches name case-insensitively, and whether one matched. Allowlists match
+// built-in tool names through it, so "glob" and "GLOB" reach the "Glob"
+// tool rather than silently matching nothing. An exact spelling always wins; a
+// fold matching two registered tools (read and Read) prefers the lowercase one.
+func (br *BlueprintRegistry) CanonicalName(name string) (string, bool) {
+	br.mu.RLock()
+	defer br.mu.RUnlock()
+	for _, t := range br.defs {
+		if t.Name() == name {
+			return name, true
+		}
+	}
+	folded := ""
+	for _, t := range br.defs {
+		n := t.Name()
+		if !strings.EqualFold(n, name) {
+			continue
+		}
+		if folded == "" || (n == strings.ToLower(n) && folded != strings.ToLower(folded)) {
+			folded = n
+		}
+	}
+	if folded != "" {
+		return folded, true
+	}
+	return name, false
+}
+
+// CanonicalNames maps each name onto its registered blueprint spelling through
+// CanonicalName, keeping a name that matches no blueprint verbatim so callers
+// can still report it. A nil slice stays nil (the tri-state "unset").
+func CanonicalNames(names []string) []string {
+	if names == nil {
+		return nil
+	}
+	out := make([]string, len(names))
+	for i, name := range names {
+		out[i], _ = DefaultBlueprint.CanonicalName(name)
+	}
 	return out
 }
 
