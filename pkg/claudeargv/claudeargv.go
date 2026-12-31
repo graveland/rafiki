@@ -11,6 +11,7 @@
 package claudeargv
 
 import (
+	"slices"
 	"strings"
 
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -27,6 +28,10 @@ import (
 // (daraja.ClaudeParamsForRequest) — must state the mode in the same words, or
 // the two paths launch children that answer permission prompts differently.
 const PermissionModeBypass = "bypassPermissions"
+
+// toolSearchTool is Claude Code's loader for deferred tool definitions.
+// Claude Code turns tool search off when it is not on offer.
+const toolSearchTool = "ToolSearch"
 
 // CoordinationPrompt is the system-prompt appendix every daemon-managed claude
 // child that carries the MCP agent-control surface gets. It exists because tool
@@ -364,7 +369,16 @@ func Build(p Params) []string {
 				// The = form is required: --tools takes several values, so a
 				// two-element pair risks swallowing whatever follows it. An
 				// empty list is --tools=, which leaves no built-in on offer.
-				argv = append(argv, "--tools="+strings.Join(*ts.Tools, ","))
+				names := *ts.Tools
+				// A rafiki child's own tools may be deferred, and a selection that
+				// leaves the loader out would silently send every definition instead.
+				// The loader reaches nothing the child is not already offered, so it
+				// is added even to an empty selection. When search is off in the
+				// environment, Claude Code ignores the name.
+				if p.WorkspaceTools == protocol.WorkspaceToolsRafiki && !slices.Contains(names, toolSearchTool) {
+					names = append(slices.Clone(names), toolSearchTool)
+				}
+				argv = append(argv, "--tools="+strings.Join(names, ","))
 			}
 			if ts.StrictMCP {
 				argv = append(argv, "--strict-mcp-config")

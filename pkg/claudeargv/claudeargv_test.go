@@ -459,6 +459,100 @@ func TestBuildToolSelectionFlags(t *testing.T) {
 	}
 }
 
+// A rafiki workspace-tools child's own tools may be deferred, so Claude Code
+// must be offered its ToolSearch loader: a selection that leaves the loader out
+// would silently send every definition instead. The list belongs to the stored
+// selection and must come back unchanged.
+func TestBuildRafikiWorkspaceOffersToolSearch(t *testing.T) {
+	c := assert.NewCollecting(t)
+	cases := []struct {
+		name      string
+		tools     []string // nil means the selection has no Tools at all
+		wantTools string
+	}{
+		{"named tools", []string{"Skill", "WebSearch"}, "--tools=Skill,WebSearch,ToolSearch"},
+		{"empty tools", []string{}, "--tools=ToolSearch"},
+		{"loader already present", []string{"Skill", "ToolSearch"}, "--tools=Skill,ToolSearch"},
+		{"nil tools", nil, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sel := &protocol.ClaudeLaunchTools{}
+			var list []string
+			if tc.tools != nil {
+				// Spare capacity: an append that skips the clone writes past
+				// the input's length, which the checks below catch.
+				list = make([]string, len(tc.tools), len(tc.tools)+6)
+				copy(list, tc.tools)
+				sel.Tools = &list
+			}
+			argv := Build(Params{WorkspaceTools: protocol.WorkspaceToolsRafiki, ToolSelection: sel})
+			var elems []string
+			for _, a := range argv {
+				if strings.HasPrefix(a, "--tools") {
+					elems = append(elems, a)
+				}
+			}
+			if tc.wantTools == "" {
+				c.Eq(0, len(elems), "argv %v: unexpected --tools element", argv)
+			} else {
+				c.Require().Eq(1, len(elems), "argv %v: want one --tools element", argv)
+				c.Eq(tc.wantTools, elems[0], "--tools element")
+			}
+			if list != nil {
+				c.EqDeep(tc.tools, list, "input list after Build")
+				c.Eq("", list[:cap(list)][len(list)], "input list's spare capacity after Build")
+			}
+		})
+	}
+}
+
+// A native workspace-tools child is offered exactly the selection it chose: the
+// loader is a rafiki-mode addition alone, so an empty selection still sends
+// --tools= and no ToolSearch name appears.
+func TestBuildNativeWorkspaceDoesNotOfferToolSearch(t *testing.T) {
+	c := assert.NewCollecting(t)
+	cases := []struct {
+		name      string
+		tools     []string
+		wantTools string
+	}{
+		{"named tools", []string{"Skill", "WebSearch"}, "--tools=Skill,WebSearch"},
+		{"empty tools", []string{}, "--tools="},
+		{"loader already present", []string{"Skill", "ToolSearch"}, "--tools=Skill,ToolSearch"},
+		{"nil tools", nil, ""},
+	}
+	for _, ws := range []string{"", protocol.WorkspaceToolsNative} {
+		for _, tc := range cases {
+			t.Run(ws+"/"+tc.name, func(t *testing.T) {
+				sel := &protocol.ClaudeLaunchTools{}
+				var list []string
+				if tc.tools != nil {
+					list = make([]string, len(tc.tools), len(tc.tools)+6)
+					copy(list, tc.tools)
+					sel.Tools = &list
+				}
+				argv := Build(Params{WorkspaceTools: ws, ToolSelection: sel})
+				var elems []string
+				for _, a := range argv {
+					if strings.HasPrefix(a, "--tools") {
+						elems = append(elems, a)
+					}
+				}
+				if tc.wantTools == "" {
+					c.Eq(0, len(elems), "workspace %q argv %v: unexpected --tools element", ws, argv)
+				} else {
+					c.Require().Eq(1, len(elems), "workspace %q argv %v: want one --tools element", ws, argv)
+					c.Eq(tc.wantTools, elems[0], "workspace %q --tools element", ws)
+				}
+				if list != nil {
+					c.EqDeep(tc.tools, list, "workspace %q input list after Build", ws)
+				}
+			})
+		}
+	}
+}
+
 // The deny names join the SAME single --disallowedTools element that carries
 // AskUserQuestion and the scheduler and workspace lists: a second element
 // would be last-wins and drop everything in the first one.
