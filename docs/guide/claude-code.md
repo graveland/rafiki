@@ -119,6 +119,21 @@ claude children get it automatically) — but that variable also re-enables
 deferred tool search, which 400s on non-Anthropic models, so the launcher
 also sets `ENABLE_TOOL_SEARCH=false` whenever `--model` isn't an Anthropic id.
 
+A rafiki-mode claude child on an Anthropic model runs with Claude Code's tool
+search on. What loads up front: the core rafiki tools a child uses on most
+turns (`Bash`, `bash_output`, `bash_kill`, `Read`, `Write`, `Edit`, `Grep`,
+`Glob`, `agent_result`, `agent_report`), plus, for a top-level child or one
+with `max_depth > 0`, the agent and task verbs (`agent_spawn`, `agent_send`,
+`agent_list`, `agent_view`, `agent_kill`, `task_add`, `task_update`,
+`task_list`, `question_create`). The rafiki MCP server entry is marked
+`alwaysLoad`, so Claude Code waits for it before the first turn, and the daemon
+marks each tool in `tools/list` (`mcpAlwaysLoad`,
+`cmd/rafikid/mcp_core_tools.go`); every other rafiki tool is listed by name and
+loaded when the model asks for it. A non-Anthropic model keeps every tool
+loaded (`ENABLE_TOOL_SEARCH=false`), and setting `ENABLE_TOOL_SEARCH=false` in
+an executor's environment turns the feature off for every child on that
+machine (relaunch a running child to pick it up).
+
 ## Claude Code's own tools
 
 A daemon-managed claude child also loads Claude Code's own MCP servers and

@@ -78,7 +78,10 @@ var Defaults = []string{
 // check is Yd(), the SAME predicate _CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL
 // above overrides for the byte watchdog. Setting that variable therefore
 // re-enables tool search as a side effect, and the two features cannot be
-// separated from the outside: the only remaining lever is this variable.
+// separated from the outside: this variable is the only lever over whether
+// search is on at all. Which tools stay in tools[] is a separate, per-server
+// lever: the `alwaysLoad` key on an MCP server entry (ClaudeOptions.DeferTools)
+// or a tool's `anthropic/alwaysLoad` _meta (the MCP face's marking).
 // (claude v2.1.220: s3() → `!ENABLE_TOOL_SEARCH && provider==="firstParty" &&
 // !Yd()`; a falsy value short-circuits via WKr()==="standard".)
 const toolSearchEnv = "ENABLE_TOOL_SEARCH"
@@ -203,13 +206,11 @@ type ClaudeOptions struct {
 	// EagerTools forces Claude Code's tool search OFF by setting
 	// ENABLE_TOOL_SEARCH=false, REPLACING any inherited value.
 	//
-	// It is the rafiki workspace-tools child's opt-in. Such a child's built-in
-	// file and shell tools are disallowed and replaced by MCP tools, and tool
-	// search omits most of tools[] on the assumption the model resolves them on
-	// demand — which costs the child the very tools it must now call. Replacing
-	// rather than deferring to the environment is deliberate: an ambient
-	// ENABLE_TOOL_SEARCH would otherwise silently undo the one guarantee this
-	// option buys.
+	// It is the opt-in of a caller that must see every tool at once: the tool
+	// listings (`pkg/executor/admin.go`, `cmd/rafikid/claude_tools.go`), and any
+	// call that sets it beside DeferTools. Replacing rather than deferring to
+	// the environment is deliberate: an ambient ENABLE_TOOL_SEARCH would
+	// otherwise silently undo the guarantee this option buys.
 	EagerTools bool
 	// DeferTools turns Claude Code's tool search on for a child whose rafiki
 	// server says, tool by tool, which definitions may be deferred. It marks

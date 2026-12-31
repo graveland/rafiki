@@ -1562,7 +1562,12 @@ runs with tool search on and its rafiki MCP entry is `alwaysLoad`, so the
 replacement tools it must now call stay in `tools[]` for the first turn.
 A model that cannot call an omitted tool, which is any non-Anthropic id, stays
 eagerly loaded on `ENABLE_TOOL_SEARCH=false`, as does a child here on a machine
-whose environment turns the feature off.
+whose environment turns the feature off. The daemon also marks each rafiki MCP
+tool in `tools/list` through `mcpAlwaysLoad` (`cmd/rafikid/mcp_core_tools.go`):
+the core set is `anthropic/alwaysLoad: true` and the rest `false`, so a new
+tool is deferred until it is listed there. An older claude that ignores the
+per-tool mark, or an older daemon that sends none, keeps every rafiki tool
+loaded, because the server entry is `alwaysLoad`.
 
 `Setpgid` makes daraja a group leader and claude joins the group (daraja spawns
 its child with `SpawnSpec.InheritProcessGroup`, opting out of the runner's

@@ -4609,7 +4609,7 @@ re-resolves. Because the row keeps only the RESOLVED mode, a client composing a
 continuation from a `ChildSummary` re-DECLARES it — the cockpit's model switch
 sends `native` for a source that reports `""` — rather than leaving the field
 empty for the daemon to default a second time. The launch half — the
-`--disallowedTools` list, `ENABLE_TOOL_SEARCH` and the Claude-shaped
+`--disallowedTools` list, `ENABLE_TOOL_SEARCH`/`alwaysLoad` and the Claude-shaped
 replacements — is `docs/reference/executor-protocol.md` under `workspace_tools`.
 The default degrades QUIETLY on a daemon with no executor pool (the laptop
 shape, where the built-ins are simply correct) and at WARN on a daemon that HAS
