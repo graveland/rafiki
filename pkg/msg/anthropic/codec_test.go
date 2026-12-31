@@ -814,8 +814,8 @@ func TestInjectedTextEncodesByteIdentical(t *testing.T) {
 	c.EqDeep(plainBody, markedBody, "Injected must not change the SDK param")
 }
 
-// TestToolAdditionRoundTrips pins that a tool_addition block — a type the codec
-// has no native core for — survives storage under a system role: it decodes as
+// TestToolAdditionRoundTrips pins that a tool_addition block, a type the codec
+// has no native core for, survives storage under a system role: it decodes as
 // an Opaque block and re-encodes byte-identically.
 func TestToolAdditionRoundTrips(t *testing.T) {
 	c := assert.NewAborting(t)
