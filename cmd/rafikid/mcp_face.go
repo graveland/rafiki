@@ -676,11 +676,17 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 	// leaves the tier off — Spawn refuses this mode unless the executor pool
 	// and a proxy URL are configured, and a rafiki-mode child cannot reach this
 	// face before its daraja launched, so neither half is permanently missing.
+
+	// Which tools a client that defers tool loading keeps on every turn. It
+	// stays nil for a user credential and for a native-mode child, whose tool
+	// lists carry no _meta at all.
+	var alwaysLoad func(string) bool
 	if isChild {
 		if be := ctrl.boundExecutorFor(id.ChildID); be != nil {
 			if snap, ok := ctrl.st.Get(id.ChildID); ok && snap.WorkspaceTools == protocol.WorkspaceToolsRafiki {
 				opts.Executor = be
 				opts.ClaudeShapedWorkspace = true
+				alwaysLoad = mcpAlwaysLoad(topLevel || snap.MaxDepth > 0)
 				// The child's secret resolver, bound to its daemon-stamped id.
 				// This surface builds its ToolOpts by hand, so it installs the
 				// resolver here; a fundi child gets the same resolver through
@@ -734,6 +740,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 		Descriptions:    descs,
 		ServerOptions:   settlementHooksFor(owner, track),
 		RegisterSession: settlementRegistrationFor(owner, track),
+		AlwaysLoad:      alwaysLoad,
 		Version:         f.version,
 	})
 	// Bind successful initialize before the SDK writes the result. The client
