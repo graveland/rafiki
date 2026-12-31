@@ -10,8 +10,11 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -367,4 +370,136 @@ func TestClaudeToolsPlannedListingOwnerChecks(t *testing.T) {
 	ck.NoError(err, "choice_only needs no cwd")
 	ck.Nil(choice.Msg.GetListedAt(), "choice_only must not list the machine")
 	ck.Eq("default", choice.Msg.GetChoiceSource(), "choice_source")
+}
+
+// claudeToolSearchProbe writes an executable `claude` wrapper into binDir. The
+// fakeclaude fixture records argv only, so the wrapper is what makes the launch
+// environment observable: it writes ENABLE_TOOL_SEARCH and then one argument
+// per line to a fresh file in records, and then execs the fixture with the same
+// arguments. A tool listing carries no --input-format and is skipped by the
+// reader; only a launch is the subject.
+func claudeToolSearchProbe(t *testing.T, binDir, records string) {
+	t.Helper()
+	fake := buildFakeClaude(t)
+	script := "#!/bin/sh\n" +
+		"tmp='" + records + "/tmp.$$'\n" +
+		"{ printf '%s\\n' \"${ENABLE_TOOL_SEARCH-}\"; for a in \"$@\"; do printf '%s\\n' \"$a\"; done; } > \"$tmp\"\n" +
+		"mv \"$tmp\" '" + records + "/argv.$$'\n" +
+		"exec '" + fake + "' \"$@\"\n"
+	assert.NewAborting(t).NoError(os.WriteFile(filepath.Join(binDir, "claude"), []byte(script), 0o755),
+		"write the claude probe")
+}
+
+// awaitClaudeToolSearchLaunch waits for the probe to record a launch and
+// returns the ENABLE_TOOL_SEARCH value it saw and the launch argv.
+func awaitClaudeToolSearchLaunch(t *testing.T, records string) (string, []string) {
+	t.Helper()
+	var enable string
+	var argv []string
+	awaitChrome(t, func() bool {
+		paths, _ := filepath.Glob(filepath.Join(records, "argv.*"))
+		for _, p := range paths {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				continue
+			}
+			lines := strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n")
+			if len(lines) < 2 || !slices.Contains(lines[1:], "--input-format") {
+				continue
+			}
+			enable, argv = lines[0], lines[1:]
+			return true
+		}
+		return false
+	}, "a claude launch through the probe in "+records)
+	return enable, argv
+}
+
+// spawnClaudeToolSearchChild launches a rafiki-mode claude child on a live
+// executor with the probe wrapper first on PATH, and returns the daemon, the
+// child id, the ENABLE_TOOL_SEARCH value the child started with and its argv.
+func spawnClaudeToolSearchChild(t *testing.T, model string) (*grantDaemon, string, string, []string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	dsn := requireExecutorDB(t)
+	records, binDir := t.TempDir(), t.TempDir()
+	claudeToolSearchProbe(t, binDir, records)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	g := bootGrantDaemon(t, dsn)
+	g.enrollExecutorExtra(t, map[string]string{"env": "home"}, "--launch", "claude")
+	g.waitForLiveExecutors(t, 1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	resp, err := g.control(t).Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd:              t.TempDir(),
+		Kind:             protocol.KindClaude,
+		Model:            model,
+		ExecutorSelector: "env=home",
+		WorkspaceTools:   protocol.WorkspaceToolsRafiki,
+	}))
+	ck.Require().NoError(err, "claude spawn on %s", model)
+	childID := resp.Msg.GetChildId()
+	t.Cleanup(func() { killChildren(t, g.control(t), childID) })
+	enable, argv := awaitClaudeToolSearchLaunch(t, records)
+	return g, childID, enable, argv
+}
+
+// claudeToolSearchMCPConfig reads the --mcp-config file a launch argv names and
+// returns the alwaysLoad value of its rafiki entry, and whether the entry
+// carried the field at all.
+func claudeToolSearchMCPConfig(t *testing.T, argv []string) (alwaysLoad, present bool) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	path := claudeToolsArgvValue(t, argv, "--mcp-config")
+	raw, err := os.ReadFile(path)
+	ck.Require().NoError(err, "read the staged MCP config %s", path)
+	var doc struct {
+		MCPServers map[string]struct {
+			AlwaysLoad *bool `json:"alwaysLoad"`
+		} `json:"mcpServers"`
+	}
+	ck.Require().NoError(json.Unmarshal(raw, &doc), "MCP config JSON %s", raw)
+	entry, ok := doc.MCPServers["rafiki"]
+	ck.Require().True(ok, "MCP config %s has no rafiki entry", raw)
+	if entry.AlwaysLoad == nil {
+		return false, false
+	}
+	return *entry.AlwaysLoad, true
+}
+
+// TestClaudeToolsRafikiChildLaunchesWithToolSearch pins the three launch facts a
+// rafiki-mode claude child must carry: the tool search loader appended to its
+// single --tools= element, ENABLE_TOOL_SEARCH=true in its environment, and
+// alwaysLoad on the rafiki entry of its MCP config. The stored claude_tools
+// keeps the caller's selection alone.
+func TestClaudeToolsRafikiChildLaunchesWithToolSearch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	g, childID, enable, argv := spawnClaudeToolSearchChild(t, "anthropic/claude-x")
+
+	wantTools := strings.Join(append(claudetools.DefaultTools(true), "ToolSearch"), ",")
+	ck.Eq(wantTools, claudeToolsArgvValue(t, argv, "--tools"),
+		"the rafiki-mode launch must append ToolSearch to its --tools allowlist: argv = %v", argv)
+	ck.Eq("true", enable, "a rafiki-mode child on an Anthropic model must defer its tools")
+	alwaysLoad, present := claudeToolSearchMCPConfig(t, argv)
+	ck.True(present && alwaysLoad, "the rafiki MCP entry must be alwaysLoad: argv = %v", argv)
+
+	summary := getChild(t, g.control(t), childID)
+	ck.Require().NotNil(summary.GetClaudeTools(), "the row carries claude_tools")
+	ck.False(slices.Contains(summary.GetClaudeTools().GetItems(), "ToolSearch"),
+		"the stored claude_tools must not carry the appended loader: %v", summary.GetClaudeTools().GetItems())
+}
+
+// TestClaudeToolsNonAnthropicChildStaysEager pins the guard for a rafiki-mode
+// child on a non-Anthropic model: it keeps ENABLE_TOOL_SEARCH=false and no
+// alwaysLoad, because a model that cannot call an omitted tool would 400 on the
+// first deferred request.
+func TestClaudeToolsNonAnthropicChildStaysEager(t *testing.T) {
+	ck := assert.NewAborting(t)
+	_, _, enable, argv := spawnClaudeToolSearchChild(t, "openrouter/moonshotai/kimi-k3")
+
+	ck.Eq("false", enable, "a rafiki-mode child on a non-Anthropic model must keep tool search off")
+	alwaysLoad, _ := claudeToolSearchMCPConfig(t, argv)
+	ck.False(alwaysLoad, "a non-Anthropic child's rafiki MCP entry must not be alwaysLoad: argv = %v", argv)
 }

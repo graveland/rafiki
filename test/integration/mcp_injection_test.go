@@ -117,3 +117,32 @@ func TestMCPInjectedConfigListsPerServerEntries(t *testing.T) {
 	}
 	c.True(found, "RAFIKI_MCP_TOKEN carries the per-child secret")
 }
+
+// A child whose tool search is deferred marks the rafiki entry alwaysLoad, so
+// the agent-control tools load eagerly however the server marks them, while
+// another server's entry keeps its own marking.
+func TestMCPInjectedConfigAlwaysLoadsRafikiOnly(t *testing.T) {
+	t.Parallel()
+	c := assert.NewCollecting(t)
+	_, vals := proxyenv.ClaudeEnv(nil, proxyenv.ClaudeOptions{
+		URL:        "http://127.0.0.1:8035",
+		Token:      "boot-token",
+		MCPToken:   "child-token",
+		Model:      "anthropic/claude-sonnet-4.6",
+		DeferTools: true,
+		MCPServers: []string{"linear_acme"},
+	})
+	var doc struct {
+		MCPServers map[string]struct {
+			AlwaysLoad *bool `json:"alwaysLoad"`
+		} `json:"mcpServers"`
+	}
+	c.Require().NoError(json.Unmarshal([]byte(vals.MCPConfig), &doc), "injected config JSON")
+	rafiki, ok := doc.MCPServers["rafiki"]
+	c.Require().True(ok, "mcpServers = %v, missing \"rafiki\"", doc.MCPServers)
+	c.Require().NotNil(rafiki.AlwaysLoad, "the rafiki entry must carry alwaysLoad: %s", vals.MCPConfig)
+	c.True(*rafiki.AlwaysLoad, "the rafiki entry alwaysLoad")
+	other, ok := doc.MCPServers["linear_acme"]
+	c.Require().True(ok, "mcpServers = %v, missing \"linear_acme\"", doc.MCPServers)
+	c.Nil(other.AlwaysLoad, "alwaysLoad belongs to the rafiki entry alone: %s", vals.MCPConfig)
+}

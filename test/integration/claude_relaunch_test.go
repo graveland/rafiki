@@ -221,7 +221,7 @@ func TestClaudeRelaunchKeepsARunningBackgroundJob(t *testing.T) {
 	})))
 	ck.Require().NoError(err, "edit claude_tools")
 	second := claudeRelaunchLaunch(t, events, dir, first.Pid)
-	ck.Eq("Skill,WebSearch", claudeToolsArgvValue(t, second.Argv, "--tools"))
+	ck.Eq("Skill,WebSearch,ToolSearch", claudeToolsArgvValue(t, second.Argv, "--tools"))
 
 	ck.Require().NoError(os.WriteFile(release, nil, 0o600))
 	waitFakeEvent(t, events, "be told of the job's exit after the restart", func(e fakeEvent) bool {

@@ -38,6 +38,7 @@ package integration_test
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -113,6 +114,7 @@ func TestClaudeArgvIdenticalAcrossPaths(t *testing.T) {
 	}{
 		{name: "no-selection", value: nil},
 		{name: "empty-tools", value: &protocol.ClaudeLaunchTools{Tools: &emptyTools}},
+		{name: "single-tool", value: &protocol.ClaudeLaunchTools{Tools: &[]string{"Skill"}}},
 		{name: "strict", value: &protocol.ClaudeLaunchTools{StrictMCP: true}},
 		{name: "deny-and-tools", value: &protocol.ClaudeLaunchTools{
 			Tools: &[]string{"Skill", "WebSearch"}, Deny: []string{"mcp__claude_ai_Linear", "mcp__notion__search"},
@@ -243,8 +245,24 @@ func TestClaudeArgvIdenticalAcrossPaths(t *testing.T) {
 
 							// The resolved tool selection's flags are present exactly where it
 							// asks for them; both paths already agreed byte for byte above.
+							// A rafiki-mode child's built-ins are disallowed and replaced by
+							// MCP tools, so the tool search loader rides the same element.
 							if ts.value != nil && ts.value.Tools != nil {
-								c.Contains(local, "--tools="+strings.Join(*ts.value.Tools, ","), "argv %q missing the --tools allowlist", local)
+								wantTools := *ts.value.Tools
+								if wm.value == protocol.WorkspaceToolsRafiki && !slices.Contains(wantTools, "ToolSearch") {
+									wantTools = append(slices.Clone(wantTools), "ToolSearch")
+								}
+								c.Contains(local, "--tools="+strings.Join(wantTools, ","),
+									"argv %q missing the --tools allowlist %q", local, strings.Join(wantTools, ","))
+								// One element, in the = form: a second --tools would be
+								// last-wins.
+								toolsElems := 0
+								for _, a := range local {
+									if a == "--tools" || strings.HasPrefix(a, "--tools=") {
+										toolsElems++
+									}
+								}
+								c.Eq(1, toolsElems, "argv %q: want exactly one --tools element, got", local)
 							} else {
 								c.NotStrContains(strings.Join(local, " "), "--tools=", "argv %q carries --tools with no allowlist", local)
 							}
