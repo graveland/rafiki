@@ -26,6 +26,12 @@ type Options struct {
 	// lives here rather than in the blueprint.
 	Descriptions map[string]string
 
+	// AlwaysLoad, when non-nil, marks every tool for a client with deferred
+	// tool loading: true for a tool whose definition must be in every request,
+	// false for one the client may load when it is needed. It is sent as the
+	// tool's _meta key "anthropic/alwaysLoad". Nil sends no _meta.
+	AlwaysLoad func(tool string) bool
+
 	// ResolveConversationID supplies optional conversation provenance to tools.
 	// It runs for every tool call. An error is returned as a tool error.
 	ResolveConversationID func(context.Context) (string, error)
@@ -59,6 +65,10 @@ type Options struct {
 	Version string
 }
 
+// alwaysLoadMeta is the _meta key a client with deferred tool loading reads to
+// decide whether a tool's definition stays in every request.
+const alwaysLoadMeta = "anthropic/alwaysLoad"
+
 // New builds an MCP server exposing opts.Tools.
 func New(opts Options) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{Name: "rafiki", Title: "rafiki agent control", Version: opts.Version}, opts.ServerOptions)
@@ -80,11 +90,15 @@ func New(opts Options) *mcp.Server {
 		if o, ok := opts.Descriptions[tool.Name()]; ok {
 			desc = o
 		}
-		addToolSafely(srv, &mcp.Tool{
+		mt := &mcp.Tool{
 			Name:        tool.Name(),
 			Description: desc,
 			InputSchema: schema,
-		}, handlerFor(tool, opts.ResolveConversationID, opts.RegisterSession, opts.DecorateSuccess))
+		}
+		if opts.AlwaysLoad != nil {
+			mt.Meta = mcp.Meta{alwaysLoadMeta: opts.AlwaysLoad(tool.Name())}
+		}
+		addToolSafely(srv, mt, handlerFor(tool, opts.ResolveConversationID, opts.RegisterSession, opts.DecorateSuccess))
 	}
 	return srv
 }

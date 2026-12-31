@@ -109,6 +109,51 @@ func TestBridgeExposesEveryToolWithItsSchema(t *testing.T) {
 	}
 }
 
+func TestBridgeMarksToolsForDeferredLoading(t *testing.T) {
+	c := assert.NewAborting(t)
+	first := &fakeTool{name: "task_add", desc: "add a task", schema: objSchema}
+	second := &fakeTool{name: "task_list", desc: "list tasks", schema: objSchema}
+	cs := bridgeSession(t, Options{
+		Tools:      []tools.Tool{first, second},
+		AlwaysLoad: func(name string) bool { return name == first.name },
+		Version:    "test",
+	})
+
+	res, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
+	c.Require().NoError(err, "ListTools")
+	seen := make(map[string]mcp.Meta, len(res.Tools))
+	for _, tool := range res.Tools {
+		seen[tool.Name] = tool.Meta
+	}
+	for _, pair := range []struct {
+		name string
+		want bool
+	}{{first.name, true}, {second.name, false}} {
+		meta, ok := seen[pair.name]
+		c.Require().True(ok, "tool %q not listed", pair.name)
+		got, present := meta[alwaysLoadMeta]
+		c.True(present, "tool %q _meta[%q] missing, want %v", pair.name, alwaysLoadMeta, pair.want)
+		value, isBool := got.(bool)
+		c.True(isBool, "tool %q _meta[%q] = %#v, want a boolean", pair.name, alwaysLoadMeta, got)
+		c.Eq(pair.want, value, "tool %q _meta[%q]", pair.name, alwaysLoadMeta)
+	}
+}
+
+func TestBridgeSendsNoMetaByDefault(t *testing.T) {
+	c := assert.NewAborting(t)
+	first := &fakeTool{name: "task_add", desc: "add a task", schema: objSchema}
+	second := &fakeTool{name: "task_list", desc: "list tasks", schema: objSchema}
+	cs := bridgeSession(t, Options{Tools: []tools.Tool{first, second}, Version: "test"})
+
+	res, err := cs.ListTools(context.Background(), &mcp.ListToolsParams{})
+	c.Require().NoError(err, "ListTools")
+	c.Require().Len(res.Tools, 2, "listed tools")
+	for _, tool := range res.Tools {
+		_, present := tool.Meta[alwaysLoadMeta]
+		c.False(present, "tool %q carries _meta[%q] with no AlwaysLoad set", tool.Name, alwaysLoadMeta)
+	}
+}
+
 func TestBridgeSkipsNilTools(t *testing.T) {
 	c := assert.NewAborting(t)
 	a := &fakeTool{name: "a", desc: "a", schema: objSchema}
