@@ -1560,9 +1560,9 @@ by `proxyenv.ClaudeOptions.DeferTools` at daraja's own startup and REPLACING
 any inherited value but an operator's explicit `false`: a rafiki-mode child
 runs with tool search on and its rafiki MCP entry is `alwaysLoad`, so the
 replacement tools it must now call stay in `tools[]` for the first turn.
-A model that cannot call an omitted tool — any non-Anthropic id — stays eagerly
-loaded on `ENABLE_TOOL_SEARCH=false`, as does a child here on a machine whose
-environment turns the feature off.
+A model that cannot call an omitted tool, which is any non-Anthropic id, stays
+eagerly loaded on `ENABLE_TOOL_SEARCH=false`, as does a child here on a machine
+whose environment turns the feature off.
 
 `Setpgid` makes daraja a group leader and claude joins the group (daraja spawns
 its child with `SpawnSpec.InheritProcessGroup`, opting out of the runner's

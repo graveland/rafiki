@@ -500,7 +500,7 @@ func toolSearchCount(env []string) int {
 // DeferTools is the rafiki-mode child's setting: tool search is on, so Claude
 // Code forwards the tool_reference blocks the proxy serves, and the rafiki MCP
 // entry is alwaysLoad so a tool the server does not mark stays eagerly loaded.
-// The alwaysLoad mark belongs to the rafiki entry alone — another server's tool
+// The alwaysLoad mark belongs to the rafiki entry alone: another server's tool
 // list is the server's own business.
 func TestDeferToolsTurnsSearchOnForAnthropicModels(t *testing.T) {
 	c := assert.NewCollecting(t)
