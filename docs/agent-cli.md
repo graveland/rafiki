@@ -606,8 +606,7 @@ resolved is what `rafiki list -J` reports as `workspace_tools`.
 
 `--workspace-tools rafiki` moves that work onto an executor instead: Claude
 Code's built-in `Bash`/`Read`/`Write`/`Edit`/`Grep`/`Glob` (and `NotebookEdit`, `LSP`,
-`EnterWorktree`, `ExitWorktree`) are disallowed, deferred tool search is forced
-off so the replacements are not hidden behind it, and the MCP face serves
+`EnterWorktree`, `ExitWorktree`) are disallowed, and the MCP face serves
 Claude-shaped `Read`/`Write`/`Edit`/`Bash`/`Grep`/`Glob`, the list and job verbs, and
 the eight `lsp_*` replacements for the disallowed `LSP` tool — a call names an
 executor when the child reaches more than one, and a tool the child's executor
@@ -626,6 +625,15 @@ disabled and nothing serving their place: restore what is missing, or spawn a
 replacement with `--workspace-tools native`. The wire field, its
 refusals and the values are in
 [control-protocol.md](reference/control-protocol.md#child-workspace-tools).
+
+On an Anthropic model this mode runs with Claude Code's tool search on: the
+rafiki MCP server entry is marked `alwaysLoad`, and the daemon marks the core
+tools (the workspace file and shell verbs, `agent_result`, `agent_report`, and
+for a top-level or depth-capable child the agent and task verbs) to stay in
+every request, while every other rafiki tool is listed by name and loaded on
+demand. A non-Anthropic model keeps every tool loaded
+(`ENABLE_TOOL_SEARCH=false`), and setting `ENABLE_TOOL_SEARCH=false` in the
+executor's environment turns search off for every child on that machine.
 
 A claude preset can pin the mode, so a seat means the same thing every time it
 is dispatched:
