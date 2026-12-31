@@ -5,6 +5,7 @@ package claudecode
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/multigres/testkit/assert"
@@ -342,4 +343,111 @@ func TestReplayResultsFirstLeavesOrderedMessagesAlone(t *testing.T) {
 	for i := range in {
 		c.True(fmt.Sprintf("%T", in[i]) == fmt.Sprintf("%T", out[i]), "block %d keeps its type", i)
 	}
+}
+
+// decodeMsg decodes a stored content fixture with the Anthropic codec, the way
+// a claude history reaches the replayer.
+func decodeMsg(c *assert.C, role, content string) msg.Message {
+	c.Helper()
+	m, err := msganthropic.Decode(role, []byte(content))
+	c.Require().NoError(err, "decode %s", content)
+	return m
+}
+
+// TestReplayRendersAToolSearchAsText pins that a tool search call and the
+// tool_reference its result carries become text naming the loaded tool, and
+// that no Opaque block reaches the request.
+func TestReplayRendersAToolSearchAsText(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	r := NewReplayer(hasTools("read"))
+	call := r.Replay(decodeMsg(c, "assistant",
+		`[{"type":"tool_use","id":"toolu_00abc","name":"ToolSearch","input":{"query":"select:mcp__linear__issue_get"}}]`))
+	result := r.Replay(decodeMsg(c, "user",
+		`[{"type":"tool_result","tool_use_id":"toolu_00abc","content":[{"type":"tool_reference","tool_name":"mcp__linear__issue_get"}]}]`))
+
+	c.Require().Len(call.Content, 1, "one block")
+	text, ok := call.Content[0].(msg.Text)
+	c.Require().True(ok, "the tool search call becomes text, got %T", call.Content[0])
+	c.Eq(callText("ToolSearch", `{"query":"select:mcp__linear__issue_get"}`), text.Text, "the call is wrapped text")
+
+	c.Require().Len(result.Content, 1, "one block")
+	resultText, ok := result.Content[0].(msg.Text)
+	c.Require().True(ok, "the result becomes text, got %T", result.Content[0])
+	c.True(strings.Contains(resultText.Text, "Loaded tool: mcp__linear__issue_get"),
+		"the result names the loaded tool, got %q", resultText.Text)
+
+	for _, m := range []msg.Message{call, result} {
+		for i, b := range m.Content {
+			_, isOpaque := b.(msg.Opaque)
+			c.False(isOpaque, "block %d must not be Opaque", i)
+		}
+	}
+}
+
+// TestReplayDropsAToolAddition pins that the addition and its availability
+// notice are dropped while the rest of the message stays.
+func TestReplayDropsAToolAddition(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	in := decodeMsg(c, "system",
+		`[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__rafiki__task_block"},`+
+			`{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__rafiki__task_block"}},`+
+			`{"type":"text","text":"an unrelated notice"}]`)
+	got := NewReplayer(hasTools("read")).Replay(in)
+
+	c.Require().Len(got.Content, 1, "only the unrelated block is left")
+	text, ok := got.Content[0].(msg.Text)
+	c.Require().True(ok, "the kept block is text, got %T", got.Content[0])
+	c.Eq("an unrelated notice", text.Text, "the unrelated text is unchanged")
+}
+
+// TestReplayOfAToolAdditionAloneIsNotEmpty pins that dropping leaves a
+// placeholder rather than an empty message, and the role is untouched.
+func TestReplayOfAToolAdditionAloneIsNotEmpty(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	in := decodeMsg(c, "system",
+		`[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__rafiki__task_block"},`+
+			`{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__rafiki__task_block"}}]`)
+	got := NewReplayer(hasTools("read")).Replay(in)
+
+	c.Eq(msg.System, got.Role, "the role is unchanged")
+	c.Require().Len(got.Content, 1, "one placeholder block")
+	text, ok := got.Content[0].(msg.Text)
+	c.Require().True(ok, "the placeholder is text, got %T", got.Content[0])
+	c.Eq(toolLoadedPlaceholder, text.Text, "the placeholder text")
+}
+
+// TestReplayKeepsAQuotedAvailabilityNotice pins that the notice is dropped only
+// beside a tool_addition: a user quoting the sentence keeps it.
+func TestReplayKeepsAQuotedAvailabilityNotice(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	in := decodeMsg(c, "user",
+		`[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__rafiki__task_block"}]`)
+	got := NewReplayer(hasTools("read")).Replay(in)
+
+	c.EqDeep(in, got, "the quoted notice is unchanged")
+}
+
+// TestReplayRewritesAToolReferenceInAKeptResult pins that a result whose call
+// stayed a tool_result keeps its content, with a nested tool_reference turned
+// into text naming the loaded tool in place.
+func TestReplayRewritesAToolReferenceInAKeptResult(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	r := NewReplayer(hasTools("read"))
+	r.Replay(decodeMsg(c, "assistant", `[{"type":"tool_use","id":"t1","name":"Read","input":{}}]`))
+	got := r.Replay(decodeMsg(c, "user",
+		`[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"before"},`+
+			`{"type":"tool_reference","tool_name":"mcp__linear__issue_get"}]}]`))
+
+	c.Require().Len(got.Content, 1, "one block")
+	res, ok := got.Content[0].(msg.ToolResult)
+	c.Require().True(ok, "the result stays a tool_result, got %T", got.Content[0])
+	c.EqDeep([]msg.Block{
+		msg.Text{Text: "before"},
+		msg.Text{Text: "Loaded tool: mcp__linear__issue_get"},
+	}, res.Content, "the nested tool_reference becomes text in place")
 }

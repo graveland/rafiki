@@ -3,6 +3,7 @@
 package llm
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"reflect"
@@ -10,6 +11,7 @@ import (
 
 	convpkg "go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
+	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -325,6 +327,51 @@ func TestForRequestReplaysClaudeToolsAgainstTheSendsTools(t *testing.T) {
 	c.True(ok, "the Task call the send cannot serve became text")
 	_, ok = msgs[1].Content[1].(msg.Text)
 	c.True(ok, "and so did its result")
+}
+
+// claudeDecoded builds a node from stored content decoded with the Anthropic
+// codec, the way a claude history reaches the request.
+func claudeDecoded(c *assert.C, convID string, ordinal int, role, content string) *convpkg.Node {
+	c.Helper()
+	m, err := msganthropic.Decode(role, []byte(content))
+	c.Require().NoError(err, "decode %s", content)
+	return nodeRow(convID, ordinal, convpkg.OriginClaudeCode, m.Role, m.Content...)
+}
+
+// TestForRequestSendsNoToolReferenceFromAClaudeHistory pins that a claude-code
+// history holding a tool search result and a tool addition encodes without
+// either block type: the reference becomes text, and the addition is dropped.
+func TestForRequestSendsNoToolReferenceFromAClaudeHistory(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	history := []*convpkg.Node{
+		claudeDecoded(c, "src", 0, "assistant",
+			`[{"type":"tool_use","id":"toolu_00abc","name":"ToolSearch","input":{"query":"select:mcp__linear__issue_get"}}]`),
+		claudeDecoded(c, "src", 1, "user",
+			`[{"type":"tool_result","tool_use_id":"toolu_00abc","content":[{"type":"tool_reference","tool_name":"mcp__linear__issue_get"}]}]`),
+		claudeDecoded(c, "src", 2, "system",
+			`[{"type":"text","text":"The following tools just became available and are ready to use:\nmcp__rafiki__task_block"},`+
+				`{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__rafiki__task_block"}}]`),
+		claudeDecoded(c, "src", 3, "assistant",
+			`[{"type":"tool_use","id":"t_read","name":"Read","input":{"file_path":"/tmp/a"}}]`),
+		claudeDecoded(c, "src", 4, "user",
+			`[{"type":"tool_result","tool_use_id":"t_read","content":[{"type":"tool_reference","tool_name":"mcp__linear__issue_get"}]}]`),
+	}
+
+	msgs, _, err := mergeForRequestRows(history, newReplayContext("fork", toolDefs("read")))
+	c.Require().NoError(err, "merge")
+	body, err := msganthropic.Encode(&msg.Request{Model: "claude-test", MaxTokens: 100, Messages: msgs}, msg.EncodeOptions{})
+	c.Require().NoError(err, "encode")
+	c.False(bytes.Contains(body, []byte("tool_reference")), "the encoded body names no tool_reference: %s", body)
+	c.False(bytes.Contains(body, []byte("tool_addition")), "the encoded body names no tool_addition: %s", body)
+	c.True(bytes.Contains(body, []byte("Loaded tool: mcp__linear__issue_get")), "the loaded tool is named as text: %s", body)
+
+	// The system node is dropped from the merged request, so the addition is
+	// replayed on its own to prove the replayer, not the merge, removed it.
+	replayed := forRequest(history[2], newReplayContext("fork", toolDefs("read")))
+	content, err := msganthropic.EncodeContent(replayed)
+	c.Require().NoError(err, "encode the replayed system message")
+	c.False(bytes.Contains(content, []byte("tool_addition")), "the replayed system message names no tool_addition: %s", content)
 }
 
 // TestForRequestLeavesFundiOriginUntouched pins the other side of the replay:

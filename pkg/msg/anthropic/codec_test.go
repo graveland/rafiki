@@ -59,6 +59,10 @@ var fixtures = map[string]fixture{
 	// ordinary text block once the role itself decodes.
 	"system-row.json": {kinds: []string{"text"}},
 
+	// A tool search result whose content is a tool_reference block, a type the
+	// codec has no native core for: it rides inside the typed tool_result.
+	"tool-result-tool-reference.json": {kinds: []string{"tool_result"}},
+
 	// The two shapes that only stay typed because Normalize ignores empty-valued
 	// keys: the SDK's union marshalled without omitzero, and an empty citations
 	// array.
@@ -808,4 +812,25 @@ func TestInjectedTextEncodesByteIdentical(t *testing.T) {
 	plainBody, err := json.Marshal(plainParam)
 	c.NoError(err, "marshal the unmarked param")
 	c.EqDeep(plainBody, markedBody, "Injected must not change the SDK param")
+}
+
+// TestToolAdditionRoundTrips pins that a tool_addition block — a type the codec
+// has no native core for — survives storage under a system role: it decodes as
+// an Opaque block and re-encodes byte-identically.
+func TestToolAdditionRoundTrips(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	const content = `[{"type":"tool_addition","tool":{"type":"tool_reference","name":"mcp__rafiki__task_block"}}]`
+
+	m, err := anthropic.Decode("system", []byte(content))
+	c.Require().NoError(err, "a system row with a tool_addition must decode")
+	c.Eq(msg.System, m.Role, "role decodes to system")
+	c.Require().Len(m.Content, 1, "one block")
+	opaque, ok := m.Content[0].(msg.Opaque)
+	c.Require().True(ok, "the tool_addition is kept Opaque, got %T", m.Content[0])
+	c.Eq("tool_addition", msg.OpaqueType(opaque), "the wire type is readable")
+
+	encoded, err := anthropic.EncodeContent(m)
+	c.Require().NoError(err, "EncodeContent")
+	c.Eq(content, string(encoded), "the block re-encodes byte-identically")
 }

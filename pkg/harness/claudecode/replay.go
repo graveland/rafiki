@@ -3,6 +3,7 @@
 package claudecode
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -25,6 +26,18 @@ const (
 const (
 	borrowedTagPrefix  = "</borrowed_tool_"
 	borrowedTagEscaped = `<\/borrowed_tool_`
+)
+
+// Tool search blocks. Claude Code emits a tool_reference when it loads a tool
+// into the run, and a tool_addition beside a notice announcing the tools that
+// just became available; neither tool exists in a run under fundi's tools, so
+// the reference becomes text and the addition and its notice are dropped.
+const (
+	toolReferenceType     = "tool_reference"
+	toolAdditionType      = "tool_addition"
+	toolsAvailableNotice  = "The following tools just became available and are ready to use:"
+	toolLoadedText        = "Loaded tool"
+	toolLoadedPlaceholder = "Tools were loaded here."
 )
 
 // fundiTools maps a Claude Code tool name to the fundi tool that does the same
@@ -86,7 +99,18 @@ func NewReplayer(has func(name string) bool) *Replayer {
 // a call stays in the assistant message and its result in the user message.
 func (r *Replayer) Replay(m msg.Message) msg.Message {
 	m = Harness{}.ForeignReplay(m)
+	// The availability notice is false in a run with other tools, but it is
+	// dropped only beside a tool_addition: a message quoting the sentence is
+	// the user's own text and stays.
+	hasToolAddition := false
+	for _, b := range m.Content {
+		if o, ok := b.(msg.Opaque); ok && msg.OpaqueType(o) == toolAdditionType {
+			hasToolAddition = true
+			break
+		}
+	}
 	out := make([]msg.Block, 0, len(m.Content))
+	dropped := false
 	for _, b := range m.Content {
 		switch t := b.(type) {
 		case msg.ToolUse:
@@ -103,12 +127,28 @@ func (r *Replayer) Replay(m msg.Message) msg.Message {
 				out = append(out, r.resultBlocks(name, t)...)
 				continue
 			}
+			out = append(out, rewriteToolReferences(t))
+		case msg.Opaque:
+			if hasToolAddition && msg.OpaqueType(t) == toolAdditionType {
+				dropped = true
+				continue
+			}
+			out = append(out, b)
+		case msg.Text:
+			if hasToolAddition && strings.HasPrefix(t.Text, toolsAvailableNotice) {
+				dropped = true
+				continue
+			}
 			out = append(out, b)
 		default:
 			out = append(out, b)
 		}
 	}
 	if len(out) == 0 {
+		if !dropped {
+			return m
+		}
+		m.Content = []msg.Block{msg.Text{Text: toolLoadedPlaceholder}}
 		return m
 	}
 	m.Content = resultsFirst(out)
@@ -155,7 +195,8 @@ func resultsFirst(blocks []msg.Block) []msg.Block {
 }
 
 // resultBlocks renders a result whose call became text: the wrapped text
-// first, then the result's non-text blocks (images) in order.
+// first, then the result's non-text blocks (images) in order. A nested
+// tool_reference names a tool the run lacks, so it joins the texts.
 func (r *Replayer) resultBlocks(name string, t msg.ToolResult) []msg.Block {
 	var b strings.Builder
 	fmt.Fprintf(&b, borrowedResultOpen, name)
@@ -165,15 +206,55 @@ func (r *Replayer) resultBlocks(name string, t msg.ToolResult) []msg.Block {
 	texts := make([]string, 0, len(t.Content))
 	others := make([]msg.Block, 0, len(t.Content))
 	for _, c := range t.Content {
-		if text, ok := c.(msg.Text); ok {
-			texts = append(texts, text.Text)
-			continue
+		switch v := c.(type) {
+		case msg.Text:
+			texts = append(texts, v.Text)
+		case msg.Opaque:
+			if msg.OpaqueType(v) == toolReferenceType {
+				texts = append(texts, toolReferenceText(v))
+				continue
+			}
+			others = append(others, c)
+		default:
+			others = append(others, c)
 		}
-		others = append(others, c)
 	}
 	b.WriteString(escape(strings.Join(texts, "\n")))
 	b.WriteString(borrowedResultClose)
 	return append([]msg.Block{msg.Text{Text: b.String()}}, others...)
+}
+
+// toolReferenceText renders a tool_reference block's tool name as text, naming
+// no tool when the name cannot be read.
+func toolReferenceText(o msg.Opaque) string {
+	var ref struct {
+		ToolName string `json:"tool_name"`
+	}
+	if err := json.Unmarshal(o.Raw, &ref); err != nil || ref.ToolName == "" {
+		return toolLoadedText
+	}
+	return toolLoadedText + ": " + ref.ToolName
+}
+
+// rewriteToolReferences replaces each nested tool_reference block of a kept
+// tool_result with the text naming the loaded tool. A result with no such
+// block is returned unchanged.
+func rewriteToolReferences(t msg.ToolResult) msg.Block {
+	changed := false
+	content := make([]msg.Block, 0, len(t.Content))
+	for _, c := range t.Content {
+		if o, ok := c.(msg.Opaque); ok && msg.OpaqueType(o) == toolReferenceType {
+			content = append(content, msg.Text{Text: toolReferenceText(o)})
+			changed = true
+			continue
+		}
+		content = append(content, c)
+	}
+	if !changed {
+		return t
+	}
+	t.Content = content
+	return t
 }
 
 // escape defuses a literal closing tag in a wrapped body, so a wrapper always
