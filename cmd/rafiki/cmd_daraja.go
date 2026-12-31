@@ -134,7 +134,7 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 	passthrough, _ := cmd.Flags().GetBool("passthrough")
 	autoCompact, _ := cmd.Flags().GetInt("auto-compact-window")
 	recordRequests, _ := cmd.Flags().GetBool("record-requests")
-	workspaceTools, eagerTools, err := resolveWorkspaceTools(mustGetString(cmd, "workspace-tools"))
+	workspaceTools, deferTools, err := resolveWorkspaceTools(mustGetString(cmd, "workspace-tools"))
 	if err != nil {
 		return err
 	}
@@ -182,12 +182,12 @@ func runDarajaServe(cmd *cobra.Command, args []string) error {
 		Model:             model,
 		AutoCompactWindow: autoCompact,
 		Headers:           headers,
-		// The eager-tools switch belongs HERE, not to argv: daraja's environment
+		// The tool-search switch belongs HERE, not to argv: daraja's environment
 		// is built once, for the process's whole lifetime, while argv is rebuilt
-		// on every Restart. A rafiki workspace-tools child must never be offered
-		// deferred tool search — its built-ins are disallowed and the MCP
-		// replacements must arrive eagerly (proxyenv.ClaudeOptions.EagerTools).
-		EagerTools: eagerTools,
+		// on every Restart. A rafiki workspace-tools child runs with tool search
+		// on, the MCP face marks which tools may be deferred, and proxyenv keeps a
+		// non-Anthropic model fully loaded (proxyenv.ClaudeOptions.DeferTools).
+		DeferTools: deferTools,
 		// Normalized user MCP server names the injected config points at.
 		// Launch-only, like proxyURL: the config is built once for this
 		// daraja's lifetime and Restart reuses it.
@@ -493,13 +493,15 @@ func mustGetString(cmd *cobra.Command, name string) string {
 //
 //   - mode is the child spec's workspace-tools value — ARGV, rebuilt from the
 //     spec on every Restart (the disallow list and the workspace paragraph);
-//   - eagerTools is the daraja process's own ENABLE_TOOL_SEARCH=false, fixed in
-//     its environment for the process's whole life.
+//   - deferTools is the daraja process's own tool-search setting, fixed in its
+//     environment for the process's whole life: a rafiki child runs with tool
+//     search on, the MCP face marks which tools may be deferred, and proxyenv
+//     keeps a non-Anthropic model fully loaded.
 //
 // The value is normalised through protocol.NormalizeWorkspaceTools so "native"
 // and empty mean the same thing downstream, and anything else is refused here
 // rather than handed to claudeargv, which would silently ignore it.
-func resolveWorkspaceTools(raw string) (mode string, eagerTools bool, err error) {
+func resolveWorkspaceTools(raw string) (mode string, deferTools bool, err error) {
 	mode, ok := protocol.NormalizeWorkspaceTools(raw)
 	if !ok {
 		return "", false, fmt.Errorf("--workspace-tools %q: want %q, %q or empty",

@@ -145,6 +145,13 @@ func AnthropicModel(model string) bool {
 	return strings.HasPrefix(m, "claude") || strings.HasSuffix(m, "-latest")
 }
 
+// DeferrableModel reports whether a child on model may be sent deferred
+// tools. It is AnthropicModel without the "~" spellings, which route to
+// OpenRouter.
+func DeferrableModel(model string) bool {
+	return !strings.HasPrefix(model, "~") && AnthropicModel(model)
+}
+
 // RestartModel reports the bare model id a running claude child can be
 // restarted onto in place, and whether model qualifies.
 //
@@ -204,6 +211,17 @@ type ClaudeOptions struct {
 	// ENABLE_TOOL_SEARCH would otherwise silently undo the one guarantee this
 	// option buys.
 	EagerTools bool
+	// DeferTools turns Claude Code's tool search on for a child whose rafiki
+	// server says, tool by tool, which definitions may be deferred. It marks
+	// the rafiki server alwaysLoad, so a tool the server does not mark stays
+	// loaded and Claude Code waits for the server before the first turn.
+	//
+	// EagerTools wins when both are set, and a model DeferrableModel refuses
+	// is treated as EagerTools: only Anthropic models accept a deferred tool.
+	// An inherited ENABLE_TOOL_SEARCH=false is kept, which is how an operator
+	// turns the feature off on one machine; any other inherited value is
+	// replaced.
+	DeferTools bool
 	// MCPServers names the servers the injected MCP config also points at,
 	// each at <base>/mcp/s/<name>. The caller passes NORMALIZED names: Claude
 	// Code keeps a dash in a tool name while rafiki's own runtime turns it into
@@ -218,6 +236,9 @@ type mcpServerConfig struct {
 	Type    string            `json:"type"`
 	URL     string            `json:"url"`
 	Headers map[string]string `json:"headers"`
+	// AlwaysLoad keeps a server's tools out of deferred tool search: Claude
+	// Code loads every one of them before the first turn.
+	AlwaysLoad bool `json:"alwaysLoad,omitempty"`
 }
 
 // mcpConfigJSON returns the bare inline MCP-server JSON document that wires
@@ -233,7 +254,9 @@ type mcpServerConfig struct {
 // connect time, never inline; argv is world-readable via ps on this machine.
 // Keys are emitted sorted (encoding/json orders map keys); an empty servers
 // list produces a document holding only the rafiki entry.
-func mcpConfigJSON(baseURL string, servers []string) string {
+// alwaysLoad, when set, marks the rafiki entry alone alwaysLoad so its tools
+// load eagerly however the server marks them (see ClaudeOptions.DeferTools).
+func mcpConfigJSON(baseURL string, servers []string, alwaysLoad bool) string {
 	entries := map[string]mcpServerConfig{
 		mcpServerName: {
 			Type: "http",
@@ -241,6 +264,7 @@ func mcpConfigJSON(baseURL string, servers []string) string {
 			Headers: map[string]string{
 				"Authorization": "Bearer ${" + mcpTokenEnv + "}",
 			},
+			AlwaysLoad: alwaysLoad,
 		},
 	}
 	for _, name := range servers {
@@ -306,6 +330,19 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	if o.URL == "" {
 		return slices.Clone(environ), Values{} // no proxy settings
 	}
+	// Tool search is on only when the child asked for it, did not also ask for
+	// eager tools, and its model can call a tool that tools[] omitted. An
+	// inherited ENABLE_TOOL_SEARCH=false is an operator turning the feature off
+	// on this machine, so it lands on the eager side instead.
+	deferTools := o.DeferTools && !o.EagerTools && DeferrableModel(o.Model)
+	eager := o.EagerTools || (o.DeferTools && !deferTools)
+	if deferTools {
+		for _, e := range environ {
+			if k, v, _ := strings.Cut(e, "="); k == toolSearchEnv && v == "false" {
+				deferTools, eager = false, true
+			}
+		}
+	}
 
 	env := make([]string, 0, len(environ)+8)
 	present := make(map[string]bool, len(environ))
@@ -316,8 +353,8 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 		}
 		// An overridden tool-search setting is dropped with the managed names,
 		// not shadowed: the child's environ must carry ENABLE_TOOL_SEARCH
-		// exactly once (see ClaudeOptions.EagerTools).
-		if o.EagerTools && k == toolSearchEnv {
+		// exactly once (see ClaudeOptions.EagerTools, ClaudeOptions.DeferTools).
+		if (eager || deferTools) && k == toolSearchEnv {
 			continue
 		}
 		present[k] = true
@@ -334,7 +371,7 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	}
 	env = append(env, mcpTokenEnv+"="+mcpToken)
 	var v Values
-	v.MCPConfig = mcpConfigJSON(o.URL, o.MCPServers)
+	v.MCPConfig = mcpConfigJSON(o.URL, o.MCPServers, deferTools)
 	if !o.PassthroughAuth {
 		token := o.Token
 		if token == "" {
@@ -355,13 +392,19 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	}
 
 	switch {
-	case o.EagerTools:
-		// Unconditional: the opt-in's guarantee — a rafiki workspace-tools child
-		// gets its tools eagerly — must not be undone by an ambient variable, nor
-		// is an Anthropic model an exception (it can call omitted tools, but the
-		// child has just had its built-ins removed and needs the replacements in
-		// front of it).
+	case eager:
+		// Unconditional: the eager side's guarantee — a rafiki workspace-tools
+		// child gets its tools eagerly — must not be undone by an ambient variable,
+		// nor is an Anthropic model an exception (it can call omitted tools, but
+		// the child has just had its built-ins removed and needs the replacements
+		// in front of it). A DeferTools child lands here too when its model cannot
+		// call a tool tools[] omitted, or an operator set ENABLE_TOOL_SEARCH=false.
 		env = append(env, toolSearchEnv+"=false")
+	case deferTools:
+		// Only a DeferrableModel reaches here, and its rafiki server entry is
+		// alwaysLoad: tools the MCP face does not mark deferrable stay in
+		// tools[] for the first turn.
+		env = append(env, toolSearchEnv+"=true")
 	case !present[toolSearchEnv] && !AnthropicModel(o.Model):
 		env = append(env, toolSearchEnv+"=false")
 	}

@@ -472,3 +472,140 @@ func TestClaudeEnv_MCPConfigIncludesNamedServers(t *testing.T) {
 		strings.Index(v.MCPConfig, `"rafiki"`) < strings.Index(v.MCPConfig, `"zeta"`),
 		"mcpServers keys are not emitted sorted: %s", v.MCPConfig)
 }
+
+// mcpConfigEntries decodes an MCP config document into its raw per-server
+// entries, so a test can ask whether a key is present rather than what value
+// an absent one decoded to.
+func mcpConfigEntries(t *testing.T, raw string) map[string]map[string]any {
+	t.Helper()
+	var doc struct {
+		MCPServers map[string]map[string]any `json:"mcpServers"`
+	}
+	assert.NewCollecting(t).Require().NoError(json.Unmarshal([]byte(raw), &doc), "decode MCP config: %s", raw)
+	return doc.MCPServers
+}
+
+// toolSearchCount counts the ENABLE_TOOL_SEARCH entries in env: the child's
+// environment must carry the setting exactly once, whichever value it holds.
+func toolSearchCount(env []string) int {
+	n := 0
+	for _, e := range env {
+		if strings.HasPrefix(e, toolSearchEnv+"=") {
+			n++
+		}
+	}
+	return n
+}
+
+// DeferTools is the rafiki-mode child's setting: tool search is on, so Claude
+// Code forwards the tool_reference blocks the proxy serves, and the rafiki MCP
+// entry is alwaysLoad so a tool the server does not mark stays eagerly loaded.
+// The alwaysLoad mark belongs to the rafiki entry alone — another server's tool
+// list is the server's own business.
+func TestDeferToolsTurnsSearchOnForAnthropicModels(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, model := range []string{"", "claude-opus-5-6", "anthropic/claude-sonnet-5-6"} {
+		env, v := ClaudeEnv(nil, ClaudeOptions{
+			URL:        "http://localhost:8035",
+			Token:      "tok",
+			Model:      model,
+			DeferTools: true,
+			MCPServers: []string{"linear"},
+		})
+		got, dupes := envMap(t, env)
+		c.Eq("true", got[toolSearchEnv], "model %q: ENABLE_TOOL_SEARCH", model)
+		c.Eq(1, toolSearchCount(env), "model %q: want exactly one ENABLE_TOOL_SEARCH entry in %v", model, env)
+		c.NotContains(dupes, toolSearchEnv, "model %q: duplicated ENABLE_TOOL_SEARCH", model)
+
+		servers := mcpConfigEntries(t, v.MCPConfig)
+		rafiki, ok := servers["rafiki"]
+		c.Require().True(ok, "model %q: mcpServers = %v, missing \"rafiki\"", model, servers)
+		c.Eq(true, rafiki["alwaysLoad"], "model %q: rafiki alwaysLoad = %v, want true", model, rafiki["alwaysLoad"])
+		linear, ok := servers["linear"]
+		c.Require().True(ok, "model %q: mcpServers = %v, missing \"linear\"", model, servers)
+		_, marked := linear["alwaysLoad"]
+		c.False(marked, "model %q: named server carries alwaysLoad: %v", model, linear)
+	}
+}
+
+// A model that cannot call an omitted tool keeps every tool in tools[]: the
+// deferred request would come back a hard 400 on the session's first turn.
+// The "~" spelling is included because it routes to OpenRouter despite
+// AnthropicModel accepting it.
+func TestDeferToolsStaysEagerForOtherModels(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, model := range []string{"moonshotai/kimi-k3", "~anthropic/claude-opus-latest"} {
+		env, v := ClaudeEnv(nil, ClaudeOptions{
+			URL:        "http://localhost:8035",
+			Token:      "tok",
+			Model:      model,
+			DeferTools: true,
+			MCPServers: []string{"linear"},
+		})
+		got, _ := envMap(t, env)
+		c.Eq("false", got[toolSearchEnv], "model %q: ENABLE_TOOL_SEARCH", model)
+		c.Eq(1, toolSearchCount(env), "model %q: want exactly one ENABLE_TOOL_SEARCH entry in %v", model, env)
+		c.NotStrContains(v.MCPConfig, "alwaysLoad", "model %q: MCPConfig = %s", model, v.MCPConfig)
+	}
+}
+
+// An inherited value is replaced, except the one an operator uses to turn the
+// feature off on a machine: ENABLE_TOOL_SEARCH=false is kept, and the child
+// degrades to eager tools rather than dropping the setting.
+func TestDeferToolsInheritedValues(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, tt := range []struct {
+		inherited  string
+		want       string
+		alwaysLoad bool
+	}{
+		{"true", "true", true},
+		{"auto:50", "true", true},
+		{"false", "false", false},
+	} {
+		env, v := ClaudeEnv([]string{toolSearchEnv + "=" + tt.inherited, "HOME=/h"},
+			ClaudeOptions{URL: "http://localhost:8035", Token: "tok", DeferTools: true})
+		got, dupes := envMap(t, env)
+		c.Eq(tt.want, got[toolSearchEnv], "inherited %q: ENABLE_TOOL_SEARCH", tt.inherited)
+		c.Eq(1, toolSearchCount(env), "inherited %q: want exactly one ENABLE_TOOL_SEARCH entry in %v", tt.inherited, env)
+		c.NotContains(dupes, toolSearchEnv, "inherited %q: duplicated ENABLE_TOOL_SEARCH", tt.inherited)
+		c.Contains(env, "HOME=/h", "inherited %q: unrelated inherited variable was dropped", tt.inherited)
+		if tt.alwaysLoad {
+			rafiki := mcpConfigEntries(t, v.MCPConfig)["rafiki"]
+			c.Eq(true, rafiki["alwaysLoad"], "inherited %q: rafiki alwaysLoad = %v, want true", tt.inherited, rafiki["alwaysLoad"])
+		} else {
+			c.NotStrContains(v.MCPConfig, "alwaysLoad", "inherited %q: MCPConfig = %s", tt.inherited, v.MCPConfig)
+		}
+	}
+}
+
+// EagerTools is a guarantee and DeferTools is a preference, so both together
+// mean eager: the child's built-ins are gone and it needs the replacements in
+// front of it, whatever the server would have marked deferrable.
+func TestEagerToolsWinsOverDeferTools(t *testing.T) {
+	c := assert.NewCollecting(t)
+	env, v := ClaudeEnv(nil, ClaudeOptions{
+		URL:        "http://localhost:8035",
+		Token:      "tok",
+		Model:      "claude-opus-5-6",
+		EagerTools: true,
+		DeferTools: true,
+	})
+	got, _ := envMap(t, env)
+	c.Eq("false", got[toolSearchEnv], "ENABLE_TOOL_SEARCH")
+	c.Eq(1, toolSearchCount(env), "want exactly one ENABLE_TOOL_SEARCH entry in %v", env)
+	c.NotStrContains(v.MCPConfig, "alwaysLoad", "MCPConfig = %s", v.MCPConfig)
+}
+
+// The alwaysLoad mark is emitted only when tool search is on: an unproxied or
+// eager child's config document keeps yesterday's bytes exactly.
+func TestMCPConfigUnchangedWithoutDeferTools(t *testing.T) {
+	c := assert.NewCollecting(t)
+	for _, o := range []ClaudeOptions{
+		{URL: "http://localhost:8035", Token: "tok"},
+		{URL: "http://localhost:8035", Token: "tok", EagerTools: true},
+	} {
+		_, v := ClaudeEnv(nil, o)
+		c.NotStrContains(v.MCPConfig, "alwaysLoad", "option %+v: MCPConfig = %s", o, v.MCPConfig)
+	}
+}

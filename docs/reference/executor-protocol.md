@@ -1555,11 +1555,14 @@ element that already carries `AskUserQuestion`, and joins the workspace
 paragraph to the coordination prompt (`claudeargv.RafikiWorkspaceDisallowed`,
 `claudeargv.RafikiWorkspacePrompt`). A restart that dropped it would hand the
 built-ins back to a child whose MCP replacements are still served, with nothing
-reporting the swap. Its one ENVIRONMENT half is
-`ENABLE_TOOL_SEARCH=false`, forced by `proxyenv.ClaudeOptions.EagerTools` at
-daraja's own startup and REPLACING any inherited value: a rafiki-mode child must
-never be offered deferred tool search, or the tools it must now call are the
-ones omitted from `tools[]`.
+reporting the swap. Its one ENVIRONMENT half is `ENABLE_TOOL_SEARCH`, set
+by `proxyenv.ClaudeOptions.DeferTools` at daraja's own startup and REPLACING
+any inherited value but an operator's explicit `false`: a rafiki-mode child
+runs with tool search on and its rafiki MCP entry is `alwaysLoad`, so the
+replacement tools it must now call stay in `tools[]` for the first turn.
+A model that cannot call an omitted tool — any non-Anthropic id — stays eagerly
+loaded on `ENABLE_TOOL_SEARCH=false`, as does a child here on a machine whose
+environment turns the feature off.
 
 `Setpgid` makes daraja a group leader and claude joins the group (daraja spawns
 its child with `SpawnSpec.InheritProcessGroup`, opting out of the runner's
