@@ -561,7 +561,12 @@ func TestDeferToolsInheritedValues(t *testing.T) {
 	}{
 		{"true", "true", true},
 		{"auto:50", "true", true},
+		{"", "true", true},
 		{"false", "false", false},
+		{"False", "false", false},
+		{"0", "false", false},
+		{"no", "false", false},
+		{" off ", "false", false},
 	} {
 		env, v := ClaudeEnv([]string{toolSearchEnv + "=" + tt.inherited, "HOME=/h"},
 			ClaudeOptions{URL: "http://localhost:8035", Token: "tok", DeferTools: true})

@@ -633,7 +633,9 @@ for a top-level or depth-capable child the agent and task verbs) to stay in
 every request, while every other rafiki tool is listed by name and loaded on
 demand. A non-Anthropic model keeps every tool loaded
 (`ENABLE_TOOL_SEARCH=false`), and setting `ENABLE_TOOL_SEARCH=false` in the
-executor's environment turns search off for every child on that machine.
+executor's `executor-overrides.env` turns search off for every child on that machine
+(`0`, `no` and `off` do the same). `rafiki executor service install` does not
+copy it from the installing shell.
 
 A claude preset can pin the mode, so a seat means the same thing every time it
 is dispatched:

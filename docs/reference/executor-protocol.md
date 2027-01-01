@@ -1557,7 +1557,7 @@ paragraph to the coordination prompt (`claudeargv.RafikiWorkspaceDisallowed`,
 built-ins back to a child whose MCP replacements are still served, with nothing
 reporting the swap. Its one ENVIRONMENT half is `ENABLE_TOOL_SEARCH`, set
 by `proxyenv.ClaudeOptions.DeferTools` at daraja's own startup and REPLACING
-any inherited value but an operator's explicit `false`: a rafiki-mode child
+any inherited value but an operator's explicit off (`false`, `0`, `no`, `off`): a rafiki-mode child
 runs with tool search on and its rafiki MCP entry is `alwaysLoad`, so the
 replacement tools it must now call stay in `tools[]` for the first turn.
 A model that cannot call an omitted tool, which is any non-Anthropic id, stays

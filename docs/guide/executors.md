@@ -421,7 +421,7 @@ environment into `<config dir>/executor.env` (0600) at install time — a
 few classes are skipped (rafiki's own `RAFIKI_*`/provider keys, `PATH`, and
 per-session residue: `PWD`/`TERM*`/`DIRENV_*`, `SSH_*` other than
 `SSH_AUTH_SOCK` — `SSH_CLIENT` makes bash source `~/.bashrc` in every tool
-shell — an enclosing Claude Code session's `CLAUDE_CODE_*`/`ANTHROPIC_*`
+shell — an enclosing Claude Code session's `CLAUDE_CODE_*`/`ANTHROPIC_*`/`ENABLE_TOOL_SEARCH`
 routing, and zsh/zplug/starship interactive state). A second,
 hand-maintained file, `<config dir>/executor-overrides.env`, sets variables
 **unconditionally** — needed for anything the service manager itself seeds

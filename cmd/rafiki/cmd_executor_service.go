@@ -746,7 +746,10 @@ var executorEnvExcluded = map[string]bool{
 
 	// Set by an enclosing Claude Code session (see the pattern list below for
 	// the prefixed ones). ANTHROPIC_BASE_URL is the rafiki proxy address that
-	// session was pointed at.
+	// session was pointed at, and ENABLE_TOOL_SEARCH=false is what a session on
+	// a non-Anthropic model carries: captured, it would read as an operator
+	// turning tool search off for every claude child of this machine.
+	"ENABLE_TOOL_SEARCH":       true,
 	"CLAUDECODE":               true,
 	"CLAUDE_PID":               true,
 	"CLAUDE_EFFORT":            true,

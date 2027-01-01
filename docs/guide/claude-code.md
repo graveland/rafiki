@@ -131,8 +131,10 @@ marks each tool in `tools/list` (`mcpAlwaysLoad`,
 `cmd/rafikid/mcp_core_tools.go`); every other rafiki tool is listed by name and
 loaded when the model asks for it. A non-Anthropic model keeps every tool
 loaded (`ENABLE_TOOL_SEARCH=false`), and setting `ENABLE_TOOL_SEARCH=false` in
-an executor's environment turns the feature off for every child on that
-machine (relaunch a running child to pick it up).
+an executor's `executor-overrides.env` turns the feature off for every child on that
+machine (`0`, `no` and `off` do the same; relaunch a running child to pick it
+up). `rafiki executor service install` does not copy it from
+the installing shell, because an enclosing Claude Code session may have set it.
 
 ## Claude Code's own tools
 

@@ -219,9 +219,9 @@ type ClaudeOptions struct {
 	//
 	// EagerTools wins when both are set, and a model DeferrableModel refuses
 	// is treated as EagerTools: only Anthropic models accept a deferred tool.
-	// An inherited ENABLE_TOOL_SEARCH=false is kept, which is how an operator
-	// turns the feature off on one machine; any other inherited value is
-	// replaced.
+	// An inherited falsy ENABLE_TOOL_SEARCH (envFalsy) keeps every tool loaded,
+	// which is how an operator turns the feature off on one machine; any other
+	// inherited value is replaced.
 	DeferTools bool
 	// MCPServers names the servers the injected MCP config also points at,
 	// each at <base>/mcp/s/<name>. The caller passes NORMALIZED names: Claude
@@ -311,6 +311,16 @@ type Values struct {
 	ModelArgs []string
 }
 
+// envFalsy reports whether v is a value Claude Code reads as off. An empty
+// value counts as unset, not off.
+func envFalsy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "0", "false", "no", "off":
+		return true
+	}
+	return false
+}
+
 // ClaudeEnv returns the proxied environment derived from environ, plus its
 // argv decisions as data. It is the package's ONLY entry point: callers that
 // need argv render what Values carries (claudeargv.Build prepends the
@@ -333,13 +343,13 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 	}
 	// Tool search is on only when the child asked for it, did not also ask for
 	// eager tools, and its model can call a tool that tools[] omitted. An
-	// inherited ENABLE_TOOL_SEARCH=false is an operator turning the feature off
+	// inherited falsy ENABLE_TOOL_SEARCH is an operator turning the feature off
 	// on this machine, so it lands on the eager side instead.
 	deferTools := o.DeferTools && !o.EagerTools && DeferrableModel(o.Model)
 	eager := o.EagerTools || (o.DeferTools && !deferTools)
 	if deferTools {
 		for _, e := range environ {
-			if k, v, _ := strings.Cut(e, "="); k == toolSearchEnv && v == "false" {
+			if k, v, _ := strings.Cut(e, "="); k == toolSearchEnv && envFalsy(v) {
 				deferTools, eager = false, true
 			}
 		}
@@ -399,7 +409,7 @@ func ClaudeEnv(environ []string, o ClaudeOptions) ([]string, Values) {
 		// nor is an Anthropic model an exception (it can call omitted tools, but
 		// the child has just had its built-ins removed and needs the replacements
 		// in front of it). A DeferTools child lands here too when its model cannot
-		// call a tool tools[] omitted, or an operator set ENABLE_TOOL_SEARCH=false.
+		// call a tool tools[] omitted, or an operator turned ENABLE_TOOL_SEARCH off.
 		env = append(env, toolSearchEnv+"=false")
 	case deferTools:
 		// Only a DeferrableModel reaches here, and its rafiki server entry is

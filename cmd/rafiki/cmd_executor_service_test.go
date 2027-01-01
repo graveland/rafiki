@@ -90,6 +90,7 @@ func TestCaptureExecutorEnvKeepsToolchainVarsAndDropsSessionOnes(t *testing.T) {
 		"CLAUDE_PID=6384",
 		"ANTHROPIC_CUSTOM_HEADERS=X-Rafiki-Session: c_x",
 		"ANTHROPIC_BASE_URL=https://rafiki.example.com",
+		"ENABLE_TOOL_SEARCH=false",
 		"AI_AGENT=claude-code_agent",
 		"VSCODE_INJECTION=1",
 		"CLAUDE_CONFIG_DIR=/Users/you/.claude-personal",
@@ -112,7 +113,7 @@ func TestCaptureExecutorEnvKeepsToolchainVarsAndDropsSessionOnes(t *testing.T) {
 		"DIRENV_DIFF", "DIRENV_DIR", "EMPTY",
 		"SSH_CLIENT", "SSH_CONNECTION", "SSH_TTY", "BASH_ENV", "CLAUDECODE",
 		"CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "ANTHROPIC_CUSTOM_HEADERS",
-		"ANTHROPIC_BASE_URL", "AI_AGENT", "VSCODE_INJECTION", "ZPLUG_HOME",
+		"ANTHROPIC_BASE_URL", "ENABLE_TOOL_SEARCH", "AI_AGENT", "VSCODE_INJECTION", "ZPLUG_HOME",
 		"_ZPLUG_VERSION", "STARSHIP_CACHE", "FPATH", "HISTFILE", "DISABLE_AUTOUPDATER",
 		// Reserved rafiki variables and provider keys.
 		"RAFIKI_DB", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "FUNDI_SOMETHING",
