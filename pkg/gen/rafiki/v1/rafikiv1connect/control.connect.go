@@ -55,6 +55,9 @@ const (
 	ControlGetContextBreakdownProcedure = "/rafiki.v1.Control/GetContextBreakdown"
 	// ControlListClaudeToolsProcedure is the fully-qualified name of the Control's ListClaudeTools RPC.
 	ControlListClaudeToolsProcedure = "/rafiki.v1.Control/ListClaudeTools"
+	// ControlListBuiltinToolsProcedure is the fully-qualified name of the Control's ListBuiltinTools
+	// RPC.
+	ControlListBuiltinToolsProcedure = "/rafiki.v1.Control/ListBuiltinTools"
 	// ControlSpawnProcedure is the fully-qualified name of the Control's Spawn RPC.
 	ControlSpawnProcedure = "/rafiki.v1.Control/Spawn"
 	// ControlKillProcedure is the fully-qualified name of the Control's Kill RPC.
@@ -424,6 +427,9 @@ type ControlClient interface {
 	// ListClaudeTools lists what Claude Code would load for a claude child on the
 	// machine it runs on. No model is called.
 	ListClaudeTools(context.Context, *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error)
+	// ListBuiltinTools lists the built-in tools a fundi child can have, which are
+	// the names a preset's tools list may hold.
+	ListBuiltinTools(context.Context, *connect.Request[v1.ListBuiltinToolsRequest]) (*connect.Response[v1.ListBuiltinToolsResponse], error)
 	Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error)
 	Kill(context.Context, *connect.Request[v1.KillRequest]) (*connect.Response[v1.KillResponse], error)
 	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
@@ -747,6 +753,12 @@ func NewControlClient(httpClient connect.HTTPClient, baseURL string, opts ...con
 			httpClient,
 			baseURL+ControlListClaudeToolsProcedure,
 			connect.WithSchema(controlMethods.ByName("ListClaudeTools")),
+			connect.WithClientOptions(opts...),
+		),
+		listBuiltinTools: connect.NewClient[v1.ListBuiltinToolsRequest, v1.ListBuiltinToolsResponse](
+			httpClient,
+			baseURL+ControlListBuiltinToolsProcedure,
+			connect.WithSchema(controlMethods.ByName("ListBuiltinTools")),
 			connect.WithClientOptions(opts...),
 		),
 		spawn: connect.NewClient[v1.SpawnRequest, v1.SpawnResponse](
@@ -1709,6 +1721,7 @@ type controlClient struct {
 	getChild                 *connect.Client[v1.GetChildRequest, v1.GetChildResponse]
 	getContextBreakdown      *connect.Client[v1.GetContextBreakdownRequest, v1.GetContextBreakdownResponse]
 	listClaudeTools          *connect.Client[v1.ListClaudeToolsRequest, v1.ListClaudeToolsResponse]
+	listBuiltinTools         *connect.Client[v1.ListBuiltinToolsRequest, v1.ListBuiltinToolsResponse]
 	spawn                    *connect.Client[v1.SpawnRequest, v1.SpawnResponse]
 	kill                     *connect.Client[v1.KillRequest, v1.KillResponse]
 	close                    *connect.Client[v1.CloseRequest, v1.CloseResponse]
@@ -1902,6 +1915,11 @@ func (c *controlClient) GetContextBreakdown(ctx context.Context, req *connect.Re
 // ListClaudeTools calls rafiki.v1.Control.ListClaudeTools.
 func (c *controlClient) ListClaudeTools(ctx context.Context, req *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error) {
 	return c.listClaudeTools.CallUnary(ctx, req)
+}
+
+// ListBuiltinTools calls rafiki.v1.Control.ListBuiltinTools.
+func (c *controlClient) ListBuiltinTools(ctx context.Context, req *connect.Request[v1.ListBuiltinToolsRequest]) (*connect.Response[v1.ListBuiltinToolsResponse], error) {
+	return c.listBuiltinTools.CallUnary(ctx, req)
 }
 
 // Spawn calls rafiki.v1.Control.Spawn.
@@ -2705,6 +2723,9 @@ type ControlHandler interface {
 	// ListClaudeTools lists what Claude Code would load for a claude child on the
 	// machine it runs on. No model is called.
 	ListClaudeTools(context.Context, *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error)
+	// ListBuiltinTools lists the built-in tools a fundi child can have, which are
+	// the names a preset's tools list may hold.
+	ListBuiltinTools(context.Context, *connect.Request[v1.ListBuiltinToolsRequest]) (*connect.Response[v1.ListBuiltinToolsResponse], error)
 	Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error)
 	Kill(context.Context, *connect.Request[v1.KillRequest]) (*connect.Response[v1.KillResponse], error)
 	Close(context.Context, *connect.Request[v1.CloseRequest]) (*connect.Response[v1.CloseResponse], error)
@@ -3024,6 +3045,12 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 		ControlListClaudeToolsProcedure,
 		svc.ListClaudeTools,
 		connect.WithSchema(controlMethods.ByName("ListClaudeTools")),
+		connect.WithHandlerOptions(opts...),
+	)
+	controlListBuiltinToolsHandler := connect.NewUnaryHandler(
+		ControlListBuiltinToolsProcedure,
+		svc.ListBuiltinTools,
+		connect.WithSchema(controlMethods.ByName("ListBuiltinTools")),
 		connect.WithHandlerOptions(opts...),
 	)
 	controlSpawnHandler := connect.NewUnaryHandler(
@@ -3990,6 +4017,8 @@ func NewControlHandler(svc ControlHandler, opts ...connect.HandlerOption) (strin
 			controlGetContextBreakdownHandler.ServeHTTP(w, r)
 		case ControlListClaudeToolsProcedure:
 			controlListClaudeToolsHandler.ServeHTTP(w, r)
+		case ControlListBuiltinToolsProcedure:
+			controlListBuiltinToolsHandler.ServeHTTP(w, r)
 		case ControlSpawnProcedure:
 			controlSpawnHandler.ServeHTTP(w, r)
 		case ControlKillProcedure:
@@ -4341,6 +4370,10 @@ func (UnimplementedControlHandler) GetContextBreakdown(context.Context, *connect
 
 func (UnimplementedControlHandler) ListClaudeTools(context.Context, *connect.Request[v1.ListClaudeToolsRequest]) (*connect.Response[v1.ListClaudeToolsResponse], error) {
 	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListClaudeTools is not implemented"))
+}
+
+func (UnimplementedControlHandler) ListBuiltinTools(context.Context, *connect.Request[v1.ListBuiltinToolsRequest]) (*connect.Response[v1.ListBuiltinToolsResponse], error) {
+	return nil, connect.NewError(connect.CodeUnimplemented, errors.New("rafiki.v1.Control.ListBuiltinTools is not implemented"))
 }
 
 func (UnimplementedControlHandler) Spawn(context.Context, *connect.Request[v1.SpawnRequest]) (*connect.Response[v1.SpawnResponse], error) {

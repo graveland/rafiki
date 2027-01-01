@@ -1604,6 +1604,10 @@ pub struct CloseResponse {
     /// first.
     #[prost(string, repeated, tag = "2")]
     pub descendant_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// kept_descendant_ids are the descendants the scope covers that were not
+    /// closed because they are protected from close.
+    #[prost(string, repeated, tag = "3")]
+    pub kept_descendant_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// SetBudgetRequest changes a child's budget. From a user credential it is
 /// OPERATOR authority: no lineage check (any child at any depth may be
@@ -2103,6 +2107,25 @@ pub struct ListModelsRequest {
 pub struct ListModelsResponse {
     #[prost(message, repeated, tag = "1")]
     pub models: ::prost::alloc::vec::Vec<ModelRow>,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct ListBuiltinToolsRequest {}
+/// BuiltinTool is one built-in tool of the fundi runtime.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct BuiltinTool {
+    /// name is the spelling a preset's tools list holds.
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// summary is the first sentence of the tool's description.
+    #[prost(string, tag = "2")]
+    pub summary: ::prost::alloc::string::String,
+}
+/// ListBuiltinToolsResponse holds every built-in tool, sorted by name. A child
+/// has the ones its spawn allows and its daemon and executors can serve.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListBuiltinToolsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tools: ::prost::alloc::vec::Vec<BuiltinTool>,
 }
 /// ListClaudeTools lists what Claude Code would load for a claude child on the
 /// machine it runs on. No model is called.
@@ -4467,10 +4490,16 @@ pub struct CloseAllExitedRequest {
 pub struct CloseAllExitedResponse {
     #[prost(string, repeated, tag = "1")]
     pub child_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// kept_child_ids are the exited children the sweep would have closed and left
+    /// alone because they are protected from close.
+    #[prost(string, repeated, tag = "2")]
+    pub kept_child_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 /// SetLabelsRequest mirrors protocol.SetLabelsRequest: set entries apply
 /// first, then remove entries are deleted. Keys using the rafiki/ prefix are
-/// reserved and rejected.
+/// reserved and rejected, except rafiki/close-protection: set to "1" it makes
+/// Close refuse the child and CloseAllExited skip it, and removing it clears
+/// that.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetLabelsRequest {
     #[prost(string, tag = "1")]

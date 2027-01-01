@@ -85,7 +85,7 @@ func TestCloseAllExitedReportsANativeChildOnce(t *testing.T) {
 		t.Fatal("exit the native child")
 	}
 
-	closed, err := c.CloseAllExited(0, nil)
+	closed, _, err := c.CloseAllExited(0, nil)
 	ck.Require().NoError(err, "CloseAllExited")
 	seen := map[string]int{}
 	for _, cid := range closed {

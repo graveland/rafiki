@@ -71,7 +71,7 @@ the URL. For `http://` it is plain TCP to `addr`. A unix-socket endpoint is
 ## The token is attached in the transport
 
 Every request — unary and streaming alike — carries `Connect-Protocol-Version:
-1`, `Rafiki-Protocol: 8`, `Rafiki-Api-Level: 9` and, when a token was given, `Authorization: Bearer
+1`, `Rafiki-Protocol: 8`, `Rafiki-Api-Level: 10` and, when a token was given, `Authorization: Bearer
 <token>`. That happens in ONE place, the request builder both codecs go
 through, and never at an individual call site: a token attached per call is a
 token some call forgets, and the stream the cockpit holds would be the one
@@ -93,7 +93,7 @@ Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
 idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `get_child`, `get_context_breakdown`, `list_children`, `kill`, `close`,
 `resume`, `rename`, `set_budget`, `set_settings`, `list_presets`, `list_models`,
-`list_claude_tools`,
+`list_claude_tools`, `list_builtin_tools`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
@@ -226,6 +226,9 @@ the preset's selection, `SetSettingsRequest.claude_mcp_servers` (7) and
 `claude_tools` (8) change a child's, and `ChildSummary.claude_mcp_servers`
 (40) and `claude_tools` (41) report the stored selection with the same
 tri-state.
+
+`list_builtin_tools` lists the built-in tools of the fundi runtime, sorted by
+name with a one-line `summary` each: the names a preset's tools list may hold.
 
 `list_claude_tools` answers what Claude Code would load for a claude child on
 the machine it runs on: `servers` (each with `name`, `short_name`, `status`

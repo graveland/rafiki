@@ -321,6 +321,9 @@ func runModelsSwitch(cmd *cobra.Command, args []string) error {
 		scope = rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS
 	}
 	kt, _ := cmd.Flags().GetDuration("kill-timeout")
+	if err := compactfork.Unprotect(ctx, ctrl, childID); err != nil {
+		return fmt.Errorf("switch incomplete (open schedules carried to the new child): %s spawned on %s, and %s is still running: %w", newID, model, childID, err)
+	}
 	if err := closeChildConnect(ctx, ctrl, childID, scope, 0, kt, true, os.Stderr); err != nil {
 		return fmt.Errorf("switch incomplete (open schedules carried to the new child) — %s spawned on %s, but closing %s failed: %w (finish with `rafiki close %s` + `rafiki rename %s <name>`)",
 			newID, model, childID, err, childID, newID)

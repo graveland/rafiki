@@ -42,6 +42,7 @@ type fakeChildOps struct {
 	resumeWarnings []string
 	resumeErr      error
 	exitedIDs      []string
+	exitedKept     []string
 	exitedErr      error
 	labelsOut      map[string]string
 	labelsErr      error
@@ -63,13 +64,10 @@ func (f *fakeChildOps) Resume(_ context.Context, childID, apiKey string) (connec
 	return connectapi.ResumeResult{ChildID: f.resumeID, Warnings: f.resumeWarnings}, nil
 }
 
-func (f *fakeChildOps) CloseAllExited(_ context.Context, olderThan time.Duration, owns func(string) bool) ([]string, error) {
+func (f *fakeChildOps) CloseAllExited(_ context.Context, olderThan time.Duration, owns func(string) bool) (closed, kept []string, err error) {
 	f.exitedOlder = olderThan
 	f.exitedOwns = owns
-	if f.exitedErr != nil {
-		return f.exitedIDs, f.exitedErr
-	}
-	return f.exitedIDs, nil
+	return f.exitedIDs, f.exitedKept, f.exitedErr
 }
 
 func (f *fakeChildOps) SetLabels(_ context.Context, childID string, set map[string]string, remove []string) (map[string]string, error) {

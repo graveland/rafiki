@@ -34,7 +34,7 @@ const APILevelHeader = "Rafiki-Api-Level"
 // only reads a new field needs no raise, because unset already says it is
 // missing. See docs/reference/control-protocol.md "The protocol epoch and the
 // client API level".
-const APILevel = 9
+const APILevel = 10
 
 // MinClientLevel is the oldest client API level the daemon serves. A client
 // whose level is below it, or whose level header is malformed, is refused with

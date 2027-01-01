@@ -79,7 +79,7 @@ pub const EPOCH_HEADER: &str = "Rafiki-Protocol";
 /// Every request carries it in [`API_LEVEL_HEADER`]; a daemon whose level is
 /// below [`MIN_DAEMON_LEVEL`] is refused with a terminal
 /// [`Error::is_protocol_mismatch`].
-pub const API_LEVEL: &str = "9";
+pub const API_LEVEL: &str = "10";
 
 /// The HTTP header carrying [`API_LEVEL`] (`protocol.APILevelHeader` in Go).
 pub const API_LEVEL_HEADER: &str = "Rafiki-Api-Level";

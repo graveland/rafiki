@@ -80,7 +80,7 @@ func TestCloseExcludesResumeAtTombstone(t *testing.T) {
 				closeDone := make(chan error, 1)
 				go func() {
 					if bulk {
-						_, err := c.CloseAllExited(0, nil)
+						_, _, err := c.CloseAllExited(0, nil)
 						closeDone <- err
 					} else {
 						closeDone <- c.Close(id)
@@ -198,7 +198,7 @@ func TestCloseAllExitedRechecksSelectionAfterResume(t *testing.T) {
 
 	// The owner predicate runs after FindByStatus. Finish a real Resume here
 	// so the claim is again free while the bulk sweep holds a stale candidate.
-	closed, err := c.CloseAllExited(0, func(candidate string) bool {
+	closed, _, err := c.CloseAllExited(0, func(candidate string) bool {
 		ck.Eq(id, candidate)
 		_, err := c.Resume(t.Context(), id, "")
 		ck.NoError(err)

@@ -25,7 +25,7 @@ func TestEpochIsEightAndHeaderName(t *testing.T) {
 	c.Eq(8, protocol.LinkEpoch, "protocol.LinkEpoch")
 	c.Eq("Rafiki-Protocol", protocol.EpochHeader, "protocol.EpochHeader")
 	c.Eq("Rafiki-Api-Level", protocol.APILevelHeader, "protocol.APILevelHeader")
-	c.Eq(9, protocol.APILevel, "protocol.APILevel")
+	c.Eq(10, protocol.APILevel, "protocol.APILevel")
 	c.Eq(8, protocol.MinClientLevel, "protocol.MinClientLevel")
 	c.Eq(8, protocol.MinDaemonLevel, "protocol.MinDaemonLevel")
 	c.Eq(8, protocol.BaseAPILevel, "protocol.BaseAPILevel")

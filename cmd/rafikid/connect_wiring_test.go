@@ -40,6 +40,9 @@ func TestControllerSatisfiesConnectSeams(t *testing.T) {
 	// Same reasoning for the exited-descendant close: ClosableDescendantLister
 	// is asserted off the lifecycle at runtime.
 	var _ connectapi.ClosableDescendantLister = connectLifecycle{}
+	// And for the check a close of a protected target makes before it touches
+	// any descendant.
+	var _ connectapi.CloseProtector = connectLifecycle{}
 	var _ connectapi.ConversationResolver = (*Controller)(nil)
 	// The sandbox adapters are wired as connectSandbox, not *Controller — the
 	// compiler stays silent if the adapter drops a method, so this line is the

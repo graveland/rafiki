@@ -505,7 +505,7 @@ func TestCloseAllExitedLeavesAnOrphanedNativeRow(t *testing.T) {
 		Labels: map[string]string{childstore.LabelParent: "c_nat_orphan_parent", labelNativeSubagent: "1"},
 	})
 
-	closed, err := ctrl.CloseAllExited(0, nil)
+	closed, _, err := ctrl.CloseAllExited(0, nil)
 	ck.NoError(err, "CloseAllExited")
 	ck.Empty(closed, "a native row with no parent in the sweep must not be reported closed")
 	if _, ok := ctrl.st.Get(orphan); !ok {

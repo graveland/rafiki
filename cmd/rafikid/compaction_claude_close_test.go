@@ -447,7 +447,7 @@ func TestCompactionClaudeCloseAllSkipsRecoveryHold(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = f.pool.Exec(context.Background(), `DELETE FROM conversations.child WHERE child_id=$1`, other)
 	})
-	closed, err := c.CloseAllExited(0, func(candidate string) bool { return candidate == id || candidate == other })
+	closed, _, err := c.CloseAllExited(0, func(candidate string) bool { return candidate == id || candidate == other })
 	a.NoError(err)
 	a.EqDeep([]string{other}, closed)
 	got, held := c.compactionHeld(id)

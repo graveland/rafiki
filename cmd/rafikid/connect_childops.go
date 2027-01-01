@@ -43,7 +43,7 @@ func (a connectChildOps) Resume(ctx context.Context, childID, apiKey string) (co
 // one (its per-child deletes bound themselves internally). owns is the owner
 // guard's predicate form, forwarded unchanged: the Controller's loop is the
 // only place that knows which children it is about to close.
-func (a connectChildOps) CloseAllExited(_ context.Context, olderThan time.Duration, owns func(childID string) bool) ([]string, error) {
+func (a connectChildOps) CloseAllExited(_ context.Context, olderThan time.Duration, owns func(childID string) bool) (closed, kept []string, err error) {
 	return a.c.CloseAllExited(olderThan, owns)
 }
 

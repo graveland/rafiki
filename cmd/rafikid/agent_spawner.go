@@ -771,6 +771,7 @@ func agentSpawnRequest(kind, cwd, selfID string, spec tools.SpawnSpec) protocol.
 		// gets name-2 rather than a refusal it can do nothing useful with. Set
 		// HERE only: every operator surface refuses a taken name.
 		SuffixNameOnConflict: true,
+		SpawnedByAgent:       true,
 	}
 	applySpawnSpecShaping(&req, spec)
 	return req

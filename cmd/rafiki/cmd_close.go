@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -34,6 +35,9 @@ escalate-to-SIGKILL sequence as 'rafiki stop') and then closes it —
 unconditionally, regardless of how the stop went. Closing is explicit: unlike
 'rafiki stop', which only auto-closed on a clean exit, asking to close means
 get rid of it.
+
+A child that is protected from close is refused before anything is stopped, and
+--all-exited and --include-subagents leave such a child alone and say so.
 
 Its TRANSCRIPT is kept. No foreign key references conversations.child, so the
 conversation stays fully readable through 'rafiki history' and
@@ -221,11 +225,14 @@ func renderCloseAllExited(w io.Writer, resp *rafikiv1.CloseAllExitedResponse, mo
 		}
 		return writeJSONL(w, rows)
 	default:
-		if len(resp.GetChildIds()) == 0 {
-			_, err := fmt.Fprintln(w, "no exited children to close")
-			return err
+		line := "no exited children to close"
+		if n := len(resp.GetChildIds()); n > 0 {
+			line = fmt.Sprintf("closed %d exited children", n)
 		}
-		_, err := fmt.Fprintf(w, "closed %d exited children\n", len(resp.GetChildIds()))
+		if n := len(resp.GetKeptChildIds()); n > 0 {
+			line += fmt.Sprintf(", kept %d protected from close", n)
+		}
+		_, err := fmt.Fprintln(w, line)
 		return err
 	}
 }
@@ -258,6 +265,12 @@ func closeChildConnect(ctx context.Context, ctrl rafikiv1connect.ControlClient, 
 	// is touched. Exited-only never stops anything.
 	coversDescendants := scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS ||
 		scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY
+	// Close would refuse a protected target, and by then it would be stopped.
+	coversTarget := scope != rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY &&
+		scope != rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY
+	if coversTarget && protocol.CloseProtected(get.Msg.GetChild().GetLabels()) {
+		return errors.New("it is protected from close, so nothing was stopped; clear the protection in the cockpit (l) or the Rafiki app")
+	}
 	targetLive := get.Msg.GetChild().GetStatus() != string(protocol.StatusExited)
 	if coversDescendants || ((targetLive || verifyExited) && scope != rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY) {
 		killScope := scope
@@ -287,9 +300,12 @@ func closeChildConnect(ctx context.Context, ctrl rafikiv1connect.ControlClient, 
 		}
 	}
 
-	_, err = ctrl.Close(ctx, connect.NewRequest(&rafikiv1.CloseRequest{ChildId: childID, Scope: scope, IncludeDescendants: legacyInclude(scope)}))
+	closed, err := ctrl.Close(ctx, connect.NewRequest(&rafikiv1.CloseRequest{ChildId: childID, Scope: scope, IncludeDescendants: legacyInclude(scope)}))
 	if err != nil {
 		return fmt.Errorf("close: %s", formatConnectErr(err))
+	}
+	for _, id := range closed.Msg.GetKeptDescendantIds() {
+		fmt.Fprintf(warnings, "kept %s: protected from close\n", id)
 	}
 	return nil
 }

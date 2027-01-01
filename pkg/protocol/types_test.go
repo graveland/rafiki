@@ -133,6 +133,7 @@ func TestErrorCodeConstants(t *testing.T) {
 		{"ErrChildShuttingDown", protocol.ErrChildShuttingDown, "child_shutting_down"},
 		{"ErrNotResumable", protocol.ErrNotResumable, "not_resumable"},
 		{"ErrNotExited", protocol.ErrNotExited, "not_exited"},
+		{"ErrCloseProtected", protocol.ErrCloseProtected, "close_protected"},
 		{"ErrSessionFileMissing", protocol.ErrSessionFileMissing, "session_file_missing"},
 		{"ErrBackpressure", protocol.ErrBackpressure, "backpressure"},
 		{"ErrInvalidArgs", protocol.ErrInvalidArgs, "invalid_args"},

@@ -247,6 +247,7 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"ModelInfo":          ownerExempt,
 	"ModelRoutes":        ownerExempt,
 	"ListProviderBans":   ownerExempt,
+	"ListBuiltinTools":   ownerExempt,
 	"ListRoutes":         ownerExempt,
 
 	"ListExecutors":   ownerExempt,
@@ -463,6 +464,7 @@ var ownerExemptReasons = map[string]string{
 	"GetRateLimitStatus": "read-only, non-scoped facts; no owner dimension (anyCaller)",
 	"ModelInfo":          "read-only, non-scoped facts; no owner dimension (anyCaller)",
 	"ModelRoutes":        "read-only, non-scoped facts; no owner dimension (anyCaller)",
+	"ListBuiltinTools":   "the built-in tools of this build; no owner dimension",
 	"ListProviderBans":   "read-only, non-scoped facts; no owner dimension (anyCaller)",
 	"ListRoutes":         "read-only, non-scoped facts; no owner dimension (anyCaller)",
 

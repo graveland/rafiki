@@ -159,6 +159,9 @@ var controlPolicyTable = map[string]controlPolicy{
 	// machine. A child credential must not ask for another agent's listing, and
 	// the owner guard bounds a non-admin user to the children it owns.
 	"ListClaudeTools": policyUserOnly,
+	// ListBuiltinTools serves an operator who edits a preset. An agent already
+	// has its own tools in its prompt.
+	"ListBuiltinTools": policyUserOnly,
 
 	// Task scopes are bound to the caller's owner.
 	"AddTasks":         policyUserOnly,

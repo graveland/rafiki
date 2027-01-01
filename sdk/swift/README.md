@@ -323,7 +323,7 @@ afterwards.
 
 The generated sources are committed and never hand-edited. `RafikiProtocol`
 holds the client epoch and header name (`epoch = 8`, `Rafiki-Protocol`), the
-client API level and its header (`apiLevel = 9`, `Rafiki-Api-Level`), and the
+client API level and its header (`apiLevel = 10`, `Rafiki-Api-Level`), and the
 minimum and base daemon levels (`minDaemonLevel = 8`, `baseAPILevel = 8`), all
 compared against `pkg/protocol/epoch.go` by `epochMatchesTheDaemonSource`.
 `RafikiClient.daemonAPILevel` is the daemon's level from the latest response,

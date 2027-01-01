@@ -9,7 +9,7 @@ public enum RafikiProtocol {
     public static let epoch = 8
     public static let header = "Rafiki-Protocol"
     /// The client API level this package speaks (`protocol.APILevel`).
-    public static let apiLevel = 9
+    public static let apiLevel = 10
     public static let apiLevelHeader = "Rafiki-Api-Level"
     /// The oldest daemon API level this package works with
     /// (`protocol.MinDaemonLevel`).

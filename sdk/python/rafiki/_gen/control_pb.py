@@ -1765,6 +1765,7 @@ class CloseRequest:
 class CloseResponse:
     child_id: str = ""
     descendant_ids: list[str] = dataclasses.field(default_factory=list)
+    kept_descendant_ids: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
@@ -1772,6 +1773,8 @@ class CloseResponse:
             out["childId"] = self.child_id
         if self.descendant_ids:
             out["descendantIds"] = [x for x in self.descendant_ids]
+        if self.kept_descendant_ids:
+            out["keptDescendantIds"] = [x for x in self.kept_descendant_ids]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "CloseResponse":
@@ -1782,6 +1785,9 @@ class CloseResponse:
         _v = _d.get("descendantIds")
         if _v is not None:
             obj.descendant_ids = [x for x in _v]
+        _v = _d.get("keptDescendantIds")
+        if _v is not None:
+            obj.kept_descendant_ids = [x for x in _v]
         return obj
 
 @dataclasses.dataclass
@@ -2909,6 +2915,58 @@ class ListModelsResponse:
         _v = _d.get("models")
         if _v is not None:
             obj.models = [ModelRow.from_dict(x) for x in _v]
+        return obj
+
+@dataclasses.dataclass
+class ListBuiltinToolsRequest:
+    pass
+
+    def to_dict(self) -> dict:
+        out = {}
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListBuiltinToolsRequest":
+        obj = cls()
+        return obj
+
+@dataclasses.dataclass
+class BuiltinTool:
+    name: str = ""
+    summary: str = ""
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.summary != "":
+            out["summary"] = self.summary
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "BuiltinTool":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("summary")
+        if _v is not None:
+            obj.summary = _v
+        return obj
+
+@dataclasses.dataclass
+class ListBuiltinToolsResponse:
+    tools: list[BuiltinTool] = dataclasses.field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tools:
+            out["tools"] = [x.to_dict() for x in self.tools]
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListBuiltinToolsResponse":
+        obj = cls()
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = [BuiltinTool.from_dict(x) for x in _v]
         return obj
 
 @dataclasses.dataclass
@@ -8987,11 +9045,14 @@ class CloseAllExitedRequest:
 @dataclasses.dataclass
 class CloseAllExitedResponse:
     child_ids: list[str] = dataclasses.field(default_factory=list)
+    kept_child_ids: list[str] = dataclasses.field(default_factory=list)
 
     def to_dict(self) -> dict:
         out = {}
         if self.child_ids:
             out["childIds"] = [x for x in self.child_ids]
+        if self.kept_child_ids:
+            out["keptChildIds"] = [x for x in self.kept_child_ids]
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "CloseAllExitedResponse":
@@ -8999,6 +9060,9 @@ class CloseAllExitedResponse:
         _v = _d.get("childIds")
         if _v is not None:
             obj.child_ids = [x for x in _v]
+        _v = _d.get("keptChildIds")
+        if _v is not None:
+            obj.kept_child_ids = [x for x in _v]
         return obj
 
 @dataclasses.dataclass

@@ -2352,6 +2352,15 @@ class Client:
             "ListClaudeTools", req, _gen.control_pb.ListClaudeToolsResponse
         )
 
+    def list_builtin_tools(self) -> "list":
+        """Every built-in tool of the fundi runtime as ``BuiltinTool``s
+        (``name`` and a one-line ``summary``), sorted by name: the names a
+        preset's tools list may hold. Operator credential only."""
+        req = _gen.control_pb.ListBuiltinToolsRequest()
+        return self._call(
+            "ListBuiltinTools", req, _gen.control_pb.ListBuiltinToolsResponse
+        ).tools
+
     def list_models(self, provider: str = "", kind: str = "") -> "list":
         """The daemon's model catalog as ``ModelRow``s (``id`` is the
         ``provider/model`` string ``spawn`` takes). ``context_window`` and

@@ -374,7 +374,9 @@ impl Client {
 
     /// Finalize an exited child. The daemon waits briefly for a tracked exit
     /// before trying the lifecycle claim. An unfinished exit or a competing
-    /// lifecycle operation is refused.
+    /// lifecycle operation is refused. So is a child protected from close
+    /// (reason `close_protected`); a protected descendant is left alone and
+    /// listed in `kept_descendant_ids`.
     pub async fn close(&self, req: &pb::CloseRequest) -> Result<pb::CloseResponse, Error> {
         self.unary("Close", req).await
     }
@@ -456,6 +458,16 @@ impl Client {
         req: &pb::ListClaudeToolsRequest,
     ) -> Result<pb::ListClaudeToolsResponse, Error> {
         self.unary("ListClaudeTools", req).await
+    }
+
+    /// Every built-in tool of the fundi runtime, sorted by name: the names a
+    /// preset's tools list may hold, each with a one-line summary.
+    /// Operator-only, from API level 10.
+    pub async fn list_builtin_tools(
+        &self,
+        req: &pb::ListBuiltinToolsRequest,
+    ) -> Result<pb::ListBuiltinToolsResponse, Error> {
+        self.unary("ListBuiltinTools", req).await
     }
 
     /// The calling connection owner's model aliases, ordered by name. An

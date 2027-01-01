@@ -288,7 +288,13 @@ func fetchHistory(ctx context.Context, c rafikiv1connect.ControlClient, childID 
 // and fails the whole composition at its last step. This is the same sequence
 // `rafiki close` runs, and an already-exited child is not an error — the point
 // is that it is gone.
+//
+// The helper is a fork of the source, so it carries the source's close
+// protection.
 func closeIntermediate(ctx context.Context, c rafikiv1connect.ControlClient, childID string, warn func(string)) error {
+	if err := Unprotect(ctx, c, childID); err != nil {
+		return err
+	}
 	_, err := c.Kill(ctx, connect.NewRequest(&rafikiv1.KillRequest{
 		ChildId: childID,
 		Scope:   rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY,

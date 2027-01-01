@@ -36,6 +36,14 @@ type ClosableDescendantLister interface {
 	ClosableDescendantIDs(childID string) []string
 }
 
+// CloseProtector is the optional slice of the daemon's Controller that says
+// whether a child is protected from close. A close that takes descendants asks
+// it about the target first, because the descendants go before the target and
+// its refusal would come too late. Close itself is the authority.
+type CloseProtector interface {
+	CloseProtected(childID string) bool
+}
+
 // scopeSet is what a DescendantScope (or the legacy include_descendants flag)
 // asks a Kill or Close to do.
 type scopeSet struct {
@@ -179,32 +187,47 @@ func cascadeKill(ctx context.Context, lc ChildLifecycle, childID string, shutdow
 	})
 }
 
-// cascadeClose closes childID's descendants and returns the ids it closed.
-func cascadeClose(ctx context.Context, lc ChildLifecycle, childID string) ([]string, error) {
+// cascadeClose closes childID's descendants and returns the ids it closed and
+// the ids it kept because they are protected from close.
+func cascadeClose(ctx context.Context, lc ChildLifecycle, childID string) (closed, kept []string, _ error) {
 	ids, err := descendantsOf(lc, childID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return cascade(ids, func(id string) error {
-		return lc.Close(ctx, id)
+	closed, err = cascade(ids, func(id string) error {
+		return skipProtected(lc.Close(ctx, id), id, &kept)
 	})
+	return closed, kept, err
+}
+
+// skipProtected turns a close refused for protection into a skip and notes the
+// id in kept. Every other outcome passes through.
+func skipProtected(err error, id string, kept *[]string) error {
+	var ce *ControllerError
+	if errors.As(err, &ce) && ce.Code == protocol.ErrCloseProtected {
+		*kept = append(*kept, id)
+		return errSkipped
+	}
+	return err
 }
 
 // cascadeCloseExited closes the descendants of childID that are already exited
-// and not holding a live descendant, returning the ids it closed. A row that
-// went live since the lister ran is skipped.
-func cascadeCloseExited(ctx context.Context, lc ChildLifecycle, childID string) ([]string, error) {
+// and not holding a live descendant, returning the ids it closed and the ids it
+// kept because they are protected from close. A row that went live since the
+// lister ran is skipped.
+func cascadeCloseExited(ctx context.Context, lc ChildLifecycle, childID string) (closed, kept []string, _ error) {
 	cl, ok := lc.(ClosableDescendantLister)
 	if !ok {
-		return nil, connect.NewError(connect.CodeUnimplemented,
+		return nil, nil, connect.NewError(connect.CodeUnimplemented,
 			errors.New("exited-descendant close is not supported by this daemon"))
 	}
-	return cascade(cl.ClosableDescendantIDs(childID), func(id string) error {
+	closed, err := cascade(cl.ClosableDescendantIDs(childID), func(id string) error {
 		err := lc.Close(ctx, id)
 		var ce *ControllerError
 		if errors.As(err, &ce) && ce.Code == protocol.ErrNotExited {
 			return errSkipped
 		}
-		return err
+		return skipProtected(err, id, &kept)
 	})
+	return closed, kept, err
 }

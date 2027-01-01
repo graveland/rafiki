@@ -59,7 +59,7 @@ EPOCH_HEADER = "Rafiki-Protocol"
 # API_LEVEL_HEADER: API_LEVEL. A response whose daemon level is below
 # MIN_DAEMON_LEVEL is refused; a response with no level header is
 # BASE_API_LEVEL, never malformed. A higher daemon level is never refused.
-API_LEVEL = "9"
+API_LEVEL = "10"
 API_LEVEL_HEADER = "Rafiki-Api-Level"
 MIN_DAEMON_LEVEL = 8
 BASE_API_LEVEL = 8

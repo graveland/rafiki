@@ -161,6 +161,19 @@ def test_put_preset_maps_claude_tool_lists():
     assert preset.claude_tools is None
 
 
+# -- list_builtin_tools ------------------------------------------------------
+
+
+def test_list_builtin_tools_returns_the_rows():
+    answer = control_pb.ListBuiltinToolsResponse(
+        tools=[control_pb.BuiltinTool(name="read", summary="Read a file.")]
+    )
+    client, seen = _client(ListBuiltinTools=answer)
+    out = client.list_builtin_tools()
+    assert seen["method"] == "ListBuiltinTools"
+    assert [(t.name, t.summary) for t in out] == [("read", "Read a file.")]
+
+
 # -- list_claude_tools -------------------------------------------------------
 
 

@@ -332,6 +332,8 @@ type childLabelFacts struct {
 	ForkSource string
 	Parent     string
 	Root       string
+	// CloseProtected carries the fork source's close protection.
+	CloseProtected bool
 }
 
 // newChildLabels is the one builder of the labels a new child's row carries at
@@ -365,6 +367,9 @@ func newChildLabels(req protocol.SpawnRequest, ownerName string, f childLabelFac
 	}
 	if f.ForkSource != "" {
 		labels["rafiki/forked-from"] = f.ForkSource
+	}
+	if f.CloseProtected {
+		labels[protocol.LabelCloseProtection] = protocol.CloseProtectionOn
 	}
 	if f.Parent != "" {
 		labels[childstore.LabelParent] = f.Parent

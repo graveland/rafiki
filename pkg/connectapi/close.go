@@ -56,18 +56,23 @@ func (s *Server) Close(
 	if err != nil {
 		return nil, err
 	}
-	var descendants []string
+	var descendants, kept []string
 	switch {
 	case sc.exitedOnly:
-		descendants, err = cascadeCloseExited(ctx, *p, childID)
+		descendants, kept, err = cascadeCloseExited(ctx, *p, childID)
 	case sc.descendants:
-		descendants, err = cascadeClose(ctx, *p, childID)
+		if cp, ok := (*p).(CloseProtector); ok && sc.target && cp.CloseProtected(childID) {
+			break // Close refuses the target below, before any descendant is gone
+		}
+		descendants, kept, err = cascadeClose(ctx, *p, childID)
 	}
 	if err != nil {
 		return nil, cascadeErr(err)
 	}
 	if !sc.target {
-		return connect.NewResponse(&rafikiv1.CloseResponse{ChildId: childID, DescendantIds: descendants}), nil
+		return connect.NewResponse(&rafikiv1.CloseResponse{
+			ChildId: childID, DescendantIds: descendants, KeptDescendantIds: kept,
+		}), nil
 	}
 	if err := (*p).Close(ctx, childID); err != nil {
 		var ce *ControllerError
@@ -77,5 +82,7 @@ func (s *Server) Close(
 		}
 		return nil, ConnectErr(err)
 	}
-	return connect.NewResponse(&rafikiv1.CloseResponse{ChildId: childID, DescendantIds: descendants}), nil
+	return connect.NewResponse(&rafikiv1.CloseResponse{
+		ChildId: childID, DescendantIds: descendants, KeptDescendantIds: kept,
+	}), nil
 }

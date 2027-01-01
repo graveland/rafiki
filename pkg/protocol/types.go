@@ -62,6 +62,10 @@ const (
 	ErrNotResumable = "not_resumable"
 	// ErrNotExited is returned by Close when the child is still live.
 	ErrNotExited = "not_exited"
+	// ErrCloseProtected is returned by Close when the child carries the
+	// close-protection label. Clearing the label (SetLabels) is the only way to
+	// close it.
+	ErrCloseProtected = "close_protected"
 	// ErrNativeSubagent is returned by Kill, Send and Resume when the target is
 	// a native Task subagent: it is a thread inside its parent's Claude Code
 	// process, so it has no process of its own to kill, message or resume. The
@@ -343,6 +347,12 @@ type SpawnRequest struct {
 	// instead of refusing. Never on the wire; the CLI, cockpit and Connect
 	// Spawn always refuse a taken name.
 	SuffixNameOnConflict bool `json:"-"`
+
+	// SpawnedByAgent says that an agent, not a person, asked for this spawn: a
+	// fundi or claude child's agent_spawn, or a child credential over Connect.
+	// Never on the wire. A fork an agent makes does not carry its source's
+	// close protection, which only an operator may hand out.
+	SpawnedByAgent bool `json:"-"`
 
 	// ParentChildID names the child spawning this one, forming the tree edge
 	// recorded as the rafiki/parent label (rafiki/root is derived from it).

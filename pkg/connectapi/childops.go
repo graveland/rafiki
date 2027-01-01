@@ -25,8 +25,9 @@ type ChildOps interface {
 	Resume(ctx context.Context, childID, apiKey string) (ResumeResult, error)
 	// CloseAllExited closes every exited child older than olderThan. owns is
 	// nil for full authority; non-nil it drops any child id the caller may not
-	// act on (the owner guard's predicate form).
-	CloseAllExited(ctx context.Context, olderThan time.Duration, owns func(childID string) bool) ([]string, error)
+	// act on (the owner guard's predicate form). kept are the children it left
+	// alone because they are protected from close.
+	CloseAllExited(ctx context.Context, olderThan time.Duration, owns func(childID string) bool) (closed, kept []string, err error)
 	SetLabels(ctx context.Context, childID string, set map[string]string, remove []string) (map[string]string, error)
 	Status(ctx context.Context) (*rafikiv1.StatusResponse, error)
 	Search(ctx context.Context, req *rafikiv1.SearchRequest) (*rafikiv1.SearchResponse, error)
@@ -147,7 +148,7 @@ func (s *Server) CloseAllExited(
 	if g := s.ownerGuard(ctx); g != nil {
 		owns = g.Owns
 	}
-	closed, err := o.CloseAllExited(ctx, req.Msg.GetOlderThan().AsDuration(), owns)
+	closed, kept, err := o.CloseAllExited(ctx, req.Msg.GetOlderThan().AsDuration(), owns)
 	if err != nil {
 		// A partial result must not read as a bare failure: some children WERE
 		// closed before the failure, and the wire carries only the error. Record
@@ -159,13 +160,13 @@ func (s *Server) CloseAllExited(
 		}
 		return nil, mapChildOpsErr(err, "connect: forget_all_exited failed")
 	}
-	return connect.NewResponse(&rafikiv1.CloseAllExitedResponse{ChildIds: closed}), nil
+	return connect.NewResponse(&rafikiv1.CloseAllExitedResponse{ChildIds: closed, KeptChildIds: kept}), nil
 }
 
 // SetLabels serves the SetLabels RPC: set
 // entries apply first, then remove entries are deleted, and the full
 // post-mutation map comes back. Keys using the rafiki/ prefix are reserved
-// and rejected by the Controller.
+// and rejected by the Controller, except rafiki/close-protection.
 func (s *Server) SetLabels(
 	ctx context.Context,
 	req *connect.Request[rafikiv1.SetLabelsRequest],

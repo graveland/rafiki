@@ -2467,6 +2467,10 @@ public nonisolated struct Rafiki_V1_CloseResponse: Sendable {
   /// first.
   public var descendantIds: [String] = []
 
+  /// kept_descendant_ids are the descendants the scope covers that were not
+  /// closed because they are protected from close.
+  public var keptDescendantIds: [String] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -3499,6 +3503,47 @@ public nonisolated struct Rafiki_V1_ListModelsResponse: Sendable {
   // methods supported on all messages.
 
   public var models: [Rafiki_V1_ModelRow] = []
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+public nonisolated struct Rafiki_V1_ListBuiltinToolsRequest: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// BuiltinTool is one built-in tool of the fundi runtime.
+public nonisolated struct Rafiki_V1_BuiltinTool: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  /// name is the spelling a preset's tools list holds.
+  public var name: String = String()
+
+  /// summary is the first sentence of the tool's description.
+  public var summary: String = String()
+
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+
+  public init() {}
+}
+
+/// ListBuiltinToolsResponse holds every built-in tool, sorted by name. A child
+/// has the ones its spawn allows and its daemon and executors can serve.
+public nonisolated struct Rafiki_V1_ListBuiltinToolsResponse: Sendable {
+  // SwiftProtobuf.Message conformance is added in an extension below. See the
+  // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
+  // methods supported on all messages.
+
+  public var tools: [Rafiki_V1_BuiltinTool] = []
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -8671,6 +8716,10 @@ public nonisolated struct Rafiki_V1_CloseAllExitedResponse: Sendable {
 
   public var childIds: [String] = []
 
+  /// kept_child_ids are the exited children the sweep would have closed and left
+  /// alone because they are protected from close.
+  public var keptChildIds: [String] = []
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -8678,7 +8727,9 @@ public nonisolated struct Rafiki_V1_CloseAllExitedResponse: Sendable {
 
 /// SetLabelsRequest mirrors protocol.SetLabelsRequest: set entries apply
 /// first, then remove entries are deleted. Keys using the rafiki/ prefix are
-/// reserved and rejected.
+/// reserved and rejected, except rafiki/close-protection: set to "1" it makes
+/// Close refuse the child and CloseAllExited skip it, and removing it clears
+/// that.
 public nonisolated struct Rafiki_V1_SetLabelsRequest: Sendable {
   // SwiftProtobuf.Message conformance is added in an extension below. See the
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
@@ -14652,7 +14703,7 @@ nonisolated extension Rafiki_V1_CloseRequest: SwiftProtobuf.Message, SwiftProtob
 
 nonisolated extension Rafiki_V1_CloseResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CloseResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{3}descendant_ids\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_id\0\u{3}descendant_ids\0\u{3}kept_descendant_ids\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -14662,6 +14713,7 @@ nonisolated extension Rafiki_V1_CloseResponse: SwiftProtobuf.Message, SwiftProto
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularStringField(value: &self.childID) }()
       case 2: try { try decoder.decodeRepeatedStringField(value: &self.descendantIds) }()
+      case 3: try { try decoder.decodeRepeatedStringField(value: &self.keptDescendantIds) }()
       default: break
       }
     }
@@ -14674,12 +14726,16 @@ nonisolated extension Rafiki_V1_CloseResponse: SwiftProtobuf.Message, SwiftProto
     if !self.descendantIds.isEmpty {
       try visitor.visitRepeatedStringField(value: self.descendantIds, fieldNumber: 2)
     }
+    if !self.keptDescendantIds.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.keptDescendantIds, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Rafiki_V1_CloseResponse, rhs: Rafiki_V1_CloseResponse) -> Bool {
     if lhs.childID != rhs.childID {return false}
     if lhs.descendantIds != rhs.descendantIds {return false}
+    if lhs.keptDescendantIds != rhs.keptDescendantIds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -16313,6 +16369,90 @@ nonisolated extension Rafiki_V1_ListModelsResponse: SwiftProtobuf.Message, Swift
 
   public static func ==(lhs: Rafiki_V1_ListModelsResponse, rhs: Rafiki_V1_ListModelsResponse) -> Bool {
     if lhs.models != rhs.models {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ListBuiltinToolsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ListBuiltinToolsRequest"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap()
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    // Load everything into unknown fields
+    while try decoder.nextFieldNumber() != nil {}
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ListBuiltinToolsRequest, rhs: Rafiki_V1_ListBuiltinToolsRequest) -> Bool {
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_BuiltinTool: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BuiltinTool"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}name\0\u{1}summary\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.name) }()
+      case 2: try { try decoder.decodeSingularStringField(value: &self.summary) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.name.isEmpty {
+      try visitor.visitSingularStringField(value: self.name, fieldNumber: 1)
+    }
+    if !self.summary.isEmpty {
+      try visitor.visitSingularStringField(value: self.summary, fieldNumber: 2)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_BuiltinTool, rhs: Rafiki_V1_BuiltinTool) -> Bool {
+    if lhs.name != rhs.name {return false}
+    if lhs.summary != rhs.summary {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Rafiki_V1_ListBuiltinToolsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".ListBuiltinToolsResponse"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}tools\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      // The use of inline closures is to circumvent an issue where the compiler
+      // allocates stack space for every case branch when no optimizations are
+      // enabled. https://github.com/apple/swift-protobuf/issues/1034
+      switch fieldNumber {
+      case 1: try { try decoder.decodeRepeatedMessageField(value: &self.tools) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.tools.isEmpty {
+      try visitor.visitRepeatedMessageField(value: self.tools, fieldNumber: 1)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Rafiki_V1_ListBuiltinToolsResponse, rhs: Rafiki_V1_ListBuiltinToolsResponse) -> Bool {
+    if lhs.tools != rhs.tools {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }
@@ -25151,7 +25291,7 @@ nonisolated extension Rafiki_V1_CloseAllExitedRequest: SwiftProtobuf.Message, Sw
 
 nonisolated extension Rafiki_V1_CloseAllExitedResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".CloseAllExitedResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_ids\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{3}child_ids\0\u{3}kept_child_ids\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -25160,6 +25300,7 @@ nonisolated extension Rafiki_V1_CloseAllExitedResponse: SwiftProtobuf.Message, S
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 1: try { try decoder.decodeRepeatedStringField(value: &self.childIds) }()
+      case 2: try { try decoder.decodeRepeatedStringField(value: &self.keptChildIds) }()
       default: break
       }
     }
@@ -25169,11 +25310,15 @@ nonisolated extension Rafiki_V1_CloseAllExitedResponse: SwiftProtobuf.Message, S
     if !self.childIds.isEmpty {
       try visitor.visitRepeatedStringField(value: self.childIds, fieldNumber: 1)
     }
+    if !self.keptChildIds.isEmpty {
+      try visitor.visitRepeatedStringField(value: self.keptChildIds, fieldNumber: 2)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Rafiki_V1_CloseAllExitedResponse, rhs: Rafiki_V1_CloseAllExitedResponse) -> Bool {
     if lhs.childIds != rhs.childIds {return false}
+    if lhs.keptChildIds != rhs.keptChildIds {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

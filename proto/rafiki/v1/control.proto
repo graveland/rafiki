@@ -831,6 +831,9 @@ message CloseResponse {
   // descendant_ids are the descendants include_descendants closed, deepest
   // first.
   repeated string descendant_ids = 2;
+  // kept_descendant_ids are the descendants the scope covers that were not
+  // closed because they are protected from close.
+  repeated string kept_descendant_ids = 3;
 }
 
 // SetBudgetRequest changes a child's budget. From a user credential it is
@@ -1205,6 +1208,22 @@ message ListModelsRequest {
 
 message ListModelsResponse {
   repeated ModelRow models = 1;
+}
+
+message ListBuiltinToolsRequest {}
+
+// BuiltinTool is one built-in tool of the fundi runtime.
+message BuiltinTool {
+  // name is the spelling a preset's tools list holds.
+  string name = 1;
+  // summary is the first sentence of the tool's description.
+  string summary = 2;
+}
+
+// ListBuiltinToolsResponse holds every built-in tool, sorted by name. A child
+// has the ones its spawn allows and its daemon and executors can serve.
+message ListBuiltinToolsResponse {
+  repeated BuiltinTool tools = 1;
 }
 
 // ListClaudeTools lists what Claude Code would load for a claude child on the
@@ -1929,6 +1948,9 @@ service Control {
   // ListClaudeTools lists what Claude Code would load for a claude child on the
   // machine it runs on. No model is called.
   rpc ListClaudeTools(ListClaudeToolsRequest) returns (ListClaudeToolsResponse);
+  // ListBuiltinTools lists the built-in tools a fundi child can have, which are
+  // the names a preset's tools list may hold.
+  rpc ListBuiltinTools(ListBuiltinToolsRequest) returns (ListBuiltinToolsResponse);
   rpc Spawn(SpawnRequest) returns (SpawnResponse);
   rpc Kill(KillRequest) returns (KillResponse);
   rpc Close(CloseRequest) returns (CloseResponse);
@@ -3101,11 +3123,16 @@ message CloseAllExitedRequest {
 // close order, so a consumer can record exactly what was closed.
 message CloseAllExitedResponse {
   repeated string child_ids = 1;
+  // kept_child_ids are the exited children the sweep would have closed and left
+  // alone because they are protected from close.
+  repeated string kept_child_ids = 2;
 }
 
 // SetLabelsRequest mirrors protocol.SetLabelsRequest: set entries apply
 // first, then remove entries are deleted. Keys using the rafiki/ prefix are
-// reserved and rejected.
+// reserved and rejected, except rafiki/close-protection: set to "1" it makes
+// Close refuse the child and CloseAllExited skip it, and removing it clears
+// that.
 message SetLabelsRequest {
   string child_id = 1;
   map<string, string> set = 2;

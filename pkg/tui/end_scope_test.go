@@ -26,6 +26,14 @@ type recordingControl struct {
 	scope        map[string]rafikiv1.DescendantScope
 	stopWarnings []string
 	closeAll     []string // ids CloseAllExited reports closed
+	kept         []string // ids Close and CloseAllExited report kept
+	labels       []*rafikiv1.SetLabelsRequest
+	labelsErr    error
+}
+
+func (r *recordingControl) SetLabels(_ context.Context, req *connect.Request[rafikiv1.SetLabelsRequest]) (*connect.Response[rafikiv1.SetLabelsResponse], error) {
+	r.labels = append(r.labels, req.Msg)
+	return connect.NewResponse(&rafikiv1.SetLabelsResponse{}), r.labelsErr
 }
 
 func (r *recordingControl) note(verb string, scope rafikiv1.DescendantScope) {
@@ -40,7 +48,7 @@ func (r *recordingControl) note(verb string, scope rafikiv1.DescendantScope) {
 
 func (r *recordingControl) CloseAllExited(_ context.Context, _ *connect.Request[rafikiv1.CloseAllExitedRequest]) (*connect.Response[rafikiv1.CloseAllExitedResponse], error) {
 	r.note("close-all", rafikiv1.DescendantScope_DESCENDANT_SCOPE_UNSPECIFIED)
-	return connect.NewResponse(&rafikiv1.CloseAllExitedResponse{ChildIds: r.closeAll}), nil
+	return connect.NewResponse(&rafikiv1.CloseAllExitedResponse{ChildIds: r.closeAll, KeptChildIds: r.kept}), nil
 }
 
 func (r *recordingControl) Kill(_ context.Context, req *connect.Request[rafikiv1.KillRequest]) (*connect.Response[rafikiv1.KillResponse], error) {
@@ -50,7 +58,7 @@ func (r *recordingControl) Kill(_ context.Context, req *connect.Request[rafikiv1
 
 func (r *recordingControl) Close(_ context.Context, req *connect.Request[rafikiv1.CloseRequest]) (*connect.Response[rafikiv1.CloseResponse], error) {
 	r.note("close", req.Msg.GetScope())
-	return connect.NewResponse(&rafikiv1.CloseResponse{ChildId: req.Msg.GetChildId()}), nil
+	return connect.NewResponse(&rafikiv1.CloseResponse{ChildId: req.Msg.GetChildId(), KeptDescendantIds: r.kept}), nil
 }
 
 func endScopeCockpit(t *testing.T, summaries ...*rafikiv1.ChildSummary) (*Cockpit, *recordingControl) {

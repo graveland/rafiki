@@ -131,7 +131,7 @@ func TestWatchClosedWithChild(t *testing.T) {
 	matches, err := c.watches.Match(t.Context(), owner, "child.legacy")
 	ck.NoError(err)
 	ck.EqDiff([]string{"c_w2"}, matches)
-	_, err = c.CloseAllExited(0, nil)
+	_, _, err = c.CloseAllExited(0, nil)
 	ck.NoError(err)
 	matches, err = c.watches.Match(t.Context(), owner, "child.legacy")
 	ck.NoError(err)

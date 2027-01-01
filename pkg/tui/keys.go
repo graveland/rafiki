@@ -98,8 +98,10 @@ type keyMap struct {
 	// CloseAllExited is the fleet-wide form of EndAgent's close outcome: it
 	// finalizes every exited child in the daemon, not just one subtree.
 	CloseAllExited key.Binding
-	Resume         key.Binding
-	EditBudget     key.Binding
+	// Protect toggles the selected agent's protection from close.
+	Protect    key.Binding
+	Resume     key.Binding
+	EditBudget key.Binding
 	// EditSettings opens the settings modal for the selected agent. Like
 	// EditBudget it is a bare rail letter: the rail swallows every unmatched
 	// key while it has focus, so this costs the textarea nothing and needs no
@@ -296,6 +298,8 @@ func defaultKeyMap() keyMap {
 		// subtree it hangs under. Confirmed like x, because it is bulk and
 		// irreversible.
 		CloseAllExited: key.NewBinding(key.WithKeys("X"), key.WithHelp("X", "close all exited")),
+		// l for lock. One key both ways, because the row shows the state.
+		Protect: key.NewBinding(key.WithKeys("l"), key.WithHelp("l", "protect")),
 		// Resume restarts an exited row; on a live one it only says so.
 		Resume: key.NewBinding(key.WithKeys("r"), key.WithHelp("r", "resume")),
 		// Bare letter, exactly like NewAgent/EndAgent: the rail swallows

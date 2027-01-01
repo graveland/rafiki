@@ -233,7 +233,7 @@ func TestCompactAskYesRunsTheComposition(t *testing.T) {
 	ck.Eq("", sm.switchSource, "a plain fork has no switch tail")
 
 	ck.EqDeep([]string{
-		"spawn", "send:c_new1", "spawn", "kill:c_new1", "close:c_new1",
+		"spawn", "send:c_new1", "spawn", "getchild:c_new1", "kill:c_new1", "close:c_new1",
 	}, client.seen(), "spawn the intermediate, compact it, fork from it, stop it, then close it — a live child cannot be closed")
 
 	reqs := client.requests()
@@ -328,8 +328,8 @@ func TestCompactAskSwitchReusesTheSwitchTail(t *testing.T) {
 	ck.Eq("c_new2", sw.newID, "the fork took the source's place")
 
 	ck.EqDeep([]string{
-		"getchild:c_1", "spawn", "send:c_new1", "spawn", "kill:c_new1", "close:c_new1",
-		"kill:c_1", "close:c_1", "rename:scout", "routing:sort=price",
+		"getchild:c_1", "spawn", "send:c_new1", "spawn", "getchild:c_new1", "kill:c_new1", "close:c_new1",
+		"getchild:c_1", "kill:c_1", "close:c_1", "rename:scout", "routing:sort=price",
 	}, client.seen(), "the source is read, the history compacted and its helper stopped then closed, then the ordinary switch tail")
 	ck.Eq(protocol.KindFundi, client.requests()[1].GetKind(), "the fork is a fundi child")
 }

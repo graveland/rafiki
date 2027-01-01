@@ -2898,8 +2898,10 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// The child's executor grant, owner name, executor set and row labels are
 	// resolved in one helper the planned-spawn listing also calls, so both ask
 	// the same executors the same way.
+	forkSource, _ := c.st.Get(forkSourceChild)
 	labelFacts := childLabelFacts{
-		ModelAlias: modelAlias, Preset: presetRec, ForkSource: forkSourceChild,
+		CloseProtected: !req.SpawnedByAgent && protocol.CloseProtected(forkSource.Labels),
+		ModelAlias:     modelAlias, Preset: presetRec, ForkSource: forkSourceChild,
 		Parent: parentLabel, Root: rootLabel,
 	}
 	req, ownerName, err := c.resolveSpawnMachineFacts(req, owner, labelFacts)
@@ -5259,6 +5261,12 @@ func (c *Controller) abortSpawn(childID string, ch *child.Child) {
 // protocol is frozen (see docs/plans/2026-09-01-model-catalog-and-close-design.md
 // §3.0), and its old clients must keep working regardless.
 func (c *Controller) Close(childID string) error {
+	// Before the lifecycle claim and the exit checks, so the answer does not
+	// depend on the child being busy or running.
+	if snap, ok := c.st.Get(childID); ok && protocol.CloseProtected(snap.Labels) {
+		return closeProtected(childID)
+	}
+
 	// Give the exit handler its full teardown window without blocking the
 	// task sweep or loss recovery from taking their own lifecycle claim.
 	waitForChildRemoval(c.cm, childID, 2*time.Second)
@@ -5279,6 +5287,11 @@ func (c *Controller) Close(childID string) error {
 	snap, ok := c.st.Get(childID)
 	if !ok {
 		return &connectapi.ControllerError{Code: protocol.ErrNotFound, Message: "child not found: " + childID}
+	}
+	// Again under the claim: the wait above is long enough for an operator to
+	// have protected the child meanwhile.
+	if protocol.CloseProtected(snap.Labels) {
+		return closeProtected(childID)
 	}
 	if snap.Status != protocol.StatusExited {
 		return &connectapi.ControllerError{Code: protocol.ErrNotExited, Message: "child is still running"}
@@ -5561,53 +5574,69 @@ func (c *Controller) deleteSpillDir(childID string) error {
 	return nil
 }
 
+// closeProtected is the refusal to close a protected child.
+func closeProtected(childID string) error {
+	return &connectapi.ControllerError{
+		Code:    protocol.ErrCloseProtected,
+		Message: childID + " is protected from close; clear " + protocol.LabelCloseProtection + " to close it",
+	}
+}
+
 // CloseAllExited closes every exited child older than olderThan. owns is nil
 // for full authority (the operator, the anonymous unix socket); non-nil it is
 // the caller's owner guard predicate, and a child it refuses is skipped before
 // any work — the age filter and the cascade below would otherwise close
-// another user's children.
-func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID string) bool) ([]string, error) {
+// another user's children. kept are the children it would have closed but for
+// their close protection.
+func (c *Controller) CloseAllExited(olderThan time.Duration, owns func(childID string) bool) (closed, kept []string, _ error) {
 	snaps := c.st.FindByStatus(protocol.StatusExited)
 	now := time.Now()
-	var closed []string
 	failed := 0
 	for _, candidate := range snaps {
 		if owns != nil && !owns(candidate.ChildID) {
 			continue
 		}
-		ids, err := c.closeExitedCandidate(candidate.ChildID, now, olderThan)
+		ids, protected, err := c.closeExitedCandidate(candidate.ChildID, now, olderThan)
 		closed = append(closed, ids...)
+		if protected {
+			kept = append(kept, candidate.ChildID)
+		}
 		if err != nil {
 			failed++
 		}
 	}
 	if failed > 0 {
-		return closed, fmt.Errorf("close-all-exited: %d child(ren) not finalized", failed)
+		return closed, kept, fmt.Errorf("close-all-exited: %d child(ren) not finalized", failed)
 	}
-	return closed, nil
+	return closed, kept, nil
 }
 
 // closeExitedCandidate rechecks the sweep's selection under the lifecycle
 // claim. Busy children and children still finishing exit are not eligible.
-func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderThan time.Duration) ([]string, error) {
+// protected reports an eligible child that was left alone for its label.
+func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderThan time.Duration) (ids []string, protected bool, _ error) {
 	if _, claimed := c.tryClaimClose(childID); !claimed {
-		return nil, nil
+		return nil, false, nil
 	}
 	defer c.spawnClaims.release(childID)
 
 	s, ok := c.st.Get(childID)
 	// Native rows close with their parent, or through an explicit Close.
 	if !ok || s.Native || s.Status != protocol.StatusExited {
-		return nil, nil
+		return nil, false, nil
 	}
 	if _, tracked := c.cm.Get(childID); tracked {
-		return nil, nil
+		return nil, false, nil
 	}
 	if _, held := c.compactionHeld(childID); claudeCompactionAvailable && s.Kind == protocol.KindClaude && (held || s.Labels[childstore.ClaudeKillOpLabel] != "") {
-		return nil, nil // explicit Close owns recovery cancellation
+		return nil, false, nil // explicit Close owns recovery cancellation
 	}
 	if olderThan > 0 && !s.ExitedAt.IsZero() && now.Sub(s.ExitedAt) < olderThan {
-		return nil, nil
+		return nil, false, nil
+	}
+	// Last of the eligibility checks, so kept names only what would have closed.
+	if protocol.CloseProtected(s.Labels) {
+		return nil, true, nil
 	}
 	// Gated on ownsChildRow, same reasoning as Forget above: a recovered
 	// record, including one belonging to a still-live OTHER daemon's child,
@@ -5629,17 +5658,17 @@ func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderTh
 	if ownedRow {
 		if err := c.writeRecord(s.ChildID); err != nil && !errors.Is(err, childstore.ErrClosed) {
 			slog.Warn("close-all-exited: child not persisted", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
-			return nil, err
+			return nil, false, err
 		}
 	}
 	nativeClosed, err := c.closeNativeChildrenOf(s.ChildID)
 	if err != nil {
 		slog.Warn("close-all-exited: native child not finalized", "childId", s.ChildID, "errorType", fmt.Sprintf("%T", err))
-		return nativeClosed, err
+		return nativeClosed, false, err
 	}
 	if ownedRow {
 		if err := c.tombstoneChild(s.ChildID); err != nil {
-			return nativeClosed, err
+			return nativeClosed, false, err
 		}
 		c.retireClosedPinLaunch(s.ChildID)
 	}
@@ -5690,7 +5719,7 @@ func (c *Controller) closeExitedCandidate(childID string, now time.Time, olderTh
 	closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Minute)
 	c.removeSandboxesOwnedBy(closeCtx, s.ChildID)
 	closeCancel()
-	return append(nativeClosed, s.ChildID), nil
+	return append(nativeClosed, s.ChildID), false, nil
 }
 
 // SetLabels mutates labels on the named child. Rejects keys with the rafiki/
@@ -5702,11 +5731,19 @@ func (c *Controller) SetLabels(childID string, set map[string]string, remove []s
 			Message: "child not found: " + childID,
 		}
 	}
-	if err := validateUserLabelKeys(set); err != nil {
+	if err := validateUserLabelKeys(set, operatorLabelKeys...); err != nil {
 		return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
 	}
-	if err := validateUserRemoveKeys(remove); err != nil {
+	if err := validateUserRemoveKeys(remove, operatorLabelKeys...); err != nil {
 		return nil, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
+	}
+	protection, setsProtection := set[protocol.LabelCloseProtection]
+	if setsProtection && protection != protocol.CloseProtectionOn {
+		return nil, &connectapi.ControllerError{
+			Code: protocol.ErrInvalidArgs,
+			Message: fmt.Sprintf("%s takes only %q; remove the label to clear it",
+				protocol.LabelCloseProtection, protocol.CloseProtectionOn),
+		}
 	}
 	merged, err := c.st.SetLabels(childID, set, remove)
 	if err != nil {
@@ -5714,6 +5751,14 @@ func (c *Controller) SetLabels(childID string, set map[string]string, remove []s
 	}
 	if err := c.writeRecord(childID); err != nil {
 		slog.Warn("write state record after set_labels", "childId", childID, "error", err)
+		// Protection that a restart would forget is not protection, so the
+		// caller must hear that it was not stored.
+		if setsProtection {
+			return nil, &connectapi.ControllerError{
+				Code:    protocol.ErrInternal,
+				Message: "close protection of " + childID + " was not stored and ends when the daemon restarts; set it again",
+			}
+		}
 	}
 	return merged, nil
 }

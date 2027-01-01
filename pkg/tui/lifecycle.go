@@ -129,13 +129,17 @@ type closedMsg struct {
 	// exitedOnly marks a close that touched only already-exited descendants,
 	// so an empty result can be worded as "no exited subagents to close".
 	exitedOnly bool
-	err        error
+	// kept are the subagents left alone because they are protected from close.
+	kept []string
+	err  error
 }
 
 // closedAllMsg is the outcome of `X`, the fleet-wide exited sweep.
 type closedAllMsg struct {
 	ids []string
-	err error
+	// kept are the exited agents left alone because they are protected.
+	kept []string
+	err  error
 }
 
 // endAsk is the question `x` poses when the agent it is about to end has
@@ -923,6 +927,9 @@ func (c *Cockpit) switchFinishCmd(source, newID, name, routing string, warnings 
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
+		if err := compactfork.Unprotect(ctx, c.client, source); err != nil {
+			return switchedMsg{source: source, newID: newID, warnings: warnings, err: err}
+		}
 		// Close refuses a child that is not exited, so the source is stopped
 		// first; "already exited" is the ordinary case for a switched child
 		// and is tolerated, exactly as the cockpit's own end-agent path does.
@@ -1141,6 +1148,7 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 			keptTarget: scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY ||
 				scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY,
 			exitedOnly: scope == rafikiv1.DescendantScope_DESCENDANT_SCOPE_EXITED_DESCENDANTS_ONLY,
+			kept:       resp.Msg.GetKeptDescendantIds(),
 		}
 	}
 }
@@ -1149,8 +1157,12 @@ func (c *Cockpit) closeCmd(childID, name string, scope rafikiv1.DescendantScope)
 // exited child in the daemon, whichever subtree it hangs under. It is bulk and
 // irreversible, so it is confirmed exactly like a single end.
 func (c *Cockpit) confirmCloseAllExited() tea.Cmd {
+	prompt := "close every exited agent? their transcripts are kept"
+	if n := c.protectedExited(); n > 0 {
+		prompt = "close every exited agent but the " + strconv.Itoa(n) + " protected? their transcripts are kept"
+	}
 	c.confirmAsk = &confirmAsk{
-		prompt:  "close every exited agent? their transcripts are kept",
+		prompt:  prompt,
 		confirm: c.keys.CloseAllExited,
 		run:     c.closeAllExitedCmd,
 	}
@@ -1169,7 +1181,7 @@ func (c *Cockpit) closeAllExitedCmd() tea.Cmd {
 		if err != nil {
 			return closedAllMsg{err: err}
 		}
-		return closedAllMsg{ids: resp.Msg.GetChildIds()}
+		return closedAllMsg{ids: resp.Msg.GetChildIds(), kept: resp.Msg.GetKeptChildIds()}
 	}
 }
 
@@ -1181,7 +1193,7 @@ func (c *Cockpit) applyClosedAll(m closedAllMsg) tea.Cmd {
 		return nil
 	}
 	if len(m.ids) == 0 {
-		c.setNotice("no exited agents to close")
+		c.setNotice(keptNotice("no exited agents to close", len(m.kept)))
 		return nil
 	}
 	cmds := make([]tea.Cmd, 0, len(m.ids)+1)
@@ -1189,7 +1201,7 @@ func (c *Cockpit) applyClosedAll(m closedAllMsg) tea.Cmd {
 		cmds = append(cmds, c.forgetChild(id))
 	}
 	cmds = append(cmds, c.refocus())
-	c.setNotice("closed " + pluralAgents(len(m.ids)))
+	c.setNotice(keptNotice("closed "+pluralAgents(len(m.ids)), len(m.kept)))
 	return tea.Batch(cmds...)
 }
 
@@ -1221,6 +1233,9 @@ func (c *Cockpit) endSelected() tea.Cmd {
 
 	verb := "stop"
 	switch {
+	case node.Exited && node.CloseProtected:
+		c.setNotice(name + " is protected from close; l clears that")
+		return nil
 	case node.Exited:
 		verb = "close"
 	case node.Status == statusShuttingDown:
@@ -1592,20 +1607,20 @@ func (c *Cockpit) applyClosed(m closedMsg) tea.Cmd {
 	if m.keptTarget {
 		if len(m.descendants) == 0 {
 			if m.exitedOnly {
-				c.setNotice(m.name + " has no exited subagents to close")
+				c.setNotice(keptNotice(m.name+" has no exited subagents to close", len(m.kept)))
 			} else {
-				c.setNotice(m.name + " has no subagents to close")
+				c.setNotice(keptNotice(m.name+" has no subagents to close", len(m.kept)))
 			}
 		} else {
-			c.setNotice(withStopUnconfirmed("closed "+pluralSubagents(len(m.descendants))+" of "+m.name, m.unconfirmed))
+			c.setNotice(keptNotice(withStopUnconfirmed("closed "+pluralSubagents(len(m.descendants))+" of "+m.name, m.unconfirmed), len(m.kept)))
 		}
 		return tea.Batch(append(cmds, c.refocus())...)
 	}
 	cmds = append(cmds, c.forgetChild(m.childID))
 	if len(m.descendants) > 0 {
-		c.setNotice(withStopUnconfirmed("closed "+m.name+" and "+pluralSubagents(len(m.descendants)), m.unconfirmed))
+		c.setNotice(keptNotice(withStopUnconfirmed("closed "+m.name+" and "+pluralSubagents(len(m.descendants)), m.unconfirmed), len(m.kept)))
 	} else {
-		c.setNotice(withStopUnconfirmed("closed "+m.name, m.unconfirmed))
+		c.setNotice(keptNotice(withStopUnconfirmed("closed "+m.name, m.unconfirmed), len(m.kept)))
 	}
 	return tea.Batch(append(cmds, c.refocus())...)
 }

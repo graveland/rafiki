@@ -123,6 +123,8 @@ type reviewStubControl struct {
 	// closeErr are returned by Kill/Close when set; closeAllIds is
 	// CloseAllExited's answer.
 	childStatus  map[string]string
+	protected    bool     // every child GetChild answers is protected
+	kept         []string // ids Close and CloseAllExited report as kept
 	killErr      error
 	stopWarnings []string
 	closeErr     error
@@ -157,9 +159,11 @@ func (s *reviewStubControl) GetChild(
 	if !ok {
 		status = "exited"
 	}
-	return connect.NewResponse(&rafikiv1.GetChildResponse{
-		Child: &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId(), Status: status},
-	}), nil
+	child := &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId(), Status: status}
+	if s.protected {
+		child.Labels = map[string]string{protocol.LabelCloseProtection: protocol.CloseProtectionOn}
+	}
+	return connect.NewResponse(&rafikiv1.GetChildResponse{Child: child}), nil
 }
 
 func (s *reviewStubControl) Kill(
@@ -190,7 +194,7 @@ func (s *reviewStubControl) Close(
 	if s.closeErr != nil {
 		return nil, s.closeErr
 	}
-	return connect.NewResponse(&rafikiv1.CloseResponse{ChildId: req.Msg.GetChildId()}), nil
+	return connect.NewResponse(&rafikiv1.CloseResponse{ChildId: req.Msg.GetChildId(), KeptDescendantIds: s.kept}), nil
 }
 
 func (s *reviewStubControl) CloseAllExited(
@@ -200,7 +204,7 @@ func (s *reviewStubControl) CloseAllExited(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.allExitedReq = append(s.allExitedReq, req.Msg)
-	return connect.NewResponse(&rafikiv1.CloseAllExitedResponse{ChildIds: s.closeAllIds}), nil
+	return connect.NewResponse(&rafikiv1.CloseAllExitedResponse{ChildIds: s.closeAllIds, KeptChildIds: s.kept}), nil
 }
 
 func (s *reviewStubControl) ConversationReview(
@@ -456,6 +460,37 @@ func TestCloseLiveChildStopsFirst(t *testing.T) {
 // the bare FailedPrecondition code — which child_in_grace and
 // child_shutting_down share. The stub answers a live child (so the kill runs)
 // but its Kill fails with the reason attached; close must proceed anyway.
+func TestCloseOfAProtectedChildStopsNothing(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newReviewHarness(t)
+	stub.protected = true
+	stub.childStatus = map[string]string{"c_1": "idle"}
+	stderr := captureStderr(t)
+	cmd := newCloseCmd()
+	cmd.SetArgs([]string{"c_1"})
+	c.Error(cmd.Execute(), "close of a protected child")
+	c.StrContains(stderr(), "protected from close", "the reason")
+	c.Empty(stub.killCalls, "nothing is stopped")
+	c.Empty(stub.closeCalls, "nothing is closed")
+}
+
+func TestCloseSaysWhatItKept(t *testing.T) {
+	c := assert.NewCollecting(t)
+	var out bytes.Buffer
+	c.NoError(renderCloseAllExited(&out, &rafikiv1.CloseAllExitedResponse{
+		ChildIds: []string{"c_1"}, KeptChildIds: []string{"c_2", "c_3"},
+	}, outputTable))
+	c.Eq("closed 1 exited children, kept 2 protected from close\n", out.String())
+
+	stub := newReviewHarness(t)
+	stub.kept = []string{"c_2"}
+	stderr := captureStderr(t)
+	cmd := newCloseCmd()
+	cmd.SetArgs([]string{"c_1", "--include-subagents"})
+	c.NoError(cmd.Execute(), "close")
+	c.StrContains(stderr(), "kept c_2: protected from close")
+}
+
 func TestCloseKillSaysAlreadyExitedProceedsToClose(t *testing.T) {
 	stub := newReviewHarness(t)
 	stub.childStatus = map[string]string{"c_1": "streaming"}

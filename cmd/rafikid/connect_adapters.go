@@ -539,7 +539,10 @@ func (l connectLifecycle) Spawn(ctx context.Context, p connectapi.SpawnParams) (
 	// credential is its owner — the same owner fundi's controllerSpawner
 	// stamps from the stored row, resolved here from the same credential the
 	// mount authenticated.
-	res, err := l.c.Spawn(ctx, buildProtocolSpawnRequest(p), spawnOwner(ctx))
+	req := buildProtocolSpawnRequest(p)
+	id := server.IdentityFromContext(ctx)
+	req.SpawnedByAgent = id != nil && !id.IsUserCredential()
+	res, err := l.c.Spawn(ctx, req, spawnOwner(ctx))
 	if err != nil {
 		return connectapi.SpawnResult{}, err
 	}
@@ -994,6 +997,13 @@ func (c connectSkills) SetSkillEnabled(ctx context.Context, ns, name string, ena
 
 func (l connectLifecycle) Close(_ context.Context, childID string) error {
 	return l.c.Close(childID)
+}
+
+// CloseProtected satisfies connectapi.CloseProtector, asserted off the
+// ChildLifecycle at runtime like DescendantIDs below.
+func (l connectLifecycle) CloseProtected(childID string) bool {
+	snap, ok := l.c.st.Get(childID)
+	return ok && protocol.CloseProtected(snap.Labels)
 }
 
 // DescendantIDs satisfies connectapi.DescendantLister. Kill/Close's

@@ -150,7 +150,7 @@ func TestCloseAllExitedSkipsFailedChildAndClosesTheRest(t *testing.T) {
 		})
 	}
 
-	closed, err := ctrl.CloseAllExited(0, nil)
+	closed, _, err := ctrl.CloseAllExited(0, nil)
 	ck.Require().Error(err, "a child that could not be persisted must be surfaced in the result")
 	ck.StrContains(err.Error(), "1", "the error must name the failure count: %v", err)
 	ck.ElementsMatch([]string{good}, closed, "only the healthy child is closed; got %v", closed)
@@ -182,7 +182,7 @@ func TestCloseAllExitedSkipsChildrenThePredicateRefuses(t *testing.T) {
 		})
 	}
 
-	closed, err := ctrl.CloseAllExited(0, func(childID string) bool { return childID == mine })
+	closed, _, err := ctrl.CloseAllExited(0, func(childID string) bool { return childID == mine })
 	ck.NoError(err, "CloseAllExited with a predicate")
 	ck.ElementsMatch([]string{mine}, closed, "only the admitted child is closed; got %v", closed)
 

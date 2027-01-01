@@ -329,7 +329,7 @@ func TestEventRetentionCloseRetriesCommittedTombstone(t *testing.T) {
 			if !tc.bulk {
 				ck.NoError(ctrl.Close(id))
 			} else {
-				closed, err := ctrl.CloseAllExited(0, nil)
+				closed, _, err := ctrl.CloseAllExited(0, nil)
 				ck.NoError(err)
 				ck.EqDeep([]string{id}, closed)
 			}
@@ -394,7 +394,7 @@ func TestEventRetentionCloseDeleteFailureFailsClosed(t *testing.T) {
 				if !bulk {
 					return ctrl.Close(id)
 				}
-				closed, err := ctrl.CloseAllExited(0, nil)
+				closed, _, err := ctrl.CloseAllExited(0, nil)
 				ck.Eq(success, slices.Contains(closed, id))
 				return err
 			}

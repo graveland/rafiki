@@ -31,7 +31,7 @@ const (
 	defaultIntermediateName = sourceID + "-compact"
 )
 
-// fakeControl implements the five RPCs the fork layer uses and nothing else: the
+// fakeControl implements the RPCs the fork layer uses and nothing else: the
 // embedded interface is nil, so a call to any other verb panics. That is the
 // loud answer — the layer is supposed to be incapable of touching the source.
 type fakeControl struct {
@@ -59,6 +59,21 @@ type fakeControl struct {
 	closes []*rafikiv1.CloseRequest
 	// historyCalls counts GetHistory calls, including the watermark read.
 	historyCalls int
+	// protected marks every child as protected from close, until SetLabels.
+	protected bool
+}
+
+func (f *fakeControl) GetChild(_ context.Context, req *connect.Request[rafikiv1.GetChildRequest]) (*connect.Response[rafikiv1.GetChildResponse], error) {
+	child := &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId()}
+	if f.protected {
+		child.Labels = map[string]string{protocol.LabelCloseProtection: protocol.CloseProtectionOn}
+	}
+	return connect.NewResponse(&rafikiv1.GetChildResponse{Child: child}), nil
+}
+
+func (f *fakeControl) SetLabels(_ context.Context, req *connect.Request[rafikiv1.SetLabelsRequest]) (*connect.Response[rafikiv1.SetLabelsResponse], error) {
+	f.calls = append(f.calls, "unprotect:"+req.Msg.GetChildId()+":"+strings.Join(req.Msg.GetRemove(), ","))
+	return connect.NewResponse(&rafikiv1.SetLabelsResponse{}), nil
 }
 
 func (f *fakeControl) Spawn(_ context.Context, req *connect.Request[rafikiv1.SpawnRequest]) (*connect.Response[rafikiv1.SpawnResponse], error) {
@@ -425,6 +440,30 @@ func TestRunStopsTheIntermediateBeforeClosingIt(t *testing.T) {
 	killAt := slices.Index(f.calls, "kill:"+intermediateID)
 	closeAt := slices.Index(f.calls, "close:"+intermediateID)
 	c.True(killAt >= 0 && closeAt > killAt, "the stop must precede the close: %v", f.calls)
+}
+
+// The intermediate carries the source's close protection to the fork, so it
+// stays protected until the fork exists.
+func TestRunUnprotectsTheIntermediateOnceTheForkExists(t *testing.T) {
+	c := assert.NewAborting(t)
+	f := &fakeControl{
+		protected: true,
+		spawnIDs:  []string{intermediateID, forkID},
+		history: func(call int) []*rafikiv1.Event {
+			events := []*rafikiv1.Event{userTextEvent(0, "the prompt")}
+			if call > 1 {
+				events = append(events, boundaryEvent(2))
+			}
+			return events
+		},
+	}
+	_, err := Run(context.Background(), f, baseRequest(), fastOptions())
+	c.NoError(err, "run")
+	c.EqDeep([]string{
+		"unprotect:" + intermediateID + ":" + protocol.LabelCloseProtection,
+		"kill:" + intermediateID, "close:" + intermediateID,
+	}, f.calls[len(f.calls)-3:], "last, after the fork's spawn")
+	c.Len(f.spawns, 2, "the fork exists")
 }
 
 // TestRunToleratesAnAlreadyExitedIntermediate pins the other half of the stop:

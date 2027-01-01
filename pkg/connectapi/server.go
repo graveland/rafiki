@@ -87,6 +87,7 @@ type Server struct {
 	guards          atomic.Pointer[OwnerGuardSource]
 	scripts         atomic.Pointer[ScriptHub]
 	childOps        atomic.Pointer[ChildOps]
+	builtinTools    atomic.Pointer[[]*rafikiv1.BuiltinTool]
 	execAdmin       atomic.Pointer[ExecutorAdmin]
 	userAdmin       atomic.Pointer[UserAdmin]
 	login           atomic.Pointer[LoginBackend]

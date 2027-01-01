@@ -34,6 +34,10 @@ type switchClient struct {
 	// killErr, when set, is returned by the first Kill call.
 	killErr error
 	killed  int
+	// protected marks the fake source as protected from close, and unprotectErr
+	// refuses to clear that.
+	protected    bool
+	unprotectErr error
 	// sandboxed marks the fake source as sandboxed.
 	sandboxed bool
 	// workspaceTools is the mode the fake source reports on GetChild (the mode
@@ -79,9 +83,20 @@ func (f *switchClient) GetChild(_ context.Context, req *connect.Request[rafikiv1
 	if f.sandboxed {
 		src.Labels["rafiki/sandbox"] = "1"
 	}
+	if f.protected {
+		src.Labels[protocol.LabelCloseProtection] = protocol.CloseProtectionOn
+	}
 	cost := 3.5
 	src.MaxCost = &cost
 	return connect.NewResponse(&rafikiv1.GetChildResponse{Child: src}), nil
+}
+
+func (f *switchClient) SetLabels(_ context.Context, req *connect.Request[rafikiv1.SetLabelsRequest]) (*connect.Response[rafikiv1.SetLabelsResponse], error) {
+	f.record("unprotect:" + req.Msg.GetChildId())
+	if f.unprotectErr != nil {
+		return nil, f.unprotectErr
+	}
+	return connect.NewResponse(&rafikiv1.SetLabelsResponse{}), nil
 }
 
 func (f *switchClient) Spawn(_ context.Context, req *connect.Request[rafikiv1.SpawnRequest]) (*connect.Response[rafikiv1.SpawnResponse], error) {
@@ -242,7 +257,7 @@ func TestSwitchCompositionCarriesSourceAndStopsBeforeClose(t *testing.T) {
 	ck.Require().Eq("c_new", sm.childID, "spawned id")
 	ck.Require().NoError(sw.err, "switch finish")
 
-	ck.EqDiff([]string{"getchild:c_src", "spawn", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"},
+	ck.EqDiff([]string{"getchild:c_src", "spawn", "getchild:c_src", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"},
 		client.events, "the composition's RPC sequence")
 
 	ck.Require().Len(client.spawned, 1, "spawns")
@@ -266,7 +281,7 @@ func TestSwitchCompositionCarriesSourceAndStopsBeforeClose(t *testing.T) {
 
 	// The name lands last, after the close: the live-sibling name rule holds
 	// the name until the source leaves the live set.
-	ck.EqDiff([]string{"kill:c_src", "close:c_src", "rename:scout"}, client.events[2:5], "rename after close")
+	ck.EqDiff([]string{"kill:c_src", "close:c_src", "rename:scout"}, client.events[3:6], "rename after close")
 }
 
 // A live source is what Close refuses: the composition tolerates only the
@@ -286,7 +301,7 @@ func TestSwitchCompositionStopFailureAbortsBeforeClose(t *testing.T) {
 	})
 	ck.Require().NotEq(nil, sw.err, "the stop failure must surface")
 	ck.StrContains(sw.err.Error(), "stop c_src", "the failure names the step")
-	ck.EqDiff([]string{"getchild:c_src", "spawn", "kill:c_src"}, client.events, "nothing runs after a refused stop")
+	ck.EqDiff([]string{"getchild:c_src", "spawn", "getchild:c_src", "kill:c_src"}, client.events, "nothing runs after a refused stop")
 
 	// Already-exited is tolerated and the switch proceeds.
 	c2 := newTestCockpit("c_x")
@@ -300,8 +315,32 @@ func TestSwitchCompositionStopFailureAbortsBeforeClose(t *testing.T) {
 		switchSource: "c_src", forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
 	})
 	ck.Require().NoError(sw2.err, "ErrChildExited on the stop must not fail the switch")
-	ck.EqDiff([]string{"getchild:c_src", "spawn", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"},
+	ck.EqDiff([]string{"getchild:c_src", "spawn", "getchild:c_src", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"},
 		client2.events, "the switch proceeds past an already-exited source")
+}
+
+// The fork carries the protection, and the source is unprotected before it is
+// stopped: a close refused afterwards would leave it stopped and unnamed.
+func TestSwitchUnprotectsTheSourceBeforeItStopsIt(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	p := spawnParams{
+		kind: protocol.KindFundi, model: "openrouter/z-ai/glm-5.3-flash",
+		switchSource: "c_src", forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
+	}
+	c := newTestCockpit("c_x")
+	client := newSwitchClient()
+	client.protected = true
+	c.client = client
+	_, sw := switchMsg(t, c, p)
+	ck.NoError(sw.err, "switch")
+	ck.EqDeep([]string{"getchild:c_src", "spawn", "getchild:c_src", "unprotect:c_src", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"}, client.events)
+
+	refused := newSwitchClient()
+	refused.protected, refused.unprotectErr = true, connect.NewError(connect.CodeInternal, nil)
+	c.client = refused
+	_, sw = switchMsg(t, c, p)
+	ck.Error(sw.err, "the failure surfaces")
+	ck.EqDeep([]string{"getchild:c_src", "spawn", "getchild:c_src", "unprotect:c_src"}, refused.events, "the source keeps running")
 }
 
 // A model switch reconstructs the source's spawn, so the workspace tools mode
@@ -394,7 +433,7 @@ func TestSwitchContinuesWithUnconfirmedExitedSourceWarning(t *testing.T) {
 		switchSource: "c_src", forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
 	})
 	ck.NoError(sw.err)
-	ck.EqDeep([]string{"getchild:c_src", "spawn", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"}, client.events)
+	ck.EqDeep([]string{"getchild:c_src", "spawn", "getchild:c_src", "kill:c_src", "close:c_src", "rename:scout", "routing:sort=price"}, client.events)
 	c.applySwitched(sw)
 	ck.StrContains(c.notice, "stop unconfirmed: c_src")
 }
@@ -410,7 +449,7 @@ func TestSwitchDoesNotCloseOnUnrelatedKillFailure(t *testing.T) {
 		switchSource: "c_src", forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
 	})
 	ck.Error(sw.err)
-	ck.EqDeep([]string{"getchild:c_src", "spawn", "kill:c_src"}, client.events)
+	ck.EqDeep([]string{"getchild:c_src", "spawn", "getchild:c_src", "kill:c_src"}, client.events)
 }
 
 // buildSpawnRequest carries a claude source's tool selection for a claude

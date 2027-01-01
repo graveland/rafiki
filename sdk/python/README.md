@@ -165,6 +165,7 @@ older = c.get_history(child, limit=50, before=page[0].ts)
                                           #   page backwards with the oldest ts held (an empty page is
                                           #   the start; a page never splits events sharing a ts)
 models = c.list_models()                 # catalog rows: context_window etc., before you spawn
+names = c.list_builtin_tools()           # fundi's built-in tools: name, summary
 tools = c.list_claude_tools(child)       # what Claude Code would load for a claude
                                           # child on its machine: servers (name,
                                           # short_name, status, tools), builtins,
@@ -641,7 +642,7 @@ an unset field is `None`, which is the sentinel callers pass to mean
 stored protos, so no epoch-int arithmetic is needed on either side.
 
 The client also carries the **protocol epoch** (8, for private managed-Claude
-launch evidence) and the **client API level** (`Rafiki-Api-Level: 9`): every
+launch evidence) and the **client API level** (`Rafiki-Api-Level: 10`): every
 request sends both headers and every response is checked for both, so a stale
 daemon or a stale client fails with a clear "upgrade" message instead of
 silently exchanging fields the two sides no longer agree on. The epoch is the

@@ -3,7 +3,10 @@ package main
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
+
+	"go.graveland.dev/rafiki/pkg/protocol"
 )
 
 // labelKeyRE is the allowed pattern for label keys.
@@ -26,6 +29,10 @@ var reservedLabelPrefixes = []string{"rafiki/", "fundi/"}
 // selectors (admits: owner=<user>), so a client that could set it could claim
 // to be any owner and land children on another user's machine.
 var reservedLabelKeys = []string{"owner"}
+
+// operatorLabelKeys are the reserved keys SetLabels writes for an operator.
+// SetLabels is userOnly, so no child credential reaches it.
+var operatorLabelKeys = []string{protocol.LabelCloseProtection}
 
 func reservedLabelPrefix(k string) string {
 	for _, p := range reservedLabelPrefixes {
@@ -62,8 +69,16 @@ func validateLabelKey(k string) error {
 // The prefix was "fundi/" pre-rename; migration 0076 rewrites every stored
 // fundi/<k> to rafiki/<k>, so a "rafiki/*" filter matches every child whatever
 // version spawned it. See childstore.Session.Labels and docs/MIGRATING.md.
-func validateUserLabelKeys(m map[string]string) error {
+//
+// allowed names reserved keys the caller may write all the same. Only SetLabels
+// passes any (operatorLabelKeys): a spawn or a preset that could set close
+// protection would let an agent protect itself or its children from being
+// closed.
+func validateUserLabelKeys(m map[string]string, allowed ...string) error {
 	for k := range m {
+		if slices.Contains(allowed, k) {
+			continue
+		}
 		if err := validateLabelKey(k); err != nil {
 			return err
 		}
@@ -78,9 +93,13 @@ func validateUserLabelKeys(m map[string]string) error {
 }
 
 // validateUserRemoveKeys checks that all keys in remove are syntactically
-// valid and do not target the reserved rafiki/ namespace.
-func validateUserRemoveKeys(keys []string) error {
+// valid and do not target the reserved rafiki/ namespace. allowed is as for
+// validateUserLabelKeys.
+func validateUserRemoveKeys(keys []string, allowed ...string) error {
 	for _, k := range keys {
+		if slices.Contains(allowed, k) {
+			continue
+		}
 		if err := validateLabelKey(k); err != nil {
 			return err
 		}

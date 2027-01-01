@@ -36,6 +36,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/executorinstalldb"
 	"go.graveland.dev/rafiki/pkg/executors"
 	"go.graveland.dev/rafiki/pkg/executorsdb"
+	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
@@ -1234,6 +1235,7 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			// TestConnectNewRPCsWired in test/integration, which CALLS each new
 			// RPC on a real daemon and fails when one answers Unavailable).
 			face.Control.SetChildOps(connectChildOps{c: ctrl})
+			face.Control.SetBuiltinTools(builtinTools(tools.DefaultBlueprint.All()))
 			face.Control.SetSendStepRunner(newSendStepRunner(ctrl))
 			face.Control.SetExecutorAdmin(connectExecutorAdmin{c: ctrl})
 			// The install verbs, wired only where the orchestrator exists: a

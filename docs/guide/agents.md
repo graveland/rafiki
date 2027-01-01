@@ -138,6 +138,20 @@ delivering a message replays it rather than losing it, unless the child has
 been closed. Startup and periodic inbox cleanup terminalize undelivered
 messages for this daemon's closed children so their bodies can age out.
 
+## Close protection
+
+Closing an agent is final: it cannot be resumed afterwards. An agent that you
+stop and resume as a matter of course can be protected from it, with `l` in the
+cockpit's rail or Shift-Command-P in the Mac app. The protection is the label
+`rafiki/close-protection`, and only an operator can set or clear it.
+
+A protected agent can still be stopped and resumed. `rafiki close` and the
+cockpit's `x` refuse it, and stop nothing first. `rafiki close --all-exited`, the
+cockpit's `X` and a close that takes subagents along leave it alone and say so.
+Clear the protection to close it. Switching an agent's model keeps the
+protection on the agent that continues the conversation. A fork an agent makes
+itself is not protected.
+
 ## Subagents
 
 An agent can spawn and steer its own descendants, regardless of its own

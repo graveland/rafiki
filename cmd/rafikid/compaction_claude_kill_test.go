@@ -791,7 +791,7 @@ func TestCompactionClaudeCloseRetiresInterruptedExplicitResume(t *testing.T) {
 	c.sched.Stop()
 	boot, _ := restartKillController(t, f)
 	recoverKillChild(t, f, boot, id)
-	ids, err := boot.CloseAllExited(0, func(got string) bool { return got == id })
+	ids, _, err := boot.CloseAllExited(0, func(got string) bool { return got == id })
 	a.NoError(err)
 	a.Len(ids, 0)
 	a.NoError(boot.Close(id), "direct Close does not require stop proof or an executor")

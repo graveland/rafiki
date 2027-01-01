@@ -71,10 +71,12 @@ type Node struct {
 	// captured thread. It is a bounded sidebar returning one tool_result into
 	// its parent's context, not a budgeted cross-process agent, and the tree
 	// must not imply otherwise.
-	Native   bool
-	Exited   bool
-	ExitCode *int32
-	Retrying bool
+	Native bool
+	// CloseProtected marks a child that close must not touch.
+	CloseProtected bool
+	Exited         bool
+	ExitCode       *int32
+	Retrying       bool
 
 	// DisplayState/WaitingOn/DisplayMsg are the operator-facing display state
 	// from ChildSummary (protocol.DisplayState), seeded by Seed and updated by
@@ -763,6 +765,7 @@ func (r *Rail) SetCost(childID string, cost float64) {
 // all: a legacy selector row has none, and an absent set must not be read as
 // the empty set.
 func applySummarySettings(n *Node, s *rafikiv1.ChildSummary) {
+	n.CloseProtected = protocol.CloseProtected(s.GetLabels())
 	if set := s.GetExecutorSet(); set != nil {
 		n.ExecutorSetKnown = true
 		n.ExecutorSet = append([]string{}, set.GetItems()...)
@@ -863,6 +866,16 @@ func (r *Rail) SetMaxCost(childID string, maxCost float64) {
 		return
 	}
 	n.MaxCost = maxCost
+}
+
+// SetCloseProtected records whether childID is protected from close, after the
+// daemon took the change.
+func (r *Rail) SetCloseProtected(childID string, on bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if n, ok := r.nodes[childID]; ok {
+		n.CloseProtected = on
+	}
 }
 
 // SetMaxChildren assigns childID's displayed live-agent cap directly. It is a
