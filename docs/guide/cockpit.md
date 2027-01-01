@@ -157,7 +157,7 @@ unaffected — it still stops the turn.
 | `↑` / `↓` | Move the cursor — the conversation pane previews the highlighted agent, live: once the cursor rests, that agent's own event stream takes over (the previously open one resumes when you come back) |
 | `⏎` | Open the selected agent and return to the input box |
 | `n` | Open the spawn form for a new agent |
-| `x` | Stop the selected agent; on an exited one, close it (its transcript is kept). With subagents it asks first — take them along, take only the subagents, or close only the exited ones — and the question stays until you answer |
+| `x` | Stop the selected agent; on an exited one, close it (its transcript is kept). With subagents it asks first — take them along, take only the subagents, or close only the exited ones — and the question stays until you answer. A second `x` always ends the selected agent alone |
 | `X` | Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept. Protected agents are left alone, and the question and the result count them |
 | `l` | Protect the agent from being closed, or clear that. A protected row shows a raised `ᴸ`; it can still be stopped and resumed, and `x` on an exited one says so instead of asking |
 | `r` | Resume an exited agent (a live one is left alone) |

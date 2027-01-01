@@ -97,6 +97,7 @@ func TestEndAskKeysSelectTheScope(t *testing.T) {
 	for key, want := range map[string]rafikiv1.DescendantScope{
 		"a": rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS,
 		"o": rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY,
+		"x": rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY,
 		"k": rafikiv1.DescendantScope_DESCENDANT_SCOPE_DESCENDANTS_ONLY,
 	} {
 		t.Run("stop "+key, func(t *testing.T) {
@@ -122,7 +123,7 @@ func TestEndAskCloseOffersExitedOnlyWhenThereAreExitedSubagents(t *testing.T) {
 	ck.Eq(1, c.endAsk.exitedKids, "one exited subagent counted")
 	ck.StrContains(c.askPrompt(), "e = close only its exited ones", "prompt offers it")
 	ck.StrContains(c.askPrompt(), "k = stop and close only its subagents", "prompt offers kids-only")
-	ck.StrContains(c.askPrompt(), "o = close only alpha", "the target answer names its verb")
+	ck.StrContains(c.askPrompt(), "x or o = close only alpha", "the target answer names its verb")
 
 	live, _ := endScopeCockpit(t, summaryFor("c_a", "alpha", 0), childOf("c_b", "bravo", "c_a"))
 	askEnd(t, live)
@@ -198,7 +199,7 @@ func TestEndAskLiveTargetOffersExitedOnlyForItsExitedSubagents(t *testing.T) {
 	ck.StrContains(c.askPrompt(), "e = close only its exited ones", "the exited-only answer is offered")
 	ck.False(strings.Contains(c.askPrompt(), "k = "),
 		"a stop has no live subagents to take, so that answer is not offered")
-	ck.StrContains(c.askPrompt(), "o = stop only alpha", "the target answer names its verb")
+	ck.StrContains(c.askPrompt(), "x or o = stop only alpha", "the target answer names its verb")
 }
 
 func TestEndAskExitedAnswerOnALiveTargetClosesTheKidsAndKeepsIt(t *testing.T) {
@@ -254,7 +255,7 @@ func TestEndAskPromptNamesEveryVerb(t *testing.T) {
 	askEnd(t, c)
 	prompt := c.askPrompt()
 	ck.StrContains(prompt, "a = stop them too", "take-them-along names the verb")
-	ck.StrContains(prompt, "o = stop only alpha", "the target answer names the verb")
+	ck.StrContains(prompt, "x or o = stop only alpha", "the target answer names the verb")
 	ck.StrContains(prompt, "k = stop only its live subagents", "a mixed stop says live")
 	ck.StrContains(prompt, "e = close only its exited ones", "the exited-only answer")
 }

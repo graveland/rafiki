@@ -1277,8 +1277,11 @@ func (c *Cockpit) askEnd(id, name, verb string) tea.Cmd {
 const (
 	endAskInclude = "a"
 	endAskOnly    = "o"
-	endAskKids    = "k"
-	endAskExited  = "e"
+	// endAskAgain is the key that raised the question. Pressed again it ends
+	// the agent alone, as it does for an agent without subagents.
+	endAskAgain  = "x"
+	endAskKids   = "k"
+	endAskExited = "e"
 )
 
 // legacyInclude is the include_descendants value that agrees with scope. It is
@@ -1302,10 +1305,10 @@ func endAskPrompt(ask *endAsk) string {
 	if takeThem {
 		answers = append(answers,
 			endAskInclude+" = "+ask.verb+" them too",
-			endAskOnly+" = "+ask.verb+" only "+ask.name,
+			endAskAgain+" or "+endAskOnly+" = "+ask.verb+" only "+ask.name,
 			endAskKids+" = "+ask.kidsAnswer())
 	} else {
-		answers = append(answers, endAskOnly+" = "+ask.verb+" only "+ask.name)
+		answers = append(answers, endAskAgain+" or "+endAskOnly+" = "+ask.verb+" only "+ask.name)
 	}
 	if ask.exitedKids > 0 {
 		answers = append(answers, endAskExited+" = close only its exited ones")
@@ -1357,7 +1360,7 @@ func (c *Cockpit) answerEndAsk(key string) tea.Cmd {
 		if ask.closes() || ask.liveKids > 0 {
 			return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_AND_DESCENDANTS)
 		}
-	case endAskOnly:
+	case endAskOnly, endAskAgain:
 		return c.dispatchEnd(ask.id, ask.name, ask.verb, rafikiv1.DescendantScope_DESCENDANT_SCOPE_TARGET_ONLY)
 	case endAskKids:
 		if ask.closes() || ask.liveKids > 0 {

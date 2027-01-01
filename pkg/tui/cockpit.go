@@ -5004,7 +5004,7 @@ func (c *Cockpit) helpLines(width int) []string {
 		entry{k.FoldRight, "Unfold the row's subagents."},
 		entry{k.Commit, "Open the agent and return to the input."},
 		entry{k.NewAgent, "Create an agent."},
-		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). With subagents it asks first, offering to take them along, take only the subagents, or close only the exited ones; the question stays until you answer."},
+		entry{k.EndAgent, "Stop the agent; on an exited one, close it (the transcript is kept). With subagents it asks first, offering to take them along, take only the subagents, or close only the exited ones; the question stays until you answer. A second x always ends the agent alone."},
 		entry{k.CloseAllExited, "Close every exited agent in the daemon, whichever subtree it hangs under. It asks first; transcripts are kept, and so are protected agents."},
 		entry{k.Protect, "Protect the agent from being closed, or clear that. It can still be stopped and resumed."},
 		entry{k.Resume, "Resume an exited agent."},
