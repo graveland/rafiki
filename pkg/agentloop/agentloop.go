@@ -232,8 +232,9 @@ type Result struct {
 // Continue → execute tools → persist results until end_turn or the
 // iteration cap. opts are additional llm.SendOptions (e.g.
 // llm.WithStreamHandler) forwarded to every conv.Continue call in the loop,
-// after llm.WithTools(defs) — so a caller-supplied option can override tools
-// if it ever needs to, but never displaces them by omission.
+// after the tool source toolOpts registers (llm.WithToolsFunc) — so a
+// caller-supplied option can override tools if it ever needs to, but never
+// displaces them by omission.
 //
 // opts are forwarded to EVERY Continue call in the loop, not just the first.
 // A tool-calling run therefore delivers several assistant turns through one
@@ -415,9 +416,9 @@ func analyzeOrphans(history []*convpkg.Node) ([]orphan, *string) {
 
 // drive is the shared loop body: Continue with tools, execute any requested
 // batch, persist results per tool in tool_use order, repeat until end_turn.
-// opts are extra llm.SendOptions forwarded to every Continue call, after
-// llm.WithTools(defs) (read fresh for each call by toolOpts) so a
-// caller-supplied option can override tools if it ever needs to.
+// opts are extra llm.SendOptions forwarded to every Continue call, after the
+// tool source toolOpts registers (llm.WithToolsFunc, read at request assembly)
+// so a caller-supplied option can override tools if it ever needs to.
 //
 // A turn that would otherwise run past its guardrail (the iteration cap, or
 // ev.ShouldStop) never gets hard-killed: see wrapUp.
@@ -589,11 +590,11 @@ func wrapUp(ctx context.Context, conv *llm.Conversation, ev *Events, sendOpts []
 		return &Result{Stats: *stats}, fmt.Errorf("agentloop: persist wrap-up tool results: %w", err)
 	}
 
-	// llm.WithTools(nil) last always wins over sendOpts' own
-	// llm.WithTools(defs) (options apply in order; a later option on the same
-	// field overrides an earlier one) — no tools reach the request, so the model
-	// cannot respond with another tool_use regardless of what it was asked to
-	// do.
+	// llm.WithTools(nil) last always wins over sendOpts' own tool source
+	// (options apply in order; a later option on the same field overrides an
+	// earlier one, and WithTools clears the func WithToolsFunc registered) — no
+	// tools reach the request, so the model cannot respond with another
+	// tool_use regardless of what it was asked to do.
 	finalOpts := append(append([]llm.SendOption{}, sendOpts...), llm.WithTools(nil))
 	finalIteration := iteration + 1
 	start := time.Now()
