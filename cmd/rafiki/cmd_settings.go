@@ -25,6 +25,12 @@ import (
 
 const settingsExecutorSetAll = "all"
 
+// settingsNotAppliedMessage is the error a change returns when a requested
+// list came back absent: the daemon does not know the field and ignored it.
+// The per-field explanation is printed on stderr before it, so this line names
+// the failure without repeating it.
+const settingsNotAppliedMessage = "the daemon did not apply all requested settings"
+
 func newSettingsCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "settings <id|name>",
@@ -318,21 +324,28 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if mode == outputJSON || mode == outputJSONL {
-		if !sent {
-			// Every requested list was unchanged, so there is no response to
-			// render; the JSON contract still owes one record on stdout.
-			_, err := fmt.Fprintln(cmd.OutOrStdout(), "{}")
-			return err
-		}
-		return emitProto(cmd.OutOrStdout(), resp.Msg, mode)
-	}
-
-	w := cmd.OutOrStdout()
 	var msg *rafikiv1.SetSettingsResponse
 	if sent {
 		msg = resp.Msg
 	}
+	if mode == outputJSON || mode == outputJSONL {
+		unapplied := settingsReportUnapplied(cmd.ErrOrStderr(), childID, msg, listFlags)
+		if !sent {
+			// Every requested list was unchanged, so there is no response to
+			// render; the JSON contract still owes one record on stdout.
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "{}"); err != nil {
+				return err
+			}
+		} else if err := emitProto(cmd.OutOrStdout(), resp.Msg, mode); err != nil {
+			return err
+		}
+		if unapplied > 0 {
+			return errors.New(settingsNotAppliedMessage)
+		}
+		return nil
+	}
+
+	w := cmd.OutOrStdout()
 	if msg.GetExecutors() != nil {
 		fmt.Fprintf(w, "%s: executors set to %s\n", childID, strings.Join(msg.GetExecutors().GetItems(), ", "))
 	}
@@ -368,8 +381,9 @@ func runSettings(cmd *cobra.Command, args []string) error {
 		}
 		if !settingsListPresent(msg, kind) {
 			// An older daemon ignores fields it does not know; rendering the
-			// absent field would claim it cleared the agent's list.
-			fmt.Fprintf(w, "%s: %s not applied: this daemon cannot change an agent's %s; upgrade it\n", childID, kind.plural, kind.plural)
+			// absent field would claim it cleared the agent's list, so the
+			// change is reported as not applied on stderr instead.
+			fmt.Fprintf(cmd.ErrOrStderr(), "%s: %s not applied: this daemon cannot change an agent's %s; upgrade it\n", childID, kind.plural, kind.plural)
 			continue
 		}
 		fmt.Fprintf(w, "%s: %s set to %s\n", childID, kind.plural, renderClaudeToolList(settingsListFromResponse(msg, kind)))
@@ -383,7 +397,38 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	if toolListsSent && settingsSummaryIsLiveFundi(childSummary) {
 		fmt.Fprintf(w, "%s: applies when its turn ends\n", childID)
 	}
+	if settingsCountUnapplied(msg, listFlags) > 0 {
+		return errors.New(settingsNotAppliedMessage)
+	}
 	return nil
+}
+
+// settingsReportUnapplied writes one stderr line per requested list the
+// response does not carry and returns how many there were. A daemon older than
+// the fields ignores them, so the change did not happen.
+func settingsReportUnapplied(errOut io.Writer, childID string, msg *rafikiv1.SetSettingsResponse, flags []settingsListFlag) int {
+	n := 0
+	for _, lf := range flags {
+		if lf.unchanged || settingsListPresent(msg, lf.change.kind) {
+			continue
+		}
+		kind := lf.change.kind
+		fmt.Fprintf(errOut, "%s: %s not applied: this daemon cannot change an agent's %s; upgrade it\n", childID, kind.plural, kind.plural)
+		n++
+	}
+	return n
+}
+
+// settingsCountUnapplied is how many requested lists the response does not
+// carry.
+func settingsCountUnapplied(msg *rafikiv1.SetSettingsResponse, flags []settingsListFlag) int {
+	n := 0
+	for _, lf := range flags {
+		if !lf.unchanged && !settingsListPresent(msg, lf.change.kind) {
+			n++
+		}
+	}
+	return n
 }
 
 // renderClaudeToolList prints a claude_mcp_servers or claude_tools selection:

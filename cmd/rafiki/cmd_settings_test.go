@@ -701,20 +701,56 @@ func TestSettingsUnchangedListJSONOutput(t *testing.T) {
 	c.Len(stub.setSettingsRequests(), 0, "an unchanged list sends no SetSettings")
 }
 
+// settingsSplitRoot builds the CLI root with stdout and stderr kept apart and
+// cobra's own error printing off, the way the real root runs (main prints the
+// returned error and exits non-zero).
+func settingsSplitRoot(sub *cobra.Command, args ...string) (*cobra.Command, *bytes.Buffer, *bytes.Buffer) {
+	root := &cobra.Command{Use: "rafiki", SilenceUsage: true, SilenceErrors: true}
+	root.PersistentFlags().StringP("output", "o", "auto", "")
+	root.PersistentFlags().BoolP("json", "j", false, "")
+	root.PersistentFlags().BoolP("jsonl", "J", false, "")
+	root.PersistentFlags().StringP("color", "c", "auto", "")
+	root.PersistentFlags().StringP("profile", "P", "", "")
+	root.AddCommand(sub)
+	var stdout, stderr bytes.Buffer
+	root.SetOut(&stdout)
+	root.SetErr(&stderr)
+	root.SetArgs(args)
+	return root, &stdout, &stderr
+}
+
 // A daemon older than the three fields ignores them; the CLI must not render
-// the absent echo as "none". It reports the change was not applied instead.
+// the absent echo as "none". The requested list did not change, so the
+// not-applied line goes to stderr, the applied settings stay on stdout, and
+// the command fails.
 func TestSettingsListNotAppliedWhenTheDaemonDoesNotEchoIt(t *testing.T) {
 	c := assert.NewAborting(t)
 	stub := newSettingsHarness(t)
 	stub.omitListEcho = true
 
-	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--notify", "result", "--tools", "read")
-	c.NoError(root.Execute(), "settings failed: %s", out.String())
-	text := out.String()
-	c.NotStrContains(text, "tools set to none", "an absent echo must not read as none")
-	c.StrContains(text, "c_kid: notify set to result", "the applied notify change")
-	c.StrContains(text, "c_kid: tools not applied: this daemon cannot change an agent's tools; upgrade it", "the not-applied report")
-	c.NotStrContains(text, "applies when its turn ends", "nothing was applied")
+	root, stdout, stderr := settingsSplitRoot(newSettingsCmd(),
+		"settings", "c_kid", "--notify", "result", "--tools", "read")
+	err := root.Execute()
+	c.Error(err, "a list the daemon did not apply must fail")
+	c.Eq(settingsNotAppliedMessage, err.Error(), "the returned error")
+	c.Eq("c_kid: notify set to result\n", stdout.String(), "stdout carries only the applied setting")
+	c.NotStrContains(stdout.String(), "tools", "nothing about the unapplied list on stdout")
+	c.StrContains(stderr.String(), "c_kid: tools not applied: this daemon cannot change an agent's tools; upgrade it", "the not-applied report on stderr")
+	c.NotStrContains(stderr.String(), "tools set to none", "an absent echo must not read as none")
+	c.NotStrContains(stdout.String(), "applies when its turn ends", "nothing was applied")
+
+	// JSON mode keeps stdout JSON and still fails, with the report on stderr.
+	stub2 := newSettingsHarness(t)
+	stub2.omitListEcho = true
+	root2, stdout2, stderr2 := settingsSplitRoot(newSettingsCmd(),
+		"settings", "c_kid", "--notify", "result", "--tools", "read", "-j")
+	err2 := root2.Execute()
+	c.Error(err2, "an unapplied list must fail in JSON mode too")
+	c.Eq(settingsNotAppliedMessage, err2.Error(), "the returned error in JSON mode")
+	var pretty map[string]any
+	c.NoError(json.Unmarshal(stdout2.Bytes(), &pretty), "settings -j printed non-JSON:\n%s", stdout2.String())
+	c.Eq("result", pretty["notify"], "the applied setting in the JSON response")
+	c.StrContains(stderr2.String(), "c_kid: tools not applied: this daemon cannot change an agent's tools; upgrade it", "the not-applied report on stderr in JSON mode")
 }
 
 // --tools and --skills are fundi-only, refused locally in the daemon's words
