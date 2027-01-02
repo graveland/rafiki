@@ -264,6 +264,20 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	}
 	req.ChildId = childID
 
+	// A tool selection the agent's kind does not accept is refused locally in
+	// the daemon's own words, before any listing is consulted: a claude
+	// listing has no chosen tools or skills, so the list arithmetic would
+	// otherwise answer that a removal names nothing in the list. The same
+	// summary tells the turn-ends note whether the child is a live fundi
+	// agent.
+	var childSummary *rafikiv1.ChildSummary
+	if toolsChanged || mcpServersChanged || skillsChanged {
+		childSummary, _ = settingsChildSummary(ctx, client, childID)
+		if err := settingsKindRefusal(childSummary, toolsChanged, mcpServersChanged, skillsChanged); err != nil {
+			return err
+		}
+	}
+
 	var listResp *rafikiv1.ListAgentToolsResponse
 	for i := range listFlags {
 		if listFlags[i].change.replace != nil {
@@ -304,7 +318,13 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if sent && (mode == outputJSON || mode == outputJSONL) {
+	if mode == outputJSON || mode == outputJSONL {
+		if !sent {
+			// Every requested list was unchanged, so there is no response to
+			// render; the JSON contract still owes one record on stdout.
+			_, err := fmt.Fprintln(cmd.OutOrStdout(), "{}")
+			return err
+		}
 		return emitProto(cmd.OutOrStdout(), resp.Msg, mode)
 	}
 
@@ -346,8 +366,13 @@ func runSettings(cmd *cobra.Command, args []string) error {
 			fmt.Fprintf(w, "%s: %s unchanged\n", childID, kind.plural)
 			continue
 		}
-		items := settingsListFromResponse(msg, kind)
-		fmt.Fprintf(w, "%s: %s set to %s\n", childID, kind.plural, renderClaudeToolList(items))
+		if !settingsListPresent(msg, kind) {
+			// An older daemon ignores fields it does not know; rendering the
+			// absent field would claim it cleared the agent's list.
+			fmt.Fprintf(w, "%s: %s not applied: this daemon cannot change an agent's %s; upgrade it\n", childID, kind.plural, kind.plural)
+			continue
+		}
+		fmt.Fprintf(w, "%s: %s set to %s\n", childID, kind.plural, renderClaudeToolList(settingsListFromResponse(msg, kind)))
 		toolListsSent = true
 	}
 	// Warnings are notices about the stored change, not the value: stderr, so
@@ -355,7 +380,7 @@ func runSettings(cmd *cobra.Command, args []string) error {
 	for _, warning := range msg.GetWarnings() {
 		fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning)
 	}
-	if toolListsSent && settingsLiveFundiAgent(ctx, client, childID) {
+	if toolListsSent && settingsSummaryIsLiveFundi(childSummary) {
 		fmt.Fprintf(w, "%s: applies when its turn ends\n", childID)
 	}
 	return nil
@@ -466,19 +491,49 @@ func settingsServerTokens(srv *rafikiv1.AgentMcpServer) string {
 	return settingsTokenEstimate(total)
 }
 
-// settingsLiveFundiAgent reports whether childID is a live fundi agent, the
-// one kind an operator's tool edit reaches when its current turn ends. A
-// best-effort read: a child that cannot be fetched is not reported live.
-func settingsLiveFundiAgent(ctx context.Context, client rafikiv1connect.ControlClient, childID string) bool {
+// settingsChildSummary reads the child's summary. A failure is the caller's
+// to treat as missing: the kind refusal and the turn-ends note are best-effort
+// reads that never fail the change.
+func settingsChildSummary(ctx context.Context, client rafikiv1connect.ControlClient, childID string) (*rafikiv1.ChildSummary, error) {
 	resp, err := client.GetChild(ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: childID}))
 	if err != nil {
+		return nil, err
+	}
+	return resp.Msg.GetChild(), nil
+}
+
+// settingsKindRefusal refuses a tool selection flag for an agent kind the
+// daemon refuses it for, using the daemon's own wording
+// (`validateToolSelection`, cmd/rafikid/tool_selection.go), before any listing
+// or list arithmetic runs.
+func settingsKindRefusal(summary *rafikiv1.ChildSummary, toolsChanged, mcpServersChanged, skillsChanged bool) error {
+	if summary == nil {
+		return nil
+	}
+	kind := summary.GetKind()
+	if kind == "" {
+		kind = protocol.KindFundi
+	}
+	if toolsChanged && kind != protocol.KindFundi {
+		return errors.New("tools applies only to fundi agents")
+	}
+	if skillsChanged && kind != protocol.KindFundi {
+		return errors.New("skills applies only to fundi agents")
+	}
+	if mcpServersChanged && kind != protocol.KindFundi && kind != protocol.KindClaude {
+		return errors.New("mcp_servers applies only to fundi and claude agents")
+	}
+	return nil
+}
+
+// settingsSummaryIsLiveFundi reports whether a child summary is a live fundi
+// agent, the one kind an operator's tool edit reaches when its current turn
+// ends.
+func settingsSummaryIsLiveFundi(summary *rafikiv1.ChildSummary) bool {
+	if summary == nil || summary.GetStatus() == string(protocol.StatusExited) {
 		return false
 	}
-	ch := resp.Msg.GetChild()
-	if ch == nil || ch.GetStatus() == string(protocol.StatusExited) {
-		return false
-	}
-	return ch.GetKind() == "" || ch.GetKind() == protocol.KindFundi
+	return summary.GetKind() == "" || summary.GetKind() == protocol.KindFundi
 }
 
 // --- The three tool selection lists and their arithmetic ---
@@ -572,6 +627,24 @@ func setSettingsListField(req *rafikiv1.SetSettingsRequest, kind settingsListKin
 	case settingsSkillsSection:
 		req.Skills = sl
 	}
+}
+
+// settingsListPresent reports whether the response carries kind's field.
+// Absent means a daemon that does not know the field ignored it, distinct from
+// a present empty list (none).
+func settingsListPresent(resp *rafikiv1.SetSettingsResponse, kind settingsListKind) bool {
+	if resp == nil {
+		return false
+	}
+	switch kind.section {
+	case settingsToolsSection:
+		return resp.Tools != nil
+	case settingsMCPSection:
+		return resp.McpServers != nil
+	case settingsSkillsSection:
+		return resp.Skills != nil
+	}
+	return false
 }
 
 func settingsListFromResponse(resp *rafikiv1.SetSettingsResponse, kind settingsListKind) []string {

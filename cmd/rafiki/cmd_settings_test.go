@@ -45,6 +45,10 @@ type settingsStubControl struct {
 	listResp  *rafikiv1.ListAgentToolsResponse
 	listErr   error
 	listCalls []*rafikiv1.ListAgentToolsRequest
+
+	// omitListEcho makes SetSettings answer like a daemon older than fields
+	// 9-11: it ignores tools, mcp_servers and skills and returns none of them.
+	omitListEcho bool
 }
 
 func (s *settingsStubControl) GetChild(
@@ -93,7 +97,7 @@ func (s *settingsStubControl) SetSettings(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.requests = append(s.requests, req.Msg)
-	return connect.NewResponse(&rafikiv1.SetSettingsResponse{
+	res := &rafikiv1.SetSettingsResponse{
 		ChildId:          req.Msg.GetChildId(),
 		Executors:        req.Msg.Executors,
 		Secrets:          req.Msg.Secrets,
@@ -106,7 +110,11 @@ func (s *settingsStubControl) SetSettings(
 		McpServers:       req.Msg.McpServers,
 		Skills:           req.Msg.Skills,
 		Warnings:         append([]string{}, s.warnings...),
-	}), nil
+	}
+	if s.omitListEcho {
+		res.Tools, res.McpServers, res.Skills = nil, nil, nil
+	}
+	return connect.NewResponse(res), nil
 }
 
 func (s *settingsStubControl) setSettingsRequests() []*rafikiv1.SetSettingsRequest {
@@ -671,6 +679,80 @@ func TestSettingsUnchangedListIsNotSent(t *testing.T) {
 	c.Require().Len(lines, 2, "output lines: %q", out2.String())
 	c.Eq("c_kid: notify set to result", lines[0], "notify line")
 	c.Eq("c_kid: tools unchanged", lines[1], "tools unchanged line")
+}
+
+// Under -j/-J an all-unchanged additive edit still prints one JSON record: the
+// empty response object. The plain unchanged lines are the table mode's.
+func TestSettingsUnchangedListJSONOutput(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.listResp = settingsTestListing([]string{"read"}, []string{"linear"}, nil)
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--tools", "+read", "-j")
+	c.NoError(root.Execute(), "settings -j failed: %s", out.String())
+	c.Eq("{}\n", out.String(), "pretty JSON of an unchanged edit")
+	var pretty map[string]any
+	c.NoError(json.Unmarshal(out.Bytes(), &pretty), "settings -j printed non-JSON:\n%s", out.String())
+	c.Empty(pretty, "an empty response object")
+
+	root2, out2 := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--mcp-servers", "+linear", "-J")
+	c.NoError(root2.Execute(), "settings -J failed: %s", out2.String())
+	c.Eq("{}\n", out2.String(), "one compact JSON record for an unchanged edit")
+	c.Len(stub.setSettingsRequests(), 0, "an unchanged list sends no SetSettings")
+}
+
+// A daemon older than the three fields ignores them; the CLI must not render
+// the absent echo as "none". It reports the change was not applied instead.
+func TestSettingsListNotAppliedWhenTheDaemonDoesNotEchoIt(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.omitListEcho = true
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--notify", "result", "--tools", "read")
+	c.NoError(root.Execute(), "settings failed: %s", out.String())
+	text := out.String()
+	c.NotStrContains(text, "tools set to none", "an absent echo must not read as none")
+	c.StrContains(text, "c_kid: notify set to result", "the applied notify change")
+	c.StrContains(text, "c_kid: tools not applied: this daemon cannot change an agent's tools; upgrade it", "the not-applied report")
+	c.NotStrContains(text, "applies when its turn ends", "nothing was applied")
+}
+
+// --tools and --skills are fundi-only, refused locally in the daemon's words
+// before any listing or list arithmetic, for additions, removals and
+// replacements alike. mcp_servers is refused for a script agent.
+func TestSettingsToolFlagsRefuseUnsupportedKindsLocally(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	for _, tc := range []struct {
+		kind, args, want string
+	}{
+		{"claude", "--tools -read", "tools applies only to fundi agents"},
+		{"claude", "--tools +read", "tools applies only to fundi agents"},
+		{"claude", "--tools read", "tools applies only to fundi agents"},
+		{"claude", "--skills -rafiki:companion", "skills applies only to fundi agents"},
+		{"claude", "--skills +rafiki:companion", "skills applies only to fundi agents"},
+		{"claude", "--skills all", "skills applies only to fundi agents"},
+		{"script", "--tools -read", "tools applies only to fundi agents"},
+		{"script", "--mcp-servers -linear", "mcp_servers applies only to fundi and claude agents"},
+	} {
+		stub := newSettingsHarness(t)
+		stub.childKind = tc.kind
+		stub.listResp = settingsTestListing([]string{"read"}, []string{"linear"}, []string{"rafiki:companion"})
+		args := append([]string{"c_kid"}, strings.Split(tc.args, " ")...)
+		err := runSettingsCmd(t, args...)
+		c.Error(err, "kind %s with %s", tc.kind, tc.args)
+		if err != nil {
+			c.Eq(tc.want, err.Error(), "kind %s with %s", tc.kind, tc.args)
+		}
+		c.Len(stub.listRequests(), 0, "kind %s with %s: no listing before the refusal", tc.kind, tc.args)
+		c.Len(stub.setSettingsRequests(), 0, "kind %s with %s: no change sent", tc.kind, tc.args)
+	}
+
+	// A claude agent still accepts mcp_servers, which is its gateway list.
+	stub := newSettingsHarness(t)
+	stub.childKind = "claude"
+	c.NoError(runSettingsCmd(t, "c_kid", "--mcp-servers", "linear"), "claude mcp_servers")
+	c.Len(stub.setSettingsRequests(), 1, "the claude mcp_servers change reached the daemon")
 }
 
 // `--mcp-servers -linear` is a value, not an unknown flag: a leading minus is
