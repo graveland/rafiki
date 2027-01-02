@@ -285,10 +285,16 @@ func TestAgentToolsChecklistEntriesWholePartialPatternAndNotHere(t *testing.T) {
 	ck.Eq(boxSome, partial.sel.serverState(alpha), "a partial server shows a partial box")
 	ck.Eq(boxOn, partial.sel.toolState(alpha, "get_issue"), "the chosen tool is ticked")
 	ck.Eq(boxOff, partial.sel.toolState(alpha, "list_issues"), "the other tool is not")
-	// A partial entry set covering every tool of its server canonicalises to
-	// the whole server, so the same selection always serializes the same way.
+	// A partial entry set covering every tool of its server stays partial: an
+	// untouched selection must not widen to the whole server. Editing the
+	// server's tools canonicalises, so a tool toggled off and back on leaves the
+	// server chosen whole.
 	both := agentToolsPaneWith([]string{"alpha/get_issue", "alpha/list_issues"}, []string{"all"}, []string{"all"})
-	ck.EqDeep([]string{"alpha"}, both.sel.serverEntries(), "every tool of a server is that server whole")
+	ck.EqDeep([]string{"alpha/get_issue", "alpha/list_issues"}, both.sel.serverEntries(),
+		"every tool of a server is not widened to the whole server")
+	both.sel.toggleTool(alpha, "list_issues")
+	both.sel.toggleTool(alpha, "list_issues")
+	ck.EqDeep([]string{"alpha"}, both.sel.serverEntries(), "an edited partial that covers every tool is the whole server")
 
 	// A stored pattern is shown by what it matches and canonicalises to those
 	// servers; its section is untouched, so nothing is sent.
@@ -791,4 +797,126 @@ func TestAgentToolsChecklistUntouchedPatternSectionIsNotSent(t *testing.T) {
 	ck.Nil(reqs[0].McpServers, "the untouched pattern section is not sent")
 	ck.Nil(reqs[0].Tools, "the untouched tools section is not sent")
 	ck.EqDeep([]string{"rafiki:writing-plans"}, reqs[0].GetSkills().GetItems(), "only the changed skills are sent")
+}
+
+// ── refresh and widening rules ──────────────────────────────────────────────
+
+// An edit made before a refresh survives it: the originals come from the new
+// listing's chosen lists, so the edited section is still a change and ctrl+s
+// sends it.
+func TestAgentToolsChecklistRefreshKeepsAnEditMadeBeforeIt(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &agentToolsClient{listResp: agentToolsListingWith([]string{"alpha"}, []string{"all"}, []string{"all"})}
+	c := agentToolsCockpit(t, client, protocol.KindFundi)
+	p := agentToolsPaneWith([]string{"alpha"}, []string{"all"}, []string{"all"})
+	c.agentTools = p
+
+	// Toggle beta on, then refresh. The daemon's baseline is still ["alpha"].
+	for i, r := range p.rows() {
+		if r.kind == agentRowServer && r.server.GetName() == "beta" {
+			p.cur = i
+		}
+	}
+	c.handleKey(keyMsg("space"))
+	delivered(t, c, c.handleKeyAndCmd(keyMsg("r")))
+
+	servers, tools, skills := p.changes()
+	ck.Require().NotNil(servers, "the edit made before the refresh is still a change")
+	ck.EqDeep([]string{"alpha", "beta"}, *servers, "the edit survives the refresh")
+	ck.Nil(tools, "tools unchanged")
+	ck.Nil(skills, "skills unchanged")
+
+	c.handleKey(ctrlKey('s'))
+	_, cmd := c.handleKey(keyMsg("y"))
+	ck.Require().NotNil(cmd, "confirm")
+	delivered(t, c, cmd)
+	reqs := client.settings()
+	ck.Require().Len(reqs, 1, "one SetSettings call")
+	ck.EqDeep([]string{"alpha", "beta"}, reqs[0].GetMcpServers().GetItems(),
+		"a refresh does not drop the edit")
+}
+
+// An untouched pattern section takes the new listing's baseline on a refresh:
+// a server the pattern now matches does not turn the section into a change.
+func TestAgentToolsChecklistRefreshKeepsAnUntouchedPatternUnchanged(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	grown := agentToolsListingWith([]string{"al*"}, []string{"all"}, []string{"all"})
+	grown.Servers = append(grown.Servers, &rafikiv1.AgentMcpServer{
+		Name: "alpine", Listed: true,
+		Tools: []*rafikiv1.AgentTool{{Name: "ping", Bytes: 4_000}},
+	})
+	client := &agentToolsClient{listResp: grown}
+	c := agentToolsCockpit(t, client, protocol.KindFundi)
+	p := agentToolsPaneWith([]string{"al*"}, []string{"all"}, []string{"all"})
+	c.agentTools = p
+	ck.EqDeep([]string{"alpha"}, p.sel.serverEntries(), "the pattern matches alpha in the first listing")
+
+	delivered(t, c, c.handleKeyAndCmd(keyMsg("r")))
+	servers, tools, skills := p.changes()
+	ck.Nil(servers, "a newly matched server does not make an untouched pattern a change")
+	ck.Nil(tools, "tools unchanged")
+	ck.Nil(skills, "skills unchanged")
+	ck.EqDeep([]string{"alpha", "alpine"}, p.sel.serverEntries(), "the pattern now matches both servers")
+
+	c.handleKey(ctrlKey('s'))
+	ck.Nil(c.agentTools, "an unchanged save closes")
+	ck.Len(client.settings(), 0, "an untouched pattern section sends nothing")
+}
+
+// An untouched partial server is not widened to the whole server when the
+// operator edits another server: its stored <server>/<tool> entries are kept.
+func TestAgentToolsChecklistDoesNotWidenAnUntouchedPartialServer(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	client := &agentToolsClient{listResp: agentToolsListingWith(
+		[]string{"alpha/get_issue", "alpha/list_issues"}, []string{"all"}, []string{"all"})}
+	c := agentToolsCockpit(t, client, protocol.KindFundi)
+	p := agentToolsPaneWith([]string{"alpha/get_issue", "alpha/list_issues"}, []string{"all"}, []string{"all"})
+	c.agentTools = p
+
+	for i, r := range p.rows() {
+		if r.kind == agentRowServer && r.server.GetName() == "beta" {
+			p.cur = i
+		}
+	}
+	c.handleKey(keyMsg("space"))
+	c.handleKey(ctrlKey('s'))
+	_, cmd := c.handleKey(keyMsg("y"))
+	ck.Require().NotNil(cmd, "confirm")
+	delivered(t, c, cmd)
+
+	reqs := client.settings()
+	ck.Require().Len(reqs, 1, "one SetSettings call")
+	ck.EqDeep([]string{"alpha/get_issue", "alpha/list_issues", "beta"}, reqs[0].GetMcpServers().GetItems(),
+		"alpha keeps its partial entries; beta is added whole")
+	ck.Nil(reqs[0].Tools, "tools unchanged")
+	ck.Nil(reqs[0].Skills, "skills unchanged")
+}
+
+// A claude form's focus ring follows the order the rows are drawn in:
+// Rafiki MCP servers above Claude's own tools.
+func TestSettingsFormClaudeRowOrderMatchesFocusOrder(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	f := newSettingsForm("c_1", "alpha", rail.Node{ChildID: "c_1", Name: "alpha",
+		Kind: protocol.KindClaude, ExecutorSetKnown: true}, nil, nil)
+	out := ansi.Strip(f.view(120, 40))
+	serversAt := strings.Index(out, "Rafiki MCP servers")
+	ownAt := strings.Index(out, "Claude's own tools")
+	ck.Require().True(serversAt >= 0 && ownAt >= 0, "both checklist rows are drawn")
+	ck.True(serversAt < ownAt, "Rafiki MCP servers is drawn above Claude's own tools")
+
+	f.focus = settingsFieldProviderKeys
+	f.moveFocus(+1)
+	ck.Eq(settingsFieldAgentMCPServers, f.focus, "after provider keys comes Rafiki MCP servers")
+	f.moveFocus(+1)
+	ck.Eq(settingsFieldClaudeTools, f.focus, "then Claude's own tools")
+	f.moveFocus(+1)
+	ck.Eq(settingsFieldExecutors, f.focus, "wrapping past the hidden Tools row to the top")
+	f.moveFocus(-1)
+	ck.Eq(settingsFieldClaudeTools, f.focus, "and back up to Claude's own tools")
+
+	fundi := newSettingsForm("c_1", "alpha", rail.Node{ChildID: "c_1", Name: "alpha",
+		Kind: protocol.KindFundi, ExecutorSetKnown: true}, nil, nil)
+	fundi.focus = settingsFieldProviderKeys
+	fundi.moveFocus(+1)
+	ck.Eq(settingsFieldAgentTools, fundi.focus, "a fundi form goes from provider keys to Tools")
 }

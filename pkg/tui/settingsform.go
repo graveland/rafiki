@@ -55,8 +55,11 @@ const (
 	settingsFieldContextWarning
 	settingsFieldRouting
 	settingsFieldProviderKeys
-	settingsFieldClaudeTools
+	// The checklist rows follow the order view draws them in, so the focus
+	// ring walks down the screen: a claude form draws Rafiki MCP servers above
+	// Claude's own tools, and a fundi form draws Tools.
 	settingsFieldAgentMCPServers
+	settingsFieldClaudeTools
 	settingsFieldAgentTools
 	settingsFieldCount
 )

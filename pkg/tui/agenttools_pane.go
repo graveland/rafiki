@@ -72,14 +72,6 @@ type agentToolsPane struct {
 	resp    *rafikiv1.ListAgentToolsResponse
 	seq     int
 
-	// carryServers, carryTools and carrySkills are the entries a refresh must
-	// re-apply to the new listing. A refresh replaces the listing, not the
-	// operator's choice.
-	carryServers []string
-	carryTools   []string
-	carrySkills  []string
-	carryValid   bool
-
 	sel         agentToolsChoice
 	origServers []string
 	origTools   []string
@@ -192,7 +184,9 @@ func agentSkillExists(resp *rafikiv1.ListAgentToolsResponse, name string) bool {
 
 // reset rebuilds the choice from explicit entries against resp. An entry the
 // listing does not have is kept as a not-here entry; a server entry may be a
-// name, a pattern or <server>/<tool>, and is resolved to what it matches.
+// name, a pattern or <server>/<tool>, and is resolved to what it matches. A
+// partial server whose entries cover every listed tool stays partial, so an
+// untouched selection never widens to the whole server.
 func (c *agentToolsChoice) reset(serverEntries, toolEntries, skillEntries []string) {
 	c.serverWhole = map[string]bool{}
 	c.serverTools = map[string]map[string]bool{}
@@ -233,28 +227,6 @@ func (c *agentToolsChoice) reset(serverEntries, toolEntries, skillEntries []stri
 			}
 			if !matched {
 				c.notHereServers = append(c.notHereServers, entry)
-			}
-		}
-		// A partial entry set that covers every tool of its server is that
-		// server chosen, so the same selection always serializes the same way.
-		for _, srv := range c.resp.GetServers() {
-			if c.serverWhole[srv.GetName()] {
-				continue
-			}
-			selected := c.serverTools[srv.GetName()]
-			if len(selected) == 0 || len(selected) != len(srv.GetTools()) {
-				continue
-			}
-			all := true
-			for _, t := range srv.GetTools() {
-				if !selected[t.GetName()] {
-					all = false
-					break
-				}
-			}
-			if all {
-				delete(c.serverTools, srv.GetName())
-				c.serverWhole[srv.GetName()] = true
 			}
 		}
 	}
@@ -657,6 +629,21 @@ func newAgentToolsPane(childID, childName string, claude bool) *agentToolsPane {
 	}
 }
 
+// agentChosenEntries is a listing's chosen lists as entries: a missing list
+// reads as everything, present lists are copied verbatim (empty is none), and a
+// claude agent has no chosen tools or skills list because it is not offered
+// those sections.
+func agentChosenEntries(resp *rafikiv1.ListAgentToolsResponse, fundi bool) (servers, tools, skills []string) {
+	servers = agentEntriesFromChosen(resp.GetChosenMcpServers())
+	tools = []string{agentSelectionAll}
+	skills = []string{agentSelectionAll}
+	if fundi {
+		tools = agentEntriesFromChosen(resp.GetChosenTools())
+		skills = agentEntriesFromChosen(resp.GetChosenSkills())
+	}
+	return servers, tools, skills
+}
+
 // installFirstListing opens the pane at the listing's chosen lists, which the
 // daemon fills with what the agent has now, so nothing looks changed until the
 // operator changes it.
@@ -664,13 +651,7 @@ func (p *agentToolsPane) installFirstListing(resp *rafikiv1.ListAgentToolsRespon
 	p.resp = resp
 	p.err = ""
 	p.loading = false
-	servers := agentEntriesFromChosen(resp.GetChosenMcpServers())
-	tools := []string{agentSelectionAll}
-	skills := []string{agentSelectionAll}
-	if p.fundi() {
-		tools = agentEntriesFromChosen(resp.GetChosenTools())
-		skills = agentEntriesFromChosen(resp.GetChosenSkills())
-	}
+	servers, tools, skills := agentChosenEntries(resp, p.fundi())
 	p.sel = newAgentToolsChoice(resp)
 	p.sel.reset(servers, tools, skills)
 	p.rebuildOriginals()
@@ -678,32 +659,48 @@ func (p *agentToolsPane) installFirstListing(resp *rafikiv1.ListAgentToolsRespon
 	p.clampCursor()
 }
 
-// installRefresh replaces the listing while keeping the current choice. Entries
-// the new listing does not have become not-here rows, so nothing the operator
-// picked is silently dropped.
+// installRefresh replaces the listing. A section the operator changed keeps
+// their entries; an untouched section takes the new listing's own chosen lists,
+// so a pattern that matches a newly listed server is not a change. The
+// originals come from the new listing's chosen lists, so an edit made before
+// the refresh is still an edit after it. Entries the new listing does not have
+// become not-here rows, so nothing the operator picked is silently dropped.
 func (p *agentToolsPane) installRefresh(resp *rafikiv1.ListAgentToolsResponse) {
-	servers, tools, skills := p.carryServers, p.carryTools, p.carrySkills
-	if !p.carryValid {
-		servers, tools, skills = p.sel.serverEntries(), p.sel.toolEntries(), p.sel.skillEntries()
+	changedServers := !slices.Equal(p.sel.serverEntries(), p.origServers)
+	changedTools := !slices.Equal(p.sel.toolEntries(), p.origTools)
+	changedSkills := !slices.Equal(p.sel.skillEntries(), p.origSkills)
+	servers, tools, skills := p.sel.serverEntries(), p.sel.toolEntries(), p.sel.skillEntries()
+	baseServers, baseTools, baseSkills := agentChosenEntries(resp, p.fundi())
+	if !changedServers {
+		servers = baseServers
+	}
+	if !changedTools {
+		tools = baseTools
+	}
+	if !changedSkills {
+		skills = baseSkills
 	}
 	p.resp = resp
 	p.err = ""
 	p.loading = false
-	p.carryValid = false
 	p.sel = newAgentToolsChoice(resp)
 	p.sel.reset(servers, tools, skills)
 	p.rebuildOriginals()
 	p.clampCursor()
 }
 
-// rebuildOriginals canonicalises the starting choice against the current
-// listing. A refresh replaces the listing (order, membership, tools), so the
-// originals changes() compares against must be rebuilt too or an untouched
-// selection can look changed.
+// rebuildOriginals canonicalises the listing's own chosen lists against the
+// current listing. A refresh replaces the listing (order, membership, tools),
+// so the originals changes() compares against must be rebuilt too or an
+// untouched selection can look changed, and an edit made before a refresh must
+// stay an edit after it.
 func (p *agentToolsPane) rebuildOriginals() {
-	p.origServers = append([]string{}, p.sel.serverEntries()...)
-	p.origTools = append([]string{}, p.sel.toolEntries()...)
-	p.origSkills = append([]string{}, p.sel.skillEntries()...)
+	servers, tools, skills := agentChosenEntries(p.resp, p.fundi())
+	orig := newAgentToolsChoice(p.resp)
+	orig.reset(servers, tools, skills)
+	p.origServers = append([]string{}, orig.serverEntries()...)
+	p.origTools = append([]string{}, orig.toolEntries()...)
+	p.origSkills = append([]string{}, orig.skillEntries()...)
 }
 
 func (p *agentToolsPane) clampCursor() {
@@ -1141,12 +1138,6 @@ func (c *Cockpit) handleAgentToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 	case "r":
 		if p.busy {
 			return nil
-		}
-		p.carryValid = p.resp != nil
-		if p.carryValid {
-			p.carryServers = p.sel.serverEntries()
-			p.carryTools = p.sel.toolEntries()
-			p.carrySkills = p.sel.skillEntries()
 		}
 		p.loading = true
 		p.err = ""
