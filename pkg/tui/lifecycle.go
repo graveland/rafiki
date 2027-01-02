@@ -561,13 +561,12 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 	// McpServers is the caller's declared server set (preset or profile),
 	// carried through the form unchanged: the form has no row for it, so
 	// leaving it off the wire would hand the spawn ALL servers instead of the
-	// narrowed set the caller resolved. A fundi fork leaves it off: the daemon
-	// copies the source's edited server set, and a profile-derived set would
-	// count as the caller stating that choice and drop that edit (the same rule
-	// the provider keys below follow). A claude fork keeps it, since the daemon
-	// does not copy a claude source's servers.
+	// narrowed set the caller resolved. A fork leaves it off: the daemon
+	// carries the source's server set onto the fork, and a profile-derived set
+	// would count as the caller stating that choice and drop it (the same rule
+	// the provider keys below follow).
 	var mcpServers *rafikiv1.StringList
-	if p.forkFrom == nil || p.kind == protocol.KindClaude {
+	if p.forkFrom == nil {
 		mcpServers = stringList(p.mcpServers)
 	}
 	req := &rafikiv1.SpawnRequest{

@@ -408,17 +408,19 @@ func (c *Controller) inheritForkAppendPrompt(ctx context.Context, req protocol.S
 	return req, nil
 }
 
-// copyForkToolSelection carries a person's fork source's operator-edited tool,
-// MCP server and skill lists onto the new spawn. A person's fork, a model switch
-// and a compacting fork are all this spawn, on every client; an agent's own fork
-// or spawn never copies the three, because its MCP servers come from its
-// parent's chain and its tools and skills from its preset, so an agent cannot
-// widen its own tools. Each list is copied only when the request does not state
-// that choice itself (see forkDeclaredSelection). The source must be a fundi
-// child of the same owner. A never-edited source has no edited server list to
-// copy, so its stored MCP chain is appended to the fork's own resolved chain
-// instead: the fork keeps the source's MCP restrictions as well as its own
-// preset or request limit, and can never widen either.
+// copyForkToolSelection carries a person's fork source's operator edits onto
+// the new spawn. A person's fork, a model switch and a compacting fork are all
+// this spawn, on every client; an agent's own fork or spawn never copies
+// anything, because its MCP servers come from its parent's chain and its tools
+// and skills from its preset, so an agent cannot widen its own tools. Each
+// choice is copied only when the request does not state it itself (see
+// forkDeclaredSelection). The source must belong to the same owner; a fundi
+// source contributes its edited tool, MCP server and skill lists, a claude
+// source contributes only its MCP server set, and a script source nothing. A
+// never-edited source has no edited server list, so its MCP chain is prepended
+// before the fork's own resolved sets instead: the fork keeps the source's MCP
+// restrictions as well as its own preset or request limit, never widens
+// either, and its own last set still decides a model's mcp_servers default.
 func (c *Controller) copyForkToolSelection(ctx context.Context, req *protocol.SpawnRequest, forkSourceChild string, owner users.Identity, declared forkDeclaredChoice) {
 	if req.SpawnedByAgent || forkSourceChild == "" || req.Kind != protocol.KindFundi {
 		return
@@ -473,10 +475,11 @@ type forkToolLists struct {
 	mcpChain   [][]string
 }
 
-// forkSourceToolLists reads the edited tool, MCP server and skill lists a fork
-// copies: the in-memory row when this daemon holds it (the freshest copy, and
-// the only one on a daemon with no database), else the durable row, so a closed
-// or unloaded source still carries its edits.
+// forkSourceToolLists reads what a fork copies from its source: the edited
+// tool, MCP server and skill lists, and the source's MCP chain derived the way
+// every reader derives it. The in-memory row wins when this daemon holds it (the
+// freshest copy, and the only one on a daemon with no database); otherwise the
+// durable row answers, so a closed or unloaded source still carries its sets.
 func (c *Controller) forkSourceToolLists(ctx context.Context, childID string) (owner, kind string, lists forkToolLists, ok bool) {
 	if c.st != nil {
 		if snap, live := c.st.Get(childID); live {

@@ -889,11 +889,11 @@ func TestForkCarriesTheOperatorsToolSelection(t *testing.T) {
 	ck.EqDeep([]string{"read"}, psnap.ToolSet, "a fork under a preset still copies the source's tools edit")
 }
 
-// TestForkCopySkipsAForeignOrClaudeSource pins the copy's own guards: only a
+// TestForkCopyRespectsOwnerKindAndScriptSources pins the copy's own guards: only a
 // source of the same owner copies, a claude source carries only its MCP server
 // set (the edited tool and skill lists stay fundi-only), and a script source
 // carries nothing.
-func TestForkCopySkipsAForeignOrClaudeSource(t *testing.T) {
+func TestForkCopyRespectsOwnerKindAndScriptSources(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctrl := secretTestController(nil)
 	ctrl.st.Insert(&childstore.Session{

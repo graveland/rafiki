@@ -2533,11 +2533,11 @@ func TestCreateClaudeToolFlagsWithInteractiveOpenTheFormPrefilled(t *testing.T) 
 		"an absent declaration stays absent")
 }
 
-// TestResolveCreateMCPServersForkOmitsProfileAndPresetSets pins F4: a fundi
-// fork or switch sends only an explicit --mcp-servers, because the daemon
-// copies the source's edited server set and a profile- or preset-derived choice
-// would count as the caller stating that choice and drop that edit. Non-fork
-// spawns, claude forks and script children keep their existing chains.
+// TestResolveCreateMCPServersForkOmitsProfileAndPresetSets pins F4: a fork or
+// switch sends only an explicit --mcp-servers, because the daemon carries the
+// source's server set and a profile- or preset-derived choice would count as
+// the caller stating that choice and drop it. Non-fork spawns keep the resolved
+// chain; a script child sends no profile default either.
 func TestResolveCreateMCPServersForkOmitsProfileAndPresetSets(t *testing.T) {
 	c := assert.NewAborting(t)
 	profileSet := []string{"github"}
@@ -2560,8 +2560,8 @@ func TestResolveCreateMCPServersForkOmitsProfileAndPresetSets(t *testing.T) {
 	c.Nil(resolveCreateMCPServers(plain, nil, presetSet, true, &profileSet), "a preset's set leaves the field absent")
 	c.EqDeep(flag, resolveCreateMCPServers(plain, &flag, presetSet, true, &profileSet), "the flag wins")
 	claudeFork := protocol.SpawnRequest{Kind: protocol.KindClaude, ForkFrom: &protocol.ForkFrom{ChildID: "c_src"}}
-	c.EqDeep(profileSet, resolveCreateMCPServers(claudeFork, nil, nil, false, &profileSet),
-		"a claude fork keeps the profile set the daemon does not copy over")
+	c.Nil(resolveCreateMCPServers(claudeFork, nil, nil, false, &profileSet),
+		"a fork of any kind sends no profile set; the daemon carries the source's")
 	script := protocol.SpawnRequest{Kind: protocol.KindScript}
 	c.Nil(resolveCreateMCPServers(script, nil, nil, false, &profileSet), "a script child sends no profile set")
 }

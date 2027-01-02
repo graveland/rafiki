@@ -1302,10 +1302,10 @@ func TestForkAndSwitchSpawnRequestsCarryOnlyExplicitProviderKeys(t *testing.T) {
 	ck.EqDiff(map[string]string{"openrouter": "personal"}, req.GetProviderKeys().GetKeys(), "explicit key rides the switch")
 }
 
-// TestFundiForkOmitsProfileMCPServers pins that a fundi fork sends no
-// profile-derived mcp_servers: the daemon copies the source's edited server
-// set, and a profile set would count as the caller stating that choice and drop
-// that edit. An ordinary spawn and a claude fork keep the resolved set.
+// TestFundiForkOmitsProfileMCPServers pins that a fork sends no
+// profile-derived mcp_servers: the daemon carries the source's server set, and
+// a profile set would count as the caller stating that choice and drop it. An
+// ordinary spawn keeps the resolved set.
 func TestFundiForkOmitsProfileMCPServers(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := &Cockpit{}
@@ -1323,6 +1323,5 @@ func TestFundiForkOmitsProfileMCPServers(t *testing.T) {
 		kind: protocol.KindClaude, cwd: "/tmp", mcpServers: &profileSet,
 		forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
 	})
-	ck.Require().NotNil(claudeFork.GetMcpServers(), "a claude fork keeps the resolved set")
-	ck.EqDeep([]string{"github"}, claudeFork.GetMcpServers().GetItems(), "claude fork set")
+	ck.Nil(claudeFork.GetMcpServers(), "a fork of any kind sends no profile mcp_servers")
 }

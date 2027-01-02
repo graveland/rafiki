@@ -684,16 +684,14 @@ func parseCreateMCPServersFlag(cmd *cobra.Command) (*[]string, error) {
 	return set, nil
 }
 
-// resolveCreateMCPServers picks the MCP server set a create sends. On a fundi
-// fork or switch only an explicit --mcp-servers rides: the daemon copies the
-// source's edited server set, and a profile- or preset-derived choice would
-// count as the caller stating that choice and drop the operator's edit (the
-// rule provider keys follow). A claude fork keeps the resolved chain, since the
-// daemon does not copy a claude source's servers. A script child has no MCP
-// tools, so no profile default rides it either. Every other spawn uses
-// resolveMCPServers.
+// resolveCreateMCPServers picks the MCP server set a create sends. On a fork
+// or switch only an explicit --mcp-servers rides: the daemon carries the
+// source's server set onto the fork, and a profile- or preset-derived choice
+// would count as the caller stating that choice and drop it (the rule provider
+// keys follow). A script child has no MCP tools, so no profile default rides it
+// either. Every other spawn uses resolveMCPServers.
 func resolveCreateMCPServers(req protocol.SpawnRequest, flagSet *[]string, presetSet []string, presetSetStated bool, profileSet *[]string) []string {
-	if req.Kind == protocol.KindScript || (spawnCarriesSource(req) && req.Kind != protocol.KindClaude) {
+	if req.Kind == protocol.KindScript || spawnCarriesSource(req) {
 		if flagSet != nil {
 			return *flagSet
 		}
@@ -703,13 +701,13 @@ func resolveCreateMCPServers(req protocol.SpawnRequest, flagSet *[]string, prese
 }
 
 // resolveMCPServers picks the MCP server set an ordinary create sends (see
-// resolveCreateMCPServers for the fork, script and claude-fork rules):
-// --mcp-servers, then the named preset's set, then the profile's
-// `mcp_servers` key, then absent (the daemon's default, all). A preset that
-// sets the field wins over the profile, and the request then leaves the field
-// ABSENT: the daemon applies the preset's own set as a chain link, and sending
-// the profile's set too would intersect the two instead. A nil result means
-// absent; a non-nil empty slice is the explicit empty set (none).
+// resolveCreateMCPServers for the fork and script rules): --mcp-servers, then
+// the named preset's set, then the profile's `mcp_servers` key, then absent
+// (the daemon's default, all). A preset that sets the field wins over the
+// profile, and the request then leaves the field ABSENT: the daemon applies
+// the preset's own set as a chain link, and sending the profile's set too
+// would intersect the two instead. A nil result means absent; a non-nil empty
+// slice is the explicit empty set (none).
 func resolveMCPServers(flagSet *[]string, presetSet []string, presetSetStated bool, profileSet *[]string) []string {
 	if flagSet != nil {
 		return *flagSet
@@ -1773,9 +1771,9 @@ func runCreate(cmd *cobra.Command, args []string) error {
 	// the field leaves the request absent so the daemon applies the preset's
 	// own set. A script child has no MCP tools, so an ambient profile default
 	// must not ride it; an explicit flag still travels to the daemon's refusal.
-	// A fundi fork or switch sends ONLY an explicit --mcp-servers: the daemon
-	// copies the source's edited server set, and a profile- or preset-derived
-	// choice would count as the caller stating that choice and drop that edit.
+	// A fork or switch sends ONLY an explicit --mcp-servers: the daemon carries
+	// the source's server set onto the fork, and a profile- or preset-derived
+	// choice would count as the caller stating that choice and drop it.
 	if req.Kind == protocol.KindScript {
 		if flagMCPServers != nil {
 			req.MCPServers = *flagMCPServers
