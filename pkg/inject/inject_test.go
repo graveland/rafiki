@@ -29,7 +29,7 @@ func TestClassifyRoundTripsEveryKind(t *testing.T) {
 		inject.KindSubagent, inject.KindHeartbeat, inject.KindJob,
 		inject.KindMemory, inject.KindSchedule, inject.KindExecutor, inject.KindScript,
 		inject.KindNote, inject.KindMessage, inject.KindQuestion,
-		inject.KindNotification, inject.KindDaemonRestart,
+		inject.KindNotification, inject.KindDaemonRestart, inject.KindTools,
 		inject.KindRateLimit, inject.KindBudget, inject.KindContext,
 		inject.KindPins, inject.KindHandover, inject.KindContextUsage,
 		inject.KindClock, inject.KindCompacted,
@@ -117,6 +117,7 @@ func TestLabelNamesEveryKind(t *testing.T) {
 	c.Eq("message", inject.Label(inject.KindMessage), "message label")
 	c.Eq("compaction summary", inject.Label(inject.KindCompactionSummary), "compaction summary label")
 	c.Eq("question", inject.Label(inject.KindQuestion), "question label")
+	c.Eq("tools", inject.Label(inject.KindTools), "tools label")
 	c.Eq("pins", inject.Label(inject.KindPins), "pins label")
 	c.Eq("hand-over", inject.Label(inject.KindHandover), "hand-over label")
 	c.Eq("clock", inject.Label(inject.KindClock), "clock label")

@@ -7,6 +7,8 @@ import (
 
 	"google.golang.org/protobuf/reflect/protoreflect"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
+	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventconv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -234,4 +236,48 @@ func TestBlocksFromMsgRendersOpaqueByType(t *testing.T) {
 	c.NotNil(shorthand, "block 4 is %T, want a tool_result", blocks[4].Block)
 	c.Len(shorthand.GetContent(), 1, "string content is one text block")
 	c.Eq("shorthand", shorthand.GetContent()[0].GetText().GetText(), "string tool result text")
+}
+
+// TestCallToolBlockShowsTheToolItNames pins the one place a client's view of a
+// call_tool call is decided. The stored block keeps what the model wrote, and
+// the durable event every reader is built from (the history read and the live
+// publish both convert a node this way) names the tool the call called.
+func TestCallToolBlockShowsTheToolItNames(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	storedInput := json.RawMessage(`{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}}`)
+	stored := msg.Message{Role: msg.Assistant, Content: []msg.Block{
+		msg.ToolUse{ID: "tu_1", Name: calltool.Name, Input: storedInput},
+	}}
+	n := &conv.Node{Ref: conv.Ref{Ordinal: 2}, Msg: stored, StopReason: "tool_use"}
+
+	ev := eventconv.EventFromNode("child-1", n)
+	blocks := ev.GetAssistantMessage().GetContent()
+	c.Require().Len(blocks, 1, "one block")
+	tu := blocks[0].GetToolUse()
+	c.Require().NotNil(tu, "a tool_use block")
+	c.Eq("tu_1", tu.GetId(), "the id the result answers")
+	c.Eq("mcp__linear__get_issue", tu.GetName(), "the tool the call named")
+	c.Eq(`{"id":"LIN-1"}`, tu.GetInputJson(), "that tool's arguments")
+
+	// The stored block is never rewritten: it says what the model wrote.
+	kept := stored.Content[0].(msg.ToolUse)
+	c.Eq(calltool.Name, kept.Name, "the stored name")
+	c.Eq(string(storedInput), string(kept.Input), "the stored input")
+
+	// A call to an ordinary tool passes through untouched.
+	plain := eventconv.BlocksFromMsg(msg.Message{Role: msg.Assistant, Content: []msg.Block{
+		msg.ToolUse{ID: "tu_2", Name: "bash", Input: json.RawMessage(`{"command":"ls"}`)},
+	}})
+	c.Require().Len(plain, 1, "one block")
+	c.Eq("bash", plain[0].GetToolUse().GetName(), "an ordinary call keeps its name")
+	c.Eq(`{"command":"ls"}`, plain[0].GetToolUse().GetInputJson(), "an ordinary call keeps its arguments")
+
+	// A call_tool input that names nothing yet is shown as written.
+	broken := eventconv.BlocksFromMsg(msg.Message{Role: msg.Assistant, Content: []msg.Block{
+		msg.ToolUse{ID: "tu_3", Name: calltool.Name, Input: json.RawMessage(`{"arguments":{}}`)},
+	}})
+	c.Require().Len(broken, 1, "one block")
+	c.Eq(calltool.Name, broken[0].GetToolUse().GetName(), "an unwrappable call keeps its own name")
+	c.Eq(`{"arguments":{}}`, broken[0].GetToolUse().GetInputJson(), "and its own input")
 }

@@ -48,9 +48,24 @@ var ErrResumeCapExceeded = errors.New("agentloop: resume attempt cap exceeded; c
 // return a deterministic order across calls (any stable order) — a reordered
 // tools array silently busts the Anthropic prompt-cache prefix; prefix_hash
 // on captured turns is the drift detector.
+//
+// Definitions is read before every model call rather than once per run: a
+// compaction inside Continue can rebuild the tool list, and the next call must
+// send the new one.
 type ToolSet interface {
 	Definitions() []msg.ToolDef
 	Execute(ctx context.Context, name string, input json.RawMessage) (toolmeta.Result, error)
+}
+
+// CallResolver is an optional ToolSet extension: it maps the call the model
+// wrote to the call to run. An error is the call's failed result.
+//
+// It is applied to a tool_use response before the loop looks at the batch, so
+// the exclusivity rule, the events and the executed tool all see the real
+// name. The persisted assistant message is never rewritten: the conversation
+// keeps what the model wrote.
+type CallResolver interface {
+	ResolveCall(name string, input json.RawMessage) (string, json.RawMessage, error)
 }
 
 // Events are optional, nil-safe observation callbacks plus a couple of
@@ -339,6 +354,14 @@ type orphan struct {
 	input json.RawMessage
 }
 
+// Complete reports whether history ends in a finished turn: the last
+// assistant message is the last row, calls no tool and stopped with end_turn.
+// It reads the same way Resume decides a conversation is already complete.
+func Complete(history []*convpkg.Node) bool {
+	_, clean := analyzeOrphans(history)
+	return clean != nil
+}
+
 // analyzeOrphans finds tool_use blocks of the last assistant message that
 // have no tool_result row anywhere after it (in block order). When the last
 // assistant message is a clean end-of-conversation text (no tool_use, final
@@ -392,14 +415,12 @@ func analyzeOrphans(history []*convpkg.Node) ([]orphan, *string) {
 // drive is the shared loop body: Continue with tools, execute any requested
 // batch, persist results per tool in tool_use order, repeat until end_turn.
 // opts are extra llm.SendOptions forwarded to every Continue call, after
-// llm.WithTools(defs) (built once, loop-invariant, matching defs above it) so
-// a caller-supplied option can override tools if it ever needs to.
+// llm.WithTools(defs) (read fresh for each call by toolOpts) so a
+// caller-supplied option can override tools if it ever needs to.
 //
 // A turn that would otherwise run past its guardrail (the iteration cap, or
 // ev.ShouldStop) never gets hard-killed: see wrapUp.
 func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Events, opts ...llm.SendOption) (*Result, error) {
-	defs := tools.Definitions()
-	baseOpts := append([]llm.SendOption{llm.WithTools(defs)}, opts...)
 	limit := ev.maxIterations()
 	var stats Stats
 	baseCap := conv.OutputCap()
@@ -408,11 +429,11 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 	for iteration := 1; limit <= 0 || iteration <= limit; iteration++ {
 		stats.Iterations = iteration
 		start := time.Now()
-		turnOpts := baseOpts
+		turnOpts := toolOpts(tools, opts)
 		if bumped > 0 {
-			// Append last so it overrides any baseOpts max_tokens (WithMaxTokens
+			// Append last so it overrides any turnOpts max_tokens (WithMaxTokens
 			// is a SendOption, and later options win for same-field config).
-			turnOpts = append(append([]llm.SendOption{}, baseOpts...), llm.WithMaxTokens(bumped))
+			turnOpts = append(turnOpts, llm.WithMaxTokens(bumped))
 		}
 		var assistantRow store.Appended
 		resp, err := continueWithRetry(ctx, conv, persistedInto(turnOpts, &assistantRow)...)
@@ -454,13 +475,14 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 			if len(toolUses) == 0 {
 				return &Result{Stats: stats}, errors.New("agentloop: tool_use stop with no tool_use blocks")
 			}
+			resolveCalls(tools, toolUses)
 
 			stop, reason := ev.shouldStop()
 			if !stop && iteration == limit {
 				stop, reason = true, fmt.Sprintf("maximum tool iterations (%d) reached", limit)
 			}
 			if stop {
-				return wrapUp(ctx, conv, ev, baseOpts, toolUses, reason, iteration, &stats)
+				return wrapUp(ctx, conv, ev, toolOpts(tools, opts), toolUses, reason, iteration, &stats)
 			}
 
 			stats.ToolCalls += len(toolUses)
@@ -534,6 +556,13 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 	return &Result{Stats: stats}, fmt.Errorf("agentloop: exceeded maximum tool iterations (%d)", limit)
 }
 
+// toolOpts builds one model call's options. The definitions are read fresh for
+// every call: a compaction inside Continue can rebuild the tool list, and a
+// list read once per run would keep sending the old one until the turn ended.
+func toolOpts(tools ToolSet, opts []llm.SendOption) []llm.SendOption {
+	return append([]llm.SendOption{llm.WithTools(tools.Definitions())}, opts...)
+}
+
 // wrapUp ends a turn that hit its iteration cap or ShouldStop guardrail while
 // the model still had pending tool_use blocks. Rather than executing those
 // tools and looping again, or returning a bare Go error the model never sees,
@@ -589,6 +618,28 @@ type toolUse struct {
 	id    string
 	name  string
 	input json.RawMessage
+	// err is a resolution failure: the call never reaches a tool, and its
+	// result is this error.
+	err error
+}
+
+// resolveCalls applies the ToolSet's CallResolver, when it has one, to every
+// use of a batch, in the order the model wrote them. A refused resolution is
+// recorded on the use rather than ending the turn: the other calls in the
+// batch still run, and the model reads the reason as that call's error.
+func resolveCalls(tools ToolSet, uses []toolUse) {
+	resolver, ok := tools.(CallResolver)
+	if !ok {
+		return
+	}
+	for i := range uses {
+		name, input, err := resolver.ResolveCall(uses[i].name, uses[i].input)
+		if err != nil {
+			uses[i].err = err
+			continue
+		}
+		uses[i].name, uses[i].input = name, input
+	}
 }
 
 // Notices for a response cut off by the output token limit. They follow Claude
@@ -721,10 +772,16 @@ func executeBatch(ctx context.Context, conv userRowAppender, tools ToolSet, ev *
 
 				var result toolmeta.Result
 				var err error
-				if use.name == "" {
+				switch {
+				case use.err != nil:
+					// A call the resolver refused never reaches a tool. Its
+					// failure is the result, exactly as a tool's own error is.
+					err = use.err
+					result.Text = fmt.Sprintf("Error executing tool: %v", err)
+				case use.name == "":
 					result.Text = "tool call had an empty name — this was a model hallucination; re-issue the call with a valid tool name"
 					err = errors.New("empty tool name")
-				} else {
+				default:
 					tctx := toolmeta.WithToolCallID(gctx, use.id)
 					result, err = tools.Execute(tctx, use.name, use.input)
 					if err != nil && result.Text == "" {

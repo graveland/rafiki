@@ -5,6 +5,8 @@ package agentloop
 import (
 	"encoding/json"
 	"fmt"
+
+	"go.graveland.dev/rafiki/pkg/calltool"
 )
 
 // InterruptedSentinel prefixes every synthetic tool_result injected by
@@ -27,7 +29,14 @@ const interruptedInputEcho = 1024
 // orphaned tool_use: sentinel, tool name, truncated input echo, directive
 // guidance. No timestamps — the block is a typed constant shape; resume
 // metadata belongs on the turn row, not in the prompt.
+//
+// A call the model wrote through call_tool is reported under the tool it
+// names, with that tool's arguments echoed, so the agent re-issues the call it
+// actually meant to make.
 func InterruptedToolResult(name string, input json.RawMessage) string {
+	if real, args, ok := calltool.Unwrap(name, input); ok {
+		name, input = real, args
+	}
 	echo := string(input)
 	if len(echo) > interruptedInputEcho {
 		echo = echo[:interruptedInputEcho] + "…(truncated)"

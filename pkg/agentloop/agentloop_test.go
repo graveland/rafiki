@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/llm/llmtest"
@@ -1221,4 +1222,297 @@ func TestEndsTurnMakesNoFurtherModelCall(t *testing.T) {
 	c.Len(rows, 3)
 	c.StrContains(rows[2], "toolu_compact")
 	c.StrContains(rows[2], "result of compact")
+}
+
+// ---- call_tool: the call the model wrote, run under its own name ----------
+
+// respCallTool is a turn whose model reached "alpha" through call_tool, the
+// way it calls a tool an operator added after spawn.
+const respCallTool = `{"id":"msg_ct","type":"message","role":"assistant","model":"m",
+ "content":[{"type":"tool_use","id":"toolu_ct","name":"call_tool","input":{"name":"alpha","arguments":{"k":"a"}}}],
+ "stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":8}}`
+
+// respCallToolCompactBesideAlpha asks for compact through call_tool in a
+// batch with another call, which the exclusivity rule must see through.
+const respCallToolCompactBesideAlpha = `{"id":"msg_ct","type":"message","role":"assistant","model":"m",
+ "content":[{"type":"tool_use","id":"toolu_ct","name":"call_tool","input":{"name":"compact","arguments":{"handover":"state"}}},
+            {"type":"tool_use","id":"toolu_alpha","name":"alpha","input":{}}],
+ "stop_reason":"tool_use","usage":{"input_tokens":20,"output_tokens":8}}`
+
+// resolvingTools is a ToolSet with a CallResolver, the shape a registry that
+// owns call_tool has.
+type resolvingTools struct {
+	mu       sync.Mutex
+	executed []string
+	inputs   []json.RawMessage
+	resolve  func(name string, input json.RawMessage) (string, json.RawMessage, error)
+}
+
+func (r *resolvingTools) Definitions() []msg.ToolDef {
+	return []msg.ToolDef{
+		{Name: calltool.Name, Description: "Call a tool by name", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "alpha", Description: "Alpha", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+}
+
+func (r *resolvingTools) Execute(_ context.Context, name string, input json.RawMessage) (toolmeta.Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.executed = append(r.executed, name)
+	r.inputs = append(r.inputs, input)
+	return toolmeta.Result{Text: "result of " + name}, nil
+}
+
+func (r *resolvingTools) ResolveCall(name string, input json.RawMessage) (string, json.RawMessage, error) {
+	return r.resolve(name, input)
+}
+
+func (r *resolvingTools) executedNames() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string{}, r.executed...)
+}
+
+func (r *resolvingTools) executedInputs() []json.RawMessage {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]json.RawMessage{}, r.inputs...)
+}
+
+// unwrapResolve is the mapping a registry installs: a call the model wrote
+// through call_tool runs the tool it names, and every other call runs as
+// written.
+func unwrapResolve(name string, input json.RawMessage) (string, json.RawMessage, error) {
+	if real, args, ok := calltool.Unwrap(name, input); ok {
+		return real, args, nil
+	}
+	return name, input, nil
+}
+
+// toolResultsOf returns every tool_result block in history, in order.
+func toolResultsOf(t *testing.T, hist []*conv.Node) []msg.ToolResult {
+	t.Helper()
+	var out []msg.ToolResult
+	for _, n := range hist {
+		for _, b := range n.Msg.Content {
+			if tr, ok := b.(msg.ToolResult); ok {
+				out = append(out, tr)
+			}
+		}
+	}
+	return out
+}
+
+func firstTextOf(tr msg.ToolResult) string {
+	for _, b := range tr.Content {
+		if text, ok := b.(msg.Text); ok {
+			return text.Text
+		}
+	}
+	return ""
+}
+
+func TestCallResolverRunsTheNamedTool(t *testing.T) {
+	c := assert.NewAborting(t)
+	conv := newMemConv(t, &scriptedSender{scripts: []string{respCallTool, respEndTurn}})
+	tools := &resolvingTools{resolve: unwrapResolve}
+
+	var calls, starts, ends []string
+	var calledInput json.RawMessage
+	ev := &Events{
+		OnToolCall: func(name string, input json.RawMessage) {
+			calls = append(calls, name)
+			calledInput = input
+		},
+		OnToolStart: func(_, name string, _ json.RawMessage) { starts = append(starts, name) },
+		OnToolEnd:   func(_, name string, _ toolmeta.Result, _ error) { ends = append(ends, name) },
+	}
+
+	result, err := Run(context.Background(), conv, tools, ev, llm.UserText("hi"))
+	c.Require().NoError(err, "Run")
+	c.Eq("final analysis", result.Text, "Text =")
+	c.EqDeep([]string{"alpha"}, tools.executedNames(), "the tool that ran")
+	c.Require().Len(tools.executedInputs(), 1, "arguments the tool saw")
+	c.Eq(`{"k":"a"}`, string(tools.executedInputs()[0]), "arguments are the real tool's")
+	c.EqDeep([]string{"alpha"}, calls, "OnToolCall names the resolved tool")
+	c.EqDeep([]string{"alpha"}, starts, "OnToolStart names the resolved tool")
+	c.EqDeep([]string{"alpha"}, ends, "OnToolEnd names the resolved tool")
+	c.Eq(`{"k":"a"}`, string(calledInput), "OnToolCall carries the real arguments")
+}
+
+func TestCallResolverErrorIsAFailedResult(t *testing.T) {
+	c := assert.NewAborting(t)
+	conv := newMemConv(t, &scriptedSender{scripts: []string{respCallTool, respEndTurn}})
+	refused := errors.New("call_tool: no tool named alpha")
+	tools := &resolvingTools{resolve: func(string, json.RawMessage) (string, json.RawMessage, error) {
+		return "", nil, refused
+	}}
+
+	var gotErr error
+	var gotText string
+	ev := &Events{OnToolResult: func(_ string, result toolmeta.Result, err error) {
+		gotErr = err
+		gotText = result.Text
+	}}
+
+	result, runErr := Run(context.Background(), conv, tools, ev, llm.UserText("hi"))
+	c.Require().NoError(runErr, "a refused call must not end the turn")
+	c.Eq("final analysis", result.Text, "the loop went on to the next model call")
+	c.Len(tools.executedNames(), 0, "a refused call never reaches a tool")
+	c.Eq(refused, gotErr, "OnToolResult reports the failure")
+	c.Eq("Error executing tool: call_tool: no tool named alpha", gotText, "result text")
+
+	hist, histErr := conv.History(context.Background())
+	c.Require().NoError(histErr)
+	results := toolResultsOf(t, hist)
+	c.Require().Len(results, 1, "one tool_result row")
+	c.True(results[0].IsError, "marked as an error")
+	c.Eq("Error executing tool: call_tool: no tool named alpha", firstTextOf(results[0]), "persisted result text")
+}
+
+func TestCallToolCompactBesideAnotherCallIsExclusive(t *testing.T) {
+	c := assert.NewAborting(t)
+	conv := newMemConv(t, &scriptedSender{scripts: []string{respCallToolCompactBesideAlpha, respEndTurn}})
+	tools := &resolvingTools{resolve: unwrapResolve}
+
+	result, err := Run(context.Background(), conv, tools,
+		&Events{ExclusiveTools: map[string]bool{"compact": true}}, llm.UserText("go"))
+	c.Require().NoError(err, "Run")
+	c.Eq("final analysis", result.Text, "the loop went on")
+	c.Len(tools.executedNames(), 0, "nothing in the batch ran")
+
+	hist, histErr := conv.History(context.Background())
+	c.Require().NoError(histErr)
+	results := toolResultsOf(t, hist)
+	c.Require().Len(results, 2, "one refusal per call")
+	for _, tr := range results {
+		c.True(tr.IsError, "refused as an error")
+		c.Eq("compact must be the only tool call in its response; nothing in this response was run. Call it again on its own.", firstTextOf(tr), "refusal text")
+	}
+}
+
+func TestCallToolLeavesTheStoredAssistantBlockVerbatim(t *testing.T) {
+	c := assert.NewAborting(t)
+	pool := testPool(t)
+	sender := &scriptedSender{scripts: []string{respCallTool, respEndTurn}}
+	tools := &resolvingTools{resolve: unwrapResolve}
+	conv := newConv(t, pool, sender)
+
+	_, err := Run(context.Background(), conv, tools, nil, llm.UserText("go"))
+	c.Require().NoError(err, "Run")
+	c.EqDeep([]string{"alpha"}, tools.executedNames(), "the resolved tool ran")
+
+	rows := messageRows(t, pool, conv.ID)
+	c.Require().Len(rows, 4, "rows = %d:\n%s", len(rows), strings.Join(rows, "\n"))
+	c.StrContains(rows[1], `"call_tool"`, "the stored assistant block keeps the name the model wrote")
+	c.StrContains(rows[1], `"arguments"`, "the stored assistant block keeps the input the model wrote")
+	c.StrContains(rows[2], "result of alpha", "the result belongs to the resolved tool")
+}
+
+// shiftingTools adds a definition on its second Definitions call, which is what
+// a compaction inside Continue does to a registry's tool list.
+type shiftingTools struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *shiftingTools) Definitions() []msg.ToolDef {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	defs := []msg.ToolDef{{Name: "alpha", Description: "Alpha", InputSchema: json.RawMessage(`{"type":"object"}`)}}
+	if s.calls > 1 {
+		defs = append(defs, msg.ToolDef{Name: "beta", Description: "Beta", InputSchema: json.RawMessage(`{"type":"object"}`)})
+	}
+	return defs
+}
+
+func (s *shiftingTools) Execute(_ context.Context, name string, _ json.RawMessage) (toolmeta.Result, error) {
+	return toolmeta.Result{Text: "result of " + name}, nil
+}
+
+func TestDefinitionsAreReadBeforeEveryModelCall(t *testing.T) {
+	c := assert.NewAborting(t)
+	sender := &trackingSender{scripts: []string{respTwoTools, respEndTurn}}
+	conv := newMemConv(t, sender)
+
+	_, err := Run(context.Background(), conv, &shiftingTools{}, nil, llm.UserText("go"))
+	c.Require().NoError(err, "Run")
+
+	all := sender.allParams()
+	c.Require().Len(all, 2, "one model call per iteration")
+	c.Require().Len(all[0].Tools, 1, "the first call sends the list as it stood")
+	c.Eq("alpha", all[0].Tools[0].Name, "the first call's tool")
+	c.Require().Len(all[1].Tools, 2, "the second call sends the list rebuilt during the run")
+	c.Eq("alpha", all[1].Tools[0].Name, "the second call's first tool")
+	c.Eq("beta", all[1].Tools[1].Name, "a definition added mid-run reaches the next call")
+}
+
+func TestComplete(t *testing.T) {
+	reply := func(stop string, blocks ...msg.Block) *conv.Node {
+		return &conv.Node{Msg: msg.Message{Role: msg.Assistant, Content: blocks}, StopReason: stop}
+	}
+	message := func(text string) *conv.Node {
+		return &conv.Node{Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}}}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		history []*conv.Node
+		want    bool
+	}{
+		{
+			name:    "an end_turn reply as the last row",
+			history: []*conv.Node{message("hi"), reply("end_turn", msg.Text{Text: "done"})},
+			want:    true,
+		},
+		{
+			name:    "an end_turn reply with a message after it",
+			history: []*conv.Node{reply("end_turn", msg.Text{Text: "done"}), message("again")},
+			want:    false,
+		},
+		{
+			name:    "a tool call",
+			history: []*conv.Node{reply("tool_use", msg.ToolUse{ID: "tu_1", Name: "bash", Input: json.RawMessage(`{}`)})},
+			want:    false,
+		},
+		{
+			name: "a tool call answered by a result",
+			history: []*conv.Node{
+				reply("tool_use", msg.ToolUse{ID: "tu_1", Name: "bash", Input: json.RawMessage(`{}`)}),
+				{Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.ToolResult{ToolUseID: "tu_1"}}}},
+			},
+			want: false,
+		},
+		{
+			name:    "a reply that still calls a tool",
+			history: []*conv.Node{reply("end_turn", msg.Text{Text: "done"}, msg.ToolUse{ID: "tu_1", Name: "bash", Input: json.RawMessage(`{}`)})},
+			want:    false,
+		},
+		{
+			name:    "a reply truncated by the output limit",
+			history: []*conv.Node{reply("max_tokens", msg.Text{Text: "cut off"})},
+			want:    false,
+		},
+		{
+			name:    "an unknown stop reason",
+			history: []*conv.Node{reply("", msg.Text{Text: "hmm"})},
+			want:    false,
+		},
+		{
+			name:    "no assistant message at all",
+			history: []*conv.Node{message("hi")},
+			want:    false,
+		},
+		{
+			name:    "an empty history",
+			history: nil,
+			want:    false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			c.Eq(tc.want, Complete(tc.history), "Complete")
+		})
+	}
 }

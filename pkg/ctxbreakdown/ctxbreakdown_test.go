@@ -13,8 +13,10 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/anthropicreq"
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/ctxbreakdown"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 	"go.graveland.dev/rafiki/pkg/slashcmd"
@@ -934,4 +936,91 @@ func TestLargestTokensFloorShare(t *testing.T) {
 		{Ordinal: 0, Label: "user", Bytes: 100, Tokens: 25},
 		{Ordinal: 1, Label: "user", Bytes: 40, Tokens: 10},
 	}, rep.Largest, "Largest tokens are the block's share of its group")
+}
+
+// toolNoticeFrame renders a tool-change notice the way the daemon delivers it:
+// one rafiki envelope carrying the rendered body.
+func toolNoticeFrame(t *testing.T, n calltool.Notice) string {
+	t.Helper()
+	frame, err := inject.Render(inject.KindTools, n.Render())
+	assert.NewAborting(t).NoError(err, "render tools frame")
+	return frame
+}
+
+// noticeDefBytes is the size of a definition line as the notice carries it.
+func noticeDefBytes(t *testing.T, d calltool.Def) int64 {
+	t.Helper()
+	c := assert.NewAborting(t)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	c.NoError(enc.Encode(d), "encode definition")
+	return int64(buf.Len() - 1) // Encode ends its line with a newline
+}
+
+func TestInjectedToolNoticeCountsAddedToolsAsDefinitions(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	def := calltool.Def{
+		Name:        "mcp__linear__get_issue",
+		Description: "Get one issue",
+		Parameters:  json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`),
+	}
+	frame := toolNoticeFrame(t, calltool.Notice{Added: []calltool.Def{def}, Removed: []string{"bash"}})
+
+	n := textNode(0, msg.User, frame)
+	n.Origin = conv.OriginFundi
+
+	rep, err := ctxbreakdown.Measure([]byte(`{}`), []*conv.Node{n}, 0)
+	c.NoError(err, "Measure")
+
+	linear := findGroup(rep, "overhead", "tools", "linear")
+	c.Require().NotNil(linear, "an added mcp__linear__ tool is a tool definition under its server")
+	c.Eq(1, linear.Count, "tool definition count")
+	getIssue := findItem(linear, "get_issue")
+	c.Require().NotNil(getIssue, "the tool's own name is the item")
+	defBytes := noticeDefBytes(t, def)
+	c.Eq(defBytes, getIssue.Bytes, "the definition's own size")
+	for _, line := range strings.Split(frame, "\n") {
+		if strings.HasPrefix(line, `{"name":"mcp__linear__get_issue"`) {
+			c.Eq(int64(len(line)), getIssue.Bytes, "the item is the definition line's own length in the message")
+		}
+	}
+
+	notices := findGroup(rep, "conversation", "notices", "")
+	c.Require().NotNil(notices, "the rest of the message stays injected text")
+	c.Eq(int64(len(frame))-defBytes, notices.Bytes, "only the definition moved out of the injected text")
+
+	c.Eq(2, len(rep.Groups), "one tools group and one notices group")
+	var total int64
+	for _, g := range rep.Groups {
+		total += g.Bytes
+	}
+	c.Eq(int64(len(frame)), total, "no byte is counted twice and none is dropped")
+}
+
+func TestCallToolIsCountedUnderTheRealTool(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	input := json.RawMessage(`{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}}`)
+	path := []*conv.Node{
+		node(0, msg.Assistant, msg.ToolUse{ID: "tu_1", Name: calltool.Name, Input: input}),
+		node(1, msg.User, msg.ToolResult{ToolUseID: "tu_1", Content: []msg.Block{msg.Text{Text: "issue found"}}}),
+	}
+
+	rep, err := ctxbreakdown.Measure([]byte(`{}`), path, 0)
+	c.NoError(err, "Measure")
+
+	calls := findGroup(rep, "conversation", "tool-calls", "")
+	c.Require().NotNil(calls, "tool calls group")
+	call := findItem(calls, "mcp__linear__get_issue")
+	c.Require().NotNil(call, "the call is counted under the tool it names")
+	c.Eq(int64(len("mcp__linear__get_issue")+len(`{"id":"LIN-1"}`)), call.Bytes, "the call is sized by the real name and arguments")
+	c.Nil(findItem(calls, calltool.Name), "nothing is counted under the wrapper")
+
+	results := findGroup(rep, "conversation", "tool-results", "")
+	c.Require().NotNil(results, "tool results group")
+	res := findItem(results, "mcp__linear__get_issue")
+	c.Require().NotNil(res, "the result answers the tool the call named")
+	c.Eq(int64(len("issue found")), res.Bytes, "result bytes")
 }

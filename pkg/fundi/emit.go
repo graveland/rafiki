@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/eventconv"
@@ -521,7 +522,13 @@ func MapAssistantMessage(resp *msg.Response, provider string, pricer Pricer) chi
 				blocks = append(blocks, child.PiThinkingBlock(blk.Text))
 			}
 		case msg.ToolUse:
-			blocks = append(blocks, child.PiToolCallBlock(blk.ID, blk.Name, streamingToolArgs(blk.ID, blk.Name, blk.Input)))
+			// The framed message reports the tool the call names, because a tool
+			// added after spawn is called through call_tool and the agent's live
+			// view should name the tool that runs. Unwrap hands back anything it
+			// does not unwrap unchanged, so a still-streaming call_tool input
+			// keeps its own name until the arguments are complete.
+			name, input, _ := calltool.Unwrap(blk.Name, blk.Input)
+			blocks = append(blocks, child.PiToolCallBlock(blk.ID, name, streamingToolArgs(blk.ID, name, input)))
 		}
 	}
 

@@ -9,7 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/child"
+	"go.graveland.dev/rafiki/pkg/eventconv"
 	"go.graveland.dev/rafiki/pkg/msg"
 	msganthropic "go.graveland.dev/rafiki/pkg/msg/anthropic"
 
@@ -613,4 +615,65 @@ func TestEmitterBatchWaitFrames(t *testing.T) {
 		c.NoError(json.Unmarshal([]byte(lines[i+1]), &raw), "unmarshal frame %q", lines[i+1])
 		c.Len(raw, 1, "%s frame = %v, want only the type key", wantType, raw)
 	}
+}
+
+// TestMapAssistantMessageUnwrapsCallTool pins the agent's live view of a tool
+// an operator added after spawn: the framed message names the tool a
+// call_tool call named, with that tool's arguments, and it names the same tool
+// the durable event does, so the transcript and the live frame cannot disagree
+// about which tool ran. The stored block is left as the model wrote it.
+func TestMapAssistantMessageUnwrapsCallTool(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	resp := mustDecodeResponse(t, `{"id":"msg_ct","type":"message","role":"assistant","model":"claude-x",
+	 "content":[{"type":"tool_use","id":"tu_1","name":"call_tool","input":{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}}}],
+	 "stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":3}}`)
+
+	got := MapAssistantMessage(resp, "anthropic", nil)
+	c.Require().Len(got.Content, 1, "content")
+	block := got.Content[0]
+	c.Eq("toolCall", block.Type, "block type")
+	c.Eq("mcp__linear__get_issue", block.Name, "the tool the call named")
+	c.Require().NotNil(block.Arguments, "arguments")
+	c.Eq("LIN-1", (*block.Arguments)["id"], "that tool's arguments")
+	c.Eq(calltool.Name, resp.Content[0].(msg.ToolUse).Name, "the response block itself is not rewritten")
+
+	durable := eventconv.BlocksFromMsg(msg.Message{Role: msg.Assistant, Content: resp.Content})
+	c.Require().Len(durable, 1, "durable blocks")
+	c.Eq(durable[0].GetToolUse().GetName(), block.Name, "the live frame and the stored event name the same tool")
+}
+
+// TestMapAssistantMessageKeepsCallToolUntilTheInputParses pins the one state
+// where a call_tool call cannot be unwrapped yet: a streamed input that is
+// still a JSON prefix. The frame shows call_tool until the block closes, and
+// logs nothing on the way.
+func TestMapAssistantMessageKeepsCallToolUntilTheInputParses(t *testing.T) {
+	c := assert.NewAborting(t)
+	logs := &syncBuffer{}
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	acc := msg.NewAccumulator()
+	for _, ev := range []msg.StreamEvent{
+		streamMessageStart("claude-x"),
+		streamToolUseStart(0, "tu_partial", calltool.Name),
+		streamInputJSONDelta(0, `{"name":"mcp__linear__get_issue","arguments":`),
+	} {
+		c.NoError(acc.Add(ev), "accumulate stream event")
+	}
+
+	got := MapAssistantMessage(acc.Response(), "anthropic", nil)
+	c.Require().Len(got.Content, 1, "one block mid-stream")
+	c.Eq(calltool.Name, got.Content[0].Name, "an unfinished call_tool input keeps its own name")
+
+	for _, ev := range []msg.StreamEvent{streamInputJSONDelta(0, `{"id":"LIN-1"}}`)} {
+		c.NoError(acc.Add(ev), "accumulate second delta")
+	}
+	complete := MapAssistantMessage(acc.Response(), "anthropic", nil)
+	c.Require().Len(complete.Content, 1, "one block once complete")
+	c.Eq("mcp__linear__get_issue", complete.Content[0].Name, "the name once the input parses")
+	c.Require().NotNil(complete.Content[0].Arguments, "arguments once the input parses")
+	c.Eq("LIN-1", (*complete.Content[0].Arguments)["id"], "the arguments once the input parses")
+	c.Eq("", logs.String(), "no warning for a call_tool input that is merely unfinished")
 }

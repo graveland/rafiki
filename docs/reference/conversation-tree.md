@@ -367,6 +367,19 @@ split, daemon-injected text lives in `UserMessage.injected` and `content` is
 empty, so a reader that looks only at `content` goes silently blind. The one
 split is `eventconv.UserMessageFrom`.
 
+A tool the model called through `call_tool` is stored verbatim: the assistant
+node keeps `call_tool` and its `{"name": ..., "arguments": ...}` input exactly
+as the model wrote it, because the request it answered carried no such tool.
+The tool the call NAMES is decided in one place, `calltool.Unwrap`
+(`pkg/calltool`), and every display path reads it from there: `eventconv.protoBlock`
+for the durable event a history read and a live publish share,
+`fundi.MapAssistantMessage` for the framed live message, `ctxbreakdown` for the
+call and its result, and `agentloop.InterruptedToolResult` for a resumed turn.
+An operator's change of an agent's tools is itself an injected message, of kind
+`tools` (`pkg/inject`): its body carries the definitions of the tools added
+through `call_tool`, and the breakdown counts those definitions in the tools
+section under their server rather than as conversation text.
+
 Claude Code's mid-turn relay is recognised for DISPLAY only and is not a
 marking. A message the user sent while a tool was running, which Claude Code
 appended to the last text of that tool's result (or returned as a top-level

@@ -112,6 +112,11 @@ const (
 	// acting on it.
 	KindQuestion Kind = "question"
 
+	// KindTools is an operator's change of the agent's tools: the tools added,
+	// removed or made available again, with the definitions of the ones the
+	// agent must now reach through call_tool (pkg/calltool).
+	KindTools Kind = "tools"
+
 	// KindNotification is the FAMILY a third-party notification belongs to.
 	// Notifications are emitted under NotificationPrefix + their source
 	// ("notify:github"), because the source is also the coalescing group, so
@@ -379,6 +384,8 @@ func Label(k Kind) string {
 		return "clock"
 	case KindQuestion:
 		return "question"
+	case KindTools:
+		return "tools"
 	}
 	return string(k)
 }

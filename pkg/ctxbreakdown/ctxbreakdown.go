@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/harness"
 	"go.graveland.dev/rafiki/pkg/inject"
@@ -222,17 +223,24 @@ func (m *measurer) tools(raw json.RawMessage) {
 		return
 	}
 	for _, def := range defs {
-		name := toolName(def)
-		server, item := "built-in", name
-		if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
-			if i := strings.Index(rest, "__"); i >= 0 {
-				server, item = rest[:i], rest[i+2:]
-			}
-		}
+		server, item := toolGroup(toolName(def))
 		n := compactLen(def)
 		g := m.table.add(sectionOverhead, "tools", server, n)
 		g.addItem(item, n)
 	}
+}
+
+// toolGroup names the group a tool is counted under: its MCP server, read from
+// an mcp__<server>__<item> name, or the built-in tools. The item is its name
+// within that group.
+func toolGroup(name string) (server, item string) {
+	server, item = "built-in", name
+	if rest, ok := strings.CutPrefix(name, "mcp__"); ok {
+		if i := strings.Index(rest, "__"); i >= 0 {
+			server, item = rest[:i], rest[i+2:]
+		}
+	}
+	return server, item
 }
 
 func toolName(raw json.RawMessage) string {
@@ -344,6 +352,9 @@ func (m *measurer) text(node *conv.Node, role msg.Role, t msg.Text, beforeAssist
 				m.injected(node, t)
 				return
 			}
+		case inject.KindTools:
+			m.toolNotice(node, t)
+			return
 		}
 		m.notice(node, int64(len(t.Text)))
 		return
@@ -354,6 +365,38 @@ func (m *measurer) text(node *conv.Node, role msg.Role, t msg.Text, beforeAssist
 	case msg.Assistant:
 		m.conversation(node, "agent", "agent", int64(len(t.Text)))
 	}
+}
+
+// toolNotice counts an operator's change of the agent's tools. The definitions
+// it announces are the size of tool definitions, not conversation text: each
+// one joins the tools group of the server its name belongs to, exactly as a
+// definition in the request's tool list does, and only the rest of the
+// message stays injected text. No byte is counted twice.
+func (m *measurer) toolNotice(node *conv.Node, t msg.Text) {
+	body := harness.For(node.Origin).Unwrap(t)
+	var defs int64
+	for _, d := range calltool.ParseAdded(body) {
+		n := defBytes(d)
+		server, item := toolGroup(d.Name)
+		g := m.table.add(sectionOverhead, "tools", server, n)
+		g.addItem(item, n)
+		defs += n
+	}
+	if rest := int64(len(t.Text)) - defs; rest > 0 {
+		m.notice(node, rest)
+	}
+}
+
+// defBytes is the size of a definition as the notice carries it: the compact
+// JSON line calltool.Render wrote.
+func defBytes(d calltool.Def) int64 {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(d); err != nil {
+		return 0
+	}
+	return int64(buf.Len() - 1) // Encode ends its line with a newline
 }
 
 func (m *measurer) injected(node *conv.Node, t msg.Text) {
@@ -411,17 +454,21 @@ func (m *measurer) thinking(node *conv.Node, text string) {
 }
 
 func (m *measurer) toolUse(node *conv.Node, t msg.ToolUse) {
-	n := int64(len(t.Name) + len(t.Input))
+	// A tool added after spawn is called through call_tool. The call and its
+	// result are counted under the tool the call names, so an added server's
+	// share of the conversation is not hidden under call_tool.
+	name, input, _ := calltool.Unwrap(t.Name, t.Input)
+	n := int64(len(name) + len(input))
 	g := m.table.add(sectionConversation, "tool-calls", "", n)
-	g.addItem(t.Name, n)
+	g.addItem(name, n)
 	m.largest = append(m.largest, largestRaw{
 		ordinal: node.Ordinal,
-		label:   t.Name,
+		label:   name,
 		bytes:   n,
 		key:     groupKey{section: sectionConversation, kind: "tool-calls"},
 	})
 	if t.ID != "" {
-		m.toolNames[t.ID] = t.Name
+		m.toolNames[t.ID] = name
 	}
 }
 

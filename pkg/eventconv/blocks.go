@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/conv"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -59,11 +60,16 @@ func protoBlock(b msg.Block, toolTimes map[string]conv.ToolTime) (*rafikiv1.Cont
 			Thinking: &rafikiv1.ThinkingBlock{Thinking: t.Text, Signature: t.Sig.Value},
 		}}, true
 	case msg.ToolUse:
+		// A tool added after spawn is called through call_tool, and the stored
+		// block keeps that name verbatim. History and the live event show the
+		// tool the call names, because Unwrap hands back anything it does not
+		// unwrap unchanged, so a client never has to know about call_tool.
+		name, input, _ := calltool.Unwrap(t.Name, t.Input)
 		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_ToolUse{
 			ToolUse: &rafikiv1.ToolUseBlock{
 				Id:        t.ID,
-				Name:      t.Name,
-				InputJson: inputJSON(t.Input),
+				Name:      name,
+				InputJson: inputJSON(input),
 			},
 		}}, true
 	case msg.ToolResult:
