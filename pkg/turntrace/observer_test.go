@@ -20,6 +20,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/telemetry"
 )
 
@@ -721,6 +722,32 @@ func TestInjectedOnlyUserMessageRecordsThePrompt(t *testing.T) {
 		"an injected-only prompt recorded no bytes")
 	c.Eq(nudge, attrs["rafiki.user_message"].AsString(),
 		"an injected-only prompt was not recorded")
+}
+
+// A tools notice is published between turns with no turn open, so the observer
+// must not stash it as the next turn's input: the real prompt that starts that
+// turn is what the span records.
+func TestToolsNoticeBetweenTurnsIsNotTheNextTurnsInput(t *testing.T) {
+	c := assert.NewAborting(t)
+	o, rec := newObserver(t, policyAll(), metaFor, nil)
+
+	const notice = "TOOLS CHANGED by the operator.\nRemoved: bash"
+	block := contentText(0, notice)
+	block.InjectedKind = string(inject.KindTools)
+	o.Observe("c1", &rafikiv1.Event{Ts: tsAt(0), Payload: &rafikiv1.Event_UserMessage{
+		UserMessage: &rafikiv1.UserMessage{Injected: []*rafikiv1.ContentBlock{block}},
+	}})
+	o.Observe("c1", evTurnStart(tsAt(1), ""))
+	o.Observe("c1", evUserText(tsAt(2), "the real prompt"))
+	o.Observe("c1", evAssistantText(tsAt(3), "ok"))
+	o.Observe("c1", evTurnEnd(tsAt(4), rafikiv1.StopReason_STOP_REASON_END_TURN, nil))
+
+	turn := findOne(t, rec.Ended(), "invoke_agent c1")
+	attrs := attrsOf(turn)
+	c.Eq("the real prompt", attrs["rafiki.user_message"].AsString(),
+		"the turn's input is the prompt, not the tools notice")
+	c.Eq(int64(len("the real prompt")), attrs["rafiki.user_message.bytes"].AsInt64(),
+		"the byte count is the prompt's")
 }
 
 func TestEventAppendNestsUnderTheTurnAndOnlyInsideOne(t *testing.T) {

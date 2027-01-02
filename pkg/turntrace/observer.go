@@ -19,6 +19,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/telemetry"
 )
 
@@ -290,13 +291,30 @@ func userMessageText(msg *rafikiv1.UserMessage) string {
 	return text
 }
 
+// userMessageIsToolsNotice reports a message whose only content is injected
+// blocks of kind tools: an operator's change of an agent's tools, published
+// between turns with no turn open. It is a notice, not a prompt, so it must
+// never be stashed as the next turn's input: the real prompt that starts that
+// turn would then be dropped.
+func userMessageIsToolsNotice(msg *rafikiv1.UserMessage) bool {
+	if len(msg.GetContent()) > 0 || len(msg.GetInjected()) == 0 {
+		return false
+	}
+	for _, b := range msg.GetInjected() {
+		if b.GetInjectedKind() != string(inject.KindTools) {
+			return false
+		}
+	}
+	return true
+}
+
 func (o *Observer) observeUserMessage(childID string, msg *rafikiv1.UserMessage, t time.Time) {
 	text := userMessageText(msg)
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	cs := o.childLocked(childID)
-	if text != "" {
+	if text != "" && !userMessageIsToolsNotice(msg) {
 		switch {
 		case cs.turn == nil:
 			if !cs.hasStashedUser {
