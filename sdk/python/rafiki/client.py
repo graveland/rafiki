@@ -726,20 +726,28 @@ class Client:
         secrets: "list[str] | None" = None,
         claude_mcp_servers: "list[str] | None" = None,
         claude_tools: "list[str] | None" = None,
+        tools: "list[str] | None" = None,
+        mcp_servers: "list[str] | None" = None,
+        skills: "list[str] | None" = None,
         provider_keys: "dict | _gen.control_pb.ProviderKeys | None" = None,
         notify: "str | None" = None,
         context_warning: "str | None" = None,
     ) -> _gen.control_pb.SetSettingsResponse:
-        """Replace a child's executor set, secret set, claude tool selection,
+        """Replace a child's executor set, secret set, tool selection,
         provider key selection, notify policy and/or context warning level.
 
         Operator credential only: a child credential is refused. ``None``
         leaves a field unchanged. ``executors``, ``secrets``,
-        ``claude_mcp_servers`` and ``claude_tools`` are lists: ``[]`` is a
+        ``claude_mcp_servers``, ``claude_tools``, ``tools``, ``mcp_servers``
+        and ``skills`` are lists: ``[]`` is a
         PRESENT EMPTY set meaning none (distinct from ``None``, which leaves
         the set unchanged). ``claude_mcp_servers`` names Claude Code's own
         MCP servers a claude child gets (names or ``server/tool``, or
-        ``["all"]``), and ``claude_tools`` its built-in tools. ``provider_keys`` is a dict
+        ``["all"]``), and ``claude_tools`` its built-in tools. For a fundi
+        child, ``tools`` names the built-in tools, ``mcp_servers`` the MCP
+        servers (a pattern, or ``server/tool``) and ``skills`` the skills,
+        each with the same tri-state and ``["all"]`` for everything.
+        ``provider_keys`` is a dict
         mapping provider name to key name (or ``"central"``), or a generated
         ``ProviderKeys``: a present map replaces the listed providers and keeps
         the others. ``notify`` is ``"all"`` or
@@ -747,23 +755,29 @@ class Client:
         setting, or a decimal fraction of the model window from 0.3 to 0.9:
         the level at which the daemon warns the child to compact, and the
         response echoes ``"default"`` or the stored fraction. At least one of
-        the seven fields is required and raises ValueError before any request.
+        the ten fields is required and raises ValueError before any request.
         The write is atomic across the fields given, and the response echoes
         only those fields, holding the values now stored; its ``warnings``
         carry any notice about the stored change (an edit stored while
-        claude's own tasks run applies when they end)."""
+        claude's own tasks run applies when they end, and a tool selection
+        takes effect when the current turn ends, or at once when the agent is
+        idle, without waking it)."""
         if (
             executors is None
             and secrets is None
             and claude_mcp_servers is None
             and claude_tools is None
+            and tools is None
+            and mcp_servers is None
+            and skills is None
             and provider_keys is None
             and notify is None
             and context_warning is None
         ):
             raise ValueError(
                 "set at least one of executors, secrets, claude_mcp_servers, "
-                "claude_tools, provider_keys, notify, context_warning"
+                "claude_tools, tools, mcp_servers, skills, provider_keys, notify, "
+                "context_warning"
             )
         if isinstance(executors, (str, bytes)):
             # list("greyshift") would silently address one-letter executors.
@@ -775,6 +789,13 @@ class Client:
             raise TypeError("claude_mcp_servers must be a list of strings, not a single string")
         if isinstance(claude_tools, (str, bytes)):
             raise TypeError("claude_tools must be a list of strings, not a single string")
+        if isinstance(tools, (str, bytes)):
+            # list("all") would silently become ["a", "l", "l"].
+            raise TypeError("tools must be a list of strings, not a single string")
+        if isinstance(mcp_servers, (str, bytes)):
+            raise TypeError("mcp_servers must be a list of strings, not a single string")
+        if isinstance(skills, (str, bytes)):
+            raise TypeError("skills must be a list of strings, not a single string")
         req = _gen.control_pb.SetSettingsRequest(child_id=child_id)
         if executors is not None:
             req.executors = _gen.control_pb.StringList(items=[str(s) for s in executors])
@@ -786,6 +807,14 @@ class Client:
             )
         if claude_tools is not None:
             req.claude_tools = _gen.control_pb.StringList(items=[str(s) for s in claude_tools])
+        if tools is not None:
+            # Tri-state: None stays absent (unchanged), [] becomes an EMPTY
+            # StringList (none), a list becomes those names, ["all"] is all.
+            req.tools = _gen.control_pb.StringList(items=[str(s) for s in tools])
+        if mcp_servers is not None:
+            req.mcp_servers = _gen.control_pb.StringList(items=[str(s) for s in mcp_servers])
+        if skills is not None:
+            req.skills = _gen.control_pb.StringList(items=[str(s) for s in skills])
         if provider_keys is not None:
             req.provider_keys = _provider_keys(provider_keys)
         if notify is not None:
@@ -2350,6 +2379,30 @@ class Client:
             )
         return self._call(
             "ListClaudeTools", req, _gen.control_pb.ListClaudeToolsResponse
+        )
+
+    def list_agent_tools(
+        self,
+        child_id: str,
+        refresh: bool = False,
+    ) -> _gen.control_pb.ListAgentToolsResponse:
+        """What a fundi agent's tools could be: every built-in tool of the
+        runtime, each MCP server the owner has with its tools, and the skills
+        the agent could have, each with its size in bytes and whether it is
+        ``active`` for this agent. No model is called.
+
+        A built-in tool the agent cannot use, such as a web tool while those
+        are off, is listed too and choosing it gives a warning. A server's
+        tools come from its saved list; one with no saved list is shown with
+        its size unknown unless ``refresh=True``, which connects to each server
+        instead. ``chosen_tools``, ``chosen_mcp_servers`` and ``chosen_skills``
+        are what the agent has now, usable as they are back in
+        :meth:`set_settings`; an edit stored but not yet applied counts as
+        chosen. Operator credential only; a non-admin user credential sees only
+        the agents it owns, and a child credential is refused."""
+        req = _gen.control_pb.ListAgentToolsRequest(child_id=child_id, refresh=refresh)
+        return self._call(
+            "ListAgentTools", req, _gen.control_pb.ListAgentToolsResponse
         )
 
     def list_builtin_tools(self) -> "list":

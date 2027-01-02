@@ -93,7 +93,7 @@ Typed wrappers over `Client::unary` and `Client::server_stream`, taking and
 returning the generated `pb::` types: `get_history`, `list_conversations`, `stream_events(req,
 idle)`, `follow_events(req, policy)` (see below), `send` (see below), `spawn`, `get_child`, `get_context_breakdown`, `list_children`, `kill`, `close`,
 `resume`, `rename`, `set_budget`, `set_settings`, `list_presets`, `list_models`,
-`list_claude_tools`, `list_builtin_tools`,
+`list_claude_tools`, `list_builtin_tools`, `list_agent_tools`,
 `list_model_aliases`, `put_model_alias`, `delete_model_alias`, `tag`, `untag`, `list_tags`, `list_executors`, `install_executor`, `uninstall_executor`, `begin_provider_login`, `complete_provider_login`,
 `delete_provider_credential`, `begin_mcp_login`, `complete_mcp_login`,
 `delete_mcp_credential`, `list_secret_definitions`, `put_secret_definition`,
@@ -227,6 +227,14 @@ the preset's selection, `SetSettingsRequest.claude_mcp_servers` (7) and
 (40) and `claude_tools` (41) report the stored selection with the same
 tri-state.
 
+`SetSettingsRequest.tools` (9), `mcp_servers` (10) and `skills` (11) choose a
+fundi child's built-in tools, MCP servers (a pattern, or `<server>/<tool>`) and
+skills, with the same tri-state: `None` leaves the field unchanged, an empty
+`items` list means none, a list is that selection, and `["all"]` is
+everything. An edit applies when the current turn ends, or at once when the
+agent is idle, and never wakes it; it reaches the model as a message rather
+than a new tool list, so the prompt cache survives.
+
 `list_builtin_tools` lists the built-in tools of the fundi runtime, sorted by
 name with a one-line `summary` each: the names a preset's tools list may hold.
 
@@ -235,6 +243,20 @@ the machine it runs on: `servers` (each with `name`, `short_name`, `status`
 and `tools` of `name` and `bytes`), `builtins` and `listed_at`. No model is
 called; `refresh` asks the machine again instead of answering from the last
 listing.
+
+`list_agent_tools` answers what an agent's tools could be: `tools` (every
+built-in tool of the runtime, each with `name`, `description`, `bytes` and
+whether it is `active`), `servers` (each MCP server the owner has with its
+`tools`, `listed`, `listed_at`, `error` and `active`) and `skills` (each with
+`name`, `description` and `active`). No model is called, and a built-in tool
+the agent cannot use is listed too, so choosing it gives a warning.
+`child_id` is required (an empty one is `invalid_argument`). A server's tools
+come from its saved tool list; one with no saved list is shown with its size
+unknown unless `refresh` is set, which connects to each server instead.
+`chosen_tools`, `chosen_mcp_servers` and `chosen_skills` are what the agent
+has now, usable as they are back in `set_settings`; an edit stored but not yet
+applied counts as chosen. Operator-only: a child credential is refused, and a
+non-admin user credential sees only the agents it owns.
 
 `ListClaudeToolsRequest.spawn` asks for a claude agent that does not exist
 yet (exactly one of `child_id` and `spawn` is set): the answer is for the
@@ -387,11 +409,14 @@ below the live count kills nothing: the next spawn under it is refused
 `at_capacity`. `ChildSummary.max_children` (31) reports the stored cap.
 
 `set_settings` takes a `SetSettingsRequest` naming the child and any of
-`executors`, `secrets`, `claude_mcp_servers`, `claude_tools`,
+`executors`, `secrets`, `claude_mcp_servers`, `claude_tools`, `tools`,
+`mcp_servers`, `skills`,
 `provider_keys`, `notify` and `context_warning`; an
 omitted field is left unchanged, a present-empty `secrets` list means none,
 and `claude_mcp_servers` and `claude_tools` carry the same tri-state for a
-claude child's own MCP servers and built-in tools (`["all"]` keeps everything).
+claude child's own MCP servers and built-in tools (`["all"]` keeps everything),
+as `tools`, `mcp_servers` and `skills` do for a fundi child's built-in tools,
+MCP servers and skills.
 A present `provider_keys` map replaces the listed providers and keeps the
 others.
 `context_warning` is `"default"` to clear the setting, or a decimal fraction

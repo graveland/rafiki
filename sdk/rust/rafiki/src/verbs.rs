@@ -399,13 +399,17 @@ impl Client {
         self.unary("SetBudget", req).await
     }
 
-    /// Replace a child's executor set, secret set, claude tool selection,
+    /// Replace a child's executor set, secret set, tool selection,
     /// notify policy and/or context warning level.
     /// Operator-only: a child credential is refused. An absent field is
     /// unchanged; a present-empty `secrets` list means none, and
     /// `claude_mcp_servers` and `claude_tools` carry the same tri-state for a
     /// claude child's own MCP servers and built-in tools (`all` keeps
-    /// everything). At least one field must be present, and the write is atomic across the present
+    /// everything). For a fundi child, `tools`, `mcp_servers` and `skills`
+    /// carry that tri-state for its built-in tools, its MCP servers (a pattern
+    /// or `<server>/<tool>`) and its skills, `all` being everything; the
+    /// selection applies when the current turn ends, or at once when the agent
+    /// is idle, and never wakes it. At least one field must be present, and the write is atomic across the present
     /// fields. `context_warning` is `"default"` (clear the setting) or a
     /// fraction of the model window from 0.3 to 0.9, where the daemon warns
     /// the child to compact; an empty or zero value is refused. The request
@@ -458,6 +462,29 @@ impl Client {
         req: &pb::ListClaudeToolsRequest,
     ) -> Result<pb::ListClaudeToolsResponse, Error> {
         self.unary("ListClaudeTools", req).await
+    }
+
+    /// List what an agent's tools could be: every built-in tool of the
+    /// runtime, each MCP server the caller's owner has with its tools, and the
+    /// skills the agent could have, each with its size in `bytes` and whether
+    /// it is `active`. No model is called. A built-in tool the agent cannot
+    /// use is listed too, and choosing it gives a warning.
+    ///
+    /// `child_id` is required: an empty one is `invalid_argument`. A server's
+    /// tools come from its saved tool list; one with no saved list is shown
+    /// with its size unknown unless `refresh` is set, which connects to each
+    /// server instead. `chosen_tools`, `chosen_mcp_servers` and
+    /// `chosen_skills` are what the agent has now, usable as they are back in
+    /// [`Client::set_settings`]; an edit stored but not yet applied counts as
+    /// chosen.
+    ///
+    /// Operator-only: a child credential is refused, and a non-admin user
+    /// credential sees only the agents it owns.
+    pub async fn list_agent_tools(
+        &self,
+        req: &pb::ListAgentToolsRequest,
+    ) -> Result<pb::ListAgentToolsResponse, Error> {
+        self.unary("ListAgentTools", req).await
     }
 
     /// Every built-in tool of the fundi runtime, sorted by name: the names a

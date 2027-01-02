@@ -53,14 +53,20 @@ memory omission warning means that relaunch withheld a saved, eligible,
 nonempty block, not that the child started without one.
 
 `client.set_settings(child_id, executors=..., secrets=..., claude_mcp_servers=...,
-claude_tools=..., provider_keys=..., notify=..., context_warning=...)` is
+claude_tools=..., tools=..., mcp_servers=..., skills=..., provider_keys=...,
+notify=..., context_warning=...)` is
 operator-credential-only (a child credential
 is refused). It replaces only the fields you pass: `None` leaves a field
-unchanged, `executors`, `secrets`, `claude_mcp_servers` and `claude_tools`
+unchanged, `executors`, `secrets`, `claude_mcp_servers`, `claude_tools`,
+`tools`, `mcp_servers` and `skills`
 are lists (`[]` is a present
 empty set meaning none); `claude_mcp_servers` names Claude Code's own MCP
 servers a claude child gets (server names or `server/tool`, or `["all"]`),
-and `claude_tools` its built-in tools. `provider_keys` is a dict mapping provider name to key
+and `claude_tools` its built-in tools. For a fundi child `tools` names its
+built-in tools, `mcp_servers` its MCP servers (a pattern, or `server/tool`)
+and `skills` its skills, each with the same tri-state and `["all"]` for
+everything; an edit applies when the current turn ends, or at once when the
+agent is idle, and never wakes it. `provider_keys` is a dict mapping provider name to key
 name (or `"central"`) and a present map replaces the listed providers while
 keeping the others, `notify` is `"all"` or `"result"`, and
 `context_warning` is `"default"` to clear the setting, or a decimal fraction
@@ -182,6 +188,15 @@ tools = c.list_claude_tools(child)       # what Claude Code would load for a cla
                                           # answers the choice without asking the
                                           # machine (no servers, builtins,
                                           # listed_at and no cwd needed).
+agent_tools = c.list_agent_tools(child)  # what a fundi agent's tools could be:
+                                          # every built-in tool, the owner's MCP
+                                          # servers with their tools, and the
+                                          # skills it could have, each with its
+                                          # bytes and whether it is active, plus
+                                          # chosen_tools, chosen_mcp_servers,
+                                          # chosen_skills. No model is called;
+                                          # refresh=True connects to each server
+                                          # instead of using its saved list.
 transcript = c.export_conversation(conv)  # any readable conversation, by its id
 rows = c.conversation_search(text="x", source="claude", limit=50)
                                           # conversations (id, name, turns, cost,

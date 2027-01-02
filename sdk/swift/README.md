@@ -134,6 +134,36 @@ file and shell tools in native workspace mode, for tools), an empty message
 means none, and a list means exactly those servers or tools (`all` keeps
 everything).
 
+A fundi child's own tool selection is `tools` (9), `mcpServers` (10) and
+`skills` (11) on `Rafiki_V1_SetSettingsRequest`, each a `StringList` with the
+same tri-state: absent leaves it unchanged, an empty message means none, and a
+list means exactly those built-in tools, MCP servers (a pattern, or
+`<server>/<tool>`) or skills, with `all` meaning everything. The edit applies
+when the current turn ends, or at once when the agent is idle, and never wakes
+it.
+
+`listAgentTools` lists what an agent's tools could be: `tools` (every built-in
+tool, each with `name`, `description`, `bytes` and `active`), `servers` (each
+MCP server the owner has, with its `tools`, `listed`, `listedAt`, `error` and
+`active`) and `skills` (`name`, `description` and `active`). No model is
+called, and a built-in tool the agent cannot use is listed too, so choosing it
+gives a warning. `childID` is required; a server's tools come from its saved
+tool list unless `refresh` is set, which connects to each server instead.
+`chosenTools`, `chosenMcpServers` and `chosenSkills` are what the agent has
+now, usable as they are back in `Rafiki_V1_SetSettingsRequest`. It needs a
+user credential (a child credential is refused), and a non-admin user
+credential sees only the agents it owns. A daemon that does not serve the verb
+fails `unimplemented`.
+
+```swift
+let agentTools = try await client.call {
+    await $0.listAgentTools(request: .with { $0.childID = childID })
+}
+for tool in agentTools.tools {
+    print(tool.name, tool.bytes, tool.active)
+}
+```
+
 `stream` opens one server stream and yields `StreamItem`: `.opened` with the
 `Date` header parsed when there is one, then `.message` for each message.
 URLSession delivers response headers only with the first body byte, so
