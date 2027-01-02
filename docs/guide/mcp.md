@@ -84,9 +84,12 @@ every form opened afterwards (`n`, fork, switch, or any form opened from
 
 An entry naming a whole server allows every tool of it. An entry
 `<server>/<tool>` allows one tool, so `linear/get_issue` gives an agent only
-that tool of `linear`; the tool half may be a glob too (`linear/get_*`). A
-server name that itself holds a slash cannot take a `<server>/<tool>` entry,
-because the entry splits at its first slash; name it whole.
+that tool of `linear`; the tool half may be a glob too (`linear/get_*`). The
+tool half is the server's own tool name: a fundi agent sees tool names
+normalized (`get-issue` appears as `get_issue`), and the entry must use the
+server's spelling, which the normalized one does not match. A server name that
+itself holds a slash cannot take a `<server>/<tool>` entry, because the entry
+splits at its first slash; name it whole.
 
 The set is stored on the child as patterns. A child's servers are those matched
 by its own set **and** every ancestor's, and a tool is available only when its

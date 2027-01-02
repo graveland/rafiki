@@ -2421,7 +2421,9 @@ returned to a child credential.
 
 Field 44 (`mcp_servers`, `StringList`) is child-ALLOWED: a child can only
 narrow what it inherited. It is the child's MCP server set as patterns (`all`,
-a definition or central entry name, or a glob), TRI-STATE through the wrapper:
+a definition or central entry name, a glob, or `<server>/<tool>` for single
+tools of a server; where several sets apply, a tool must be allowed by each),
+TRI-STATE through the wrapper:
 absent means the field is not stated (the preset, profile and inheritance
 apply), present-and-empty means none, and a non-empty list is that set. Every
 pattern is validated on the wire (`mcpdefs.ValidPattern`) and refused with

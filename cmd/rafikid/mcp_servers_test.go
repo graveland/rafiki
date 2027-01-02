@@ -426,6 +426,46 @@ func TestResolveSpawnMCPChainSingleToolPreset(t *testing.T) {
 	ck.Eq(`no MCP server is named "linaer"; run: rafiki mcp ls`, ce.Message, "the refusal names the server half")
 }
 
+// A central server whose own name holds a slash is named whole by its literal,
+// and a preset glob that matches that whole name allows it. A <server>/<tool>
+// entry whose whole text is no server name is still read as server and tool.
+func TestResolveSpawnMCPChainSlashNamedServer(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.users = &mcpAdminListStore{owners: []users.User{{ID: "u-admin", IsAdmin: true}}}
+	ctx := context.Background()
+	admin := users.Identity{UserID: "u-admin"}
+	central := writeMCPConfig(t, `{"mcpServers":{"acme/mcp":{"command":"echo"}}}`)
+
+	// The literal naming the slash-named server whole passes the literal check.
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"acme/mcp"},
+	}, nil, admin)
+	ck.NoError(err, "a slash-named server named whole")
+	ck.EqDeep([][]string{{"acme/mcp"}}, chain, "the whole name is the chain entry")
+
+	// A preset glob matching the whole name allows it, as it did before
+	// single-tool entries existed.
+	rec := &presets.Record{Name: "p", MCPServers: []string{"*mcp"}}
+	chain, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"acme/mcp"},
+	}, rec, admin)
+	ck.NoError(err, "a glob preset allows a slash-named server whole")
+	ck.EqDeep([][]string{{"*mcp"}, {"acme/mcp"}}, chain, "chain with the glob preset")
+
+	// The whole-name allowance needs p to be a known server name: acme/mcp is
+	// no server here, so the preset is asked about the server half "acme".
+	other := writeMCPConfig(t, `{"mcpServers":{"acme":{"command":"echo"}}}`)
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: other, MCPServers: []string{"acme/mcp"},
+	}, rec, admin)
+	ck.Error(err, "a slash entry whose whole text names no server")
+	ce, ok := err.(*connectapi.ControllerError)
+	ck.True(ok, "ControllerError")
+	ck.Eq(protocol.ErrInvalidArgs, ce.Code, "code")
+	ck.Eq(`mcp_servers "acme/mcp" is not allowed by preset "p" (allows: *mcp)`, ce.Message, "preset refusal for a server/tool entry")
+}
+
 // A non-admin spawn naming mcp_config or passing --mcp-config through
 // extra_args in either spelling is refused PermissionDenied.
 func TestSpawnMCPConfigRefusedForNonAdminBothSpellings(t *testing.T) {

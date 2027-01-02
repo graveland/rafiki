@@ -233,7 +233,7 @@ func addSpawnFlags(cmd *cobra.Command) {
 	cmd.Flags().String("secrets", "",
 		"named secrets this agent may use: comma-separated names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `secrets`, else the set last spawned from this profile)")
 	cmd.Flags().String("mcp-servers", "",
-		"MCP servers this agent may use: comma-separated definition and central entry names and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `mcp_servers`, else all)")
+		"MCP servers this agent may use: comma-separated definition and central entry names, server/tool for single tools, and globs, \"all\", or \"none\" (default: the preset's set, else the profile's `mcp_servers`, else all)")
 	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.Flags().String("claude-mcp-servers", "",
 		"Claude Code's own MCP servers this agent gets: names or server/tool, 'all' or 'none' (claude only)")

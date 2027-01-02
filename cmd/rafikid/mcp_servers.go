@@ -1013,6 +1013,7 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 	}
 	if preset != nil && preset.MCPServers != nil {
 		presetChain := [][]string{presetSet}
+		var known map[string]bool
 		for _, p := range reqSet {
 			if !secrets.IsLiteral(p) {
 				continue
@@ -1022,6 +1023,18 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 			if allowed && tool != "" {
 				if filter := mcpdefs.ChainToolFilter(presetChain, server); filter != nil && !filter(tool) {
 					allowed = false
+				}
+			}
+			if !allowed && tool != "" {
+				// A central server whose own name holds a slash is named whole by
+				// an entry that also splits, so the preset is asked about the
+				// whole name text as well. Only a known server name takes this
+				// path: an ordinary <server>/<tool> entry never widens it.
+				if known == nil {
+					known, _ = c.mcpKnownServerNames(ctx, owner.UserID, req.Cwd, literalConfig, claude)
+				}
+				if known[p] && mcpdefs.ChainAllowsServer(presetChain, p) {
+					allowed = true
 				}
 			}
 			if !allowed {
@@ -1067,25 +1080,13 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 	return chain, nil
 }
 
-// checkMCPLiterals refuses a literal pattern in a declared set that names no
-// live definition and no central entry. A <server>/<tool> entry is checked by
-// its server half; a name that matches a server whole is left alone, so a
-// server whose own name holds a slash still resolves. A glob is never refused,
-// and a definitions-store outage skips the check rather than refusing a spawn. The
-// central file consulted is the one the child is actually served from: a claude
-// child reads the global mcp.json or the admin's explicit mcp_config, never
-// <cwd>/.mcp.json (Claude Code reads a project's own file itself).
-func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, explicit string, claude bool, patterns []string) error {
-	var literals []string
-	for _, p := range patterns {
-		if secrets.IsLiteral(p) {
-			literals = append(literals, p)
-		}
-	}
-	if len(literals) == 0 {
-		return nil
-	}
-	names := map[string]bool{}
+// mcpKnownServerNames returns the server names a spawn-time check can consult:
+// the central entries the child is served from and the owner's live
+// definitions. ok is false when the answer cannot be established (a malformed
+// central file, or the definitions store unavailable), and then nothing about
+// MCP refuses the spawn.
+func (c *Controller) mcpKnownServerNames(ctx context.Context, ownerUserID, cwd, explicit string, claude bool) (names map[string]bool, ok bool) {
+	names = map[string]bool{}
 	var path string
 	if claude {
 		path, _ = c.centralMCPConfigPathForClaude(ctx, explicit, ownerUserID)
@@ -1097,8 +1098,8 @@ func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, exp
 		if !parsed {
 			// A malformed file is a warning, never a refused spawn (design
 			// ruling 6): the name may live in the part that did not parse. A
-			// bad ENTRY keeps the literal check working over the good entries.
-			return nil
+			// bad ENTRY keeps the check working over the good entries.
+			return names, false
 		}
 		for name := range cfg.MCPServers {
 			names[name] = true
@@ -1109,12 +1110,38 @@ func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, exp
 			defs, err := store.List(ctx, ownerUserID)
 			if err != nil {
 				slog.Warn("mcp: definitions unavailable during spawn-time name check; not refusing", "owner", ownerUserID, "error", err)
-				return nil
+				return names, false
 			}
 			for _, d := range defs {
 				names[d.Name] = true
 			}
 		}
+	}
+	return names, true
+}
+
+// checkMCPLiterals refuses a literal pattern in a declared set that names no
+// live definition and no central entry. A literal that names a known server
+// whole is left alone, so a server whose own name holds a slash still
+// resolves; any other <server>/<tool> entry is checked by its server half. A
+// glob is never refused, and an unknown answer skips the check rather than
+// refusing a spawn. The central file consulted is the one the child is
+// actually served from: a claude child reads the global mcp.json or the
+// admin's explicit mcp_config, never <cwd>/.mcp.json (Claude Code reads a
+// project's own file itself).
+func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, explicit string, claude bool, patterns []string) error {
+	var literals []string
+	for _, p := range patterns {
+		if secrets.IsLiteral(p) {
+			literals = append(literals, p)
+		}
+	}
+	if len(literals) == 0 {
+		return nil
+	}
+	names, ok := c.mcpKnownServerNames(ctx, ownerUserID, cwd, explicit, claude)
+	if !ok {
+		return nil
 	}
 	for _, literal := range literals {
 		name := literal
