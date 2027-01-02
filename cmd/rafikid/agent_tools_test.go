@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	"connectrpc.com/connect"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"go.graveland.dev/rafiki/pkg/mcpoauth"
@@ -29,7 +30,9 @@ import (
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
 	"go.graveland.dev/rafiki/pkg/mcpdefs"
+	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/users"
@@ -133,6 +136,28 @@ func (f *agentToolFixture) list(t *testing.T, childID string, refresh bool) *raf
 	assert.NewAborting(t).NoError(err, "ListAgentTools(%s)", childID)
 	return resp
 }
+
+// declareModel registers one model declaration on the fixture's provider
+// registry, the place a launch resolves a declaration's skills and mcp_servers
+// defaults from.
+func (f *agentToolFixture) declareModel(name string, decl providers.ModelDecl) {
+	if f.c.providers == nil {
+		f.c.providers = &providers.Set{DefaultProvider: "prov"}
+	}
+	if f.c.providers.Providers == nil {
+		f.c.providers.Providers = map[string]providers.Provider{}
+	}
+	p := f.c.providers.Providers["prov"]
+	p.Name = "prov"
+	if p.Models == nil {
+		p.Models = map[string]providers.ModelDecl{}
+	}
+	p.Models[name] = decl
+	f.c.providers.Providers["prov"] = p
+}
+
+// agentToolStringPtr is a declaration default's pointer form.
+func agentToolStringPtr(s string) *string { return &s }
 
 // startAgentToolMCPServer runs a loopback MCP server offering the named tools.
 func startAgentToolMCPServer(t *testing.T, names ...string) *httptest.Server {
@@ -595,22 +620,22 @@ func TestListAgentToolsChosenListsRoundTrip(t *testing.T) {
 // behind the real UserTokenAuth, with the owner guard and the agent tool lister
 // wired: only a mounted route can prove what the policy gate and the owner guard
 // admit, because an injected identity never reaches the interceptor.
-func agentToolsMountedRoute(t *testing.T, ctrl *Controller) rafikiv1connect.ControlClient {
+func agentToolsMountedRoute(t *testing.T, ctrl *Controller, userID string) rafikiv1connect.ControlClient {
 	t.Helper()
 	auth := server.NewUserTokenAuth(
-		fakeUserStore{token: proxyUserToken, id: users.Identity{UserID: "u1", Username: "brent"}},
+		fakeUserStore{token: proxyUserToken, id: users.Identity{UserID: userID, Username: "brent"}},
 		proxyBootToken,
 		server.DefaultAuthCacheTTL,
 	)
 	auth.SetChildTokenLookup(func(token string) (childID, ownerUserID string, ok bool) {
 		if token == proxyChildToken {
-			return "c_owned", "u1", true
+			return "c_owned", userID, true
 		}
 		return "", "", false
 	})
 	auth.SetChildOwnerLookup(func(childID string) (string, bool) {
 		if childID == "c_owned" {
-			return "u1", true
+			return userID, true
 		}
 		return "", false
 	})
@@ -632,9 +657,11 @@ func agentToolsMountedRoute(t *testing.T, ctrl *Controller) rafikiv1connect.Cont
 func TestListAgentToolsMountedRouteRefusesOutsiderAndChild(t *testing.T) {
 	ck := assert.NewAborting(t)
 	f := newAgentToolFixture(t)
-	f.addChild(t, &childstore.Session{ChildID: "c_owned", Kind: protocol.KindFundi, OwnerUserID: "u1"})
-	f.addChild(t, &childstore.Session{ChildID: "c_foreign", Kind: protocol.KindFundi, OwnerUserID: "u2"})
-	client := agentToolsMountedRoute(t, f.c)
+	// The caller is the fixture owner: a real user id, because the listing reads
+	// that owner's stored MCP definitions.
+	f.addChild(t, &childstore.Session{ChildID: "c_owned", Kind: protocol.KindFundi, OwnerUserID: f.owner})
+	f.addChild(t, &childstore.Session{ChildID: "c_foreign", Kind: protocol.KindFundi, OwnerUserID: f.other})
+	client := agentToolsMountedRoute(t, f.c, f.owner)
 	ctx := context.Background()
 
 	user := func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) }
@@ -671,4 +698,146 @@ func TestListAgentToolsMountedRouteRefusesOutsiderAndChild(t *testing.T) {
 		ck.Eq(connect.CodePermissionDenied, connect.CodeOf(err),
 			"ListAgentTools with a %s credential = %v, want PermissionDenied", cred.name, err)
 	}
+}
+
+// TestListAgentToolsAppliesModelDeclarationDefaults pins that a model
+// declaration's skills and mcp_servers defaults narrow an unedited agent in the
+// listing too: the excluded skill and server are not active, and the chosen
+// lists are the narrowed names. Sending ["all"] back would store an edit, which
+// replaces the default, so the agent would gain what its model excluded.
+func TestListAgentToolsAppliesModelDeclarationDefaults(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newAgentToolFixture(t)
+	digest := f.digests(t)["alpha"]
+	f.saveTools(t, "alpha", digest, []tools.MCPTool{
+		{Name: "t1", Description: "tool one", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "t2", Description: "tool two", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	f.declareModel("decl", providers.ModelDecl{
+		ID:         "decl",
+		Skills:     agentToolStringPtr(agentToolProbeSkill),
+		MCPServers: agentToolStringPtr("alpha"),
+	})
+
+	// The row stores the two halves of the model id split.
+	id := f.addChild(t, &childstore.Session{
+		ChildID: "c_decl", Kind: protocol.KindFundi, Provider: "prov", Model: "decl",
+	})
+	resp := f.list(t, id, false)
+	ck.EqDiff([]string{agentToolProbeSkill}, resp.GetChosenSkills().GetItems(),
+		"the model's skills default is the chosen list, not [\"all\"]")
+	ck.True(agentToolSkillNames(resp.GetSkills())[agentToolProbeSkill].GetActive(), "the skill the model allows is active")
+	ck.EqDiff([]string{"alpha"}, resp.GetChosenMcpServers().GetItems(),
+		"the model's mcp_servers default is the chosen list, not [\"all\"]")
+	ck.True(agentToolServer(t, resp, "alpha").GetActive(), "the server the model allows is active")
+	ck.False(agentToolServer(t, resp, "beta").GetActive(), "a server the model excludes is inactive")
+	ck.EqDiff([]string{selectionAll}, resp.GetChosenTools().GetItems(),
+		"a model declaration declares no built-in tool default")
+
+	// A partial server default keeps one tool of the server.
+	f.declareModel("decl-partial", providers.ModelDecl{
+		ID:         "decl-partial",
+		MCPServers: agentToolStringPtr("alpha/t1"),
+	})
+	partialID := f.addChild(t, &childstore.Session{
+		ChildID: "c_decl_partial", Kind: protocol.KindFundi, Provider: "prov", Model: "decl-partial",
+	})
+	partial := f.list(t, partialID, false)
+	ck.EqDiff([]string{"alpha/t1"}, partial.GetChosenMcpServers().GetItems(),
+		"a partial server default names the one tool it keeps")
+	ck.True(agentToolNames(agentToolServer(t, partial, "alpha").GetTools())["t1"].GetActive(), "the kept tool is active")
+	ck.False(agentToolNames(agentToolServer(t, partial, "alpha").GetTools())["t2"].GetActive(), "the other tool is inactive")
+
+	// A default that names nothing disables the section.
+	f.declareModel("decl-none", providers.ModelDecl{
+		ID:         "decl-none",
+		Skills:     agentToolStringPtr(""),
+		MCPServers: agentToolStringPtr("none"),
+	})
+	noneID := f.addChild(t, &childstore.Session{
+		ChildID: "c_decl_none", Kind: protocol.KindFundi, Provider: "prov", Model: "decl-none",
+	})
+	none := f.list(t, noneID, false)
+	ck.Require().NotNil(none.GetChosenSkills(), "chosen_skills stays present when the model allows none")
+	ck.Empty(none.GetChosenSkills().GetItems(), "a skills default of none chooses no skills")
+	ck.False(agentToolSkillNames(none.GetSkills())[agentToolProbeSkill].GetActive(), "no skill is active")
+	ck.Require().NotNil(none.GetChosenMcpServers(), "chosen_mcp_servers stays present when the model allows none")
+	ck.Empty(none.GetChosenMcpServers().GetItems(), "an mcp_servers default of none chooses no servers")
+	ck.False(agentToolServer(t, none, "alpha").GetActive(), "no server is active")
+
+	// A spawn that named its own list is not narrowed by the declaration.
+	namedID := f.addChild(t, &childstore.Session{
+		ChildID: "c_decl_named", Kind: protocol.KindFundi, Provider: "prov", Model: "decl",
+		Skills: []string{"other"},
+	})
+	named := f.list(t, namedID, false)
+	ck.EqDiff([]string{"other"}, named.GetChosenSkills().GetItems(), "the spawn's own skills list wins over the default")
+	ck.False(agentToolSkillNames(named.GetSkills())[agentToolProbeSkill].GetActive(), "the model's default is not applied over it")
+}
+
+// TestListAgentToolsHonoursExtraArgsSelection pins that the unedited tools and
+// skills selections are read the way the launch reads them: the row's argv with
+// extra_args appended last, so --tools, --no-builtin-tools, --skills and
+// --no-skills limit what the listing reports active and chosen.
+func TestListAgentToolsHonoursExtraArgsSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newAgentToolFixture(t)
+	// The model parses, so the launch argv reaches the same parse path a real
+	// launch takes.
+	const model = "anthropic/claude-x"
+
+	limitedID := f.addChild(t, &childstore.Session{
+		ChildID: "c_extra_tools", Kind: protocol.KindFundi, Model: model,
+		ExtraArgs: []string{"--tools=bash", "--no-skills"},
+	})
+	limited := f.list(t, limitedID, false)
+	ck.EqDiff([]string{"bash"}, limited.GetChosenTools().GetItems(), "extra_args --tools limits the chosen tools")
+	ck.EqDiff([]string{"bash"}, agentToolActiveNames(limited.GetTools()), "only the extra_args tool is active")
+	ck.Require().NotNil(limited.GetChosenSkills(), "chosen_skills stays present when extra_args disables skills")
+	ck.Empty(limited.GetChosenSkills().GetItems(), "extra_args --no-skills chooses no skills")
+	ck.False(agentToolSkillNames(limited.GetSkills())[agentToolProbeSkill].GetActive(), "no skill is active")
+
+	// extra_args is appended last, so its flags win over the row's own.
+	overriddenID := f.addChild(t, &childstore.Session{
+		ChildID: "c_extra_override", Kind: protocol.KindFundi, Model: model,
+		Tools:     []string{"bash"},
+		ExtraArgs: []string{"--tools=read,bash", "--skills=" + agentToolProbeSkill},
+	})
+	overridden := f.list(t, overriddenID, false)
+	ck.EqDiff([]string{"read", "bash"}, overridden.GetChosenTools().GetItems(), "the last --tools wins")
+	ck.EqDiff([]string{"bash", "read"}, agentToolActiveNames(overridden.GetTools()), "the tools those names keep are active")
+	ck.EqDiff([]string{agentToolProbeSkill}, overridden.GetChosenSkills().GetItems(), "extra_args --skills limits the chosen skills")
+	ck.True(agentToolSkillNames(overridden.GetSkills())[agentToolProbeSkill].GetActive(), "the named skill is active")
+
+	offID := f.addChild(t, &childstore.Session{
+		ChildID: "c_extra_off", Kind: protocol.KindFundi, Model: model,
+		ExtraArgs: []string{"--no-builtin-tools"},
+	})
+	off := f.list(t, offID, false)
+	ck.Require().NotNil(off.GetChosenTools(), "chosen_tools stays present when the tools are disabled")
+	ck.Empty(off.GetChosenTools().GetItems(), "extra_args --no-builtin-tools chooses no tools")
+	ck.Empty(agentToolActiveNames(off.GetTools()), "no built-in tool is active")
+}
+
+// TestListAgentToolsRefusesWhenDefinitionsAreUnavailable pins the definitions
+// store outage: the listing answers Unavailable with the scrubbed reason rather
+// than a server set that silently lacks the owner's definitions.
+func TestListAgentToolsRefusesWhenDefinitionsAreUnavailable(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newAgentToolFixture(t)
+	src := &fakeScrubSource{onlyOwner: f.owner}
+	f.c.secrets.scrubSources = []secrets.ScrubSource{src}
+	src.set(secrets.ScrubValue{Name: "probe", Field: "field", Value: []byte("definitions")})
+
+	badPool, err := pgxpool.New(context.Background(),
+		"postgres://postgres@127.0.0.1:1/postgres?sslmode=disable&connect_timeout=1")
+	ck.NoError(err, "bad pool")
+	t.Cleanup(badPool.Close)
+	f.c.mcpDefs = &mcpDefinitions{store: mcpdefsdb.New(badPool), c: f.c}
+	childID := f.addChild(t, &childstore.Session{ChildID: "c_outage", Kind: protocol.KindFundi})
+
+	_, err = f.c.ListAgentTools(context.Background(), childID, false)
+	ck.Eq(protocol.ErrUnavailable, agentToolRefusalCode(t, err), "a definitions outage = %v, want Unavailable", err)
+	ck.StrContains(err.Error(), "[secret:probe.field] are unavailable", "the reason names what is unavailable, scrubbed")
+	ck.False(strings.Contains(err.Error(), "definitions"), "the scrubbed word never reaches the operator")
 }

@@ -4,8 +4,9 @@ package main
 
 // Answering ListAgentTools: what one agent's built-in tools, MCP servers and
 // skills are, and what they could be. The listing reads the agent's stored row
-// and the same sources its launch reads; it starts nothing, wakes nothing and
-// stores nothing, apart from a refresh saving the tool lists it read.
+// and the same sources its launch reads, so what it reports active is what the
+// launch applies; it starts nothing, wakes nothing and stores nothing, apart
+// from a refresh saving the tool lists it read.
 
 import (
 	"bytes"
@@ -67,12 +68,23 @@ func (c *Controller) ListAgentTools(ctx context.Context, childID string, refresh
 	}
 
 	scrub := c.scrubOwnerFunc(snap.OwnerUserID)
-	// The chain in force is the one the child's own selection puts there: an
-	// operator edit when one was stored, else the spawn's chain. The listing
-	// resolves every server the owner has regardless of it, and only the active
-	// flags follow it.
-	chain := mcpChainForRow(snap)
-	servers := c.agentToolServers(ctx, snap, chain, scrub, refresh)
+	// Each section's selection in force is read ONCE and decides both the chosen
+	// list and which entries are active, so the two cannot disagree. The MCP
+	// side resolves every server the owner has regardless of that chain, which
+	// decides the active flags and which servers a chosen list may name.
+	flags, flagsOK := c.agentToolLaunchFlags(snap)
+	chosenTools := agentToolToolsInForce(snap, flags, flagsOK)
+	chosenSkills := agentToolSkillsInForce(snap, flags, flagsOK, c.agentToolModelDefaults(snap))
+	scope := c.mcpScopeForRow(snap)
+	chain := c.mcpScopeWithModelDefault(scope, agentToolModel(snap)).Chain
+
+	servers, warnings := c.agentToolServers(ctx, scope, chain, scrub, refresh)
+	if outage, found := agentToolDefinitionsOutage(warnings); found {
+		// The owner's definitions are servers the agent may reach and servers the
+		// listing must show. Answering without them reports a server set the
+		// agent does not have, and a chosen list sent back would remove them.
+		return nil, &connectapi.ControllerError{Code: protocol.ErrUnavailable, Message: scrub(outage)}
+	}
 	resp := &rafikiv1.ListAgentToolsResponse{
 		Servers:          servers,
 		ChosenMcpServers: agentToolChosenMCPServers(snap, chain, servers),
@@ -80,10 +92,10 @@ func (c *Controller) ListAgentTools(ctx context.Context, childID string, refresh
 	if !fundiAgent {
 		return resp, nil
 	}
-	resp.Tools = agentToolBuiltins(snap, scrub)
-	resp.ChosenTools = agentToolChosenTools(snap)
-	resp.Skills = c.agentToolSkills(ctx, snap, scrub)
-	resp.ChosenSkills = agentToolChosenSkills(snap)
+	resp.Tools = agentToolBuiltins(chosenTools, scrub)
+	resp.ChosenTools = agentToolChosenList(chosenTools)
+	resp.Skills = c.agentToolSkills(ctx, snap, chosenSkills, scrub)
+	resp.ChosenSkills = agentToolChosenList(chosenSkills)
 	return resp, nil
 }
 
@@ -100,96 +112,108 @@ func agentToolKindName(snap childstore.Snapshot) string {
 	}
 }
 
-// agentToolBuiltins lists every built-in tool a fundi agent could have, in the
-// order ListBuiltinTools uses, each marked with whether the tools selection in
-// force keeps it.
-func agentToolBuiltins(snap childstore.Snapshot, scrub func(string) string) []*rafikiv1.AgentTool {
-	entries := builtinToolEntries(tools.DefaultBlueprint.All(), scrub)
-	out := make([]*rafikiv1.AgentTool, 0, len(entries))
-	for _, e := range entries {
-		out = append(out, &rafikiv1.AgentTool{
-			Name:        e.Name,
-			Description: e.Description,
-			Bytes:       e.Bytes,
-			Active:      agentToolKeepsTool(snap, e.Name),
-		})
+// agentToolModel is the model string a declaration's defaults are resolved for,
+// read the way the child's launch reads it: a fundi child's model id carries
+// its provider (resumeRequestFromSnapshot rejoins the two stored halves), while
+// a claude child's launch resolves the declaration from the stored model alone.
+func agentToolModel(snap childstore.Snapshot) string {
+	if !snap.Native && isFundiKind(snap.Kind) {
+		return joinModel(snap.Provider, snap.Model)
 	}
-	return out
+	return snap.Model
 }
 
-// agentToolKeepsTool reports whether the tools selection in force keeps name: the
-// operator's edit when one was stored, else the spawn's own allowlist.
-func agentToolKeepsTool(snap childstore.Snapshot, name string) bool {
+// agentToolModelDefaults is the model declaration's defaults for this child. A
+// declaration narrows an unedited agent at every launch without being stored on
+// its row, so the listing applies it too: an excluded skill or server is not
+// active, and the chosen list is the narrowed names rather than ["all"], which
+// sent back would replace the default and widen the agent.
+func (c *Controller) agentToolModelDefaults(snap childstore.Snapshot) modelDefaults {
+	defaults, _ := resolveModelDefaults(providersOrDefault(c.providers), agentToolModel(snap))
+	return defaults
+}
+
+// agentToolLaunchFlags is the launch's own reading of a fundi child's row: the
+// argv buildAgentArgv emits, parsed back with parseAgentFlags, so the flags
+// extra_args appends last win here exactly as they do at launch (--tools,
+// --no-builtin-tools, --skills, --no-skills). ok is false for a claude child,
+// whose launch is an argv of its own, and for a row whose argv does not parse;
+// the caller then reads the stored fields alone.
+func (c *Controller) agentToolLaunchFlags(snap childstore.Snapshot) (agentFlags, bool) {
+	if snap.Native || !isFundiKind(snap.Kind) {
+		return agentFlags{}, false
+	}
+	argv := appendDaemonRef(buildAgentArgv(resumeRequestFromSnapshot(snap, ""), snap.ChildID, c.stateDir), snap.ChildID)
+	flags, err := parseAgentFlags(argv[1:])
+	if err != nil {
+		return agentFlags{}, false
+	}
+	return flags, true
+}
+
+// agentToolToolsInForce is the tools selection in force, in the form the
+// operator sees chosen: an operator's edit as stored, else the spawn's own
+// allowlist with extra_args applied last. ["all"] is every tool, an empty list
+// is none, and any other list is the exact canonical tool names.
+func agentToolToolsInForce(snap childstore.Snapshot, flags agentFlags, flagsOK bool) []string {
 	if snap.ToolSet != nil {
-		// An edit is the whole choice: ["all"] is every tool, an empty list is
-		// none, and a list is exactly those names.
-		return isSelectionAll(snap.ToolSet) || agentToolListNames(snap.ToolSet, name)
+		return copySetList(snap.ToolSet)
 	}
-	if snap.NoTools || snap.NoBuiltinTools {
-		return false
+	list := snap.Tools
+	off := snap.NoTools || snap.NoBuiltinTools
+	if flagsOK {
+		list = splitComma(flags.tools)
+		off = flags.noBuiltinTools
 	}
-	if len(snap.Tools) == 0 {
-		// A spawn that named no tools keeps every one of them.
-		return true
+	if off {
+		return nil
 	}
-	return agentToolListNames(snap.Tools, name)
+	if len(list) == 0 {
+		return []string{selectionAll}
+	}
+	return dedupeStrings(tools.CanonicalNames(list))
 }
 
-// agentToolListNames reports whether a tool list keeps name, reading each entry
-// the way the runtime's allowlist does: an exact spelling, or the same tool
-// under the fold its canonical blueprint name allows ("glob" keeps "Glob").
-func agentToolListNames(list []string, name string) bool {
-	for _, entry := range list {
-		if entry == name {
-			return true
-		}
-		if canonical, ok := tools.DefaultBlueprint.CanonicalName(entry); ok && canonical == name {
-			return true
-		}
-	}
-	return false
-}
-
-// agentToolChosenTools is the tools list an operator sees chosen. A stored edit
-// is returned exactly as it is, so sending it back changes nothing. An unedited
-// spawn is ["all"] when nothing limits it, none when it disabled its tools, and
-// otherwise the exact names its allowlist keeps.
-func agentToolChosenTools(snap childstore.Snapshot) *rafikiv1.StringList {
-	if snap.ToolSet != nil {
-		return agentToolChosenList(snap.ToolSet)
-	}
-	if snap.NoTools || snap.NoBuiltinTools {
-		return agentToolChosenList(nil)
-	}
-	if len(snap.Tools) == 0 {
-		return agentToolChosenList([]string{selectionAll})
-	}
-	return agentToolChosenList(dedupeStrings(tools.CanonicalNames(snap.Tools)))
-}
-
-// agentToolChosenSkills is the skills list an operator sees chosen, with the
-// same rule as agentToolChosenTools: an edit as stored, else ["all"] unless
-// something limits it.
-func agentToolChosenSkills(snap childstore.Snapshot) *rafikiv1.StringList {
+// agentToolSkillsInForce is the skills selection in force, in the same form as
+// agentToolToolsInForce: an edit as stored, else the launch's own list with
+// extra_args applied last, and the model declaration's skills default where the
+// spawn named none and did not disable them (resolveAllowlistOption, the
+// runtime's own rule).
+func agentToolSkillsInForce(snap childstore.Snapshot, flags agentFlags, flagsOK bool, defaults modelDefaults) []string {
 	if snap.SkillSet != nil {
-		return agentToolChosenList(snap.SkillSet)
+		return copySetList(snap.SkillSet)
 	}
-	if snap.NoSkills {
-		return agentToolChosenList(nil)
+	value, off := "", snap.NoSkills
+	if flagsOK {
+		value, off = flags.skills, flags.noSkills
+	} else if len(snap.Skills) > 0 {
+		value = strings.Join(snap.Skills, ",")
 	}
-	if len(snap.Skills) == 0 || (len(snap.Skills) == 1 && snap.Skills[0] == "*") {
-		return agentToolChosenList([]string{selectionAll})
+	value, off = resolveAllowlistOption(value, off, defaults.Skills)
+	if off {
+		return nil
 	}
-	return agentToolChosenList(snap.Skills)
+	if value == "" || value == "*" {
+		return []string{selectionAll}
+	}
+	return dedupeStrings(splitComma(value))
+}
+
+// agentToolChosenKeeps reports whether a chosen list keeps a name: the single
+// entry "all" keeps every name, an empty list is none, and any other list is
+// exactly the names it holds.
+func agentToolChosenKeeps(chosen []string, name string) bool {
+	return isSelectionAll(chosen) || slices.Contains(chosen, name)
 }
 
 // agentToolChosenMCPServers is the MCP server list an operator sees chosen. A
 // stored edit is returned exactly as it is, so sending it back changes nothing,
 // and names that no longer exist stay. An unedited chain of one set is returned
-// as it is. A chain of several sets is collapsed to what they allow together:
-// whole servers by name, and one <server>/<tool> per tool of a server the chain
-// keeps only in part. A server's tools are the ones the listing holds, so a
-// partial server whose tools are not known keeps the chain's own patterns for it.
+// as it is. A chain of several sets, which is what a model declaration's default
+// makes of one, is collapsed to what they allow together: whole servers by
+// name, and one <server>/<tool> per tool of a server the chain keeps only in
+// part. A server's tools are the ones the listing holds, so a partial server
+// whose tools are not known keeps the chain's own patterns for it.
 func agentToolChosenMCPServers(snap childstore.Snapshot, chain [][]string, servers []*rafikiv1.AgentMcpServer) *rafikiv1.StringList {
 	if snap.MCPServerSet != nil {
 		return agentToolChosenList(snap.MCPServerSet)
@@ -271,6 +295,23 @@ func agentToolChosenList(list []string) *rafikiv1.StringList {
 	return &rafikiv1.StringList{Items: append([]string{}, list...)}
 }
 
+// agentToolBuiltins lists every built-in tool a fundi agent could have, in the
+// order ListBuiltinTools uses, each marked with whether the tools selection in
+// force keeps it.
+func agentToolBuiltins(chosenTools []string, scrub func(string) string) []*rafikiv1.AgentTool {
+	entries := builtinToolEntries(tools.DefaultBlueprint.All(), scrub)
+	out := make([]*rafikiv1.AgentTool, 0, len(entries))
+	for _, e := range entries {
+		out = append(out, &rafikiv1.AgentTool{
+			Name:        e.Name,
+			Description: e.Description,
+			Bytes:       e.Bytes,
+			Active:      agentToolChosenKeeps(chosenTools, e.Name),
+		})
+	}
+	return out
+}
+
 // agentToolServerListing is one resolved server on its way into the listing: the
 // tool list its cache holds, and what a refresh read.
 type agentToolServerListing struct {
@@ -288,25 +329,26 @@ type agentToolServerListing struct {
 
 // agentToolServers resolves every MCP server the owner has, whatever the agent's
 // chain allows, with the tools each server's saved list holds. Showing a server
-// the agent cannot reach yet is the point: it is what an operator adds.
-func (c *Controller) agentToolServers(ctx context.Context, snap childstore.Snapshot, chain [][]string, scrub func(string) string, refresh bool) []*rafikiv1.AgentMcpServer {
+// the agent cannot reach yet is the point: it is what an operator adds. The
+// resolution's warnings are returned, because a definitions store outage among
+// them means this server set is missing the owner's definitions.
+func (c *Controller) agentToolServers(ctx context.Context, scope mcpScope, chain [][]string, scrub func(string) string, refresh bool) ([]*rafikiv1.AgentMcpServer, []string) {
 	// Resolved as mcpServersFor resolves any launch, but with the chain that
 	// allows every server: the chain in force is applied to the active flags
 	// only, never to what the listing shows.
-	scope := c.mcpScopeForRow(snap)
 	scope.Chain = [][]string{{selectionAll}}
 	// mcpServersFor remembers each resolution for the child so a definitions
 	// store outage can answer it again. This one resolved with the chain "all",
 	// so the child's own remembered resolution is put back as it was found.
-	prev, hadPrev := c.lastMCPServers(snap.ChildID)
+	prev, hadPrev := c.lastMCPServers(scope.Identity.ChildID)
 	servers, warnings := c.mcpServersFor(ctx, scope, nil)
 	if hadPrev {
-		c.rememberMCPServers(snap.ChildID, prev)
+		c.rememberMCPServers(scope.Identity.ChildID, prev)
 	} else {
-		c.forgetMCPServers(snap.ChildID)
+		c.forgetMCPServers(scope.Identity.ChildID)
 	}
 	if len(warnings) > 0 {
-		slog.Debug("agent tool listing: MCP resolution warnings", "child", snap.ChildID, "warnings", warnings)
+		slog.Debug("agent tool listing: MCP resolution warnings", "child", scope.Identity.ChildID, "warnings", warnings)
 	}
 
 	cached := c.agentToolSavedTools(ctx, scope.Identity.Owner)
@@ -323,7 +365,21 @@ func (c *Controller) agentToolServers(ctx context.Context, snap childstore.Snaps
 	for i := range listings {
 		out = append(out, listings[i].response(chain, scrub))
 	}
-	return out
+	return out, warnings
+}
+
+// agentToolDefinitionsOutage is the warning mcpServersFor adds when the owner's
+// MCP definitions could not be read, and whether there is one.
+func agentToolDefinitionsOutage(warnings []string) (string, bool) {
+	if !mcpResolutionDefinitionsUnavailable(warnings) {
+		return "", false
+	}
+	for _, w := range warnings {
+		if strings.HasPrefix(w, mcpDefinitionsUnavailablePrefix) {
+			return w, true
+		}
+	}
+	return mcpDefinitionsUnavailablePrefix, true
 }
 
 // response renders one server: what its saved list holds, what a refresh read,
@@ -459,8 +515,9 @@ func agentToolRefreshErrorText(scrub func(string) string, err error, rctx contex
 // agentToolSkills lists the skills the agent could have, from the same sources a
 // selection's skill names are checked against (availableSkillNames), folded the
 // way the runtime folds them so the list is the inventory the agent's prompt
-// shows.
-func (c *Controller) agentToolSkills(ctx context.Context, snap childstore.Snapshot, scrub func(string) string) []*rafikiv1.AgentSkill {
+// shows. Each skill is marked with whether the skills selection in force keeps
+// it.
+func (c *Controller) agentToolSkills(ctx context.Context, snap childstore.Snapshot, chosenSkills []string, scrub func(string) string) []*rafikiv1.AgentSkill {
 	metas := c.agentToolSkillMetas(ctx, snap)
 	out := make([]*rafikiv1.AgentSkill, 0, len(metas))
 	for _, meta := range metas {
@@ -468,7 +525,7 @@ func (c *Controller) agentToolSkills(ctx context.Context, snap childstore.Snapsh
 		out = append(out, &rafikiv1.AgentSkill{
 			Name:        name,
 			Description: scrub(meta.Description),
-			Active:      agentToolKeepsSkill(snap, name),
+			Active:      agentToolChosenKeeps(chosenSkills, name),
 		})
 	}
 	return out
@@ -543,25 +600,6 @@ func (c *Controller) agentToolProjectSkills(ctx context.Context, snap childstore
 		return nil
 	}
 	return remote
-}
-
-// agentToolKeepsSkill reports whether the skills selection in force keeps a
-// qualified skill name: the operator's edit when one was stored, else the
-// spawn's own list.
-func agentToolKeepsSkill(snap childstore.Snapshot, qualified string) bool {
-	if snap.SkillSet != nil {
-		return isSelectionAll(snap.SkillSet) || slices.Contains(snap.SkillSet, qualified)
-	}
-	if snap.NoSkills {
-		return false
-	}
-	if len(snap.Skills) == 0 {
-		return true
-	}
-	if len(snap.Skills) == 1 && snap.Skills[0] == "*" {
-		return true
-	}
-	return slices.Contains(snap.Skills, qualified)
 }
 
 // compactDefBytes is the size in bytes of one tool definition in the shape this
