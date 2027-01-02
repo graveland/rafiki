@@ -1651,6 +1651,114 @@ func TestSkillsEditUsesTheCachedProjectSkills(t *testing.T) {
 	c.StrContains(res.Text, "/remote/workspace", "the remote base directory is named")
 }
 
+// TestSkillsEditKeepsAProjectSkillARebuildRead pins the editor's cached tier: a
+// rebuild that installs stores the project tier it just read, so a later skills
+// edit resolves that tier rather than the launch-time snapshot. Without it the
+// edit drops a project skill the operator explicitly kept and the notice claims
+// the operator removed it.
+func TestSkillsEditKeepsAProjectSkillARebuildRead(t *testing.T) {
+	c := assert.NewAborting(t)
+	skillsDir := t.TempDir()
+	writeEditSkill(t, skillsDir, "one", "the first skill", "ONE_BODY_MARKER")
+	writeEditSkill(t, skillsDir, "two", "the second skill", "TWO_BODY_MARKER")
+	var refreshes atomic.Int32
+	h := newEditHarness(t, Selection{}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.SkillsDirs = []string{skillsDir}
+		o.ProjectContext = strPtr("")
+		o.RemoteSkillBody = func(context.Context, string) (string, string, error) {
+			return "PROJECT_BODY_MARKER", "/remote/workspace", nil
+		}
+		o.RefreshProjectContext = func(context.Context) (string, []skills.SkillMeta, error) {
+			refreshes.Add(1)
+			return "LIVE_PROJECT_INSTRUCTIONS", []skills.SkillMeta{{
+				Name:        "projskill",
+				Description: "the project skill",
+				Remote:      true,
+			}}, nil
+		}
+	}, sampleEndTurn)
+
+	// The launch snapshot carries no project skill; only a rebuild reads one.
+	if _, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"projskill"}`)); err == nil {
+		t.Fatal("the launch snapshot must not offer the project skill")
+	}
+
+	h.prompt("/clear")
+	afterClear := refreshes.Load()
+	c.True(afterClear >= 1, "the rebuild refreshed the project tier")
+	res, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"projskill"}`))
+	c.Require().NoError(err, "the rebuild gave the agent the project skill")
+	c.StrContains(res.Text, "PROJECT_BODY_MARKER", "the project skill's body")
+
+	// The operator keeps the project skill and drops the second local one.
+	h.setSelection(Selection{Skills: strList("one", "projskill")})
+	h.sendToolsFrame()
+	h.settle()
+
+	c.Eq(afterClear, refreshes.Load(), "a skills edit must not refresh the project tier")
+	notices := h.toolNotices()
+	c.Require().Len(notices, 1, "the edit appends one message")
+	c.StrContains(notices[0], "Skills removed: two", "the notice lists the skill the operator dropped")
+	c.NotStrContains(notices[0], "projskill", "the notice must not claim the kept project skill was removed")
+	c.True(h.activeTool("skill"), "the skill tool stays active")
+
+	res, err = h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"projskill"}`))
+	c.Require().NoError(err, "the kept project skill still runs after the edit")
+	c.StrContains(res.Text, "PROJECT_BODY_MARKER", "the kept project skill's body")
+	res, err = h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"one"}`))
+	c.Require().NoError(err, "the kept local skill still runs")
+	c.StrContains(res.Text, "ONE_BODY_MARKER", "the kept local skill's body")
+}
+
+// TestChosenSkillThisAgentCannotHaveWarns pins that an explicitly chosen skill
+// the engine cannot resolve is reported, as an unavailable chosen tool is: the
+// inventory simply drops it, and the operator hears about the choice. A list of
+// "all" is not a name and never warns.
+func TestChosenSkillThisAgentCannotHaveWarns(t *testing.T) {
+	c := assert.NewAborting(t)
+	skillsDir := t.TempDir()
+	writeEditSkill(t, skillsDir, "one", "the first skill", "ONE_BODY_MARKER")
+	var warningsMu sync.Mutex
+	var warnings []string
+	h := newEditHarness(t, Selection{Skills: strList("one")}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.SkillsDirs = []string{skillsDir}
+		o.ProjectContext = strPtr("")
+		o.MCPWarn = func(ws []string) {
+			warningsMu.Lock()
+			warnings = append(warnings, ws...)
+			warningsMu.Unlock()
+		}
+	}, sampleEndTurn)
+
+	h.setSelection(Selection{Skills: strList("one", "ghost")})
+	h.sendToolsFrame()
+	h.settle()
+
+	got := joinedWarnings(&warningsMu, &warnings)
+	c.StrContains(got, `skill "ghost" is not available to this agent`, "a chosen skill this agent cannot have must warn")
+	c.NotStrContains(got, `skill "one" is not available`, "a resolved choice must not warn")
+	c.True(h.activeTool("skill"), "the reachable choice still applies")
+	res, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"one"}`))
+	c.Require().NoError(err, "the reachable skill still runs")
+	c.StrContains(res.Text, "ONE_BODY_MARKER", "the reachable skill's body")
+
+	// "all" is a state, not a skill name.
+	h.setSelection(Selection{Skills: strList("all")})
+	h.sendToolsFrame()
+	h.settle()
+	got = joinedWarnings(&warningsMu, &warnings)
+	c.NotStrContains(got, `skill "all"`, "the all list is not a skill name")
+}
+
+// joinedWarnings flattens the collected warnings under the mutex.
+func joinedWarnings(mu *sync.Mutex, warnings *[]string) string {
+	mu.Lock()
+	defer mu.Unlock()
+	return strings.Join(*warnings, "\n")
+}
+
 // TestRebuiltPromptSectionsFollowTheActiveRegistry pins that a rebuild
 // recomputes Recall, Wait, Outcome and CompactGuidance from the active
 // registry an edit changed.

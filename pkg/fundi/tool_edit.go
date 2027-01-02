@@ -92,15 +92,19 @@ type toolEditor struct {
 	registry *tools.Registry
 	// toolbox is the engine's ToolSet: the listed snapshot over the active
 	// registry.
-	toolbox  *tools.Toolbox
+	toolbox *tools.Toolbox
+	// baseOpts is the spawn's options carrying the CACHED project tier an edit
+	// resolves its skills from (ProjectContext and RemoteSkills). A rebuild that
+	// installs replaces that tier with what it just read (adoptProjectTier); the
+	// worker is the only writer of either field.
 	baseOpts RuntimeOptions
 	toolOpts tools.ToolOpts
 	mcpSet   *tools.MCPSet
 	// mcpServers resolves the servers for a selection.
 	mcpServers func(ctx context.Context, env []string, sel Selection) ([]tools.MCPServer, []string)
 	mergedEnv  []string
-	// warn presents the warnings of an edit: an unreachable server and a
-	// chosen tool this agent cannot have.
+	// warn presents the warnings of an edit: an unreachable server, and a chosen
+	// tool or skill this agent cannot have.
 	warn func([]string)
 
 	// applied is the selection last applied, with opts and discovered holding
@@ -183,14 +187,12 @@ func (ed *toolEditor) apply(ctx context.Context, conv *llm.Conversation, em *Emi
 
 	newSkills := oldSkills
 	if !sameStringList(sel.Skills, ed.applied.Skills) {
-		// The skills come from the CACHED project snapshot the engine was built
-		// with (ProjectContext and RemoteSkills), never from a refresh of it: an
-		// edit must not ask the executor anything. A refresh bumps the project
-		// generation and can swallow a late bootstrap read of the workspace's
-		// instruction files, and an unreachable executor would fail the WHOLE
-		// edit, the tool removals included, which need nothing remote. The
-		// agent keeps seeing the snapshot a rebuild would resolve until one
-		// actually rebuilds.
+		// The skills come from the CACHED project tier the editor holds: the
+		// snapshot the engine was built with, or the one the last installed
+		// rebuild read. An edit asks the executor nothing, so it neither bumps
+		// the project generation (which can swallow a late bootstrap read of the
+		// workspace's instruction files) nor fails on an unreachable executor,
+		// and the whole edit, tool removals included, still applies.
 		_, discovered, err := resolveContent(newOpts)
 		if err != nil {
 			discard()
@@ -228,6 +230,20 @@ func (ed *toolEditor) apply(ctx context.Context, conv *llm.Conversation, em *Emi
 		for _, name := range tools.CanonicalNames(*sel.Tools) {
 			if _, ok := newDefs[name]; !ok {
 				warnings = append(warnings, fmt.Sprintf("tool %q is not available to this agent", name))
+			}
+		}
+	}
+	if sel.Skills != nil && !isAllList(*sel.Skills) {
+		// A chosen skill the engine cannot resolve is dropped silently from the
+		// inventory, which is the one case where an operator's explicit choice
+		// leaves no trace: the operator is told, as they are for a tool.
+		have := make(map[string]bool, len(newSkills))
+		for _, s := range newSkills {
+			have[s.QualifiedName()] = true
+		}
+		for _, name := range *sel.Skills {
+			if !have[name] {
+				warnings = append(warnings, fmt.Sprintf("skill %q is not available to this agent", name))
 			}
 		}
 	}
@@ -289,6 +305,17 @@ func (ed *toolEditor) apply(ctx context.Context, conv *llm.Conversation, em *Emi
 		ed.warn(warnings)
 	}
 	return nil
+}
+
+// adoptProjectTier records the project tier an installed rebuild just read, so
+// a later skills edit resolves what the agent last saw rather than the snapshot
+// the engine was built with. It runs on the worker, as apply and the rebuild do.
+func (ed *toolEditor) adoptProjectTier(projectTier *string, remote []skills.SkillMeta) {
+	remote = slices.Clone(remote)
+	ed.baseOpts.ProjectContext = projectTier
+	ed.baseOpts.RemoteSkills = remote
+	ed.opts.ProjectContext = projectTier
+	ed.opts.RemoteSkills = remote
 }
 
 // installRebuild refreshes what the applied selection decides at a fresh root

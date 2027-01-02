@@ -587,24 +587,52 @@ func resolveContent(opts RuntimeOptions) (contextFiles string, discovered []skil
 	return contextFiles, discovered, nil
 }
 
+// freshContent is what one prompt refresh resolved: the instruction files and
+// the skills the model is offered, plus the project tier they were read from.
+// The tier rides back so a caller that installs the result can keep it: an
+// operator's edit resolves the skills from the cached tier and makes no
+// executor call of its own, so it must see what the rebuild just read rather
+// than the snapshot the engine was built with.
+type freshContent struct {
+	contextFiles string
+	skills       []skills.SkillMeta
+	// projectTier is the project instruction tier the skills were read beside,
+	// and remoteSkills the project skills themselves.
+	projectTier  *string
+	remoteSkills []skills.SkillMeta
+}
+
 // resolveFreshContent is resolveContent for a prompt refresh: it asks the live project
 // source for the workspace's instruction files as they are NOW, then
 // re-discovers the local and daemon tiers. This is the one difference between
 // spawn and refresh; everything else reuses the same resolver, so the two
 // cannot drift.
-func resolveFreshContent(ctx context.Context, opts RuntimeOptions) (string, []skills.SkillMeta, error) {
+func resolveFreshContent(ctx context.Context, opts RuntimeOptions) (freshContent, error) {
 	ro := opts
+	projectTier := opts.ProjectContext
+	remoteSkills := opts.RemoteSkills
 	if opts.RefreshProjectContext != nil && (!opts.NoContextFiles || !opts.NoSkills) {
 		text, remote, err := opts.RefreshProjectContext(ctx)
 		if err != nil {
-			return "", nil, fmt.Errorf("runtime: refresh project context: %w", err)
+			return freshContent{}, fmt.Errorf("runtime: refresh project context: %w", err)
 		}
 		ro.ProjectContext = &text
 		ro.RemoteSkills = remote
+		projectTier = &text
+		remoteSkills = remote
 	}
 	// InProcessWorkspace is handled inside resolveContent, where the process is
 	// its own workspace and reads its cwd directly.
-	return resolveContent(ro)
+	contextFiles, discovered, err := resolveContent(ro)
+	if err != nil {
+		return freshContent{}, err
+	}
+	return freshContent{
+		contextFiles: contextFiles,
+		skills:       discovered,
+		projectTier:  projectTier,
+		remoteSkills: remoteSkills,
+	}, nil
 }
 
 // refreshSkillTool keeps the `skill` tool's inventory in step with a system
@@ -1264,7 +1292,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		// A rebuild follows the selection last APPLIED, never a newer stored
 		// one: an edit made during a turn waits for that turn to end.
 		appliedOpts := editor.opts
-		freshFiles, freshSkills, err := resolveFreshContent(refreshCtx, appliedOpts)
+		resolved, err := resolveFreshContent(refreshCtx, appliedOpts)
 		if err != nil {
 			return llm.PreparedSystemPrompt{}, err
 		}
@@ -1276,8 +1304,8 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 				return llm.PreparedSystemPrompt{}, fmt.Errorf("render pins: %w", err)
 			}
 		}
-		fresh.ContextFiles = freshFiles
-		fresh.SkillsInventory = skills.SkillsInventory(freshSkills)
+		fresh.ContextFiles = resolved.contextFiles
+		fresh.SkillsInventory = skills.SkillsInventory(resolved.skills)
 		// Sections that name tools follow the active registry an edit may have
 		// changed.
 		fresh.Recall = recallGuidance(appliedOpts, registry)
@@ -1287,7 +1315,10 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		return llm.PreparedSystemPrompt{
 			Text: BuildSystemPrompt(fresh.systemPromptConfig()),
 			OnInstalled: func() {
-				editor.installRebuild(freshSkills)
+				// Only an installed rebuild becomes the editor's cached project
+				// tier: a failed one changes nothing.
+				editor.adoptProjectTier(resolved.projectTier, resolved.remoteSkills)
+				editor.installRebuild(resolved.skills)
 				if generation != "" && opts.OnSystemInstalled != nil {
 					opts.OnSystemInstalled(generation)
 				}

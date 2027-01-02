@@ -845,10 +845,12 @@ func TestResolveFreshContentUsesLiveProjectContext(t *testing.T) {
 		},
 	}
 
-	got, _, err := resolveFreshContent(context.Background(), opts)
+	got, err := resolveFreshContent(context.Background(), opts)
 	c.Require().NoError(err, "resolveFreshContent")
-	c.StrContains(got, "EDITED_INSTRUCTIONS", "the live project tier must be used")
-	c.NotStrContains(got, "SPAWN_TIME_INSTRUCTIONS", "the spawn-time snapshot must not survive a refresh")
+	c.StrContains(got.contextFiles, "EDITED_INSTRUCTIONS", "the live project tier must be used")
+	c.NotStrContains(got.contextFiles, "SPAWN_TIME_INSTRUCTIONS", "the spawn-time snapshot must not survive a refresh")
+	c.Require().NotNil(got.projectTier, "the refreshed project tier rides back for a later edit")
+	c.StrContains(*got.projectTier, "EDITED_INSTRUCTIONS", "the tier handed back is the one the refresh read")
 }
 
 // A failed refresh is reported, never silently replaced with an empty tier: the
@@ -863,7 +865,7 @@ func TestResolveFreshContentFailsWhenTheLiveReadFails(t *testing.T) {
 			return "", nil, errors.New("executor unreachable")
 		},
 	}
-	_, _, err := resolveFreshContent(context.Background(), opts)
+	_, err := resolveFreshContent(context.Background(), opts)
 	c.Require().Error(err, "a failed live read must fail the refresh")
 	c.StrContains(err.Error(), "executor unreachable", "the cause must survive: %v", err)
 }
@@ -989,10 +991,10 @@ func TestResolveFreshContentPrefersTheLiveSourceOverTheLocalWorkspace(t *testing
 		},
 	}
 
-	got, _, err := resolveFreshContent(context.Background(), opts)
+	got, err := resolveFreshContent(context.Background(), opts)
 	c.Require().NoError(err, "resolveFreshContent")
-	c.StrContains(got, "LIVE_EXECUTOR_MARKER", "the live project source must win")
-	c.NotStrContains(got, "LOCAL_CWD_MARKER", "a local cwd read must not be used when a live source answered")
+	c.StrContains(got.contextFiles, "LIVE_EXECUTOR_MARKER", "the live project source must win")
+	c.NotStrContains(got.contextFiles, "LOCAL_CWD_MARKER", "a local cwd read must not be used when a live source answered")
 }
 
 // With MCPSource set, MCPConfig is ignored, the source runs at start and at
