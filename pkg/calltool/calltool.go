@@ -10,7 +10,8 @@
 // conversation keeps the call_tool block exactly as the model wrote it, and
 // this package is the one place that decides which tool it names.
 //
-// The package is stdlib-only: the client, the daemon and the TUI all import it.
+// The package is stdlib-only, so any of the client, the daemon and the TUI may
+// import it.
 package calltool
 
 import (
@@ -149,13 +150,14 @@ func (n Notice) Render() string {
 }
 
 // ParseAdded returns the Added definitions of a rendered body. It reads only
-// the lines after the Added line and stops at the first line that is not a
-// definition, so a body that was not rendered by Render yields nil.
+// the lines after the exact line Render writes before the definitions
+// (addedAddress) and stops at the first line that is not a definition, so a
+// body with no Added block yields nil.
 func ParseAdded(body string) []Def {
 	lines := strings.Split(body, "\n")
 	start := -1
 	for i, line := range lines {
-		if strings.HasPrefix(line, "Added.") {
+		if line == addedAddress {
 			start = i + 1
 			break
 		}
@@ -177,14 +179,46 @@ func ParseAdded(body string) []Def {
 // defLine is one definition as the message carries it: one line of compact
 // JSON, with HTML escaping off, so a description is the text the operator's
 // tool declared and a newline in it cannot end the line.
+//
+// A parameters value that is absent, null, not JSON or not a JSON object
+// renders as {}, and the name and description are always written. The line is
+// also what ParseAdded reads a definition back from, and one that renders as
+// anything else would end the list there and hide every definition after it.
 func defLine(d Def) string {
+	if !isParametersObject(d.Parameters) {
+		d.Parameters = json.RawMessage(`{}`)
+	}
+	line, ok := encodeDef(d)
+	if ok {
+		return line
+	}
+	// A Def of strings and an object schema always encodes. If one ever did
+	// not, this line keeps the name and the definitions after it readable.
+	fallback, _ := encodeDef(Def{Name: d.Name, Description: d.Description, Parameters: json.RawMessage(`{}`)})
+	return fallback
+}
+
+// encodeDef renders one definition as the single compact line the message
+// carries, with HTML escaping off.
+func encodeDef(d Def) (string, bool) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	if err := enc.Encode(d); err != nil {
-		return "{}"
+		return "", false
 	}
-	return strings.TrimRight(buf.String(), "\n")
+	return strings.TrimRight(buf.String(), "\n"), true
+}
+
+// isParametersObject reports whether raw is a JSON object, the shape a tool's
+// parameter schema has.
+func isParametersObject(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var obj map[string]json.RawMessage
+	return json.Unmarshal(trimmed, &obj) == nil
 }
 
 // oneLine folds a description onto the one line a skill entry occupies, so a

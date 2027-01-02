@@ -176,3 +176,51 @@ func TestRenderLeavesEmptySectionsOut(t *testing.T) {
 	_ = calltool.Notice{Removed: names}.Render()
 	c.EqDeep([]string{"write", "read"}, names, "the caller's list keeps its order")
 }
+
+// TestRenderKeepsTheDefinitionsAfterABadParameterSchema pins both halves of
+// what a definition line owes the message: a parameters value that cannot be
+// read as a schema renders as {}, and the definition still carries its name and
+// description, so ParseAdded reads it and every definition after it.
+func TestRenderKeepsTheDefinitionsAfterABadParameterSchema(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	// "aaa__bad" sorts before "zzz__good", so a line that ParseAdded rejected
+	// would swallow the good definition after it.
+	notice := calltool.Notice{Added: []calltool.Def{
+		{Name: "aaa__bad", Description: "Parameters that are not JSON", Parameters: json.RawMessage(`not json`)},
+		{Name: "zzz__good", Description: "Good", Parameters: json.RawMessage(`{"type":"object"}`)},
+	}}
+	body := notice.Render()
+	c.StrContains(body, `"name":"aaa__bad"`, "the bad definition keeps its name")
+	c.StrContains(body, `"description":"Parameters that are not JSON"`, "and its description")
+	c.StrContains(body, `"parameters":{}`, "parameters that are not JSON render as an empty schema")
+
+	got := calltool.ParseAdded(body)
+	c.Require().Len(got, 2, "both definitions parse")
+	c.Eq("aaa__bad", got[0].Name, "first definition")
+	c.Eq("Parameters that are not JSON", got[0].Description, "first description")
+	c.Eq("{}", string(got[0].Parameters), "first parameters")
+	c.Eq("zzz__good", got[1].Name, "the definition after a bad one survives")
+	c.Eq(`{"type":"object"}`, string(got[1].Parameters), "second parameters")
+
+	for _, tc := range []struct {
+		name string
+		raw  json.RawMessage
+	}{
+		{name: "absent", raw: nil},
+		{name: "null", raw: json.RawMessage(`null`)},
+		{name: "not an object", raw: json.RawMessage(`["type"]`)},
+		{name: "broken", raw: json.RawMessage(`{`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			parsed := calltool.ParseAdded(calltool.Notice{Added: []calltool.Def{
+				{Name: "only", Description: "One tool", Parameters: tc.raw},
+			}}.Render())
+			c.Require().Len(parsed, 1, "the definition parses back")
+			c.Eq("only", parsed[0].Name, "name")
+			c.Eq("One tool", parsed[0].Description, "description")
+			c.Eq("{}", string(parsed[0].Parameters), "parameters")
+		})
+	}
+}

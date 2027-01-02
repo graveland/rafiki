@@ -373,8 +373,10 @@ as the model wrote it, because the request it answered carried no such tool.
 The tool the call NAMES is decided in one place, `calltool.Unwrap`
 (`pkg/calltool`), and every display path reads it from there: `eventconv.protoBlock`
 for the durable event a history read and a live publish share,
-`fundi.MapAssistantMessage` for the framed live message, `ctxbreakdown` for the
-call and its result, and `agentloop.InterruptedToolResult` for a resumed turn.
+`fundi.MapAssistantMessage` for the framed live message, `fundi.frameBlockOf` for
+the stored history frames `agent_view`, `rafiki logs` and `rafiki tail` render
+(`fundi.DBToPiFramesMessages`), `ctxbreakdown` for the call and its result, and
+`agentloop.InterruptedToolResult` for a resumed turn.
 An operator's change of an agent's tools is itself an injected message, of kind
 `tools` (`pkg/inject`): its body carries the definitions of the tools added
 through `call_tool`, and the breakdown counts those definitions in the tools

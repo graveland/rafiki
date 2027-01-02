@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -512,4 +513,84 @@ func TestDBToPiFramesMessages_EmptyTranscript(t *testing.T) {
 	c.Len(origins, len(frames), "every frame needs exactly one origin")
 	c.False(origins[0].FromRow, "agent_start comes from no row")
 	c.False(origins[1].FromRow, "agent_end comes from no row")
+}
+
+// TestDBToPiFrames_CallToolShowsTheRealTool pins stored history's view of a
+// tool an operator added after spawn: the frames agent_view, rafiki logs and
+// rafiki tail render (DBToPiFramesMessages) name the tool a call_tool call
+// named, in the assistant block, the tool_execution_start and the
+// tool_execution_end, and carry that tool's arguments. The stored node is not
+// rewritten, so the same call cannot have two names depending on where it is
+// read.
+func TestDBToPiFrames_CallToolShowsTheRealTool(t *testing.T) {
+	c := assert.NewAborting(t)
+	stored := msg.ToolUse{
+		ID:    "toolu_01",
+		Name:  calltool.Name,
+		Input: json.RawMessage(`{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}}`),
+	}
+	nodes := []*conv.Node{
+		transcriptNode(0, assistantMessage(stored)),
+		transcriptNode(1, userMessage(
+			msg.ToolResult{ToolUseID: "toolu_01", Content: []msg.Block{msg.Text{Text: "issue LIN-1"}}},
+		)),
+	}
+
+	frames := DBToPiFramesMessages(nodes)
+	// agent_start
+	//   + message_start(assistant) + message_update + tool_execution_start
+	//   + message_end + tool_execution_end + agent_end
+	c.Require().Len(frames, 7, "frames = %d, want 7", len(frames))
+
+	var block struct {
+		Type    string `json:"type"`
+		Message struct {
+			Content []struct {
+				Type      string         `json:"type"`
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	c.Require().NoError(json.Unmarshal(frames[1], &block), "frame 1 (message_start)")
+	c.Require().Len(block.Message.Content, 1, "assistant content")
+	c.Eq("toolCall", block.Message.Content[0].Type, "block type")
+	c.Eq("mcp__linear__get_issue", block.Message.Content[0].Name, "the assistant block names the tool the call named")
+	c.Eq("LIN-1", block.Message.Content[0].Arguments["id"], "arguments are that tool's")
+
+	var start struct {
+		Type     string `json:"type"`
+		ToolName string `json:"toolName"`
+	}
+	c.Require().NoError(json.Unmarshal(frames[3], &start), "frame 3 (tool_execution_start)")
+	c.Eq("tool_execution_start", start.Type, "frame 3 type")
+	c.Eq("mcp__linear__get_issue", start.ToolName, "tool_execution_start names the tool the call named")
+
+	var end struct {
+		Type     string `json:"type"`
+		ToolName string `json:"toolName"`
+	}
+	c.Require().NoError(json.Unmarshal(frames[5], &end), "frame 5 (tool_execution_end)")
+	c.Eq("tool_execution_end", end.Type, "frame 5 type")
+	c.Eq("mcp__linear__get_issue", end.ToolName, "tool_execution_end names the tool the call named")
+
+	// The stored node keeps what the model wrote.
+	c.Eq(calltool.Name, stored.Name, "the stored block is not rewritten")
+	c.Eq(`{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}}`, string(stored.Input), "the stored input is not rewritten")
+
+	// An ordinary call passes through untouched.
+	plain := DBToPiFramesMessages([]*conv.Node{
+		transcriptNode(0, assistantMessage(msg.ToolUse{ID: "toolu_02", Name: "bash", Input: json.RawMessage(`{"cmd":"ls"}`)})),
+	})
+	c.Require().Len(plain, 5, "frames = %d, want 5", len(plain))
+	var plainBlock struct {
+		Message struct {
+			Content []struct {
+				Name string `json:"name"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	c.Require().NoError(json.Unmarshal(plain[1], &plainBlock), "frame 1 (message_start)")
+	c.Require().Len(plainBlock.Message.Content, 1, "assistant content")
+	c.Eq("bash", plainBlock.Message.Content[0].Name, "an ordinary call keeps its name")
 }

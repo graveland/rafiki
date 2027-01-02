@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -174,6 +175,13 @@ func frameBlockOf(b msg.Block) frameBlock {
 	case msg.Thinking:
 		return frameBlock{kind: frameBlockThinking, text: t.Text}
 	case msg.ToolUse:
+		// A tool added after spawn is called through call_tool and the stored
+		// block keeps that name. Stored history frames (agent_view, rafiki logs,
+		// rafiki tail) name the tool the call names, so one call never has two
+		// names depending on where it is read. Unwrap hands back anything it
+		// does not unwrap unchanged.
+		name, input, _ := calltool.Unwrap(t.Name, t.Input)
+		t.Name, t.Input = name, input
 		return frameBlock{kind: frameBlockToolUse, toolUse: t}
 	case msg.ToolResult:
 		return frameBlock{kind: frameBlockToolResult, toolResult: t}
@@ -212,7 +220,8 @@ func opaqueFrameBlock(o msg.Opaque) frameBlock {
 		if err := json.Unmarshal(o.Raw, &v); err != nil {
 			return frameBlock{}
 		}
-		return frameBlock{kind: frameBlockToolUse, toolUse: msg.ToolUse{ID: v.ID, Name: v.Name, Input: v.Input}}
+		name, input, _ := calltool.Unwrap(v.Name, v.Input)
+		return frameBlock{kind: frameBlockToolUse, toolUse: msg.ToolUse{ID: v.ID, Name: name, Input: input}}
 	case "tool_result":
 		var v struct {
 			ToolUseID string          `json:"tool_use_id"`

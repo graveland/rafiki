@@ -981,11 +981,14 @@ func TestInjectedToolNoticeCountsAddedToolsAsDefinitions(t *testing.T) {
 	c.Require().NotNil(getIssue, "the tool's own name is the item")
 	defBytes := noticeDefBytes(t, def)
 	c.Eq(defBytes, getIssue.Bytes, "the definition's own size")
+	found := false
 	for _, line := range strings.Split(frame, "\n") {
 		if strings.HasPrefix(line, `{"name":"mcp__linear__get_issue"`) {
+			found = true
 			c.Eq(int64(len(line)), getIssue.Bytes, "the item is the definition line's own length in the message")
 		}
 	}
+	c.True(found, "the rendered message carries the definition line the item is sized by")
 
 	notices := findGroup(rep, "conversation", "notices", "")
 	c.Require().NotNil(notices, "the rest of the message stays injected text")
