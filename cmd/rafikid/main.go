@@ -1236,6 +1236,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 			// RPC on a real daemon and fails when one answers Unavailable).
 			face.Control.SetChildOps(connectChildOps{c: ctrl})
 			face.Control.SetBuiltinTools(builtinTools(tools.DefaultBlueprint.All()))
+			// The agent tool listing: what a fundi or claude agent's tools, MCP
+			// servers and skills could be, for the operator who edits them.
+			face.Control.SetAgentToolLister(ctrl)
 			face.Control.SetSendStepRunner(newSendStepRunner(ctrl))
 			face.Control.SetExecutorAdmin(connectExecutorAdmin{c: ctrl})
 			// The install verbs, wired only where the orchestrator exists: a
