@@ -229,6 +229,23 @@ func gatewayAllowed(ctx context.Context, ctrl *Controller, id *server.Identity, 
 	return ok
 }
 
+// gatewayScopeForClaude builds the resolution scope a claude child's gateway
+// answers from: the operator's gateway server list the running process was
+// LAUNCHED with, never the stored one. Between an edit and its relaunch the
+// process still runs the config it started with, so the gateway keeps serving
+// the servers it was launched with; a relaunch closes the gateway and records
+// the new list, which is what makes a removed server answer the ordinary 404
+// and an added one resolve. A launch with no edited list recorded falls back to
+// the stored row's chain.
+func (c *Controller) gatewayScopeForClaude(snap childstore.Snapshot) mcpScope {
+	scope := c.mcpScopeForRow(snap)
+	if launched := c.launchedClaudeSelection(snap.ChildID); launched.gateway != nil {
+		scope.Chain = [][]string{copySetList(launched.gateway)}
+		scope.Edited = true
+	}
+	return scope
+}
+
 // gatewayChildFor returns the child's gateway state, resolving its servers on
 // first use. An existing successful state is reused as is. A state resolved
 // while the definitions store was unavailable retries on the next request, but
@@ -251,7 +268,7 @@ func (c *Controller) gatewayChildFor(ctx context.Context, snap childstore.Snapsh
 	}
 	c.mcpGateway.mu.Unlock()
 
-	scope := c.mcpScopeForRow(snap)
+	scope := c.gatewayScopeForClaude(snap)
 	scope = c.mcpScopeWithModelDefault(scope, snap.Model)
 	servers, warnings := c.mcpServersFor(ctx, scope, nil)
 	if len(warnings) > 0 {

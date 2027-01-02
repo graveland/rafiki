@@ -458,11 +458,13 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 
 // overheadSignature identifies the tool and machine settings a claude launch
 // was started with, so a later launch can be compared with it. The claude
-// selection is the one the running process was LAUNCHED with (both lists, nil
+// selection is the one the running process was LAUNCHED with (the lists nil
 // absent distinct from empty none), never the stored one: between an edit and
-// its relaunch the requests still carry the old tools. A fundi child's tools
-// come from its preset, which the row does not store, so its signature is
-// empty.
+// its relaunch the requests still carry the old tools. A launch with an edited
+// gateway server list adds that list as one more element, so an edit raises a
+// new signature while a never-edited row's payload stays byte for byte what it
+// was. A fundi child's tools come from its preset, which the row does not
+// store, so its signature is empty.
 func overheadSignature(snap childstore.Snapshot, launched claudeLaunchSelection) string {
 	if snap.Kind != protocol.KindClaude {
 		return ""
@@ -471,7 +473,7 @@ func overheadSignature(snap childstore.Snapshot, launched claudeLaunchSelection)
 	servers := make([]string, len(snap.MCPServers))
 	copy(servers, snap.MCPServers)
 	sort.Strings(servers)
-	payload, err := json.Marshal([]any{
+	payloadItems := []any{
 		snap.OwnerUserID,
 		bindingOf(snap).executor,
 		snap.WorkspaceTools,
@@ -479,7 +481,13 @@ func overheadSignature(snap childstore.Snapshot, launched claudeLaunchSelection)
 		servers,
 		overheadSelectionList(launched.servers),
 		overheadSelectionList(launched.tools),
-	})
+	}
+	// Only an edited gateway list adds an element: the unedited payload keeps
+	// its seven entries, so no existing claude row's signature changes.
+	if launched.gateway != nil {
+		payloadItems = append(payloadItems, overheadSelectionList(launched.gateway))
+	}
+	payload, err := json.Marshal(payloadItems)
 	if err != nil {
 		return ""
 	}

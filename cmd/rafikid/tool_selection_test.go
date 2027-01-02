@@ -60,10 +60,9 @@ func TestValidateToolSelectionKindRefusals(t *testing.T) {
 		want   string
 	}{
 		{"claude tools", protocol.KindClaude, protocol.SettingsChange{ToolSet: stringsP("bash")}, "tools applies only to fundi agents"},
-		{"claude mcp_servers", protocol.KindClaude, protocol.SettingsChange{MCPServerSet: stringsP("linear")}, "mcp_servers cannot be changed on a claude agent yet"},
 		{"claude skills", protocol.KindClaude, protocol.SettingsChange{SkillSet: stringsP("demo")}, "skills applies only to fundi agents"},
 		{"script tools", protocol.KindScript, protocol.SettingsChange{ToolSet: stringsP("bash")}, "tools applies only to fundi agents"},
-		{"script mcp_servers", protocol.KindScript, protocol.SettingsChange{MCPServerSet: stringsP("linear")}, "mcp_servers applies only to fundi agents"},
+		{"script mcp_servers", protocol.KindScript, protocol.SettingsChange{MCPServerSet: stringsP("linear")}, "mcp_servers applies only to fundi and claude agents"},
 		{"script skills", protocol.KindScript, protocol.SettingsChange{SkillSet: stringsP("demo")}, "skills applies only to fundi agents"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -104,6 +103,64 @@ func TestValidateToolSelectionExtraArgFlags(t *testing.T) {
 			_, err := c.validateToolSelection(ctx, snap, tc.change)
 			wantSelectionRefusal(t, err, tc.want)
 		})
+	}
+}
+
+// A claude child's mcp_servers is the gateway server list its launch lists, so
+// the edit is accepted and the flags that fight it are Claude Code's own: a
+// --mcp-servers or --no-mcp flag shapes a fundi child's chain and never refuses
+// a claude edit.
+func TestValidateToolSelectionClaudeMCPServers(t *testing.T) {
+	c, base := selectionFixture(t)
+	claude := base
+	claude.Kind = protocol.KindClaude
+	ctx := context.Background()
+	get := func(snap childstore.Snapshot, list *[]string) (validatedToolSelection, error) {
+		return c.validateToolSelection(ctx, snap, protocol.SettingsChange{MCPServerSet: list})
+	}
+
+	out, err := get(claude, stringsP("linear", "linear/get_issue"))
+	assert.NewAborting(t).Require().NoError(err, "a claude gateway list accepted")
+	assert.NewAborting(t).EqDeep([]string{"linear", "linear/get_issue"}, *out.MCPServers, "entries kept in order")
+
+	out, err = get(claude, stringsP())
+	assert.NewAborting(t).Require().NoError(err, "none accepted")
+	assert.NewAborting(t).Eq(0, len(*out.MCPServers), "empty means none")
+
+	out, err = get(claude, stringsP("all"))
+	assert.NewAborting(t).Require().NoError(err, "all accepted")
+	assert.NewAborting(t).EqDeep([]string{"all"}, *out.MCPServers, "all alone")
+
+	_, err = get(claude, stringsP("nope"))
+	wantSelectionRefusal(t, err, `no MCP server is named "nope"; run: rafiki mcp ls`)
+
+	_, err = get(claude, stringsP("all", "linear"))
+	wantSelectionRefusal(t, err, `mcp_servers: "all" cannot be combined with other names`)
+
+	for _, tc := range []struct {
+		name  string
+		extra []string
+		want  string
+	}{
+		{"--strict-mcp-config", []string{"--strict-mcp-config"}, "mcp_servers cannot be changed while extra_args carries --strict-mcp-config"},
+		{"-strict-mcp-config", []string{"-strict-mcp-config=true"}, "mcp_servers cannot be changed while extra_args carries --strict-mcp-config"},
+		{"--mcp-config", []string{"--mcp-config", "/tmp/x.json"}, "mcp_servers cannot be changed while extra_args carries --mcp-config"},
+		{"--mcp-config=x", []string{"-mcp-config=/tmp/x.json"}, "mcp_servers cannot be changed while extra_args carries --mcp-config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := claude
+			snap.ExtraArgs = tc.extra
+			_, err := get(snap, stringsP("linear"))
+			wantSelectionRefusal(t, err, tc.want)
+		})
+	}
+
+	// rafiki's own agent flags do not shape a claude child's gateway list.
+	for _, extra := range [][]string{{"--mcp-servers", "linear"}, {"--no-mcp"}} {
+		snap := claude
+		snap.ExtraArgs = extra
+		_, err := get(snap, stringsP("linear"))
+		assert.NewAborting(t).NoError(err, "a fundi flag leaves a claude gateway edit alone: %v", extra)
 	}
 }
 

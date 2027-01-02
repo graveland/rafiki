@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -288,9 +290,59 @@ func TestContextOverheadSignatureClaudeOnly(t *testing.T) {
 	absentTools := claudeLaunchSelection{servers: []string{"linear"}}
 	ck.NotEq(sigSelected, overheadSignature(base, absentTools), "an absent tool list must differ from a set one")
 
+	// An edited gateway server list is part of the launched selection: nil is
+	// never edited, a non-nil empty list is none, and a set list is that set.
+	gatewaySet := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}, gateway: []string{"linear"}}
+	sigGateway := overheadSignature(base, gatewaySet)
+	ck.NotEq(sigSelected, sigGateway, "an edited gateway list must change the signature")
+	gatewayEmpty := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}, gateway: []string{}}
+	ck.NotEq(sigGateway, overheadSignature(base, gatewayEmpty), "absent and empty gateway lists must differ")
+	sameGateway := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}, gateway: []string{"linear"}}
+	ck.Eq(sigGateway, overheadSignature(base, sameGateway), "the same gateway list is the same signature")
+	storedGateway := base
+	storedGateway.MCPServerSet = []string{"linear"}
+	ck.Eq(sigSelected, overheadSignature(storedGateway, selected), "the stored gateway list must not be in the signature")
+
 	fundi := base
 	fundi.Kind = protocol.KindFundi
 	ck.Eq("", overheadSignature(fundi, selected), "a fundi child has no signature")
+}
+
+// An unedited claude row's signature is byte for byte what it was before the
+// gateway server list joined the launched selection: every claude agent in
+// existence would otherwise look like a new launch. The payload adds the
+// gateway element only when the launched list is an edit.
+func TestContextOverheadSignatureUneditedIsByteForByteUnchanged(t *testing.T) {
+	ck := assert.NewCollecting(t)
+	base := childstore.Snapshot{
+		ChildID:        "c_sig",
+		Kind:           protocol.KindClaude,
+		OwnerUserID:    "u1",
+		WorkspaceTools: protocol.WorkspaceToolsRafiki,
+		MCPServers:     []string{"zeta", "alpha"},
+		Labels:         map[string]string{"rafiki/executor": "machine-a"},
+	}
+	// The legacy seven-element payload, written out here so a change to the
+	// signature's own marshal cannot move it silently.
+	payload, err := json.Marshal([]any{
+		"u1", "machine-a", protocol.WorkspaceToolsRafiki, true,
+		[]string{"alpha", "zeta"}, nil, nil,
+	})
+	ck.Require().NoError(err, "legacy payload")
+	sum := sha256.Sum256(payload)
+	want := hex.EncodeToString(sum[:])
+	ck.Eq(want, overheadSignature(base, claudeLaunchSelection{}), "an unedited launch keeps the legacy payload")
+	claudeLists := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}}
+	listsPayload, err := json.Marshal([]any{
+		"u1", "machine-a", protocol.WorkspaceToolsRafiki, true,
+		[]string{"alpha", "zeta"}, []string{"linear"}, []string{"Skill"},
+	})
+	ck.Require().NoError(err, "lists payload")
+	listsSum := sha256.Sum256(listsPayload)
+	ck.Eq(hex.EncodeToString(listsSum[:]), overheadSignature(base, claudeLists),
+		"editing Claude's own lists alone keeps the seven-element payload")
+	ck.Eq(want, overheadSignature(base, claudeLaunchSelection{gateway: nil}),
+		"a nil gateway list adds no payload element")
 }
 
 // overheadRowsWithSignature keeps only the conversation rows recorded under the

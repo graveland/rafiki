@@ -1024,6 +1024,45 @@ func TestSetChildSettingsClaudeSelectionStoresAndEchoes(t *testing.T) {
 	ck.Nil(writer.last().ClaudeMCPServers, "absent servers write no server column")
 }
 
+// A claude child's mcp_servers is the gateway server list its launch lists, so
+// it is stored like the other two claude lists, echoed, and routed to the
+// claude relaunch check rather than the fundi engine's tools frame.
+func TestSetChildSettingsClaudeGatewayServersStoresAndEchoes(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_claude_gw", Kind: protocol.KindClaude, Status: protocol.StatusIdle,
+		StartedAt: time.Now(),
+		MCPConfig: writeMCPConfig(t, `{"mcpServers":{"linear":{"command":"echo"}}}`),
+	})
+	frames := attachToolFrameLog(c)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	servers := []string{"linear", "linear/get_issue"}
+	res, err := c.SetChildSettings(context.Background(), "c_claude_gw", protocol.SettingsChange{MCPServerSet: &servers})
+	ck.Require().NoError(err, "edit a claude child's gateway servers")
+	ck.Require().NotNil(res.MCPServerSet, "result echoes mcp_servers")
+	ck.EqDeep(servers, *res.MCPServerSet, "result servers")
+	ck.EqDeep(servers, settingsSnapshot(t, c, "c_claude_gw").MCPServerSet, "stored servers")
+	ck.Eq(1, writer.calls(), "one targeted write")
+	ck.Require().NotNil(writer.last().MCPServerSet, "the mcp_servers column is written")
+	ck.EqDeep(servers, *writer.last().MCPServerSet, "servers written")
+	ck.Len(frames.snapshot(), 0, "a claude edit sends no fundi tools frame")
+
+	// A present empty list stores none, never absent.
+	empty := []string{}
+	res, err = c.SetChildSettings(context.Background(), "c_claude_gw", protocol.SettingsChange{MCPServerSet: &empty})
+	ck.Require().NoError(err, "clear the claude gateway servers")
+	ck.Require().NotNil(res.MCPServerSet, "result echoes the cleared list")
+	ck.Len(*res.MCPServerSet, 0, "result servers are empty")
+	snap := settingsSnapshot(t, c, "c_claude_gw")
+	ck.True(snap.MCPServerSet != nil, "the cleared list is present-and-empty, not absent")
+	ck.Len(snap.MCPServerSet, 0, "stored servers are cleared")
+	ck.Require().NotNil(writer.last().MCPServerSet, "the cleared list is written")
+	ck.Len(*writer.last().MCPServerSet, 0, "empty servers written")
+}
+
 // An extra_args flag that wins over the selection flags makes a tool-selection
 // edit a stored choice the process would not run with, so the edit is refused
 // naming the flag; --mcp-config still allows the edit.
@@ -1289,6 +1328,10 @@ func TestSetChildSettingsToolSelectionRefusalsStoreNothing(t *testing.T) {
 		ChildID: "c_extra", Kind: protocol.KindFundi, Status: protocol.StatusIdle, StartedAt: time.Now(),
 		ExtraArgs: []string{"--tools", "bash"},
 	})
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_claude_extra", Kind: protocol.KindClaude, Status: protocol.StatusIdle, StartedAt: time.Now(),
+		ExtraArgs: []string{"--strict-mcp-config"},
+	})
 	frames := attachToolFrameLog(c)
 	writer := &recordingSettingsWriter{}
 	c.settingsWriter = writer
@@ -1301,12 +1344,13 @@ func TestSetChildSettingsToolSelectionRefusalsStoreNothing(t *testing.T) {
 		want   string
 	}{
 		{"c_claude", protocol.SettingsChange{ToolSet: &one}, "tools applies only to fundi agents"},
-		{"c_claude", protocol.SettingsChange{MCPServerSet: &one}, "mcp_servers cannot be changed on a claude agent yet"},
+		{"c_claude", protocol.SettingsChange{MCPServerSet: stringsP("nope")}, `no MCP server is named "nope"; run: rafiki mcp ls`},
 		{"c_claude", protocol.SettingsChange{SkillSet: &one}, "skills applies only to fundi agents"},
 		{"c_script", protocol.SettingsChange{ToolSet: &one}, "tools applies only to fundi agents"},
-		{"c_script", protocol.SettingsChange{MCPServerSet: &one}, "mcp_servers applies only to fundi agents"},
+		{"c_script", protocol.SettingsChange{MCPServerSet: &one}, "mcp_servers applies only to fundi and claude agents"},
 		{"c_script", protocol.SettingsChange{SkillSet: &one}, "skills applies only to fundi agents"},
 		{"c_extra", protocol.SettingsChange{ToolSet: &one}, "tools cannot be changed while extra_args carries --tools"},
+		{"c_claude_extra", protocol.SettingsChange{MCPServerSet: stringsP("linear")}, "mcp_servers cannot be changed while extra_args carries --strict-mcp-config"},
 		{"c_fundi", protocol.SettingsChange{ToolSet: &allAndOne}, `tools: "all" cannot be combined with other names`},
 		{"c_fundi", protocol.SettingsChange{ToolSet: stringsP("bsah")}, `no tool is named "bsah"`},
 		{"c_fundi", protocol.SettingsChange{ToolSet: stringsP("call_tool")}, `no tool is named "call_tool"`},
@@ -1327,6 +1371,8 @@ func TestSetChildSettingsToolSelectionRefusalsStoreNothing(t *testing.T) {
 	ck.Nil(fundi.SkillSet, "a refused edit stores no skills")
 	claude := settingsSnapshot(t, c, "c_claude")
 	ck.Nil(claude.ToolSet, "a refused claude edit stores no tools")
+	ck.Nil(claude.MCPServerSet, "a refused claude edit stores no mcp servers")
+	ck.Nil(settingsSnapshot(t, c, "c_claude_extra").MCPServerSet, "a refused flag edit stores no mcp servers")
 	script := settingsSnapshot(t, c, "c_script")
 	ck.Nil(script.MCPServerSet, "a refused script edit stores no mcp servers")
 

@@ -913,6 +913,41 @@ func TestGatewayUserRmEndsUpstreamAndRefusesChild(t *testing.T) {
 		"a removed owner's child must not be served at /mcp/s/")
 }
 
+// The gateway answers from the gateway server list the running claude process
+// was LAUNCHED with, never the stored edit: the old process keeps reaching its
+// servers until the relaunch, and the relaunched one is refused a removed
+// server with the ordinary 404 and resolves an added one.
+func TestGatewayAnswersFromTheLaunchedGatewayList(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	// A third central entry, so one edit removes a server and adds another.
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, fmt.Sprintf(
+		`{"mcpServers":{"a":{"url":%q},"b":{"url":%q},"c":{"url":%q}}}`,
+		f.up.url, f.up.url, f.up.url)))
+	f.ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_edit", OwnerUserID: "u_owner", Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		// The operator's edit has been stored: b removed, c added.
+		MCPServerSet: []string{"a", "c"},
+	})
+	f.registerToken("c_edit")
+	// The running process was launched before that edit.
+	f.ctrl.noteLaunchedClaudeSelection("c_edit", claudeLaunchSelection{gateway: []string{"a", "b"}})
+
+	f.connect("/mcp/s/b", f.tokens["c_edit"])
+	code, body := f.rawPost("/mcp/s/c", f.tokens["c_edit"], "", mcpInitializeBody)
+	ck.Eq(http.StatusNotFound, code, "an added server is not served before the relaunch: %s", body)
+
+	// The relaunch closes the gateway and records the list it launched with.
+	f.ctrl.closeMCPGateway("c_edit")
+	f.ctrl.noteLaunchedClaudeSelection("c_edit", claudeLaunchSelection{gateway: []string{"a", "c"}})
+	code, body = f.rawPost("/mcp/s/b", f.tokens["c_edit"], "", mcpInitializeBody)
+	ck.Eq(http.StatusNotFound, code, "a server the relaunched process was not launched with")
+	ck.StrContains(string(body), mcpServerNotFoundText, "the ordinary 404 body")
+	f.connect("/mcp/s/c", f.tokens["c_edit"])
+	f.connect("/mcp/s/a", f.tokens["c_edit"])
+}
+
 // A degraded resolution keeps the live state and retries on the next request;
 // a successful retry clears the degraded mark without replacing an unchanged
 // server object.

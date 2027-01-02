@@ -9,10 +9,12 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -108,6 +110,93 @@ func TestClaudeRelaunchLiveEditRestartsTheChild(t *testing.T) {
 	summary := getChild(t, client, childID)
 	ck.EqDiff([]string{"Skill", "WebSearch"}, summary.GetClaudeTools().GetItems(), "the stored claude_tools is the edit")
 	ck.EqDiff([]string{"claude_docs"}, summary.GetClaudeMcpServers().GetItems(), "the stored servers are unchanged")
+}
+
+// Editing a claude agent's rafiki MCP servers restarts it once on the new
+// gateway entries, resuming the same session, and stores the operator's list
+// on the row.
+func TestClaudeRelaunchGatewayEditRestartsWithTheNewServers(t *testing.T) {
+	t.Parallel()
+	ck := assert.NewAborting(t)
+	d, events, _ := claudeRelaunchDaemon(t, "FAKE_CLAUDE_EARLY_INIT=1", "FAKE_CLAUDE_KEEP_RESUMED_SESSION=1")
+	client := d.control(t)
+	cwd := claudeToolsTempDir(t)
+	writeDefsGlobalMCP(t, d, `{"mcpServers":{
+		"gw_a":{"url":"http://127.0.0.1:1/mcp"},
+		"gw_b":{"url":"http://127.0.0.1:1/mcp"}}}`)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	resp, err := client.Spawn(ctx, connect.NewRequest(&rafikiv1.SpawnRequest{
+		Cwd:              cwd,
+		NoSession:        true,
+		Kind:             protocol.KindClaude,
+		Model:            "anthropic/sonnet-latest",
+		McpServers:       &rafikiv1.StringList{Items: []string{"gw_a"}},
+		ClaudeMcpServers: &rafikiv1.StringList{Items: []string{"claude_docs"}},
+		ClaudeTools:      &rafikiv1.StringList{Items: []string{"Skill"}},
+	}))
+	ck.NoError(err, "spawn claude child")
+	childID := resp.Msg.GetChildId()
+	first := waitFakeEvent(t, events, "the first claude launch in "+cwd, func(e fakeEvent) bool {
+		return claudeToolsChildLaunch(e) && e.Cwd == cwd
+	})
+	ck.EqDiff([]string{"gw_a", "rafiki"}, claudeRelaunchMCPConfigServers(t, first.Argv),
+		"the spawn lists the gateway server it was launched with")
+	ck.False(claudeToolsHasFlag(first.Argv, "--resume"), "a fresh spawn does not resume")
+
+	// Edit the gateway list: add gw_b and remove gw_a. The child is idle, so it
+	// restarts on the new entries.
+	edit, err := client.SetSettings(ctx, connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId:    childID,
+		McpServers: &rafikiv1.StringList{Items: []string{"gw_b"}},
+	}))
+	ck.NoError(err, "edit mcp_servers on the live child")
+	ck.EqDiff([]string{"gw_b"}, edit.Msg.GetMcpServers().GetItems(), "the response echoes the stored list")
+
+	second := claudeRelaunchLaunch(t, events, cwd, first.Pid)
+	ck.EqDiff([]string{"gw_b", "rafiki"}, claudeRelaunchMCPConfigServers(t, second.Argv),
+		"the relaunch lists the new gateway server entry and drops the removed one")
+	ck.StrContains(" "+strings.Join(second.Argv, " ")+" ", " --resume ", "the relaunch resumes the same session")
+
+	// One edit is one relaunch: nothing else starts the child again.
+	time.Sleep(500 * time.Millisecond)
+	launches := 0
+	for _, e := range fakeEvents(t, events) {
+		if claudeToolsChildLaunch(e) && e.Cwd == cwd {
+			launches++
+		}
+	}
+	ck.Eq(2, launches, "one edit relaunches the claude child once")
+
+	// The edit is on the durable row through the targeted column write.
+	pool, err := pgxpool.New(ctx, os.Getenv("RAFIKI_TEST_DSN"))
+	ck.NoError(err, "open pool")
+	defer pool.Close()
+	var stored []string
+	err = pool.QueryRow(ctx, `SELECT mcp_server_set FROM conversations.child
+		WHERE child_id = $1 AND closed_at IS NULL`, childID).Scan(&stored)
+	ck.NoError(err, "read the stored gateway list")
+	ck.EqDiff([]string{"gw_b"}, stored, "the stored mcp_server_set is the edit")
+}
+
+// claudeRelaunchMCPConfigServers reads the server names a launch's --mcp-config
+// lists: rafiki's own entry plus one per gateway server.
+func claudeRelaunchMCPConfigServers(t *testing.T, argv []string) []string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	raw, err := os.ReadFile(claudeToolsArgvValue(t, argv, "--mcp-config"))
+	ck.Require().NoError(err, "read the staged MCP config")
+	var doc struct {
+		MCPServers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	ck.Require().NoError(json.Unmarshal(raw, &doc), "MCP config JSON %s", raw)
+	names := make([]string, 0, len(doc.MCPServers))
+	for name := range doc.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
 // The selection is stored on the row, so a daemon that restarts before the

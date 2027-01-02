@@ -77,12 +77,15 @@ type claudeRelaunchStopKey struct{}
 var errClaudeRelaunchNotNeeded = errors.New("claude relaunch not needed")
 
 // claudeLaunchSelection is the tool selection a claude launch resolved from,
-// the two lists exactly as the launch saw them. nil is absent (no choice) and
-// a non-nil empty list is none, so a row written before this feature launches
-// and compares as absent/absent.
+// the three lists exactly as the launch saw them. nil is absent (no choice)
+// and a non-nil empty list is none, so a row written before a feature launches
+// and compares as absent/absent. gateway is the row's mcp_servers list, the
+// rafiki-provided servers the process reaches through the gateway; nil means
+// never edited, so the row's stored chain applies.
 type claudeLaunchSelection struct {
 	servers []string
 	tools   []string
+	gateway []string
 }
 
 // claudeSelectionOf reads the tri-state selection out of a spawn request.
@@ -90,6 +93,7 @@ func claudeSelectionOf(req *protocol.SpawnRequest) claudeLaunchSelection {
 	return claudeLaunchSelection{
 		servers: claudeOptionList(req.ClaudeMCPServers),
 		tools:   claudeOptionList(req.ClaudeTools),
+		gateway: copySetList(req.MCPServerSet),
 	}
 }
 
@@ -98,6 +102,7 @@ func claudeSelectionOfSnapshot(snap childstore.Snapshot) claudeLaunchSelection {
 	return claudeLaunchSelection{
 		servers: copyClaudeListValue(snap.ClaudeMCPServers),
 		tools:   copyClaudeListValue(snap.ClaudeTools),
+		gateway: copySetList(snap.MCPServerSet),
 	}
 }
 
@@ -121,11 +126,12 @@ func sameClaudeList(a, b []string) bool {
 
 // equal reports whether two selections name the same choice.
 func (s claudeLaunchSelection) equal(t claudeLaunchSelection) bool {
-	return sameClaudeList(s.servers, t.servers) && sameClaudeList(s.tools, t.tools)
+	return sameClaudeList(s.servers, t.servers) && sameClaudeList(s.tools, t.tools) &&
+		sameClaudeList(s.gateway, t.gateway)
 }
 
 // noteClaudeLaunch records what one successful claude launch ran with: the
-// resolved flags an abort restart carries, and the two lists the launch was
+// resolved flags an abort restart carries, and the three lists the launch was
 // resolved from. Both records move together, so the abort path, the relaunch
 // comparison and the overhead signature never disagree about one launch.
 func (c *Controller) noteClaudeLaunch(childID string, req *protocol.SpawnRequest) {
@@ -150,6 +156,7 @@ func (c *Controller) noteLaunchedClaudeSelection(childID string, sel claudeLaunc
 	c.launchedClaudeSelections[childID] = claudeLaunchSelection{
 		servers: copyClaudeListValue(sel.servers),
 		tools:   copyClaudeListValue(sel.tools),
+		gateway: copySetList(sel.gateway),
 	}
 }
 
@@ -169,6 +176,7 @@ func (c *Controller) launchedClaudeSelection(childID string) claudeLaunchSelecti
 	return claudeLaunchSelection{
 		servers: copyClaudeListValue(rec.servers),
 		tools:   copyClaudeListValue(rec.tools),
+		gateway: copySetList(rec.gateway),
 	}
 }
 

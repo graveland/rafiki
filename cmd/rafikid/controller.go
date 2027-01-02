@@ -3918,10 +3918,15 @@ func resumeRequestFromSnapshot(snap childstore.Snapshot, apiKey string) protocol
 		// launches unchanged), a list stays present, empty included.
 		ClaudeMCPServers: claudeListPtr(snap.ClaudeMCPServers),
 		ClaudeTools:      claudeListPtr(snap.ClaudeTools),
-		RecordRequests:   snap.RecordRequests,
-		MaxDepth:         &snap.MaxDepth,
-		MaxCost:          &snap.MaxCost,
-		MaxChildren:      &snap.MaxChildren,
+		// The operator's edited gateway server list, read back off the row the
+		// way the two claude lists are: the launch records the list it resolved
+		// from, so a later relaunch compares the stored list with what really
+		// runs, and nil stays nil for a row that was never edited.
+		MCPServerSet:   copySetList(snap.MCPServerSet),
+		RecordRequests: snap.RecordRequests,
+		MaxDepth:       &snap.MaxDepth,
+		MaxCost:        &snap.MaxCost,
+		MaxChildren:    &snap.MaxChildren,
 	}
 	if snap.Kind == protocol.KindClaude {
 		req.ResumeSession = snap.SessionID

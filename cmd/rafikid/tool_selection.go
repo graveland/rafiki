@@ -130,11 +130,9 @@ func (c *Controller) validateToolSelection(ctx context.Context, snap childstore.
 	}
 	if change.MCPServerSet != nil {
 		switch kind {
-		case protocol.KindClaude:
-			return validatedToolSelection{}, toolSelectionRefusal("mcp_servers cannot be changed on a claude agent yet")
-		case protocol.KindFundi:
+		case protocol.KindClaude, protocol.KindFundi:
 		default:
-			return validatedToolSelection{}, toolSelectionRefusal("mcp_servers applies only to fundi agents")
+			return validatedToolSelection{}, toolSelectionRefusal("mcp_servers applies only to fundi and claude agents")
 		}
 	}
 	if change.SkillSet != nil && kind != protocol.KindFundi {
@@ -162,7 +160,15 @@ func (c *Controller) validateToolSelection(ctx context.Context, snap childstore.
 	}
 
 	if change.MCPServerSet != nil {
-		if flag := firstExtraArgFlag(snap.ExtraArgs, "mcp-servers", "no-mcp", "mcp-config"); flag != "" {
+		// A claude child reaches rafiki's servers through the gateway, so the
+		// flags that fight an edit are Claude Code's own; --mcp-servers and
+		// --no-mcp shape a fundi child's chain instead.
+		flags := []string{"mcp-servers", "no-mcp", "mcp-config"}
+		claude := kind == protocol.KindClaude
+		if claude {
+			flags = []string{"strict-mcp-config", "mcp-config"}
+		}
+		if flag := firstExtraArgFlag(snap.ExtraArgs, flags...); flag != "" {
 			return validatedToolSelection{}, toolSelectionRefusal("mcp_servers cannot be changed while extra_args carries %s", flag)
 		}
 		list, err := normalizeSelectionList("mcp_servers", *change.MCPServerSet)
@@ -174,7 +180,7 @@ func (c *Controller) validateToolSelection(ctx context.Context, snap childstore.
 				return validatedToolSelection{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
 			}
 		}
-		if err := c.checkMCPLiterals(ctx, snap.OwnerUserID, snap.Cwd, snapshotMCPConfigPath(snap), false, list); err != nil {
+		if err := c.checkMCPLiterals(ctx, snap.OwnerUserID, snap.Cwd, snapshotMCPConfigPath(snap), claude, list); err != nil {
 			return validatedToolSelection{}, err
 		}
 		out.MCPServers = &list

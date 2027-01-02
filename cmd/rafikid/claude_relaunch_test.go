@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2054,4 +2055,174 @@ func TestClaudeRelaunchPutBackKeepsPendingRateLimitResume(t *testing.T) {
 	ck.Eq(1, waitForResumePrompts(t, c, id, 1, time.Second), "exactly one continuation prompt is delivered")
 	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a put-back edit must not restart the child")
 	ck.Len(relaunchArgvLines(t, argvLog, 1), 1, "a put-back edit launches nothing")
+}
+
+// relaunchGatewayFixture spawns a claude child whose gateway server list is the
+// spawn's own mcp_servers set, on a proxied daemon, so each launch's
+// --mcp-config lists one entry per gateway server. The central mcp.json serves
+// servers a, b and c.
+func relaunchGatewayFixture(t *testing.T, script, argvLog string, gateway []string) (*Controller, string, string) {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	t.Setenv("RAFIKI_MCP_CONFIG", writeMCPConfig(t, `{"mcpServers":{
+		"a":{"command":"echo"},
+		"b":{"command":"echo"},
+		"c":{"command":"echo"}}}`))
+	ctrl := newTestController(t)
+	ctrl.claudeToolListingFetch = func(context.Context, claudeListingTarget) (*claudetools.Inventory, error) {
+		return claudeListingInventory(), nil
+	}
+	// Only a proxied launch injects the per-server gateway entries.
+	ctrl.proxyURL = "http://127.0.0.1:9"
+	ctrl.proxyToken = "tok-boot"
+	servers := []string{"claude_ai_Linear"}
+	tools := []string{"Skill"}
+	res, err := ctrl.Spawn(t.Context(), protocol.SpawnRequest{
+		Kind: protocol.KindClaude, Cwd: t.TempDir(), PiBinary: script, NoSession: true,
+		MCPServers: gateway, ClaudeMCPServers: &servers, ClaudeTools: &tools,
+	}, users.Identity{})
+	ck.Require().NoError(err, "spawn gateway claude child")
+	awaitWithin(t, 5*time.Second, "initial claude session id", func() bool {
+		ch, ok := ctrl.cm.Get(res.ChildID)
+		return ok && ch.Metadata().SessionID != ""
+	})
+	relaunchArgvLines(t, argvLog, 1)
+	return ctrl, res.ChildID, argvLog
+}
+
+// relaunchMCPConfigEntries reads the server names a launch's --mcp-config
+// lists: rafiki's own entry plus one per gateway server. The element names a
+// staged file, and an inline document is accepted too.
+func relaunchMCPConfigEntries(t *testing.T, line string) []string {
+	t.Helper()
+	ck := assert.NewAborting(t)
+	ref := relaunchArgvFlag(line, "--mcp-config")
+	ck.Require().NotEq("", ref, "the launch carries an --mcp-config element: %s", line)
+	raw := []byte(ref)
+	if !strings.HasPrefix(ref, "{") {
+		var err error
+		raw, err = os.ReadFile(ref)
+		ck.Require().NoError(err, "read staged mcp config %s", ref)
+	}
+	var doc struct {
+		MCPServers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	ck.Require().NoError(json.Unmarshal(raw, &doc), "mcp config JSON")
+	names := make([]string, 0, len(doc.MCPServers))
+	for name := range doc.MCPServers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// An idle edit of a claude agent's rafiki MCP servers relaunches it once with
+// the new gateway server entries and the same session.
+func TestClaudeRelaunchGatewayEditReusesTheSession(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog := argvLoggingClaude(t)
+	c, id, argvLog := relaunchGatewayFixture(t, script, argvLog, []string{"a"})
+	oldPid := relaunchChildPid(t, c, id)
+	ck.EqDiff([]string{"a", "rafiki"}, relaunchMCPConfigEntries(t, relaunchArgvLines(t, argvLog, 1)[0]),
+		"the spawn lists the gateway server the operator chose")
+
+	added := []string{"a", "b"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{MCPServerSet: &added})
+	ck.Require().NoError(err, "edit mcp_servers")
+
+	relaunchWaitIdle(t, c, id, oldPid)
+	lines := relaunchArgvLines(t, argvLog, 2)
+	ck.EqDiff([]string{"a", "b", "rafiki"}, relaunchMCPConfigEntries(t, lines[1]),
+		"the relaunch lists the new gateway server entries")
+	ck.StrContains(lines[1], "--resume fresh", "the relaunch resumes the same session")
+
+	// One edit is one relaunch: the launched list is now the stored one.
+	time.Sleep(300 * time.Millisecond)
+	ck.Len(relaunchArgvLines(t, argvLog, 2), 2, "a single edit relaunches once")
+	ck.EqDeep(added, settingsSnapshot(t, c, id).MCPServerSet, "the stored list is the edit")
+	ck.EqDeep(added, c.launchedClaudeSelection(id).gateway, "the launched list is the edit")
+}
+
+// A gateway edit made mid-turn waits for the turn to end, and one put back
+// before the turn ends restarts nothing. The running process keeps its launched
+// gateway list until the relaunch.
+func TestClaudeRelaunchGatewayEditMidTurnWaitsAndPutBackDoesNothing(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog := relaunchTurnScript(t)
+	c, id, argvLog := relaunchGatewayFixture(t, script, argvLog, []string{"a"})
+	oldPid := relaunchChildPid(t, c, id)
+	relaunchStartTurn(t, c, id)
+
+	added := []string{"a", "b"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{MCPServerSet: &added})
+	ck.Require().NoError(err, "edit mcp_servers mid-turn")
+	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a mid-turn edit must not stop the running turn")
+	ck.EqDeep(added, settingsSnapshot(t, c, id).MCPServerSet, "the edit is stored")
+	ck.Nil(c.launchedClaudeSelection(id).gateway, "the running process keeps the list it launched with")
+
+	// The turn's own result frame ends it and the relaunch applies the edit.
+	relaunchWaitIdle(t, c, id, oldPid)
+	lines := relaunchArgvLines(t, argvLog, 2)
+	ck.EqDiff([]string{"a", "b", "rafiki"}, relaunchMCPConfigEntries(t, lines[1]),
+		"the relaunch after the turn lists the new server entries")
+	ck.StrContains(lines[1], "--resume fresh", "the relaunch resumes the same session")
+	midPid := relaunchChildPid(t, c, id)
+	ck.EqDeep(added, c.launchedClaudeSelection(id).gateway, "the launched list is the edit")
+
+	// Put back: a second mid-turn edit reverted before the turn ends relaunches
+	// nothing, because the launched list already matches the stored one.
+	relaunchStartTurn(t, c, id)
+	wider := []string{"a", "b", "c"}
+	_, err = c.SetChildSettings(t.Context(), id, protocol.SettingsChange{MCPServerSet: &wider})
+	ck.Require().NoError(err, "edit mid-turn again")
+	_, err = c.SetChildSettings(t.Context(), id, protocol.SettingsChange{MCPServerSet: &added})
+	ck.Require().NoError(err, "put the edit back")
+	ck.Eq(midPid, relaunchChildPid(t, c, id), "a put-back edit must not restart the child")
+	awaitWithin(t, 10*time.Second, "the turn ends after the put-back", func() bool {
+		snap, ok := c.st.Get(id)
+		return ok && snap.Status == protocol.StatusIdle
+	})
+	time.Sleep(400 * time.Millisecond)
+	ck.Len(relaunchArgvLines(t, argvLog, 2), 2, "a put-back edit launches nothing")
+	ck.EqDeep(added, c.launchedClaudeSelection(id).gateway, "the launched list is still the edit")
+}
+
+// A /model switch on a claude agent with an edited gateway list relaunches it
+// on the new model with the gateway entries and the same session.
+func TestClaudeRelaunchModelSwitchKeepsTheGatewayList(t *testing.T) {
+	ck := assert.NewAborting(t)
+	script, argvLog := argvLoggingClaude(t)
+	c, id, argvLog := relaunchGatewayFixture(t, script, argvLog, []string{"a"})
+	oldPid := relaunchChildPid(t, c, id)
+
+	added := []string{"a", "b"}
+	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{MCPServerSet: &added})
+	ck.Require().NoError(err, "edit mcp_servers")
+	midPid := relaunchWaitIdle(t, c, id, oldPid)
+
+	// The relaunch goroutine releases its lifecycle claim just after the
+	// replacement is idle, so a busy refusal is retried.
+	var handled bool
+	awaitWithin(t, 10*time.Second, "/model accepted", func() bool {
+		var slashErr error
+		handled, slashErr = c.handleSlashCommand(t.Context(), modelCommand(id, "/model anthropic/claude-sonnet-5"))
+		return slashErr == nil && handled
+	})
+	relaunchWaitIdle(t, c, id, midPid)
+	// The child reaches idle on process-up, which can precede the fake's first
+	// argv write; give the third launch a wider window than relaunchArgvLines's
+	// 15 seconds under a loaded -race suite.
+	var lines []string
+	awaitWithin(t, 45*time.Second, "the /model relaunch logs its argv", func() bool {
+		raw, readErr := os.ReadFile(argvLog)
+		if readErr != nil {
+			return false
+		}
+		lines = strings.Split(strings.TrimSpace(string(raw)), "\n")
+		return len(lines) >= 3
+	})
+	ck.EqDiff([]string{"a", "b", "rafiki"}, relaunchMCPConfigEntries(t, lines[2]),
+		"the /model relaunch keeps the gateway entries")
+	ck.StrContains(lines[2], "--model claude-sonnet-5", "the /model relaunch runs on the new model")
+	ck.StrContains(lines[2], "--resume fresh", "the /model relaunch resumes the same session")
 }

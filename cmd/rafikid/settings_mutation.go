@@ -26,7 +26,8 @@ const settingsPersistTimeout = 5 * time.Second
 
 // SetChildSettings applies an operator's partial update to childID's executor
 // set, secret set, notify policy, context warning level, provider key
-// selection, claude child tool selection and fundi child tool selection.
+// selection, claude child tool selection, claude child gateway server list and
+// fundi child tool selection.
 // Operator authority only: the Connect handler's policy row is the gate; this
 // method trusts its caller. Every field is validated before anything is
 // written, so an invalid field stores nothing.
@@ -311,7 +312,15 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			s.ToolSet = copySetList(*toolSel.Tools)
 		}
 		if toolSel.MCPServers != nil {
-			fundiSelectionChanged = fundiSelectionChanged || !sameClaudeList(s.MCPServerSet, *toolSel.MCPServers)
+			changed := !sameClaudeList(s.MCPServerSet, *toolSel.MCPServers)
+			if snap.Kind == protocol.KindClaude {
+				// A claude child's mcp_servers is its gateway list, so it rides
+				// the claude selection and the relaunch check, not the fundi
+				// engine's tools frame.
+				claudeSelectionChanged = claudeSelectionChanged || changed
+			} else {
+				fundiSelectionChanged = fundiSelectionChanged || changed
+			}
 			s.MCPServerSet = copySetList(*toolSel.MCPServers)
 		}
 		if toolSel.Skills != nil {
