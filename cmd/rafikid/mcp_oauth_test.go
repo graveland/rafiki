@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"go.graveland.dev/rafiki/pkg/connectapi"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/gen/rafiki/v1/rafikiv1connect"
@@ -715,7 +716,7 @@ func TestMcpRuntimeSourceUsesTheCredentialOwner(t *testing.T) {
 	ro, err := f.c.agentRuntimeOptionsFor(req, "c_mcp_seam", false, "", f.other, f.owner, "")
 	c.Require().NoError(err, "agentRuntimeOptionsFor")
 	c.Require().True(ro.MCPSource != nil, "no MCP source")
-	servers, _ := ro.MCPSource(ctx, nil)
+	servers, _ := ro.MCPSource(ctx, nil, fundi.Selection{})
 	names := mcpNames(servers)
 	c.EqDiff([]string{"cred-only"}, names, "only the credential owner's definitions are resolved")
 	c.NotContains(names, "attr-only", "the attribution owner's definitions must not appear")

@@ -176,3 +176,33 @@ func TestOversizedFrameIsReportedAndSkipped(t *testing.T) {
 		t.Fatalf("no agent_error frame reported the dropped message; output:\n%s", out.String())
 	}
 }
+
+// toolsRecorder implements toolsHandler beside Handler, counting the tool-edit
+// frames Frontend.Run dispatches to it.
+type toolsRecorder struct {
+	fakeHandler
+	tools int
+}
+
+func (r *toolsRecorder) handleTools() { r.tools++ }
+
+// A {"type":"tools"} frame is an optional extension, like compact: a handler
+// that implements it receives the edit, and one that does not gets an
+// agent_error rather than silence.
+func TestFrontendDispatchesTheToolsFrame(t *testing.T) {
+	c := assert.NewAborting(t)
+	rec := &toolsRecorder{}
+	in := strings.NewReader(`{"type":"tools"}` + "\n")
+	c.NoError(NewFrontend(in, io.Discard, rec).Run(), "Run")
+	c.Eq(1, rec.tools, "tools frame deliveries")
+
+	var out bytes.Buffer
+	c.NoError(NewFrontend(strings.NewReader(`{"type":"tools"}`+"\n"), &out, &fakeHandler{}).Run(), "Run without a tools handler")
+	var frame struct {
+		Type  string `json:"type"`
+		Error string `json:"error"`
+	}
+	c.Require().NoError(json.Unmarshal(bytes.TrimSpace(out.Bytes()), &frame), "response frame %q", out.String())
+	c.Eq("agent_error", frame.Type, "frame type")
+	c.Eq("tools: unsupported by this runtime", frame.Error, "frame error")
+}

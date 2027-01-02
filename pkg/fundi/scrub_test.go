@@ -73,7 +73,7 @@ func TestMCPResultScrubOnTheRuntimePath(t *testing.T) {
 		opts := fakeRuntimeOptions(t, t.TempDir())
 		mcpPath := viaExecutorMCPConfig(t)
 		leak := leakServer(t)
-		opts.MCPSource = func(_ context.Context, env []string) ([]tools.MCPServer, []string) {
+		opts.MCPSource = func(_ context.Context, env []string, _ Selection) ([]tools.MCPServer, []string) {
 			cfg, err := tools.LoadMCPConfig(mcpPath)
 			if err != nil {
 				return nil, []string{err.Error()}
@@ -138,8 +138,9 @@ func TestSecretScrubRuntimeWiring(t *testing.T) {
 	// conversation id, so reach through the wrapper the same way it does.
 	wrapped, ok := eng.tools.(toolSetWithConvID)
 	c.Require().True(ok, "the engine's tool set is not wrapped by toolSetWithConvID")
-	registry, ok := wrapped.ToolSet.(*tools.Registry)
-	c.Require().True(ok, "the wrapped tool set is not a *tools.Registry")
+	box, ok := wrapped.ToolSet.(*tools.Toolbox)
+	c.Require().True(ok, "the wrapped tool set is not a *tools.Toolbox")
+	registry := box.Registry()
 	registry.Register(runtimePanicTool{})
 	_, err = eng.tools.Execute(context.Background(), "runtime_scrub_panic", json.RawMessage(`{}`))
 	c.Require().Error(err, "a panic is a failed tool result")

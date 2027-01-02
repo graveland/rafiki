@@ -868,7 +868,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	ro.MCPServers = ""
 	ro.NoMCP = false
 	var mcpBuilds atomic.Int32
-	ro.MCPSource = func(ctx context.Context, env []string) ([]tools.MCPServer, []string) {
+	ro.MCPSource = func(ctx context.Context, env []string, _ fundi.Selection) ([]tools.MCPServer, []string) {
 		mcpBuilds.Add(1)
 		return c.mcpServersFor(ctx, scope, env)
 	}

@@ -15,6 +15,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/agentloop"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/prefill"
@@ -185,6 +186,31 @@ func prefillRowIsTextPrefill(n *conv.Node) bool {
 	}
 	text, ok := n.Msg.Content[0].(msg.Text)
 	return ok && strings.HasPrefix(text.Text, PrefillTextPreamble)
+}
+
+// stripToolNotices returns history without trailing user rows whose only
+// content is a tools notice. Such a row is context for the next prompt, so a
+// restart must neither classify it as a turn to resume nor leave it for the
+// model to answer.
+func stripToolNotices(history []*conv.Node) []*conv.Node {
+	end := len(history)
+	for end > 0 && nodeIsToolNotice(history[end-1]) {
+		end--
+	}
+	return history[:end]
+}
+
+// nodeIsToolNotice reports a user row carrying exactly one tools notice.
+func nodeIsToolNotice(n *conv.Node) bool {
+	if n.Msg.Role != msg.User || len(n.Msg.Content) != 1 {
+		return false
+	}
+	text, ok := n.Msg.Content[0].(msg.Text)
+	if !ok {
+		return false
+	}
+	kind, _, ok := inject.Classify(text.Text)
+	return ok && kind == inject.KindTools
 }
 
 // prefillReadInput marshals a read call's input. Field order is the byte

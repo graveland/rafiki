@@ -144,6 +144,12 @@ type compactHandler interface {
 	handleCompact(compactFrame)
 }
 
+// toolsHandler is the optional extension for a tool edit: {"type":"tools"} asks
+// the engine to apply the operator's current selection between turns.
+type toolsHandler interface {
+	handleTools()
+}
+
 // Run reads ndjson frames from in until EOF, dispatching each to the
 // handler, and blocks until stdin is exhausted or a read error occurs.
 // Dispatch to the Handler is synchronous and inline, so the Handler contract
@@ -166,6 +172,7 @@ func (f *Frontend) Run() error {
 	// per frame in the reader loop is a cost paid on every message forever.
 	ah, _ := f.handler.(AttachmentHandler)
 	ch, _ := f.handler.(compactHandler)
+	th, _ := f.handler.(toolsHandler)
 	fr := protocol.NewFrameReader(f.in, protocol.MaxFrameBytes)
 	for {
 		line, err := fr.ReadFrame()
@@ -245,6 +252,12 @@ func (f *Frontend) Run() error {
 				continue
 			}
 			ch.handleCompact(frame)
+		case "tools":
+			if th == nil {
+				f.Emit(map[string]any{"type": "agent_error", "error": "tools: unsupported by this runtime"})
+				continue
+			}
+			th.handleTools()
 		case "abort":
 			f.handler.HandleAbort()
 		default:

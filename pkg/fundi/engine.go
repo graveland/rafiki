@@ -189,6 +189,13 @@ type EngineConfig struct {
 	// the original prompt.
 	RefreshSystemPrompt func(ctx context.Context) (llm.PreparedSystemPrompt, error)
 	CommitCompaction    compactionCommit
+
+	// ApplyToolEdit applies the operator's current tool selection to the
+	// running engine: it appends the notice message and then swaps the active
+	// tools, never changing the request's tool list. It runs on the turn
+	// worker between turns and may do I/O, so it must honor cancellation. Nil
+	// means this engine's tools cannot be edited.
+	ApplyToolEdit func(ctx context.Context, conv *llm.Conversation, em *Emitter) error
 }
 
 type compactionCommit func(ctx context.Context, x conv.TxExec, operationID, boundaryNodeID string) error
@@ -240,6 +247,12 @@ type Engine struct {
 	halted              func() (bool, string)
 	refreshSystemPrompt func(ctx context.Context) (llm.PreparedSystemPrompt, error)
 	commitCompaction    compactionCommit
+	// applyToolEdit applies an operator's tool selection; nil when this engine
+	// was built without an editable tool set. See EngineConfig.ApplyToolEdit.
+	applyToolEdit func(ctx context.Context, conv *llm.Conversation, em *Emitter) error
+	// toolRetry asks the worker to try a failed edit once more before the next
+	// prompt. Worker-only state, like the queue itself.
+	toolRetry bool
 	// kind is the kind of the provider state.ModelID is served by. See
 	// EngineConfig.Kind.
 	kind providers.Kind
@@ -296,6 +309,9 @@ type queued struct {
 	// steers is set only for a requeued batch; keep its message boundaries.
 	steers  []queued
 	compact *compactFrame
+	// tools marks an operator's tool edit: it applies the current selection
+	// without starting a turn.
+	tools bool
 }
 
 // idSlice wraps a frame id for a queued entry. An empty id means "no inbox row
@@ -326,6 +342,15 @@ func (t toolSetWithConvID) PrepareToolNotice(ctx context.Context, text string) (
 		return source.PrepareToolNotice(ctx, text)
 	}
 	return text, nil
+}
+
+// ResolveCall forwards the loop's optional call resolution; embedding the
+// interface alone would hide it.
+func (t toolSetWithConvID) ResolveCall(name string, input json.RawMessage) (string, json.RawMessage, error) {
+	if resolver, ok := t.ToolSet.(agentloop.CallResolver); ok {
+		return resolver.ResolveCall(name, input)
+	}
+	return name, input, nil
 }
 
 // NewEngine creates the engine's conversation and starts its turn worker
@@ -375,6 +400,7 @@ func NewEngine(cfg EngineConfig, fe *Frontend) (*Engine, error) {
 		halted:              cfg.Halted,
 		refreshSystemPrompt: cfg.RefreshSystemPrompt,
 		commitCompaction:    cfg.CommitCompaction,
+		applyToolEdit:       cfg.ApplyToolEdit,
 		kind:                cfg.Kind,
 		contextWindow:       cfg.ContextWindow,
 		state: StateData{
@@ -597,14 +623,32 @@ func (e *Engine) enqueue(q queued) {
 			"conversation", e.conv.ID)
 		return
 	}
-	e.wg.Add(1)
-	if q.compact == nil {
-		e.pending = append(e.pending, q)
-	} else {
+	switch {
+	case q.tools:
+		// At most one pending edit: a later frame re-reads the selection when
+		// it runs, so one queued entry already covers every edit stored before
+		// it. It runs after pending compactions and before prompts.
+		for _, p := range e.pending {
+			if p.tools {
+				e.mu.Unlock()
+				return
+			}
+		}
 		i := 0
 		for i < len(e.pending) && e.pending[i].compact != nil {
 			i++
 		}
+		e.wg.Add(1)
+		e.pending = slices.Insert(e.pending, i, q)
+	case q.compact == nil:
+		e.wg.Add(1)
+		e.pending = append(e.pending, q)
+	default:
+		i := 0
+		for i < len(e.pending) && e.pending[i].compact != nil {
+			i++
+		}
+		e.wg.Add(1)
 		e.pending = slices.Insert(e.pending, i, q)
 	}
 	e.mu.Unlock()
@@ -736,10 +780,13 @@ func (e *Engine) worker() {
 			e.fatal(err)
 			return
 		}
-		st := classifyPrefill(history, len(e.prefill) > 0)
+		// A tool edit ends in a user row with no answer; it is context for the
+		// next prompt, not a turn a restart may re-issue.
+		trimmed := stripToolNotices(history)
+		st := classifyPrefill(trimmed, len(e.prefill) > 0)
 		switch st {
 		case prefillEmpty, prefillHasR0, prefillHasR1:
-			if err := e.runPrefill(e.baseCtx, history, st); err != nil {
+			if err := e.runPrefill(e.baseCtx, trimmed, st); err != nil {
 				slog.Error("agent: prefill failed; ending this child",
 					"conversation", e.conv.ID, "error", err)
 				e.fe.Emit(map[string]any{"type": "agent_error", "error": err.Error()})
@@ -762,15 +809,27 @@ func (e *Engine) worker() {
 			// crash-recovered child before the recovery replay could deliver
 			// its queued rows. Non-empty, non-prefill histories keep
 			// startupResume.
-			if len(history) == 0 {
-				slog.Info("agent: skipping startup resume; no persisted messages",
-					"conversation", e.conv.ID)
+			if len(trimmed) == 0 {
+				if len(history) > 0 {
+					slog.Info("agent: skipping startup resume; only tool notices persisted",
+						"conversation", e.conv.ID)
+				} else {
+					slog.Info("agent: skipping startup resume; no persisted messages",
+						"conversation", e.conv.ID)
+				}
 				resume = false
-			} else if endsAtBoundary(history) {
+			} else if endsAtBoundary(trimmed) {
 				// A /clear, or a /compact that kept no tail, leaves the working
 				// set ending on its boundary row with nothing for the model to
 				// answer; resuming would bill a turn nobody asked for.
 				slog.Info("agent: skipping startup resume; working set ends at a boundary",
+					"conversation", e.conv.ID)
+				resume = false
+			} else if len(trimmed) < len(history) && agentloop.Complete(trimmed) {
+				// The edit landed after a finished turn, so the remaining
+				// history is complete: there is nothing to continue, and
+				// answering the notice would bill a turn nobody asked for.
+				slog.Info("agent: skipping startup resume; the turn completed before a tool edit",
 					"conversation", e.conv.ID)
 				resume = false
 			}
@@ -783,6 +842,13 @@ func (e *Engine) worker() {
 		q, ok := e.nextQueued()
 		if !ok {
 			return
+		}
+		// A tool edit whose append failed gets one more try before the next
+		// prompt, and a second failure does not stop that prompt. The edit
+		// entry itself retries through runToolEdit, so skip it here.
+		if e.toolRetry && q.compact == nil && !q.tools {
+			e.toolRetry = false
+			e.runToolEdit()
 		}
 		// Ack HERE, not after the turn: a turn can run for minutes and
 		// replaying a prompt the model already worked on duplicates the
@@ -961,6 +1027,10 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 			ok = false
 		}
 	}()
+	if q.tools {
+		e.runToolEdit()
+		return true
+	}
 	if q.compact != nil {
 		e.runCompact(*q.compact)
 		return true

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/sandbox"
@@ -134,7 +135,7 @@ func TestAgentRuntimeOptionsBoundsRelaysByCredentialOwner(t *testing.T) {
 
 	roForeign, err := ctrl.agentRuntimeOptionsFor(req, "c_relay_foreign", false, "", relayOwnerA, relayOwnerB, "")
 	c.Require().NoError(err, "foreign credential owner builds options")
-	servers, _ := roForeign.MCPSource(context.Background(), nil)
+	servers, _ := roForeign.MCPSource(context.Background(), nil, fundi.Selection{})
 	c.Require().Eq(1, len(servers), "central server resolved")
 	_, err = servers[0].Dial(context.Background())
 	c.Error(err, "foreign credential owner relayed through owner A's executor")
@@ -142,7 +143,7 @@ func TestAgentRuntimeOptionsBoundsRelaysByCredentialOwner(t *testing.T) {
 	ro, err := ctrl.agentRuntimeOptionsFor(req, "c_relay_own", false, "", relayOwnerA, relayOwnerA, "")
 	c.Require().NoError(err, "own executor")
 	c.True(ro.MCPSource != nil, "no MCP source for the owner's own executor")
-	servers, _ = ro.MCPSource(context.Background(), nil)
+	servers, _ = ro.MCPSource(context.Background(), nil, fundi.Selection{})
 	c.Require().Eq(1, len(servers), "central server resolved for the owner")
 	tr, err := servers[0].Dial(context.Background())
 	c.NoError(err, "own executor dials")

@@ -297,6 +297,10 @@ type Config struct {
 	RefreshSystemPrompt func(ctx context.Context) (llm.PreparedSystemPrompt, error)
 	CommitCompaction    compactionCommit
 
+	// ApplyToolEdit is handed straight to EngineConfig.ApplyToolEdit.
+	// BuildRuntime supplies it; nil means this engine's tools cannot be edited.
+	ApplyToolEdit func(ctx context.Context, conv *llm.Conversation, em *Emitter) error
+
 	// AutoResume asks the engine to call agentloop.Resume before accepting
 	// any inbound prompts — see EngineConfig.AutoResume.
 	AutoResume bool
@@ -465,6 +469,7 @@ func (c Config) BuildEngine(ctx context.Context, fe *Frontend) (*Engine, func(),
 
 		RefreshSystemPrompt: c.RefreshSystemPrompt,
 		CommitCompaction:    c.CommitCompaction,
+		ApplyToolEdit:       c.ApplyToolEdit,
 	}, fe)
 	if err != nil {
 		return nil, nil, fmt.Errorf("agent: build engine: %w", err)

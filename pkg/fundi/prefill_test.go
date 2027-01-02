@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -904,4 +905,35 @@ func TestPrefillMissingGlobNamesTheOldExecutor(t *testing.T) {
 	c.Error(err)
 	c.StrContains(err.Error(), "Glob")
 	c.StrContains(err.Error(), "predates Grep/Glob")
+}
+
+func TestStripToolNoticesDropsOnlyTrailingToolsRows(t *testing.T) {
+	c := assert.NewAborting(t)
+	notice, err := inject.Render(inject.KindTools, "TOOLS CHANGED by the operator.\nRemoved: bash. Calls to them are refused.")
+	c.Require().NoError(err, "render tools notice")
+	user := func(text string) *conv.Node {
+		return &conv.Node{Msg: msg.Message{Role: msg.User, Content: []msg.Block{msg.Text{Text: text}}}}
+	}
+	assistant := &conv.Node{Msg: msg.Message{Role: msg.Assistant, Content: []msg.Block{msg.Text{Text: "done"}}}}
+	other, err := inject.Render(inject.KindJob, "something else")
+	c.Require().NoError(err, "render job notice")
+
+	history := []*conv.Node{user("hello"), assistant, user(notice), user(notice)}
+	trimmed := stripToolNotices(history)
+	c.Len(trimmed, 2, "trailing tools notices must be stripped")
+	c.Eq("hello", trimmed[0].Msg.Content[0].(msg.Text).Text, "leading row kept")
+
+	// A notice that is not trailing stays: it is history the turn after it
+	// already answered.
+	history = []*conv.Node{user(notice), user("hello"), assistant}
+	c.Len(stripToolNotices(history), 3, "a non-trailing notice must be kept")
+
+	// Another injected kind is not a tools notice.
+	history = []*conv.Node{user("hello"), assistant, user(other)}
+	c.Len(stripToolNotices(history), 3, "another injected kind must be kept")
+
+	// A user text mentioning the notice body without the envelope is ordinary
+	// user text.
+	history = []*conv.Node{user("TOOLS CHANGED by the operator.")}
+	c.Len(stripToolNotices(history), 1, "plain user text must be kept")
 }

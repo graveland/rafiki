@@ -158,17 +158,28 @@ type RuntimeOptions struct {
 	MCPServers string
 	// NoMCP disables MCP entirely, overriding MCPConfig even when it is set.
 	NoMCP bool
-	// MCPSource resolves this agent's servers. It runs at start and at every
-	// rebuild. When nil, the servers come from MCPConfig as before. With a
-	// source set, MCPConfig and MCPServers are ignored.
+	// MCPSource resolves this agent's servers. It runs at start, at every
+	// rebuild and when an operator's edit changes the server list. When nil,
+	// the servers come from MCPConfig as before. With a source set, MCPConfig
+	// and MCPServers are ignored.
+	//
+	// sel is the operator's current selection: a nil MCPServers list leaves
+	// the spawn's own chain, an empty one is none, and ["all"] is everything.
 	//
 	// MCPSource has no error return: a source that cannot read its store must
 	// return the servers it returned last time, because an empty answer means
 	// "this agent has no servers" and removes their tools.
-	MCPSource func(ctx context.Context, env []string) (servers []tools.MCPServer, warnings []string)
+	MCPSource func(ctx context.Context, env []string, sel Selection) (servers []tools.MCPServer, warnings []string)
 	// MCPWarn presents the warnings from MCPSource and each reload. nil logs
 	// them only.
-	MCPWarn        func(warnings []string)
+	MCPWarn func(warnings []string)
+
+	// Selection reads the operator's choice of tools, MCP servers and skills
+	// stored after the spawn. BuildRuntime reads it once and applies it before
+	// it builds anything; the engine reads it again when a tools frame
+	// arrives. nil means never edited.
+	Selection func() Selection
+
 	LSPConfig      string // absolute path, or empty to skip LSP entirely
 	FakeTurns      string
 	Providers      *providers.Set
@@ -811,6 +822,45 @@ func canReport(registry *tools.Registry) bool {
 	return registry.Retains((tools.AgentResultBlueprint{}).Name())
 }
 
+// recallGuidance reports whether the legacy recall nudge applies: an owned
+// child whose active tools can search, expand and keep memories.
+func recallGuidance(opts RuntimeOptions, registry *tools.Registry) bool {
+	return !opts.SuppressRecallNudge && opts.OwnerUserID != "" &&
+		registry.Retains((tools.MemoryGetBlueprint{}).Name()) &&
+		registry.Retains((tools.MemoryPutBlueprint{}).Name()) &&
+		registry.Retains((tools.RecallBlueprint{}).Name()) &&
+		registry.Retains((tools.RecallContextBlueprint{}).Name())
+}
+
+// copyBuiltins makes registry hold exactly the built-in tools full carries that
+// opts allows: the selected ones are copied in, the rest removed. full keeps
+// every materialized built-in tool, so an operator's edit can add one back.
+func copyBuiltins(registry, full *tools.Registry, opts RuntimeOptions) {
+	for _, d := range full.Definitions() {
+		if opts.AllowsBuiltin(d.Name) {
+			registry.CopyEntry(full, d.Name)
+		} else {
+			registry.Remove(d.Name)
+		}
+	}
+}
+
+// missingBuiltins returns the allowlist entries full has no materialized tool
+// for, sorted, so the operator is told about a name that will do nothing.
+func missingBuiltins(full *tools.Registry, toolsList string) []string {
+	seen := make(map[string]bool)
+	var missing []string
+	for _, name := range tools.CanonicalNames(splitToolList(toolsList)) {
+		if seen[name] || full.Retains(name) {
+			continue
+		}
+		seen[name] = true
+		missing = append(missing, name)
+	}
+	sort.Strings(missing)
+	return missing
+}
+
 func canWait(registry *tools.Registry) bool {
 	for _, name := range waitTools {
 		if registry.Retains(name) {
@@ -872,6 +922,16 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	if err := checkRTK(tools.ParseRTKMode(opts.RTK)); err != nil {
 		return nil, nil, err
 	}
+
+	// An operator's stored selection is the spawn's choice replaced before
+	// anything is resolved or materialized, so skills discovery and the
+	// allowlist both see it.
+	baseOpts := opts
+	initialSel := Selection{}
+	if opts.Selection != nil {
+		initialSel = opts.Selection()
+	}
+	opts = opts.WithSelection(initialSel)
 
 	// Build THIS child's environment for the subprocesses its tools spawn
 	// (bash, rtk, pymodule_run, stdio MCP servers, language servers): the
@@ -1017,23 +1077,26 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		toolOpts.Executor = exec
 		toolOpts.ExecutorTools = served
 	}
-	registry := tools.DefaultBlueprint.MaterializeAll(toolOpts)
+	// full keeps every materialized built-in tool so an operator's edit can
+	// add one the spawn's allowlist left out; the active registry holds only
+	// the tools the selection allows.
+	full := tools.DefaultBlueprint.MaterializeAll(toolOpts)
 	// The owner's scrub set for text a tool PANICS with: the registry logs that
 	// value and hands it to the model as the failed result. It rides here rather
 	// than through ToolOpts because MaterializeAll builds the Registry and the
 	// panic is recovered by the Registry, not by any one tool.
+	full.SetScrub(opts.Scrub)
+	registry := full.CloneEmpty()
 	registry.SetScrub(opts.Scrub)
 
-	// Built-in tool allowlist, applied BEFORE the MCP block below so MCP tools
+	// Built-in tool selection, applied BEFORE the MCP block below so MCP tools
 	// registered afterwards are never filtered: MCP stays governed by
 	// --mcp-servers/--no-mcp. Warn rather than fail on unknown names: a tool
 	// can legitimately decline for these opts (e.g. skill with zero skills),
 	// so a missing name is not proof of a typo.
-	switch {
-	case opts.NoBuiltinTools:
-		registry.Retain(nil)
-	case opts.Tools != "":
-		if missing := registry.Retain(tools.CanonicalNames(splitToolList(opts.Tools))); len(missing) > 0 {
+	copyBuiltins(registry, full, opts)
+	if !opts.NoBuiltinTools && opts.Tools != "" {
+		if missing := missingBuiltins(full, opts.Tools); len(missing) > 0 {
 			slog.Warn("runtime: tool allowlist names tools this agent does not have",
 				"missing", missing)
 		}
@@ -1067,7 +1130,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	}
 
 	var mcpSet *tools.MCPSet
-	var mcpServers func(ctx context.Context) ([]tools.MCPServer, []string)
+	var mcpServers func(ctx context.Context, env []string, sel Selection) ([]tools.MCPServer, []string)
 	mcpShutdown := func() {}
 	emitMCPWarnings := func(warnings []string) {
 		if len(warnings) == 0 {
@@ -1081,11 +1144,11 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 			slog.Warn("runtime: mcp", "warning", w)
 		}
 	}
-	reloadMCP := func(runCtx context.Context) {
+	reloadMCP := func(runCtx context.Context, sel Selection) {
 		if mcpSet == nil || mcpServers == nil {
 			return
 		}
-		servers, sourceWarnings := mcpServers(runCtx)
+		servers, sourceWarnings := mcpServers(runCtx, mergedEnv, sel)
 		reloadWarnings := mcpSet.Reload(runCtx, servers)
 		combined := append(append([]string(nil), sourceWarnings...), reloadWarnings...)
 		emitMCPWarnings(combined)
@@ -1094,11 +1157,11 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	case opts.MCPSource != nil && !opts.NoMCP:
 		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
 		mcpShutdown = mcpSet.Close
-		mcpServers = func(runCtx context.Context) ([]tools.MCPServer, []string) {
-			return opts.MCPSource(runCtx, mergedEnv)
+		mcpServers = func(runCtx context.Context, env []string, sel Selection) ([]tools.MCPServer, []string) {
+			return opts.MCPSource(runCtx, env, sel)
 		}
 		srcCtx, srcCancel := context.WithTimeout(ctx, 6*time.Second)
-		reloadMCP(srcCtx)
+		reloadMCP(srcCtx, initialSel)
 		srcCancel()
 	case opts.MCPConfig != "" && !opts.NoMCP:
 		if _, err := os.Stat(opts.MCPConfig); err != nil {
@@ -1114,16 +1177,30 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		servers := tools.MCPServersFromConfig(mcpCfg, mergedEnv, nil, nil)
 		mcpSet = tools.NewMCPSet(registry, outputPolicy, opts.Scrub)
 		mcpShutdown = mcpSet.Close
-		mcpServers = func(context.Context) ([]tools.MCPServer, []string) { return servers, nil }
+		mcpServers = func(context.Context, []string, Selection) ([]tools.MCPServer, []string) { return servers, nil }
 		srcCtx, srcCancel := context.WithTimeout(ctx, 6*time.Second)
-		reloadMCP(srcCtx)
+		reloadMCP(srcCtx, initialSel)
 		srcCancel()
 	}
 
-	// Only offer the legacy nudge to memory-capable children that can also search and expand hits.
-	recallGuidance := !opts.SuppressRecallNudge && opts.OwnerUserID != "" && registry.Retains((tools.MemoryGetBlueprint{}).Name()) &&
-		registry.Retains((tools.MemoryPutBlueprint{}).Name()) && registry.Retains((tools.RecallBlueprint{}).Name()) &&
-		registry.Retains((tools.RecallContextBlueprint{}).Name())
+	// The listed snapshot is taken once the launch tools exist; an edit and a
+	// rebuild each retake it.
+	toolbox := tools.NewToolbox(registry)
+	toolbox.Relist()
+	editor := &toolEditor{
+		full:       full,
+		registry:   registry,
+		toolbox:    toolbox,
+		baseOpts:   baseOpts,
+		toolOpts:   toolOpts,
+		mcpSet:     mcpSet,
+		mcpServers: mcpServers,
+		mergedEnv:  mergedEnv,
+		warn:       emitMCPWarnings,
+		applied:    initialSel,
+		opts:       opts,
+		discovered: discovered,
+	}
 	cfg := Config{
 		Model:                  opts.Model,
 		ThinkingBudget:         opts.ThinkingBudget,
@@ -1140,7 +1217,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		PrefillTools:           prefillTools,
 		ContextFiles:           contextFiles,
 		SkillsInventory:        skills.SkillsInventory(discovered),
-		Recall:                 recallGuidance,
+		Recall:                 recallGuidance(opts, registry),
 		Wait:                   canWait(registry),
 		Outcome:                canReport(registry) && !opts.TopLevel,
 		Questions:              opts.Questions != nil,
@@ -1168,7 +1245,7 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		TracerProvider:         opts.TracerProvider,
 		SpanParent:             opts.SpanParent,
 		Pool:                   opts.Pool,
-		Tools:                  registry,
+		Tools:                  toolbox,
 		AutoResume:             opts.AutoResume,
 		OnConversationResolved: opts.OnConversationResolved,
 		OnFatal:                opts.OnFatal,
@@ -1184,7 +1261,10 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 	// A fresh root already breaks the cached prefix. Rebuild workspace
 	// sections and live pins, retaining the other launch-time sections.
 	cfg.RefreshSystemPrompt = func(refreshCtx context.Context) (llm.PreparedSystemPrompt, error) {
-		freshFiles, freshSkills, err := resolveFreshContent(refreshCtx, opts)
+		// A rebuild follows the selection last APPLIED, never a newer stored
+		// one: an edit made during a turn waits for that turn to end.
+		appliedOpts := editor.opts
+		freshFiles, freshSkills, err := resolveFreshContent(refreshCtx, appliedOpts)
 		if err != nil {
 			return llm.PreparedSystemPrompt{}, err
 		}
@@ -1198,21 +1278,23 @@ func BuildRuntime(ctx context.Context, fe *Frontend, opts RuntimeOptions) (*Engi
 		}
 		fresh.ContextFiles = freshFiles
 		fresh.SkillsInventory = skills.SkillsInventory(freshSkills)
+		// Sections that name tools follow the active registry an edit may have
+		// changed.
+		fresh.Recall = recallGuidance(appliedOpts, registry)
+		fresh.Wait = canWait(registry)
+		fresh.Outcome = canReport(registry) && !opts.TopLevel
+		fresh.CompactGuidance = appliedOpts.Compact != nil && registry.Retains((tools.CompactBlueprint{}).Name())
 		return llm.PreparedSystemPrompt{
 			Text: BuildSystemPrompt(fresh.systemPromptConfig()),
 			OnInstalled: func() {
-				refreshSkillTool(registry, toolOpts, opts, freshSkills)
-				if mcpSet != nil {
-					rctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-					reloadMCP(rctx)
-					cancel()
-				}
+				editor.installRebuild(freshSkills)
 				if generation != "" && opts.OnSystemInstalled != nil {
 					opts.OnSystemInstalled(generation)
 				}
 			},
 		}, nil
 	}
+	cfg.ApplyToolEdit = editor.apply
 
 	eng, engShutdown, err := cfg.BuildEngine(ctx, fe)
 	if err != nil {

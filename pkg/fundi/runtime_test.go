@@ -382,7 +382,7 @@ func TestRuntimeToolAllowlistFiltersBuiltinsOnly(t *testing.T) {
 	allowed := build(func(o *RuntimeOptions) { o.Tools = "read,bash" })
 	got := toolNames(allowed)
 	slices.Sort(got)
-	c.EqDiff([]string{"bash", "read"}, got, "Tools=\"read,bash\" left %v, want exactly [bash read]", got)
+	c.EqDiff([]string{"bash", "call_tool", "read"}, got, "Tools=\"read,bash\" left %v, want exactly [bash call_tool read]", got)
 
 	none := build(func(o *RuntimeOptions) { o.NoBuiltinTools = true })
 	if names := toolNames(none); len(names) != 0 {
@@ -415,7 +415,7 @@ func TestRuntimeToolAllowlistMatchesNamesCaseInsensitively(t *testing.T) {
 		names = append(names, def.Name)
 	}
 	slices.Sort(names)
-	c.EqDiff([]string{"Glob", "Grep"}, names, "Tools=%q left %v, want [Glob Grep]", opts.Tools, names)
+	c.EqDiff([]string{"Glob", "Grep", "call_tool"}, names, "Tools=%q left %v, want [Glob Grep call_tool]", opts.Tools, names)
 	c.True(opts.AllowsBuiltin("Glob"), "AllowsBuiltin(\"Glob\") with Tools=%q", opts.Tools)
 	c.True(opts.AllowsBuiltin("Grep"), "AllowsBuiltin(\"Grep\") with Tools=%q", opts.Tools)
 	c.False(opts.AllowsBuiltin("read"), "AllowsBuiltin(\"read\") with Tools=%q", opts.Tools)
@@ -1004,7 +1004,7 @@ func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
 	var calls atomic.Int32
 	var mu sync.Mutex
 	var warnings []string
-	source := func(context.Context, []string) ([]tools.MCPServer, []string) {
+	source := func(context.Context, []string, Selection) ([]tools.MCPServer, []string) {
 		calls.Add(1)
 		return []tools.MCPServer{{
 			Name:   "src",
@@ -1039,13 +1039,9 @@ func TestBuildRuntimeMCPSourceReloadsOnEveryRebuild(t *testing.T) {
 	c.Require().NoError(err, "BuildRuntime must ignore MCPConfig when MCPSource is set")
 	defer shutdown()
 	c.Eq(int32(1), calls.Load(), "MCPSource calls at start")
-	ts := eng.tools
-	if wrapped, ok := ts.(toolSetWithConvID); ok {
-		ts = wrapped.ToolSet
-	}
-	reg, ok := ts.(*tools.Registry)
-	c.Require().True(ok, "engine tools must wrap a Registry")
-	c.True(reg.Retains("mcp__src__ping"), "MCP tool from the source")
+	box, ok := eng.tools.(toolSetWithConvID).ToolSet.(*tools.Toolbox)
+	c.Require().True(ok, "engine tools must wrap a Toolbox")
+	c.True(box.Registry().Retains("mcp__src__ping"), "MCP tool from the source")
 
 	seedFourRows(t, eng)
 	eng.HandlePrompt("/compact")
@@ -1099,12 +1095,9 @@ func TestBuildRuntimeMCPConfigReloadsOnRebuild(t *testing.T) {
 	eng, shutdown, err := BuildRuntime(context.Background(), fe, opts)
 	c.Require().NoError(err, "BuildRuntime")
 	defer shutdown()
-	ts := eng.tools
-	if wrapped, ok := ts.(toolSetWithConvID); ok {
-		ts = wrapped.ToolSet
-	}
-	reg, ok := ts.(*tools.Registry)
-	c.Require().True(ok, "engine tools must wrap a Registry")
+	box, ok := eng.tools.(toolSetWithConvID).ToolSet.(*tools.Toolbox)
+	c.Require().True(ok, "engine tools must wrap a Toolbox")
+	reg := box.Registry()
 	c.False(reg.Retains("mcp__srv__ping"), "an offline config server has no tool at start")
 
 	srv := &http.Server{Handler: mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, nil)}
