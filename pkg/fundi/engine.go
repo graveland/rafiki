@@ -250,8 +250,10 @@ type Engine struct {
 	// applyToolEdit applies an operator's tool selection; nil when this engine
 	// was built without an editable tool set. See EngineConfig.ApplyToolEdit.
 	applyToolEdit func(ctx context.Context, conv *llm.Conversation, em *Emitter) error
-	// toolRetry asks the worker to try a failed edit once more before the next
-	// prompt. Worker-only state, like the queue itself.
+	// toolRetry asks the worker to try an unapplied edit again before the next
+	// prompt. A failure re-arms it, so the edit is retried once per later
+	// prompt until it applies and is never stranded. Worker-only state, like
+	// the queue itself.
 	toolRetry bool
 	// kind is the kind of the provider state.ModelID is served by. See
 	// EngineConfig.Kind.
@@ -843,10 +845,11 @@ func (e *Engine) worker() {
 		if !ok {
 			return
 		}
-		// A failed tool edit gets one retry before the next prompt, ahead of
-		// the ack: a crash during the retry's connect leaves the prompt
-		// pending for redelivery instead of already acknowledged. Its own
-		// recover ends the child through e.fatal, as a turn panic does.
+		// An unapplied tool edit is retried before every prompt until it
+		// applies, ahead of the ack: a crash during the retry's connect leaves
+		// the prompt pending for redelivery instead of already acknowledged.
+		// Its own recover ends the child through e.fatal, as a turn panic
+		// does.
 		if !q.tools && q.compact == nil && e.toolRetry {
 			if !e.runToolRetryGuarded() {
 				// fatal() has ended the child; release this entry's count so
@@ -1004,11 +1007,12 @@ func (e *Engine) startupResume() {
 	e.requeueSteers(orphanedSteers)
 }
 
-// runToolRetryGuarded runs the one-shot retry of a failed tool edit, ahead of
-// the prompt it precedes and before that prompt is acknowledged, so a crash
-// during the retry leaves the prompt pending for redelivery. A panic on the
-// retry path ends the child through e.fatal, exactly as a turn panic does; it
-// reports whether the worker may continue.
+// runToolRetryGuarded runs the retry of an unapplied tool edit, ahead of the
+// prompt it precedes and before that prompt is acknowledged, so a crash during
+// the retry leaves the prompt pending for redelivery. The flag is cleared for
+// the attempt and re-armed by a failure, which is what keeps the retry to one
+// per prompt. A panic on the retry path ends the child through e.fatal, exactly
+// as a turn panic does; it reports whether the worker may continue.
 func (e *Engine) runToolRetryGuarded() (ok bool) {
 	defer func() {
 		if v := recover(); v != nil {
@@ -1019,7 +1023,7 @@ func (e *Engine) runToolRetryGuarded() (ok bool) {
 		}
 	}()
 	e.toolRetry = false
-	e.runToolEditAttempt(false)
+	e.runToolEditAttempt()
 	return true
 }
 
@@ -1052,7 +1056,7 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 		}
 	}()
 	if q.tools {
-		e.runToolEditAttempt(true)
+		e.runToolEditAttempt()
 		return true
 	}
 	if q.compact != nil {
