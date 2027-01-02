@@ -546,7 +546,7 @@ func TestFundiToolEditAddServerWhileIdle(t *testing.T) {
 	// first, then the selection.
 	f.putDefinition(name, up.url)
 	c.EqDiff([]string{name}, f.setMCPServers(child, name), "the stored mcp_servers selection")
-	notice, idx := waitToolNotice(t, es, child, idx, 60*time.Second)
+	notice, _ := waitToolNotice(t, es, child, idx, 60*time.Second)
 	c.StrContains(notice, "Added. Call these through call_tool", "the announcement must name call_tool")
 	c.StrContains(notice, toolName, "the announcement must name the added tool")
 	c.StrContains(notice, `"parameters"`, "the announcement must carry the added tool's definition")
@@ -675,7 +675,7 @@ func TestFundiToolEditRemoveServerRefusesUntilTheNextRebuild(t *testing.T) {
 
 	// /clear rebuilds the listed tools from the applied selection.
 	sendPrompt(t, f.client, child, "/clear")
-	idx = waitClearBoundary(t, es, child, idx, 60*time.Second)
+	waitClearBoundary(t, es, child, idx, 60*time.Second)
 	sendPrompt(t, f.client, child, "after the clear")
 	reqs = model.waitRequests(t, 4, 60*time.Second)
 	after := defsRequestTools(t, reqs[3])
