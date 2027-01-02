@@ -1004,6 +1004,10 @@ A starting daemon does not answer clients until its answers are correct:
    40 s, `0` disables). `/healthz` answers 503. Executor links, `/v1/messages`,
    `/mcp`, sign-in and `/metrics` are served normally. If the limit passes, the
    daemon logs the missing executors and carries on; they can still join later.
+   Recovered `fundi` agents are rebuilt after this wait, because that is when
+   they read their project instructions, project skills and executor-hosted MCP
+   servers. Messages sent to one meanwhile are queued. Control calls are then
+   held for up to 10 more seconds, until those agents are running.
 
 The daemon waits for enabled executors whose last-seen time is within 90 seconds
 of the most recent one and no more than 10 minutes old. It does not wait for

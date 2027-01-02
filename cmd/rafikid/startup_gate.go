@@ -230,9 +230,11 @@ func awaitExecutors(ctx context.Context, expected map[string]string, limit time.
 // openWhenExecutorsReturn opens g once the expected executors are back or the
 // limit passes. With nothing to wait for it opens before returning. Otherwise
 // it waits on its own goroutine, because the caller still has to open the TLS
-// listener those executors arrive on.
-func openWhenExecutorsReturn(ctx context.Context, g *startupGate, expected map[string]string, limit time.Duration, live func() []string) {
+// listener those executors arrive on. beforeOpen runs in between: after the
+// wait, while control calls are still held.
+func openWhenExecutorsReturn(ctx context.Context, g *startupGate, expected map[string]string, limit time.Duration, live func() []string, beforeOpen func()) {
 	if len(expected) == 0 || limit <= 0 {
+		beforeOpen()
 		g.open()
 		return
 	}
@@ -251,6 +253,7 @@ func openWhenExecutorsReturn(ctx context.Context, g *startupGate, expected map[s
 		} else {
 			slog.Info("executors reconnected; answering control calls", "waited", waited)
 		}
+		beforeOpen()
 		g.open()
 	}()
 }

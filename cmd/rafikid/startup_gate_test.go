@@ -116,12 +116,12 @@ func TestOpenWhenExecutorsReturn(t *testing.T) {
 
 	t.Run("nothing expected opens before returning", func(t *testing.T) {
 		g := newStartupGate(t.Context())
-		openWhenExecutorsReturn(t.Context(), g, nil, limit, func() []string { return nil })
+		openWhenExecutorsReturn(t.Context(), g, nil, limit, func() []string { return nil }, func() {})
 		assert.NewAborting(t).True(g.isOpen(), "gate open")
 	})
 	t.Run("a zero limit opens before returning", func(t *testing.T) {
 		g := newStartupGate(t.Context())
-		openWhenExecutorsReturn(t.Context(), g, expected, 0, func() []string { return nil })
+		openWhenExecutorsReturn(t.Context(), g, expected, 0, func() []string { return nil }, func() {})
 		assert.NewAborting(t).True(g.isOpen(), "gate open")
 	})
 	t.Run("opens when the last executor has been seen", func(t *testing.T) {
@@ -129,6 +129,7 @@ func TestOpenWhenExecutorsReturn(t *testing.T) {
 			c := assert.NewAborting(t)
 			g := newStartupGate(t.Context())
 			start := time.Now()
+			before := 0
 			// a leaves again before b arrives: it still counts.
 			openWhenExecutorsReturn(t.Context(), g, expected, limit, func() []string {
 				switch at := time.Since(start); {
@@ -141,20 +142,21 @@ func TestOpenWhenExecutorsReturn(t *testing.T) {
 				default:
 					return []string{"b"}
 				}
-			})
+			}, func() { c.False(g.isOpen(), "beforeOpen runs while calls are held"); before++ })
 			time.Sleep(4900 * time.Millisecond)
 			synctest.Wait()
 			c.False(g.isOpen(), "gate open with b missing")
 			time.Sleep(200 * time.Millisecond)
 			synctest.Wait()
 			c.True(g.isOpen(), "gate open once both were seen")
+			c.Eq(1, before, "beforeOpen calls")
 		})
 	})
 	t.Run("opens at the limit without a missing executor", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			c := assert.NewAborting(t)
 			g := newStartupGate(t.Context())
-			openWhenExecutorsReturn(t.Context(), g, expected, limit, func() []string { return []string{"a"} })
+			openWhenExecutorsReturn(t.Context(), g, expected, limit, func() []string { return []string{"a"} }, func() {})
 			time.Sleep(limit - time.Millisecond)
 			synctest.Wait()
 			c.False(g.isOpen(), "gate open before the limit")

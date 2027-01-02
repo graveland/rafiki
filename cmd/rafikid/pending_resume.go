@@ -6,10 +6,9 @@ package main
 //
 // A daemon restart's boot sweep runs before any executor has reconnected
 // (pkg/execpool/dial.go's reconnect ladder starts at 1s, ceiling 30s), so a
-// child whose resume needs a live executor — a daraja-hosted claude launch,
-// or a fundi child whose workspace binding cannot be satisfied yet — would
-// fail outright and stay exited forever. Instead such a child goes PENDING and
-// is retried by a sweep fired on EVERY executor connection: multiple
+// child whose resume needs a live executor (a daraja-hosted claude launch)
+// would fail outright and stay exited forever. Instead such a child goes PENDING
+// and is retried by a sweep fired on EVERY executor connection: multiple
 // executors are standard, not exceptional, and a child's requirement may only
 // be satisfiable by the one that connects last. The sweep is cheap when
 // nothing is pending; there is no timer and no deadline — a child whose
@@ -170,12 +169,11 @@ func (c *Controller) claudeExecutorLive(executorID string) bool {
 // that hard-requires a live executor (darajaLaunchExecutor refuses to resume a
 // pinned claude child anywhere else).
 //
-// A fundi child NEVER waits: its binding is lazy — the engine starts unbound
-// and binds on first tool use (pinned by
-// TestAutoResumeWithNoLiveExecutorStartsUnbound) — so an executor that is not
-// connected yet degrades the re-issued cycle's first tool calls, not the
-// resume; waiting would strand the child on any daemon where nothing will
-// ever connect (a fleet-less or DB-only setup).
+// A fundi child never pends here: its binding is lazy (the engine starts
+// unbound and binds on first tool use, pinned by
+// TestAutoResumeWithNoLiveExecutorStartsUnbound), so pending would strand the
+// child on any daemon where nothing will ever connect (a fleet-less or DB-only
+// setup). At startup it waits for a bounded time instead: see recoveryHold.
 //
 // A claude child on a daemon with no executor pool takes the
 // local-subprocess path: nothing to wait for. One WITH a pool waits for the
@@ -325,9 +323,28 @@ func (c *Controller) launchClaimedRecoveryResume(pr pendingResume) {
 		c.spawnClaims.release(id)
 		return
 	}
-	slog.Info("auto-resuming child", "childId", id, "kind", pr.rec.Kind)
+	var hold *recoveryHold
+	if pr.rec.Kind != protocol.KindClaude {
+		hold = c.recoveryHold
+	}
+	released, finished := hold.enter()
+	if hold == nil {
+		slog.Info("auto-resuming child", "childId", id, "kind", pr.rec.Kind)
+	}
 	go func() {
+		defer finished()
 		defer c.spawnClaims.release(id)
+		select {
+		case <-released:
+		case <-c.controlContext().Done():
+			return
+		}
+		if c.stopping.Load() {
+			return
+		}
+		if hold != nil {
+			slog.Info("auto-resuming child", "childId", id, "kind", pr.rec.Kind)
+		}
 		c.runRecoveryResume(pr)
 	}()
 }

@@ -250,6 +250,11 @@ type Controller struct {
 	// pending_resume.go.
 	pendingResumes pendingResumes
 
+	// recoveryHold makes recovered fundi children wait for the executors that
+	// were connected before the restart. Set before loadChildren, nil when none
+	// is expected back. See recovery_hold.go.
+	recoveryHold *recoveryHold
+
 	// recoveryWalk gates the pending sweep on the boot walk's completion: an
 	// executor connecting DURING the walk must not sweep a half-filled set.
 	recoveryWalk      recoveryGate

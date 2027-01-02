@@ -1420,6 +1420,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 	// on is a graceful shutdown once startup finishes.
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	if len(expectedExecs) > 0 && executorStartupWait() > 0 {
+		ctrl.recoveryHold = newRecoveryHold()
+	}
 	ctrl.loadChildren(baseCtx)
 	// One stored lookup fills each live child's overhead state so summaries
 	// carry the last overhead total and warning before any turn runs.
@@ -1441,7 +1444,9 @@ func runDaemonRuntime(opts runDaemonOpts, prov *providers.Set) error {
 		}
 		return ids
 	}
-	openWhenExecutorsReturn(ctx, startup, expectedExecs, executorStartupWait(), liveExecutors)
+	openWhenExecutorsReturn(ctx, startup, expectedExecs, executorStartupWait(), liveExecutors, func() {
+		ctrl.recoveryHold.release(ctx, heldResumeSettle)
+	})
 	face.serve()
 
 	if face != nil && face.Control != nil {

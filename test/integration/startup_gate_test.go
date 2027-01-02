@@ -70,6 +70,34 @@ func TestStartupWaitsForARemoteExecutor(t *testing.T) {
 	c.Eq(http.StatusOK, healthzStatus(t, d.proxyURL), "/healthz once ready")
 }
 
+// TestStartupRebuildsFundiAgentsAfterTheirExecutor restarts a daemon that has a
+// fundi agent on a remote executor. The agent reads its project instructions
+// from that machine when it is rebuilt, so the rebuild must come after the
+// reconnect, and the first answer must already show the agent running.
+func TestStartupRebuildsFundiAgentsAfterTheirExecutor(t *testing.T) {
+	g := bootGrantDaemon(t, startupScratchDSN(t))
+	c := assert.NewAborting(t)
+	machine := "home-" + uniqueSuffix()
+	g.enrollExecutor(t, map[string]string{"machine": machine})
+	g.waitForLiveExecutors(t, 1)
+	id, err := g.grantSpawn(t, "", "machine="+machine, "anthropic/claude-x")
+	c.NoError(err, "spawn")
+	daemonID := testProcessEnvValues(g.proc.Environ())["RAFIKI_DAEMON_ID"]
+	g.stopDaemonNoRemove()
+
+	d := restartDaemon(t, g.daemon, daemonID, "RAFIKI_EXECUTOR_STARTUP_WAIT=60s")
+	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	defer cancel()
+	resp, err := d.control(t).GetChild(ctx, connect.NewRequest(&rafikiv1.GetChildRequest{ChildId: id}))
+	c.NoError(err, "GetChild\nstderr:\n%s", d.stderr.tail(4000))
+	c.Eq("idle", resp.Msg.GetChild().GetStatus(), "the first answer after the restart\nstderr:\n%s", d.stderr.tail(4000))
+
+	log := d.stderr.String()
+	joined, resumed := strings.Index(log, "execpool: executor joined"), strings.Index(log, "auto-resuming child")
+	c.True(joined >= 0 && resumed > joined, "the agent was rebuilt before its executor joined (joined at %d, resumed at %d):\n%s", joined, resumed, log)
+	c.NotStrContains(log, "project instructions were not loaded", "the agent was rebuilt without its project")
+}
+
 // TestStartupStopsWaitingForABrokenExecutor restarts a daemon whose executor
 // never comes back.
 func TestStartupStopsWaitingForABrokenExecutor(t *testing.T) {
