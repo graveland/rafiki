@@ -1411,23 +1411,29 @@ func TestCallToolLeavesTheStoredAssistantBlockVerbatim(t *testing.T) {
 
 // shiftingTools adds a definition on its second Definitions call, which is what
 // a compaction inside Continue does to a registry's tool list.
+// shiftingTools models a tool list a rebuild replaced mid-run: the list gains
+// beta once a tool has run, which is when a compaction inside the turn would
+// have rebuilt it. The shift hangs on that event rather than on a read count,
+// because a send reads the definitions more than once per model call.
 type shiftingTools struct {
-	mu    sync.Mutex
-	calls int
+	mu      sync.Mutex
+	shifted bool
 }
 
 func (s *shiftingTools) Definitions() []msg.ToolDef {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.calls++
 	defs := []msg.ToolDef{{Name: "alpha", Description: "Alpha", InputSchema: json.RawMessage(`{"type":"object"}`)}}
-	if s.calls > 1 {
+	if s.shifted {
 		defs = append(defs, msg.ToolDef{Name: "beta", Description: "Beta", InputSchema: json.RawMessage(`{"type":"object"}`)})
 	}
 	return defs
 }
 
 func (s *shiftingTools) Execute(_ context.Context, name string, _ json.RawMessage) (toolmeta.Result, error) {
+	s.mu.Lock()
+	s.shifted = true
+	s.mu.Unlock()
 	return toolmeta.Result{Text: "result of " + name}, nil
 }
 

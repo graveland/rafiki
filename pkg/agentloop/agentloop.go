@@ -556,11 +556,13 @@ func drive(ctx context.Context, conv *llm.Conversation, tools ToolSet, ev *Event
 	return &Result{Stats: stats}, fmt.Errorf("agentloop: exceeded maximum tool iterations (%d)", limit)
 }
 
-// toolOpts builds one model call's options. The definitions are read fresh for
-// every call: a compaction inside Continue can rebuild the tool list, and a
-// list read once per run would keep sending the old one until the turn ended.
+// toolOpts builds one model call's options. The definitions are read when each
+// REQUEST of the send is built, not once when the call starts: a compaction
+// inside Continue rebuilds the tool list, and the first real request after the
+// summary call must carry the rebuilt one. The summary call itself is built
+// before that rebuild, so it keeps the previous list.
 func toolOpts(tools ToolSet, opts []llm.SendOption) []llm.SendOption {
-	return append([]llm.SendOption{llm.WithTools(tools.Definitions())}, opts...)
+	return append([]llm.SendOption{llm.WithToolsFunc(tools.Definitions)}, opts...)
 }
 
 // wrapUp ends a turn that hit its iteration cap or ShouldStop guardrail while

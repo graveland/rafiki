@@ -409,8 +409,13 @@ func UserContent(text string, images []UserImage) []msg.Block {
 }
 
 type sendConfig struct {
-	maxTokens     int64
+	maxTokens int64
+	// tools are this send's tool definitions. toolsFn, when set, re-reads them
+	// at REQUEST ASSEMBLY instead: a compaction inside a send rebuilds the
+	// listed tools, and a request built after that rebuild must carry the new
+	// list. WithTools sets tools; WithToolsFunc sets toolsFn.
 	tools         []msg.ToolDef
+	toolsFn       func() []msg.ToolDef
 	source        string
 	authorUserID  string
 	toolChoice    string
@@ -486,7 +491,31 @@ func WithMaxTokens(n int64) SendOption { return func(s *sendConfig) { s.maxToken
 // library cannot verify cross-call stability; prefix_hash on captured turns is
 // the drift detector.
 func WithTools(tools []msg.ToolDef) SendOption {
-	return func(s *sendConfig) { s.tools = tools }
+	return func(s *sendConfig) {
+		s.tools = tools
+		s.toolsFn = nil
+	}
+}
+
+// WithToolsFunc attaches native tool definitions that are read when each
+// request of this send is built, not when the send starts. It is what lets a
+// send survive a compaction inside itself: the summary call is assembled
+// before the rebuild the compaction runs, so it keeps the previous list, and
+// the first real request after it carries the rebuilt one. Definitions MUST be
+// in a deterministic order across a conversation's sends, as WithTools
+// requires.
+func WithToolsFunc(defs func() []msg.ToolDef) SendOption {
+	return func(s *sendConfig) { s.toolsFn = defs }
+}
+
+// toolDefs returns the definitions this request carries: the registered source
+// read fresh when there is one, so a rebuild earlier in the same send reaches
+// the request built after it.
+func (s sendConfig) toolDefs() []msg.ToolDef {
+	if s.toolsFn != nil {
+		return s.toolsFn()
+	}
+	return s.tools
 }
 
 // WithSource overrides the per-turn inbound entrypoint.
@@ -600,7 +629,7 @@ func (conv *Conversation) Continue(ctx context.Context, opts ...SendOption) (*ms
 				return 0, nil, nil, "", false
 			}
 			conv.routeFor(h)
-			msgs, rowStart, err := mergeForRequestRows(h, newReplayContext(conv.ID, scfg.tools))
+			msgs, rowStart, err := mergeForRequestRows(h, newReplayContext(conv.ID, scfg.toolDefs()))
 			if err != nil {
 				return 0, nil, nil, "", false
 			}
@@ -609,7 +638,7 @@ func (conv *Conversation) Continue(ctx context.Context, opts ...SendOption) (*ms
 	}
 
 	conv.routeFor(history)
-	msgs, rowStart, err := mergeForRequestRows(history, newReplayContext(conv.ID, scfg.tools))
+	msgs, rowStart, err := mergeForRequestRows(history, newReplayContext(conv.ID, scfg.toolDefs()))
 	if err != nil {
 		return nil, fmt.Errorf("llm: %w", err)
 	}
@@ -990,8 +1019,8 @@ func (conv *Conversation) assemble(reqMsgs []msg.Message, scfg sendConfig) *msg.
 	if len(conv.cfg.system) > 0 {
 		req.System = slicesCloneText(conv.cfg.system)
 	}
-	if len(scfg.tools) > 0 {
-		req.Tools = scfg.tools
+	if tools := scfg.toolDefs(); len(tools) > 0 {
+		req.Tools = tools
 	}
 	req.ForceTool = scfg.toolChoice
 	if conv.cfg.temperature != nil {

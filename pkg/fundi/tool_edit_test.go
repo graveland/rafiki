@@ -586,10 +586,11 @@ func TestAutomaticCompactionInsideATurnKeepsTheAppliedSelection(t *testing.T) {
 	c.StrContains(requestTranscript(after), "TOOLS CHANGED by the operator.", "the next prompt carries the notice")
 }
 
-// TestCompactionInsideATurnSendsTheNewMCPListOnTheNextCall pins that the loop
-// reads the tool definitions before every call: a compaction inside a turn
-// reloads the MCP tools, and the next call of that same turn sends the new
-// list. It fails if drive reads the list once.
+// TestCompactionInsideATurnSendsTheNewMCPListOnTheNextCall pins that a
+// compaction inside a turn changes the request's tool list at the rebuild and
+// not one call later: the summary call keeps the previous list, and the FIRST
+// real request after it carries the reloaded MCP tools. It fails if a send
+// resolves its definitions at entry.
 func TestCompactionInsideATurnSendsTheNewMCPListOnTheNextCall(t *testing.T) {
 	c := assert.NewAborting(t)
 	var calls atomic.Int32
@@ -616,10 +617,86 @@ func TestCompactionInsideATurnSendsTheNewMCPListOnTheNextCall(t *testing.T) {
 
 	h.prompt("go")
 	c.Require().GreaterOrEqual(h.sender.count(), 3, "expected the summary and both turn calls")
-	c.Contains(requestToolNames(h.sender.at(1)), "mcp__srva__a", "iteration 1 sends the pre-compaction list")
-	last := h.sender.last()
-	c.Contains(requestToolNames(last), "mcp__srvb__b", "the call after the compaction must send the new MCP list")
-	c.NotContains(requestToolNames(last), "mcp__srva__a", "the call after the compaction must drop the old MCP list")
+	summary := h.sender.at(0)
+	c.Contains(requestToolNames(summary), "mcp__srva__a", "the summary call keeps the pre-compaction list")
+	c.NotContains(requestToolNames(summary), "mcp__srvb__b", "the summary call must not send the new MCP list")
+	first := h.sender.at(1)
+	c.Contains(requestToolNames(first), "mcp__srvb__b", "the FIRST request after the summary sends the new MCP list")
+	c.NotContains(requestToolNames(first), "mcp__srva__a", "that request must drop the old MCP list")
+	c.True(calls.Load() >= 2, "the compaction's rebuild must re-resolve the MCP servers")
+}
+
+// editOverflowSender fails the first request of a turn as the API's
+// prompt-too-large rejection and delegates every later one, so a test can take
+// the reactive compaction path with a short history.
+type editOverflowSender struct {
+	inner llm.Sender
+
+	mu     sync.Mutex
+	failed bool
+}
+
+func (s *editOverflowSender) fail() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed {
+		return false
+	}
+	s.failed = true
+	return true
+}
+
+func (s *editOverflowSender) Send(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (*msg.Response, error) {
+	if s.fail() {
+		return nil, &msg.APIError{Status: 413, Kind: msg.ErrPromptTooLarge, Message: "prompt is too long: too many tokens"}
+	}
+	return s.inner.Send(ctx, req, opts)
+}
+
+func (s *editOverflowSender) Stream(ctx context.Context, req *msg.Request, opts msg.EncodeOptions) (msg.StreamDecoder, error) {
+	if s.fail() {
+		return nil, &msg.APIError{Status: 413, Kind: msg.ErrPromptTooLarge, Message: "prompt is too long: too many tokens"}
+	}
+	return s.inner.Stream(ctx, req, opts)
+}
+
+// TestOverflowCompactionSendsTheNewMCPListOnTheFirstRequestAfterTheSummary
+// pins the reactive compaction path with the same rule as the proactive one:
+// the summary call keeps the pre-compaction tool list and the first real
+// request after it sends the reloaded one. It fails if the overflow retry is
+// assembled from the definitions the send resolved at entry.
+func TestOverflowCompactionSendsTheNewMCPListOnTheFirstRequestAfterTheSummary(t *testing.T) {
+	c := assert.NewAborting(t)
+	var calls atomic.Int32
+	inner := &editOverflowSender{inner: scriptedSender(t, slashSummaryBody, sampleEndTurn)}
+	h := newEditHarnessWithSender(t, inner, Selection{}, func(o *RuntimeOptions) {
+		o.ContextWindow = 100_000
+		o.MCPSource = func(context.Context, []string, Selection) ([]tools.MCPServer, []string) {
+			if calls.Add(1) == 1 {
+				return []tools.MCPServer{editSavedMCPServer("srva", "a")}, nil
+			}
+			return []tools.MCPServer{editSavedMCPServer("srvb", "b")}, nil
+		}
+	})
+
+	c.Require().NoError(h.engine.conv.SeedHistory(context.Background(), []msg.Message{
+		{Role: msg.User, Content: []msg.Block{msg.Text{Text: "earlier question"}}},
+		{Role: msg.Assistant, Content: []msg.Block{msg.Text{Text: "earlier answer"}}},
+		{Role: msg.User, Content: []msg.Block{msg.Text{Text: "another question"}}},
+		{Role: msg.Assistant, Content: []msg.Block{msg.Text{Text: "another answer"}}},
+	}), "seed history")
+
+	h.prompt("go")
+	c.Require().GreaterOrEqual(h.sender.count(), 3, "expected the rejected request, the summary and the retried request")
+	rejected := h.sender.at(0)
+	c.Contains(requestToolNames(rejected), "mcp__srva__a", "the rejected request carried the pre-compaction list")
+	summary := h.sender.at(1)
+	c.StrContains(requestTranscript(summary), "CRITICAL: Respond with TEXT ONLY", "request 1 is the compaction summary")
+	c.Contains(requestToolNames(summary), "mcp__srva__a", "the summary call keeps the pre-compaction list")
+	c.NotContains(requestToolNames(summary), "mcp__srvb__b", "the summary call must not send the new MCP list")
+	first := h.sender.at(2)
+	c.Contains(requestToolNames(first), "mcp__srvb__b", "the FIRST request after the summary sends the new MCP list")
+	c.NotContains(requestToolNames(first), "mcp__srva__a", "that request must drop the old MCP list")
 	c.True(calls.Load() >= 2, "the compaction's rebuild must re-resolve the MCP servers")
 }
 
@@ -1328,6 +1405,7 @@ func TestFailedRetryIsRearmedForEachLaterPromptUntilItApplies(t *testing.T) {
 
 // strPtr returns a pointer to s.
 func strPtr(s string) *string { return &s }
+
 
 // writeEditSkill creates <dir>/<name>/SKILL.md for the skills-dir discovery.
 func writeEditSkill(t *testing.T, dir, name, description, body string) {
