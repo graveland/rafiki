@@ -558,9 +558,10 @@ func (d Definition) Digest() string {
 }
 
 // ValidPattern reports whether p is a usable server set pattern: any non-empty
-// string without a comma, a control character or **. It is looser than
-// secrets.ValidPattern so central entry names may hold upper case. Matching
-// itself uses secrets.Match.
+// string without a comma, a control character or **, where a <server>/<tool>
+// entry names both a server and a tool. It is looser than secrets.ValidPattern
+// so central entry names may hold upper case. Matching itself uses
+// secrets.Match.
 func ValidPattern(p string) error {
 	if p == "" {
 		return errors.New("empty MCP server pattern")
@@ -574,6 +575,11 @@ func ValidPattern(p string) error {
 		}
 		if unicode.Is(unicode.Cc, r) {
 			return fmt.Errorf("invalid MCP server pattern %q: control characters are not allowed", p)
+		}
+	}
+	if strings.ContainsRune(p, '/') {
+		if server, tool := SplitPattern(p); server == "" || tool == "" {
+			return fmt.Errorf("invalid MCP server pattern %q: name a server and a tool", p)
 		}
 	}
 	return nil

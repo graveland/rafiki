@@ -11,13 +11,17 @@ import (
 )
 
 // mcpSetReloadTimeout is the budget for asking every server for its tool list
-// together during one Reload.
+// together during one Prepare.
 const mcpSetReloadTimeout = 5 * time.Second
 
 type mcpSetClientEntry struct {
 	normalized string
 	server     MCPServer
 	client     *MCPClient
+	// reused marks a client the set already owned before the reload carrying
+	// this entry. A client that is not reused was created by that reload's
+	// Prepare, and only that reload closes it when nothing installs it.
+	reused bool
 }
 
 type mcpSetTool struct {
@@ -25,14 +29,18 @@ type mcpSetTool struct {
 	tool MCPTool
 }
 
+// mcpSetServerRegistration is one server as the set keeps it. tools is the
+// server's full accepted list, before Allow filters it, so a server that stops
+// answering still offers a tool a later Allow admits.
 type mcpSetServerRegistration struct {
 	normalizedName string
 	digest         string
 	tools          []mcpSetTool
 }
 
-// MCPSet owns the MCP clients registered on one Registry. Reload replaces the
-// registry's MCP tools in one atomic Swap, so a turn never sees half a set.
+// MCPSet owns the MCP clients registered on one Registry. A reload is prepared
+// off to the side and then committed in one atomic Swap, so a turn never sees
+// half a set.
 type MCPSet struct {
 	r     *Registry
 	p     OutputPolicy
@@ -43,9 +51,10 @@ type MCPSet struct {
 	clients    []*mcpSetClientEntry
 	registered []mcpSetServerRegistration
 
-	// closeWG tracks every client close the set starts (evicted by Reload or
-	// closed by Close), so Close waits for all of them. Adds happen under mu
-	// before Close can Wait, because Close sets closed under the same mutex.
+	// closeWG tracks every client close the set starts (evicted by a commit,
+	// discarded, or closed by Close), so Close waits for all of them. Adds
+	// happen under mu while !closed, before Close can Wait, because Close sets
+	// closed under the same mutex.
 	closeWG   sync.WaitGroup
 	closeDone chan struct{}
 }
@@ -57,10 +66,10 @@ func NewMCPSet(r *Registry, p OutputPolicy, scrub func(string) string) *MCPSet {
 }
 
 // Close closes every client the set owns and waits for every session close the
-// set has started, including clients a Reload already evicted, so callers
+// set has started, including clients a reload already evicted, so callers
 // (rafikid fundi shutting down) cannot exit while a stdio server is still
 // closing. A concurrent or repeated Close waits for the first one. A reload
-// after Close does nothing.
+// prepared before Close registers nothing and closes the clients it created.
 func (s *MCPSet) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -85,26 +94,83 @@ func (s *MCPSet) Close() {
 	close(s.closeDone)
 }
 
-// Reload resolves servers against the set's current clients and replaces the
-// registry's MCP tools in one swap. A client whose normalized name and digest
-// are unchanged is reused; the others are closed after the swap.
+// closeLocked starts the closes of clients that left the set, with s.mu held.
+// While the set is open each close is tracked by closeWG so Close waits for it;
+// once Close has run no Add may race its Wait, so those clients come back for
+// the caller to close inline.
+func (s *MCPSet) closeLocked(clients []*MCPClient) (inline, tracked []*MCPClient) {
+	if len(clients) == 0 {
+		return nil, nil
+	}
+	if s.closed {
+		return clients, nil
+	}
+	s.closeWG.Add(len(clients))
+	return nil, clients
+}
+
+// closeNow closes what closeLocked handed back: tracked clients in the
+// background, inline ones before returning.
+func (s *MCPSet) closeNow(inline, tracked []*MCPClient) {
+	for _, c := range tracked {
+		go func(c *MCPClient) {
+			defer s.closeWG.Done()
+			c.Close()
+		}(c)
+	}
+	for _, c := range inline {
+		c.Close()
+	}
+}
+
+// MCPReload is a resolved but not yet visible tool set: the registry, the set's
+// clients and every live client's server record are unchanged until Commit.
+// Exactly one of Commit and Discard takes effect; later calls do nothing.
+type MCPReload struct {
+	set *MCPSet
+
+	mu      sync.Mutex
+	settled bool
+
+	tools       []Tool
+	entries     []*mcpSetClientEntry
+	created     []*MCPClient
+	prevClients []*mcpSetClientEntry
+	usedClients []bool
+	removeNames []string
+	newRegs     []mcpSetServerRegistration
+}
+
+// Prepare resolves servers against the set's current clients and lists their
+// tools, without changing anything visible: it registers no tool, evicts and
+// closes no client, and leaves every live client's server record alone. The
+// listing asks all servers at once under mcpSetReloadTimeout.
 //
-// A server with neither a live nor a saved list keeps the tools this set
-// already registered for the same digest. With none, it is left out with a
-// warning, and the caller presents it on the agent.
-func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []string) {
+// A client whose normalized name and digest are unchanged is reused; the others
+// are created here and closed by Discard, or by Commit when the set has been
+// closed meanwhile. A server with neither a live nor a saved list keeps the
+// tools this set already registered for the same digest. With none, it is left
+// out with a warning, and the caller presents it on the agent.
+//
+// Prepares do not overlap: the engine's worker is the only caller, so at most
+// one prepared reload is outstanding at a time.
+func (s *MCPSet) Prepare(ctx context.Context, servers []MCPServer) (*MCPReload, []string) {
+	r := &MCPReload{set: s}
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
-		return nil
+		return r, nil
 	}
+	prevClients := s.clients
+	prevRegs := append([]mcpSetServerRegistration(nil), s.registered...)
+	s.mu.Unlock()
 
 	sorted := append([]MCPServer(nil), servers...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 
-	prevClients := s.clients
 	usedClients := make([]bool, len(prevClients))
 	entries := make([]*mcpSetClientEntry, len(sorted))
+	var created []*MCPClient
 	for i, srv := range sorted {
 		norm := NormalizeMCPName(srv.Name)
 		entry := &mcpSetClientEntry{normalized: norm, server: srv}
@@ -114,11 +180,12 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 			}
 			usedClients[j] = true
 			entry.client = old.client
-			entry.client.updateServer(srv)
+			entry.reused = true
 			break
 		}
 		if entry.client == nil {
 			entry.client = NewMCPClient(srv, s.scrub)
+			created = append(created, entry.client)
 		}
 		entries[i] = entry
 	}
@@ -142,17 +209,17 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 	wg.Wait()
 
 	var removeNames []string
-	for _, reg := range s.registered {
+	for _, reg := range prevRegs {
 		for _, t := range reg.tools {
 			removeNames = append(removeNames, t.name)
 		}
 	}
 
-	prevRegs := append([]mcpSetServerRegistration(nil), s.registered...)
 	usedRegs := make([]bool, len(prevRegs))
 	newRegs := make([]mcpSetServerRegistration, 0, len(entries))
 	registeredNames := make(map[string]string)
 	var add []Tool
+	var warnings []string
 
 	for i, e := range entries {
 		res := results[i]
@@ -198,8 +265,13 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 			}
 		}
 
+		// The registered tools are the accepted list narrowed by Allow; the
+		// registration keeps the whole list so a later reload can re-filter it.
 		var spillCounter atomic.Int64
 		for _, t := range accepted {
+			if e.server.Allow != nil && !e.server.Allow(t.tool.Name) {
+				continue
+			}
 			add = append(add, newMCPAdapter(t.name, t.tool, e.client, s.p, &spillCounter, s.scrub))
 		}
 		newRegs = append(newRegs, mcpSetServerRegistration{
@@ -209,8 +281,57 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 		})
 	}
 
-	if s.r != nil {
-		s.r.Swap(removeNames, add)
+	r.tools = add
+	r.entries = entries
+	r.created = created
+	r.prevClients = prevClients
+	r.usedClients = usedClients
+	r.removeNames = removeNames
+	r.newRegs = newRegs
+	return r, warnings
+}
+
+// Tools returns the tools the registry holds for MCP after Commit.
+func (r *MCPReload) Tools() []Tool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]Tool(nil), r.tools...)
+}
+
+// Commit registers the prepared tools in one swap, records each reused client's
+// server, and closes the clients it replaced. A commit on a set that was closed
+// since Prepare registers nothing and closes the clients Prepare created.
+func (r *MCPReload) Commit() {
+	r.mu.Lock()
+	if r.settled {
+		r.mu.Unlock()
+		return
+	}
+	r.settled = true
+	entries := r.entries
+	created := r.created
+	prevClients := r.prevClients
+	usedClients := r.usedClients
+	removeNames := r.removeNames
+	tools := r.tools
+	newRegs := r.newRegs
+	set := r.set
+	r.mu.Unlock()
+
+	set.mu.Lock()
+	if set.closed {
+		inline, tracked := set.closeLocked(created)
+		set.mu.Unlock()
+		set.closeNow(inline, tracked)
+		return
+	}
+	for _, e := range entries {
+		if e.reused {
+			e.client.updateServer(e.server)
+		}
+	}
+	if set.r != nil {
+		set.r.Swap(removeNames, tools)
 	}
 	var closing []*MCPClient
 	for j, old := range prevClients {
@@ -218,17 +339,36 @@ func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []st
 			closing = append(closing, old.client)
 		}
 	}
-	s.clients = entries
-	s.registered = newRegs
-	if len(closing) > 0 {
-		s.closeWG.Add(len(closing))
+	set.clients = entries
+	set.registered = newRegs
+	inline, tracked := set.closeLocked(closing)
+	set.mu.Unlock()
+	set.closeNow(inline, tracked)
+}
+
+// Discard drops the prepared set without touching the registry. It closes only
+// the clients Prepare created; a reused client stays with the set.
+func (r *MCPReload) Discard() {
+	r.mu.Lock()
+	if r.settled {
+		r.mu.Unlock()
+		return
 	}
-	s.mu.Unlock()
-	for _, client := range closing {
-		go func(c *MCPClient) {
-			defer s.closeWG.Done()
-			c.Close()
-		}(client)
-	}
+	r.settled = true
+	created := r.created
+	set := r.set
+	r.mu.Unlock()
+
+	set.mu.Lock()
+	inline, tracked := set.closeLocked(created)
+	set.mu.Unlock()
+	set.closeNow(inline, tracked)
+}
+
+// Reload resolves servers against the set's current clients and replaces the
+// registry's MCP tools in one swap: Prepare followed by Commit.
+func (s *MCPSet) Reload(ctx context.Context, servers []MCPServer) (warnings []string) {
+	r, warnings := s.Prepare(ctx, servers)
+	r.Commit()
 	return warnings
 }

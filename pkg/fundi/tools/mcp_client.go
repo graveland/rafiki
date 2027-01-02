@@ -146,6 +146,10 @@ type MCPServer struct {
 	// callback must not call back into this client.
 	OnConnect func(*mcp.ClientSession)
 	OnClose   func(*mcp.ClientSession)
+	// Allow keeps only the tools it answers true for, given the server's own
+	// spelling of the tool name. Nil keeps every tool. It is not part of Digest,
+	// because a changed choice must reuse the live connection.
+	Allow func(tool string) bool
 }
 
 // NewMCPServer resolves one config-file entry into an MCPServer. Dial builds a

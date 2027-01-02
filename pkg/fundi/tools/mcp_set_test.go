@@ -649,3 +649,348 @@ func TestMCPSetReloadDoesNotWaitForEvictedSessionClose(t *testing.T) {
 		t.Fatal("the evicted client's session was never closed")
 	}
 }
+
+// addMCPTool adds another tool to an in-memory server, so one server can offer
+// more than the ping fixture's single tool.
+func addMCPTool(server *mcp.Server, name string) {
+	mcp.AddTool(server, &mcp.Tool{Name: name, Description: "tool " + name},
+		func(_ context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, any, error) {
+			return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok:" + name}}}, nil, nil
+		})
+}
+
+// closeObservingTransport records the close of the connection its Connect
+// returned, so a test can tell which client a reload closed.
+type closeObservingTransport struct {
+	inner  mcp.Transport
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (t *closeObservingTransport) Connect(ctx context.Context) (mcp.Connection, error) {
+	conn, err := t.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &closeObservingConn{Connection: conn, closed: t.closed, once: &t.once}, nil
+}
+
+type closeObservingConn struct {
+	mcp.Connection
+	closed chan struct{}
+	once   *sync.Once
+}
+
+func (c *closeObservingConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return c.Connection.Close()
+}
+
+// observingDial returns a Dial over the in-memory server whose connection
+// close closes closed.
+func observingDial(server *mcp.Server, closed chan struct{}) func(context.Context) (mcp.Transport, error) {
+	return func(ctx context.Context) (mcp.Transport, error) {
+		inner, err := inMemoryDial(server)(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return &closeObservingTransport{inner: inner, closed: closed}, nil
+	}
+}
+
+func waitForClose(t *testing.T, closed <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("%s was never closed", what)
+	}
+}
+
+func assertStillOpen(t *testing.T, closed <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-closed:
+		t.Fatalf("%s was closed when it should have stayed open", what)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+// setClient returns the set's live client for the normalized server name.
+func setClient(t *testing.T, s *MCPSet, normalized string) *MCPClient {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, e := range s.clients {
+		if e.normalized == normalized {
+			return e.client
+		}
+	}
+	t.Fatalf("the set holds no client for %q", normalized)
+	return nil
+}
+
+// Prepare resolves a new set without touching the registry, and leaves a live
+// client's own server record alone until Commit installs it.
+func TestMCPSetPrepareLeavesRegistryAndDefinitionsUnchanged(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	var dials atomic.Int32
+	mk := func(allow func(string) bool) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: "d1",
+			Allow:  allow,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				dials.Add(1)
+				return inMemoryDial(server)(ctx)
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk(nil)}), "first reload")
+	before := r.Definitions()
+	c.Require().Len(before, 1, "registered tool")
+	c.Require().True(setClient(t, set, "svc").serverSnapshot().Allow == nil, "the reloaded client carries the server it was installed with")
+
+	refuse := func(string) bool { return false }
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{mk(refuse)})
+	c.Empty(warnings, "warnings")
+	c.Eq(int32(1), dials.Load(), "Prepare must reuse the live client")
+	c.EqDeep(before, r.Definitions(), "Prepare must leave the registered definitions unchanged")
+	c.Empty(reload.Tools(), "the prepared tools are the narrowed ones")
+	c.True(setClient(t, set, "svc").serverSnapshot().Allow == nil, "Prepare must not change a live client's server record")
+	res, err := r.Execute(context.Background(), "mcp__svc__ping", json.RawMessage(`{}`))
+	c.Require().NoError(err, "the old client still runs its tool after Prepare")
+	c.Eq("pong:svc", res.Text, "result after Prepare")
+
+	reload.Commit()
+	c.Empty(r.Definitions(), "Commit installs the narrowed list")
+	c.True(setClient(t, set, "svc").serverSnapshot().Allow != nil, "Commit records the reused client's server")
+}
+
+// Discard closes only the clients Prepare created; the set's own client stays
+// registered and usable.
+func TestMCPSetDiscardClosesOnlyTheNewClient(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	closedOld := make(chan struct{})
+	closedNew := make(chan struct{})
+	var dials atomic.Int32
+	mk := func(digest string, closed chan struct{}) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: digest,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				dials.Add(1)
+				return observingDial(server, closed)(ctx)
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk("d1", closedOld)}), "first reload")
+	before := r.Definitions()
+	c.Require().Len(before, 1, "registered tool")
+
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{mk("d2", closedNew)})
+	c.Empty(warnings, "warnings")
+	c.Eq(int32(2), dials.Load(), "Prepare dials the new server")
+	c.EqDeep(before, r.Definitions(), "Prepare must not change the registry")
+	c.Len(reload.Tools(), 1, "prepared tools")
+
+	reload.Discard()
+	waitForClose(t, closedNew, "the discarded client")
+	assertStillOpen(t, closedOld, "the set's own client")
+	c.EqDeep(before, r.Definitions(), "Discard must not change the registry")
+
+	res, err := r.Execute(context.Background(), "mcp__svc__ping", json.RawMessage(`{}`))
+	c.Require().NoError(err, "the old client stays usable after Discard")
+	c.Eq("pong:svc", res.Text, "result after Discard")
+	c.Eq("d1", setClient(t, set, "svc").serverSnapshot().Digest, "the set keeps its own client")
+
+	reload.Commit()
+	c.EqDeep(before, r.Definitions(), "Commit after Discard must register nothing")
+	c.Eq(int32(2), dials.Load(), "Commit after Discard must not dial")
+	assertStillOpen(t, closedOld, "the set's own client")
+}
+
+// A commit whose server keeps its digest reuses the live connection, so a
+// wider Allow adds tools without a second dial.
+func TestMCPSetCommitWideningAllowOpensNoSecondConnection(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	addMCPTool(server, "extra")
+	var dials atomic.Int32
+	mk := func(allow func(string) bool) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: "d1",
+			Allow:  allow,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				dials.Add(1)
+				return inMemoryDial(server)(ctx)
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk(func(tool string) bool { return tool == "ping" })}), "first reload")
+	c.Eq(int32(1), dials.Load(), "first dial")
+	c.EqDeep([]string{"mcp__svc__ping"}, toolNamesOf(r.Definitions()), "only the allowed tool is registered")
+
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{mk(nil)})
+	c.Empty(warnings, "warnings")
+	c.Eq(int32(1), dials.Load(), "Prepare must reuse the live client")
+	prepared := make([]string, 0, len(reload.Tools()))
+	for _, tool := range reload.Tools() {
+		prepared = append(prepared, tool.Name())
+	}
+	c.ElementsMatch([]string{"mcp__svc__extra", "mcp__svc__ping"}, prepared, "prepared tools")
+
+	reload.Commit()
+	c.Eq(int32(1), dials.Load(), "a wider Allow must reuse the live connection")
+	c.EqDeep([]string{"mcp__svc__extra", "mcp__svc__ping"}, toolNamesOf(r.Definitions()), "both tools after Commit")
+}
+
+// A server that stops answering keeps its full list, so a wider Allow reaches
+// a tool the set had filtered out before.
+func TestMCPSetKeptListOffersANewlyAllowedToolWhenUnavailable(t *testing.T) {
+	c := assert.NewAborting(t)
+	saved := []MCPTool{
+		{Name: "ping", Description: "ping", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		{Name: "extra", Description: "extra", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}
+	var loadOn atomic.Bool
+	loadOn.Store(true)
+	mk := func(allow func(string) bool) MCPServer {
+		return MCPServer{
+			Name:   "cached",
+			Digest: "d1",
+			Allow:  allow,
+			Dial: func(context.Context) (mcp.Transport, error) {
+				return nil, errors.New("offline")
+			},
+			Load: func(context.Context) ([]MCPTool, bool) {
+				if !loadOn.Load() {
+					return nil, false
+				}
+				return cloneMCPTools(saved), true
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk(func(tool string) bool { return tool == "ping" })}), "warnings from a saved list")
+	c.EqDeep([]string{"mcp__cached__ping"}, toolNamesOf(r.Definitions()), "only the allowed tool is registered")
+
+	loadOn.Store(false)
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{mk(nil)})
+	c.Empty(warnings, "warnings while the kept list answers")
+	reload.Commit()
+	c.EqDeep([]string{"mcp__cached__extra", "mcp__cached__ping"}, toolNamesOf(r.Definitions()), "the kept list is filtered again")
+}
+
+// A commit on a set closed after Prepare registers nothing and closes the
+// clients Prepare created, which the set never owned.
+func TestMCPSetCommitAfterCloseRegistersNothingAndClosesNewClients(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	closedOld := make(chan struct{})
+	closedNew := make(chan struct{})
+	var dials atomic.Int32
+	mk := func(digest string, closed chan struct{}) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: digest,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				dials.Add(1)
+				return observingDial(server, closed)(ctx)
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk("d1", closedOld)}), "first reload")
+	before := r.Definitions()
+	c.Require().Len(before, 1, "registered tool")
+
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{mk("d2", closedNew)})
+	c.Empty(warnings, "warnings")
+	c.Len(reload.Tools(), 1, "prepared tools")
+
+	set.Close()
+	waitForClose(t, closedOld, "the client the set owned")
+	assertStillOpen(t, closedNew, "the client Prepare created")
+
+	reload.Commit()
+	waitForClose(t, closedNew, "the client Prepare created")
+	c.EqDeep(before, r.Definitions(), "Commit after Close must register nothing")
+	c.Eq(int32(2), dials.Load(), "Commit after Close must not dial")
+}
+
+func TestMCPSetPrepareAfterCloseDoesNothing(t *testing.T) {
+	c := assert.NewAborting(t)
+	var dials atomic.Int32
+	srv := MCPServer{
+		Name:   "svc",
+		Digest: "d",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			return inMemoryDial(mcpServerWithPing("svc", "ping"))(ctx)
+		},
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	set.Close()
+
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{srv})
+	c.Empty(warnings, "warnings")
+	c.Empty(reload.Tools(), "a Prepare after Close resolves no tool")
+	c.Eq(int32(0), dials.Load(), "Prepare after Close must not dial")
+
+	reload.Commit()
+	reload.Discard()
+	c.Empty(r.Definitions(), "a Prepare after Close registers nothing")
+	c.Eq(int32(0), dials.Load(), "the reload never dials")
+}
+
+// Commit takes effect and a later Discard does nothing, so the new client
+// stays with the set.
+func TestMCPSetCommitThenDiscardKeepsTheNewClient(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	closedOld := make(chan struct{})
+	closedNew := make(chan struct{})
+	mk := func(digest string, closed chan struct{}) MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: digest,
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				return observingDial(server, closed)(ctx)
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk("d1", closedOld)}), "first reload")
+
+	reload, warnings := set.Prepare(context.Background(), []MCPServer{mk("d2", closedNew)})
+	c.Empty(warnings, "warnings")
+	reload.Commit()
+	waitForClose(t, closedOld, "the evicted client")
+	c.Eq("d2", setClient(t, set, "svc").serverSnapshot().Digest, "Commit installs the new client")
+
+	reload.Discard()
+	assertStillOpen(t, closedNew, "the committed client")
+	c.Eq("d2", setClient(t, set, "svc").serverSnapshot().Digest, "Discard after Commit keeps the installed client")
+	res, err := r.Execute(context.Background(), "mcp__svc__ping", json.RawMessage(`{}`))
+	c.Require().NoError(err, "the committed client runs its tool")
+	c.Eq("pong:svc", res.Text, "result after Commit")
+}
