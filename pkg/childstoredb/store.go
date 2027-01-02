@@ -40,13 +40,13 @@ INSERT INTO conversations.child
      exited_at, exit_code, exit_signal, executor_selector, workspace_mode, executor_set,
      max_depth, max_cost, max_children, config, labels, result, skip_derived_index,
      last_turn_error, notify_policy, workspace_tools, secret_set, provider_keys,
-     claude_mcp_servers, claude_tools)
+     claude_mcp_servers, claude_tools, tool_set, skill_set, mcp_server_set)
 VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7,
         $8, $9, $10, $11, $12, $13, $14, $15,
         $16, $17, $18, $19, $20, $21,
         $22, $23, $24, $25, $26, $27,
         $28, $29, $30, $31, $32, $33, $34,
-        $35, $36, $37, $38, $39, $40, $41)
+        $35, $36, $37, $38, $39, $40, $41, $42, $43, $44)
 ON CONFLICT (child_id) DO UPDATE SET
     status            = EXCLUDED.status,
     last_status       = COALESCE(EXCLUDED.last_status, conversations.child.last_status),
@@ -124,10 +124,11 @@ WHERE conversations.child.closed_at IS NULL
 // With RefuseIfClosed, a matching tombstone returns childstore.ErrClosed.
 //
 // executor_set, secret_set, notify_policy, context_warning, provider_keys,
-// claude_mcp_servers and claude_tools are deliberately absent from the conflict
-// update, so a full-row write built from a stale snapshot can never undo a
-// settings update. A fresh row gets executor_set, secret_set, notify_policy,
-// provider_keys, claude_mcp_servers and claude_tools from the INSERT;
+// claude_mcp_servers, claude_tools, tool_set, skill_set and mcp_server_set are
+// deliberately absent from the conflict update, so a full-row write built from
+// a stale snapshot can never undo a settings update. A fresh row gets
+// executor_set, secret_set, notify_policy, provider_keys, claude_mcp_servers,
+// claude_tools, tool_set, skill_set and mcp_server_set from the INSERT;
 // context_warning starts NULL and is written only by SetChildSettings. Every
 // later change to those columns goes through the dedicated column writers
 // (SetExecutorSet, SetSecretSet, SetNotifyPolicy and SetChildSettings).
@@ -195,7 +196,8 @@ func (s *Store) writeChild(ctx context.Context, rec childstore.ChildRecord, sql 
 		config, labelsJSON, nullString(rec.Result), rec.SkipDerivedIndex,
 		nullString(rec.LastTurnError), rec.NotifyPolicy,
 		rec.WorkspaceTools, rec.SecretSet, providerKeys,
-		rec.ClaudeMCPServers, rec.ClaudeTools)
+		rec.ClaudeMCPServers, rec.ClaudeTools,
+		rec.ToolSet, rec.SkillSet, rec.MCPServerSet)
 	if err != nil {
 		if isSiblingNameViolation(err) {
 			return fmt.Errorf("childstoredb: upsert %s: %w", rec.ChildID, childstore.ErrNameTaken)
@@ -295,6 +297,15 @@ func (s *Store) SetChildSettings(ctx context.Context, childID string, write chil
 	}
 	if write.ClaudeTools != nil {
 		add("claude_tools", *write.ClaudeTools)
+	}
+	if write.ToolSet != nil {
+		add("tool_set", *write.ToolSet)
+	}
+	if write.SkillSet != nil {
+		add("skill_set", *write.SkillSet)
+	}
+	if write.MCPServerSet != nil {
+		add("mcp_server_set", *write.MCPServerSet)
 	}
 	if len(sets) == 0 {
 		return nil
@@ -623,7 +634,7 @@ SELECT child_id, COALESCE(conversation_id::text, ''), COALESCE(owner_user_id::te
        max_depth, max_cost, max_children, config, labels, COALESCE(result, ''),
        COALESCE(last_turn_error, ''), notify_policy, coalesce(context_warning, 0), workspace_tools, updated_at,
        workspace_project, secret_set, provider_keys, closed_at,
-       claude_mcp_servers, claude_tools
+       claude_mcp_servers, claude_tools, tool_set, skill_set, mcp_server_set
   FROM conversations.child
  WHERE `
 
@@ -682,6 +693,7 @@ func (s *Store) records(ctx context.Context, where string, args ...any) ([]child
 			&configJSON, &labelsJSON, &rec.Result,
 			&rec.LastTurnError, &rec.NotifyPolicy, &rec.ContextWarning, &rec.WorkspaceTools, &rec.UpdatedAt, &projectJSON, &rec.SecretSet, &keysJSON, &closedAt,
 			&rec.ClaudeMCPServers, &rec.ClaudeTools,
+			&rec.ToolSet, &rec.SkillSet, &rec.MCPServerSet,
 		); err != nil {
 			return nil, fmt.Errorf("childstoredb: scan: %w", err)
 		}

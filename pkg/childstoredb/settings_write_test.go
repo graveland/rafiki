@@ -99,3 +99,88 @@ func TestSetChildSettingsNeverWritesAClosedRow(t *testing.T) {
 		ClearSelector: true, SecretSet: &secret, NotifyPolicy: &policy,
 	}), "a missing row is a no-op")
 }
+
+// TestSetChildSettingsWritesTheThreeToolSelections pins the tri-state of the
+// operator's tool, skill and MCP server selections through SetChildSettings: a
+// pointer to nil writes SQL NULL (never edited), a pointer to an empty list
+// writes '{}' (none), and a set list round-trips, each one leaving the other two
+// columns alone.
+func TestSetChildSettingsWritesTheThreeToolSelections(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	id := "c_toolsel_settings_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+	}), "seed row")
+
+	empty := []string{}
+	tools := []string{"bash", "read"}
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{
+		ToolSet: &empty, SkillSet: &empty, MCPServerSet: &empty,
+	}), "empty write")
+	got := findRecord(t, s, id)
+	for _, field := range []struct {
+		label string
+		slice []string
+	}{
+		{"tool_set", got.ToolSet},
+		{"skill_set", got.SkillSet},
+		{"mcp_server_set", got.MCPServerSet},
+	} {
+		c.True(field.slice != nil, "an empty %s writes a non-nil empty set", field.label)
+		c.Len(field.slice, 0, "%s is empty", field.label)
+	}
+
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ToolSet: &tools}), "tool write")
+	got = findRecord(t, s, id)
+	c.EqDiff(tools, got.ToolSet, "tool_set written")
+	c.True(got.SkillSet != nil && len(got.SkillSet) == 0, "an absent skill_set leaves the column alone: %#v", got.SkillSet)
+	c.True(got.MCPServerSet != nil && len(got.MCPServerSet) == 0, "an absent mcp_server_set leaves the column alone: %#v", got.MCPServerSet)
+
+	var nilTools []string
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{ToolSet: &nilTools}), "nil write")
+	var toolsNull bool
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT tool_set IS NULL FROM conversations.child WHERE child_id = $1`, id).Scan(&toolsNull),
+		"read raw column")
+	c.True(toolsNull, "a nil tool_set write must store SQL NULL")
+	c.Nil(findRecord(t, s, id).ToolSet, "a nil write must read back nil, not an empty list")
+}
+
+// TestSetChildSettingsNeverWritesToolSelectionOnAClosedRow pins the late-write
+// guard for the three selections: a write that lands after Close is a no-op.
+func TestSetChildSettingsNeverWritesToolSelectionOnAClosedRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := testPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	id := "c_toolsel_closed_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		ToolSet: []string{"bash"}, SkillSet: []string{"all"}, MCPServerSet: []string{"github"},
+	}), "seed row")
+	c.Require().NoError(s.Delete(ctx, id), "close")
+
+	tools := []string{"read"}
+	skills := []string{}
+	servers := []string{"linear"}
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{
+		ToolSet: &tools, SkillSet: &skills, MCPServerSet: &servers,
+	}), "late settings write")
+
+	var storedTools, storedSkills, storedServers []string
+	c.Require().NoError(pool.QueryRow(ctx,
+		`SELECT tool_set, skill_set, mcp_server_set FROM conversations.child WHERE child_id = $1`, id).
+		Scan(&storedTools, &storedSkills, &storedServers), "read row")
+	c.EqDiff([]string{"bash"}, storedTools, "a closed row's tool_set is not rewritten")
+	c.EqDiff([]string{"all"}, storedSkills, "a closed row's skill_set is not rewritten")
+	c.EqDiff([]string{"github"}, storedServers, "a closed row's mcp_server_set is not rewritten")
+}

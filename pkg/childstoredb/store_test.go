@@ -729,3 +729,100 @@ func TestSetChildSettingsWritesANilClaudeListAsNull(t *testing.T) {
 	c.Nil(got.ClaudeMCPServers, "a nil write must read back nil, not an empty list: %#v", got.ClaudeMCPServers)
 	c.Nil(got.ClaudeTools, "a nil write must read back nil, not an empty list: %#v", got.ClaudeTools)
 }
+
+// TestToolSelectionRoundTripsThroughTheChildRow pins the three operator
+// selections at the row: SQL NULL comes back nil (never edited, the spawn's own
+// choice applies), an empty array comes back non-nil empty (none), and a set
+// list comes back intact, through List and through the session/snapshot
+// conversions a close uses to persist the row.
+func TestToolSelectionRoundTripsThroughTheChildRow(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	prefix := fmt.Sprintf("c_toolsel%d", time.Now().UnixNano())
+	cases := []struct {
+		name string
+		set  []string
+	}{
+		{"nil", nil},
+		{"empty", []string{}},
+		{"set", []string{"bash", "all"}},
+	}
+	for _, tc := range cases {
+		id := prefix + "_" + tc.name
+		t.Cleanup(func() { _ = s.Delete(ctx, id) })
+		c.Require().NoError(s.Upsert(ctx, childstore.ChildRecord{
+			ChildID: id, Kind: protocol.KindFundi,
+			Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+			ToolSet: tc.set, SkillSet: tc.set, MCPServerSet: tc.set,
+		}), "upsert %s", tc.name)
+	}
+	for _, tc := range cases {
+		got := findRecord(t, s, prefix+"_"+tc.name)
+		back := childstore.RecordFromSnapshot(childstore.SessionFromRecord(got).Snapshot())
+		for _, field := range []struct {
+			label string
+			row   []string
+			again []string
+		}{
+			{"tool_set", got.ToolSet, back.ToolSet},
+			{"skill_set", got.SkillSet, back.SkillSet},
+			{"mcp_server_set", got.MCPServerSet, back.MCPServerSet},
+		} {
+			if tc.set == nil {
+				c.Nil(field.row, "%s %s = %#v, want nil", tc.name, field.label, field.row)
+				c.Nil(field.again, "%s snapshot round trip %s = %#v, want nil", tc.name, field.label, field.again)
+				continue
+			}
+			c.False(field.row == nil, "%s %s = nil, want non-nil", tc.name, field.label)
+			c.EqDiff(tc.set, field.row, "%s %s", tc.name, field.label)
+			c.False(field.again == nil, "%s snapshot round trip %s = nil, want non-nil", tc.name, field.label)
+			c.EqDiff(tc.set, field.again, "%s snapshot round trip %s", tc.name, field.label)
+		}
+	}
+}
+
+// TestStaleFullRowUpsertNeverReplacesAToolSelection is the stale-snapshot
+// regression: the operator's tool, skill and MCP server selections are written
+// by the INSERT of a fresh row and by SetChildSettings afterwards, never by the
+// conflict branch of the upsert, so a full-row write built before an operator's
+// edit cannot undo it.
+func TestStaleFullRowUpsertNeverReplacesAToolSelection(t *testing.T) {
+	c := assert.NewCollecting(t)
+	s := New(testPool(t))
+	ctx := context.Background()
+
+	id := "c_toolsel_stale_" + fmt.Sprintf("%d", time.Now().UnixNano())
+	t.Cleanup(func() { _ = s.Delete(ctx, id) })
+	stale := childstore.ChildRecord{
+		ChildID: id, Kind: protocol.KindFundi,
+		Status:       string(protocol.StatusIdle),
+		SpawnedAt:    time.Now(),
+		ToolSet:      []string{"bash"},
+		SkillSet:     []string{"all"},
+		MCPServerSet: []string{"github"},
+	}
+	c.Require().NoError(s.Upsert(ctx, stale), "fresh row")
+	got := findRecord(t, s, id)
+	c.EqDiff([]string{"bash"}, got.ToolSet, "the INSERT writes tool_set")
+	c.EqDiff([]string{"all"}, got.SkillSet, "the INSERT writes skill_set")
+	c.EqDiff([]string{"github"}, got.MCPServerSet, "the INSERT writes mcp_server_set")
+
+	tools := []string{"read"}
+	skills := []string{}
+	servers := []string{"linear/get_issue"}
+	c.Require().NoError(s.SetChildSettings(ctx, id, childstore.SettingsWrite{
+		ToolSet: &tools, SkillSet: &skills, MCPServerSet: &servers,
+	}), "operator edit")
+
+	stale.Status = string(protocol.StatusStreaming)
+	c.Require().NoError(s.Upsert(ctx, stale), "stale full-row write")
+
+	got = findRecord(t, s, id)
+	c.EqDiff([]string{"read"}, got.ToolSet, "the stale snapshot must not undo the tool edit")
+	c.True(got.SkillSet != nil && len(got.SkillSet) == 0,
+		"the stale snapshot must not undo the skill edit: %#v", got.SkillSet)
+	c.EqDiff([]string{"linear/get_issue"}, got.MCPServerSet, "the stale snapshot must not undo the MCP server edit")
+	c.Eq(string(protocol.StatusStreaming), got.Status, "the rest of the row is still written")
+}

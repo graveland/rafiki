@@ -220,6 +220,14 @@ type Session struct {
 	// empty list means none.
 	ClaudeTools []string
 
+	// ToolSet, SkillSet and MCPServerSet are what an operator chose after the
+	// spawn. nil means never edited and the spawn's own choice in Config applies;
+	// a non-nil empty list means none; the single entry "all" means everything.
+	// They change only through the operator's SetSettings.
+	ToolSet      []string
+	SkillSet     []string
+	MCPServerSet []string
+
 	// Resource grants, daemon-stamped at spawn and never re-read from the
 	// child. These are the FACTS the controller enforces against; a value
 	// arriving in a request is a request.
@@ -373,6 +381,12 @@ type Snapshot struct {
 	// ClaudeTools mirrors Session.ClaudeTools; see its doc comment.
 	ClaudeTools []string
 
+	// ToolSet, SkillSet and MCPServerSet mirror Session's fields of the same
+	// names; see their doc comment.
+	ToolSet      []string
+	SkillSet     []string
+	MCPServerSet []string
+
 	// Resource grants, daemon-stamped at spawn and never re-read from the
 	// child. These are the FACTS the controller enforces against; a value
 	// arriving in a request is a request.
@@ -476,6 +490,9 @@ func (s *Session) Snapshot() Snapshot {
 		WorkspaceMode:    s.WorkspaceMode,
 		ClaudeMCPServers: copySet(s.ClaudeMCPServers),
 		ClaudeTools:      copySet(s.ClaudeTools),
+		ToolSet:          copySet(s.ToolSet),
+		SkillSet:         copySet(s.SkillSet),
+		MCPServerSet:     copySet(s.MCPServerSet),
 
 		MaxDepth: s.MaxDepth, MaxCost: s.MaxCost, MaxChildren: s.MaxChildren,
 
@@ -492,11 +509,16 @@ func (s *Session) Snapshot() Snapshot {
 	}
 }
 
-// EffectiveMCPChain is the server-pattern chain for this child: the stored
-// chain, or for a row from before the chain existed one set built from NoMCP
-// (empty), MCPServers (that list), or {"all"}. The legacy list used "*" for
-// all, which already matches as a glob. The result is a deep copy.
+// EffectiveMCPChain is the server-pattern chain for this child: the operator's
+// edit when one was stored, else the stored chain, or for a row from before the
+// chain existed one set built from NoMCP (empty), MCPServers (that list), or
+// {"all"}. The legacy list used "*" for all, which already matches as a glob.
+// An operator's edit replaces the whole chain, including what a parent or a
+// preset allowed. The result is a deep copy.
 func (s Snapshot) EffectiveMCPChain() [][]string {
+	if s.MCPServerSet != nil {
+		return [][]string{copySet(s.MCPServerSet)}
+	}
 	if s.MCPChain != nil {
 		return copyChain(s.MCPChain)
 	}
