@@ -994,3 +994,121 @@ func TestMCPSetCommitThenDiscardKeepsTheNewClient(t *testing.T) {
 	c.Require().NoError(err, "the committed client runs its tool")
 	c.Eq("pong:svc", res.Text, "result after Commit")
 }
+
+// A reused client with no live session dials the server record it was created
+// with, so a reload whose working Dial keeps the same digest replaces it.
+func TestMCPSetReloadReplacesAClientThatNeverConnected(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	var online atomic.Bool
+	var dials atomic.Int32
+	mk := func() MCPServer {
+		return MCPServer{
+			Name:   "svc",
+			Digest: "d1",
+			Dial: func(ctx context.Context) (mcp.Transport, error) {
+				dials.Add(1)
+				if !online.Load() {
+					return nil, errors.New("stale credential")
+				}
+				return inMemoryDial(server)(ctx)
+			},
+		}
+	}
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+
+	warnings := set.Reload(context.Background(), []MCPServer{mk()})
+	c.Require().Len(warnings, 1, "a server that never connected warns")
+	c.Empty(r.Definitions(), "no tools while the dial fails")
+	c.Eq(int32(1), dials.Load(), "the first reload dials once")
+
+	online.Store(true)
+	c.Empty(set.Reload(context.Background(), []MCPServer{mk()}), "warnings once the working dial is used")
+	c.Eq(int32(2), dials.Load(), "the reload must dial the new record, not the failed client's cooldown")
+	c.EqDeep([]string{"mcp__svc__ping"}, toolNamesOf(r.Definitions()), "the tools appear on the reload with the working dial")
+}
+
+// Close waits for a Prepare that is still listing and closes the clients it
+// created, so no session outlives the set when the reload is never committed.
+func TestMCPSetCloseWaitsForAPrepareThatIsListing(t *testing.T) {
+	c := assert.NewAborting(t)
+	server := mcpServerWithPing("svc", "ping")
+	oldClosed := make(chan struct{})
+	newClosed := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	dialStarted := make(chan struct{})
+	var dials atomic.Int32
+
+	r := NewRegistry()
+	set := NewMCPSet(r, OutputPolicy{}, nil)
+	t.Cleanup(set.Close)
+	t.Cleanup(unblock)
+	c.Empty(set.Reload(context.Background(), []MCPServer{{
+		Name:   "svc",
+		Digest: "d1",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			return observingDial(server, oldClosed)(ctx)
+		},
+	}}), "first reload")
+	before := r.Definitions()
+	c.Require().Len(before, 1, "registered tool")
+
+	blocking := MCPServer{
+		Name:   "svc",
+		Digest: "d2",
+		Dial: func(ctx context.Context) (mcp.Transport, error) {
+			dials.Add(1)
+			close(dialStarted)
+			<-release
+			return observingDial(server, newClosed)(ctx)
+		},
+	}
+	type prepared struct {
+		reload   *MCPReload
+		warnings []string
+	}
+	preparedCh := make(chan prepared, 1)
+	go func() {
+		reload, warnings := set.Prepare(context.Background(), []MCPServer{blocking})
+		preparedCh <- prepared{reload: reload, warnings: warnings}
+	}()
+
+	select {
+	case <-dialStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prepare never dialled the new server")
+	}
+
+	closeDone := make(chan struct{})
+	go func() {
+		set.Close()
+		close(closeDone)
+	}()
+	select {
+	case <-closeDone:
+		t.Fatal("Close returned while a Prepare was still listing")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	unblock()
+	var prep prepared
+	select {
+	case prep = <-preparedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Prepare never returned after the dial was released")
+	}
+	waitForClose(t, closeDone, "Close")
+	waitForClose(t, newClosed, "the client Prepare created")
+	waitForClose(t, oldClosed, "the client the set owned")
+
+	c.Empty(prep.warnings, "warnings")
+	c.Len(prep.reload.Tools(), 1, "the reload resolved its tools before Close landed")
+	prep.reload.Commit()
+	c.EqDeep(before, r.Definitions(), "a Commit after Close registers nothing")
+	c.Eq(int32(2), dials.Load(), "nothing dials after Close")
+}

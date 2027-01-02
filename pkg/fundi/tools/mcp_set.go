@@ -51,6 +51,13 @@ type MCPSet struct {
 	clients    []*mcpSetClientEntry
 	registered []mcpSetServerRegistration
 
+	// prepareWG counts the Prepares still listing. Close waits for it before it
+	// returns, so a client a Prepare was creating does not outlive the set. Adds
+	// happen under mu while !closed, before Close can Wait, and each is released
+	// when Prepare returns rather than at Commit, so a Close that lands between
+	// Prepare and Commit never waits on the caller's Commit.
+	prepareWG sync.WaitGroup
+
 	// closeWG tracks every client close the set starts (evicted by a commit,
 	// discarded, or closed by Close), so Close waits for all of them. Adds
 	// happen under mu while !closed, before Close can Wait, because Close sets
@@ -66,10 +73,11 @@ func NewMCPSet(r *Registry, p OutputPolicy, scrub func(string) string) *MCPSet {
 }
 
 // Close closes every client the set owns and waits for every session close the
-// set has started, including clients a reload already evicted, so callers
-// (rafikid fundi shutting down) cannot exit while a stdio server is still
-// closing. A concurrent or repeated Close waits for the first one. A reload
-// prepared before Close registers nothing and closes the clients it created.
+// set has started, including clients a reload already evicted and clients a
+// Prepare in flight created, so callers (rafikid fundi shutting down) cannot
+// exit while a stdio server is still closing. A concurrent or repeated Close
+// waits for the first one. A reload prepared before Close registers nothing and
+// closes the clients it created.
 func (s *MCPSet) Close() {
 	s.mu.Lock()
 	if s.closed {
@@ -79,6 +87,14 @@ func (s *MCPSet) Close() {
 		return
 	}
 	s.closed = true
+	s.mu.Unlock()
+
+	// A Prepare still listing may be dialling and creating clients it alone
+	// owns. It closes what it created as soon as it sees the set closed, so
+	// waiting here covers those sessions too.
+	s.prepareWG.Wait()
+
+	s.mu.Lock()
 	clients := s.clients
 	s.clients = nil
 	s.registered = nil
@@ -146,11 +162,14 @@ type MCPReload struct {
 // closes no client, and leaves every live client's server record alone. The
 // listing asks all servers at once under mcpSetReloadTimeout.
 //
-// A client whose normalized name and digest are unchanged is reused; the others
-// are created here and closed by Discard, or by Commit when the set has been
-// closed meanwhile. A server with neither a live nor a saved list keeps the
-// tools this set already registered for the same digest. With none, it is left
-// out with a warning, and the caller presents it on the agent.
+// A client whose normalized name and digest are unchanged and that has a live
+// session is reused. Any other client is created here with this reload's server
+// record, so a changed credential or executor is dialled at once instead of a
+// stale record; such a client is closed by Discard, or by Commit when the set
+// has been closed meanwhile, and replaces the one it was created for. A server
+// with neither a live nor a saved list keeps the tools this set already
+// registered for the same digest. With none, it is left out with a warning,
+// and the caller presents it on the agent.
 //
 // Prepares do not overlap: the engine's worker is the only caller, so at most
 // one prepared reload is outstanding at a time.
@@ -161,9 +180,14 @@ func (s *MCPSet) Prepare(ctx context.Context, servers []MCPServer) (*MCPReload, 
 		s.mu.Unlock()
 		return r, nil
 	}
+	s.prepareWG.Add(1)
 	prevClients := s.clients
 	prevRegs := append([]mcpSetServerRegistration(nil), s.registered...)
 	s.mu.Unlock()
+	// Released when this listing ends, before any Commit or Discard, so a Close
+	// that lands mid-listing waits for the clients created here and one that
+	// lands between Prepare and Commit does not wait at all.
+	defer s.prepareWG.Done()
 
 	sorted := append([]MCPServer(nil), servers...)
 	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
@@ -176,6 +200,12 @@ func (s *MCPSet) Prepare(ctx context.Context, servers []MCPServer) (*MCPReload, 
 		entry := &mcpSetClientEntry{normalized: norm, server: srv}
 		for j, old := range prevClients {
 			if usedClients[j] || old.normalized != norm || old.server.Digest != srv.Digest {
+				continue
+			}
+			// A client with no live session dials with the server record it was
+			// created with, so reusing it here would keep dialling the record a
+			// previous reload installed. Leave it to be evicted and dial this one.
+			if old.client.currentSession() == nil {
 				continue
 			}
 			usedClients[j] = true
@@ -288,6 +318,18 @@ func (s *MCPSet) Prepare(ctx context.Context, servers []MCPServer) (*MCPReload, 
 	r.usedClients = usedClients
 	r.removeNames = removeNames
 	r.newRegs = newRegs
+
+	// Close may have landed while this listing was in flight, when it could not
+	// see the clients created here. It waits for prepareWG, so closing them now,
+	// before returning, keeps its promise that nothing a reload started outlives
+	// it.
+	s.mu.Lock()
+	closed := s.closed
+	s.mu.Unlock()
+	if closed {
+		inline, tracked := s.closeLocked(created)
+		s.closeNow(inline, tracked)
+	}
 	return r, warnings
 }
 
