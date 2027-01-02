@@ -758,9 +758,11 @@ class Client:
         same session once it is idle and its own tasks have ended, so the
         change costs one uncached read, and an exited claude child only
         stores it. An edit is refused while ``extra_args`` carries a flag that
-        decides the same list (``--tools``, ``--no-builtin-tools``,
-        ``--skills``, ``--no-skills``, ``--mcp-servers``, ``--no-mcp``,
-        ``--mcp-config``, and ``--strict-mcp-config`` for a claude agent).
+        decides the same list: ``--tools`` or ``--no-builtin-tools`` for
+        ``tools``, ``--skills`` or ``--no-skills`` for ``skills``, and for
+        ``mcp_servers`` ``--mcp-servers``, ``--no-mcp`` or ``--mcp-config`` for
+        a fundi agent and ``--strict-mcp-config`` or ``--mcp-config`` for a
+        claude one.
         ``provider_keys`` is a dict
         mapping provider name to key name (or ``"central"``), or a generated
         ``ProviderKeys``: a present map replaces the listed providers and keeps

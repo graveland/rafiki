@@ -240,9 +240,10 @@ change, so the prompt cache survives. A claude agent's `mcp_servers` edit joins
 the relaunch its own tool selection already takes: the process is stopped and
 resumed on the same session once it is idle and its own tasks have ended, so
 the change costs one uncached read, and an exited claude child only stores it.
-An edit is refused while `extra_args` carries a flag that decides the same list
-(`--tools`, `--no-builtin-tools`, `--skills`, `--no-skills`, `--mcp-servers`,
-`--no-mcp`, `--mcp-config`, and `--strict-mcp-config` for a claude agent).
+An edit is refused while `extra_args` carries a flag that decides the same list:
+`--tools` or `--no-builtin-tools` for `tools`, `--skills` or `--no-skills` for
+`skills`, and for `mcp_servers` `--mcp-servers`, `--no-mcp` or `--mcp-config`
+for a fundi agent and `--strict-mcp-config` or `--mcp-config` for a claude one.
 
 `list_builtin_tools` lists the built-in tools of the fundi runtime, sorted by
 name with a one-line `summary` each: the names a preset's tools list may hold.

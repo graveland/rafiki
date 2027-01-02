@@ -418,10 +418,11 @@ impl Client {
     /// takes: the process is stopped and resumed on the same session once it
     /// is idle and its own tasks have ended, which costs one uncached read,
     /// and an exited claude child only stores it. An edit is refused while
-    /// `extra_args` carries a flag that decides the same list (`--tools`,
-    /// `--no-builtin-tools`, `--skills`, `--no-skills`, `--mcp-servers`,
-    /// `--no-mcp`, `--mcp-config`, and `--strict-mcp-config` for a claude
-    /// agent). At least one field must be present, and the write is atomic across the present
+    /// `extra_args` carries a flag that decides the same list: `--tools` or
+    /// `--no-builtin-tools` for `tools`, `--skills` or `--no-skills` for
+    /// `skills`, and for `mcp_servers` `--mcp-servers`, `--no-mcp` or
+    /// `--mcp-config` for a fundi agent and `--strict-mcp-config` or
+    /// `--mcp-config` for a claude one. At least one field must be present, and the write is atomic across the present
     /// fields. `context_warning` is `"default"` (clear the setting) or a
     /// fraction of the model window from 0.3 to 0.9, where the daemon warns
     /// the child to compact; an empty or zero value is refused. The request
