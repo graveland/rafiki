@@ -302,6 +302,13 @@ func (c *Controller) availableSkillNames(ctx context.Context, snap childstore.Sn
 				"child", snap.ChildID, "error", err)
 			return nil, false
 		}
+		if len(remote) == 0 && be.hasRestoredProject() {
+			// A resumed or restarted binding was rebuilt from the stored
+			// WorkspaceProject snapshot, which carries no skill list, so the
+			// workspace's skills are unknown here: skip the check rather than
+			// refuse a name the agent could have.
+			return nil, false
+		}
 		for _, s := range remote {
 			names[s.QualifiedName()] = true
 		}

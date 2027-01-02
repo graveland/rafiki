@@ -415,7 +415,10 @@ func (c *Controller) inheritForkAppendPrompt(ctx context.Context, req protocol.S
 // parent's chain and its tools and skills from its preset, so an agent cannot
 // widen its own tools. Each list is copied only when the request does not state
 // that choice itself (see forkDeclaredSelection). The source must be a fundi
-// child of the same owner.
+// child of the same owner. A never-edited source has no edited server list to
+// copy, so its stored MCP chain is appended to the fork's own resolved chain
+// instead: the fork keeps the source's MCP restrictions as well as its own
+// preset or request limit, and can never widen either.
 func (c *Controller) copyForkToolSelection(ctx context.Context, req *protocol.SpawnRequest, forkSourceChild string, owner users.Identity, declared forkDeclaredChoice) {
 	if req.SpawnedByAgent || forkSourceChild == "" || req.Kind != protocol.KindFundi {
 		return
@@ -431,18 +434,33 @@ func (c *Controller) copyForkToolSelection(ctx context.Context, req *protocol.Sp
 		req.ToolSet = copySetList(lists.tools)
 	}
 	if !declared.mcpServers {
-		req.MCPServerSet = copySetList(lists.mcpServers)
+		switch {
+		case lists.mcpServers != nil:
+			// An edited source's server list is the whole chain.
+			req.MCPServerSet = copySetList(lists.mcpServers)
+		default:
+			// A never-edited source keeps its MCP restrictions on the fork:
+			// each set of its chain is one more link, intersected with the
+			// fork's own resolved chain, so the fork preserves both its own
+			// preset or request limit and the source's and never widens. A row
+			// with no stored chain copies nothing.
+			for _, set := range lists.mcpChain {
+				req.MCPChain = append(req.MCPChain, copySetList(set))
+			}
+		}
 	}
 	if !declared.skills {
 		req.SkillSet = copySetList(lists.skills)
 	}
 }
 
-// forkToolLists are the operator edits one fork copies from its source.
+// forkToolLists are what one fork copies from its source: the operator edits,
+// and the source's stored chain for a never-edited source.
 type forkToolLists struct {
 	tools      []string
 	mcpServers []string
 	skills     []string
+	mcpChain   [][]string
 }
 
 // forkSourceToolLists reads the edited tool, MCP server and skill lists a fork
@@ -452,7 +470,10 @@ type forkToolLists struct {
 func (c *Controller) forkSourceToolLists(ctx context.Context, childID string) (owner, kind string, lists forkToolLists, ok bool) {
 	if c.st != nil {
 		if snap, live := c.st.Get(childID); live {
-			return snap.OwnerUserID, snap.Kind, forkToolLists{tools: snap.ToolSet, mcpServers: snap.MCPServerSet, skills: snap.SkillSet}, true
+			return snap.OwnerUserID, snap.Kind, forkToolLists{
+				tools: snap.ToolSet, mcpServers: snap.MCPServerSet, skills: snap.SkillSet,
+				mcpChain: snap.MCPChain,
+			}, true
 		}
 	}
 	if c.forks == nil {
@@ -464,7 +485,10 @@ func (c *Controller) forkSourceToolLists(ctx context.Context, childID string) (o
 			"child", childID, "error", err)
 		return "", "", forkToolLists{}, false
 	}
-	return src.OwnerUserID, src.Kind, forkToolLists{tools: src.ToolSet, mcpServers: src.MCPServerSet, skills: src.SkillSet}, true
+	return src.OwnerUserID, src.Kind, forkToolLists{
+		tools: src.ToolSet, mcpServers: src.MCPServerSet, skills: src.SkillSet,
+		mcpChain: src.MCPChain,
+	}, true
 }
 
 // forkDeclaredChoice says which of a fork request's three tool choices the

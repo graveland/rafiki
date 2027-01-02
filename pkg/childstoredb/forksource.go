@@ -4,6 +4,7 @@ package childstoredb
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -40,7 +41,8 @@ SELECT c.child_id,
        COALESCE(c.config->>'appendSystemPrompt', ''),
        c.tool_set,
        c.mcp_server_set,
-       c.skill_set
+       c.skill_set,
+       c.config->'mcpChain'
   FROM conversations.child c
  WHERE c.child_id = $1`
 
@@ -48,15 +50,23 @@ SELECT c.child_id,
 // ok is false for an unknown child.
 func (s *Store) ForkSource(ctx context.Context, childID string) (childstore.ForkSource, bool, error) {
 	var src childstore.ForkSource
+	var chainJSON []byte
 	err := s.pool.QueryRow(ctx, forkSourceSQL, childID).Scan(
 		&src.ChildID, &src.OwnerUserID, &src.Kind, &src.ConversationID,
 		&src.ParentID, &src.RootID, &src.Closed, &src.AppendSystemPrompt,
-		&src.ToolSet, &src.MCPServerSet, &src.SkillSet)
+		&src.ToolSet, &src.MCPServerSet, &src.SkillSet, &chainJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return childstore.ForkSource{}, false, nil
 	}
 	if err != nil {
 		return childstore.ForkSource{}, false, fmt.Errorf("childstoredb: fork source %s: %w", childID, err)
+	}
+	// A legacy row stores no chain; a chain that no longer decodes copies
+	// nothing rather than refusing the fork (nothing about MCP refuses a spawn).
+	if len(chainJSON) > 0 {
+		if err := json.Unmarshal(chainJSON, &src.MCPChain); err != nil {
+			src.MCPChain = nil
+		}
 	}
 	return src, true, nil
 }

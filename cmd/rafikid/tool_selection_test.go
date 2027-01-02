@@ -292,4 +292,19 @@ func TestValidateToolSelectionSkillsReadsCachedRemoteSkills(t *testing.T) {
 	c.noteBoundExecutor(base.ChildID, unloaded)
 	_, err = c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("rafiki:anything")})
 	ck.NoError(err, "a project snapshot that is not loaded skips the check")
+
+	// A binding restored from the stored project snapshot (after a resume or a
+	// restart) is loaded but carries no skill list: the workspace's skills are
+	// unknown, so the check is skipped rather than refusing a valid skill.
+	restored := &boundExecutor{childID: base.ChildID, projectLoaded: true, projectRestored: true}
+	c.noteBoundExecutor(base.ChildID, restored)
+	_, err = c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("rafiki:projskill")})
+	ck.NoError(err, "a restored executor with no cached project skills skips the check")
+
+	// A fresh loaded binding with genuinely no project skills still checks
+	// against its empty cached list.
+	fresh := &boundExecutor{childID: base.ChildID, projectLoaded: true}
+	c.noteBoundExecutor(base.ChildID, fresh)
+	_, err = c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("rafiki:nosuch")})
+	wantSelectionRefusal(t, err, `no skill is named "rafiki:nosuch"`)
 }

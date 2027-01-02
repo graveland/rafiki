@@ -223,6 +223,7 @@ func TestForkSourceCarriesTheOperatorSelection(t *testing.T) {
 		ChildID:     edited,
 		OwnerUserID: owner,
 		Kind:        protocol.KindFundi,
+		Config:      childstore.ChildConfig{MCPChain: [][]string{{"all"}, {"linear"}}},
 	})
 	none := []string{}
 	servers := []string{"linear/get_issue"}
@@ -240,6 +241,7 @@ func TestForkSourceCarriesTheOperatorSelection(t *testing.T) {
 	c.Len(got.ToolSet, 0, "present-empty is none")
 	c.EqDeep([]string{"linear/get_issue"}, got.MCPServerSet, "mcp_server_set")
 	c.EqDeep([]string{"all"}, got.SkillSet, "skill_set")
+	c.EqDiff([][]string{{"all"}, {"linear"}}, got.MCPChain, "the stored mcpChain rides the fork view")
 
 	plain := forkChildID("plain")
 	upsertForkChild(t, s, childstore.ChildRecord{
@@ -254,4 +256,5 @@ func TestForkSourceCarriesTheOperatorSelection(t *testing.T) {
 	c.Nil(plainSrc.ToolSet, "an unedited source's tool_set stays NULL")
 	c.Nil(plainSrc.MCPServerSet, "an unedited source's mcp_server_set stays NULL")
 	c.Nil(plainSrc.SkillSet, "an unedited source's skill_set stays NULL")
+	c.Nil(plainSrc.MCPChain, "a row with no stored chain answers no chain")
 }

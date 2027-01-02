@@ -18,6 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstoredb"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/conv"
+	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/msg"
 	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -846,6 +847,7 @@ func TestForkCarriesTheOperatorsToolSelection(t *testing.T) {
 	ck.EqDeep([]string{"read"}, snap.ToolSet, "a person's fork copies the source's tools")
 	ck.EqDeep([]string{"linear/get_issue"}, snap.MCPServerSet, "a person's fork copies the source's MCP servers")
 	ck.EqDeep([]string{"all"}, snap.SkillSet, "a person's fork copies the source's skills")
+	ck.EqDiff([][]string{{"all"}}, snap.MCPChain, "an edited source's chain is not appended to the fork's")
 
 	// An agent's own fork never copies them.
 	agentFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
@@ -962,4 +964,97 @@ func TestForkOfAClosedSourceCopiesItsSelection(t *testing.T) {
 	ck.Nil(psnap.ToolSet, "an unedited closed source copies NULL tools")
 	ck.Nil(psnap.MCPServerSet, "an unedited closed source copies NULL mcp servers")
 	ck.Nil(psnap.SkillSet, "an unedited closed source copies NULL skills")
+}
+
+// TestForkOfANeverEditedSourceKeepsItsRestrictions pins F10: crossing a person's
+// fundi fork of a source that was never edited appends the source's stored MCP
+// chain to the fork's own resolved chain, so the fork keeps the source's server
+// restrictions as well as its own preset or request limit and never widens
+// either. An edited source keeps the edited-list copy it already has, and an
+// explicit request set still wins.
+func TestForkOfANeverEditedSourceKeepsItsRestrictions(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newForkFixture(t)
+	ctx := context.Background()
+	owner := users.Identity{UserID: f.owner}
+
+	// A live never-edited source whose chain restricts it to linear.
+	restricted := uniqueForkName("restricted")
+	f.forkableChild(t, restricted, "", restricted, f.owner, 1)
+	f.ctrl.st.Insert(&childstore.Session{
+		ChildID: restricted, Kind: protocol.KindFundi, OwnerUserID: f.owner,
+		Status: protocol.StatusIdle, MCPChain: [][]string{{"linear"}},
+		Labels: map[string]string{childstore.LabelRoot: restricted},
+	})
+	t.Cleanup(func() { f.ctrl.st.Delete(restricted) })
+
+	fork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("restrictedfork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: restricted},
+	})
+	snap := mustSnapshot(t, f.ctrl, fork.ChildID)
+	ck.Nil(snap.MCPServerSet, "an unedited source has no edited server list to copy")
+	ck.EqDiff([][]string{{"all"}, {"linear"}}, snap.MCPChain, "the fork's own chain then the source's restriction")
+	ck.True(mcpdefs.ChainAllowsServer(snap.MCPChain, "linear"), "the source's allowed server stays reachable")
+	ck.False(mcpdefs.ChainAllowsServer(snap.MCPChain, "github"), "the fork keeps the source's restriction")
+
+	// The fork's own preset restriction is intersected with the source's chain.
+	f.ctrl.presetStore = newFakePresetStore(f.owner, presets.Record{
+		Name: "linworker", Kind: presets.KindFundi, MCPServers: []string{"lin*"},
+	})
+	presetFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("presetrestricted"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: restricted}, Preset: "linworker",
+	})
+	psnap := mustSnapshot(t, f.ctrl, presetFork.ChildID)
+	ck.EqDiff([][]string{{"lin*"}, {"linear"}}, psnap.MCPChain, "the preset's link then the source's restriction")
+	ck.True(mcpdefs.ChainAllowsServer(psnap.MCPChain, "linear"), "linear is allowed by both sets")
+	ck.False(mcpdefs.ChainAllowsServer(psnap.MCPChain, "github"), "neither set allows github")
+
+	// An explicit mcp_servers on the fork request still wins.
+	named := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("namedfork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: restricted}, MCPServers: []string{"oth*"},
+	})
+	nsnap := mustSnapshot(t, f.ctrl, named.ChildID)
+	ck.Nil(nsnap.MCPServerSet, "no edited list copied")
+	ck.EqDiff([][]string{{"oth*"}}, nsnap.MCPChain, "a stated request set is the fork's whole chain")
+
+	// A source whose chain is all adds no restriction; the fork's preset still does.
+	open := uniqueForkName("open")
+	f.forkableChild(t, open, "", open, f.owner, 1)
+	f.ctrl.st.Insert(&childstore.Session{
+		ChildID: open, Kind: protocol.KindFundi, OwnerUserID: f.owner,
+		Status: protocol.StatusIdle, MCPChain: [][]string{{"all"}},
+		Labels: map[string]string{childstore.LabelRoot: open},
+	})
+	t.Cleanup(func() { f.ctrl.st.Delete(open) })
+	openFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("openfork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: open}, Preset: "linworker",
+	})
+	osnap := mustSnapshot(t, f.ctrl, openFork.ChildID)
+	ck.EqDiff([][]string{{"lin*"}, {"all"}}, osnap.MCPChain, "the preset's link then the source's open chain")
+	ck.True(mcpdefs.ChainAllowsServer(osnap.MCPChain, "linear"), "the preset's server is reachable")
+	ck.False(mcpdefs.ChainAllowsServer(osnap.MCPChain, "github"), "the fork's own preset still restricts it")
+
+	// A closed never-edited source's chain comes from the durable config row.
+	closed := uniqueForkName("closedrestricted")
+	convID := f.conversation(t)
+	f.turn(t, convID)
+	ck.Require().NoError(f.store.Upsert(ctx, childstore.ChildRecord{
+		ChildID: closed, OwnerUserID: f.owner, Kind: protocol.KindFundi, ConversationID: convID,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		Labels: map[string]string{childstore.LabelRoot: closed},
+		Config: childstore.ChildConfig{MCPChain: [][]string{{"linear"}}},
+	}), "seed the closed restricted source")
+	ck.Require().NoError(f.store.Delete(ctx, closed), "close the source")
+	_, liveRow := f.ctrl.st.Get(closed)
+	ck.False(liveRow, "the closed source is not in memory")
+	closedFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("closedrestrictedfork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: closed},
+	})
+	csnap := mustSnapshot(t, f.ctrl, closedFork.ChildID)
+	ck.EqDiff([][]string{{"all"}, {"linear"}}, csnap.MCPChain, "a closed unedited source's chain is carried from its durable row")
 }

@@ -1495,22 +1495,43 @@ func TestResumeReplacementTakesTheSettingsGate(t *testing.T) {
 	c := newTestController(t)
 	const childID = "c_resume_gate"
 	seedExitedFundiChild(t, c, childID, "", nil)
-	var mu sync.Mutex
-	takes := 0
+	var (
+		mu       sync.Mutex
+		takes    int
+		atLock   childstore.Snapshot
+		atUnlock childstore.Snapshot
+		locked   bool
+		unlocked bool
+	)
+	// The gate's lock and unlock record the row the store holds at each
+	// moment: at lock it must still be the exited row the resume replaces, and
+	// at unlock it must be the replacement row. Moving the unlock above the
+	// read, or between the read and the replace, reads the exited row at
+	// unlock and fails.
 	c.settingsLock = func() func() {
+		row, ok := c.st.Get(childID)
 		mu.Lock()
 		takes++
+		atLock, locked = row, ok
 		mu.Unlock()
-		// Nothing else in this test edits settings concurrently, so a no-op
-		// unlock is enough to count the acquisition.
-		return func() {}
+		return func() {
+			row, ok := c.st.Get(childID)
+			mu.Lock()
+			atUnlock, unlocked = row, ok
+			mu.Unlock()
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	_, err := c.Resume(ctx, childID, "")
 	cancel()
 	ck.Require().NoError(err, "resume")
 	mu.Lock()
-	got := takes
+	got, gotLocked, gotUnlocked := takes, locked, unlocked
+	lockRow, unlockRow := atLock, atUnlock
 	mu.Unlock()
 	ck.Eq(1, got, "the resume replacement must take the settings mutation gate exactly once")
+	ck.True(gotLocked && gotUnlocked, "the replacement took and released the gate")
+	ck.Eq(protocol.StatusExited, lockRow.Status, "at lock the store still holds the exited row")
+	ck.NotEq(protocol.StatusExited, unlockRow.Status, "at unlock the store holds the replacement row")
+	ck.Eq(settingsSnapshot(t, c, childID).Status, unlockRow.Status, "the row at unlock is the resumed row")
 }
