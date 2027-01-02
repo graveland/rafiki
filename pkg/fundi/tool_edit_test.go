@@ -20,6 +20,7 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/conv"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
@@ -801,6 +802,88 @@ func TestToolAddedRunsThroughCallToolAndRefusals(t *testing.T) {
 	results = toolResultsByID(h.history())
 	c.Eq(`Error executing tool: "read" was removed by the operator`, resultText(t, results, "c6"), "a removed tool through call_tool")
 	c.Eq(`Error executing tool: unknown tool "nope"`, resultText(t, results, "c7"), "an unknown tool through call_tool")
+}
+
+// toolFrameNames returns the tool name of every frame of the given type, in
+// frame order.
+func toolFrameNames(t *testing.T, out, frameType string) []string {
+	t.Helper()
+	c := assert.NewAborting(t)
+	var names []string
+	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+		if l == "" {
+			continue
+		}
+		var f struct {
+			Type     string `json:"type"`
+			ToolName string `json:"toolName"`
+		}
+		c.NoError(json.Unmarshal([]byte(l), &f), "bad frame %q", l)
+		if f.Type == frameType {
+			names = append(names, f.ToolName)
+		}
+	}
+	return names
+}
+
+// nativeToolStartNames returns the tool name of every ToolExecutionStart event
+// the sink received, in order. ToolExecutionEnd carries no name: it answers the
+// id its start named.
+func nativeToolStartNames(events []*rafikiv1.Event) []string {
+	var names []string
+	for _, ev := range events {
+		if ts := ev.GetToolExecutionStart(); ts != nil {
+			names = append(names, ts.GetName())
+		}
+	}
+	return names
+}
+
+// nativeToolEndIDs returns the tool use id of every ToolExecutionEnd event the
+// sink received, in order.
+func nativeToolEndIDs(events []*rafikiv1.Event) []string {
+	var ids []string
+	for _, ev := range events {
+		if te := ev.GetToolExecutionEnd(); te != nil {
+			ids = append(ids, te.GetToolUseId())
+		}
+	}
+	return ids
+}
+
+// TestRefusedCallToolNamesTheRealToolInTheLiveEvents pins that a refused
+// call_tool wears the name of the tool it asked for in everything a client
+// watches live, exactly as history and the stored block already name it. The
+// result is still the refusal and nothing executes.
+func TestRefusedCallToolNamesTheRealToolInTheLiveEvents(t *testing.T) {
+	c := assert.NewAborting(t)
+	sink := &recordingSink{}
+	h := newEditHarness(t, Selection{Tools: strList("bash", "read")}, func(o *RuntimeOptions) {
+		o.NativeSink = sink
+	},
+		anthropicToolUseBody("c1", "call_tool", `{"name":"read","arguments":{"path":"/no/such/file"}}`),
+		anthropicToolUseBody("c2", "call_tool", `{"name":"nope","arguments":{}}`),
+		anthropicToolUseBody("c3", "call_tool", `{"name":"call_tool","arguments":{}}`),
+		sampleEndTurn,
+	)
+
+	// Remove read so each call is refused: a removed tool, an unknown tool and
+	// call_tool naming itself.
+	h.setSelection(Selection{Tools: strList("bash")})
+	h.sendToolsFrame()
+	h.settle()
+	h.prompt("call the removed tools")
+
+	results := toolResultsByID(h.history())
+	c.Eq(`Error executing tool: "read" was removed by the operator`, resultText(t, results, "c1"), "a removed tool's refusal")
+	c.Eq(`Error executing tool: unknown tool "nope"`, resultText(t, results, "c2"), "an unknown tool's refusal")
+	c.Eq("Error executing tool: call_tool cannot call itself", resultText(t, results, "c3"), "call_tool naming itself")
+
+	want := []string{"read", "nope", "call_tool"}
+	c.EqDeep(want, toolFrameNames(t, h.out.String(), "tool_execution_start"), "tool_execution_start names the real tool")
+	c.EqDeep(want, toolFrameNames(t, h.out.String(), "tool_execution_end"), "tool_execution_end names the real tool")
+	c.EqDeep(want, nativeToolStartNames(sink.events), "ToolExecutionStart names the real tool")
+	c.EqDeep([]string{"c1", "c2", "c3"}, nativeToolEndIDs(sink.events), "ToolExecutionEnd answers the same calls")
 }
 
 // TestToolRemovedAndAddedBackIsCalledDirectly pins that a tool removed and

@@ -25,6 +25,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"go.graveland.dev/rafiki/pkg/calltool"
 	convpkg "go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
@@ -620,15 +621,32 @@ type toolUse struct {
 	id    string
 	name  string
 	input json.RawMessage
+	// requested is the name the model wrote, kept for exclusivity: a refused
+	// call may wear the name of the tool it asked for, and it is still not a
+	// conflict.
+	requested string
 	// err is a resolution failure: the call never reaches a tool, and its
 	// result is this error.
 	err error
 }
 
+// exclusiveName is the name exclusivity is judged on: the name a call that
+// resolves will run as, and the name the model wrote for a call that does not.
+// A refused call is therefore never an exclusive conflict, exactly as it was
+// when a refusal left the name as the wrapper.
+func (u toolUse) exclusiveName() string {
+	if u.err != nil && u.requested != "" {
+		return u.requested
+	}
+	return u.name
+}
+
 // resolveCalls applies the ToolSet's CallResolver, when it has one, to every
 // use of a batch, in the order the model wrote them. A refused resolution is
 // recorded on the use rather than ending the turn: the other calls in the
-// batch still run, and the model reads the reason as that call's error.
+// batch still run, and the model reads the reason as that call's error. A
+// refusal still names the tool it asked for, so the live events and spans say
+// what history says; err is what keeps that call from executing.
 func resolveCalls(tools ToolSet, uses []toolUse) {
 	resolver, ok := tools.(CallResolver)
 	if !ok {
@@ -638,6 +656,9 @@ func resolveCalls(tools ToolSet, uses []toolUse) {
 		name, input, err := resolver.ResolveCall(uses[i].name, uses[i].input)
 		if err != nil {
 			uses[i].err = err
+			if target, args, unwrapped := calltool.Unwrap(uses[i].name, uses[i].input); unwrapped {
+				uses[i].name, uses[i].input = target, args
+			}
 			continue
 		}
 		uses[i].name, uses[i].input = name, input
@@ -695,7 +716,7 @@ func extractToolUses(content []msg.Block) []toolUse {
 	var out []toolUse
 	for _, block := range content {
 		if tu, ok := block.(msg.ToolUse); ok {
-			out = append(out, toolUse{id: tu.ID, name: tu.Name, input: tu.Input})
+			out = append(out, toolUse{id: tu.ID, name: tu.Name, input: tu.Input, requested: tu.Name})
 		}
 	}
 	return out
@@ -725,7 +746,7 @@ func exclusiveBatch(ev *Events, uses []toolUse) bool {
 		return false
 	}
 	for _, use := range uses {
-		if ev.ExclusiveTools[use.name] {
+		if ev.ExclusiveTools[use.exclusiveName()] {
 			return true
 		}
 	}

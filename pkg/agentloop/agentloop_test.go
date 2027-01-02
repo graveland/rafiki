@@ -1350,10 +1350,23 @@ func TestCallResolverErrorIsAFailedResult(t *testing.T) {
 
 	var gotErr error
 	var gotText string
-	ev := &Events{OnToolResult: func(_ string, result toolmeta.Result, err error) {
-		gotErr = err
-		gotText = result.Text
-	}}
+	var calls, starts, ends []string
+	var startInput json.RawMessage
+	ev := &Events{
+		OnToolCall: func(name string, input json.RawMessage) {
+			calls = append(calls, name)
+			startInput = input
+		},
+		OnToolStart: func(_, name string, input json.RawMessage) {
+			starts = append(starts, name)
+			startInput = input
+		},
+		OnToolEnd: func(_, name string, _ toolmeta.Result, _ error) { ends = append(ends, name) },
+		OnToolResult: func(_ string, result toolmeta.Result, err error) {
+			gotErr = err
+			gotText = result.Text
+		},
+	}
 
 	result, runErr := Run(context.Background(), conv, tools, ev, llm.UserText("hi"))
 	c.Require().NoError(runErr, "a refused call must not end the turn")
@@ -1361,6 +1374,10 @@ func TestCallResolverErrorIsAFailedResult(t *testing.T) {
 	c.Len(tools.executedNames(), 0, "a refused call never reaches a tool")
 	c.Eq(refused, gotErr, "OnToolResult reports the failure")
 	c.Eq("Error executing tool: call_tool: no tool named alpha", gotText, "result text")
+	c.EqDeep([]string{"alpha"}, calls, "the live events name the tool the refused call asked for")
+	c.EqDeep([]string{"alpha"}, starts, "OnToolStart names the real tool")
+	c.EqDeep([]string{"alpha"}, ends, "OnToolEnd names the real tool")
+	c.Eq(`{"k":"a"}`, string(startInput), "the live events carry the real tool's arguments")
 
 	hist, histErr := conv.History(context.Background())
 	c.Require().NoError(histErr)
@@ -1368,6 +1385,38 @@ func TestCallResolverErrorIsAFailedResult(t *testing.T) {
 	c.Require().Len(results, 1, "one tool_result row")
 	c.True(results[0].IsError, "marked as an error")
 	c.Eq("Error executing tool: call_tool: no tool named alpha", firstTextOf(results[0]), "persisted result text")
+}
+
+// TestRefusedCallToolCompactBesideAnotherCallIsNotExclusive pins that naming a
+// refused call after the tool it asked for does not change exclusivity: the
+// refusal is judged on the name the model wrote, so the other call still runs
+// and the refused one answers its error.
+func TestRefusedCallToolCompactBesideAnotherCallIsNotExclusive(t *testing.T) {
+	c := assert.NewAborting(t)
+	conv := newMemConv(t, &scriptedSender{scripts: []string{respCallToolCompactBesideAlpha, respEndTurn}})
+	refused := errors.New(`"compact" was removed by the operator`)
+	tools := &resolvingTools{resolve: func(name string, input json.RawMessage) (string, json.RawMessage, error) {
+		target, _, ok := calltool.Unwrap(name, input)
+		if ok && target == "compact" {
+			return "", nil, refused
+		}
+		return unwrapResolve(name, input)
+	}}
+
+	result, err := Run(context.Background(), conv, tools,
+		&Events{ExclusiveTools: map[string]bool{"compact": true}}, llm.UserText("go"))
+	c.Require().NoError(err, "Run")
+	c.Eq("final analysis", result.Text, "the loop went on")
+	c.EqDeep([]string{"alpha"}, tools.executedNames(), "the other call still ran")
+
+	hist, histErr := conv.History(context.Background())
+	c.Require().NoError(histErr)
+	results := toolResultsOf(t, hist)
+	c.Require().Len(results, 2, "one result per call")
+	c.True(results[0].IsError, "the refused call is an error")
+	c.Eq("Error executing tool: "+refused.Error(), firstTextOf(results[0]), "the refused call answers its refusal")
+	c.False(results[1].IsError, "the other call is not an error")
+	c.StrContains(firstTextOf(results[1]), "result of alpha", "the other call answered normally")
 }
 
 func TestCallToolCompactBesideAnotherCallIsExclusive(t *testing.T) {
