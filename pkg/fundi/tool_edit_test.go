@@ -1419,3 +1419,49 @@ func TestRebuiltPromptSectionsFollowTheActiveRegistry(t *testing.T) {
 	h.prompt("after second clear")
 	check(h.sender.last(), true, "rebuilt with everything")
 }
+
+// TestPanicOnTheToolEditRetryIsRecoveredThroughFatal pins that the one-shot
+// retry runs before the next prompt is acknowledged, and inside a recover that
+// ends the child through e.fatal instead of taking the worker goroutine down.
+func TestPanicOnTheToolEditRetryIsRecoveredThroughFatal(t *testing.T) {
+	c := assert.NewAborting(t)
+	fatal := make(chan error, 1)
+	var mu sync.Mutex
+	var acked []string
+	attempts := 0
+	eng, out := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t, sampleEndTurn), func(cfg *EngineConfig) {
+		cfg.OnFatal = func(err error) { fatal <- err }
+		cfg.OnConsumed = func(ids []string) {
+			mu.Lock()
+			acked = append(acked, ids...)
+			mu.Unlock()
+		}
+		cfg.ApplyToolEdit = func(context.Context, *llm.Conversation, *Emitter) error {
+			attempts++
+			if attempts == 1 {
+				return errors.New("first attempt fails")
+			}
+			panic("retry boom")
+		}
+	})
+
+	eng.handleTools()
+	eng.HandlePromptID("frame-1", "go")
+
+	select {
+	case err := <-fatal:
+		c.StrContains(err.Error(), "tool edit retry panicked: retry boom", "the retry panic reached e.fatal")
+	case <-time.After(5 * time.Second):
+		t.Fatal("the retry panic was not recovered through e.fatal")
+	}
+	mu.Lock()
+	got := append([]string(nil), acked...)
+	mu.Unlock()
+	c.Empty(got, "the prompt must not be acknowledged before the retry runs")
+	c.True(waitCompactTestEngine(eng), "Wait must return after the fatal")
+	types := frameTypes(t, out.String())
+	c.True(indexOf(types, "agent_error") >= 0, "the panic was reported, frames: %v", types)
+	c.Eq(-1, indexOf(types, "agent_start"), "the prompt's turn must not start, frames: %v", types)
+	c.Eq(2, attempts, "one queued edit attempt and one retry")
+	eng.Close()
+}

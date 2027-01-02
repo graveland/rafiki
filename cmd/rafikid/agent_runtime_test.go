@@ -9,10 +9,12 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -814,43 +816,63 @@ func TestApplyClaudeMCPSupportWarnsOnOldExecutor(t *testing.T) {
 	ck.EqDiff([]string{"executor greyshift is too old to give claude agents MCP servers; upgrade it"}, warnings, "warning text")
 }
 
-// TestEditToolWarningsAfterLaunchPublishOnTheRelaunchPath pins the routing of
-// a fundi child's MCP warnings: the launch build's warnings land in the spawn
-// or resume response slice, and every warning after the launch reaches
-// publishRelaunchWarnings instead. A tools or skills edit never calls
-// MCPSource, so the routing must follow whether the launch build finished, not
-// how often the source ran.
+// TestEditToolWarningsAfterLaunchPublishOnTheRelaunchPath pins the routing of a
+// fundi child's MCP warnings through a real launch: the launch build's warning
+// lands in the spawn response slice, and a later rebuild's warning (raised
+// without any MCPSource call count change) publishes on the relaunch-warning
+// path instead. It fails if the runner's Build wrapper stops closing the
+// launch window.
 func TestEditToolWarningsAfterLaunchPublishOnTheRelaunchPath(t *testing.T) {
 	ck := assert.NewAborting(t)
 	c := newTestController(t)
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "mcp.json")
+	ck.Require().NoError(os.WriteFile(configPath, []byte(`{"mcpServers":{}}`), 0o644), "write mcp config")
+
+	// A non-admin owner's explicit mcp_config is ignored, which is a warning
+	// the MCP resolver produces at launch and again at every rebuild.
 	req := baseRequest()
+	req.Cwd = dir
+	req.MCPConfig = configPath
+	const childID = "c_edit_warn"
 	var warnings []string
-	ro, err := c.agentRuntimeOptionsFor(req, "c_edit_warn", false, "brent", "", "", "", &warnings)
-	ck.Require().NoError(err, "agentRuntimeOptionsFor")
-	ck.Require().True(ro.MCPWarn != nil, "no MCPWarn")
-	events, cancel := c.native.Subscribe("c_edit_warn")
+	runner, err := c.agentRunner(req, childID, false, "brent", "user-f8", nil, &warnings)
+	ck.Require().NoError(err, "agentRunner")
+
+	events, cancel := c.native.Subscribe(childID)
 	defer cancel()
 
-	// The launch warning belongs in the spawn response.
-	ro.MCPWarn([]string{"launch warning"})
-	ck.EqDeep([]string{"launch warning"}, warnings, "launch warning must land in the spawn response")
+	ch, err := child.Spawn(context.Background(), child.SpawnSpec{ChildID: childID, Cwd: dir, Runner: runner})
+	ck.Require().NoError(err, "spawn the in-process child")
+	t.Cleanup(func() { _, _ = ch.Shutdown(2*time.Second, 2*time.Second) })
 	select {
-	case ev := <-events:
-		t.Fatalf("a launch warning must not publish on the bus: %v", ev)
-	case <-time.After(50 * time.Millisecond):
+	case <-ch.Idle():
+	case <-time.After(20 * time.Second):
+		t.Fatal("the child never answered get_state")
 	}
 
-	// The launch build returned, so the response has been read.
-	finishMCPLaunch("c_edit_warn")
-
-	ro.MCPWarn([]string{`tool "webfetch" is not available to this agent`})
-	ck.EqDeep([]string{"launch warning"}, warnings, "a post-launch warning must not append to the spawn response slice")
-	select {
-	case ev := <-events:
-		w := ev.GetWarning()
-		ck.Require().NotNil(w, "expected a warning event, got %v", ev)
-		ck.Eq(`tool "webfetch" is not available to this agent`, w.GetMessage(), "relaunch warning text")
-	case <-time.After(2 * time.Second):
-		t.Fatal("no relaunch warning event published after the launch")
+	launchWarnings := c.warningsCopy(&warnings)
+	ck.Require().True(len(launchWarnings) > 0, "no launch warning reached the spawn response")
+	ck.StrContains(strings.Join(launchWarnings, "\n"), "was ignored", "launch warning text")
+	for _, ev := range drainEvents(events) {
+		ck.Nil(ev.GetWarning(), "a launch warning must not publish on the bus, got %v", ev)
 	}
+
+	// A rebuild after the launch re-resolves the servers and warns again.
+	ck.Require().NoError(ch.Send([]byte(`{"type":"prompt","id":"f1","message":"/clear"}`)), "send /clear")
+	var got *rafikiv1.WarningEvent
+	deadline := time.After(20 * time.Second)
+	for got == nil {
+		select {
+		case ev := <-events:
+			if w := ev.GetWarning(); w != nil {
+				got = w
+			}
+		case <-deadline:
+			t.Fatal("no relaunch warning published for the post-launch rebuild")
+		}
+	}
+	ck.StrContains(got.GetMessage(), "was ignored", "relaunch warning text")
+	ck.Eq(len(launchWarnings), len(c.warningsCopy(&warnings)),
+		"a post-launch warning must not append to the spawn response slice")
 }

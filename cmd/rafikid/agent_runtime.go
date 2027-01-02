@@ -157,34 +157,14 @@ func topLevelAgentLaunch(req protocol.SpawnRequest, snap *childstore.Snapshot) b
 	return req.ParentChildID == ""
 }
 
-// mcpLaunchWarn routes a fundi child's MCP warnings: the ones BuildRuntime
+// mcpLaunchWarn routes one fundi launch's MCP warnings: the ones BuildRuntime
 // produces at launch belong in the spawn or resume response, and every one
 // after the launch belongs on the relaunch-warning path because that response
 // is already sent. A count of MCP source passes cannot tell the second apart
 // from the first for a tools or skills edit, which warns without calling the
-// source.
+// source. Each launch owns its own window, so two launches of one child cannot
+// close each other's and a launch that fails before its build leaks nothing.
 type mcpLaunchWarn struct{ finished atomic.Bool }
-
-// mcpLaunchWarns holds each launching child's state until its build returns.
-var mcpLaunchWarns sync.Map // childID -> *mcpLaunchWarn
-
-// newMCPLaunchWarn starts the launch warning window for childID.
-func newMCPLaunchWarn(childID string) *mcpLaunchWarn {
-	w := &mcpLaunchWarn{}
-	mcpLaunchWarns.Store(childID, w)
-	return w
-}
-
-// finishMCPLaunch closes the launch warning window for childID: every later
-// MCP warning goes to the relaunch-warning path. A child with no window (a
-// claude or script launch) is a no-op.
-func finishMCPLaunch(childID string) {
-	v, ok := mcpLaunchWarns.LoadAndDelete(childID)
-	if !ok {
-		return
-	}
-	v.(*mcpLaunchWarn).finished.Store(true)
-}
 
 // A fresh spawn has no snapshot and supplies its resolved fork node. A
 // relaunch supplies its snapshot and the artifact read before launch; nil
@@ -195,7 +175,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 	}
 	switch req.Kind {
 	case protocol.KindFundi:
-		ro, err := c.agentRuntimeOptionsFor(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
+		ro, launchWarn, err := c.agentRuntimeOptionsForLaunch(req, childID, autoResume, ownerName, ownerUserID, credentialOwnerUserID(ownerUserID, snap), forkFromNodeID, warnOut...)
 		if err != nil {
 			return nil, err
 		}
@@ -283,14 +263,16 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 		}
 		// The build returns once the launch is done: from then on every MCP
 		// warning belongs on the relaunch-warning path, because the response
-		// that carries launch warnings has already been read.
+		// that carries launch warnings has already been read. The window is
+		// this launch's own, captured here; a failed build closes nothing
+		// another launch owns.
 		build := opts.Build
 		opts.Build = func(buildCtx context.Context, fe *fundi.Frontend, ro fundi.RuntimeOptions) (*fundi.Engine, func(), error) {
 			if build == nil {
 				build = fundi.BuildRuntime
 			}
 			engine, shutdown, err := build(buildCtx, fe, ro)
-			finishMCPLaunch(childID)
+			launchWarn.finished.Store(true)
 			return engine, shutdown, err
 		}
 		return inproc.New(opts), nil
@@ -793,14 +775,23 @@ func (c *Controller) spawnAgentRuntimeOptions(req protocol.SpawnRequest, childID
 // too and log each entry at WARN, the only place a resumed child's warnings can
 // surface (it has no live spawn caller to answer).
 func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID, credentialOwner, forkFromNodeID string, warnOut ...*[]string) (fundi.RuntimeOptions, error) {
+	ro, _, err := c.agentRuntimeOptionsForLaunch(req, childID, autoResume, ownerName, ownerUserID, credentialOwner, forkFromNodeID, warnOut...)
+	return ro, err
+}
+
+// agentRuntimeOptionsForLaunch is agentRuntimeOptionsFor returning the launch's
+// MCP warning window, which the runner's Build closes once BuildRuntime returns.
+// A launch that fails before the build drops its window with the returned
+// options.
+func (c *Controller) agentRuntimeOptionsForLaunch(req protocol.SpawnRequest, childID string, autoResume bool, ownerName, ownerUserID, credentialOwner, forkFromNodeID string, warnOut ...*[]string) (fundi.RuntimeOptions, *mcpLaunchWarn, error) {
 	if agentSpawnHasExplicitDB(req.ExtraArgs) {
-		return fundi.RuntimeOptions{}, errors.New("--db is not supported for an in-process agent child: the daemon's shared database pool is always used instead; drop --db from ExtraArgs")
+		return fundi.RuntimeOptions{}, nil, errors.New("--db is not supported for an in-process agent child: the daemon's shared database pool is always used instead; drop --db from ExtraArgs")
 	}
 
 	argv := appendDaemonRef(buildAgentArgv(req, childID, c.stateDir), childID)
 	f, err := parseAgentFlags(argv[1:]) // argv[0] is the "fundi" subcommand
 	if err != nil {
-		return fundi.RuntimeOptions{}, fmt.Errorf("agent flags: %w", err)
+		return fundi.RuntimeOptions{}, nil, fmt.Errorf("agent flags: %w", err)
 	}
 	// The daemon resolves MCP through MCPSource below, so toRuntimeOptions must
 	// not stat <cwd>/.mcp.json on the daemon host for a non-admin user's agent.
@@ -809,7 +800,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	f.mcpConfig = paths.GlobalMCPConfig()
 	ro, err := f.toRuntimeOptions(req.Cwd, c.pool, c.execPool != nil, c.providers)
 	if err != nil {
-		return fundi.RuntimeOptions{}, fmt.Errorf("agent runtime options: %w", err)
+		return fundi.RuntimeOptions{}, nil, fmt.Errorf("agent runtime options: %w", err)
 	}
 	ro.MaxCost = grantedCost(req)
 	// This child's own task ledger: every task_* mutation publishes
@@ -883,7 +874,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	}
 	senders, err := providerSenders(ro.Providers, c.execPoolConn, ro.Model, credentialOwner, senderCreds, keySource)
 	if err != nil {
-		return fundi.RuntimeOptions{}, fmt.Errorf("agent runtime options: %w", err)
+		return fundi.RuntimeOptions{}, nil, fmt.Errorf("agent runtime options: %w", err)
 	}
 	ro.ProviderSenders = senders
 	ro.KeySource = keySource
@@ -908,7 +899,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	ro.MCPConfig = ""
 	ro.MCPServers = ""
 	ro.NoMCP = false
-	launchWarn := newMCPLaunchWarn(childID)
+	launchWarn := &mcpLaunchWarn{}
 	ro.MCPSource = func(ctx context.Context, env []string, _ fundi.Selection) ([]tools.MCPServer, []string) {
 		return c.mcpServersFor(ctx, scope, env)
 	}
@@ -1284,7 +1275,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 			// binding might still make or report it gone: drop the retained entry
 			// (noteBoundExecutor keeps one per executor id) before refusing.
 			c.forgetBoundExecutor(childID)
-			return fundi.RuntimeOptions{}, homeErr
+			return fundi.RuntimeOptions{}, nil, homeErr
 		}
 		serviceW = append(serviceW, homeWarnings...)
 
@@ -1303,7 +1294,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 				// so nothing would ever release the binding retained above or
 				// report the problem to an operator: drop it and refuse.
 				c.forgetBoundExecutor(childID)
-				return fundi.RuntimeOptions{}, refusal
+				return fundi.RuntimeOptions{}, nil, refusal
 			}
 			homeBound, homeBindErr = bound, cause
 			if homeBindErr != nil {
@@ -1439,7 +1430,7 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	if len(warnOut) > 0 {
 		c.warnAppend(warnOut[0], serviceW...)
 	}
-	return ro, nil
+	return ro, launchWarn, nil
 }
 
 // noSkillFilesNote replaces a skill's supporting files on an agent with nowhere

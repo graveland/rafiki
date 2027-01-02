@@ -843,6 +843,18 @@ func (e *Engine) worker() {
 		if !ok {
 			return
 		}
+		// A failed tool edit gets one retry before the next prompt, ahead of
+		// the ack: a crash during the retry's connect leaves the prompt
+		// pending for redelivery instead of already acknowledged. Its own
+		// recover ends the child through e.fatal, as a turn panic does.
+		if !q.tools && q.compact == nil && e.toolRetry {
+			if !e.runToolRetryGuarded() {
+				// fatal() has ended the child; release this entry's count so
+				// Wait() returns.
+				e.wg.Done()
+				return
+			}
+		}
 		// Ack HERE, not after the turn: a turn can run for minutes and
 		// replaying a prompt the model already worked on duplicates the
 		// work.
@@ -992,6 +1004,25 @@ func (e *Engine) startupResume() {
 	e.requeueSteers(orphanedSteers)
 }
 
+// runToolRetryGuarded runs the one-shot retry of a failed tool edit, ahead of
+// the prompt it precedes and before that prompt is acknowledged, so a crash
+// during the retry leaves the prompt pending for redelivery. A panic on the
+// retry path ends the child through e.fatal, exactly as a turn panic does; it
+// reports whether the worker may continue.
+func (e *Engine) runToolRetryGuarded() (ok bool) {
+	defer func() {
+		if v := recover(); v != nil {
+			slog.Error("agent: tool edit retry panicked; ending this conversation",
+				"conversation", e.conv.ID, "panic", v, "stack", string(debug.Stack()))
+			e.fatal(fmt.Errorf("agent tool edit retry panicked: %v", v))
+			ok = false
+		}
+	}()
+	e.toolRetry = false
+	e.runToolEditAttempt(false)
+	return true
+}
+
 // runTurnGuarded runs one turn and reports whether the worker may continue.
 //
 // The recover lives here rather than in a top-level defer on the worker
@@ -1020,14 +1051,6 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 			ok = false
 		}
 	}()
-	// A failed edit gets one retry before the next prompt. It runs inside this
-	// recover so a panic on the retry path ends the child like the queued
-	// edit's own attempt; a second failure does not stop the prompt and is not
-	// re-armed. The retry never applies to a compact entry.
-	if !q.tools && q.compact == nil && e.toolRetry {
-		e.toolRetry = false
-		e.runToolEditAttempt(false)
-	}
 	if q.tools {
 		e.runToolEditAttempt(true)
 		return true
