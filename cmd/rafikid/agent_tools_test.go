@@ -449,6 +449,78 @@ func TestListAgentToolsPartialServer(t *testing.T) {
 		"several sets that allow everything are [\"all\"]")
 }
 
+// TestListAgentToolsChainPartialUnlistedServerRoundTrip pins that a chain of
+// several partial sets cannot widen an agent through chosen_mcp_servers. A
+// server whose tools are not known has no listed tools to intersect, so the
+// listing keeps only the chain's own <server>/<tool> patterns that every set
+// allows and omits the rest: sending the chosen list back grants no tool the
+// agent did not have.
+func TestListAgentToolsChainPartialUnlistedServerRoundTrip(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newAgentToolFixture(t)
+	f.putDefinition(t, mcpdefs.Definition{Name: "linear", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example/linear"})
+	childID := f.addChild(t, &childstore.Session{
+		ChildID: "c_chain_partial", Kind: protocol.KindFundi,
+		MCPChain: [][]string{{"linear/a"}, {"linear/b"}},
+	})
+
+	before := f.list(t, childID, false)
+	ck.False(agentToolServer(t, before, "linear").GetListed(), "the server's tools are not known")
+	ck.Require().NotNil(before.GetChosenMcpServers(), "chosen_mcp_servers stays present")
+	ck.Empty(before.GetChosenMcpServers().GetItems(),
+		"two partial sets keeping different tools have no pattern every set allows, so nothing is chosen")
+
+	// Sending the chosen list back is what the cockpit, the app and a +name
+	// edit do with another server's edit: it must grant no tool of linear.
+	chosen := append([]string{}, before.GetChosenMcpServers().GetItems()...)
+	_, err := f.c.SetChildSettings(context.Background(), childID, protocol.SettingsChange{MCPServerSet: &chosen})
+	ck.NoError(err, "sending the chosen list back")
+	snap, ok := f.c.st.Get(childID)
+	ck.Require().True(ok, "the child row is stored")
+	chain := snap.EffectiveMCPChain()
+	allowed := mcpdefs.ChainAllowsServer(chain, "linear")
+	filter := mcpdefs.ChainToolFilter(chain, "linear")
+	for _, tool := range []string{"a", "b"} {
+		ck.False(allowed && (filter == nil || filter(tool)),
+			"sending the chosen list back must not grant linear/%s", tool)
+	}
+	ck.False(secrets.ChainAllows(chain, "linear/a"), "the round trip must not allow linear/a")
+	ck.False(secrets.ChainAllows(chain, "linear/b"), "the round trip must not allow linear/b")
+
+	after := f.list(t, childID, false)
+	ck.False(agentToolServer(t, after, "linear").GetActive(), "the server stays unreachable after the round trip")
+	ck.EqDiff(before.GetChosenMcpServers().GetItems(), after.GetChosenMcpServers().GetItems(), "chosen servers")
+
+	// A pattern every set covers is named, and the wider pattern of one set is
+	// not: the intersection, never the union.
+	sharedID := f.addChild(t, &childstore.Session{
+		ChildID: "c_chain_shared", Kind: protocol.KindFundi,
+		MCPChain: [][]string{{"linear/a*"}, {"linear/*"}},
+	})
+	shared := f.list(t, sharedID, false)
+	ck.EqDiff([]string{"linear/a*"}, shared.GetChosenMcpServers().GetItems(),
+		"a pattern every set covers is named, and the wider pattern of one set is not")
+
+	// A literal one set names is covered by another set's glob that matches it;
+	// the glob itself is not covered by the literal, so it is omitted.
+	literalID := f.addChild(t, &childstore.Session{
+		ChildID: "c_chain_literal", Kind: protocol.KindFundi,
+		MCPChain: [][]string{{"linear/a"}, {"linear/a*", "linear/b"}},
+	})
+	literal := f.list(t, literalID, false)
+	ck.EqDiff([]string{"linear/a"}, literal.GetChosenMcpServers().GetItems(),
+		"a literal the other set's glob covers is kept, and what cannot be expressed is omitted")
+
+	// Two sets carrying the same pattern keep it.
+	sameID := f.addChild(t, &childstore.Session{
+		ChildID: "c_chain_same", Kind: protocol.KindFundi,
+		MCPChain: [][]string{{"linear/a*"}, {"linear/a*"}},
+	})
+	same := f.list(t, sameID, false)
+	ck.EqDiff([]string{"linear/a*"}, same.GetChosenMcpServers().GetItems(),
+		"two sets naming the same pattern keep it")
+}
+
 // TestListAgentToolsServerWithoutSavedList pins a server whose tools are not
 // known: it is listed, marked unlisted and active by the chain alone, and a
 // refresh reads its tools and saves them.

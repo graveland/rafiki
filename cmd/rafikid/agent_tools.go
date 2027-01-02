@@ -236,7 +236,9 @@ func agentToolChosenKeeps(chosen []string, name string) bool {
 // makes of one, is collapsed to what they allow together: whole servers by
 // name, and one <server>/<tool> per tool of a server the chain keeps only in
 // part. A server's tools are the ones the listing holds, so a partial server
-// whose tools are not known keeps the chain's own patterns for it.
+// whose tools are not known keeps only the chain's own patterns that every set
+// allows: a pattern another set does not cover is omitted, because sending the
+// list back would widen the agent.
 func agentToolChosenMCPServers(snap childstore.Snapshot, chain [][]string, servers []*rafikiv1.AgentMcpServer) *rafikiv1.StringList {
 	if snap.MCPServerSet != nil {
 		return agentToolChosenList(snap.MCPServerSet)
@@ -294,13 +296,23 @@ func agentToolChainIsAll(chain [][]string) bool {
 
 // agentToolPartialPatterns returns the chain's own <server>/<tool> entries for
 // one server, deduplicated, for a server whose tools are not known: those
-// patterns are the tools a list sent back has to permit.
+// patterns are the tools a list sent back has to permit. A chain of several
+// sets keeps a pattern only when every other set allows every tool it matches:
+// a pattern that reaches past another set is omitted rather than reported,
+// because sending the list back would widen the agent.
 func agentToolPartialPatterns(chain [][]string, server string) []string {
-	var out []string
+	allowances := make([]agentToolServerAllowance, 0, len(chain))
 	for _, set := range chain {
+		allowances = append(allowances, agentToolSetAllows(set, server))
+	}
+	var out []string
+	for setIndex, set := range chain {
 		for _, p := range set {
 			patternServer, toolPattern := mcpdefs.SplitPattern(p)
 			if toolPattern == "" || !secrets.Match(patternServer, server) {
+				continue
+			}
+			if !agentToolEveryOtherSetAllows(allowances, setIndex, toolPattern) {
 				continue
 			}
 			entry := server + "/" + toolPattern
@@ -310,6 +322,68 @@ func agentToolPartialPatterns(chain [][]string, server string) []string {
 		}
 	}
 	return out
+}
+
+// agentToolServerAllowance is one set's reading of a server: whole when the
+// set names the server outright (every tool of it allowed), and otherwise the
+// tool patterns of the <server>/<tool> entries naming it.
+type agentToolServerAllowance struct {
+	whole bool
+	tools []string
+}
+
+// agentToolSetAllows reads one set the way mcpdefs.ChainToolFilter does: an
+// entry that matches the server name outright allows every tool of it, and an
+// entry of the <server>/<tool> form allows the tools its tool pattern matches.
+func agentToolSetAllows(set []string, server string) agentToolServerAllowance {
+	var a agentToolServerAllowance
+	for _, p := range set {
+		if secrets.Match(p, server) {
+			return agentToolServerAllowance{whole: true}
+		}
+		patternServer, toolPattern := mcpdefs.SplitPattern(p)
+		if toolPattern == "" || !secrets.Match(patternServer, server) {
+			continue
+		}
+		a.tools = append(a.tools, toolPattern)
+	}
+	return a
+}
+
+// agentToolEveryOtherSetAllows reports whether every set of the chain except
+// the one the pattern came from permits every tool the pattern matches.
+func agentToolEveryOtherSetAllows(allowances []agentToolServerAllowance, own int, toolPattern string) bool {
+	for i, a := range allowances {
+		if i == own || a.whole {
+			continue
+		}
+		if !agentToolAllowanceCovers(a, toolPattern) {
+			return false
+		}
+	}
+	return true
+}
+
+// agentToolAllowanceCovers reports whether one set's tool patterns cover
+// everything toolPattern matches. A set that names the server whole covers
+// everything, "all" and "*" cover every pattern, and two equal patterns cover
+// each other. A pattern with no wildcard is covered when an entry matches that
+// exact name. A wildcard pattern no entry repeats is not provably contained in
+// another set, so it is not covered: the listing omits it rather than risk
+// widening the agent when the list is sent back.
+func agentToolAllowanceCovers(a agentToolServerAllowance, toolPattern string) bool {
+	if a.whole {
+		return true
+	}
+	for _, q := range a.tools {
+		if q == toolPattern || q == "*" || q == secrets.LiteralPattern {
+			return true
+		}
+		if toolPattern != secrets.LiteralPattern && !strings.ContainsAny(toolPattern, "*?") && secrets.Match(q, toolPattern) {
+			return true
+		}
+	}
+	return false
 }
 
 // agentToolChosenList wraps a chosen list for the wire. The list is always
