@@ -258,3 +258,36 @@ func TestForkSourceCarriesTheOperatorSelection(t *testing.T) {
 	c.Nil(plainSrc.SkillSet, "an unedited source's skill_set stays NULL")
 	c.Nil(plainSrc.MCPChain, "a row with no stored chain answers no chain")
 }
+
+// TestForkSourceCarriesTheLegacyMCPFields pins the durable half of the legacy
+// chain derivation: a row written before the chain existed answers its config's
+// mcp_config, mcp_servers, no_mcp and extra_args with no stored chain.
+func TestForkSourceCarriesTheLegacyMCPFields(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := scratchPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	owner := insertForkOwner(t, pool, "fork-legacy-mcp")
+	id := forkChildID("legacy")
+	upsertForkChild(t, s, childstore.ChildRecord{
+		ChildID:     id,
+		OwnerUserID: owner,
+		Kind:        protocol.KindFundi,
+		Config: childstore.ChildConfig{
+			MCPConfig:  "/tmp/mcp.json",
+			MCPServers: []string{"lin*"},
+			NoMCP:      true,
+			ExtraArgs:  []string{"--no-mcp"},
+		},
+	})
+
+	got, ok, err := s.ForkSource(ctx, id)
+	c.Require().NoError(err, "fork source")
+	c.Require().True(ok, "a known child answers")
+	c.Nil(got.MCPChain, "a row from before the chain answers no chain")
+	c.Eq("/tmp/mcp.json", got.MCPConfig, "mcp_config")
+	c.EqDeep([]string{"lin*"}, got.MCPServers, "mcp_servers")
+	c.True(got.NoMCP, "no_mcp")
+	c.EqDeep([]string{"--no-mcp"}, got.ExtraArgs, "extra_args")
+}

@@ -427,30 +427,40 @@ func (c *Controller) copyForkToolSelection(ctx context.Context, req *protocol.Sp
 	if !ok || srcOwner != owner.UserID {
 		return
 	}
-	if srcKind != protocol.KindFundi && srcKind != "" {
+	fundiSource := srcKind == protocol.KindFundi || srcKind == ""
+	claudeSource := srcKind == protocol.KindClaude
+	if !fundiSource && !claudeSource {
 		return
 	}
-	if !declared.tools {
-		req.ToolSet = copySetList(lists.tools)
+	// The edited tool and skill lists are a fundi source's alone. A claude
+	// source contributes only its MCP server set: nothing about tools or skills
+	// crosses to a fundi child there.
+	if fundiSource {
+		if !declared.tools {
+			req.ToolSet = copySetList(lists.tools)
+		}
+		if !declared.skills {
+			req.SkillSet = copySetList(lists.skills)
+		}
 	}
 	if !declared.mcpServers {
 		switch {
 		case lists.mcpServers != nil:
 			// An edited source's server list is the whole chain.
 			req.MCPServerSet = copySetList(lists.mcpServers)
-		default:
-			// A never-edited source keeps its MCP restrictions on the fork:
-			// each set of its chain is one more link, intersected with the
-			// fork's own resolved chain, so the fork preserves both its own
-			// preset or request limit and the source's and never widens. A row
-			// with no stored chain copies nothing.
+		case len(lists.mcpChain) > 0:
+			// A never-edited source keeps its MCP restrictions on the fork: its
+			// chain's sets go FIRST, so the fork's own last set still decides a
+			// model declaration's mcp_servers default and the fork's own preset
+			// or request limit applies too. Matching intersects every set, so
+			// set order is otherwise semantics-free, and the fork can widen
+			// neither its own limit nor the source's.
+			chain := make([][]string, 0, len(lists.mcpChain)+len(req.MCPChain))
 			for _, set := range lists.mcpChain {
-				req.MCPChain = append(req.MCPChain, copySetList(set))
+				chain = append(chain, copySetList(set))
 			}
+			req.MCPChain = append(chain, req.MCPChain...)
 		}
-	}
-	if !declared.skills {
-		req.SkillSet = copySetList(lists.skills)
 	}
 }
 
@@ -472,7 +482,9 @@ func (c *Controller) forkSourceToolLists(ctx context.Context, childID string) (o
 		if snap, live := c.st.Get(childID); live {
 			return snap.OwnerUserID, snap.Kind, forkToolLists{
 				tools: snap.ToolSet, mcpServers: snap.MCPServerSet, skills: snap.SkillSet,
-				mcpChain: snap.MCPChain,
+				// mcpChainForRow derives a legacy row's chain from its stored
+				// fields and extra_args, the way every reader does.
+				mcpChain: mcpChainForRow(snap),
 			}, true
 		}
 	}
@@ -487,7 +499,12 @@ func (c *Controller) forkSourceToolLists(ctx context.Context, childID string) (o
 	}
 	return src.OwnerUserID, src.Kind, forkToolLists{
 		tools: src.ToolSet, mcpServers: src.MCPServerSet, skills: src.SkillSet,
-		mcpChain: src.MCPChain,
+		// A durable row has no extra_args-derived chain stored; derive it the
+		// same way from its durable legacy fields when no chain was stored.
+		mcpChain: mcpChainForRow(childstore.Snapshot{
+			MCPChain: src.MCPChain, MCPServers: src.MCPServers, NoMCP: src.NoMCP,
+			MCPConfig: src.MCPConfig, ExtraArgs: src.ExtraArgs,
+		}),
 	}, true
 }
 

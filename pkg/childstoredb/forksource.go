@@ -42,7 +42,11 @@ SELECT c.child_id,
        c.tool_set,
        c.mcp_server_set,
        c.skill_set,
-       c.config->'mcpChain'
+       c.config->'mcpChain',
+       COALESCE(c.config->>'mcpConfig', ''),
+       c.config->'mcpServers',
+       COALESCE((c.config->>'noMcp')::boolean, false),
+       c.config->'extraArgs'
   FROM conversations.child c
  WHERE c.child_id = $1`
 
@@ -50,23 +54,39 @@ SELECT c.child_id,
 // ok is false for an unknown child.
 func (s *Store) ForkSource(ctx context.Context, childID string) (childstore.ForkSource, bool, error) {
 	var src childstore.ForkSource
-	var chainJSON []byte
+	var chainJSON, serversJSON, extraJSON []byte
 	err := s.pool.QueryRow(ctx, forkSourceSQL, childID).Scan(
 		&src.ChildID, &src.OwnerUserID, &src.Kind, &src.ConversationID,
 		&src.ParentID, &src.RootID, &src.Closed, &src.AppendSystemPrompt,
-		&src.ToolSet, &src.MCPServerSet, &src.SkillSet, &chainJSON)
+		&src.ToolSet, &src.MCPServerSet, &src.SkillSet, &chainJSON,
+		&src.MCPConfig, &serversJSON, &src.NoMCP, &extraJSON)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return childstore.ForkSource{}, false, nil
 	}
 	if err != nil {
 		return childstore.ForkSource{}, false, fmt.Errorf("childstoredb: fork source %s: %w", childID, err)
 	}
-	// A legacy row stores no chain; a chain that no longer decodes copies
+	// A legacy row stores no chain; a value that no longer decodes copies
 	// nothing rather than refusing the fork (nothing about MCP refuses a spawn).
 	if len(chainJSON) > 0 {
 		if err := json.Unmarshal(chainJSON, &src.MCPChain); err != nil {
 			src.MCPChain = nil
 		}
 	}
+	src.MCPServers = decodeStringArray(serversJSON)
+	src.ExtraArgs = decodeStringArray(extraJSON)
 	return src, true, nil
+}
+
+// decodeStringArray decodes a JSON string array from a row's config column;
+// absent (nil) and undecodable values answer nil.
+func decodeStringArray(raw []byte) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
 }

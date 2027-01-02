@@ -890,7 +890,9 @@ func TestForkCarriesTheOperatorsToolSelection(t *testing.T) {
 }
 
 // TestForkCopySkipsAForeignOrClaudeSource pins the copy's own guards: only a
-// fundi child of the same owner carries its lists.
+// source of the same owner copies, a claude source carries only its MCP server
+// set (the edited tool and skill lists stay fundi-only), and a script source
+// carries nothing.
 func TestForkCopySkipsAForeignOrClaudeSource(t *testing.T) {
 	ck := assert.NewAborting(t)
 	ctrl := secretTestController(nil)
@@ -902,17 +904,32 @@ func TestForkCopySkipsAForeignOrClaudeSource(t *testing.T) {
 		ChildID: "c_claude", Kind: protocol.KindClaude, OwnerUserID: "u1",
 		ToolSet: []string{"read"}, MCPServerSet: []string{"linear"}, SkillSet: []string{"all"},
 	})
-	for _, src := range []string{"c_src", "c_claude"} {
-		req := protocol.SpawnRequest{Kind: protocol.KindFundi}
-		ctrl.copyForkToolSelection(context.Background(), &req, src, users.Identity{UserID: "u1"}, forkDeclaredChoice{})
-		ck.Nil(req.ToolSet, "%s: no tools copied", src)
-		ck.Nil(req.MCPServerSet, "%s: no MCP servers copied", src)
-		ck.Nil(req.SkillSet, "%s: no skills copied", src)
-	}
-	// A source in neither the in-memory store nor the durable one copies nothing.
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_script", Kind: protocol.KindScript, OwnerUserID: "u1",
+		ToolSet: []string{"read"}, MCPServerSet: []string{"linear"}, SkillSet: []string{"all"},
+	})
 	req := protocol.SpawnRequest{Kind: protocol.KindFundi}
-	ctrl.copyForkToolSelection(context.Background(), &req, "c_unknown", users.Identity{UserID: "u1"}, forkDeclaredChoice{})
-	ck.Nil(req.ToolSet, "an unknown source copies nothing")
+	ctrl.copyForkToolSelection(context.Background(), &req, "c_src", users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+	ck.Nil(req.ToolSet, "a foreign source's tools are not copied")
+	ck.Nil(req.MCPServerSet, "a foreign source's MCP servers are not copied")
+	ck.Nil(req.SkillSet, "a foreign source's skills are not copied")
+
+	claudeReq := protocol.SpawnRequest{Kind: protocol.KindFundi}
+	ctrl.copyForkToolSelection(context.Background(), &claudeReq, "c_claude", users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+	ck.Nil(claudeReq.ToolSet, "a claude source's tool list is not copied")
+	ck.Nil(claudeReq.SkillSet, "a claude source's skill list is not copied")
+	ck.EqDeep([]string{"linear"}, claudeReq.MCPServerSet, "a claude source's edited server list is copied")
+
+	scriptReq := protocol.SpawnRequest{Kind: protocol.KindFundi}
+	ctrl.copyForkToolSelection(context.Background(), &scriptReq, "c_script", users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+	ck.Nil(scriptReq.ToolSet, "a script source copies no tools")
+	ck.Nil(scriptReq.MCPServerSet, "a script source copies no MCP servers")
+	ck.Nil(scriptReq.SkillSet, "a script source copies no skills")
+
+	// A source in neither the in-memory store nor the durable one copies nothing.
+	unknownReq := protocol.SpawnRequest{Kind: protocol.KindFundi}
+	ctrl.copyForkToolSelection(context.Background(), &unknownReq, "c_unknown", users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+	ck.Nil(unknownReq.ToolSet, "an unknown source copies nothing")
 }
 
 // TestForkOfAClosedSourceCopiesItsSelection pins the durable half of the copy:
@@ -994,9 +1011,19 @@ func TestForkOfANeverEditedSourceKeepsItsRestrictions(t *testing.T) {
 	})
 	snap := mustSnapshot(t, f.ctrl, fork.ChildID)
 	ck.Nil(snap.MCPServerSet, "an unedited source has no edited server list to copy")
-	ck.EqDiff([][]string{{"all"}, {"linear"}}, snap.MCPChain, "the fork's own chain then the source's restriction")
+	ck.EqDiff([][]string{{"linear"}, {"all"}}, snap.MCPChain, "the source's restriction then the fork's own chain")
 	ck.True(mcpdefs.ChainAllowsServer(snap.MCPChain, "linear"), "the source's allowed server stays reachable")
 	ck.False(mcpdefs.ChainAllowsServer(snap.MCPChain, "github"), "the fork keeps the source's restriction")
+
+	// The fork's own last set still decides a model declaration's mcp_servers
+	// default: the source's sets go first, so a default of none applies here
+	// exactly as it would without the source's chain (the fork's own chain
+	// ends in all) and excludes the source's server too.
+	none := "none"
+	withDefault := mcpChainWithModelDefault(snap.MCPChain, &none)
+	ck.EqDiff([][]string{{"linear"}, {"all"}, {}}, withDefault,
+		"a fork whose own chain ends in all takes the model default after the source's restriction")
+	ck.False(mcpdefs.ChainAllowsServer(withDefault, "linear"), "the model default none excludes the source's server")
 
 	// The fork's own preset restriction is intersected with the source's chain.
 	f.ctrl.presetStore = newFakePresetStore(f.owner, presets.Record{
@@ -1007,7 +1034,7 @@ func TestForkOfANeverEditedSourceKeepsItsRestrictions(t *testing.T) {
 		ForkFrom: &protocol.ForkFrom{ChildID: restricted}, Preset: "linworker",
 	})
 	psnap := mustSnapshot(t, f.ctrl, presetFork.ChildID)
-	ck.EqDiff([][]string{{"lin*"}, {"linear"}}, psnap.MCPChain, "the preset's link then the source's restriction")
+	ck.EqDiff([][]string{{"linear"}, {"lin*"}}, psnap.MCPChain, "the source's restriction then the preset's link")
 	ck.True(mcpdefs.ChainAllowsServer(psnap.MCPChain, "linear"), "linear is allowed by both sets")
 	ck.False(mcpdefs.ChainAllowsServer(psnap.MCPChain, "github"), "neither set allows github")
 
@@ -1034,9 +1061,16 @@ func TestForkOfANeverEditedSourceKeepsItsRestrictions(t *testing.T) {
 		ForkFrom: &protocol.ForkFrom{ChildID: open}, Preset: "linworker",
 	})
 	osnap := mustSnapshot(t, f.ctrl, openFork.ChildID)
-	ck.EqDiff([][]string{{"lin*"}, {"all"}}, osnap.MCPChain, "the preset's link then the source's open chain")
+	ck.EqDiff([][]string{{"all"}, {"lin*"}}, osnap.MCPChain, "the source's open chain then the preset's link")
 	ck.True(mcpdefs.ChainAllowsServer(osnap.MCPChain, "linear"), "the preset's server is reachable")
 	ck.False(mcpdefs.ChainAllowsServer(osnap.MCPChain, "github"), "the fork's own preset still restricts it")
+	// The preset's set is the fork's own last set, so a model default does not
+	// narrow it even though the source's chain begins with all.
+	defaultLinear := "linear"
+	ck.EqDiff([][]string{{"all"}, {"lin*"}}, mcpChainWithModelDefault(osnap.MCPChain, &defaultLinear),
+		"a fork whose own preset set is last keeps it; the model default does not narrow it")
+	ck.False(mcpdefs.ChainAllowsServer(mcpChainWithModelDefault(osnap.MCPChain, &defaultLinear), "github"),
+		"the preset's own limit still applies")
 
 	// A closed never-edited source's chain comes from the durable config row.
 	closed := uniqueForkName("closedrestricted")
@@ -1056,5 +1090,126 @@ func TestForkOfANeverEditedSourceKeepsItsRestrictions(t *testing.T) {
 		ForkFrom: &protocol.ForkFrom{ChildID: closed},
 	})
 	csnap := mustSnapshot(t, f.ctrl, closedFork.ChildID)
-	ck.EqDiff([][]string{{"all"}, {"linear"}}, csnap.MCPChain, "a closed unedited source's chain is carried from its durable row")
+	ck.EqDiff([][]string{{"linear"}, {"all"}}, csnap.MCPChain, "a closed unedited source's chain is carried from its durable row")
+}
+
+// TestForkOfAClaudeSourceKeepsItsMCPChain pins F12: a person's fundi fork of a
+// claude source carries the source's MCP chain (or its edited server list), so
+// a claude source's restrictions outlive it; the fundi-only tool and skill
+// lists are never copied from a claude source.
+func TestForkOfAClaudeSourceKeepsItsMCPChain(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newForkFixture(t)
+	ctx := context.Background()
+	owner := users.Identity{UserID: f.owner}
+
+	seedClaude := func(t *testing.T, id string, chain [][]string, serverSet []string) {
+		t.Helper()
+		convID := f.conversation(t)
+		f.turn(t, convID)
+		ck.Require().NoError(f.store.Upsert(ctx, childstore.ChildRecord{
+			ChildID: id, OwnerUserID: f.owner, Kind: protocol.KindClaude, ConversationID: convID,
+			Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+			Labels:       map[string]string{childstore.LabelRoot: id},
+			Config:       childstore.ChildConfig{MCPChain: chain},
+			MCPServerSet: serverSet,
+		}), "seed the claude source %s", id)
+		f.ctrl.st.Insert(&childstore.Session{
+			ChildID: id, Kind: protocol.KindClaude, OwnerUserID: f.owner, Status: protocol.StatusIdle,
+			MCPChain: chain, MCPServerSet: serverSet,
+			// A claude row should never carry these, but if one does they must
+			// not cross to a fundi fork.
+			ToolSet: []string{"read"}, SkillSet: []string{"all"},
+			Labels: map[string]string{childstore.LabelRoot: id},
+		})
+		t.Cleanup(func() { f.ctrl.st.Delete(id) })
+	}
+
+	restricted := uniqueForkName("clauderestricted")
+	seedClaude(t, restricted, [][]string{{"linear"}}, nil)
+	fork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("claudefork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: restricted},
+	})
+	snap := mustSnapshot(t, f.ctrl, fork.ChildID)
+	ck.EqDiff([][]string{{"linear"}, {"all"}}, snap.MCPChain, "a claude source's chain is carried onto the fundi fork")
+	ck.False(mcpdefs.ChainAllowsServer(snap.MCPChain, "github"), "the claude source's restriction is kept")
+	ck.True(mcpdefs.ChainAllowsServer(snap.MCPChain, "linear"), "the allowed server stays reachable")
+	ck.Nil(snap.ToolSet, "a claude source's tool list is never copied")
+	ck.Nil(snap.SkillSet, "a claude source's skill list is never copied")
+	ck.Nil(snap.MCPServerSet, "no edited server list on the source")
+
+	edited := uniqueForkName("claudeedited")
+	seedClaude(t, edited, [][]string{{"preset-only"}}, []string{"linear/get_issue"})
+	editedFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("claudeeditedfork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: edited},
+	})
+	esnap := mustSnapshot(t, f.ctrl, editedFork.ChildID)
+	ck.EqDeep([]string{"linear/get_issue"}, esnap.MCPServerSet, "a claude source's edited server list is copied as the whole chain")
+	ck.EqDiff([][]string{{"all"}}, esnap.MCPChain, "an edited source's chain is not prepended")
+	ck.Nil(esnap.ToolSet, "a claude source's tool list is never copied")
+	ck.Nil(esnap.SkillSet, "a claude source's skill list is never copied")
+}
+
+// TestForkOfALegacySourceDerivesItsChain pins F13: a source row written before
+// the chain existed, carrying only the legacy fields, keeps its restriction on
+// a person's fork, from the in-memory snapshot and from the durable row.
+func TestForkOfALegacySourceDerivesItsChain(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newForkFixture(t)
+	ctx := context.Background()
+	owner := users.Identity{UserID: f.owner}
+
+	live := uniqueForkName("legacylive")
+	f.forkableChild(t, live, "", live, f.owner, 1)
+	f.ctrl.st.Insert(&childstore.Session{
+		ChildID: live, Kind: protocol.KindFundi, OwnerUserID: f.owner, Status: protocol.StatusIdle,
+		NoMCP: true, Labels: map[string]string{childstore.LabelRoot: live},
+	})
+	t.Cleanup(func() { f.ctrl.st.Delete(live) })
+	fork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("legacylivefork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: live},
+	})
+	snap := mustSnapshot(t, f.ctrl, fork.ChildID)
+	ck.EqDiff([][]string{{}, {"all"}}, snap.MCPChain, "an in-memory legacy --no-mcp source keeps its restriction")
+	ck.False(mcpdefs.ChainAllowsServer(snap.MCPChain, "linear"), "the legacy source allowed nothing")
+
+	durable := uniqueForkName("legacydurable")
+	convID := f.conversation(t)
+	f.turn(t, convID)
+	ck.Require().NoError(f.store.Upsert(ctx, childstore.ChildRecord{
+		ChildID: durable, OwnerUserID: f.owner, Kind: protocol.KindFundi, ConversationID: convID,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		Labels: map[string]string{childstore.LabelRoot: durable},
+		Config: childstore.ChildConfig{ExtraArgs: []string{"--no-mcp"}},
+	}), "seed the durable legacy source")
+	ck.Require().NoError(f.store.Delete(ctx, durable), "close the durable legacy source")
+	durableFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("legacydurablefork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: durable},
+	})
+	dsnap := mustSnapshot(t, f.ctrl, durableFork.ChildID)
+	ck.EqDiff([][]string{{}, {"all"}}, dsnap.MCPChain, "a durable legacy --no-mcp source derives its restriction")
+	ck.False(mcpdefs.ChainAllowsServer(dsnap.MCPChain, "linear"), "the durable legacy source allowed nothing")
+
+	restricted := uniqueForkName("legacyservers")
+	conv2 := f.conversation(t)
+	f.turn(t, conv2)
+	ck.Require().NoError(f.store.Upsert(ctx, childstore.ChildRecord{
+		ChildID: restricted, OwnerUserID: f.owner, Kind: protocol.KindFundi, ConversationID: conv2,
+		Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+		Labels: map[string]string{childstore.LabelRoot: restricted},
+		Config: childstore.ChildConfig{MCPServers: []string{"lin*"}},
+	}), "seed the durable legacy server list")
+	ck.Require().NoError(f.store.Delete(ctx, restricted), "close it")
+	restrictedFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name: uniqueForkName("legacyserversfork"), Model: "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: restricted},
+	})
+	rsnap := mustSnapshot(t, f.ctrl, restrictedFork.ChildID)
+	ck.EqDiff([][]string{{"lin*"}, {"all"}}, rsnap.MCPChain, "a durable legacy --mcp-servers source derives its restriction")
+	ck.True(mcpdefs.ChainAllowsServer(rsnap.MCPChain, "linear"), "the legacy list still admits its server")
+	ck.False(mcpdefs.ChainAllowsServer(rsnap.MCPChain, "github"), "the legacy list excludes others")
 }

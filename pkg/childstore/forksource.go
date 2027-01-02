@@ -29,7 +29,14 @@ type ForkSource struct {
 	SkillSet     []string
 	// MCPChain is the source's stored server-pattern chain (its ancestor,
 	// preset and own sets). nil is a row from before the chain existed. A
-	// person's fork of a never-edited source appends it as further links, so the
-	// fork keeps the source's MCP restrictions.
+	// person's fork of a never-edited source prepends it as further links, so
+	// the fork keeps the source's MCP restrictions.
 	MCPChain [][]string
+	// MCPConfig, MCPServers, NoMCP and ExtraArgs are the legacy MCP fields of a
+	// row written before the chain existed. A fork derives such a row's chain
+	// from them, exactly as reading the row elsewhere does.
+	MCPConfig  string
+	MCPServers []string
+	NoMCP      bool
+	ExtraArgs  []string
 }
