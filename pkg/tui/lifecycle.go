@@ -285,15 +285,18 @@ func (c *Cockpit) applySettingsOpen(m settingsOpenMsg) tea.Cmd {
 
 type settingsSetMsg struct {
 	origin *settingsForm
-	// originPane, when set, is the checklist modal that issued the write. Its
-	// error is shown there and its success closes it.
-	originPane  *claudeToolsPane
-	childID     string
-	name        string
-	change      settingsChange
-	result      protocol.SettingsResult
-	settingsErr error
-	routingErr  error
+	// originPane, when set, is the claude tool checklist that issued the write.
+	// Its error is shown there and its success closes it.
+	originPane *claudeToolsPane
+	// originAgentPane is the agent tool checklist that issued the write, with
+	// the same error and close handling as originPane.
+	originAgentPane *agentToolsPane
+	childID         string
+	name            string
+	change          settingsChange
+	result          protocol.SettingsResult
+	settingsErr     error
+	routingErr      error
 }
 
 // setSettingsCmd sends the changed rows: first SetSettings for executors,
@@ -301,22 +304,30 @@ type settingsSetMsg struct {
 // non-empty routing delta. A failed SetSettings skips routing, and the message
 // says so.
 func (c *Cockpit) setSettingsCmd(origin *settingsForm, childID, name string, change settingsChange) tea.Cmd {
-	return c.setSettingsCmdFrom(origin, nil, childID, name, change)
+	return c.setSettingsCmdFrom(origin, nil, nil, childID, name, change)
 }
 
-// setClaudeToolsCmd sends a checklist save: SetSettings with only the lists
-// the checklist changed, then the same result handling the settings form uses.
+// setClaudeToolsCmd sends a claude tool checklist save: SetSettings with only
+// the lists the checklist changed, then the same result handling the settings
+// form uses.
 func (c *Cockpit) setClaudeToolsCmd(pane *claudeToolsPane, change settingsChange) tea.Cmd {
-	return c.setSettingsCmdFrom(nil, pane, pane.childID, pane.childName, change)
+	return c.setSettingsCmdFrom(nil, pane, nil, pane.childID, pane.childName, change)
 }
 
-func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToolsPane, childID, name string, change settingsChange) tea.Cmd {
+// setAgentToolsCmd sends an agent tool checklist save: SetSettings with only
+// the sections the checklist changed.
+func (c *Cockpit) setAgentToolsCmd(pane *agentToolsPane, change settingsChange) tea.Cmd {
+	return c.setSettingsCmdFrom(nil, nil, pane, pane.childID, pane.childName, change)
+}
+
+func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToolsPane, originAgentPane *agentToolsPane, childID, name string, change settingsChange) tea.Cmd {
 	return func() tea.Msg {
-		msg := settingsSetMsg{origin: origin, originPane: originPane, childID: childID, name: name, change: change}
+		msg := settingsSetMsg{origin: origin, originPane: originPane, originAgentPane: originAgentPane,
+			childID: childID, name: name, change: change}
 		ctx, cancel := context.WithTimeout(context.Background(), lifecycleTimeout)
 		defer cancel()
 
-		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil || change.providerKeys != nil || change.claudeMCPServers != nil || change.claudeTools != nil {
+		if change.executors != nil || change.secrets != nil || change.notify != nil || change.contextWarning != nil || change.providerKeys != nil || change.claudeMCPServers != nil || change.claudeTools != nil || change.agentTools != nil || change.agentMCPServers != nil || change.agentSkills != nil {
 			req := &rafikiv1.SetSettingsRequest{ChildId: childID}
 			if change.executors != nil {
 				req.Executors = &rafikiv1.StringList{Items: append([]string{}, (*change.executors)...)}
@@ -344,6 +355,15 @@ func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToo
 			}
 			if change.claudeTools != nil {
 				req.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*change.claudeTools)...)}
+			}
+			if change.agentTools != nil {
+				req.Tools = &rafikiv1.StringList{Items: append([]string{}, (*change.agentTools)...)}
+			}
+			if change.agentMCPServers != nil {
+				req.McpServers = &rafikiv1.StringList{Items: append([]string{}, (*change.agentMCPServers)...)}
+			}
+			if change.agentSkills != nil {
+				req.Skills = &rafikiv1.StringList{Items: append([]string{}, (*change.agentSkills)...)}
 			}
 			resp, err := c.client.SetSettings(ctx, connect.NewRequest(req))
 			if err != nil {
@@ -378,6 +398,18 @@ func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToo
 					items := append([]string{}, sr.ClaudeTools.GetItems()...)
 					msg.result.ClaudeTools = &items
 				}
+				if sr.Tools != nil {
+					items := append([]string{}, sr.Tools.GetItems()...)
+					msg.result.ToolSet = &items
+				}
+				if sr.McpServers != nil {
+					items := append([]string{}, sr.McpServers.GetItems()...)
+					msg.result.MCPServerSet = &items
+				}
+				if sr.Skills != nil {
+					items := append([]string{}, sr.Skills.GetItems()...)
+					msg.result.SkillSet = &items
+				}
 				msg.result.Warnings = append([]string{}, sr.GetWarnings()...)
 			}
 		}
@@ -399,7 +431,7 @@ func (c *Cockpit) setSettingsCmdFrom(origin *settingsForm, originPane *claudeToo
 // the form on full success, and on either failure keeps the form open with the
 // landed rows adopted so a retry sends only what did not land.
 func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
-	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil || m.change.providerKeys != nil || m.change.claudeMCPServers != nil || m.change.claudeTools != nil
+	settingsSent := m.change.executors != nil || m.change.secrets != nil || m.change.notify != nil || m.change.contextWarning != nil || m.change.providerKeys != nil || m.change.claudeMCPServers != nil || m.change.claudeTools != nil || m.change.agentTools != nil || m.change.agentMCPServers != nil || m.change.agentSkills != nil
 	routingSent := m.change.routing != ""
 
 	if settingsSent && m.settingsErr == nil {
@@ -410,7 +442,7 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 		}
 		// A checklist save over an open settings form keeps that form's
 		// summaries in step with what was stored.
-		if m.originPane != nil && c.settingsForm != nil && c.settingsForm.childID == m.childID {
+		if (m.originPane != nil || m.originAgentPane != nil) && c.settingsForm != nil && c.settingsForm.childID == m.childID {
 			c.settingsForm.adoptSettingsResult(m.result)
 		}
 	}
@@ -422,10 +454,13 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 		if m.originPane != nil && c.claudeTools == m.originPane {
 			c.claudeTools = nil
 		}
+		if m.originAgentPane != nil && c.agentTools == m.originAgentPane {
+			c.agentTools = nil
+		}
 		if len(m.result.Warnings) > 0 {
-			// The stored change applies later (claude's background tasks are
-			// still running); say so in the notice the form and the checklist
-			// both show.
+			// The stored change applies later (a running agent's tasks or turn,
+			// or a frame that could not be sent); say so in the notice the form
+			// and the checklist both show.
 			c.setNotice("settings updated for " + m.name + "; " + strings.Join(m.result.Warnings, "; "))
 		} else {
 			c.setNotice("settings updated for " + m.name)
@@ -450,6 +485,15 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 			m.originPane.err = trimRPCError(m.routingErr)
 		}
 	}
+	if m.originAgentPane != nil {
+		m.originAgentPane.busy = false
+		m.originAgentPane.confirm = false
+		if m.settingsErr != nil {
+			m.originAgentPane.err = trimRPCError(m.settingsErr)
+		} else if m.routingErr != nil {
+			m.originAgentPane.err = trimRPCError(m.routingErr)
+		}
+	}
 
 	var parts []string
 	if settingsSent {
@@ -458,6 +502,10 @@ func (c *Cockpit) applySettingsSet(m settingsSetMsg) {
 		if m.originPane != nil {
 			failed = "Claude tools failed: "
 			applied = "Claude tools applied"
+		}
+		if m.originAgentPane != nil {
+			failed = "tools failed: "
+			applied = "tools applied"
 		}
 		if m.settingsErr != nil {
 			parts = append(parts, failed+trimRPCError(m.settingsErr))

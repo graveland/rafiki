@@ -157,6 +157,246 @@ func boxGlyph(s boxState) string {
 	}
 }
 
+// ── shared checklist drawing and input ──────────────────────────────────────
+//
+// Both checklists (Claude Code's own tools and a rafiki agent's tools, servers
+// and skills) draw the same panel: a badge title, a wrapped footer and a
+// windowed body of rows. The rows share a cursor edge, an optional expand
+// marker, a box state, a name and dim details. These helpers are that code;
+// each pane owns only its rows, its choice and its keys.
+
+// checklistName styles a row's name when the cursor rests on that row.
+func checklistName(cursor bool, name string) string {
+	if cursor {
+		return styleRailFocused.Render(name)
+	}
+	return name
+}
+
+// checklistRow draws one checklist row from its parts: the cursor edge, the
+// prefix (a server's expand marker, or indentation under one), the box state,
+// the name and any dim details after it.
+func checklistRow(cursor bool, prefix string, state boxState, name string, details ...string) string {
+	lead := "  "
+	if cursor {
+		lead = styleFocusEdge.Render("▌ ")
+	}
+	line := lead + prefix + boxGlyph(state) + " " + name
+	for _, d := range details {
+		if d == "" {
+			continue
+		}
+		line += "  " + dim(d)
+	}
+	return line
+}
+
+// checklistExpandMarker is a server row's expand marker: a triangle when the
+// server's tools are listed, blank otherwise.
+func checklistExpandMarker(hasTools, expanded bool) string {
+	if !hasTools {
+		return "  "
+	}
+	if expanded {
+		return "▾ "
+	}
+	return "▸ "
+}
+
+// checklistTokenEstimate is the size as an estimated token count: four bytes to
+// one token.
+func checklistTokenEstimate(bytes int64) string {
+	return "~" + fmtTok(bytes/4)
+}
+
+// checklistPanelRow is one already-drawn body row and the section it is in.
+type checklistPanelRow struct {
+	section int
+	text    string
+}
+
+// checklistPanel is a checklist modal's body: the state it is in (loading, no
+// listing, or rows), its filter, its rows and the window it scrolls in.
+type checklistPanel struct {
+	width     int
+	height    int
+	cur       int
+	top       *int
+	loading   bool
+	noListing bool
+	asking    string
+	err       string
+	filter    string
+	filtering bool
+	rows      []checklistPanelRow
+	// sectionTitles names the sections that draw a heading, and sectionOrder
+	// is the order those headings appear in. A titled section with no rows
+	// still draws its heading below the rows, as the claude checklist has
+	// always drawn Built-in tools.
+	sectionTitles map[int]string
+	sectionOrder  []int
+}
+
+// lines draws the body: the asking line while a listing runs, the error or
+// asking line with no listing, or the error, filter line and rows with their
+// section headings.
+func (o checklistPanel) lines() []string {
+	switch {
+	case o.loading:
+		var rows []string
+		for _, row := range foldToWidth(sanitizeControlChars(o.asking), o.width) {
+			rows = append(rows, dim(row))
+		}
+		return rows
+	case o.noListing:
+		if o.err != "" {
+			var rows []string
+			for _, row := range foldToWidth(sanitizeControlChars("✗ "+o.err), o.width) {
+				rows = append(rows, styleError.Render(row))
+			}
+			return rows
+		}
+		return []string{dim(clip(o.asking, o.width))}
+	}
+	if o.height <= 0 {
+		return nil
+	}
+	var all []string
+	var rowLines []int
+	add := func(s string) {
+		all = append(all, s)
+	}
+	if o.err != "" {
+		add(styleError.Render(clip("✗ "+o.err, o.width)))
+		add("")
+	}
+	if o.filtering || o.filter != "" {
+		shown := sanitizeControlChars(o.filter)
+		if o.filtering {
+			shown += "▏"
+		}
+		add(clip(dim("Filter: ")+shown, o.width))
+	}
+	if len(o.rows) == 0 {
+		add(dim("  no rows"))
+	}
+	titled := map[int]bool{}
+	for _, r := range o.rows {
+		if title, ok := o.sectionTitles[r.section]; ok && !titled[r.section] {
+			if len(all) > 0 {
+				add("")
+			}
+			add(styleRailFocused.Render(title))
+			titled[r.section] = true
+		}
+		rowLines = append(rowLines, len(all))
+		add(clip(r.text, o.width))
+	}
+	for _, section := range o.sectionOrder {
+		if title, ok := o.sectionTitles[section]; ok && !titled[section] {
+			if len(all) > 0 {
+				add("")
+			}
+			add(styleRailFocused.Render(title))
+		}
+	}
+	return checklistWindowLines(all, rowLines, o.cur, o.height, o.top)
+}
+
+// checklistWindowLines returns the visible slice of all, following the cursor
+// row the same way the context pane and the rail do.
+func checklistWindowLines(all []string, rowLines []int, cur, bodyHeight int, top *int) []string {
+	cursorLine := -1
+	if cur >= 0 && cur < len(rowLines) {
+		cursorLine = rowLines[cur]
+	}
+	if bodyHeight <= 0 {
+		return nil
+	}
+	if len(all) <= bodyHeight {
+		*top = 0
+		return all
+	}
+	newTop, vis := railWindow(len(all), cursorLine, *top, bodyHeight)
+	*top = newTop
+	end := min(len(all), newTop+vis)
+	out := make([]string, 0, vis+2)
+	out = append(out, contextScrollMarker("↑", newTop))
+	out = append(out, all[newTop:end]...)
+	out = append(out, contextScrollMarker("↓", len(all)-end))
+	return out
+}
+
+// checklistFooterRow wraps one footer sentence to the panel's width and styles
+// each row, so a narrow terminal still shows the whole sentence instead of
+// clipping the keys or the cost line away.
+func checklistFooterRow(footer *[]string, width int, text string, render func(string) string) {
+	for _, row := range foldToWidth(sanitizeControlChars(text), width) {
+		*footer = append(*footer, render(row))
+	}
+}
+
+// checklistScreen assembles a checklist modal's badge title, body and footer
+// into one screen, padding the body so the footer sits at the bottom.
+func checklistScreen(title string, body, footer []string, width, height int) string {
+	lines := []string{styleFocusBadge.Render(clip(sanitizeControlChars(title), width))}
+	lines = append(lines, body...)
+	for len(lines) < height-len(footer) {
+		lines = append(lines, "")
+	}
+	lines = append(lines, footer[:min(len(footer), max(0, height-1))]...)
+	return strings.Join(lines, "\n")
+}
+
+// checklistFilterKey applies one keystroke to a checklist's filter line while
+// it is being edited. It reports esc on an empty filter, which closes the
+// pane; every other key is consumed by the filter.
+func checklistFilterKey(msg tea.KeyPressMsg, filter *string, filtering *bool, cur *int) (closed bool) {
+	switch msg.String() {
+	case "esc":
+		if *filter != "" {
+			*filter = ""
+			*filtering = false
+			*cur = 0
+			return false
+		}
+		return true
+	case "enter":
+		*filtering = false
+		return false
+	case "backspace":
+		runes := []rune(*filter)
+		if len(runes) > 0 {
+			*filter = string(runes[:len(runes)-1])
+			*cur = 0
+		}
+		return false
+	case "space":
+		*filter += " "
+		*cur = 0
+		return false
+	}
+	if msg.Mod&(tea.ModCtrl|tea.ModAlt) != 0 {
+		return false
+	}
+	if text := msg.Text; text != "" {
+		*filter += text
+		*cur = 0
+	}
+	return false
+}
+
+// checklistFilterPaste adds a bracketed paste to a checklist's filter line
+// while it is being edited and swallows it otherwise.
+func checklistFilterPaste(content string, filter *string, filtering bool, cur *int) tea.Cmd {
+	if !filtering {
+		return nil
+	}
+	*filter += strings.ReplaceAll(normalizeNewlines(content), "\n", " ")
+	*cur = 0
+	return nil
+}
+
 // claudeToolsChoice is the checklist's working choice over one listing. The
 // All flags are the untouched "everything" state (stored absent or ["all"]);
 // once the operator changes anything they are false and the explicit maps hold
@@ -1276,65 +1516,28 @@ func claudeServerBytes(srv *rafikiv1.ClaudeMcpServer) int64 {
 	return total
 }
 
-// claudeTokenEstimate is the size as an estimated token count: four bytes to
-// one token.
-func claudeTokenEstimate(bytes int64) string {
-	return "~" + fmtTok(bytes/4)
-}
-
 func (p *claudeToolsPane) rowLine(r claudeToolsRow, cursor bool) string {
-	lead := "  "
-	if cursor {
-		lead = styleFocusEdge.Render("▌ ")
-	}
 	switch r.kind {
 	case claudeRowServer:
-		marker := "  "
-		if len(r.server.GetTools()) > 0 {
-			if p.expanded[r.server.GetName()] {
-				marker = "▾ "
-			} else {
-				marker = "▸ "
-			}
-		}
-		name := claudeServerShortName(r.server)
-		if cursor {
-			name = styleRailFocused.Render(name)
-		}
-		line := lead + marker + boxGlyph(p.sel.serverState(r.server)) + " " + name
+		marker := checklistExpandMarker(len(r.server.GetTools()) > 0, p.expanded[r.server.GetName()])
+		name := checklistName(cursor, claudeServerShortName(r.server))
 		if len(r.server.GetTools()) > 0 {
 			counts := fmt.Sprintf("%d/%d tools", p.sel.selectedToolCount(r.server), len(r.server.GetTools()))
-			return line + "  " + dim(counts) + "  " + dim(claudeTokenEstimate(r.size))
+			return checklistRow(cursor, marker, p.sel.serverState(r.server), name, counts, checklistTokenEstimate(r.size))
 		}
 		status := r.server.GetStatus()
 		if status == "" {
 			status = "no tools"
 		}
-		return line + "  " + dim(sanitizeControlChars(status))
+		return checklistRow(cursor, marker, p.sel.serverState(r.server), name, sanitizeControlChars(status))
 	case claudeRowTool:
-		name := sanitizeControlChars(r.tool)
-		if cursor {
-			name = styleRailFocused.Render(name)
-		}
-		return lead + "    " + boxGlyph(p.sel.toolState(r.server, r.tool)) + " " + name + "  " + dim(claudeTokenEstimate(r.size))
+		return checklistRow(cursor, "    ", p.sel.toolState(r.server, r.tool),
+			checklistName(cursor, sanitizeControlChars(r.tool)), checklistTokenEstimate(r.size))
 	case claudeRowBuiltin:
-		name := sanitizeControlChars(r.builtin)
-		if cursor {
-			name = styleRailFocused.Render(name)
-		}
-		return lead + boxGlyph(p.sel.builtinState(r.builtin)) + " " + name + "  " + dim(claudeTokenEstimate(r.size))
-	case claudeRowNotHereServer:
-		name := sanitizeControlChars(r.entry)
-		if cursor {
-			name = styleRailFocused.Render(name)
-		}
-		return lead + boxGlyph(boxOn) + " " + name + "  " + dim("not here")
-	case claudeRowNotHereTool:
-		name := sanitizeControlChars(r.entry)
-		if cursor {
-			name = styleRailFocused.Render(name)
-		}
-		return lead + boxGlyph(boxOn) + " " + name + "  " + dim("not here")
+		return checklistRow(cursor, "", p.sel.builtinState(r.builtin),
+			checklistName(cursor, sanitizeControlChars(r.builtin)), checklistTokenEstimate(r.size))
+	case claudeRowNotHereServer, claudeRowNotHereTool:
+		return checklistRow(cursor, "", boxOn, checklistName(cursor, sanitizeControlChars(r.entry)), "not here")
 	}
 	return ""
 }
@@ -1410,7 +1613,7 @@ func claudeAgoLabel(at, now time.Time) string {
 
 func (p *claudeToolsPane) statusLine() string {
 	line := fmt.Sprintf("%d of %d tools chosen, %s tokens estimated",
-		p.sel.totalChosen(), p.sel.totalListed(), claudeTokenEstimate(p.sel.chosenBytes()))
+		p.sel.totalChosen(), p.sel.totalListed(), checklistTokenEstimate(p.sel.chosenBytes()))
 	if age := p.listedAge(); age != "" {
 		line += " · listed " + age
 	}
@@ -1420,15 +1623,11 @@ func (p *claudeToolsPane) statusLine() string {
 func (p *claudeToolsPane) view(width, height int) string {
 	width = max(1, width)
 	height = max(1, height)
-	header := styleFocusBadge.Render(clip(sanitizeControlChars(p.title()), width))
-	lines := []string{header}
 	var footer []string
 	// Footer sentences WRAP rather than clip: a narrow terminal must still
 	// show ctrl+s and the whole restart cost sentence.
 	addFooter := func(text string, render func(string) string) {
-		for _, row := range foldToWidth(sanitizeControlChars(text), width) {
-			footer = append(footer, render(row))
-		}
+		checklistFooterRow(&footer, width, text, render)
 	}
 	switch {
 	case p.loading:
@@ -1446,98 +1645,32 @@ func (p *claudeToolsPane) view(width, height int) string {
 		}
 		addFooter(p.statusLine(), dim)
 	}
-	bodyHeight := max(0, height-len(lines)-len(footer))
-	lines = append(lines, p.bodyLines(width, bodyHeight)...)
-	for len(lines) < height-len(footer) {
-		lines = append(lines, "")
-	}
-	lines = append(lines, footer[:min(len(footer), max(0, height-1))]...)
-	return strings.Join(lines, "\n")
+	body := checklistPanel{
+		width:         width,
+		height:        max(0, height-1-len(footer)),
+		cur:           p.cur,
+		top:           &p.top,
+		loading:       p.loading,
+		noListing:     p.resp == nil,
+		asking:        p.askingLine(),
+		err:           p.err,
+		filter:        p.filter,
+		filtering:     p.filtering,
+		rows:          p.drawnRows(),
+		sectionTitles: map[int]string{claudeToolsSectionBuiltins: "Built-in tools"},
+		sectionOrder:  []int{claudeToolsSectionServers, claudeToolsSectionBuiltins},
+	}.lines()
+	return checklistScreen(p.title(), body, footer, width, height)
 }
 
-func (p *claudeToolsPane) bodyLines(width, bodyHeight int) []string {
-	switch {
-	case p.loading:
-		var rows []string
-		for _, row := range foldToWidth(sanitizeControlChars(p.askingLine()), width) {
-			rows = append(rows, dim(row))
-		}
-		return rows
-	case p.resp == nil:
-		if p.err != "" {
-			var rows []string
-			for _, row := range foldToWidth(sanitizeControlChars("✗ "+p.err), width) {
-				rows = append(rows, styleError.Render(row))
-			}
-			return rows
-		}
-		return []string{dim(clip(p.askingLine(), width))}
-	}
-	if bodyHeight <= 0 {
-		return nil
-	}
-	var all []string
-	var rowLines []int
-	add := func(s string) {
-		all = append(all, s)
-	}
-	if p.err != "" {
-		add(styleError.Render(clip("✗ "+p.err, width)))
-		add("")
-	}
-	if p.filtering || p.filter != "" {
-		shown := sanitizeControlChars(p.filter)
-		if p.filtering {
-			shown += "▏"
-		}
-		add(clip(dim("Filter: ")+shown, width))
-	}
+// drawnRows is the pane's rows as the shared panel body draws them, the
+// cursor's row already styled.
+func (p *claudeToolsPane) drawnRows() []checklistPanelRow {
 	rows := p.rows()
-	if len(rows) == 0 {
-		add(dim("  no rows"))
-	}
-	builtinHeader := false
+	out := make([]checklistPanelRow, 0, len(rows))
 	for i, r := range rows {
-		if r.section == claudeToolsSectionBuiltins && !builtinHeader {
-			if len(all) > 0 {
-				add("")
-			}
-			add(styleRailFocused.Render("Built-in tools"))
-			builtinHeader = true
-		}
-		rowLines = append(rowLines, len(all))
-		add(clip(p.rowLine(r, i == p.cur), width))
+		out = append(out, checklistPanelRow{section: r.section, text: p.rowLine(r, i == p.cur)})
 	}
-	if !builtinHeader {
-		if len(all) > 0 {
-			add("")
-		}
-		add(styleRailFocused.Render("Built-in tools"))
-	}
-	return p.windowLines(all, rowLines, bodyHeight)
-}
-
-// windowLines returns the visible slice of all, following the cursor row the
-// same way the context pane and the rail do.
-func (p *claudeToolsPane) windowLines(all []string, rowLines []int, bodyHeight int) []string {
-	cursorLine := -1
-	if p.cur >= 0 && p.cur < len(rowLines) {
-		cursorLine = rowLines[p.cur]
-	}
-	if bodyHeight <= 0 {
-		return nil
-	}
-	if len(all) <= bodyHeight {
-		p.top = 0
-		return all
-	}
-	top, vis := railWindow(len(all), cursorLine, p.top, bodyHeight)
-	p.top = top
-	end := min(len(all), top+vis)
-	out := make([]string, 0, vis+2)
-	out = append(out, contextScrollMarker("↑", top))
-	out = append(out, all[top:end]...)
-	out = append(out, contextScrollMarker("↓", len(all)-end))
 	return out
 }
 
@@ -1583,37 +1716,8 @@ func (c *Cockpit) handleClaudeToolsKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	if p.filtering {
-		switch key {
-		case "esc":
-			if p.filter != "" {
-				p.filter = ""
-				p.filtering = false
-				p.cur = 0
-			} else {
-				c.closeClaudeTools()
-			}
-			return nil
-		case "enter":
-			p.filtering = false
-			return nil
-		case "backspace":
-			runes := []rune(p.filter)
-			if len(runes) > 0 {
-				p.filter = string(runes[:len(runes)-1])
-				p.cur = 0
-			}
-			return nil
-		case "space":
-			p.filter += " "
-			p.cur = 0
-			return nil
-		}
-		if msg.Mod&(tea.ModCtrl|tea.ModAlt) != 0 {
-			return nil
-		}
-		if text := msg.Text; text != "" {
-			p.filter += text
-			p.cur = 0
+		if checklistFilterKey(msg, &p.filter, &p.filtering, &p.cur) {
+			c.closeClaudeTools()
 		}
 		return nil
 	}
@@ -1830,10 +1934,5 @@ func (p *claudeToolsPane) selectNoneInSection() {
 // paste delivers a bracketed paste to the filter while it is being edited and
 // swallows it otherwise.
 func (p *claudeToolsPane) paste(content string) tea.Cmd {
-	if !p.filtering {
-		return nil
-	}
-	p.filter += strings.ReplaceAll(normalizeNewlines(content), "\n", " ")
-	p.cur = 0
-	return nil
+	return checklistFilterPaste(content, &p.filter, p.filtering, &p.cur)
 }

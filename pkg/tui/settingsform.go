@@ -20,8 +20,9 @@ import (
 
 // settingsForm is the modal shown by `e` on the agents pane: the child's
 // executor set, secret set, notify policy, context warning level, routing
-// delta, provider key selection and, for a claude agent, its one row for
-// Claude Code's own tools.
+// delta, provider key selection, the rafiki agent's tools (a fundi agent's
+// Tools row and a claude agent's Rafiki MCP servers row) and, for a claude
+// agent, its one row for Claude Code's own tools.
 //
 // Rows 1-4 ride the SetSettings RPC; the routing row rides the existing
 // SetRouting RPC as a delta. The original rows are what params compares
@@ -39,7 +40,12 @@ type settingsChange struct {
 	// settings form's own rows are a read-only summary that opens it.
 	claudeMCPServers *[]string
 	claudeTools      *[]string
-	routing          string
+	// agentTools, agentMCPServers and agentSkills ride only from the agent
+	// tool checklist: SetSettings' tools, mcp_servers and skills lists.
+	agentTools      *[]string
+	agentMCPServers *[]string
+	agentSkills     *[]string
+	routing         string
 }
 
 const (
@@ -50,6 +56,8 @@ const (
 	settingsFieldRouting
 	settingsFieldProviderKeys
 	settingsFieldClaudeTools
+	settingsFieldAgentMCPServers
+	settingsFieldAgentTools
 	settingsFieldCount
 )
 
@@ -84,8 +92,10 @@ type settingsForm struct {
 	origClaudeTools           []string
 	origClaudeToolsKnown      bool
 	// claude is true for a claude kind, which is the only kind that shows the
-	// two Claude rows.
+	// two Claude rows; fundi is true for a fundi kind (or a legacy row with an
+	// empty kind), the only kind whose rafiki tools can be listed and edited.
 	claude bool
+	fundi  bool
 	// machine names the executor the child runs on, for the checklist's asking
 	// line. The caller may refine it from the home executor label.
 	machine string
@@ -126,6 +136,7 @@ func newSettingsForm(childID, childName string, node rail.Node, names map[string
 		origClaudeTools:           append([]string{}, node.ClaudeTools...),
 		origClaudeToolsKnown:      node.ClaudeToolsKnown,
 		claude:                    node.Kind == protocol.KindClaude,
+		fundi:                     node.Kind == protocol.KindFundi || node.Kind == "",
 		currentRouting:            node.Routing,
 		names:                     names,
 		reverse:                   map[string]string{},
@@ -221,8 +232,8 @@ func (f *settingsForm) executorCandidates() []string {
 	return out
 }
 
-// focused is the row that receives keys and pastes. The claude summary rows
-// own no text, so they return nil: their keys are handled by the modal path.
+// focused is the row that receives keys and pastes. The checklist rows own no
+// text, so they return nil: their keys are handled by the modal path.
 func (f *settingsForm) focused() *textinput.Model {
 	switch f.focus {
 	case settingsFieldSecrets:
@@ -235,7 +246,7 @@ func (f *settingsForm) focused() *textinput.Model {
 		return &f.routing
 	case settingsFieldProviderKeys:
 		return &f.providerKeys
-	case settingsFieldClaudeTools:
+	case settingsFieldClaudeTools, settingsFieldAgentMCPServers, settingsFieldAgentTools:
 		return nil
 	}
 	return &f.executors
@@ -244,8 +255,10 @@ func (f *settingsForm) focused() *textinput.Model {
 // fieldVisible reports whether a row is on screen for this child's kind.
 func (f *settingsForm) fieldVisible(field int) bool {
 	switch field {
-	case settingsFieldClaudeTools:
+	case settingsFieldClaudeTools, settingsFieldAgentMCPServers:
 		return f.claude
+	case settingsFieldAgentTools:
+		return f.fundi
 	}
 	return true
 }
@@ -495,11 +508,15 @@ func (f *settingsForm) view(width, height int) string {
 	body += f.routing.View()
 	body += "\n" + styleMeta.Render("provider keys") + "\n" + f.providerKeys.View()
 	if f.claude {
+		body += "\n" + styleMeta.Render("Rafiki MCP servers") + "\n" + f.checklistRowHint(settingsFieldAgentMCPServers)
 		summary := f.claudeToolsSummary()
 		if f.focus == settingsFieldClaudeTools {
 			summary = styleRailFocused.Render(summary)
 		}
 		body += "\n" + styleMeta.Render("Claude's own tools") + "\n" + summary
+	}
+	if f.fundi {
+		body += "\n" + styleMeta.Render("Tools") + "\n" + f.checklistRowHint(settingsFieldAgentTools)
 	}
 	if f.err != "" {
 		body += "\n" + styleMeta.Render(f.err)
@@ -537,8 +554,11 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 		if f.busy {
 			return c, nil
 		}
-		if f.focus == settingsFieldClaudeTools {
+		switch f.focus {
+		case settingsFieldClaudeTools:
 			return c, c.openClaudeToolsFromSettings(f)
+		case settingsFieldAgentMCPServers, settingsFieldAgentTools:
+			return c, c.openAgentToolsFromSettings(f)
 		}
 		change, problem := f.params()
 		if problem != "" {
@@ -560,6 +580,16 @@ func (c *Cockpit) handleSettingsFormKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd
 	var cmd tea.Cmd
 	*in, cmd = in.Update(msg)
 	return c, cmd
+}
+
+// checklistRowHint is the checklist rows' value line: the checklist itself
+// shows the lists, so the form only names the key that opens it.
+func (f *settingsForm) checklistRowHint(field int) string {
+	hint := "(⏎ to choose)"
+	if f.focus == field {
+		return styleRailFocused.Render(hint)
+	}
+	return hint
 }
 
 // claudeToolsSummary draws the single "Claude's own tools" row's summary of

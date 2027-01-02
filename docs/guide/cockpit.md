@@ -162,7 +162,7 @@ unaffected — it still stops the turn.
 | `l` | Protect the agent from being closed, or clear that. A protected row shows a raised `ᴸ`; it can still be stopped and resumed, and `x` on an exited one says so instead of asking |
 | `r` | Resume an exited agent (a live one is left alone) |
 | `b` | Set the agent's cost budget and live-agent cap |
-| `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta, and for a claude agent choose Claude Code's own servers and built-in tools |
+| `e` | Edit the agent's executor set, secret set, notify policy, context warning level and routing delta; choose a fundi agent's rafiki tools, MCP servers and skills, a claude agent's rafiki MCP servers, or a claude agent's own Claude Code servers and built-in tools |
 | `c` | Show what fills the agent's context: free space, the warning threshold, overhead and conversation groups, an expanded group's items, and the largest blocks of the last request (estimates; `r` reloads, `⏎` expands a group, `t` opens the tool checklist at one of Claude Code's own tool groups) |
 | `R` | Rename the agent |
 | `f` | Fork the agent into a new conversation that borrows its history |
@@ -215,6 +215,23 @@ again at full price; `esc` closes without saving. A selected name the listing
 does not have stays as a `not here` row, so saving never drops it. The same
 checklist opens from `t` on one of Claude Code's own tool groups in the context
 view.
+
+For a **fundi** agent the settings modal has a **Tools** row, and for a
+**claude** agent a **Rafiki MCP servers** row beside its **Claude's own tools**
+row. `⏎` on either opens the **agent tool checklist**, the same modal as the
+Claude tool checklist with the same keys, three box states, sizes, filter,
+refresh, section switch and total. It lists `MCP servers`, `Built-in tools` and
+`Skills` for a fundi agent; a claude agent reaches rafiki's servers through the
+gateway, so its checklist has the `MCP servers` section alone. A server with no
+known tool list shows `size not known` and can be chosen whole; `r` lists again
+and shows why a server could not be listed. `ctrl+s` sends only the sections
+that changed, after a confirmation: a fundi edit reads `Applies when this turn
+ends. Removed tools use context until the next compaction.`, while a claude
+edit reads `Claude restarts when this turn ends and reads the conversation
+again at full price.` A chosen name the listing does not have stays as a `not
+here` row; a stored pattern such as `lin*` is shown by the servers and tools it
+matches and is sent unchanged while its section is untouched. Warnings the
+daemon returns are shown in the notice, as for the other settings.
 
 The **spawn form** (`n`) has the same row for a claude agent, under the same
 condition as **workspace tools**. It takes no text: it shows what an agent
