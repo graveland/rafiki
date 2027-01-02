@@ -133,11 +133,15 @@ func opaqueBlock(raw json.RawMessage, toolTimes map[string]conv.ToolTime) (*rafi
 		if err := json.Unmarshal(raw, &b); err != nil {
 			return nil, false
 		}
+		// The same unwrap the typed arm applies: a block kept verbatim keeps
+		// call_tool as its stored name, and a reader is shown the tool the call
+		// named whichever form the block arrived in.
+		name, input, _ := calltool.Unwrap(b.Name, b.Input)
 		return &rafikiv1.ContentBlock{Block: &rafikiv1.ContentBlock_ToolUse{
 			ToolUse: &rafikiv1.ToolUseBlock{
 				Id:        b.ID,
-				Name:      b.Name,
-				InputJson: inputJSON(b.Input),
+				Name:      name,
+				InputJson: inputJSON(input),
 			},
 		}}, true
 	case "tool_result":

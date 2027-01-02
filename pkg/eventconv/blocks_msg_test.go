@@ -166,6 +166,42 @@ func TestBlocksFromMsgRendersEveryKind(t *testing.T) {
 	c.EqDeep(png1x1Bytes(t), img.GetData(), "image bytes")
 }
 
+// TestOpaqueCallToolBlockShowsTheToolItNames pins the same unwrap on the arm
+// that reads a block kept verbatim: an Opaque tool_use names the tool its
+// call_tool payload asked for, with that tool's arguments, and an ordinary
+// opaque tool_use or an unwrappable payload keeps what it holds.
+func TestOpaqueCallToolBlockShowsTheToolItNames(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	msg := msg.Message{Role: msg.Assistant, Content: []msg.Block{
+		msg.Opaque{Provider: msg.DialectAnthropic, Raw: json.RawMessage(
+			`{"type":"tool_use","id":"tu_1","name":"call_tool","input":{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}},"caller":{"type":"direct"}}`)},
+		msg.Opaque{Provider: msg.DialectAnthropic, Raw: json.RawMessage(
+			`{"type":"tool_use","id":"tu_2","name":"bash","input":{"command":"ls"},"caller":{"type":"direct"}}`)},
+		msg.Opaque{Provider: msg.DialectAnthropic, Raw: json.RawMessage(
+			`{"type":"tool_use","id":"tu_3","name":"call_tool","input":{"arguments":{}},"caller":{"type":"direct"}}`)},
+	}}
+
+	blocks := eventconv.BlocksFromMsg(msg)
+
+	c.Require().Len(blocks, 3, "every named opaque block renders")
+	first := blocks[0].GetToolUse()
+	c.Require().NotNil(first, "block 0 is a tool_use")
+	c.Eq("tu_1", first.GetId(), "the id the result answers")
+	c.Eq("mcp__linear__get_issue", first.GetName(), "the tool the call named")
+	c.Eq(`{"id":"LIN-1"}`, first.GetInputJson(), "that tool's arguments")
+
+	plain := blocks[1].GetToolUse()
+	c.Require().NotNil(plain, "block 1 is a tool_use")
+	c.Eq("bash", plain.GetName(), "an ordinary opaque call keeps its name")
+	c.Eq(`{"command":"ls"}`, plain.GetInputJson(), "an ordinary opaque call keeps its arguments")
+
+	broken := blocks[2].GetToolUse()
+	c.Require().NotNil(broken, "block 2 is a tool_use")
+	c.Eq(calltool.Name, broken.GetName(), "an unwrappable opaque call keeps its own name")
+	c.Eq(`{"arguments":{}}`, broken.GetInputJson(), "and its own input")
+}
+
 // TestBlocksFromMsgSkipsPastAnOpaqueBlock pins that a block the proto cannot
 // name is skipped and leaves a gap, so the emitted blocks keep their source
 // indices.

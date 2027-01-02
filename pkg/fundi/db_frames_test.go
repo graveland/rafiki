@@ -594,3 +594,58 @@ func TestDBToPiFrames_CallToolShowsTheRealTool(t *testing.T) {
 	c.Require().Len(plainBlock.Message.Content, 1, "assistant content")
 	c.Eq("bash", plainBlock.Message.Content[0].Name, "an ordinary call keeps its name")
 }
+
+// TestDBToPiFrames_OpaqueCallToolShowsTheRealTool pins the same naming on the
+// arm that reads a block kept verbatim: a stored Opaque call_tool names the
+// tool it asked for in the assistant block and in both tool frames.
+func TestDBToPiFrames_OpaqueCallToolShowsTheRealTool(t *testing.T) {
+	c := assert.NewAborting(t)
+	opaque := func(raw string) msg.Block {
+		return msg.Opaque{Provider: msg.DialectAnthropic, Raw: json.RawMessage(raw)}
+	}
+	nodes := []*conv.Node{
+		transcriptNode(0, assistantMessage(
+			opaque(`{"type":"tool_use","id":"tu1","name":"call_tool","input":{"name":"mcp__linear__get_issue","arguments":{"id":"LIN-1"}},"caller":{"type":"direct"}}`),
+		)),
+		transcriptNode(1, userMessage(
+			opaque(`{"type":"tool_result","tool_use_id":"tu1","content":[{"type":"text","text":"issue LIN-1","citations":[]}]}`),
+		)),
+	}
+
+	frames := DBToPiFramesMessages(nodes)
+	// agent_start
+	//   + message_start(assistant) + message_update + tool_execution_start
+	//   + message_end + tool_execution_end + agent_end
+	c.Require().Len(frames, 7, "frames = %d, want 7", len(frames))
+
+	var block struct {
+		Message struct {
+			Content []struct {
+				Type      string         `json:"type"`
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"content"`
+		} `json:"message"`
+	}
+	c.Require().NoError(json.Unmarshal(frames[1], &block), "frame 1 (message_start)")
+	c.Require().Len(block.Message.Content, 1, "assistant content")
+	c.Eq("toolCall", block.Message.Content[0].Type, "block type")
+	c.Eq("mcp__linear__get_issue", block.Message.Content[0].Name, "an Opaque call_tool names the tool it called")
+	c.Eq("LIN-1", block.Message.Content[0].Arguments["id"], "arguments are that tool's")
+
+	var start struct {
+		Type     string `json:"type"`
+		ToolName string `json:"toolName"`
+	}
+	c.Require().NoError(json.Unmarshal(frames[3], &start), "frame 3 (tool_execution_start)")
+	c.Eq("tool_execution_start", start.Type, "frame 3 type")
+	c.Eq("mcp__linear__get_issue", start.ToolName, "tool_execution_start names the tool the call named")
+
+	var endFrame struct {
+		Type     string `json:"type"`
+		ToolName string `json:"toolName"`
+	}
+	c.Require().NoError(json.Unmarshal(frames[5], &endFrame), "frame 5 (tool_execution_end)")
+	c.Eq("tool_execution_end", endFrame.Type, "frame 5 type")
+	c.Eq("mcp__linear__get_issue", endFrame.ToolName, "tool_execution_end names the tool the call named")
+}
