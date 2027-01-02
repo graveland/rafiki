@@ -149,8 +149,10 @@ type spawnParams struct {
 	// spawn this form issues, resolved daemon-side via Controller.Spawn.
 	preset string
 	// mcpServers is not a form field either: it is the server set the caller
-	// already resolved (preset or profile) and it rides every spawn unchanged.
-	// Nil stays ABSENT (the daemon's default, all); a non-nil empty slice is the
+	// already resolved (preset or profile) and it rides every spawn unchanged,
+	// except a fundi fork, which leaves it off the wire so the daemon copies the
+	// source's edited server set instead of reading it as a stated choice. Nil
+	// stays ABSENT (the daemon's default, all); a non-nil empty slice is the
 	// explicit none.
 	mcpServers *[]string
 	// claudeMCPServers and claudeTools are the lists the operator kept for
@@ -258,7 +260,7 @@ type spawnForm struct {
 	// not an editable field.
 	preset string
 	// mcpServers is the caller's SpawnDefaults.MCPServers, echoed into every
-	// spawn and not an editable field.
+	// spawn but a fundi fork and not an editable field.
 	mcpServers *[]string
 	// err is the daemon's refusal, kept so the form can stay open with the
 	// values still in it. Dismissing a form on failure throws away exactly the

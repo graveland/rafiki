@@ -279,7 +279,7 @@ func (c *Controller) availableSkillNames(ctx context.Context, snap childstore.Sn
 		names[skills.DefaultNamespace+":python-modules"] = true
 	}
 	hasExecutor := c.execPool != nil
-	discovered, err := skills.DiscoverSkills(assembleSkillDirs(snap.Cwd, snap.SkillsDirs, hasExecutor), nil)
+	discovered, err := skills.DiscoverSkills(assembleSkillDirs(snap.Cwd, c.skillDirsForRow(snap), hasExecutor), nil)
 	if err != nil {
 		slog.Warn("skill directories unreadable to check a selection; skipping the skill check",
 			"child", snap.ChildID, "error", err)
@@ -290,14 +290,13 @@ func (c *Controller) availableSkillNames(ctx context.Context, snap childstore.Sn
 	}
 	if hasExecutor {
 		be := c.boundExecutorFor(snap.ChildID)
-		if be == nil {
-			// The workspace lives on an executor this daemon is not bound to,
-			// so its project skills cannot be read here.
+		if be == nil || be.workspaceProject() == nil {
+			// The project snapshot is not loaded on this daemon, so the
+			// workspace's skills cannot be read without asking the executor,
+			// which would publish project instructions as a side effect.
 			return nil, false
 		}
-		rctx, cancel := context.WithTimeout(ctx, skillLookupTimeout)
-		_, remote, err := be.RefreshProjectContext(rctx)
-		cancel()
+		remote, err := be.ProjectSkills(ctx)
 		if err != nil {
 			slog.Warn("workspace skills unreadable to check a selection; skipping the skill check",
 				"child", snap.ChildID, "error", err)
@@ -308,4 +307,16 @@ func (c *Controller) availableSkillNames(ctx context.Context, snap childstore.Sn
 		}
 	}
 	return names, true
+}
+
+// skillDirsForRow is the explicit skill directories a row carries: its stored
+// SkillsDirs plus any --skills-dir in extra_args, read the way the launch reads
+// them.
+func (c *Controller) skillDirsForRow(snap childstore.Snapshot) []string {
+	argv := appendDaemonRef(buildAgentArgv(resumeRequestFromSnapshot(snap, ""), snap.ChildID, c.stateDir), snap.ChildID)
+	flags, err := parseAgentFlags(argv[1:])
+	if err != nil {
+		return copySetList(snap.SkillsDirs)
+	}
+	return flags.skillsDir
 }

@@ -541,3 +541,34 @@ func TestClaudePinsReinjectionRetriesWhenFramingCheckFails(t *testing.T) {
 	text, _ = next(t.Context(), pins.MaxRenderedBytes+512)
 	a.Eq("", text)
 }
+
+// TestPinMemoryReadNowHonoursExtraArgsTools pins that the mounted MCP face's
+// memory-read check applies the row's agent flags (--tools, --no-builtin-tools)
+// beneath the operator's stored selection, exactly as the launch parses them.
+func TestPinMemoryReadNowHonoursExtraArgsTools(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := &Controller{recall: &recallRuntime{}}
+	base := childstore.Snapshot{ChildID: "c_kid", Kind: protocol.KindFundi, Model: "anthropic/claude-sonnet-4-5"}
+	ck.True(c.pinMemoryReadNow(base), "the default allows memory_get")
+	for _, tc := range []struct {
+		extra []string
+		want  bool
+	}{
+		{[]string{"--no-builtin-tools"}, false},
+		{[]string{"--tools", "bash"}, false},
+		{[]string{"--tools", "bash,memory_get"}, true},
+	} {
+		snap := base
+		snap.ExtraArgs = tc.extra
+		ck.Eq(tc.want, c.pinMemoryReadNow(snap), "extra_args %v", tc.extra)
+	}
+	// The operator's stored selection outranks the flags it replaces.
+	edited := base
+	edited.ExtraArgs = []string{"--tools", "bash"}
+	edited.ToolSet = []string{"all"}
+	ck.True(c.pinMemoryReadNow(edited), "the stored selection all outranks --tools")
+	edited.ToolSet = []string{"read"}
+	ck.False(c.pinMemoryReadNow(edited), "a stored tools list without memory_get denies it")
+	// Without recall wired the read is never granted.
+	ck.False((&Controller{}).pinMemoryReadNow(base), "no recall means no memory read")
+}

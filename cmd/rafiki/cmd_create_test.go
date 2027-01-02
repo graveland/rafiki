@@ -1629,6 +1629,29 @@ func (s *createStubControl) GetPreset(
 	return connect.NewResponse(&rafikiv1.GetPresetResponse{Rows: []*rafikiv1.PresetRow{s.preset}}), nil
 }
 
+// GetChild answers a fork source lookup: an id the create names, with no
+// recorded turns so the fork fit is unknown and no event replay is needed.
+func (s *createStubControl) GetChild(
+	_ context.Context, req *connect.Request[rafikiv1.GetChildRequest],
+) (*connect.Response[rafikiv1.GetChildResponse], error) {
+	return connect.NewResponse(&rafikiv1.GetChildResponse{
+		Child: &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId(), Kind: protocol.KindFundi},
+	}), nil
+}
+
+// ListModels and ModelInfo answer the fork fit lookup with an unknown window.
+func (s *createStubControl) ListModels(
+	context.Context, *connect.Request[rafikiv1.ListModelsRequest],
+) (*connect.Response[rafikiv1.ListModelsResponse], error) {
+	return connect.NewResponse(&rafikiv1.ListModelsResponse{}), nil
+}
+
+func (s *createStubControl) ModelInfo(
+	_ context.Context, req *connect.Request[rafikiv1.ModelInfoRequest],
+) (*connect.Response[rafikiv1.ModelInfoResponse], error) {
+	return connect.NewResponse(&rafikiv1.ModelInfoResponse{Model: req.Msg.GetModel()}), nil
+}
+
 func (s *createStubControl) Spawn(
 	_ context.Context, req *connect.Request[rafikiv1.SpawnRequest],
 ) (*connect.Response[rafikiv1.SpawnResponse], error) {
@@ -2508,4 +2531,61 @@ func TestCreateClaudeToolFlagsWithInteractiveOpenTheFormPrefilled(t *testing.T) 
 	c.Len(*d.ClaudeTools, 0, "a declared none carries no items")
 	c.Nil(createFormDefaults(protocol.SpawnRequest{Kind: protocol.KindClaude}).ClaudeMCPServers,
 		"an absent declaration stays absent")
+}
+
+// TestResolveCreateMCPServersForkOmitsProfileAndPresetSets pins F4: a fundi
+// fork or switch sends only an explicit --mcp-servers, because the daemon
+// copies the source's edited server set and a profile- or preset-derived choice
+// would count as the caller stating that choice and drop that edit. Non-fork
+// spawns, claude forks and script children keep their existing chains.
+func TestResolveCreateMCPServersForkOmitsProfileAndPresetSets(t *testing.T) {
+	c := assert.NewAborting(t)
+	profileSet := []string{"github"}
+	presetSet := []string{"work-*"}
+	flag := []string{"linear-*"}
+	none := []string{}
+	for _, req := range []protocol.SpawnRequest{
+		{Kind: protocol.KindFundi, ForkFrom: &protocol.ForkFrom{ChildID: "c_src"}},
+		{Kind: protocol.KindFundi, FromTag: "point"},
+	} {
+		c.Nil(resolveCreateMCPServers(req, nil, nil, false, &profileSet), "a fundi fork sends no profile set")
+		c.Nil(resolveCreateMCPServers(req, nil, presetSet, true, &profileSet), "a fundi fork sends no preset set")
+		c.EqDeep(flag, resolveCreateMCPServers(req, &flag, presetSet, true, &profileSet), "an explicit flag rides the fork")
+		got := resolveCreateMCPServers(req, &none, nil, false, &profileSet)
+		c.Require().NotNil(got, "an explicit none rides the fork as present-empty")
+		c.Empty(got, "none carries no items")
+	}
+	plain := protocol.SpawnRequest{Kind: protocol.KindFundi}
+	c.EqDeep(profileSet, resolveCreateMCPServers(plain, nil, nil, false, &profileSet), "an ordinary spawn keeps the profile set")
+	c.Nil(resolveCreateMCPServers(plain, nil, presetSet, true, &profileSet), "a preset's set leaves the field absent")
+	c.EqDeep(flag, resolveCreateMCPServers(plain, &flag, presetSet, true, &profileSet), "the flag wins")
+	claudeFork := protocol.SpawnRequest{Kind: protocol.KindClaude, ForkFrom: &protocol.ForkFrom{ChildID: "c_src"}}
+	c.EqDeep(profileSet, resolveCreateMCPServers(claudeFork, nil, nil, false, &profileSet),
+		"a claude fork keeps the profile set the daemon does not copy over")
+	script := protocol.SpawnRequest{Kind: protocol.KindScript}
+	c.Nil(resolveCreateMCPServers(script, nil, nil, false, &profileSet), "a script child sends no profile set")
+}
+
+// TestRunCreateForkSendsNoProfileMCPServers drives the real create request
+// shaping: a profile with `mcp_servers` does not put those servers on a fundi
+// fork's wire request, while an explicit --mcp-servers does.
+func TestRunCreateForkSendsNoProfileMCPServers(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := &createStubControl{}
+	serveCreateStub(t, stub)
+	setScratchProfileMCPServers(t, "github")
+	cmd := createCmdForRun(t, "--detached", "--executors", "greyshift", "--fork-from", "c_src")
+	c.Require().NoError(runCreate(cmd, nil), "runCreate")
+	c.Require().NotNil(stub.spawned, "no Spawn reached the daemon")
+	c.Require().NotNil(stub.spawned.GetForkFrom(), "the fork rides the request")
+	c.Nil(stub.spawned.GetMcpServers(), "a fork must not send the profile's mcp_servers as a stated choice")
+
+	stub2 := &createStubControl{}
+	serveCreateStub(t, stub2)
+	setScratchProfileMCPServers(t, "github")
+	cmd = createCmdForRun(t, "--detached", "--executors", "greyshift", "--fork-from", "c_src", "--mcp-servers", "linear-*")
+	c.Require().NoError(runCreate(cmd, nil), "runCreate with --mcp-servers")
+	c.Require().NotNil(stub2.spawned, "no Spawn reached the daemon")
+	c.Require().NotNil(stub2.spawned.GetMcpServers(), "an explicit flag rides the fork")
+	c.EqDeep([]string{"linear-*"}, stub2.spawned.GetMcpServers().GetItems(), "the explicit set")
 }

@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -415,26 +416,55 @@ func (c *Controller) inheritForkAppendPrompt(ctx context.Context, req protocol.S
 // widen its own tools. Each list is copied only when the request does not state
 // that choice itself (see forkDeclaredSelection). The source must be a fundi
 // child of the same owner.
-func (c *Controller) copyForkToolSelection(req *protocol.SpawnRequest, forkSourceChild string, owner users.Identity, declared forkDeclaredChoice) {
+func (c *Controller) copyForkToolSelection(ctx context.Context, req *protocol.SpawnRequest, forkSourceChild string, owner users.Identity, declared forkDeclaredChoice) {
 	if req.SpawnedByAgent || forkSourceChild == "" || req.Kind != protocol.KindFundi {
 		return
 	}
-	src, ok := c.st.Get(forkSourceChild)
-	if !ok || src.OwnerUserID != owner.UserID {
+	srcOwner, srcKind, lists, ok := c.forkSourceToolLists(ctx, forkSourceChild)
+	if !ok || srcOwner != owner.UserID {
 		return
 	}
-	if src.Kind != protocol.KindFundi && src.Kind != "" {
+	if srcKind != protocol.KindFundi && srcKind != "" {
 		return
 	}
 	if !declared.tools {
-		req.ToolSet = copySetList(src.ToolSet)
+		req.ToolSet = copySetList(lists.tools)
 	}
 	if !declared.mcpServers {
-		req.MCPServerSet = copySetList(src.MCPServerSet)
+		req.MCPServerSet = copySetList(lists.mcpServers)
 	}
 	if !declared.skills {
-		req.SkillSet = copySetList(src.SkillSet)
+		req.SkillSet = copySetList(lists.skills)
 	}
+}
+
+// forkToolLists are the operator edits one fork copies from its source.
+type forkToolLists struct {
+	tools      []string
+	mcpServers []string
+	skills     []string
+}
+
+// forkSourceToolLists reads the edited tool, MCP server and skill lists a fork
+// copies: the in-memory row when this daemon holds it (the freshest copy, and
+// the only one on a daemon with no database), else the durable row, so a closed
+// or unloaded source still carries its edits.
+func (c *Controller) forkSourceToolLists(ctx context.Context, childID string) (owner, kind string, lists forkToolLists, ok bool) {
+	if c.st != nil {
+		if snap, live := c.st.Get(childID); live {
+			return snap.OwnerUserID, snap.Kind, forkToolLists{tools: snap.ToolSet, mcpServers: snap.MCPServerSet, skills: snap.SkillSet}, true
+		}
+	}
+	if c.forks == nil {
+		return "", "", forkToolLists{}, false
+	}
+	src, err := c.forkSource(ctx, childID)
+	if err != nil {
+		slog.Warn("fork: source selection unavailable; not copying the operator's edits",
+			"child", childID, "error", err)
+		return "", "", forkToolLists{}, false
+	}
+	return src.OwnerUserID, src.Kind, forkToolLists{tools: src.ToolSet, mcpServers: src.MCPServerSet, skills: src.SkillSet}, true
 }
 
 // forkDeclaredChoice says which of a fork request's three tool choices the

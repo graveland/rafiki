@@ -902,9 +902,64 @@ func TestForkCopySkipsAForeignOrClaudeSource(t *testing.T) {
 	})
 	for _, src := range []string{"c_src", "c_claude"} {
 		req := protocol.SpawnRequest{Kind: protocol.KindFundi}
-		ctrl.copyForkToolSelection(&req, src, users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+		ctrl.copyForkToolSelection(context.Background(), &req, src, users.Identity{UserID: "u1"}, forkDeclaredChoice{})
 		ck.Nil(req.ToolSet, "%s: no tools copied", src)
 		ck.Nil(req.MCPServerSet, "%s: no MCP servers copied", src)
 		ck.Nil(req.SkillSet, "%s: no skills copied", src)
 	}
+	// A source in neither the in-memory store nor the durable one copies nothing.
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi}
+	ctrl.copyForkToolSelection(context.Background(), &req, "c_unknown", users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+	ck.Nil(req.ToolSet, "an unknown source copies nothing")
+}
+
+// TestForkOfAClosedSourceCopiesItsSelection pins the durable half of the copy:
+// a person's fork of a closed source (no in-memory row) still carries its
+// edited tool, MCP server and skill lists, keeping NULL (never edited) and {}
+// (none) apart.
+func TestForkOfAClosedSourceCopiesItsSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newForkFixture(t)
+	ctx := context.Background()
+	owner := users.Identity{UserID: f.owner}
+
+	seedClosed := func(t *testing.T, id string, toolSet, mcpSet, skillSet []string) {
+		t.Helper()
+		convID := f.conversation(t)
+		f.turn(t, convID)
+		ck.Require().NoError(f.store.Upsert(ctx, childstore.ChildRecord{
+			ChildID: id, OwnerUserID: f.owner, Kind: protocol.KindFundi, ConversationID: convID,
+			Status: string(protocol.StatusIdle), SpawnedAt: time.Now(),
+			Labels:  map[string]string{childstore.LabelRoot: id},
+			ToolSet: toolSet, MCPServerSet: mcpSet, SkillSet: skillSet,
+		}), "seed the source %s", id)
+		ck.Require().NoError(f.store.Delete(ctx, id), "close the source %s", id)
+		_, live := f.ctrl.st.Get(id)
+		ck.False(live, "the closed source %s must not be in memory", id)
+	}
+
+	edited := uniqueForkName("closededited")
+	seedClosed(t, edited, []string{}, []string{"linear/get_issue"}, nil)
+	fork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:     uniqueForkName("closedfork"),
+		Model:    "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: edited},
+	})
+	snap := mustSnapshot(t, f.ctrl, fork.ChildID)
+	ck.Require().NotNil(snap.ToolSet, "a present-empty tool_set is copied as present-empty")
+	ck.Len(snap.ToolSet, 0, "none stays none")
+	ck.EqDeep([]string{"linear/get_issue"}, snap.MCPServerSet, "mcp servers copied from the durable row")
+	ck.Nil(snap.SkillSet, "a NULL skill_set stays NULL")
+
+	plain := uniqueForkName("closedplain")
+	seedClosed(t, plain, nil, nil, nil)
+	plainFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:     uniqueForkName("plainfork"),
+		Model:    "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: plain},
+	})
+	psnap := mustSnapshot(t, f.ctrl, plainFork.ChildID)
+	ck.Nil(psnap.ToolSet, "an unedited closed source copies NULL tools")
+	ck.Nil(psnap.MCPServerSet, "an unedited closed source copies NULL mcp servers")
+	ck.Nil(psnap.SkillSet, "an unedited closed source copies NULL skills")
 }

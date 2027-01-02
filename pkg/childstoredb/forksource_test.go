@@ -208,3 +208,50 @@ func TestForkSourceAppendSystemPrompt(t *testing.T) {
 	c.NoError(err, "fork source without a prompt")
 	c.Eq("", got.AppendSystemPrompt, "no prompt reads as empty")
 }
+
+// TestForkSourceCarriesTheOperatorSelection pins the three edited lists on the
+// fork view, keeping NULL (never edited) apart from {} (none) on a closed row.
+func TestForkSourceCarriesTheOperatorSelection(t *testing.T) {
+	c := assert.NewCollecting(t)
+	pool := scratchPool(t)
+	s := New(pool)
+	ctx := context.Background()
+
+	owner := insertForkOwner(t, pool, "fork-selection")
+	edited := forkChildID("edited")
+	upsertForkChild(t, s, childstore.ChildRecord{
+		ChildID:     edited,
+		OwnerUserID: owner,
+		Kind:        protocol.KindFundi,
+	})
+	none := []string{}
+	servers := []string{"linear/get_issue"}
+	skills := []string{"all"}
+	c.Require().NoError(s.SetChildSettings(ctx, edited, childstore.SettingsWrite{
+		ToolSet: &none, MCPServerSet: &servers, SkillSet: &skills,
+	}), "set child settings")
+	c.Require().NoError(s.Delete(ctx, edited), "close the edited source")
+
+	got, ok, err := s.ForkSource(ctx, edited)
+	c.Require().NoError(err, "fork source")
+	c.Require().True(ok, "a known child answers")
+	c.True(got.Closed, "a closed source answers")
+	c.Require().NotNil(got.ToolSet, "a present-empty tool_set must come back non-nil")
+	c.Len(got.ToolSet, 0, "present-empty is none")
+	c.EqDeep([]string{"linear/get_issue"}, got.MCPServerSet, "mcp_server_set")
+	c.EqDeep([]string{"all"}, got.SkillSet, "skill_set")
+
+	plain := forkChildID("plain")
+	upsertForkChild(t, s, childstore.ChildRecord{
+		ChildID:     plain,
+		OwnerUserID: owner,
+		Kind:        protocol.KindFundi,
+	})
+	c.Require().NoError(s.Delete(ctx, plain), "close the unedited source")
+	plainSrc, ok, err := s.ForkSource(ctx, plain)
+	c.Require().NoError(err, "fork source")
+	c.Require().True(ok, "a known child answers")
+	c.Nil(plainSrc.ToolSet, "an unedited source's tool_set stays NULL")
+	c.Nil(plainSrc.MCPServerSet, "an unedited source's mcp_server_set stays NULL")
+	c.Nil(plainSrc.SkillSet, "an unedited source's skill_set stays NULL")
+}

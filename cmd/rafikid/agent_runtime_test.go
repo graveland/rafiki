@@ -925,8 +925,14 @@ func TestAgentRuntimeOptionsAppliesTheStoredSelection(t *testing.T) {
 	ck.Require().NoError(c.st.Update(childID, func(s *childstore.Session) {
 		s.MCPServerSet = []string{}
 	}), "edit servers")
+	// A source call with no applied selection keeps the row's last applied
+	// chain (the pending edit is not announced early); the selection the
+	// engine holds does carry it.
 	servers, _ = ro.MCPSource(ctx, nil, fundi.Selection{})
-	ck.Len(servers, 0, "the scope is rebuilt from the row on every call")
+	ck.EqDeep([]string{"linear"}, mcpNames(servers),
+		"a source call without an applied selection does not use the pending edit")
+	servers, _ = ro.MCPSource(ctx, nil, ro.Selection())
+	ck.Len(servers, 0, "the current selection's empty server list is the whole chain")
 }
 
 // TestAgentRuntimeOptionsUsesTheSpawnRequestSelectionBeforeARowExists pins the

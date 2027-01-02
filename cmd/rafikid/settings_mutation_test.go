@@ -21,6 +21,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/secrets"
 	"go.graveland.dev/rafiki/pkg/server"
+	"go.graveland.dev/rafiki/pkg/skills"
 	"go.graveland.dev/rafiki/pkg/users"
 
 	"github.com/multigres/testkit/assert"
@@ -1425,4 +1426,91 @@ func TestResumeSendsTheToolsFrameForAStoredSelection(t *testing.T) {
 	ck.Require().Len(sent, 1, "only the edited child gets the tools frame")
 	ck.Eq(edited, sent[0].childID, "the frame names the edited child")
 	ck.Eq(`{"type":"tools"}`, sent[0].body, "the frame is the tools frame")
+}
+
+// resumeEditSkillStore answers an empty skill list, and on its first call lands
+// the operator's edit through SetChildSettings. The launch build reads this
+// store during a resume, after the resume took its snapshot and before the
+// child is registered, so the edit lands inside that window.
+type resumeEditSkillStore struct {
+	skills.Store
+	c       *Controller
+	childID string
+	change  protocol.SettingsChange
+	once    sync.Once
+	ran     bool
+	err     error
+}
+
+func (s *resumeEditSkillStore) List(context.Context, bool) ([]skills.Record, error) {
+	s.once.Do(func() {
+		s.ran = true
+		_, s.err = s.c.SetChildSettings(context.Background(), s.childID, s.change)
+	})
+	return nil, nil
+}
+
+// TestResumeAppliesAnEditStoredBetweenSnapshotAndRegistration lands an edit
+// inside a real Resume: the row the resume snapshotted had no selection, the
+// edit is stored while the resume is building, and the resumed row and its
+// post-registration tools frame carry it.
+func TestResumeAppliesAnEditStoredBetweenSnapshotAndRegistration(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	frames := attachToolFrameLog(c)
+	const childID = "c_resume_race"
+	seedExitedFundiChild(t, c, childID, "", nil)
+	ck.Require().True(settingsSnapshot(t, c, childID).ToolSet == nil, "the snapshot starts unedited")
+
+	tools := []string{"read"}
+	servers := []string{"lin*"}
+	fake := &resumeEditSkillStore{c: c, childID: childID, change: protocol.SettingsChange{
+		ToolSet: &tools, MCPServerSet: &servers,
+	}}
+	c.skillStore = fake
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	_, err := c.Resume(ctx, childID, "")
+	cancel()
+	ck.Require().NoError(err, "resume")
+	ck.Require().NoError(fake.err, "the edit stored during the resume")
+	ck.True(fake.ran, "the edit ran while the resume was in flight")
+
+	row := mustSnapshot(t, c, childID)
+	ck.EqDeep([]string{"read"}, row.ToolSet, "the edit is kept on the resumed row")
+	ck.EqDeep([]string{"lin*"}, row.MCPServerSet, "the mcp server edit is kept")
+	sent := frames.snapshot()
+	ck.Require().Len(sent, 1, "the resumed child gets the tools frame for the carried edit")
+	ck.Eq(childID, sent[0].childID, "the frame names the child")
+	ck.Eq(`{"type":"tools"}`, sent[0].body, "the tools frame")
+}
+
+// TestResumeReplacementTakesTheSettingsGate pins F7: the read-carry-replace of
+// a resume holds the settings mutation gate, so an edit cannot land between the
+// row read and the replacement row (in that gap the edit would be stored on the
+// replaced row and lost in memory). Production takes the controller's settings
+// mutex; a recording seam shows the replacement took the gate.
+func TestResumeReplacementTakesTheSettingsGate(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	const childID = "c_resume_gate"
+	seedExitedFundiChild(t, c, childID, "", nil)
+	var mu sync.Mutex
+	takes := 0
+	c.settingsLock = func() func() {
+		mu.Lock()
+		takes++
+		mu.Unlock()
+		// Nothing else in this test edits settings concurrently, so a no-op
+		// unlock is enough to count the acquisition.
+		return func() {}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	_, err := c.Resume(ctx, childID, "")
+	cancel()
+	ck.Require().NoError(err, "resume")
+	mu.Lock()
+	got := takes
+	mu.Unlock()
+	ck.Eq(1, got, "the resume replacement must take the settings mutation gate exactly once")
 }

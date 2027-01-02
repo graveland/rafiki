@@ -2154,9 +2154,12 @@ func TestMCPScopeForLaunchUsesTheEditedSetAsTheWholeChain(t *testing.T) {
 	ck.EqDiff([][]string{{"linear/get_issue"}}, scope.Chain, "the selection's edit is the whole chain")
 	ck.True(scope.Edited, "the scope knows the chain is an edit")
 
+	// Without a selection the scope is what the caller has APPLIED, which may
+	// predate the edit: the stored edit is cleared so a rebuild cannot list it
+	// before the apply that announces it.
 	scope = ctrl.mcpScopeForLaunch("c_kid", req, "u1", "prov/decl", fundi.Selection{})
-	ck.EqDiff([][]string{{"linear/get_issue"}}, scope.Chain, "the row's edit is the whole chain without a selection")
-	ck.True(scope.Edited, "the row's edit marks the scope edited")
+	ck.EqDiff([][]string{{"parent"}, {"preset"}}, scope.Chain, "no applied selection means the row's pre-edit chain")
+	ck.False(scope.Edited, "an unapplied edit is not the scope's chain")
 
 	// A fresh spawn has no row: its request's MCPChain applies, and an edited
 	// selection overrides it as the whole chain.
@@ -2218,4 +2221,42 @@ func TestSpawnChainInheritsAParentsEditedSet(t *testing.T) {
 	before, ok := ctrl.st.Get("c_before")
 	ck.Require().True(ok, "the earlier child")
 	ck.EqDiff([][]string{{"all"}}, mcpChainForRow(before), "a child spawned before the edit keeps its own servers")
+}
+
+// TestMCPScopeForLaunchHoldsAPendingEditUntilApplied pins F2: an edit stored on
+// the row while the engine still has its previous selection applied must not
+// reach a rebuild (a compaction or /clear in the same turn), which would list
+// the new servers early and leave the apply with nothing to announce. The
+// apply's own call carries the edit and sees it, and every later rebuild does
+// too.
+func TestMCPScopeForLaunchHoldsAPendingEditUntilApplied(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	cfg := writeMCPConfig(t, `{"mcpServers":{"parent-server":{"command":"echo"},"linear":{"command":"echo"}}}`)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_pending", Kind: protocol.KindFundi, Cwd: dir,
+		MCPConfig: cfg, MCPChain: [][]string{{"parent-server"}},
+	})
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: dir}
+	serversFor := func(sel fundi.Selection) []string {
+		scope := ctrl.mcpScopeForLaunch("c_pending", req, "", "", sel)
+		servers, _ := ctrl.mcpServersFor(ctx, scope, nil)
+		return mcpNames(servers)
+	}
+
+	// The engine has applied nothing yet (its launch selection was unedited);
+	// the operator now stores an edit on the row.
+	ck.EqDeep([]string{"parent-server"}, serversFor(fundi.Selection{}), "the unedited chain at launch")
+	ck.Require().NoError(ctrl.st.Update("c_pending", func(s *childstore.Session) {
+		s.MCPServerSet = []string{"linear"}
+	}), "store the edit while the previous selection is still applied")
+
+	ck.EqDeep([]string{"parent-server"}, serversFor(fundi.Selection{}),
+		"a rebuild before the edit is applied must keep the applied chain and not list linear early")
+	ck.EqDeep([]string{"linear"}, serversFor(fundi.Selection{MCPServers: &[]string{"linear"}}),
+		"the apply carries the edit and lists the added server once")
+	ck.EqDeep([]string{"linear"}, serversFor(fundi.Selection{MCPServers: &[]string{"linear"}}),
+		"every rebuild after the apply keeps the edit")
 }

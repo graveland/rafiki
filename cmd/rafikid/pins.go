@@ -146,7 +146,9 @@ func (c *Controller) spawnPinMemoryRead(req protocol.SpawnRequest, childID strin
 
 // pinMemoryReadNow reports whether snap's agent may read the owner's memory
 // now. A claude child may when recall is wired; a fundi child may when its
-// current tool selection allows memory_get, which an operator's edit changes.
+// current tool selection allows memory_get, which an operator's edit changes,
+// with the row's extra_args flags (--tools, --no-builtin-tools) applied beneath
+// that selection, exactly as the launch reads them.
 func (c *Controller) pinMemoryReadNow(snap childstore.Snapshot) bool {
 	if c.recall == nil {
 		return false
@@ -155,9 +157,8 @@ func (c *Controller) pinMemoryReadNow(snap childstore.Snapshot) bool {
 		return true
 	}
 	req := resumeRequestFromSnapshot(snap, "")
-	ro := fundi.RuntimeOptions{Tools: req.Tools, NoBuiltinTools: req.NoBuiltinTools}
-	ro = ro.WithSelection(fundi.Selection{Tools: setPtr(snap.ToolSet)})
-	return ro.AllowsBuiltin("memory_get")
+	req.ToolSet = snap.ToolSet
+	return c.spawnPinMemoryRead(req, snap.ChildID)
 }
 
 // pinMemoryReadFunc is pinMemoryReadNow read live from the child's row, so a

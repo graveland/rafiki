@@ -18,6 +18,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/paths"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/rpcreason"
+	"go.graveland.dev/rafiki/pkg/tui/rail"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -1299,4 +1300,29 @@ func TestForkAndSwitchSpawnRequestsCarryOnlyExplicitProviderKeys(t *testing.T) {
 	req, _, err = c.switchRequest(context.Background(), p)
 	ck.Require().NoError(err, "switchRequest with explicit key")
 	ck.EqDiff(map[string]string{"openrouter": "personal"}, req.GetProviderKeys().GetKeys(), "explicit key rides the switch")
+}
+
+// TestFundiForkOmitsProfileMCPServers pins that a fundi fork sends no
+// profile-derived mcp_servers: the daemon copies the source's edited server
+// set, and a profile set would count as the caller stating that choice and drop
+// that edit. An ordinary spawn and a claude fork keep the resolved set.
+func TestFundiForkOmitsProfileMCPServers(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := &Cockpit{}
+	profileSet := []string{"github"}
+	plain := c.buildSpawnRequest(spawnParams{kind: protocol.KindFundi, cwd: "/tmp", mcpServers: &profileSet})
+	ck.Require().NotNil(plain.GetMcpServers(), "an ordinary spawn keeps the profile set")
+	ck.EqDeep([]string{"github"}, plain.GetMcpServers().GetItems(), "profile set")
+	fork := c.buildSpawnRequest(spawnParams{
+		kind: protocol.KindFundi, cwd: "/tmp", mcpServers: &profileSet,
+		forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
+	})
+	ck.Nil(fork.GetMcpServers(), "a fundi fork sends no profile mcp_servers")
+	c.rail = rail.New()
+	claudeFork := c.buildSpawnRequest(spawnParams{
+		kind: protocol.KindClaude, cwd: "/tmp", mcpServers: &profileSet,
+		forkFrom: &protocol.ForkFrom{ChildID: "c_src"},
+	})
+	ck.Require().NotNil(claudeFork.GetMcpServers(), "a claude fork keeps the resolved set")
+	ck.EqDeep([]string{"github"}, claudeFork.GetMcpServers().GetItems(), "claude fork set")
 }

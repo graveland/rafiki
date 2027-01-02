@@ -2753,7 +2753,7 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	// A person's fork is a way to re-run an agent under a new model or a compacted
 	// history, so it continues with the operator edits its source carries. An
 	// agent's own fork or spawn never copies them.
-	c.copyForkToolSelection(&req, forkSourceChild, owner, declaredChoice)
+	c.copyForkToolSelection(ctx, &req, forkSourceChild, owner, declaredChoice)
 
 	// The child's provider-key selection resolves ONCE here, after the preset is
 	// applied and after a fork's source child is resolved, before anything is
@@ -3730,6 +3730,11 @@ func (c *Controller) activateLiveChild(
 	// before the spawn, so nothing here reads what Delete removes. The Delete
 	// is still needed rather than relying on Insert's overwrite because the
 	// secondary byName/byCwd/byStatus buckets are keyed by the OLD values.
+	// The settings mutation gate is held across the read-carry-replace so an
+	// edit cannot land between the row being read and the replacement row: it
+	// either updates the row replaced here (and is carried) or the row inserted
+	// here (and reaches the live child).
+	unlockSettings := c.settingsMutationLock()
 	c.jobExitMu.Lock()
 	// Resume can reach activation without a successful lease acquisition.
 	// Carry the current loss marker across replacement, serializing with
@@ -3750,6 +3755,7 @@ func (c *Controller) activateLiveChild(
 	c.st.Delete(childID)
 	c.st.Insert(sess)
 	c.cm.Add(childID, ch)
+	unlockSettings()
 	c.heldLeasesMu.Unlock()
 	fallbacks := c.claimJobNoticeFallbacksLocked(childID)
 	c.jobExitMu.Unlock()

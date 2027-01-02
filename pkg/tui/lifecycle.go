@@ -558,6 +558,18 @@ func (c *Cockpit) applyBudgetSet(m budgetSetMsg) {
 // its historical default: the session executor stood up for this cockpit,
 // when there was one.
 func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
+	// McpServers is the caller's declared server set (preset or profile),
+	// carried through the form unchanged: the form has no row for it, so
+	// leaving it off the wire would hand the spawn ALL servers instead of the
+	// narrowed set the caller resolved. A fundi fork leaves it off: the daemon
+	// copies the source's edited server set, and a profile-derived set would
+	// count as the caller stating that choice and drop that edit (the same rule
+	// the provider keys below follow). A claude fork keeps it, since the daemon
+	// does not copy a claude source's servers.
+	var mcpServers *rafikiv1.StringList
+	if p.forkFrom == nil || p.kind == protocol.KindClaude {
+		mcpServers = stringList(p.mcpServers)
+	}
 	req := &rafikiv1.SpawnRequest{
 		Cwd:     p.cwd,
 		Name:    p.name,
@@ -579,12 +591,8 @@ func (c *Cockpit) buildSpawnRequest(p spawnParams) *rafikiv1.SpawnRequest {
 		WorkspaceTools: p.workspaceTools,
 		// Secrets is TRI-STATE and the wrapper is what carries it: nil is
 		// absent (inherit), a present empty list is none. See secretList.
-		Secrets: secretList(p.secrets),
-		// McpServers is the caller's declared server set (preset or profile),
-		// carried through the form unchanged: the form has no row for it, so
-		// leaving it off the wire would hand the spawn ALL servers instead of
-		// the narrowed set the caller resolved.
-		McpServers: stringList(p.mcpServers),
+		Secrets:    secretList(p.secrets),
+		McpServers: mcpServers,
 	}
 	// ProviderKeys rides only when the form's key row named one: nil stays
 	// absent, so the daemon's parent, source, preset, default and central

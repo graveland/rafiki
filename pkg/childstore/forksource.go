@@ -20,4 +20,11 @@ type ForkSource struct {
 	// AppendSystemPrompt is the source's appended system prompt, which a fork
 	// inherits when its own request sets none.
 	AppendSystemPrompt string
+	// ToolSet, MCPServerSet and SkillSet are what an operator chose after the
+	// source spawned. Each is tri-state: nil was never edited, a non-nil empty
+	// list is none, and a list is that choice. A person's fork copies them onto
+	// the new child.
+	ToolSet      []string
+	MCPServerSet []string
+	SkillSet     []string
 }

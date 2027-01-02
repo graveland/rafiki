@@ -213,10 +213,19 @@ func (c *Controller) mcpScopeWithModelDefault(scope mcpScope, model string) mcpS
 // sel carries one, and the model declaration's default for an unedited chain.
 // The owner is always the credential owner, because a relay or a definition
 // runs with that user's credentials.
+//
+// sel is the selection the caller has APPLIED, not the row's newest: a rebuild
+// (a compaction or /clear) passes the selection last applied, which may predate
+// the first server edit. With sel.MCPServers nil the row's stored edit is
+// cleared from the scope, so a rebuild cannot list a server the edit has not
+// yet announced (the apply that announces it comes later and sees it).
 func (c *Controller) mcpScopeForLaunch(childID string, req protocol.SpawnRequest, credentialOwner, model string, sel fundi.Selection) mcpScope {
 	var scope mcpScope
 	if c.st != nil {
 		if row, ok := c.st.Get(childID); ok {
+			if sel.MCPServers == nil {
+				row.MCPServerSet = nil
+			}
 			scope = c.mcpScopeForRow(row)
 		} else {
 			scope = c.mcpScopeForSpawn(req, childID, credentialOwner)

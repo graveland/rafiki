@@ -12,6 +12,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
+	"go.graveland.dev/rafiki/pkg/skills"
 
 	"github.com/multigres/testkit/assert"
 )
@@ -237,4 +238,58 @@ func TestCurrentSelectionReadsRowThenRequest(t *testing.T) {
 	ck.Nil(sel.Tools, "an unedited row keeps tools absent")
 	ck.Nil(sel.MCPServers, "an unedited row keeps mcp servers absent")
 	ck.Nil(sel.Skills, "an unedited row keeps skills absent")
+}
+
+// TestValidateToolSelectionSkillsHonoursExtraArgSkillDirs pins that a
+// --skills-dir carried in extra_args contributes its skills to the check, the
+// same way the launch parses it.
+func TestValidateToolSelectionSkillsHonoursExtraArgSkillDirs(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, base := selectionFixture(t)
+	extra := t.TempDir()
+	skillDir := filepath.Join(extra, "extrademo")
+	ck.Require().NoError(os.MkdirAll(skillDir, 0o700), "extra skill dir")
+	ck.Require().NoError(os.WriteFile(filepath.Join(skillDir, "SKILL.md"),
+		[]byte("---\nname: extrademo\ndescription: From an extra dir\n---\nbody\n"), 0o600), "SKILL.md")
+	base.Model = "anthropic/claude-sonnet-4-5"
+	base.ExtraArgs = []string{"--skills-dir", extra}
+
+	out, err := c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("extrademo")})
+	ck.Require().NoError(err, "a skill from --skills-dir in extra_args is accepted")
+	ck.EqDeep([]string{"extrademo"}, *out.Skills, "qualified name kept")
+}
+
+// TestValidateToolSelectionSkillsReadsCachedRemoteSkills pins that the bound
+// executor's cached project skills are accepted without asking the executor:
+// the validation never refreshes the project snapshot, so it cannot publish or
+// suppress the child's project instructions. A not-yet-loaded snapshot skips
+// the check instead.
+func TestValidateToolSelectionSkillsReadsCachedRemoteSkills(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c, base := selectionFixture(t)
+	c.execPool = &fakePool{}
+	published := 0
+	be := &boundExecutor{
+		childID:       base.ChildID,
+		projectLoaded: true,
+		projectReady:  true,
+		projectSkills: []skills.SkillMeta{{Name: "projskill", Namespace: "rafiki", Description: "remote"}},
+		onProjectContext: func(*childstore.WorkspaceProjectContext, bool) {
+			published++
+		},
+	}
+	c.noteBoundExecutor(base.ChildID, be)
+
+	out, err := c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("rafiki:projskill")})
+	ck.Require().NoError(err, "a cached remote project skill is accepted")
+	ck.EqDeep([]string{"rafiki:projskill"}, *out.Skills, "qualified name kept")
+	ck.Eq(0, published, "validation must not publish project instructions")
+
+	_, err = c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("rafiki:nosuch")})
+	wantSelectionRefusal(t, err, `no skill is named "rafiki:nosuch"`)
+
+	unloaded := &boundExecutor{childID: base.ChildID}
+	c.noteBoundExecutor(base.ChildID, unloaded)
+	_, err = c.validateToolSelection(context.Background(), base, protocol.SettingsChange{SkillSet: stringsP("rafiki:anything")})
+	ck.NoError(err, "a project snapshot that is not loaded skips the check")
 }
