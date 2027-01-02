@@ -156,7 +156,7 @@ with no error anywhere. Whatever the shape, **you never read the task body into
 your own context**, and the implementer never reads the whole plan. Everything
 you paste into a prompt stays resident and is re-read on every later turn.
 
-Every dispatch carries the isolation block from `coordinating-agents` verbatim.
+Every dispatch carries the isolation block from `spawning-agents` verbatim.
 `cwd:` does not enforce the worktree on its own, and the failure is split-brain
 rather than loud.
 

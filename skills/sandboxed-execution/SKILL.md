@@ -50,6 +50,39 @@ to refuse a substitute seat. Sandboxes are for fundi-kind work.
   it (a `ro` mount reads it, an `rw` mount writes it) to any sandbox that can be created
   on that launcher.
 
+## The fields
+
+The `sandbox` block of `agent_spawn` and the arguments of `sandbox_create` share
+these. Leave out what you do not need: every default is usable.
+
+| Field | Meaning |
+|---|---|
+| `mounts` | list of `{target, kind, host_path \| volume}`. `target` is the absolute path in the container. `kind` is required: `ro` (not writable, even by root), `rw`, or `ephemeral` (a tmpfs, takes no source). `ro` needs exactly one of `host_path` and `volume`; `rw` with neither gets an anonymous volume |
+| `network` | `egress` (default) or `none`, which cuts the container off completely, DNS included |
+| `read_only_rootfs` | `true` makes everything except the mounts read-only. Mount an `ephemeral` `/tmp` with it, or tools that write there fail |
+| `workdir` | absolute path in the container where the agent's tools start. Default is `/`. The spawn's `cwd` has no effect in a sandbox |
+| `image` | default is the daemon's configured one; any other must run `rafiki executor serve` |
+| `launcher` | the Docker launcher, by machine label or executor id; needed only when several are in scope |
+| `env`, `labels` | objects of name to value. `RAFIKI_` environment names and `rafiki/`, `fundi/` labels are reserved |
+| `user` | `uid` or `uid:gid`; default is the image's |
+| `memory_bytes`, `cpus`, `pids_limit` | limits: bytes (2147483648 is 2 GiB), cores (`0.5`), processes. No limit when omitted |
+
+Only on the spawn block: `scope` (required). Only on `sandbox_create`: `name`
+(required) and `ttl`. An example that reads a checkout and writes one directory:
+
+```
+sandbox: {scope: "self", network: "none", workdir: "/work", mounts: [
+  {target: "/work", kind: "ro", host_path: "/home/me/repo"},
+  {target: "/out",  kind: "rw", host_path: "/home/me/out"}]}
+```
+
+## What a sandbox does not confine
+
+The agent itself runs in the daemon. Only its workspace tools (shell, file edits,
+background jobs) run in the container. So `network: "none"` does not stop its
+model calls, `recall`, `agent_spawn`, or the daemon's `webfetch` and `websearch`:
+an agent that must not reach the network also needs a tool list without those.
+
 ## What a sandbox cannot see
 
 Live or production state that is not mounted, credentials, and any container-runtime

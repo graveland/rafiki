@@ -1,13 +1,14 @@
 ---
 name: coordinating-agents
-description: Use when spawning, steering, budgeting or waiting on subagents - covers agent_spawn/send/view/kill/set_budget, dispatching by preset, pymodule_start vs pymodule_run, the async settle model, worktree isolation, task_* as a ledger, and cost budgets as an instrument.
+description: Use when running several subagents, or steering, budgeting or waiting on them - covers agent_send/view/kill/set_budget, dispatching by preset, dispatch prompts, quiet coordinators, pymodule_start vs pymodule_run, the async settle model, task_* as a ledger, and cost budgets as an instrument. For the fields of one agent_spawn call (forks, pins, prefill, executors, worktrees), use spawning-agents.
 ---
 
 # Coordinating agents
 
 You spawn subagents; they run in their own processes, possibly on other
 machines, spending real money. This is what the tools actually do and how to
-compose a dispatch that works.
+compose a dispatch that works. The fields of a single `agent_spawn` call are in
+`spawning-agents`.
 
 ## When to spawn at all
 
@@ -15,10 +16,9 @@ compose a dispatch that works.
 dollar-metered agent. It outlives your conversation, appears in `rafiki list`,
 and is budget- and depth-limited, and given an explicit executor set.
 
-Reach for it when the work should survive independently, run on different
-hardware, use a different model, or be watched from outside your session. For a
-lightweight helper scoped to just this conversation, use your harness's own
-subagent mechanism — it costs nothing to set up and nothing to reap.
+Reach for it when the work is separable: it should survive independently, run on
+different hardware, use a different model, or be watched from outside your
+session.
 
 A child's depth, cost and children limits are carved out of yours. **A spawn you
 cannot justify in one sentence is usually work you should do yourself.**
@@ -111,7 +111,8 @@ babysit, pass `notify: "result"` to `agent_spawn`.
   waiting on a job (`agent_list` shows it waiting on `job`). Check
   `agent_list` and `agent_view` before assuming it hung.
 
-The `notify` policy is fixed at spawn and not inherited.
+The `notify` policy is not inherited, and you cannot change it after the spawn;
+only the operator can.
 
 ## Dispatching by preset
 
@@ -163,24 +164,6 @@ origin, so a script must not treat it as authority. Do not start a child for wor
 in place — every child is a process and a settle the operator can see, which
 is visibility for work that runs on, and overhead for work that doesn't.
 
-## Pre-filling a worker's files
-
-When a dispatch needs files read before the first turn, pass them as the
-`prefill` param of `agent_spawn` — a list of `{path, start, end}` entries
-(1-based inclusive line ranges, 0 = open) — instead of pasting the contents
-into `prompt`: rafiki reads them through an internal reader before the
-worker's first turn and persists them as real history, so the files sit in
-the conversation before turn 1 at a fraction of the prompt's token cost.
-Ranges work for skill or CLAUDE.md excerpts too (`{"path": "CLAUDE.md",
-"start": 1, "end": 60}`). For a claude worker the daemon instead appends the
-list, with a legend of the `path:N-M` syntax, to its system prompt, so it
-Reads them first itself (a request, not a snapshot). For a fundi worker, its own tool set
-need NOT include `read` — a tool-less seat (`tools: []`, the review
-pipeline's batch reviewer) gets its files rendered as one text row under
-`=== <path> ===` headers, while a seat that keeps `read` gets ordinary
-recorded tool calls. The total read volume is capped at 60% of the model's
-context window. Keep the list **identical across a wave** so every worker
-shares the same cached prefix.
 ## On ANY failure: record the evidence, then STOP and ask
 
 A failure is any of: a settle error, a cost-cap hit, a turn error, or a
@@ -214,8 +197,6 @@ adjudicated — an implementer you may need to resume warm for a fix round is
 not reapable until then; if seats are starved, seats go to pending reviews
 first.)
 
-Never run two agents concurrently against the same working tree.
-
 ## The dispatch prompt
 
 A subagent starts with **none of your context** and cannot ask you a follow-up
@@ -229,7 +210,7 @@ Put in it, and nothing else:
 3. The **absolute path** to its report file, and what to write there.
 4. Interfaces and decisions from earlier work the brief cannot know.
 5. The binding constraints, quoted, not summarised.
-6. The isolation block, if the work runs in a worktree (see below).
+6. The isolation block from `spawning-agents`, if the work runs in a worktree.
 7. The commit convention: `area: what changed`, imperative, describing the
    change and never the plan or task that produced it. No task numbers, no
    `Co-Authored-By`.
@@ -245,53 +226,20 @@ disposable directories.
 An implementer that reviews itself buys you a duplicate seat and no
 independence.
 
-## Isolation is git worktrees, and `cwd:` alone does not deliver it
+## One worktree per writer
 
-`workspace: "ephemeral"` does **not** give a subagent its own checkout. It is a
-*reschedulability* flag — whether the daemon may re-bind the child to a
-different executor. `Provision` serves the executor's single root, so on one
-executor two "ephemeral" siblings share a working tree and overwrite each other.
-
-Where a worker runs is separate: give a worker one executor (`executor: "<name>"`)
-unless it must work across machines; a coordinator usually holds `all`. An agent
-with more than one executor must name one on every workspace tool call. The set
-prevents mistakes, not access.
-
-Make the isolation yourself:
-
-```
-git worktree add -b <branch> .worktrees/<name> <base>
-agent_spawn(cwd: "<absolute path to .worktrees/<name>>", ...)
-```
+Never run two agents concurrently against the same working tree. Give each
+worker that writes its own git worktree, put the isolation block from
+`spawning-agents` (*Its own checkout*) in its prompt, and have a reviewer diff
+**in the worktree** rather than trust a claim about where the work went.
 
 Worktrees share the object store, cost nothing to create, and integrate with
-`git rebase` + `git merge --ff-only` — never a merge commit. The mechanics
-live in `subagent-driven-development`'s *Merging a wave*.
+`git rebase` + `git merge --ff-only`, never a merge commit. The mechanics are in
+`subagent-driven-development`'s *Merging a wave*.
 
-**Then do not trust `cwd:` to enforce it.** Probed and confirmed: a child
-spawned with `cwd: <worktree>` still ran `pwd` in the daemon's cwd, and the
-failure is worse than it sounds — it is SPLIT-BRAIN. A real implementer's file
-tools wrote into the worktree while its bash verified and committed in the main
-repo, which it misread as the edit tool silently losing its writes; the net
-effect was a commit on the branch the work promised never to touch.
-
-So every dispatch that needs isolation carries this block in its prompt:
-
-- `cd <absolute worktree path> &&` first on **every** bash invocation.
-- Absolute paths under the worktree for every read, write and edit.
-- Before the first edit: `pwd`, `git rev-parse --show-toplevel`, and
-  `git branch --show-current`. Report **BLOCKED** on any mismatch; do not
-  improvise around it.
-- Before committing, re-check — the commit output must name the worktree's
-  branch.
-
-And verify from outside rather than believing the report: a reviewer diffs **in
-the worktree**, never trusting a claim about where the work landed.
-
-**Worktrees hold code and nothing else.** Plans, ledgers, briefs and reports
-live in the main repo at absolute paths. A worktree is deleted when its work
-merges; anything written inside it that you still need is gone, and `git
-worktree remove` refuses outright while untracked files are present.
+Give a worker one executor (`executor: "<name>"`) unless it must work across
+machines; a coordinator usually holds `all`. The set prevents mistakes, not
+access.
 
 ## Budgets
 

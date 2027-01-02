@@ -112,7 +112,14 @@ const agentModelsDescription = "List the models you may spawn an agent on, with 
 	"MILLION tokens), min_context, and needs; order with sort; cap with limit.\n\n" +
 	"A model the catalog knows nothing about — every locally-served one — has no " +
 	"price, no context window and no score. Those are KEPT by a filter rather than " +
-	"dropped, and shown as \"-\": absent means unknown, never zero or \"cannot\"."
+	"dropped, and shown as \"-\": absent means unknown, never zero or \"cannot\".\n\n" +
+	"An id passed to agent_spawn may end in a routing spec in brackets that decides where " +
+	"its requests are served, e.g. \"openrouter/z-ai/glm-5.3[sort=throughput,nodata]\". Its " +
+	"items, separated by commas: sort=price|throughput|latency|balanced, quant=<floor like " +
+	"fp8+ or a list a|b>, prefer=<provider slugs a|b> (soft preference), only=<a|b> (hard " +
+	"pin), exclude=<a|b> (never used for this agent), nodata, zdr. Each key overrides the " +
+	"preset's; the operator's routing policy fills the rest. A \":batch\" model accepts only " +
+	"only=. A malformed spec refuses the spawn. agent_route changes a running agent's spec."
 
 type AgentModelsBlueprint struct{}
 

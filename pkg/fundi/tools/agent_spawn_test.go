@@ -4,6 +4,9 @@ package tools
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -195,9 +198,10 @@ func TestAgentSpawnPrefillParsed(t *testing.T) {
 }
 
 // A child can only discover that the model string carries routing brackets from
-// this description, so the grammar it advertises is pinned here: every key the
-// parser accepts, the :batch refusal, and the post-spawn verb.
-func TestAgentSpawnModelDescribesTheRoutingBrackets(t *testing.T) {
+// these two descriptions: agent_spawn names the suffix and where it is
+// described, and agent_models carries every key the parser accepts, the :batch
+// refusal, and the post-spawn verb.
+func TestAgentModelsDescribesTheRoutingBrackets(t *testing.T) {
 	c := assert.NewCollecting(t)
 	var desc string
 	for _, p := range (AgentSpawnBlueprint{}).InputSchema().Properties {
@@ -205,12 +209,35 @@ func TestAgentSpawnModelDescribesTheRoutingBrackets(t *testing.T) {
 			desc = p.Description
 		}
 	}
-	c.Require().NotEq("", desc, "agent_spawn has no model property")
+	c.StrContains(desc, "agent_models", "agent_spawn's model does not say where the routing suffix is described")
+	c.StrContains(desc, "[routing] suffix", "agent_spawn's model does not name the routing suffix")
 	for _, want := range []string{
 		"[", "sort=", "price|throughput|latency|balanced", "quant=", "prefer=", "only=", "exclude=", "nodata", "zdr",
 		":batch", "agent_route",
 	} {
-		c.StrContains(desc, want, "model description missing %q", want)
+		c.StrContains(agentModelsDescription, want, "agent_models description missing %q", want)
+	}
+}
+
+// Every agent that can spawn pays for this text on every request, so its size
+// is bounded, and the detail it leaves out is reachable: each skill it names
+// must exist in the corpus the daemon ships.
+func TestAgentSpawnTextIsShortAndNamesRealSkills(t *testing.T) {
+	c := assert.NewCollecting(t)
+	schema := (AgentSpawnBlueprint{}).InputSchema().JSON()
+	c.LessOrEqual(9_500, len(agentSpawnDescription)+len(schema), "agent_spawn's description and schema, in bytes")
+
+	names := regexp.MustCompile(`rafiki:([a-z-]+)`).FindAllStringSubmatch(agentSpawnDescription, -1)
+	c.Len(names, 3, "skills named by agent_spawn")
+	for _, m := range names {
+		_, err := os.Stat(filepath.Join("..", "..", "..", "skills", m[1], "SKILL.md"))
+		c.NoError(err, "agent_spawn names a skill that does not exist")
+	}
+
+	// A model that never loads a skill must still learn these from the tool.
+	all := agentSpawnDescription + string(schema)
+	for _, want := range []string{"end your turn", "must stand alone", "Prefer a `preset`", "git worktree", "a claude agent cannot run in one", "are lost with the container", "Each sets exactly one of text and memory", "without calling agent_result you are NOT told"} {
+		c.StrContains(all, want, "agent_spawn text")
 	}
 }
 
@@ -290,6 +317,9 @@ func TestAgentSpawnPins(t *testing.T) {
 	_, err = reg.Execute(ctx, "agent_spawn", json.RawMessage(`{"prompt":"work","pins":[{"memory":"user.rules"}]}`))
 	c.Error(err)
 	c.StrContains(err.Error(), "pins[0]")
+	_, err = reg.Execute(ctx, "agent_spawn", json.RawMessage(`{"prompt":"work","pins":[{"why":"no source"}]}`))
+	c.Error(err)
+	c.StrContains(err.Error(), "pins[0]: set exactly one of text or memory")
 	c.Len(sp.spawned, 1, "invalid pins reached spawner")
 }
 
