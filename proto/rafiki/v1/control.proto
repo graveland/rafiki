@@ -717,8 +717,9 @@ message SpawnRequest {
   ProviderKeys provider_keys = 43;
 
   // mcp_servers is the child's MCP server set as patterns: "all", a
-  // definition or central entry name, or a glob where '*' matches any run of
-  // name characters and '?' exactly one. TRI-STATE: absent (no StringList) =
+  // definition or central entry name, a glob where '*' matches any run of
+  // name characters and '?' exactly one, or <server>/<tool> to keep only
+  // matching tools of that server. TRI-STATE: absent (no StringList) =
   // not stated (the preset, profile and inheritance apply), present-and-empty
   // = none, non-empty = that set.
   // Child-allowed: a child can only narrow what it inherited.
@@ -893,8 +894,10 @@ message SetSettingsRequest {
   // names, and the single entry "all" means everything. Refused for a claude
   // or script child.
   StringList tools = 9;
-  // mcp_servers selects the MCP servers a fundi child reaches. Same tri-state
-  // as tools; each entry is a server pattern or <server>/<tool>.
+  // mcp_servers selects the MCP servers an agent reaches: a fundi child's own
+  // MCP servers, or the rafiki servers a claude child reaches through its
+  // gateway. Same tri-state as tools; each entry is a server pattern or
+  // <server>/<tool>, which keeps only matching tools of that server.
   StringList mcp_servers = 10;
   // skills selects the skills a fundi child has. Same tri-state as tools;
   // each entry is a qualified skill name.
@@ -916,8 +919,10 @@ message SetSettingsResponse {
   StringList claude_mcp_servers = 7;
   StringList claude_tools = 8;
   // warnings are notices about the stored change that the client should show
-  // the operator. Today the only one is a claude tool edit stored while
-  // claude's own tasks are still running: the new tools apply when those end.
+  // the operator. One is a claude tool edit stored while claude's own tasks
+  // are still running: the new tools apply when those end. Another is a fundi
+  // tool edit whose live tools frame could not be sent: it applies when the
+  // agent is next resumed.
   repeated string warnings = 9;
   StringList tools = 10;
   StringList mcp_servers = 11;

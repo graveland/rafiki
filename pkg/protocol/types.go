@@ -418,12 +418,14 @@ type SpawnRequest struct {
 	SkillsDirs []string `json:"skillsDirs,omitempty"`
 	// MCPConfig overrides the .mcp.json path for an agent-kind child.
 	MCPConfig string `json:"mcpConfig,omitempty"`
-	// MCPServers is an allowlist of MCPConfig's mcpServers keys to connect;
-	// empty means all. The entries are comma-joined into a single
-	// --mcp-servers flag by buildAgentArgv — unlike SkillsDirs, which renders
-	// as one repeated flag per entry. NoMCP disables MCP entirely, even when
-	// MCPConfig is set. Both are agent-kind (fundi) only, same as MCPConfig
-	// itself.
+	// MCPServers is the child's MCP server set as patterns: "all", a server
+	// name or glob, or <server>/<tool> to keep only matching tools of that
+	// server; empty means all. A fundi child's entries are comma-joined into a
+	// single --mcp-servers flag by buildAgentArgv, unlike SkillsDirs, which
+	// renders as one repeated flag per entry. A claude child reaches the
+	// matching rafiki servers through its gateway. NoMCP disables MCP entirely,
+	// even when MCPConfig is set. Both are agent-kind (fundi and claude) only,
+	// same as MCPConfig itself.
 	MCPServers []string `json:"mcpServers,omitempty"`
 	NoMCP      bool     `json:"noMcp,omitempty"`
 	// MCPChain is the server sets of every ancestor and of this child, as
@@ -432,8 +434,10 @@ type SpawnRequest struct {
 	// it.
 	MCPChain [][]string `json:"-"`
 	// ToolSet, MCPServerSet and SkillSet are the operator's edited selection
-	// for a fundi child, carried to the launch: a person's fork copies its
-	// source's stored lists here, and a fresh spawn has no stored row to read.
+	// for an agent, carried to the launch: a person's fork copies its source's
+	// stored lists here, and a fresh spawn has no stored row to read. ToolSet
+	// and SkillSet are a fundi child's tools and skills; MCPServerSet is a
+	// fundi child's own MCP servers or a claude child's rafiki gateway servers.
 	// Each is TRI-STATE: nil was never edited, a non-nil empty slice is none,
 	// and the single entry "all" is everything. Daemon-internal: never on the
 	// wire.
@@ -659,7 +663,9 @@ type BudgetChange struct {
 // ClaudeMCPServers and ClaudeTools are TRI-STATE like Secrets: nil leaves the
 // stored selection unchanged, a non-nil empty slice is none, and a list is
 // that selection. ToolSet, MCPServerSet and SkillSet are the operator's edit
-// of a fundi child's tools, MCP servers and skills, with the same tri-state.
+// of an agent's tools, MCP servers and skills, with the same tri-state:
+// ToolSet and SkillSet are fundi only, while MCPServerSet is a fundi child's
+// own MCP servers or a claude child's rafiki gateway servers.
 type SettingsChange struct {
 	Executors        *[]string
 	Secrets          *[]string

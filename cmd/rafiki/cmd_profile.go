@@ -264,7 +264,7 @@ func newProfileAddCmd() *cobra.Command {
 	cmd.Flags().String("model", "", "default model for `rafiki create`")
 	cmd.Flags().String("preset", "", "default preset for `rafiki create` (a name from `rafiki preset list`)")
 	cmd.Flags().String("secrets", "", "default secret set for `rafiki create`: a comma list of names and globs, \"all\", or \"none\" (see `rafiki secret --help`)")
-	cmd.Flags().String("mcp-servers", "", "default MCP server set for `rafiki create`: a comma list of definition and central entry names and globs, \"all\", or \"none\"")
+	cmd.Flags().String("mcp-servers", "", "default MCP server set for `rafiki create`: a comma list of definition and central entry names, server/tool for single tools, and globs, \"all\", or \"none\"")
 	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.Flags().StringArray("key", nil, "default provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	cmd.Flags().StringArray("label", nil, "default label k=v (repeatable)")
@@ -432,7 +432,7 @@ func newProfileSetCmd() *cobra.Command {
 	}
 	cmd.Flags().StringArray("key", nil, "default provider key selection as <provider>/<name>, or <provider>/central (repeatable)")
 	_ = cmd.RegisterFlagCompletionFunc("key", completeKeyFlag)
-	cmd.Flags().String("mcp-servers", "", "default MCP server set for `rafiki create`: a comma list of definition and central entry names and globs, \"all\", or \"none\"")
+	cmd.Flags().String("mcp-servers", "", "default MCP server set for `rafiki create`: a comma list of definition and central entry names, server/tool for single tools, and globs, \"all\", or \"none\"")
 	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.ValidArgsFunction = func(_ *cobra.Command, _ []string, toComplete string) ([]string, cobra.ShellCompDirective) {
 		return completeProfileNames(toComplete), cobra.ShellCompDirectiveNoFileComp

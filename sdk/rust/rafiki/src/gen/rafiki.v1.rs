@@ -1443,8 +1443,9 @@ pub struct SpawnRequest {
     #[prost(message, optional, tag = "43")]
     pub provider_keys: ::core::option::Option<ProviderKeys>,
     /// mcp_servers is the child's MCP server set as patterns: "all", a
-    /// definition or central entry name, or a glob where '*' matches any run of
-    /// name characters and '?' exactly one. TRI-STATE: absent (no StringList) =
+    /// definition or central entry name, a glob where '*' matches any run of
+    /// name characters and '?' exactly one, or <server>/<tool> to keep only
+    /// matching tools of that server. TRI-STATE: absent (no StringList) =
     /// not stated (the preset, profile and inheritance apply), present-and-empty
     /// = none, non-empty = that set.
     /// Child-allowed: a child can only narrow what it inherited.
@@ -1682,8 +1683,10 @@ pub struct SetSettingsRequest {
     /// or script child.
     #[prost(message, optional, tag = "9")]
     pub tools: ::core::option::Option<StringList>,
-    /// mcp_servers selects the MCP servers a fundi child reaches. Same tri-state
-    /// as tools; each entry is a server pattern or <server>/<tool>.
+    /// mcp_servers selects the MCP servers an agent reaches: a fundi child's own
+    /// MCP servers, or the rafiki servers a claude child reaches through its
+    /// gateway. Same tri-state as tools; each entry is a server pattern or
+    /// <server>/<tool>, which keeps only matching tools of that server.
     #[prost(message, optional, tag = "10")]
     pub mcp_servers: ::core::option::Option<StringList>,
     /// skills selects the skills a fundi child has. Same tri-state as tools;
@@ -1716,8 +1719,10 @@ pub struct SetSettingsResponse {
     #[prost(message, optional, tag = "8")]
     pub claude_tools: ::core::option::Option<StringList>,
     /// warnings are notices about the stored change that the client should show
-    /// the operator. Today the only one is a claude tool edit stored while
-    /// claude's own tasks are still running: the new tools apply when those end.
+    /// the operator. One is a claude tool edit stored while claude's own tasks
+    /// are still running: the new tools apply when those end. Another is a fundi
+    /// tool edit whose live tools frame could not be sent: it applies when the
+    /// agent is next resumed.
     #[prost(string, repeated, tag = "9")]
     pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
     #[prost(message, optional, tag = "10")]

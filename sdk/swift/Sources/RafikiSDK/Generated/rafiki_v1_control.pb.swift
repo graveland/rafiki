@@ -2182,8 +2182,9 @@ public nonisolated struct Rafiki_V1_SpawnRequest: @unchecked Sendable {
   public mutating func clearProviderKeys() {_uniqueStorage()._providerKeys = nil}
 
   /// mcp_servers is the child's MCP server set as patterns: "all", a
-  /// definition or central entry name, or a glob where '*' matches any run of
-  /// name characters and '?' exactly one. TRI-STATE: absent (no StringList) =
+  /// definition or central entry name, a glob where '*' matches any run of
+  /// name characters and '?' exactly one, or <server>/<tool> to keep only
+  /// matching tools of that server. TRI-STATE: absent (no StringList) =
   /// not stated (the preset, profile and inheritance apply), present-and-empty
   /// = none, non-empty = that set.
   /// Child-allowed: a child can only narrow what it inherited.
@@ -2656,8 +2657,10 @@ public nonisolated struct Rafiki_V1_SetSettingsRequest: Sendable {
   /// Clears the value of `tools`. Subsequent reads from it will return its default value.
   public mutating func clearTools() {self._tools = nil}
 
-  /// mcp_servers selects the MCP servers a fundi child reaches. Same tri-state
-  /// as tools; each entry is a server pattern or <server>/<tool>.
+  /// mcp_servers selects the MCP servers an agent reaches: a fundi child's own
+  /// MCP servers, or the rafiki servers a claude child reaches through its
+  /// gateway. Same tri-state as tools; each entry is a server pattern or
+  /// <server>/<tool>, which keeps only matching tools of that server.
   public var mcpServers: Rafiki_V1_StringList {
     get {_mcpServers ?? Rafiki_V1_StringList()}
     set {_mcpServers = newValue}
@@ -2771,8 +2774,10 @@ public nonisolated struct Rafiki_V1_SetSettingsResponse: Sendable {
   public mutating func clearClaudeTools() {self._claudeTools = nil}
 
   /// warnings are notices about the stored change that the client should show
-  /// the operator. Today the only one is a claude tool edit stored while
-  /// claude's own tasks are still running: the new tools apply when those end.
+  /// the operator. One is a claude tool edit stored while claude's own tasks
+  /// are still running: the new tools apply when those end. Another is a fundi
+  /// tool edit whose live tools frame could not be sent: it applies when the
+  /// agent is next resumed.
   public var warnings: [String] = []
 
   public var tools: Rafiki_V1_StringList {

@@ -304,7 +304,7 @@ func newPresetPutCmd() *cobra.Command {
 	cmd.Flags().String("workspace-tools", "",
 		"claude only: pin the child's workspace tools — native (Claude Code's built-in file and shell tools) or rafiki (rafiki's executor-routed ones, which needs the executor pool)")
 	cmd.Flags().String("mcp-servers", "",
-		"MCP servers the preset's children may use: comma-separated names and globs, \"all\", or \"none\" (overrides the file's mcp_servers)")
+		"MCP servers the preset's children may use: comma-separated names and globs, server/tool for one tool of a server, \"all\", or \"none\" (overrides the file's mcp_servers)")
 	_ = cmd.RegisterFlagCompletionFunc("mcp-servers", completeMCPServersFlag)
 	cmd.Flags().String("claude-mcp-servers", "",
 		"Claude Code's own MCP servers this agent gets: names or server/tool, 'all' or 'none' (claude only)")

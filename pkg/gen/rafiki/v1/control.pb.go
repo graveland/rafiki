@@ -3373,8 +3373,9 @@ type SpawnRequest struct {
 	// a present empty message is an explicit empty selection.
 	ProviderKeys *ProviderKeys `protobuf:"bytes,43,opt,name=provider_keys,json=providerKeys,proto3" json:"provider_keys,omitempty"`
 	// mcp_servers is the child's MCP server set as patterns: "all", a
-	// definition or central entry name, or a glob where '*' matches any run of
-	// name characters and '?' exactly one. TRI-STATE: absent (no StringList) =
+	// definition or central entry name, a glob where '*' matches any run of
+	// name characters and '?' exactly one, or <server>/<tool> to keep only
+	// matching tools of that server. TRI-STATE: absent (no StringList) =
 	// not stated (the preset, profile and inheritance apply), present-and-empty
 	// = none, non-empty = that set.
 	// Child-allowed: a child can only narrow what it inherited.
@@ -4308,8 +4309,10 @@ type SetSettingsRequest struct {
 	// names, and the single entry "all" means everything. Refused for a claude
 	// or script child.
 	Tools *StringList `protobuf:"bytes,9,opt,name=tools,proto3" json:"tools,omitempty"`
-	// mcp_servers selects the MCP servers a fundi child reaches. Same tri-state
-	// as tools; each entry is a server pattern or <server>/<tool>.
+	// mcp_servers selects the MCP servers an agent reaches: a fundi child's own
+	// MCP servers, or the rafiki servers a claude child reaches through its
+	// gateway. Same tri-state as tools; each entry is a server pattern or
+	// <server>/<tool>, which keeps only matching tools of that server.
 	McpServers *StringList `protobuf:"bytes,10,opt,name=mcp_servers,json=mcpServers,proto3" json:"mcp_servers,omitempty"`
 	// skills selects the skills a fundi child has. Same tri-state as tools;
 	// each entry is a qualified skill name.
@@ -4442,8 +4445,10 @@ type SetSettingsResponse struct {
 	ClaudeMcpServers *StringList            `protobuf:"bytes,7,opt,name=claude_mcp_servers,json=claudeMcpServers,proto3" json:"claude_mcp_servers,omitempty"`
 	ClaudeTools      *StringList            `protobuf:"bytes,8,opt,name=claude_tools,json=claudeTools,proto3" json:"claude_tools,omitempty"`
 	// warnings are notices about the stored change that the client should show
-	// the operator. Today the only one is a claude tool edit stored while
-	// claude's own tasks are still running: the new tools apply when those end.
+	// the operator. One is a claude tool edit stored while claude's own tasks
+	// are still running: the new tools apply when those end. Another is a fundi
+	// tool edit whose live tools frame could not be sent: it applies when the
+	// agent is next resumed.
 	Warnings      []string    `protobuf:"bytes,9,rep,name=warnings,proto3" json:"warnings,omitempty"`
 	Tools         *StringList `protobuf:"bytes,10,opt,name=tools,proto3" json:"tools,omitempty"`
 	McpServers    *StringList `protobuf:"bytes,11,opt,name=mcp_servers,json=mcpServers,proto3" json:"mcp_servers,omitempty"`
