@@ -327,8 +327,10 @@ func (s *MCPSet) Prepare(ctx context.Context, servers []MCPServer) (*MCPReload, 
 	closed := s.closed
 	s.mu.Unlock()
 	if closed {
-		inline, tracked := s.closeLocked(created)
-		s.closeNow(inline, tracked)
+		// closeLocked runs only with s.mu held, and a closed set never reopens:
+		// once Close has run it would hand every client back anyway, so the
+		// clients created here close inline instead.
+		s.closeNow(created, nil)
 	}
 	return r, warnings
 }
