@@ -114,7 +114,7 @@ func TestSlashSteerTextIsNotACommand(t *testing.T) {
 // a command either.
 func TestSlashRequeuedSteersAreNotCommands(t *testing.T) {
 	c := assert.NewCollecting(t)
-	eng, _ := newTestEngineWithConfig(t, fakeToolSet{}, scriptedSender(t), nil)
+	eng, _ := newUnstartedTestEngine(t, fakeToolSet{}, scriptedSender(t), nil)
 	eng.requeueSteers([]queued{{ids: []string{"a"}, text: "/clear"}, {ids: []string{"b"}, text: "fix the tests"}})
 	eng.mu.Lock()
 	defer eng.mu.Unlock()

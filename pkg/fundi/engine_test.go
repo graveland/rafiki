@@ -215,6 +215,15 @@ func newTestEngineWithSender(t *testing.T, ts fakeToolSet, sender llm.Sender) (*
 // other field is set, so it can only add, never has to fight a default.
 func newTestEngineWithConfig(t *testing.T, ts fakeToolSet, sender llm.Sender, extra func(*EngineConfig)) (*Engine, *syncBuffer) {
 	t.Helper()
+	eng, out := newUnstartedTestEngine(t, ts, sender, extra)
+	eng.Start() // open the worker gate; the harness has no boot-time work
+	return eng, out
+}
+
+// newUnstartedTestEngine is for a test that inspects the queue: the worker
+// takes nothing from it until Start.
+func newUnstartedTestEngine(t *testing.T, ts fakeToolSet, sender llm.Sender, extra func(*EngineConfig)) (*Engine, *syncBuffer) {
+	t.Helper()
 	c := assert.NewAborting(t)
 	silenceSlog(t)
 	client, err := llm.NewClient(
@@ -236,7 +245,6 @@ func newTestEngineWithConfig(t *testing.T, ts fakeToolSet, sender llm.Sender, ex
 	}
 	eng, err := NewEngine(cfg, fe)
 	c.NoError(err)
-	eng.Start() // open the worker gate; the harness has no boot-time work
 	fe.handler = eng
 	return eng, out
 }
