@@ -157,6 +157,15 @@ func (ed *toolEditor) apply(ctx context.Context, conv *llm.Conversation, em *Emi
 		var reloadWarnings []string
 		reload, reloadWarnings = ed.mcpSet.Prepare(mcpCtx, servers)
 		cancel()
+		if err := ctx.Err(); err != nil {
+			// The edit was aborted while the servers connected. Prepare reports
+			// a cancelled connect as an unreachable server, so without this
+			// check an empty notice would commit the new selection with the
+			// servers missing and never retry. The 6 s mcpCtx expiring is an
+			// unreachable server, not an abort, so only the parent ctx decides.
+			discard()
+			return err
+		}
 		warnings = append(warnings, sourceWarnings...)
 		warnings = append(warnings, reloadWarnings...)
 	}
@@ -387,12 +396,13 @@ func sameDef(a, b msg.ToolDef) bool {
 // dispatches a {"type":"tools"} frame here.
 func (e *Engine) handleTools() { e.enqueue(queued{tools: true}) }
 
-// runToolEdit applies the current selection between turns. It installs the
-// cancel while it runs so a steer arriving during a server connect is
+// runToolEditAttempt applies the current selection between turns. It installs
+// the cancel while it runs so a steer arriving during a server connect is
 // buffered and requeued, exactly as /clear does. A failure emits a maintenance
-// error and asks the worker to try once more before the next prompt; no frame
-// of a turn is emitted either way.
-func (e *Engine) runToolEdit() {
+// error and no frame of a turn either way. armRetry records a failed attempt
+// for the worker to try once more before the next prompt; the retry itself
+// passes false so a second failure is not re-armed.
+func (e *Engine) runToolEditAttempt(armRetry bool) {
 	if e.applyToolEdit == nil {
 		e.toolRetry = false
 		e.emitMaintenanceError(errors.New("tools: tool editing is not configured"))
@@ -413,7 +423,7 @@ func (e *Engine) runToolEdit() {
 	cancel()
 
 	if err != nil {
-		e.toolRetry = true
+		e.toolRetry = armRetry
 		e.emitMaintenanceError(fmt.Errorf("tools: %w", err))
 	} else {
 		e.toolRetry = false

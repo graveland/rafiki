@@ -27,6 +27,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/providers"
 	"go.graveland.dev/rafiki/pkg/routing"
+	"go.graveland.dev/rafiki/pkg/skills"
 )
 
 // editRequestSender records every request before delegating, so a test can
@@ -1187,4 +1188,234 @@ func TestAnUnchangedSelectionEmitsNothing(t *testing.T) {
 	c.Eq(0, h.sender.count(), "no model call")
 	c.Empty(h.toolNotices(), "no message")
 	c.Eq("", strings.TrimSpace(h.out.String()), "no frames")
+}
+
+// TestAbortedEditDuringMCPConnectKeepsOldToolsAndRetries pins the abort rule: a
+// tools frame whose edit is cancelled while the new servers connect discards
+// the prepared reload, keeps the old tools and applied selection, emits a
+// maintenance error, and the same frame re-attempts the edit.
+func TestAbortedEditDuringMCPConnectKeepsOldToolsAndRetries(t *testing.T) {
+	c := assert.NewAborting(t)
+	dialing := make(chan struct{}, 1)
+	var blockDial atomic.Bool
+	var sources atomic.Int32
+	blockDial.Store(true)
+	h := newEditHarness(t, Selection{Tools: strList("bash")}, func(o *RuntimeOptions) {
+		o.MCPSource = func(ctx context.Context, _ []string, sel Selection) ([]tools.MCPServer, []string) {
+			sources.Add(1)
+			if sel.MCPServers == nil {
+				return nil, nil
+			}
+			return []tools.MCPServer{{
+				Name:   "slow",
+				Digest: "digest-slow",
+				Dial: func(dctx context.Context) (mcp.Transport, error) {
+					if blockDial.Load() {
+						select {
+						case dialing <- struct{}{}:
+						default:
+						}
+						<-dctx.Done()
+						return nil, dctx.Err()
+					}
+					return nil, errors.New("offline")
+				},
+				Load: func(context.Context) ([]tools.MCPTool, bool) {
+					return []tools.MCPTool{{
+						Name:        "t",
+						Description: "slow t",
+						InputSchema: json.RawMessage(`{"type":"object"}`),
+					}}, true
+				},
+			}}, nil
+		}
+	}, sampleEndTurn)
+
+	h.setSelection(Selection{Tools: strList("bash"), MCPServers: strList("slow")})
+	h.sendToolsFrame()
+	select {
+	case <-dialing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the edit never dialled the new server")
+	}
+	h.engine.HandleAbort()
+	h.settle()
+
+	c.StrContains(h.out.String(), `"error":"tools: `, "an aborted edit emits a maintenance error")
+	c.Empty(h.toolNotices(), "an aborted edit appends no message")
+	c.True(h.activeTool("bash"), "an aborted edit keeps the old tools")
+	c.False(h.activeTool("mcp__slow__t"), "an aborted edit must not commit the new server's tools")
+
+	// The selection was not committed, so the next frame applies the edit.
+	blockDial.Store(false)
+	before := sources.Load()
+	h.sendToolsFrame()
+	h.settle()
+	c.True(sources.Load() > before, "the next frame re-attempted the edit")
+	c.True(h.activeTool("mcp__slow__t"), "the retry applied the server's tools")
+	c.Len(h.toolNotices(), 1, "the retry appended one notice")
+}
+
+// TestFailedRetryIsNotRearmedAndDoesNotStopThePrompt pins "tries once more
+// before the next prompt": a retry that also fails is not re-armed for later
+// prompts, and the prompt still runs.
+func TestFailedRetryIsNotRearmedAndDoesNotStopThePrompt(t *testing.T) {
+	c := assert.NewAborting(t)
+	var failRefresh atomic.Bool
+	failRefresh.Store(true)
+	h := newEditHarness(t, Selection{}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.ProjectContext = strPtr("")
+		o.RefreshProjectContext = func(context.Context) (string, []skills.SkillMeta, error) {
+			if failRefresh.Load() {
+				return "", nil, errors.New("project tier unavailable")
+			}
+			return "", nil, nil
+		}
+	}, sampleEndTurn, sampleEndTurn)
+
+	h.setSelection(Selection{Skills: strList("one")})
+	h.sendToolsFrame()
+	h.settle()
+	c.Eq(1, strings.Count(h.out.String(), `"error":"tools: `), "the failed edit emits one maintenance error")
+
+	// The first prompt retries once; that retry fails again and the prompt
+	// still runs.
+	h.prompt("after")
+	c.Eq(2, strings.Count(h.out.String(), `"error":"tools: `), "the retry emitted its one maintenance error")
+	c.Eq(1, h.sender.count(), "the prompt ran after the failed retry")
+	c.StrContains(requestTranscript(h.sender.at(0)), "after", "the prompt reached the model")
+
+	// A later prompt does not retry again.
+	h.prompt("again")
+	c.Eq(2, strings.Count(h.out.String(), `"error":"tools: `), "a failed retry must not be re-armed")
+	c.Eq(2, h.sender.count(), "the second prompt ran without a retry")
+}
+
+// strPtr returns a pointer to s.
+func strPtr(s string) *string { return &s }
+
+// writeEditSkill creates <dir>/<name>/SKILL.md for the skills-dir discovery.
+func writeEditSkill(t *testing.T, dir, name, description, body string) {
+	t.Helper()
+	skillDir := filepath.Join(dir, name)
+	c := assert.NewAborting(t)
+	c.Require().NoError(os.MkdirAll(skillDir, 0o755), "mkdir skill dir")
+	content := "---\nname: " + name + "\ndescription: " + description + "\n---\n" + body
+	c.Require().NoError(os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644), "write SKILL.md")
+}
+
+// TestSkillEditReplacesTheSkillToolAndListsTheChange pins the skills branch of
+// an edit: resolveFreshContent runs, the skill tool is added, replaced or
+// removed, and the notice lists the skills added and removed.
+func TestSkillEditReplacesTheSkillToolAndListsTheChange(t *testing.T) {
+	c := assert.NewAborting(t)
+	skillsDir := t.TempDir()
+	writeEditSkill(t, skillsDir, "one", "the first skill", "ONE_BODY_MARKER")
+	writeEditSkill(t, skillsDir, "two", "the second skill", "TWO_BODY_MARKER")
+	var projectReads atomic.Int32
+	h := newEditHarness(t, Selection{Skills: strList("one")}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.SkillsDirs = []string{skillsDir}
+		o.ProjectContext = strPtr("")
+		o.RefreshProjectContext = func(context.Context) (string, []skills.SkillMeta, error) {
+			projectReads.Add(1)
+			return "", nil, nil
+		}
+	}, sampleEndTurn)
+
+	c.True(h.activeTool("skill"), "the spawn skills make the skill tool active")
+	res, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"one"}`))
+	c.Require().NoError(err, "the spawn skill loads")
+	c.StrContains(res.Text, "ONE_BODY_MARKER", "the spawn skill body")
+
+	readsBefore := projectReads.Load()
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("one")})
+	h.sendToolsFrame()
+	h.settle()
+	c.Eq(readsBefore, projectReads.Load(), "a tools-only edit must not re-resolve the skills")
+	c.True(h.activeTool("skill"), "a tools edit that keeps skill leaves the skill tool active")
+
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("two")})
+	h.sendToolsFrame()
+	h.settle()
+	c.True(projectReads.Load() > readsBefore, "a skills edit re-resolves the skills")
+	notices := h.toolNotices()
+	c.Require().Len(notices, 2, "the tools edit and the skills edit each append one message")
+	c.StrContains(notices[1], "Skills added:", "the notice lists the added skill")
+	c.StrContains(notices[1], "two: the second skill", "the added skill is named with its description")
+	c.StrContains(notices[1], "Skills removed: one", "the notice lists the removed skill")
+
+	res, err = h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"two"}`))
+	c.Require().NoError(err, "the replacement skill loads")
+	c.StrContains(res.Text, "TWO_BODY_MARKER", "the skill tool was replaced with the new inventory")
+	_, err = h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"one"}`))
+	c.Require().Error(err, "the removed skill is no longer offered")
+
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList()})
+	h.sendToolsFrame()
+	h.settle()
+	c.False(h.activeTool("skill"), "no skills removes the skill tool")
+	c.StrContains(h.toolNotices()[2], "Skills removed: two", "the notice lists the removed skill")
+	_, err = h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"two"}`))
+	c.Require().Error(err, "a removed skill tool does not run")
+
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("one")})
+	h.sendToolsFrame()
+	h.settle()
+	c.True(h.activeTool("skill"), "giving the skills back restores the skill tool")
+	c.StrContains(h.toolNotices()[3], "Available: skill. Call them directly.", "the restored listed tool is called directly")
+	c.StrContains(h.toolNotices()[3], "Skills added:", "the notice lists the skill added back")
+}
+
+// TestRebuiltPromptSectionsFollowTheActiveRegistry pins that a rebuild
+// recomputes Recall, Wait, Outcome and CompactGuidance from the active
+// registry an edit changed.
+func TestRebuiltPromptSectionsFollowTheActiveRegistry(t *testing.T) {
+	c := assert.NewAborting(t)
+	h := newEditHarness(t, Selection{}, func(o *RuntimeOptions) {
+		o.OwnerUserID = "owner"
+		o.Recall = fakeRecallBinding{}
+		o.Compact = &testCompactService{}
+		o.Parent = testParentReporter{}
+	}, sampleEndTurn, sampleEndTurn, sampleEndTurn)
+
+	systemAt := func(req *msg.Request) string {
+		var b strings.Builder
+		for _, s := range req.System {
+			b.WriteString(s.Text)
+		}
+		return b.String()
+	}
+	sections := []string{"## Recall", "## Waiting", "## Reporting back", "## Compaction"}
+	check := func(req *msg.Request, want bool, label string) {
+		sys := systemAt(req)
+		for _, marker := range sections {
+			if want {
+				c.StrContains(sys, marker, "%s system prompt must contain %q", label, marker)
+			} else {
+				c.NotStrContains(sys, marker, "%s system prompt must not contain %q", label, marker)
+			}
+		}
+	}
+
+	h.prompt("first")
+	c.Require().NotNil(h.sender.at(0), "the spawn request")
+	check(h.sender.at(0), true, "spawn")
+
+	// Keep only read: the recall, wait, outcome and compaction tools are gone.
+	h.setSelection(Selection{Tools: strList("read")})
+	h.sendToolsFrame()
+	h.settle()
+	h.prompt("/clear")
+	h.prompt("after clear")
+	check(h.sender.last(), false, "rebuilt")
+
+	// All back, then another rebuild: the sections return.
+	h.setSelection(Selection{Tools: strList("all")})
+	h.sendToolsFrame()
+	h.settle()
+	h.prompt("/clear")
+	h.prompt("after second clear")
+	check(h.sender.last(), true, "rebuilt with everything")
 }

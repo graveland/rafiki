@@ -209,3 +209,75 @@ func TestToolboxPrepareToolNoticeForwardsToTheRegistry(t *testing.T) {
 	c.True(called, "the toolbox did not forward PrepareToolNotice to its registry")
 	c.Eq("body", text, "no notice source returns the text unchanged")
 }
+
+// A schema naming a dialect the validation library does not implement must not
+// refuse every call: the check is skipped and the tool answers for itself.
+func TestToolboxSkipsValidationOfAnUnsupportedSchemaVersion(t *testing.T) {
+	c := assert.NewAborting(t)
+	versions := []string{
+		"http://json-schema.org/draft-07/schema",
+		"http://json-schema.org/draft-04/schema#",
+		"https://json-schema.org/draft/2019-09/schema",
+	}
+	for _, version := range versions {
+		t.Run(version, func(t *testing.T) {
+			sub := assert.NewAborting(t)
+			reg := NewRegistry()
+			reg.Register(stubTool{name: "zz", schema: SchemaFromRaw(json.RawMessage(
+				`{"$schema":"` + version + `","type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`))})
+			box := NewToolbox(reg)
+			box.Relist()
+			name, _, err := box.ResolveCall(calltool.Name, json.RawMessage(`{"name":"zz","arguments":{}}`))
+			sub.NoError(err, "$schema=%s must skip the argument check", version)
+			sub.Eq("zz", name, "the call still resolves")
+		})
+	}
+
+	// A schema version the library does implement still validates.
+	reg := NewRegistry()
+	reg.Register(stubTool{name: "ok", schema: SchemaFromRaw(json.RawMessage(
+		`{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","properties":{"id":{"type":"string"}},"required":["id"]}`))})
+	box := NewToolbox(reg)
+	box.Relist()
+	_, _, err := box.ResolveCall(calltool.Name, json.RawMessage(`{"name":"ok","arguments":{}}`))
+	c.Require().Error(err, "a supported schema still validates")
+	c.Eq(`ok: arguments: missing required "id"`, err.Error(), "supported schema error")
+}
+
+// A rebuild forgets tools removed before it: they are no longer listed, so a
+// call answers unknown rather than removed by the operator.
+func TestToolboxRelistForgetsToolsRemovedBeforeTheRebuild(t *testing.T) {
+	c := assert.NewAborting(t)
+	var ran []string
+	reg := NewRegistry()
+	reg.Register(stubTool{name: "bash", schema: Schema{Type: "object"}, executed: &ran})
+	reg.Register(stubTool{name: "read", schema: Schema{Type: "object"}, executed: &ran})
+	box := NewToolbox(reg)
+	box.Relist()
+
+	reg.Remove("read")
+	_, err := box.Execute(context.Background(), "read", json.RawMessage(`{}`))
+	c.Require().Error(err, "a tool removed since the last rebuild is refused")
+	c.Eq(`"read" was removed by the operator`, err.Error(), "before the rebuild")
+
+	box.Relist()
+	_, err = box.Execute(context.Background(), "read", json.RawMessage(`{}`))
+	c.Require().Error(err, "a tool the rebuild dropped is unknown")
+	c.Eq(`unknown tool "read"`, err.Error(), "after the rebuild")
+	_, _, err = box.ResolveCall(calltool.Name, json.RawMessage(`{"name":"read","arguments":{}}`))
+	c.Require().Error(err, "ResolveCall after the rebuild")
+	c.Eq(`unknown tool "read"`, err.Error(), "ResolveCall after the rebuild")
+
+	// A tool added after the rebuild and removed again answers removed by the
+	// operator until the next rebuild.
+	reg.Register(stubTool{name: "glob", schema: Schema{Type: "object"}, executed: &ran})
+	box.NoteActive("glob")
+	reg.Remove("glob")
+	_, err = box.Execute(context.Background(), "glob", json.RawMessage(`{}`))
+	c.Require().Error(err, "a tool added and removed between rebuilds is refused")
+	c.Eq(`"glob" was removed by the operator`, err.Error(), "between rebuilds")
+	box.Relist()
+	_, err = box.Execute(context.Background(), "glob", json.RawMessage(`{}`))
+	c.Require().Error(err, "the next rebuild forgets it too")
+	c.Eq(`unknown tool "glob"`, err.Error(), "after the next rebuild")
+}

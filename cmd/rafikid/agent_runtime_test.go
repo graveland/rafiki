@@ -813,3 +813,44 @@ func TestApplyClaudeMCPSupportWarnsOnOldExecutor(t *testing.T) {
 	ck.Nil(params.McpServers, "no names are sent to an old executor")
 	ck.EqDiff([]string{"executor greyshift is too old to give claude agents MCP servers; upgrade it"}, warnings, "warning text")
 }
+
+// TestEditToolWarningsAfterLaunchPublishOnTheRelaunchPath pins the routing of
+// a fundi child's MCP warnings: the launch build's warnings land in the spawn
+// or resume response slice, and every warning after the launch reaches
+// publishRelaunchWarnings instead. A tools or skills edit never calls
+// MCPSource, so the routing must follow whether the launch build finished, not
+// how often the source ran.
+func TestEditToolWarningsAfterLaunchPublishOnTheRelaunchPath(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	req := baseRequest()
+	var warnings []string
+	ro, err := c.agentRuntimeOptionsFor(req, "c_edit_warn", false, "brent", "", "", "", &warnings)
+	ck.Require().NoError(err, "agentRuntimeOptionsFor")
+	ck.Require().True(ro.MCPWarn != nil, "no MCPWarn")
+	events, cancel := c.native.Subscribe("c_edit_warn")
+	defer cancel()
+
+	// The launch warning belongs in the spawn response.
+	ro.MCPWarn([]string{"launch warning"})
+	ck.EqDeep([]string{"launch warning"}, warnings, "launch warning must land in the spawn response")
+	select {
+	case ev := <-events:
+		t.Fatalf("a launch warning must not publish on the bus: %v", ev)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// The launch build returned, so the response has been read.
+	finishMCPLaunch("c_edit_warn")
+
+	ro.MCPWarn([]string{`tool "webfetch" is not available to this agent`})
+	ck.EqDeep([]string{"launch warning"}, warnings, "a post-launch warning must not append to the spawn response slice")
+	select {
+	case ev := <-events:
+		w := ev.GetWarning()
+		ck.Require().NotNil(w, "expected a warning event, got %v", ev)
+		ck.Eq(`tool "webfetch" is not available to this agent`, w.GetMessage(), "relaunch warning text")
+	case <-time.After(2 * time.Second):
+		t.Fatal("no relaunch warning event published after the launch")
+	}
+}

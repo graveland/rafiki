@@ -157,6 +157,35 @@ func topLevelAgentLaunch(req protocol.SpawnRequest, snap *childstore.Snapshot) b
 	return req.ParentChildID == ""
 }
 
+// mcpLaunchWarn routes a fundi child's MCP warnings: the ones BuildRuntime
+// produces at launch belong in the spawn or resume response, and every one
+// after the launch belongs on the relaunch-warning path because that response
+// is already sent. A count of MCP source passes cannot tell the second apart
+// from the first for a tools or skills edit, which warns without calling the
+// source.
+type mcpLaunchWarn struct{ finished atomic.Bool }
+
+// mcpLaunchWarns holds each launching child's state until its build returns.
+var mcpLaunchWarns sync.Map // childID -> *mcpLaunchWarn
+
+// newMCPLaunchWarn starts the launch warning window for childID.
+func newMCPLaunchWarn(childID string) *mcpLaunchWarn {
+	w := &mcpLaunchWarn{}
+	mcpLaunchWarns.Store(childID, w)
+	return w
+}
+
+// finishMCPLaunch closes the launch warning window for childID: every later
+// MCP warning goes to the relaunch-warning path. A child with no window (a
+// claude or script launch) is a no-op.
+func finishMCPLaunch(childID string) {
+	v, ok := mcpLaunchWarns.LoadAndDelete(childID)
+	if !ok {
+		return
+	}
+	v.(*mcpLaunchWarn).finished.Store(true)
+}
+
 // A fresh spawn has no snapshot and supplies its resolved fork node. A
 // relaunch supplies its snapshot and the artifact read before launch; nil
 // artifact on a relaunch means there is no known saved row.
@@ -251,6 +280,18 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 				}
 				return engine, func() { shutdown(); c.pinRunners.CompareAndDelete(childID, runnerToken) }, nil
 			}
+		}
+		// The build returns once the launch is done: from then on every MCP
+		// warning belongs on the relaunch-warning path, because the response
+		// that carries launch warnings has already been read.
+		build := opts.Build
+		opts.Build = func(buildCtx context.Context, fe *fundi.Frontend, ro fundi.RuntimeOptions) (*fundi.Engine, func(), error) {
+			if build == nil {
+				build = fundi.BuildRuntime
+			}
+			engine, shutdown, err := build(buildCtx, fe, ro)
+			finishMCPLaunch(childID)
+			return engine, shutdown, err
 		}
 		return inproc.New(opts), nil
 	case protocol.KindClaude:
@@ -867,19 +908,20 @@ func (c *Controller) agentRuntimeOptionsFor(req protocol.SpawnRequest, childID s
 	ro.MCPConfig = ""
 	ro.MCPServers = ""
 	ro.NoMCP = false
-	var mcpBuilds atomic.Int32
+	launchWarn := newMCPLaunchWarn(childID)
 	ro.MCPSource = func(ctx context.Context, env []string, _ fundi.Selection) ([]tools.MCPServer, []string) {
-		mcpBuilds.Add(1)
 		return c.mcpServersFor(ctx, scope, env)
 	}
 	ro.MCPWarn = func(ws []string) {
 		if len(ws) == 0 {
 			return
 		}
-		// The first source pass is the launch build, whose warnings belong in
-		// the spawn/resume response. Every later pass is a rebuild, with no
-		// response to carry them, so they become relaunch warnings on the bus.
-		if mcpBuilds.Load() <= 1 {
+		// The launch build's warnings belong in the spawn or resume response.
+		// Every warning after that build has no response to carry it, so it
+		// becomes a relaunch warning on the bus: an operator's edit warns
+		// without calling MCPSource at all, so a count of source passes cannot
+		// tell the two apart.
+		if !launchWarn.finished.Load() {
 			if len(warnOut) > 0 {
 				c.warnAppend(warnOut[0], ws...)
 			}

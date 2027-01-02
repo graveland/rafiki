@@ -843,13 +843,6 @@ func (e *Engine) worker() {
 		if !ok {
 			return
 		}
-		// A tool edit whose append failed gets one more try before the next
-		// prompt, and a second failure does not stop that prompt. The edit
-		// entry itself retries through runToolEdit, so skip it here.
-		if e.toolRetry && q.compact == nil && !q.tools {
-			e.toolRetry = false
-			e.runToolEdit()
-		}
 		// Ack HERE, not after the turn: a turn can run for minutes and
 		// replaying a prompt the model already worked on duplicates the
 		// work.
@@ -1027,8 +1020,16 @@ func (e *Engine) runTurnGuarded(q queued) (ok bool) {
 			ok = false
 		}
 	}()
+	// A failed edit gets one retry before the next prompt. It runs inside this
+	// recover so a panic on the retry path ends the child like the queued
+	// edit's own attempt; a second failure does not stop the prompt and is not
+	// re-armed. The retry never applies to a compact entry.
+	if !q.tools && q.compact == nil && e.toolRetry {
+		e.toolRetry = false
+		e.runToolEditAttempt(false)
+	}
 	if q.tools {
-		e.runToolEdit()
+		e.runToolEditAttempt(true)
 		return true
 	}
 	if q.compact != nil {

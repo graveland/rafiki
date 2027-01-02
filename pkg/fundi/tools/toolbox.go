@@ -89,8 +89,17 @@ func NewToolbox(r *Registry) *Toolbox {
 // with any tool also gets call_tool, so a tool added between rebuilds can be
 // called; an agent with no tools gets none and its first edit changes the tool
 // list.
+//
+// A rebuild also resets the known set to the tools listed and active now: a
+// tool removed before the last rebuild is no longer something the model knows
+// about, so a call to it answers unknown rather than removed by the operator.
+// An edit between rebuilds records what it adds through NoteActive.
 func (t *Toolbox) Relist() {
 	defs := t.r.Definitions()
+	active := make([]string, 0, len(defs))
+	for _, d := range defs {
+		active = append(active, d.Name)
+	}
 	if len(defs) > 0 {
 		defs = append(defs, callToolDef())
 		sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
@@ -98,9 +107,14 @@ func (t *Toolbox) Relist() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.listed = defs
+	known := make(map[string]bool, len(defs)+len(active))
 	for _, d := range defs {
-		t.known[d.Name] = true
+		known[d.Name] = true
 	}
+	for _, name := range active {
+		known[name] = true
+	}
+	t.known = known
 }
 
 // Definitions returns the listed definitions, sorted by name. They stay the
@@ -223,6 +237,11 @@ func (t *Toolbox) resolvedSchema(name string, raw json.RawMessage) (*jsonschema.
 	var s jsonschema.Schema
 	if err := json.Unmarshal(raw, &s); err != nil {
 		entry.failed = true
+	} else if !supportedSchemaVersion(s.Schema) {
+		// The library resolves any $schema but refuses to validate one it does
+		// not know, which would turn a server's schema dialect into a refusal
+		// of every call. Leave the check to the tool, as an unloadable schema.
+		entry.failed = true
 	} else if resolved, err := s.Resolve(nil); err != nil {
 		entry.failed = true
 	} else {
@@ -230,6 +249,18 @@ func (t *Toolbox) resolvedSchema(name string, raw json.RawMessage) (*jsonschema.
 	}
 	t.schemas[name] = entry
 	return entry.resolved, !entry.failed
+}
+
+// supportedSchemaVersion reports the $schema values the validation library
+// accepts. Its set is fixed in validate.go; a schema naming another dialect is
+// treated as unloadable so the check is skipped rather than every call refused.
+func supportedSchemaVersion(version string) bool {
+	switch version {
+	case "", "http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft-07/schema#",
+		"https://json-schema.org/draft/2020-12/schema":
+		return true
+	}
+	return false
 }
 
 // describeArgumentError names the field and the problem, in the shape the
