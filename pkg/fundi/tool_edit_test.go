@@ -1256,40 +1256,74 @@ func TestAbortedEditDuringMCPConnectKeepsOldToolsAndRetries(t *testing.T) {
 	c.Len(h.toolNotices(), 1, "the retry appended one notice")
 }
 
-// TestFailedRetryIsNotRearmedAndDoesNotStopThePrompt pins "tries once more
-// before the next prompt": a retry that also fails is not re-armed for later
-// prompts, and the prompt still runs.
-func TestFailedRetryIsNotRearmedAndDoesNotStopThePrompt(t *testing.T) {
+// TestFailedRetryIsRearmedForEachLaterPromptUntilItApplies pins the design's
+// "the next turn's start tries again": an unapplied edit is never stranded.
+// Each later prompt retries at most once, ahead of the prompt itself, and the
+// prompt still runs when the retry fails. Once the source recovers the edit
+// applies, and no later prompt retries again.
+func TestFailedRetryIsRearmedForEachLaterPromptUntilItApplies(t *testing.T) {
 	c := assert.NewAborting(t)
-	var failRefresh atomic.Bool
-	failRefresh.Store(true)
-	h := newEditHarness(t, Selection{}, func(o *RuntimeOptions) {
-		o.NoSkills = false
-		o.ProjectContext = strPtr("")
-		o.RefreshProjectContext = func(context.Context) (string, []skills.SkillMeta, error) {
-			if failRefresh.Load() {
-				return "", nil, errors.New("project tier unavailable")
-			}
-			return "", nil, nil
-		}
-	}, sampleEndTurn, sampleEndTurn)
+	skillsDir := filepath.Join(t.TempDir(), "skills")
+	c.Require().NoError(os.MkdirAll(skillsDir, 0o755), "mkdir skills dir")
+	writeEditSkill(t, skillsDir, "one", "the first skill", "ONE_BODY_MARKER")
 
-	h.setSelection(Selection{Skills: strList("one")})
+	// A skills dir that is a FILE fails os.ReadDir, so an edit that re-resolves
+	// the skills fails at that one step and nothing else is touched.
+	breakSkills := func() {
+		c.Require().NoError(os.RemoveAll(skillsDir), "remove skills dir")
+		c.Require().NoError(os.WriteFile(skillsDir, []byte("not a dir"), 0o644), "break skills dir")
+	}
+	restoreSkills := func() {
+		c.Require().NoError(os.Remove(skillsDir), "remove the broken skills dir")
+		c.Require().NoError(os.MkdirAll(skillsDir, 0o755), "recreate skills dir")
+		writeEditSkill(t, skillsDir, "two", "the second skill", "TWO_BODY_MARKER")
+	}
+
+	h := newEditHarness(t, Selection{Tools: strList("bash", "read", "skill"), Skills: strList("one")}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.SkillsDirs = []string{skillsDir}
+		o.ProjectContext = strPtr("")
+	}, sampleEndTurn, sampleEndTurn, sampleEndTurn, sampleEndTurn)
+	maintenanceErrors := func() int { return strings.Count(h.out.String(), `"error":"tools: `) }
+
+	breakSkills()
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("two")})
 	h.sendToolsFrame()
 	h.settle()
-	c.Eq(1, strings.Count(h.out.String(), `"error":"tools: `), "the failed edit emits one maintenance error")
+	c.Eq(1, maintenanceErrors(), "the failed edit emits one maintenance error")
+	c.Empty(h.toolNotices(), "a failed edit appends no message")
+	c.True(h.activeTool("bash"), "a failed edit keeps the old tools")
 
-	// The first prompt retries once; that retry fails again and the prompt
-	// still runs.
-	h.prompt("after")
-	c.Eq(2, strings.Count(h.out.String(), `"error":"tools: `), "the retry emitted its one maintenance error")
-	c.Eq(1, h.sender.count(), "the prompt ran after the failed retry")
-	c.StrContains(requestTranscript(h.sender.at(0)), "after", "the prompt reached the model")
+	// Each later prompt retries the edit once, ahead of the prompt, and the
+	// prompt runs whether or not the retry succeeds.
+	h.prompt("first")
+	c.Eq(2, maintenanceErrors(), "the first prompt retried once and reported one error")
+	c.Eq(1, h.sender.count(), "the first prompt ran after the failed retry")
+	c.StrContains(requestTranscript(h.sender.at(0)), "first", "the first prompt reached the model")
+	c.True(h.activeTool("bash"), "the unapplied edit still has not removed the tool")
 
-	// A later prompt does not retry again.
-	h.prompt("again")
-	c.Eq(2, strings.Count(h.out.String(), `"error":"tools: `), "a failed retry must not be re-armed")
-	c.Eq(2, h.sender.count(), "the second prompt ran without a retry")
+	h.prompt("second")
+	c.Eq(3, maintenanceErrors(), "the second prompt retried once more and reported one error")
+	c.Eq(2, h.sender.count(), "the second prompt ran after the failed retry")
+	c.StrContains(requestTranscript(h.sender.at(1)), "second", "the second prompt reached the model")
+	c.Empty(h.toolNotices(), "no retry has applied yet")
+
+	// The source recovers: the next prompt's retry applies the edit.
+	restoreSkills()
+	h.prompt("third")
+	c.Eq(3, maintenanceErrors(), "the applying retry emits no maintenance error")
+	c.Eq(3, h.sender.count(), "the third prompt ran")
+	notices := h.toolNotices()
+	c.Require().Len(notices, 1, "the retry appended the notice")
+	c.StrContains(notices[0], "Skills added:", "the notice lists the added skill")
+	c.False(h.activeTool("bash"), "the retry removed the tool")
+	c.True(h.activeTool("skill"), "the retry kept the skill tool")
+
+	// An applied edit is not retried: the selection matches what is applied.
+	h.prompt("fourth")
+	c.Eq(3, maintenanceErrors(), "a later prompt emits no further maintenance error")
+	c.Eq(4, h.sender.count(), "the fourth prompt ran")
+	c.Len(h.toolNotices(), 1, "a later prompt appends no further notice")
 }
 
 // strPtr returns a pointer to s.
@@ -1306,8 +1340,9 @@ func writeEditSkill(t *testing.T, dir, name, description, body string) {
 }
 
 // TestSkillEditReplacesTheSkillToolAndListsTheChange pins the skills branch of
-// an edit: resolveFreshContent runs, the skill tool is added, replaced or
-// removed, and the notice lists the skills added and removed.
+// an edit: the skills are re-resolved from the engine's cached project tier
+// (never by a refresh of it), the skill tool is added, replaced or removed, and
+// the notice lists the skills added and removed.
 func TestSkillEditReplacesTheSkillToolAndListsTheChange(t *testing.T) {
 	c := assert.NewAborting(t)
 	skillsDir := t.TempDir()
@@ -1339,7 +1374,7 @@ func TestSkillEditReplacesTheSkillToolAndListsTheChange(t *testing.T) {
 	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("two")})
 	h.sendToolsFrame()
 	h.settle()
-	c.True(projectReads.Load() > readsBefore, "a skills edit re-resolves the skills")
+	c.Eq(readsBefore, projectReads.Load(), "a skills edit must not refresh the project tier")
 	notices := h.toolNotices()
 	c.Require().Len(notices, 2, "the tools edit and the skills edit each append one message")
 	c.StrContains(notices[1], "Skills added:", "the notice lists the added skill")
@@ -1366,6 +1401,94 @@ func TestSkillEditReplacesTheSkillToolAndListsTheChange(t *testing.T) {
 	c.True(h.activeTool("skill"), "giving the skills back restores the skill tool")
 	c.StrContains(h.toolNotices()[3], "Available: skill. Call them directly.", "the restored listed tool is called directly")
 	c.StrContains(h.toolNotices()[3], "Skills added:", "the notice lists the skill added back")
+}
+
+// TestSkillsEditNeverRefreshesTheProjectTierAndAppliesWithoutTheExecutor pins
+// the two halves of the cached-resolution rule: a skills edit asks the executor
+// nothing (RefreshProjectContext would bump the project generation, which can
+// swallow a late bootstrap read of the workspace's instruction files), and an
+// unreachable executor fails no part of the edit, the tool removals included.
+func TestSkillsEditNeverRefreshesTheProjectTierAndAppliesWithoutTheExecutor(t *testing.T) {
+	c := assert.NewAborting(t)
+	skillsDir := t.TempDir()
+	writeEditSkill(t, skillsDir, "one", "the first skill", "ONE_BODY_MARKER")
+	writeEditSkill(t, skillsDir, "two", "the second skill", "TWO_BODY_MARKER")
+	var projectReads atomic.Int32
+	h := newEditHarness(t, Selection{Skills: strList("one")}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.SkillsDirs = []string{skillsDir}
+		o.ProjectContext = strPtr("")
+		o.RefreshProjectContext = func(context.Context) (string, []skills.SkillMeta, error) {
+			projectReads.Add(1)
+			return "", nil, errors.New("executor is unreachable")
+		}
+	}, sampleEndTurn)
+
+	c.True(h.activeTool("bash"), "the spawn gave this agent the built-in tools")
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("two")})
+	h.sendToolsFrame()
+	h.settle()
+
+	c.Eq(0, int(projectReads.Load()), "a skills edit must not refresh the project tier")
+	c.Eq(0, strings.Count(h.out.String(), `"error":"tools: `), "the edit emitted no maintenance error")
+	c.False(h.activeTool("bash"), "the removed tool is inactive despite the unreachable executor")
+	c.True(h.activeTool("read"), "the kept tool stays active")
+	c.True(h.activeTool("skill"), "the edit still gives the agent the skill tool")
+	notices := h.toolNotices()
+	c.Require().Len(notices, 1, "one notice for the edit")
+	c.StrContains(notices[0], "Removed: Glob, Grep, bash,", "the notice lists the removed tools")
+	c.StrContains(notices[0], "Skills added:", "the notice lists the added skill")
+	c.StrContains(notices[0], "two: the second skill", "the added skill is named with its description")
+	c.StrContains(notices[0], "Skills removed: one", "the notice lists the removed skill")
+
+	res, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"two"}`))
+	c.Require().NoError(err, "the cached resolution replaced the skill tool")
+	c.StrContains(res.Text, "TWO_BODY_MARKER", "the skill tool serves the new inventory")
+}
+
+// TestSkillsEditUsesTheCachedProjectSkills pins that the cached project tier
+// reaches an edit: the project skills the engine was built with are resolved
+// again without a refresh, so a skills edit that names one gives the agent the
+// skill tool entry and names it in the notice.
+func TestSkillsEditUsesTheCachedProjectSkills(t *testing.T) {
+	c := assert.NewAborting(t)
+	skillsDir := t.TempDir()
+	writeEditSkill(t, skillsDir, "one", "the first skill", "ONE_BODY_MARKER")
+	var projectReads atomic.Int32
+	h := newEditHarness(t, Selection{Tools: strList("read", "skill"), Skills: strList("one")}, func(o *RuntimeOptions) {
+		o.NoSkills = false
+		o.SkillsDirs = []string{skillsDir}
+		o.ProjectContext = strPtr("")
+		o.RemoteSkills = []skills.SkillMeta{{
+			Name:        "projskill",
+			Description: "the cached project skill",
+			Remote:      true,
+		}}
+		o.RemoteSkillBody = func(context.Context, string) (string, string, error) {
+			return "PROJECT_BODY_MARKER", "/remote/workspace", nil
+		}
+		o.RefreshProjectContext = func(context.Context) (string, []skills.SkillMeta, error) {
+			projectReads.Add(1)
+			return "", nil, nil
+		}
+	}, sampleEndTurn)
+
+	if _, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"projskill"}`)); err == nil {
+		t.Fatal("the spawn allowlist must exclude the project skill")
+	}
+
+	h.setSelection(Selection{Tools: strList("read", "skill"), Skills: strList("one", "projskill")})
+	h.sendToolsFrame()
+	h.settle()
+	c.Eq(0, int(projectReads.Load()), "a skills edit must not refresh the project tier")
+	notices := h.toolNotices()
+	c.Require().Len(notices, 1, "one notice for the edit")
+	c.StrContains(notices[0], "projskill: the cached project skill", "the notice names the cached project skill")
+
+	res, err := h.engine.tools.Execute(context.Background(), "skill", json.RawMessage(`{"skill":"projskill"}`))
+	c.Require().NoError(err, "the cached project skill reaches the skill tool")
+	c.StrContains(res.Text, "PROJECT_BODY_MARKER", "the cached project skill's body is served")
+	c.StrContains(res.Text, "/remote/workspace", "the remote base directory is named")
 }
 
 // TestRebuiltPromptSectionsFollowTheActiveRegistry pins that a rebuild

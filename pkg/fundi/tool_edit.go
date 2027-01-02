@@ -183,7 +183,15 @@ func (ed *toolEditor) apply(ctx context.Context, conv *llm.Conversation, em *Emi
 
 	newSkills := oldSkills
 	if !sameStringList(sel.Skills, ed.applied.Skills) {
-		_, discovered, err := resolveFreshContent(ctx, newOpts)
+		// The skills come from the CACHED project snapshot the engine was built
+		// with (ProjectContext and RemoteSkills), never from a refresh of it: an
+		// edit must not ask the executor anything. A refresh bumps the project
+		// generation and can swallow a late bootstrap read of the workspace's
+		// instruction files, and an unreachable executor would fail the WHOLE
+		// edit, the tool removals included, which need nothing remote. The
+		// agent keeps seeing the snapshot a rebuild would resolve until one
+		// actually rebuilds.
+		_, discovered, err := resolveContent(newOpts)
 		if err != nil {
 			discard()
 			return err
@@ -399,10 +407,13 @@ func (e *Engine) handleTools() { e.enqueue(queued{tools: true}) }
 // runToolEditAttempt applies the current selection between turns. It installs
 // the cancel while it runs so a steer arriving during a server connect is
 // buffered and requeued, exactly as /clear does. A failure emits a maintenance
-// error and no frame of a turn either way. armRetry records a failed attempt
-// for the worker to try once more before the next prompt; the retry itself
-// passes false so a second failure is not re-armed.
-func (e *Engine) runToolEditAttempt(armRetry bool) {
+// error and no frame of a turn either way, and RE-ARMS the retry: the design's
+// "the next turn's start tries again" means an unapplied edit is never
+// stranded. Each later prompt then retries at most once, ahead of the prompt
+// itself, until the edit applies: an already-applied selection returns early
+// and costs nothing, and a failure that persists emits one maintenance error
+// per prompt without looping inside one.
+func (e *Engine) runToolEditAttempt() {
 	if e.applyToolEdit == nil {
 		e.toolRetry = false
 		e.emitMaintenanceError(errors.New("tools: tool editing is not configured"))
@@ -423,7 +434,7 @@ func (e *Engine) runToolEditAttempt(armRetry bool) {
 	cancel()
 
 	if err != nil {
-		e.toolRetry = armRetry
+		e.toolRetry = true
 		e.emitMaintenanceError(fmt.Errorf("tools: %w", err))
 	} else {
 		e.toolRetry = false
