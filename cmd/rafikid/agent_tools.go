@@ -171,7 +171,26 @@ func agentToolToolsInForce(snap childstore.Snapshot, flags agentFlags, flagsOK b
 	if len(list) == 0 {
 		return []string{selectionAll}
 	}
+	list = agentToolDropAll(list)
+	if len(list) == 0 {
+		return nil
+	}
 	return dedupeStrings(tools.CanonicalNames(list))
+}
+
+// agentToolDropAll removes a literal "all" entry from an unedited allowlist. The
+// runtime matches names only, so a spawn or a declaration that says "all" keeps
+// nothing; the listing has to report none rather than everything, which sent
+// back would widen the agent. An emptied list stays none.
+func agentToolDropAll(list []string) []string {
+	out := make([]string, 0, len(list))
+	for _, name := range list {
+		if name == selectionAll {
+			continue
+		}
+		out = append(out, name)
+	}
+	return out
 }
 
 // agentToolSkillsInForce is the skills selection in force, in the same form as
@@ -196,7 +215,11 @@ func agentToolSkillsInForce(snap childstore.Snapshot, flags agentFlags, flagsOK 
 	if value == "" || value == "*" {
 		return []string{selectionAll}
 	}
-	return dedupeStrings(splitComma(value))
+	list := agentToolDropAll(splitComma(value))
+	if len(list) == 0 {
+		return nil
+	}
+	return dedupeStrings(list)
 }
 
 // agentToolChosenKeeps reports whether a chosen list keeps a name: the single

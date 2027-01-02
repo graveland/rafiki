@@ -841,3 +841,56 @@ func TestListAgentToolsRefusesWhenDefinitionsAreUnavailable(t *testing.T) {
 	ck.StrContains(err.Error(), "[secret:probe.field] are unavailable", "the reason names what is unavailable, scrubbed")
 	ck.False(strings.Contains(err.Error(), "definitions"), "the scrubbed word never reaches the operator")
 }
+
+// TestListAgentToolsReadsALiteralAllSpawnEntryAsNone pins the literal "all" on
+// the unedited path: the runtime's allowlist matches names only, so a spawn or a
+// model declaration that says "all" for tools or skills keeps nothing. The
+// listing reports none rather than everything, and a list sent back does not
+// widen the agent.
+func TestListAgentToolsReadsALiteralAllSpawnEntryAsNone(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newAgentToolFixture(t)
+
+	// Both unedited readings: the parsed launch argv, and the stored fields of
+	// a row whose argv does not parse.
+	for _, tc := range []struct {
+		name, childID, model string
+	}{
+		{"parsed argv", "c_all_argv", "anthropic/claude-x"},
+		{"stored fields", "c_all_stored", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ck := assert.NewAborting(t)
+			id := f.addChild(t, &childstore.Session{
+				ChildID: tc.childID, Kind: protocol.KindFundi, Model: tc.model,
+				Tools: []string{"all"}, Skills: []string{"all"},
+			})
+			resp := f.list(t, id, false)
+			ck.Require().NotNil(resp.GetChosenTools(), "chosen_tools stays present")
+			ck.Empty(resp.GetChosenTools().GetItems(), "a tools list of \"all\" chooses no tool")
+			ck.Empty(agentToolActiveNames(resp.GetTools()), "no built-in tool is active")
+			ck.Require().NotNil(resp.GetChosenSkills(), "chosen_skills stays present")
+			ck.Empty(resp.GetChosenSkills().GetItems(), "a skills list of \"all\" chooses no skill")
+			ck.False(agentToolSkillNames(resp.GetSkills())[agentToolProbeSkill].GetActive(), "no skill is active")
+		})
+	}
+
+	// The literal beside a real name: only the name survives.
+	namedID := f.addChild(t, &childstore.Session{
+		ChildID: "c_all_named", Kind: protocol.KindFundi, Model: "anthropic/claude-x",
+		Tools: []string{"read", "all"},
+	})
+	named := f.list(t, namedID, false)
+	ck.EqDiff([]string{"read"}, named.GetChosenTools().GetItems(), "a literal all is dropped beside a name")
+	ck.EqDiff([]string{"read"}, agentToolActiveNames(named.GetTools()), "only the named tool is active")
+
+	// A declaration's skills default that says "all" is a name too.
+	f.declareModel("decl-all", providers.ModelDecl{ID: "decl-all", Skills: agentToolStringPtr("all")})
+	declID := f.addChild(t, &childstore.Session{
+		ChildID: "c_all_decl", Kind: protocol.KindFundi, Provider: "prov", Model: "decl-all",
+	})
+	decl := f.list(t, declID, false)
+	ck.Require().NotNil(decl.GetChosenSkills(), "chosen_skills stays present")
+	ck.Empty(decl.GetChosenSkills().GetItems(), "a declaration's skills default of \"all\" chooses no skill")
+	ck.False(agentToolSkillNames(decl.GetSkills())[agentToolProbeSkill].GetActive(), "no skill is active")
+}
