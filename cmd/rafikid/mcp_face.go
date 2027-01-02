@@ -551,7 +551,7 @@ func (f *mcpFace) getServer(r *http.Request) *mcp.Server {
 				opts.Compact = claudeCompactService(ctrl, id.ChildID)
 			}
 			if ctrl.pins != nil {
-				opts.Pins = pinService{ctrl, id.ChildID, owner.UserID, ctrl.recall != nil && (s.Kind == protocol.KindClaude || ctrl.spawnPinMemoryRead(resumeRequestFromSnapshot(s, ""), id.ChildID))}
+				opts.Pins = pinService{ctrl, id.ChildID, owner.UserID, ctrl.pinMemoryReadFunc(id.ChildID)}
 			}
 		}
 		if f.noticesForChild != nil {

@@ -131,9 +131,44 @@ func (c *Controller) spawnPinMemoryRead(req protocol.SpawnRequest, childID strin
 	case protocol.KindFundi:
 		argv := appendDaemonRef(buildAgentArgv(req, childID, c.stateDir), childID)
 		flags, err := parseAgentFlags(argv[1:])
-		return err == nil && (fundi.RuntimeOptions{Tools: flags.tools, NoBuiltinTools: flags.noBuiltinTools}).AllowsBuiltin("memory_get")
+		if err != nil {
+			return false
+		}
+		// A fork carries its source's edited selection on the request, so apply
+		// it before the memory_get check.
+		ro := fundi.RuntimeOptions{Tools: flags.tools, NoBuiltinTools: flags.noBuiltinTools}
+		ro = ro.WithSelection(fundi.Selection{Tools: setPtr(req.ToolSet)})
+		return ro.AllowsBuiltin("memory_get")
 	default:
 		return false
+	}
+}
+
+// pinMemoryReadNow reports whether snap's agent may read the owner's memory
+// now. A claude child may when recall is wired; a fundi child may when its
+// current tool selection allows memory_get, which an operator's edit changes.
+func (c *Controller) pinMemoryReadNow(snap childstore.Snapshot) bool {
+	if c.recall == nil {
+		return false
+	}
+	if snap.Kind == protocol.KindClaude {
+		return true
+	}
+	req := resumeRequestFromSnapshot(snap, "")
+	ro := fundi.RuntimeOptions{Tools: req.Tools, NoBuiltinTools: req.NoBuiltinTools}
+	ro = ro.WithSelection(fundi.Selection{Tools: setPtr(snap.ToolSet)})
+	return ro.AllowsBuiltin("memory_get")
+}
+
+// pinMemoryReadFunc is pinMemoryReadNow read live from the child's row, so a
+// mounted MCP face follows an edit without being rebuilt.
+func (c *Controller) pinMemoryReadFunc(childID string) func() bool {
+	return func() bool {
+		snap, ok := c.st.Get(childID)
+		if !ok {
+			return false
+		}
+		return c.pinMemoryReadNow(snap)
 	}
 }
 
@@ -151,10 +186,17 @@ func (c *Controller) discardFreshPins(childID string) {
 type pinService struct {
 	c              *Controller
 	childID, owner string
-	memoryRead     bool
+	// memoryRead is asked at each use: it follows the agent's current tool
+	// selection, so an operator's edit applies without a relaunch.
+	memoryRead func() bool
 }
 
 var _ tools.PinService = pinService{}
+
+// canMemoryRead reports whether the agent may read the owner's memory now.
+func (s pinService) canMemoryRead() bool {
+	return s.memoryRead != nil && s.memoryRead()
+}
 
 func (s pinService) open(ctx context.Context) error {
 	if s.c.pool == nil || s.c.daemonID == "" || s.c.pins == nil {
@@ -189,7 +231,7 @@ func (s pinService) Pin(ctx context.Context, text, path, why string) (tools.PinR
 	if path != "" {
 		p.Kind = pins.KindMemory
 	}
-	p, err := s.c.pins.Add(ctx, p, s.c.pinPolicy(s.childID, s.owner, s.memoryRead))
+	p, err := s.c.pins.Add(ctx, p, s.c.pinPolicy(s.childID, s.owner, s.canMemoryRead()))
 	if err != nil {
 		if errors.Is(err, pins.ErrLimit) {
 			return tools.PinResult{}, fmt.Errorf("pins: prospective pin budget exceeded; inherited or grown memory can exceed the undemoted budget even when the displayed projection fits. Remove pins or shorten the memory: %w", pins.ErrLimit)
@@ -217,7 +259,7 @@ func (s pinService) List(ctx context.Context) (string, error) {
 	if err := s.open(ctx); err != nil {
 		return "", err
 	}
-	policy := s.c.pinPolicy(s.childID, s.owner, s.memoryRead)
+	policy := s.c.pinPolicy(s.childID, s.owner, s.canMemoryRead())
 	rows, err := s.c.pins.List(ctx, s.childID)
 	if err != nil {
 		return s.checked(ctx, "Pins withheld: pending content could not be checked.")
@@ -375,13 +417,13 @@ func (c *Controller) queueClaudePins(id string) {
 		if !ok {
 			return "", errPinClaim
 		}
-		service := pinService{c, id, snap.OwnerUserID, c.claudeMCPEnabled(snap.Kind)}
+		service := pinService{c, id, snap.OwnerUserID, fixedCapability(c.claudeMCPEnabled(snap.Kind))}
 		if err := service.open(ctx); err != nil {
 			return "", err
 		}
 		// LOST deliberately uses all live pins. Never infer empty membership from
 		// an unknown or withheld historical generation.
-		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, service.memoryRead)
+		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, service.canMemoryRead())
 		if err != nil {
 			return "", err
 		}
@@ -393,7 +435,7 @@ func (c *Controller) queueClaudePins(id string) {
 			// An uncertain/withheld membership cannot prove that any pin is
 			// already in context. Retain all checked live entries in that case.
 			if err == nil && historicID != "" && witness == historicID && !historic.Withheld {
-				checked, err := c.pinPolicy(id, snap.OwnerUserID, service.memoryRead).Recheck(ctx, historic)
+				checked, err := c.pinPolicy(id, snap.OwnerUserID, service.canMemoryRead()).Recheck(ctx, historic)
 				known := err == nil && !checked.Withheld
 				active := make(map[string]bool, len(checked.Entries))
 				for _, e := range checked.Entries {

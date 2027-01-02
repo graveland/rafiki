@@ -2667,6 +2667,9 @@ func (c *Controller) spawnLinked(ctx context.Context, req protocol.SpawnRequest,
 }
 
 func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner users.Identity, link *turntrace.Link) (protocol.SpawnResponseData, error) {
+	// A fork copies its source's operator edits unless the caller stated that
+	// choice itself. Read before the preset fills these fields.
+	declaredChoice := forkDeclaredSelection(req)
 	// Preset, model alias, routing and kind resolution run FIRST, in that order,
 	// inside resolveSpawnBase, which the planned-spawn ListClaudeTools answer
 	// calls too. Every field is resolved here, once, and stored on the session,
@@ -2747,6 +2750,10 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 	if err != nil {
 		return protocol.SpawnResponseData{}, err
 	}
+	// A person's fork is a way to re-run an agent under a new model or a compacted
+	// history, so it continues with the operator edits its source carries. An
+	// agent's own fork or spawn never copies them.
+	c.copyForkToolSelection(&req, forkSourceChild, owner, declaredChoice)
 
 	// The child's provider-key selection resolves ONCE here, after the preset is
 	// applied and after a fork's source child is resolved, before anything is
@@ -3260,9 +3267,14 @@ func (c *Controller) spawn(ctx context.Context, req protocol.SpawnRequest, owner
 		// a list is the selection. Nothing reads this row to re-resolve it.
 		ClaudeMCPServers: claudeListValue(req.ClaudeMCPServers),
 		ClaudeTools:      claudeListValue(req.ClaudeTools),
-		MaxDepth:         grantedDepth(req, childDepthFor(c.st, req.ParentChildID), resolveAbsoluteDepthCeiling()),
-		MaxCost:          grantedCost(req),
-		MaxChildren:      grantedChildren(req),
+		// A fork copies its source's operator edits onto the request, and this
+		// row stores them so the launch and every later resume read them.
+		ToolSet:      copySetList(req.ToolSet),
+		MCPServerSet: copySetList(req.MCPServerSet),
+		SkillSet:     copySetList(req.SkillSet),
+		MaxDepth:     grantedDepth(req, childDepthFor(c.st, req.ParentChildID), resolveAbsoluteDepthCeiling()),
+		MaxCost:      grantedCost(req),
+		MaxChildren:  grantedChildren(req),
 	}
 	c.st.Insert(sess)
 
@@ -3694,9 +3706,14 @@ func (c *Controller) activateLiveChild(
 		// before this feature, and a resume must not invent a choice for it.
 		ClaudeMCPServers: copyClaudeListValue(snap.ClaudeMCPServers),
 		ClaudeTools:      copyClaudeListValue(snap.ClaudeTools),
-		MaxDepth:         snap.MaxDepth,
-		MaxCost:          snap.MaxCost,
-		MaxChildren:      snap.MaxChildren,
+		// Read back verbatim, nil staying nil: a resume never turns a row that was
+		// never edited into one that was.
+		ToolSet:      copySetList(snap.ToolSet),
+		MCPServerSet: copySetList(snap.MCPServerSet),
+		SkillSet:     copySetList(snap.SkillSet),
+		MaxDepth:     snap.MaxDepth,
+		MaxCost:      snap.MaxCost,
+		MaxChildren:  snap.MaxChildren,
 	}
 	// Replace the old exited entry HERE, not back in Resume/RespawnChild
 	// before the Idle() wait above. Deleting there left the child absent from
@@ -3724,12 +3741,11 @@ func (c *Controller) activateLiveChild(
 		sess.LastRetryError = leaseLostReason
 	}
 	// A settings edit that landed while the resume ran has already updated the
-	// row this replacement replaces. Keep its stored claude tool selection
-	// rather than reverting it to the snapshot the resume started from, so the
-	// relaunch check sees the edit and applies it next.
+	// row this replacement replaces. Keep its stored selections rather than
+	// reverting them to the snapshot the resume started from, so the relaunch
+	// check sees the edit and applies it next.
 	if hasCurrent {
-		sess.ClaudeMCPServers = copyClaudeListValue(current.ClaudeMCPServers)
-		sess.ClaudeTools = copyClaudeListValue(current.ClaudeTools)
+		carryLiveToolSelection(sess, current)
 	}
 	c.st.Delete(childID)
 	c.st.Insert(sess)
@@ -3779,6 +3795,15 @@ func (c *Controller) activateLiveChild(
 	// Pending peer rows, including any a previous daemon accepted, go out once
 	// the target is live here.
 	c.kickPeerInbox(childID)
+	// A resumed or respawned fundi child built its tools from the selection its
+	// row carried at build time. Re-reading it once more applies an edit that
+	// landed during the resume instead of losing it; the engine does nothing if
+	// it already holds that selection.
+	if row, ok := c.st.Get(childID); ok && resumeNeedsToolsFrame(req.Kind, row) {
+		if err := c.sendChildFrame(childID, toolsChangedFrame); err != nil {
+			slog.Warn("resume: send tools frame", "childId", childID, "error", err)
+		}
+	}
 
 	return protocol.SpawnResponseData{
 		ChildID:     childID,
@@ -3786,6 +3811,28 @@ func (c *Controller) activateLiveChild(
 		SessionFile: meta.SessionFile,
 		Model:       joinModel(provider, model),
 	}, nil
+}
+
+// carryLiveToolSelection keeps on sess the selections the row it replaces
+// already carries. An operator's edit that landed while a resume ran updated
+// the old row; the same store row must not revert them to the snapshot the
+// resume started from. Claude's two lists ride it because the relaunch check
+// reads them, and the fundi tools, MCP server and skill lists because the
+// engine's selection reader and the resume's tools frame read them.
+func carryLiveToolSelection(sess *childstore.Session, current childstore.Snapshot) {
+	sess.ClaudeMCPServers = copyClaudeListValue(current.ClaudeMCPServers)
+	sess.ClaudeTools = copyClaudeListValue(current.ClaudeTools)
+	sess.ToolSet = copySetList(current.ToolSet)
+	sess.MCPServerSet = copySetList(current.MCPServerSet)
+	sess.SkillSet = copySetList(current.SkillSet)
+}
+
+// resumeNeedsToolsFrame reports whether a resumed or respawned fundi child
+// must be sent the tools frame once registered: any of the three lists was
+// edited, so the engine re-reads the stored selection instead of keeping what
+// it built with.
+func resumeNeedsToolsFrame(kind string, row childstore.Snapshot) bool {
+	return isFundiKind(kind) && (row.ToolSet != nil || row.MCPServerSet != nil || row.SkillSet != nil)
 }
 
 // resumeRequestFromSnapshot rebuilds a SpawnRequest from an exited child's

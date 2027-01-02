@@ -623,7 +623,7 @@ while read -r line; do printf '%%s\n' "$line" >> inputs; done
 	a.Eq(captureNew, bootSnap.SessionID)
 	a.Eq(f.owner, bootSnap.OwnerUserID)
 	a.EqDeep([]string{u1ExecutorID}, bootSnap.ExecutorSet)
-	pin := pinService{boot, id, f.owner, false}
+	pin := pinService{boot, id, f.owner, fixedCapability(false)}
 	_, err = pin.Pin(t.Context(), "fresh resume pin sentinel", "", "test")
 	a.NoError(err)
 	old := bindingOf(bootSnap)

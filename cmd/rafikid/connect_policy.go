@@ -162,6 +162,10 @@ var controlPolicyTable = map[string]controlPolicy{
 	// ListBuiltinTools serves an operator who edits a preset. An agent already
 	// has its own tools in its prompt.
 	"ListBuiltinTools": policyUserOnly,
+	// ListAgentTools lists what an agent's tools could be. Like ListClaudeTools,
+	// a child credential must not ask for another agent's listing, and the owner
+	// guard bounds a non-admin user to the children it owns.
+	"ListAgentTools": policyUserOnly,
 
 	// Task scopes are bound to the caller's owner.
 	"AddTasks":         policyUserOnly,

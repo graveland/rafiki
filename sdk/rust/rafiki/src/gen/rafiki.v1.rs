@@ -1676,13 +1676,27 @@ pub struct SetSettingsRequest {
     /// gets, with the same tri-state as claude_mcp_servers.
     #[prost(message, optional, tag = "8")]
     pub claude_tools: ::core::option::Option<StringList>,
+    /// tools selects which built-in tools a fundi child has. TRI-STATE: absent
+    /// leaves it unchanged, present-and-empty means none, a list means those
+    /// names, and the single entry "all" means everything. Refused for a claude
+    /// or script child.
+    #[prost(message, optional, tag = "9")]
+    pub tools: ::core::option::Option<StringList>,
+    /// mcp_servers selects the MCP servers a fundi child reaches. Same tri-state
+    /// as tools; each entry is a server pattern or <server>/<tool>.
+    #[prost(message, optional, tag = "10")]
+    pub mcp_servers: ::core::option::Option<StringList>,
+    /// skills selects the skills a fundi child has. Same tri-state as tools;
+    /// each entry is a qualified skill name.
+    #[prost(message, optional, tag = "11")]
+    pub skills: ::core::option::Option<StringList>,
 }
 /// SetSettingsResponse echoes only the fields the request carried, holding
 /// the value now stored: executors as ids (or \["all"\]), secrets as
 /// patterns, notify as "all" or "result", context_warning as "default" or
 /// the stored fraction, provider_keys as the selection after the change,
-/// claude_mcp_servers and claude_tools as the stored selection, and warnings
-/// as any notice about the stored change.
+/// claude_mcp_servers, claude_tools, tools, mcp_servers and skills as the
+/// stored selection, and warnings as any notice about the stored change.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SetSettingsResponse {
     #[prost(string, tag = "1")]
@@ -1706,6 +1720,12 @@ pub struct SetSettingsResponse {
     /// claude's own tasks are still running: the new tools apply when those end.
     #[prost(string, repeated, tag = "9")]
     pub warnings: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(message, optional, tag = "10")]
+    pub tools: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "11")]
+    pub mcp_servers: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "12")]
+    pub skills: ::core::option::Option<StringList>,
 }
 /// RenameRequest renames a live child and every conversation linked to it
 /// (the child's own conversation, plus claude threads keyed by external_ref).
@@ -2192,6 +2212,75 @@ pub struct ListClaudeToolsResponse {
     /// machine is the name of the machine asked, or that would be asked.
     #[prost(string, tag = "7")]
     pub machine: ::prost::alloc::string::String,
+}
+/// ListAgentTools lists what an agent's tools could be: every built-in tool, MCP
+/// server with its tools, and skill. No model is called.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListAgentToolsRequest {
+    #[prost(string, tag = "1")]
+    pub child_id: ::prost::alloc::string::String,
+    /// refresh connects to each server instead of using its saved tool list.
+    #[prost(bool, tag = "2")]
+    pub refresh: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AgentTool {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub description: ::prost::alloc::string::String,
+    /// bytes is the length of the compact definition JSON.
+    #[prost(int64, tag = "3")]
+    pub bytes: i64,
+    #[prost(bool, tag = "4")]
+    pub active: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AgentMcpServer {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    /// listed is false when the server's tools are not known: nothing is saved and
+    /// no refresh reached it.
+    #[prost(bool, tag = "2")]
+    pub listed: bool,
+    /// error says why a refresh could not list the server.
+    #[prost(string, tag = "3")]
+    pub error: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "4")]
+    pub listed_at: ::core::option::Option<::prost_types::Timestamp>,
+    /// tools are named as the server spells them, without a prefix.
+    #[prost(message, repeated, tag = "5")]
+    pub tools: ::prost::alloc::vec::Vec<AgentTool>,
+    /// active is true when the agent has at least one of its tools, or the whole
+    /// server while its tools are not known.
+    #[prost(bool, tag = "6")]
+    pub active: bool,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AgentSkill {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub description: ::prost::alloc::string::String,
+    #[prost(bool, tag = "3")]
+    pub active: bool,
+}
+/// The chosen lists are always present and reproduce what the agent has now when
+/// sent back to SetSettings. An edit stored but not yet applied counts as chosen.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ListAgentToolsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub tools: ::prost::alloc::vec::Vec<AgentTool>,
+    #[prost(message, repeated, tag = "2")]
+    pub servers: ::prost::alloc::vec::Vec<AgentMcpServer>,
+    #[prost(message, repeated, tag = "3")]
+    pub skills: ::prost::alloc::vec::Vec<AgentSkill>,
+    #[prost(message, optional, tag = "4")]
+    pub chosen_tools: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "5")]
+    pub chosen_mcp_servers: ::core::option::Option<StringList>,
+    #[prost(message, optional, tag = "6")]
+    pub chosen_skills: ::core::option::Option<StringList>,
 }
 /// ConversationSearchRequest mirrors insights.SearchFilter. It carries a
 /// caller-chosen OWNER FILTER (widens nothing -- the daemon ANDs its own

@@ -244,23 +244,43 @@ func (c *Controller) publishCompactionStatus(id string, status protocol.Status) 
 }
 
 type compactService struct {
-	c                    *Controller
-	childID              string
-	memoryRead, fileRead bool
+	c       *Controller
+	childID string
+	// memoryRead and fileRead are asked at each use: they follow the agent's
+	// current tool selection, so an operator's edit never leaves guidance
+	// naming a capability the agent no longer has.
+	memoryRead, fileRead func() bool
 }
 
 var _ tools.CompactService = compactService{}
+
+// fixedCapability answers the same capability every time, for a service whose
+// capability is fixed by the child's kind rather than by a fundi tool
+// selection.
+func fixedCapability(v bool) func() bool {
+	return func() bool { return v }
+}
+
+// canMemoryRead reports whether the agent may read the owner's memory now.
+func (s compactService) canMemoryRead() bool {
+	return s.memoryRead != nil && s.memoryRead()
+}
+
+// canReadFiles reports whether the agent may read a file for a hand-over now.
+func (s compactService) canReadFiles() bool {
+	return s.fileRead != nil && s.fileRead()
+}
 
 // claudeCompactService is the compact tool the MCP face serves a Claude child.
 // A fundi child's flags mirror its tool registry (agent_runtime.go); a Claude
 // child has no such registry, and its capabilities are fixed: it always has the
 // owner's memory tools (when recall is wired) and always reads files, since
 // readCompactionFile serves a Claude workspace itself or through its bound
-// executor. Leaving either flag false made `memory` and `file` unusable for
+// executor. Leaving either false made `memory` and `file` unusable for
 // every Claude child. resolve still refuses an ownerless child or a missing
 // memory store.
 func claudeCompactService(c *Controller, childID string) compactService {
-	return compactService{c: c, childID: childID, memoryRead: c.recall != nil, fileRead: true}
+	return compactService{c: c, childID: childID, memoryRead: fixedCapability(c.recall != nil), fileRead: fixedCapability(true)}
 }
 
 func (s compactService) Compact(ctx context.Context, handover, file, memory string) (string, bool, error) {
@@ -321,7 +341,7 @@ func (s compactService) Compact(ctx context.Context, handover, file, memory stri
 	var section string
 	var pinLaunch pins.Launch
 	if c.pins != nil {
-		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, s.memoryRead || snap.Kind == protocol.KindClaude)
+		launch, err := c.preparePinLaunch(ctx, id, snap.OwnerUserID, s.canMemoryRead() || snap.Kind == protocol.KindClaude)
 		if err != nil {
 			return "", false, err
 		}
@@ -397,7 +417,7 @@ func (s compactService) resolve(ctx context.Context, snap childstore.Snapshot, h
 	text, source, ref := handover, "text", ""
 	switch {
 	case memory != "":
-		if !s.memoryRead || snap.OwnerUserID == "" || s.c.recall == nil || s.c.recall.st == nil {
+		if !s.canMemoryRead() || snap.OwnerUserID == "" || s.c.recall == nil || s.c.recall.st == nil {
 			return "", "", "", errors.New("compact: memory read capability required")
 		}
 		b := newRecallBinding(s.c, recallOwner(&server.Identity{UserID: snap.OwnerUserID, Via: server.ProvenanceChildToken}), s.childID)
@@ -407,7 +427,7 @@ func (s compactService) resolve(ctx context.Context, snap childstore.Snapshot, h
 		}
 		text, source = m.Body, "memory"
 	case file != "":
-		if !s.fileRead {
+		if !s.canReadFiles() {
 			return "", "", "", errors.New("compact: file read capability required")
 		}
 		var err error

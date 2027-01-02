@@ -179,3 +179,107 @@ func TestSetSettingsErrorBecomesInternal(t *testing.T) {
 	}))
 	assert.NewAborting(t).Eq(connect.CodeInternal, connect.CodeOf(err), "code")
 }
+
+// TestSetSettingsToolSelectionTriState pins the handler's mapping of tools,
+// mcp_servers and skills onto SettingsChange and the response echo: absent
+// stays nil, present-empty means none, a list arrives in order.
+func TestSetSettingsToolSelectionTriState(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wire *rafikiv1.StringList
+	}{
+		{"present empty", settingsStringList()},
+		{"items", settingsStringList("bash", "read", "linear/get_issue", "all")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := assert.NewAborting(t)
+			f := &fakeLifecycle{}
+			s := connectapi.NewServer(nil)
+			s.SetChildLifecycle(f)
+			_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+				ChildId:    "c_target",
+				Tools:      tc.wire,
+				McpServers: tc.wire,
+				Skills:     tc.wire,
+			}))
+			c.Require().NoError(err, "SetSettings")
+			for field, list := range map[string]*[]string{
+				"tools":       f.settingsChange.ToolSet,
+				"mcp_servers": f.settingsChange.MCPServerSet,
+				"skills":      f.settingsChange.SkillSet,
+			} {
+				c.Require().NotNil(list, "%s: must reach the lifecycle", field)
+				if tc.name == "present empty" {
+					c.Eq(0, len(*list), "%s: a present empty set means none", field)
+				} else {
+					c.EqDeep([]string{"bash", "read", "linear/get_issue", "all"}, *list, "%s: items arrive in order", field)
+				}
+			}
+		})
+	}
+
+	t.Run("absent stays nil", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := &fakeLifecycle{}
+		s := connectapi.NewServer(nil)
+		s.SetChildLifecycle(f)
+		_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+			ChildId: "c_target", Tools: settingsStringList("bash"),
+		}))
+		c.Require().NoError(err, "SetSettings")
+		c.Nil(f.settingsChange.MCPServerSet, "absent mcp_servers must stay nil")
+		c.Nil(f.settingsChange.SkillSet, "absent skills must stay nil")
+	})
+
+	t.Run("a request with only these fields is accepted", func(t *testing.T) {
+		c := assert.NewAborting(t)
+		f := &fakeLifecycle{}
+		s := connectapi.NewServer(nil)
+		s.SetChildLifecycle(f)
+		_, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+			ChildId: "c_target", Skills: settingsStringList("rafiki:writing-plans"),
+		}))
+		c.Require().NoError(err, "SetSettings")
+		c.Eq(1, f.settingsCalls, "reached the lifecycle")
+	})
+}
+
+// TestSetSettingsEchoesToolSelection pins the response half: only carried
+// fields are echoed, each holding the value stored, tri-state preserved.
+func TestSetSettingsEchoesToolSelection(t *testing.T) {
+	c := assert.NewAborting(t)
+	tools := []string{"bash"}
+	none := []string{}
+	all := []string{"all"}
+	f := &fakeLifecycle{settingsResult: protocol.SettingsResult{
+		ToolSet:      &tools,
+		MCPServerSet: &none,
+		SkillSet:     &all,
+	}}
+	s := connectapi.NewServer(nil)
+	s.SetChildLifecycle(f)
+
+	resp, err := s.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId:    "c_target",
+		Tools:      settingsStringList("bash"),
+		McpServers: settingsStringList(),
+		Skills:     settingsStringList("all"),
+	}))
+	c.Require().NoError(err, "SetSettings")
+	c.Require().NotNil(resp.Msg.Tools, "tools echo")
+	c.EqDeep([]string{"bash"}, resp.Msg.GetTools().GetItems(), "tools echo")
+	c.Require().NotNil(resp.Msg.McpServers, "mcp_servers echo")
+	c.Len(resp.Msg.GetMcpServers().GetItems(), 0, "mcp_servers echo")
+	c.Require().NotNil(resp.Msg.Skills, "skills echo")
+	c.EqDeep([]string{"all"}, resp.Msg.GetSkills().GetItems(), "skills echo")
+
+	s2 := connectapi.NewServer(nil)
+	s2.SetChildLifecycle(&fakeLifecycle{settingsResult: protocol.SettingsResult{Notify: strp("result")}})
+	r2, err := s2.SetSettings(context.Background(), connect.NewRequest(&rafikiv1.SetSettingsRequest{
+		ChildId: "c_target", Notify: strp("result"),
+	}))
+	c.Require().NoError(err, "SetSettings")
+	c.Nil(r2.Msg.Tools, "tools was not carried, so it must not be echoed")
+	c.Nil(r2.Msg.McpServers, "mcp_servers was not carried, so it must not be echoed")
+	c.Nil(r2.Msg.Skills, "skills was not carried, so it must not be echoed")
+}

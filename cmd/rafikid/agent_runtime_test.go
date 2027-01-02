@@ -14,6 +14,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/darajapb"
 	"go.graveland.dev/rafiki/pkg/execpool"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inbox"
 	"go.graveland.dev/rafiki/pkg/paths"
@@ -875,4 +876,80 @@ func TestEditToolWarningsAfterLaunchPublishOnTheRelaunchPath(t *testing.T) {
 	ck.StrContains(got.GetMessage(), "was ignored", "relaunch warning text")
 	ck.Eq(len(launchWarnings), len(c.warningsCopy(&warnings)),
 		"a post-launch warning must not append to the spawn response slice")
+}
+
+// TestAgentRuntimeOptionsAppliesTheStoredSelection pins that the daemon reads
+// the operator's stored tools choice before anything asks AllowsBuiltin, reads
+// it live afterwards, and that MCPSource rebuilds its scope from the row on
+// every call using the selection's server list as the whole chain.
+func TestAgentRuntimeOptionsAppliesTheStoredSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "mcp.json")
+	ck.Require().NoError(os.WriteFile(cfg, []byte(`{"mcpServers":{"linear":{"command":"echo"}}}`), 0o600), "write mcp config")
+	const childID = "c_edit_selection"
+	c.st.Insert(&childstore.Session{
+		ChildID: childID, Kind: protocol.KindFundi, Cwd: dir,
+		MCPConfig: cfg, MCPChain: [][]string{{"all"}},
+		ToolSet: []string{"read"},
+	})
+	req := baseRequest()
+	req.Cwd = dir
+
+	ro, err := c.agentRuntimeOptionsFor(req, childID, false, "", "", "", "")
+	ck.Require().NoError(err, "agentRuntimeOptionsFor")
+	ck.Require().NotNil(ro.Selection, "Selection is wired")
+	ck.True(ro.AllowsBuiltin("read"), "the stored tools list allows read")
+	ck.False(ro.AllowsBuiltin("bash"), "the stored tools list removes bash")
+
+	// An edit reaches the next check without a relaunch.
+	ck.Require().NoError(c.st.Update(childID, func(s *childstore.Session) {
+		s.ToolSet = []string{"bash"}
+	}), "edit tools")
+	ck.True(currentOptions(ro).AllowsBuiltin("bash"), "a live edit reaches a later check")
+	ck.False(currentOptions(ro).AllowsBuiltin("read"), "the removed tool is not allowed after the edit")
+	sel := ro.Selection()
+	ck.Require().NotNil(sel.Tools, "the selection reads the row's tools")
+	ck.EqDeep([]string{"bash"}, *sel.Tools, "the selection follows the edit")
+
+	ctx := context.Background()
+	servers, _ := ro.MCPSource(ctx, nil, fundi.Selection{})
+	ck.EqDeep([]string{"linear"}, mcpNames(servers), "the row's chain allows the configured server")
+	none := []string{}
+	servers, _ = ro.MCPSource(ctx, nil, fundi.Selection{MCPServers: &none})
+	ck.Len(servers, 0, "an edited empty list is the whole chain: no servers")
+	one := []string{"linear"}
+	servers, _ = ro.MCPSource(ctx, nil, fundi.Selection{MCPServers: &one})
+	ck.EqDeep([]string{"linear"}, mcpNames(servers), "an edited list names the server")
+	ck.Require().NoError(c.st.Update(childID, func(s *childstore.Session) {
+		s.MCPServerSet = []string{}
+	}), "edit servers")
+	servers, _ = ro.MCPSource(ctx, nil, fundi.Selection{})
+	ck.Len(servers, 0, "the scope is rebuilt from the row on every call")
+}
+
+// TestAgentRuntimeOptionsUsesTheSpawnRequestSelectionBeforeARowExists pins the
+// other half: a fresh spawn (a person's fork carries its source's lists on the
+// request) applies the request's selection, and its MCP source honours an
+// edited server list as the whole chain.
+func TestAgentRuntimeOptionsUsesTheSpawnRequestSelectionBeforeARowExists(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "mcp.json")
+	ck.Require().NoError(os.WriteFile(cfg, []byte(`{"mcpServers":{"linear":{"command":"echo"}}}`), 0o600), "write mcp config")
+	req := baseRequest()
+	req.Cwd = dir
+	req.MCPConfig = cfg
+	req.MCPChain = [][]string{{"all"}}
+	req.ToolSet = []string{"read"}
+	req.MCPServerSet = []string{}
+
+	ro, err := c.agentRuntimeOptionsFor(req, "c_fresh_selection", false, "", "", "", "")
+	ck.Require().NoError(err, "agentRuntimeOptionsFor")
+	ck.True(ro.AllowsBuiltin("read"), "the request's tools list allows read")
+	ck.False(ro.AllowsBuiltin("bash"), "the request's tools list removes bash")
+	servers, _ := ro.MCPSource(context.Background(), nil, ro.Selection())
+	ck.Len(servers, 0, "the request's edited empty server list is the whole chain")
 }

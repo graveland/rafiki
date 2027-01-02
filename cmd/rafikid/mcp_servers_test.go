@@ -24,6 +24,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/executors"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
@@ -2081,4 +2082,140 @@ func TestMCPServerOwnerIsSetOnEveryResolutionPath(t *testing.T) {
 	srv, ok := child.server("a")
 	ck.Require().True(ok, "gateway server a")
 	ck.Eq("u_owner", srv.server.Owner, "claude gateway server owner")
+}
+
+// TestMCPChainForRowPrefersAnEditOnALegacyRow pins the carry-forward: a row
+// written before MCPChain existed but carrying an operator's edited server list
+// uses the edit, not the legacy derivation.
+func TestMCPChainForRowPrefersAnEditOnALegacyRow(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ck.EqDiff([][]string{{"linear"}},
+		mcpChainForRow(childstore.Snapshot{MCPServers: []string{"old"}, MCPServerSet: []string{"linear"}}),
+		"an edited legacy row must use its stored edit")
+	ck.EqDiff([][]string{{}},
+		mcpChainForRow(childstore.Snapshot{MCPServerSet: []string{}}),
+		"an empty edit on a legacy row means none")
+	ck.EqDiff([][]string{{"linear"}},
+		mcpChainForRow(childstore.Snapshot{ExtraArgs: []string{"--no-mcp"}, MCPServerSet: []string{"linear"}}),
+		"an edit wins over extra_args on a legacy row")
+	ck.EqDiff([][]string{{"old"}},
+		mcpChainForRow(childstore.Snapshot{MCPServers: []string{"old"}}),
+		"a legacy row with no edit keeps its derived set")
+	ck.EqDiff([][]string{{"linear"}},
+		mcpChainForRow(childstore.Snapshot{MCPChain: [][]string{{"parent"}, {"preset"}}, MCPServerSet: []string{"linear"}}),
+		"an edit replaces the whole chain a parent or preset set")
+	ck.EqDiff([][]string{{}},
+		mcpChainForRow(childstore.Snapshot{MCPChain: [][]string{{}}, NoMCP: true}),
+		"a stored chain with no edit is unchanged")
+}
+
+// TestMCPScopeModelDefaultNeverNarrowsAnEditedSet pins that a model
+// declaration's mcp_servers default narrows an unedited chain and never an
+// operator's edited set.
+func TestMCPScopeModelDefaultNeverNarrowsAnEditedSet(t *testing.T) {
+	ck := assert.NewAborting(t)
+	def := "codescan"
+	ctrl := &Controller{providers: &providers.Set{
+		DefaultProvider: "prov",
+		Providers: map[string]providers.Provider{
+			"prov": {Name: "prov", Models: map[string]providers.ModelDecl{
+				"decl": {ID: "real-id", MCPServers: &def},
+			}},
+		},
+	}}
+	got := ctrl.mcpScopeWithModelDefault(mcpScope{Chain: [][]string{{"all"}}}, "prov/decl")
+	ck.EqDiff([][]string{{"all"}, {"codescan"}}, got.Chain, "an unedited chain takes the model default")
+
+	edited := ctrl.mcpScopeWithModelDefault(mcpScope{Chain: [][]string{{"all"}}, Edited: true}, "prov/decl")
+	ck.EqDiff([][]string{{"all"}}, edited.Chain, "an edited set is never narrowed by a model default")
+}
+
+// TestMCPScopeForLaunchUsesTheEditedSetAsTheWholeChain pins that the launch
+// scope rebuilds from the row on every call and makes an edited server list the
+// whole chain, so no model default and no stored parent chain can narrow or
+// widen it.
+func TestMCPScopeForLaunchUsesTheEditedSetAsTheWholeChain(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	dir := t.TempDir()
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_kid", Kind: protocol.KindFundi, OwnerUserID: "u1", Cwd: dir,
+		MCPChain: [][]string{{"parent-only"}}, MCPServerSet: []string{"linear/get_issue"},
+	})
+	req := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: dir}
+
+	// A row with a parent and preset chain and an edit: the edit is the whole
+	// chain, replacing both.
+	ck.Require().NoError(ctrl.st.Update("c_kid", func(s *childstore.Session) {
+		s.MCPChain = [][]string{{"parent"}, {"preset"}}
+	}), "seed a parent and preset chain")
+	edit := []string{"linear/get_issue"}
+	scope := ctrl.mcpScopeForLaunch("c_kid", req, "u1", "prov/decl", fundi.Selection{MCPServers: &edit})
+	ck.EqDiff([][]string{{"linear/get_issue"}}, scope.Chain, "the selection's edit is the whole chain")
+	ck.True(scope.Edited, "the scope knows the chain is an edit")
+
+	scope = ctrl.mcpScopeForLaunch("c_kid", req, "u1", "prov/decl", fundi.Selection{})
+	ck.EqDiff([][]string{{"linear/get_issue"}}, scope.Chain, "the row's edit is the whole chain without a selection")
+	ck.True(scope.Edited, "the row's edit marks the scope edited")
+
+	// A fresh spawn has no row: its request's MCPChain applies, and an edited
+	// selection overrides it as the whole chain.
+	fresh := protocol.SpawnRequest{Kind: protocol.KindFundi, Cwd: dir, MCPChain: [][]string{{"fresh-parent"}}}
+	scope = ctrl.mcpScopeForLaunch("c_fresh", fresh, "u1", "prov/decl", fundi.Selection{})
+	ck.EqDiff([][]string{{"fresh-parent"}}, scope.Chain, "an unedited spawn keeps its request chain")
+	scope = ctrl.mcpScopeForLaunch("c_fresh", fresh, "u1", "prov/decl", fundi.Selection{MCPServers: &edit})
+	ck.EqDiff([][]string{{"linear/get_issue"}}, scope.Chain, "a spawn's edited selection is the whole chain")
+	ck.True(scope.Edited, "a spawn's edit marks the scope edited")
+}
+
+// TestSpawnChainInheritsAParentsEditedSet pins that a child spawned after an
+// edit inherits the new set, may narrow it, and can never widen it; a child
+// spawned before keeps its own stored servers.
+func TestSpawnChainInheritsAParentsEditedSet(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	ck.Require().NoError(os.WriteFile(filepath.Join(dir, ".mcp.json"),
+		[]byte(`{"mcpServers":{"linear":{"command":"echo"},"github":{"command":"echo"}}}`), 0o600), "write config")
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_parent", Kind: protocol.KindFundi, OwnerUserID: "", Cwd: dir,
+		MCPChain: [][]string{{"all"}}, MCPServerSet: []string{"linear"},
+		Labels: map[string]string{childstore.LabelRoot: "c_parent"},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_before", Kind: protocol.KindFundi, OwnerUserID: "", Cwd: dir,
+		MCPChain: [][]string{{"all"}}, Labels: map[string]string{childstore.LabelRoot: "c_parent"},
+	})
+
+	owner := users.Identity{}
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: dir, ParentChildID: "c_parent", MCPServers: []string{"github"},
+	}, nil, owner)
+	ck.Require().NoError(err, "a child naming another server still spawns")
+	ck.EqDiff([][]string{{"linear"}, {"github"}}, chain, "the parent's edit and the child's own set")
+	ck.False(mcpdefs.ChainAllowsServer(chain, "github"), "the child cannot widen the parent's edited set: %v", chain)
+	ck.False(mcpdefs.ChainAllowsServer(chain, "linear"), "a set that names another server keeps nothing of the parent's edit: %v", chain)
+
+	// A child naming no set of its own inherits the parent's edited set.
+	chain, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: dir, ParentChildID: "c_parent",
+	}, nil, owner)
+	ck.Require().NoError(err, "a child naming no server set spawns")
+	ck.EqDiff([][]string{{"linear"}, {"all"}}, chain, "the parent's edit and the child's open set")
+	ck.True(mcpdefs.ChainAllowsServer(chain, "linear"), "the inherited chain allows the edited server")
+	ck.False(mcpdefs.ChainAllowsServer(chain, "github"), "the inherited chain does not allow a server the edit removed")
+
+	chain, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Kind: protocol.KindFundi, Cwd: dir, ParentChildID: "c_parent", MCPServers: []string{"linear/get_issue"},
+	}, nil, owner)
+	ck.Require().NoError(err, "a narrowing child spawns")
+	filter := mcpdefs.ChainToolFilter(chain, "linear")
+	ck.Require().NotNil(filter, "the tool filter")
+	ck.True(filter("get_issue"), "the tool the child asked for is allowed")
+	ck.False(filter("list_issues"), "a tool the child did not ask for is not")
+
+	before, ok := ctrl.st.Get("c_before")
+	ck.Require().True(ok, "the earlier child")
+	ck.EqDiff([][]string{{"all"}}, mcpChainForRow(before), "a child spawned before the edit keeps its own servers")
 }

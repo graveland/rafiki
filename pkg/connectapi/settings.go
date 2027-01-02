@@ -14,7 +14,8 @@ import (
 )
 
 // SetSettings applies an operator's partial update to a child's executor set,
-// secret set, notify policy and/or context warning level. It is operator
+// secret set, notify policy, context warning level, claude tool selection and
+// fundi tool, MCP server and skill selection. It is operator
 // authority only: the policy gate admits only a user credential or the
 // socket's nil identity, so a child credential never reaches this handler. See
 // SetSettingsRequest's comment in control.proto.
@@ -61,11 +62,24 @@ func (s *Server) SetSettings(
 		tools := append([]string{}, req.Msg.ClaudeTools.GetItems()...)
 		change.ClaudeTools = &tools
 	}
+	if req.Msg.Tools != nil {
+		tools := append([]string{}, req.Msg.Tools.GetItems()...)
+		change.ToolSet = &tools
+	}
+	if req.Msg.McpServers != nil {
+		servers := append([]string{}, req.Msg.McpServers.GetItems()...)
+		change.MCPServerSet = &servers
+	}
+	if req.Msg.Skills != nil {
+		skills := append([]string{}, req.Msg.Skills.GetItems()...)
+		change.SkillSet = &skills
+	}
 	if change.Executors == nil && change.Secrets == nil && change.Notify == nil &&
 		change.ContextWarning == nil && change.ProviderKeys == nil &&
-		change.ClaudeMCPServers == nil && change.ClaudeTools == nil {
+		change.ClaudeMCPServers == nil && change.ClaudeTools == nil &&
+		change.ToolSet == nil && change.MCPServerSet == nil && change.SkillSet == nil {
 		return nil, connect.NewError(connect.CodeInvalidArgument,
-			errors.New("set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools"))
+			errors.New("set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools, tools, mcp_servers, skills"))
 	}
 	// ownerGuard: a non-admin user credential acts only on children it owns;
 	// foreign, unknown and unowned ids refuse identically, before any side
@@ -114,6 +128,15 @@ func (s *Server) SetSettings(
 	}
 	if result.ClaudeTools != nil {
 		resp.ClaudeTools = &rafikiv1.StringList{Items: append([]string{}, (*result.ClaudeTools)...)}
+	}
+	if result.ToolSet != nil {
+		resp.Tools = &rafikiv1.StringList{Items: append([]string{}, (*result.ToolSet)...)}
+	}
+	if result.MCPServerSet != nil {
+		resp.McpServers = &rafikiv1.StringList{Items: append([]string{}, (*result.MCPServerSet)...)}
+	}
+	if result.SkillSet != nil {
+		resp.Skills = &rafikiv1.StringList{Items: append([]string{}, (*result.SkillSet)...)}
 	}
 	if len(result.Warnings) > 0 {
 		resp.Warnings = append([]string{}, result.Warnings...)

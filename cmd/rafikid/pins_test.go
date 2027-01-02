@@ -124,7 +124,7 @@ func TestClaudePinsReinjectedAfterCompaction(t *testing.T) {
 	f, id := usageFixture(t)
 	c := f.ctrl
 	c.pins = pinsdb.New(f.pool)
-	svc := pinService{c, id, f.owner, false}
+	svc := pinService{c, id, f.owner, fixedCapability(false)}
 	_, err := svc.Pin(t.Context(), "first witnessed pin", "", "test")
 	a.NoError(err)
 	launch, err := c.preparePinLaunch(t.Context(), id, f.owner, false)
@@ -293,7 +293,7 @@ func TestLaunchPinsRepeatedFundiRelaunch(t *testing.T) {
 			res, err := c.Spawn(ctx, req, users.Identity{UserID: f.owner})
 			a.NoError(err)
 			id := res.ChildID
-			svc := pinService{c, id, f.owner, true}
+			svc := pinService{c, id, f.owner, fixedCapability(true)}
 			for cycle := 0; cycle <= pins.MaxLaunches+1; cycle++ {
 				ids, err := c.pins.ListLaunchIDs(ctx, id, "")
 				a.NoError(err)
@@ -371,7 +371,7 @@ func TestLaunchPinsFundiRefreshAtHistoryCap(t *testing.T) {
 	}}, users.Identity{UserID: f.owner})
 	a.NoError(err)
 	id := out.ChildID
-	svc := pinService{c, id, f.owner, true}
+	svc := pinService{c, id, f.owner, fixedCapability(true)}
 	active, _, err := c.pins.LoadActive(ctx, id)
 	a.NoError(err)
 	a.True(active != "")
@@ -426,7 +426,7 @@ func TestLaunchPinsRelaunchInstallsEmptyAfterUnpin(t *testing.T) {
 	res, err := c.Spawn(ctx, protocol.SpawnRequest{Kind: protocol.KindFundi, Model: forkTestModel, Cwd: t.TempDir(), Pins: []protocol.PinSpec{{Text: "removed rule", Why: "test"}}}, users.Identity{UserID: f.owner})
 	a.NoError(err)
 	id := res.ChildID
-	svc := pinService{c, id, f.owner, true}
+	svc := pinService{c, id, f.owner, fixedCapability(true)}
 	rows, err := c.pins.List(ctx, id)
 	a.NoError(err)
 	a.Len(rows, 1)
@@ -521,7 +521,7 @@ func TestClaudePinsReinjectionRetriesWhenFramingCheckFails(t *testing.T) {
 	f, id := usageFixture(t)
 	c := f.ctrl
 	c.pins = pinsdb.New(f.pool)
-	svc := pinService{c, id, f.owner, false}
+	svc := pinService{c, id, f.owner, fixedCapability(false)}
 	_, err := svc.Pin(t.Context(), "checked pin body", "", "test")
 	a.NoError(err)
 	c.handleStatusChange(id, protocol.StatusIdle, protocol.StatusCompacting)

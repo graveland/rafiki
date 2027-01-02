@@ -407,6 +407,52 @@ func (c *Controller) inheritForkAppendPrompt(ctx context.Context, req protocol.S
 	return req, nil
 }
 
+// copyForkToolSelection carries a person's fork source's operator-edited tool,
+// MCP server and skill lists onto the new spawn. A person's fork, a model switch
+// and a compacting fork are all this spawn, on every client; an agent's own fork
+// or spawn never copies the three, because its MCP servers come from its
+// parent's chain and its tools and skills from its preset, so an agent cannot
+// widen its own tools. Each list is copied only when the request does not state
+// that choice itself (see forkDeclaredSelection). The source must be a fundi
+// child of the same owner.
+func (c *Controller) copyForkToolSelection(req *protocol.SpawnRequest, forkSourceChild string, owner users.Identity, declared forkDeclaredChoice) {
+	if req.SpawnedByAgent || forkSourceChild == "" || req.Kind != protocol.KindFundi {
+		return
+	}
+	src, ok := c.st.Get(forkSourceChild)
+	if !ok || src.OwnerUserID != owner.UserID {
+		return
+	}
+	if src.Kind != protocol.KindFundi && src.Kind != "" {
+		return
+	}
+	if !declared.tools {
+		req.ToolSet = copySetList(src.ToolSet)
+	}
+	if !declared.mcpServers {
+		req.MCPServerSet = copySetList(src.MCPServerSet)
+	}
+	if !declared.skills {
+		req.SkillSet = copySetList(src.SkillSet)
+	}
+}
+
+// forkDeclaredChoice says which of a fork request's three tool choices the
+// CALLER stated. It is read before a preset fills those fields, so a preset's
+// own list is not mistaken for the caller's choice.
+type forkDeclaredChoice struct {
+	tools, mcpServers, skills bool
+}
+
+// forkDeclaredSelection reads the caller's own choice out of the request.
+func forkDeclaredSelection(req protocol.SpawnRequest) forkDeclaredChoice {
+	return forkDeclaredChoice{
+		tools:      req.ToolSet != nil || req.Tools != "" || req.NoBuiltinTools,
+		mcpServers: req.MCPServerSet != nil || len(req.MCPServers) > 0 || req.NoMCP,
+		skills:     req.SkillSet != nil || len(req.Skills) > 0 || req.NoSkills,
+	}
+}
+
 // resolveTagFork picks the nearest tag named name that the caller may fork
 // from: lineage before tree before owner, and nearest root first within
 // lineage. A name that resolves to nothing — foreign, out of scope or

@@ -26,6 +26,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/execpool"
+	"go.graveland.dev/rafiki/pkg/fundi"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
 	"go.graveland.dev/rafiki/pkg/mcpdefs"
 	"go.graveland.dev/rafiki/pkg/mcpdefsdb"
@@ -61,6 +62,11 @@ type mcpScope struct {
 	Chain      [][]string
 	ConfigPath string // central file; "" = none
 
+	// Edited reports that Chain is an operator's edited server list, which
+	// replaces the whole chain: a model declaration's mcp_servers default never
+	// narrows it.
+	Edited bool
+
 	// ignoredConfig is a stored mcp_config path a non-admin row may not use.
 	ignoredConfig string
 }
@@ -89,18 +95,20 @@ func (c *Controller) mcpScopeForRow(snap childstore.Snapshot) mcpScope {
 		Identity:      id,
 		Chain:         mcpChainForRow(snap),
 		ConfigPath:    path,
+		Edited:        snap.MCPServerSet != nil,
 		ignoredConfig: ignored,
 	}
 }
 
 // mcpChainForRow is the ONE place a stored row's MCP chain is derived. A row
-// with a stored chain uses it verbatim. A legacy row (MCPChain == nil) derives
-// its own set from the stored fields and any flags carried only in ExtraArgs
-// (last flag wins, as agentFlags); its patterns are used verbatim for matching,
-// never re-validated and never widened to all. Resume persists this resolved
-// chain on the row.
+// with a stored chain or an operator's edited server list uses
+// EffectiveMCPChain, which prefers the edit and deep-copies either. Only a
+// row with neither (a legacy row) derives its own set from the stored fields
+// and any flags carried only in ExtraArgs (last flag wins, as agentFlags); its
+// patterns are used verbatim for matching, never re-validated and never
+// widened to all. Resume persists this resolved chain on the row.
 func mcpChainForRow(snap childstore.Snapshot) [][]string {
-	if snap.MCPChain != nil {
+	if snap.MCPChain != nil || snap.MCPServerSet != nil {
 		return snap.EffectiveMCPChain()
 	}
 	scan := scanMCPFlags(mcpFlagInput{
@@ -166,6 +174,7 @@ func (c *Controller) mcpScopeForSpawn(req protocol.SpawnRequest, childID, creden
 		Identity:      id,
 		Chain:         chain,
 		ConfigPath:    path,
+		Edited:        req.MCPServerSet != nil,
 		ignoredConfig: ignored,
 	}
 }
@@ -186,11 +195,41 @@ func mcpResolutionDefinitionsUnavailable(warnings []string) bool {
 }
 
 // mcpScopeWithModelDefault applies a model declaration's mcp_servers default
-// as one more narrowing set, read at each launch. It never refuses.
+// as one more narrowing set, read at each launch. It never refuses, and it
+// never narrows an operator's edited server list: the edit replaces the whole
+// chain.
 func (c *Controller) mcpScopeWithModelDefault(scope mcpScope, model string) mcpScope {
+	if scope.Edited {
+		return scope
+	}
 	defaults, _ := resolveModelDefaults(providersOrDefault(c.providers), model)
 	scope.Chain = mcpChainWithModelDefault(scope.Chain, defaults.MCPServers)
 	return scope
+}
+
+// mcpScopeForLaunch builds the resolution scope for a child's launch or
+// reload: the stored row when one exists, the spawn request before the first
+// row is written, the operator's edited server list as the whole chain when
+// sel carries one, and the model declaration's default for an unedited chain.
+// The owner is always the credential owner, because a relay or a definition
+// runs with that user's credentials.
+func (c *Controller) mcpScopeForLaunch(childID string, req protocol.SpawnRequest, credentialOwner, model string, sel fundi.Selection) mcpScope {
+	var scope mcpScope
+	if c.st != nil {
+		if row, ok := c.st.Get(childID); ok {
+			scope = c.mcpScopeForRow(row)
+		} else {
+			scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
+		}
+	} else {
+		scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
+	}
+	scope.Identity.Owner = credentialOwner
+	if sel.MCPServers != nil {
+		scope.Chain = [][]string{copySetList(*sel.MCPServers)}
+		scope.Edited = true
+	}
+	return c.mcpScopeWithModelDefault(scope, model)
 }
 
 // launchOwner is the credential owner a launch resolves MCP servers for: the

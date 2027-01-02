@@ -26,10 +26,10 @@ const settingsPersistTimeout = 5 * time.Second
 
 // SetChildSettings applies an operator's partial update to childID's executor
 // set, secret set, notify policy, context warning level, provider key
-// selection and claude child tool selection. Operator authority only: the
-// Connect handler's policy row is the gate; this method trusts its caller.
-// Every field is validated before anything is written, so an invalid field
-// stores nothing.
+// selection, claude child tool selection and fundi child tool selection.
+// Operator authority only: the Connect handler's policy row is the gate; this
+// method trusts its caller. Every field is validated before anything is
+// written, so an invalid field stores nothing.
 //
 // Scope is the one child, except that a provider key selection change also
 // updates the parent's live native Task subagent rows, which spend through the
@@ -37,11 +37,13 @@ const settingsPersistTimeout = 5 * time.Second
 // narrows them at use time, while an executor set does not propagate. Removing
 // an executor does not stop a job already running there. An exited child's edit
 // takes effect on resume and sends no notice. A changed claude tool selection
-// starts a relaunch check once this returns and the lock is released; an edit
-// that changes nothing starts nothing.
-func (c *Controller) SetChildSettings(ctx context.Context, childID string, change protocol.SettingsChange) (protocol.SettingsResult, error) {
+// starts a relaunch check once this returns and the lock is released; a
+// changed fundi tool selection is sent to a live engine as the tools frame once
+// this returns and the lock is released, and an edit that changes nothing
+// starts nothing.
+func (c *Controller) SetChildSettings(ctx context.Context, childID string, change protocol.SettingsChange) (result protocol.SettingsResult, err error) {
 	unlock := c.settingsMutationLock()
-	var claudeSelectionChanged bool
+	var claudeSelectionChanged, fundiSelectionChanged bool
 	defer func() {
 		unlock()
 		// The check only hands over to its goroutine, but it must not run while
@@ -49,6 +51,15 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		if claudeSelectionChanged {
 			c.clearClaudeRelaunchHeldLog(childID)
 			c.checkClaudeRelaunch(childID)
+		}
+		if fundiSelectionChanged {
+			// The engine writes the tools message itself when it applies the
+			// stored selection, so the frame carries no text and starts no turn.
+			// It goes after the lock: the stored write must be visible first.
+			if sendErr := c.sendChildFrame(childID, toolsChangedFrame); sendErr != nil {
+				slog.Warn("settings: send tools frame", "childId", childID, "error", sendErr)
+				result.Warnings = append(result.Warnings, toolsFrameFailedWarning)
+			}
 		}
 	}()
 	snap, ok := c.st.Get(childID)
@@ -61,10 +72,10 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			Message: "native subagents have no settings of their own; change their parent",
 		}
 	}
-	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil && change.ProviderKeys == nil && change.ClaudeMCPServers == nil && change.ClaudeTools == nil {
+	if change.Executors == nil && change.Secrets == nil && change.Notify == nil && change.ContextWarning == nil && change.ProviderKeys == nil && change.ClaudeMCPServers == nil && change.ClaudeTools == nil && change.ToolSet == nil && change.MCPServerSet == nil && change.SkillSet == nil {
 		return protocol.SettingsResult{}, &connectapi.ControllerError{
 			Code:    protocol.ErrInvalidArgs,
-			Message: "set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools",
+			Message: "set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools, tools, mcp_servers, skills",
 		}
 	}
 	// An owned child's provider keys may be changed only by that child's own
@@ -150,6 +161,13 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 				return protocol.SettingsResult{}, &connectapi.ControllerError{Code: protocol.ErrInvalidArgs, Message: err.Error()}
 			}
 		}
+	}
+
+	// A fundi child's own tools, MCP servers and skills: each list is validated
+	// against the agent and what it can have before anything is stored.
+	toolSel, err := c.validateToolSelection(ctx, snap, change)
+	if err != nil {
+		return protocol.SettingsResult{}, err
 	}
 
 	var ownSecrets []string
@@ -248,7 +266,7 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 		beforeSet    []string
 		beforeSecret []string
 	)
-	err := c.st.Update(childID, func(s *childstore.Session) {
+	err = c.st.Update(childID, func(s *childstore.Session) {
 		beforeSet = slices.Clone(s.ExecutorSet)
 		if beforeSet == nil {
 			switch {
@@ -288,12 +306,29 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			claudeSelectionChanged = claudeSelectionChanged || !sameClaudeList(s.ClaudeTools, newClaudeTools)
 			s.ClaudeTools = copyClaudeListValue(newClaudeTools)
 		}
+		if toolSel.Tools != nil {
+			fundiSelectionChanged = fundiSelectionChanged || !sameClaudeList(s.ToolSet, *toolSel.Tools)
+			s.ToolSet = copySetList(*toolSel.Tools)
+		}
+		if toolSel.MCPServers != nil {
+			fundiSelectionChanged = fundiSelectionChanged || !sameClaudeList(s.MCPServerSet, *toolSel.MCPServers)
+			s.MCPServerSet = copySetList(*toolSel.MCPServers)
+		}
+		if toolSel.Skills != nil {
+			fundiSelectionChanged = fundiSelectionChanged || !sameClaudeList(s.SkillSet, *toolSel.Skills)
+			s.SkillSet = copySetList(*toolSel.Skills)
+		}
 	})
 	if errors.Is(err, childstore.ErrNotFound) {
 		return protocol.SettingsResult{}, notRegisteredErr(childID)
 	}
 	if err != nil {
 		return protocol.SettingsResult{}, fmt.Errorf("set settings: %w", err)
+	}
+	// A frame reaches only a live fundi engine: an exited child reads the
+	// stored choice at its next resume, and another kind has none to tell.
+	if fundiSelectionChanged {
+		fundiSelectionChanged = isFundiKind(snap.Kind) && c.childLive(childID)
 	}
 
 	if change.Executors != nil {
@@ -320,8 +355,18 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 	if change.ClaudeTools != nil {
 		settings.ClaudeTools = &newClaudeTools
 	}
+	if toolSel.Tools != nil {
+		settings.ToolSet = toolSel.Tools
+	}
+	if toolSel.MCPServers != nil {
+		settings.MCPServerSet = toolSel.MCPServers
+	}
+	if toolSel.Skills != nil {
+		settings.SkillSet = toolSel.Skills
+	}
 	var persistErr error
-	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil || settings.ProviderKeys != nil || settings.ClaudeMCPServers != nil || settings.ClaudeTools != nil {
+	if settings.ClearSelector || settings.SecretSet != nil || settings.NotifyPolicy != nil || settings.ContextWarning != nil || settings.ProviderKeys != nil || settings.ClaudeMCPServers != nil || settings.ClaudeTools != nil ||
+		settings.ToolSet != nil || settings.MCPServerSet != nil || settings.SkillSet != nil {
 		if c.settingsWriter != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), settingsPersistTimeout)
 			persistErr = c.settingsWriter.SetChildSettings(ctx, childID, settings)
@@ -360,7 +405,18 @@ func (c *Controller) SetChildSettings(ctx context.Context, childID string, chang
 			Message: "settings applied but could not be persisted; they will be lost on a daemon restart: " + persistErr.Error(),
 		}
 	}
-	var result protocol.SettingsResult
+	if tip := toolSel.Tools; tip != nil {
+		cp := copySetList(*tip)
+		result.ToolSet = &cp
+	}
+	if tip := toolSel.MCPServers; tip != nil {
+		cp := copySetList(*tip)
+		result.MCPServerSet = &cp
+	}
+	if tip := toolSel.Skills; tip != nil {
+		cp := copySetList(*tip)
+		result.SkillSet = &cp
+	}
 	if change.Executors != nil {
 		cp := slices.Clone(newExecutors)
 		result.Executors = &cp

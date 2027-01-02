@@ -195,7 +195,14 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 			if _, held := c.compactionHeld(childID); held {
 				ro.AutoResume = false
 			}
-			ro.Compact = compactService{c, childID, ro.Recall != nil && ro.AllowsBuiltin("memory_get"), compactionFileReadAllowed(ro)}
+			ro.Compact = compactService{
+				c:       c,
+				childID: childID,
+				// Both capabilities follow the operator's current selection, so an
+				// edit never leaves guidance naming a tool the agent no longer has.
+				memoryRead: func() bool { return ro.Recall != nil && currentOptions(ro).AllowsBuiltin("memory_get") },
+				fileRead:   func() bool { return compactionFileReadAllowed(currentOptions(ro)) },
+			}
 			ro.CommitCompaction = func(ctx context.Context, x conv.TxExec, op, boundary string) error {
 				return c.commitCompaction(ctx, x, op, boundary, childID)
 			}
@@ -203,9 +210,9 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 		opts := inproc.Options{ChildID: childID, Parent: c.baseCtx, Runtime: ro}
 		if c.pins != nil {
 			ro := &opts.Runtime
-			memoryRead := ro.Recall != nil && ro.AllowsBuiltin("memory_get")
+			memoryRead := func() bool { return ro.Recall != nil && currentOptions(*ro).AllowsBuiltin("memory_get") }
 			ro.Pins = pinService{c, childID, ownerUserID, memoryRead}
-			launch, err := c.preparePinLaunch(ctx, childID, ownerUserID, memoryRead)
+			launch, err := c.preparePinLaunch(ctx, childID, ownerUserID, memoryRead())
 			if err != nil {
 				return nil, err
 			}
@@ -221,7 +228,7 @@ func (c *Controller) agentRunnerFor(ctx context.Context, req protocol.SpawnReque
 				if token, _ := c.pinRunners.Load(childID); token != runnerToken {
 					return "", "", "", errPinClaim
 				}
-				launch, err := c.preparePinLaunch(refresh, childID, ownerUserID, memoryRead)
+				launch, err := c.preparePinLaunch(refresh, childID, ownerUserID, memoryRead())
 				if err != nil {
 					return "", "", "", err
 				}
@@ -879,19 +886,16 @@ func (c *Controller) agentRuntimeOptionsForLaunch(req protocol.SpawnRequest, chi
 	ro.ProviderSenders = senders
 	ro.KeySource = keySource
 
-	// MCP servers resolve through one scope built here, and the source re-reads
-	// definitions at every prompt rebuild. The scope's owner is always the
-	// credential owner, never the attribution owner, because a relay or a
-	// definition runs with that user's credentials.
-	var scope mcpScope
-	if row, ok := c.st.Get(childID); ok {
-		scope = c.mcpScopeForRow(row)
-	} else {
-		scope = c.mcpScopeForSpawn(req, childID, credentialOwner)
-	}
-	scope.Identity.Owner = credentialOwner
-	mcpDefaults, _ := resolveModelDefaults(providersOrDefault(c.providers), f.model)
-	scope.Chain = mcpChainWithModelDefault(scope.Chain, mcpDefaults.MCPServers)
+	// The operator's stored tool choice is read live: the child's row when one
+	// exists, the spawn request before the first row is written. Applying it
+	// here makes every AllowsBuiltin check below and in the caller see it.
+	ro.Selection = func() fundi.Selection { return c.currentSelection(childID, &req) }
+	ro = ro.WithSelection(ro.Selection())
+
+	// MCP servers resolve through one scope, rebuilt at every source call (the
+	// launch, every prompt rebuild and every operator edit). The scope's owner
+	// is always the credential owner, never the attribution owner, because a
+	// relay or a definition runs with that user's credentials.
 	// The source is the only MCP input on this path: clear the config-path
 	// fields toRuntimeOptions also fills for the standalone CLI, so a stored
 	// --no-mcp cannot skip the source (the chain's empty set already means
@@ -900,7 +904,8 @@ func (c *Controller) agentRuntimeOptionsForLaunch(req protocol.SpawnRequest, chi
 	ro.MCPServers = ""
 	ro.NoMCP = false
 	launchWarn := &mcpLaunchWarn{}
-	ro.MCPSource = func(ctx context.Context, env []string, _ fundi.Selection) ([]tools.MCPServer, []string) {
+	ro.MCPSource = func(ctx context.Context, env []string, sel fundi.Selection) ([]tools.MCPServer, []string) {
+		scope := c.mcpScopeForLaunch(childID, req, credentialOwner, f.model, sel)
 		return c.mcpServersFor(ctx, scope, env)
 	}
 	ro.MCPWarn = func(ws []string) {

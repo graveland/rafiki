@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"go.graveland.dev/rafiki/pkg/child"
 	"go.graveland.dev/rafiki/pkg/childstore"
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/protocol"
@@ -167,7 +169,7 @@ func TestSetChildSettingsRequiresAField(t *testing.T) {
 	insertSecretChild(c, "c_kid", "", "c_kid", nil)
 	_, err := c.SetChildSettings(context.Background(), "c_kid", protocol.SettingsChange{})
 	msg := wantInvalidArgs(t, err)
-	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools", msg, "empty change refusal")
+	assert.NewAborting(t).Eq("set at least one of executors, secrets, notify, context_warning, provider_keys, claude_mcp_servers, claude_tools, tools, mcp_servers, skills", msg, "empty change refusal")
 }
 
 func TestSetChildSettingsRefusesDroppingHomeExecutor(t *testing.T) {
@@ -1107,4 +1109,320 @@ func TestSetChildSettingsClaudeSelectionRefusals(t *testing.T) {
 	snap := settingsSnapshot(t, c, "c_claude")
 	ck.True(snap.ClaudeMCPServers == nil, "a refused servers edit stores nothing")
 	ck.EqDeep([]string{"Skill"}, snap.ClaudeTools, "a refused tools edit leaves the stored list")
+}
+
+// toolFrameLog records the frames sendChildFrame writes, so a test can prove a
+// tool edit sends exactly the tools frame and nothing else.
+type toolFrameLog struct {
+	mu     sync.Mutex
+	frames []sentToolFrame
+	err    error
+}
+
+type sentToolFrame struct {
+	childID string
+	body    string
+}
+
+func attachToolFrameLog(c *Controller) *toolFrameLog {
+	l := &toolFrameLog{}
+	c.sendFrameFn = func(childID string, frame json.RawMessage) error {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		if l.err != nil {
+			return l.err
+		}
+		l.frames = append(l.frames, sentToolFrame{childID: childID, body: string(frame)})
+		return nil
+	}
+	return l
+}
+
+func (l *toolFrameLog) snapshot() []sentToolFrame {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]sentToolFrame(nil), l.frames...)
+}
+
+func (l *toolFrameLog) fail(err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.err = err
+}
+
+// TestSetChildSettingsToolSelectionStoresAndTellsTheEngine pins the three
+// states through the targeted settings write, the response echo and the one
+// tools frame a live fundi child gets. It is a frame, not a steer: the engine
+// writes its own message and must not start a turn.
+func TestSetChildSettingsToolSelectionStoresAndTellsTheEngine(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_fundi", "", "c_fundi", nil)
+	c.cm.Add("c_fundi", &child.Child{})
+	frames := attachToolFrameLog(c)
+	steers := attachSteerLog(c)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	none := []string{}
+	servers := []string{"lin*"}
+	all := []string{"all"}
+	res, err := c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{
+		ToolSet: &none, MCPServerSet: &servers, SkillSet: &all,
+	})
+	ck.Require().NoError(err, "SetChildSettings")
+
+	snap := settingsSnapshot(t, c, "c_fundi")
+	ck.Require().NotNil(snap.ToolSet, "present-empty stays none, never NULL")
+	ck.Len(snap.ToolSet, 0, "none")
+	ck.EqDeep([]string{"lin*"}, snap.MCPServerSet, "mcp servers")
+	ck.EqDeep([]string{"all"}, snap.SkillSet, "skills")
+
+	write := writer.last()
+	ck.Require().NotNil(write.ToolSet, "the targeted writer carries tool_set")
+	ck.Len(*write.ToolSet, 0, "writer none")
+	ck.Require().NotNil(write.MCPServerSet, "the targeted writer carries mcp_server_set")
+	ck.EqDeep([]string{"lin*"}, *write.MCPServerSet, "writer mcp servers")
+	ck.Require().NotNil(write.SkillSet, "the targeted writer carries skill_set")
+	ck.EqDeep([]string{"all"}, *write.SkillSet, "writer skills")
+
+	ck.Require().NotNil(res.ToolSet, "the response echoes tools")
+	ck.Len(*res.ToolSet, 0, "echo none")
+	ck.Require().NotNil(res.MCPServerSet, "the response echoes mcp_servers")
+	ck.EqDeep([]string{"lin*"}, *res.MCPServerSet, "echo mcp_servers")
+	ck.Require().NotNil(res.SkillSet, "the response echoes skills")
+	ck.EqDeep([]string{"all"}, *res.SkillSet, "echo skills")
+
+	ck.EqDeep([]sentToolFrame{{childID: "c_fundi", body: `{"type":"tools"}`}}, frames.snapshot(),
+		"a live fundi child gets the one tools frame")
+	ck.Empty(steers.of("c_fundi"), "a tool edit never sends a steer")
+
+	// An absent field leaves the stored lists alone and is not echoed.
+	notify := "result"
+	res, err = c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{Notify: &notify})
+	ck.Require().NoError(err, "a notify-only change")
+	snap = settingsSnapshot(t, c, "c_fundi")
+	ck.Len(snap.ToolSet, 0, "absent tools left the stored none")
+	ck.EqDeep([]string{"lin*"}, snap.MCPServerSet, "absent mcp_servers left the stored list")
+	ck.EqDeep([]string{"all"}, snap.SkillSet, "absent skills left the stored list")
+	ck.Nil(res.ToolSet, "absent tools is not echoed")
+	ck.Nil(writer.last().ToolSet, "absent tools is not written")
+	ck.Len(frames.snapshot(), 1, "an unrelated change sends no tools frame")
+
+	// Mid-turn is still live: the engine applies the edit when the turn ends.
+	ck.Require().NoError(c.st.Update("c_fundi", func(s *childstore.Session) { s.Status = protocol.StatusStreaming }), "status")
+	read := []string{"read"}
+	_, err = c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ToolSet: &read})
+	ck.Require().NoError(err, "an edit while streaming")
+	ck.Len(frames.snapshot(), 2, "a mid-turn edit still sends the frame")
+}
+
+// TestSetChildSettingsToolSelectionUnchangedSendsNoFrame pins that a list sent
+// back unchanged does not tell the engine anything.
+func TestSetChildSettingsToolSelectionUnchangedSendsNoFrame(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_fundi", "", "c_fundi", nil)
+	c.cm.Add("c_fundi", &child.Child{})
+	frames := attachToolFrameLog(c)
+
+	all := []string{"all"}
+	_, err := c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ToolSet: &all})
+	ck.Require().NoError(err, "first edit")
+	ck.Len(frames.snapshot(), 1, "the first edit sends the frame")
+	_, err = c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ToolSet: &all})
+	ck.Require().NoError(err, "the same list again")
+	ck.Len(frames.snapshot(), 1, "an unchanged list sends no frame")
+}
+
+// TestSetChildSettingsToolSelectionExitedChildSendsNoFrame pins that an exited
+// child's edit is stored only: the next resume builds from it.
+func TestSetChildSettingsToolSelectionExitedChildSendsNoFrame(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_fundi", "", "c_fundi", nil)
+	frames := attachToolFrameLog(c)
+	ck.Require().NoError(c.st.Update("c_fundi", func(s *childstore.Session) { s.Status = protocol.StatusExited }), "status")
+
+	tools := []string{"bash"}
+	res, err := c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ToolSet: &tools})
+	ck.Require().NoError(err, "an exited child's edit")
+	ck.EqDeep([]string{"bash"}, settingsSnapshot(t, c, "c_fundi").ToolSet, "stored for the resume")
+	ck.Len(res.Warnings, 0, "no warning: nothing had to be sent")
+	ck.Len(frames.snapshot(), 0, "an exited child has no engine to tell")
+}
+
+// TestSetChildSettingsToolSelectionSendFailureWarns pins that a stored edit
+// whose frame could not be sent still succeeds, with the warning that names
+// when it will apply.
+func TestSetChildSettingsToolSelectionSendFailureWarns(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_fundi", "", "c_fundi", nil)
+	c.cm.Add("c_fundi", &child.Child{})
+	frames := attachToolFrameLog(c)
+	frames.fail(errors.New("write failed"))
+
+	tools := []string{"bash"}
+	res, err := c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{ToolSet: &tools})
+	ck.Require().NoError(err, "a failed send does not fail the edit")
+	ck.EqDeep([]string{"bash"}, settingsSnapshot(t, c, "c_fundi").ToolSet, "the change is stored")
+	ck.Require().Len(res.Warnings, 1, "one warning")
+	ck.Eq("the change is stored and applies when the agent is next resumed", res.Warnings[0], "warning text")
+}
+
+// TestSetChildSettingsToolSelectionRefusalsStoreNothing pins that every
+// refusal happens before anything is stored, persisted or sent.
+func TestSetChildSettingsToolSelectionRefusalsStoreNothing(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := secretTestController(nil)
+	insertSecretChild(c, "c_fundi", "", "c_fundi", nil)
+	c.cm.Add("c_fundi", &child.Child{})
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_claude", Kind: protocol.KindClaude, Status: protocol.StatusIdle, StartedAt: time.Now(),
+	})
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_script", Kind: protocol.KindScript, Status: protocol.StatusIdle, StartedAt: time.Now(),
+	})
+	c.st.Insert(&childstore.Session{
+		ChildID: "c_extra", Kind: protocol.KindFundi, Status: protocol.StatusIdle, StartedAt: time.Now(),
+		ExtraArgs: []string{"--tools", "bash"},
+	})
+	frames := attachToolFrameLog(c)
+	writer := &recordingSettingsWriter{}
+	c.settingsWriter = writer
+
+	one := []string{"bash"}
+	allAndOne := []string{"all", "bash"}
+	for _, tc := range []struct {
+		child  string
+		change protocol.SettingsChange
+		want   string
+	}{
+		{"c_claude", protocol.SettingsChange{ToolSet: &one}, "tools applies only to fundi agents"},
+		{"c_claude", protocol.SettingsChange{MCPServerSet: &one}, "mcp_servers cannot be changed on a claude agent yet"},
+		{"c_claude", protocol.SettingsChange{SkillSet: &one}, "skills applies only to fundi agents"},
+		{"c_script", protocol.SettingsChange{ToolSet: &one}, "tools applies only to fundi agents"},
+		{"c_script", protocol.SettingsChange{MCPServerSet: &one}, "mcp_servers applies only to fundi agents"},
+		{"c_script", protocol.SettingsChange{SkillSet: &one}, "skills applies only to fundi agents"},
+		{"c_extra", protocol.SettingsChange{ToolSet: &one}, "tools cannot be changed while extra_args carries --tools"},
+		{"c_fundi", protocol.SettingsChange{ToolSet: &allAndOne}, `tools: "all" cannot be combined with other names`},
+		{"c_fundi", protocol.SettingsChange{ToolSet: stringsP("bsah")}, `no tool is named "bsah"`},
+		{"c_fundi", protocol.SettingsChange{ToolSet: stringsP("call_tool")}, `no tool is named "call_tool"`},
+		{"c_fundi", protocol.SettingsChange{MCPServerSet: stringsP("all", "lin*")}, `mcp_servers: "all" cannot be combined with other names`},
+		{"c_fundi", protocol.SettingsChange{SkillSet: stringsP("all", "demo")}, `skills: "all" cannot be combined with other names`},
+		{"c_fundi", protocol.SettingsChange{SkillSet: stringsP("nope")}, `no skill is named "nope"`},
+	} {
+		t.Run(tc.child+"/"+tc.want, func(t *testing.T) {
+			_, err := c.SetChildSettings(context.Background(), tc.child, tc.change)
+			ck.Eq(tc.want, wantInvalidArgs(t, err), "refusal text")
+		})
+	}
+	ck.Eq(0, writer.calls(), "a refused edit writes nothing")
+	ck.Len(frames.snapshot(), 0, "a refused edit sends no frame")
+	fundi := settingsSnapshot(t, c, "c_fundi")
+	ck.Nil(fundi.ToolSet, "a refused edit stores no tools")
+	ck.Nil(fundi.MCPServerSet, "a refused edit stores no mcp servers")
+	ck.Nil(fundi.SkillSet, "a refused edit stores no skills")
+	claude := settingsSnapshot(t, c, "c_claude")
+	ck.Nil(claude.ToolSet, "a refused claude edit stores no tools")
+	script := settingsSnapshot(t, c, "c_script")
+	ck.Nil(script.MCPServerSet, "a refused script edit stores no mcp servers")
+
+	// The refusal is atomic across fields: a valid notify beside an invalid
+	// tools list is stored nowhere.
+	notify := "result"
+	_, err := c.SetChildSettings(context.Background(), "c_fundi", protocol.SettingsChange{
+		Notify: &notify, ToolSet: stringsP("bsah"),
+	})
+	ck.Eq(`no tool is named "bsah"`, wantInvalidArgs(t, err), "atomic refusal")
+	ck.Eq("", settingsSnapshot(t, c, "c_fundi").NotifyPolicy, "the valid half must not be stored")
+}
+
+// TestCarryLiveToolSelectionKeepsAnEditThatLandedDuringTheResume pins the
+// replacement row's keep: an edit stored on the row a resume replaces survives
+// on the resumed row, while an unedited row keeps all three absent.
+func TestCarryLiveToolSelectionKeepsAnEditThatLandedDuringTheResume(t *testing.T) {
+	ck := assert.NewAborting(t)
+	sess := &childstore.Session{}
+	current := childstore.Snapshot{
+		ToolSet:      []string{"read"},
+		MCPServerSet: []string{},
+		SkillSet:     []string{"all"},
+		ClaudeTools:  []string{"Skill"},
+	}
+	carryLiveToolSelection(sess, current)
+	ck.EqDeep([]string{"read"}, sess.ToolSet, "tools kept")
+	ck.Require().NotNil(sess.MCPServerSet, "present-empty kept as present-empty")
+	ck.Len(sess.MCPServerSet, 0, "present-empty kept as none")
+	ck.EqDeep([]string{"all"}, sess.SkillSet, "skills kept")
+	ck.EqDeep([]string{"Skill"}, sess.ClaudeTools, "claude's list kept too")
+	// The copy is independent of the snapshot it came from.
+	current.ToolSet[0] = "MUTATED"
+	ck.Eq("read", sess.ToolSet[0], "the kept list must not alias the old row")
+
+	// A row that was never edited keeps NULL: a resume never turns NULL into a
+	// value.
+	plain := &childstore.Session{}
+	carryLiveToolSelection(plain, childstore.Snapshot{})
+	ck.Nil(plain.ToolSet, "NULL tools stays absent")
+	ck.Nil(plain.MCPServerSet, "NULL mcp servers stays absent")
+	ck.Nil(plain.SkillSet, "NULL skills stays absent")
+}
+
+// TestResumeNeedsToolsFrame pins the rule the end of a resume reads: any of
+// the three lists set on a fundi child's row gets the tools frame; none, or
+// another kind, does not.
+func TestResumeNeedsToolsFrame(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ck.False(resumeNeedsToolsFrame(protocol.KindFundi, childstore.Snapshot{}), "an unedited row needs no frame")
+	ck.True(resumeNeedsToolsFrame(protocol.KindFundi, childstore.Snapshot{ToolSet: []string{}}), "present-empty tools needs the frame")
+	ck.True(resumeNeedsToolsFrame(protocol.KindFundi, childstore.Snapshot{MCPServerSet: []string{"lin*"}}), "an MCP server edit needs the frame")
+	ck.True(resumeNeedsToolsFrame(protocol.KindFundi, childstore.Snapshot{SkillSet: []string{"all"}}), "a skill edit needs the frame")
+	ck.True(resumeNeedsToolsFrame("", childstore.Snapshot{ToolSet: []string{"read"}}), "a legacy empty kind is fundi")
+	ck.False(resumeNeedsToolsFrame(protocol.KindClaude, childstore.Snapshot{ToolSet: []string{"read"}}), "a claude child has no fundi selection")
+}
+
+// TestResumeSendsTheToolsFrameForAStoredSelection drives a real resume: a
+// fundi child whose row carries an operator's edit is launched, registered and
+// then sent the tools frame, so the engine re-reads the selection. A child
+// whose row was never edited gets no frame and keeps its lists absent.
+func TestResumeSendsTheToolsFrameForAStoredSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	c := newTestController(t)
+	frames := attachToolFrameLog(c)
+
+	const edited = "c_resume_tools_edited"
+	seedExitedFundiChild(t, c, edited, "", nil)
+	ck.Require().NoError(c.st.Update(edited, func(s *childstore.Session) {
+		s.ToolSet = []string{"read"}
+		s.MCPServerSet = []string{"lin*"}
+		s.SkillSet = []string{"all"}
+	}), "seed the stored edit")
+
+	const plain = "c_resume_tools_plain"
+	seedExitedFundiChild(t, c, plain, "", nil)
+
+	for _, id := range []string{edited, plain} {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		_, err := c.Resume(ctx, id, "")
+		cancel()
+		ck.Require().NoError(err, "resume %s", id)
+	}
+
+	row := mustSnapshot(t, c, edited)
+	ck.EqDeep([]string{"read"}, row.ToolSet, "resume keeps the tools list")
+	ck.EqDeep([]string{"lin*"}, row.MCPServerSet, "resume keeps the MCP server list")
+	ck.EqDeep([]string{"all"}, row.SkillSet, "resume keeps the skill list")
+	ck.True(c.childLive(edited), "the resumed child is registered")
+
+	plainRow := mustSnapshot(t, c, plain)
+	ck.Nil(plainRow.ToolSet, "an unedited resumed row keeps NULL tools")
+	ck.Nil(plainRow.MCPServerSet, "an unedited resumed row keeps NULL mcp servers")
+	ck.Nil(plainRow.SkillSet, "an unedited resumed row keeps NULL skills")
+
+	sent := frames.snapshot()
+	ck.Require().Len(sent, 1, "only the edited child gets the tools frame")
+	ck.Eq(edited, sent[0].childID, "the frame names the edited child")
+	ck.Eq(`{"type":"tools"}`, sent[0].body, "the frame is the tools frame")
 }

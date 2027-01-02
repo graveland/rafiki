@@ -149,6 +149,7 @@ var ownerIsolationTable = map[string]ownerIsolation{
 	"GetHistory":          ownerGuarded,
 	"GetContextBreakdown": ownerGuarded,
 	"ListClaudeTools":     ownerGuarded,
+	"ListAgentTools":      ownerGuarded,
 	// Spawn guards parent_child_id, carry_schedules_from, and adopt_children_from.
 	// fork_from.child_id may name a closed child, which the guard does not know:
 	// Controller.resolveFork checks its owner on the stored row (mayRead).

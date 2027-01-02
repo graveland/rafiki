@@ -259,3 +259,12 @@ func TestOwnerGuardRefusalTextIsTheDocumentedOne(t *testing.T) {
 	var cerr *connect.Error
 	assert.NewAborting(t).True(errors.As(err, &cerr), "refusal is not a *connect.Error")
 }
+
+// TestListAgentToolsIsOwnerGuarded pins the VALUE of ListAgentTools's
+// owner-isolation class: a flip to ownerExempt would let a non-admin user list
+// another user's agents' tools.
+func TestListAgentToolsIsOwnerGuarded(t *testing.T) {
+	c := assert.NewAborting(t)
+	c.Eq(ownerGuarded, ownerIsolationTable["ListAgentTools"],
+		"ownerIsolationTable[%q] = %v, want ownerGuarded", "ListAgentTools", ownerIsolationTable["ListAgentTools"])
+}

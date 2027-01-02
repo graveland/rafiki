@@ -1858,6 +1858,9 @@ class SetSettingsRequest:
     provider_keys: Optional[ProviderKeys] = None
     claude_mcp_servers: Optional[StringList] = None
     claude_tools: Optional[StringList] = None
+    tools: Optional[StringList] = None
+    mcp_servers: Optional[StringList] = None
+    skills: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1877,6 +1880,12 @@ class SetSettingsRequest:
             out["claudeMcpServers"] = self.claude_mcp_servers.to_dict()
         if self.claude_tools is not None:
             out["claudeTools"] = self.claude_tools.to_dict()
+        if self.tools is not None:
+            out["tools"] = self.tools.to_dict()
+        if self.mcp_servers is not None:
+            out["mcpServers"] = self.mcp_servers.to_dict()
+        if self.skills is not None:
+            out["skills"] = self.skills.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsRequest":
@@ -1905,6 +1914,15 @@ class SetSettingsRequest:
         _v = _d.get("claudeTools")
         if _v is not None:
             obj.claude_tools = StringList.from_dict(_v)
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = StringList.from_dict(_v)
+        _v = _d.get("mcpServers")
+        if _v is not None:
+            obj.mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("skills")
+        if _v is not None:
+            obj.skills = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -1918,6 +1936,9 @@ class SetSettingsResponse:
     claude_mcp_servers: Optional[StringList] = None
     claude_tools: Optional[StringList] = None
     warnings: list[str] = dataclasses.field(default_factory=list)
+    tools: Optional[StringList] = None
+    mcp_servers: Optional[StringList] = None
+    skills: Optional[StringList] = None
 
     def to_dict(self) -> dict:
         out = {}
@@ -1939,6 +1960,12 @@ class SetSettingsResponse:
             out["claudeTools"] = self.claude_tools.to_dict()
         if self.warnings:
             out["warnings"] = [x for x in self.warnings]
+        if self.tools is not None:
+            out["tools"] = self.tools.to_dict()
+        if self.mcp_servers is not None:
+            out["mcpServers"] = self.mcp_servers.to_dict()
+        if self.skills is not None:
+            out["skills"] = self.skills.to_dict()
         return out
     @classmethod
     def from_dict(cls, _d: dict) -> "SetSettingsResponse":
@@ -1970,6 +1997,15 @@ class SetSettingsResponse:
         _v = _d.get("warnings")
         if _v is not None:
             obj.warnings = [x for x in _v]
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = StringList.from_dict(_v)
+        _v = _d.get("mcpServers")
+        if _v is not None:
+            obj.mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("skills")
+        if _v is not None:
+            obj.skills = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass
@@ -3113,6 +3149,187 @@ class ListClaudeToolsResponse:
         _v = _d.get("machine")
         if _v is not None:
             obj.machine = _v
+        return obj
+
+@dataclasses.dataclass
+class ListAgentToolsRequest:
+    child_id: str = ""
+    refresh: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.child_id != "":
+            out["childId"] = self.child_id
+        if self.refresh != False:
+            out["refresh"] = self.refresh
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListAgentToolsRequest":
+        obj = cls()
+        _v = _d.get("childId")
+        if _v is not None:
+            obj.child_id = _v
+        _v = _d.get("refresh")
+        if _v is not None:
+            obj.refresh = _v
+        return obj
+
+@dataclasses.dataclass
+class AgentTool:
+    name: str = ""
+    description: str = ""
+    bytes: int = 0
+    active: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.description != "":
+            out["description"] = self.description
+        if self.bytes != 0:
+            out["bytes"] = str(self.bytes)
+        if self.active != False:
+            out["active"] = self.active
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AgentTool":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("description")
+        if _v is not None:
+            obj.description = _v
+        _v = _d.get("bytes")
+        if _v is not None:
+            obj.bytes = _int_in(_v)
+        _v = _d.get("active")
+        if _v is not None:
+            obj.active = _v
+        return obj
+
+@dataclasses.dataclass
+class AgentMcpServer:
+    name: str = ""
+    listed: bool = False
+    error: str = ""
+    listed_at: Optional[datetime.datetime] = None
+    tools: list[AgentTool] = dataclasses.field(default_factory=list)
+    active: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.listed != False:
+            out["listed"] = self.listed
+        if self.error != "":
+            out["error"] = self.error
+        if self.listed_at is not None:
+            out["listedAt"] = _ts_out(self.listed_at)
+        if self.tools:
+            out["tools"] = [x.to_dict() for x in self.tools]
+        if self.active != False:
+            out["active"] = self.active
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AgentMcpServer":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("listed")
+        if _v is not None:
+            obj.listed = _v
+        _v = _d.get("error")
+        if _v is not None:
+            obj.error = _v
+        _v = _d.get("listedAt")
+        if _v is not None:
+            obj.listed_at = _ts_in(_v, "listedAt")
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = [AgentTool.from_dict(x) for x in _v]
+        _v = _d.get("active")
+        if _v is not None:
+            obj.active = _v
+        return obj
+
+@dataclasses.dataclass
+class AgentSkill:
+    name: str = ""
+    description: str = ""
+    active: bool = False
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.name != "":
+            out["name"] = self.name
+        if self.description != "":
+            out["description"] = self.description
+        if self.active != False:
+            out["active"] = self.active
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "AgentSkill":
+        obj = cls()
+        _v = _d.get("name")
+        if _v is not None:
+            obj.name = _v
+        _v = _d.get("description")
+        if _v is not None:
+            obj.description = _v
+        _v = _d.get("active")
+        if _v is not None:
+            obj.active = _v
+        return obj
+
+@dataclasses.dataclass
+class ListAgentToolsResponse:
+    tools: list[AgentTool] = dataclasses.field(default_factory=list)
+    servers: list[AgentMcpServer] = dataclasses.field(default_factory=list)
+    skills: list[AgentSkill] = dataclasses.field(default_factory=list)
+    chosen_tools: Optional[StringList] = None
+    chosen_mcp_servers: Optional[StringList] = None
+    chosen_skills: Optional[StringList] = None
+
+    def to_dict(self) -> dict:
+        out = {}
+        if self.tools:
+            out["tools"] = [x.to_dict() for x in self.tools]
+        if self.servers:
+            out["servers"] = [x.to_dict() for x in self.servers]
+        if self.skills:
+            out["skills"] = [x.to_dict() for x in self.skills]
+        if self.chosen_tools is not None:
+            out["chosenTools"] = self.chosen_tools.to_dict()
+        if self.chosen_mcp_servers is not None:
+            out["chosenMcpServers"] = self.chosen_mcp_servers.to_dict()
+        if self.chosen_skills is not None:
+            out["chosenSkills"] = self.chosen_skills.to_dict()
+        return out
+    @classmethod
+    def from_dict(cls, _d: dict) -> "ListAgentToolsResponse":
+        obj = cls()
+        _v = _d.get("tools")
+        if _v is not None:
+            obj.tools = [AgentTool.from_dict(x) for x in _v]
+        _v = _d.get("servers")
+        if _v is not None:
+            obj.servers = [AgentMcpServer.from_dict(x) for x in _v]
+        _v = _d.get("skills")
+        if _v is not None:
+            obj.skills = [AgentSkill.from_dict(x) for x in _v]
+        _v = _d.get("chosenTools")
+        if _v is not None:
+            obj.chosen_tools = StringList.from_dict(_v)
+        _v = _d.get("chosenMcpServers")
+        if _v is not None:
+            obj.chosen_mcp_servers = StringList.from_dict(_v)
+        _v = _d.get("chosenSkills")
+        if _v is not None:
+            obj.chosen_skills = StringList.from_dict(_v)
         return obj
 
 @dataclasses.dataclass

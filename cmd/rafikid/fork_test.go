@@ -19,6 +19,7 @@ import (
 	"go.graveland.dev/rafiki/pkg/connectapi"
 	"go.graveland.dev/rafiki/pkg/conv"
 	"go.graveland.dev/rafiki/pkg/msg"
+	"go.graveland.dev/rafiki/pkg/presets"
 	"go.graveland.dev/rafiki/pkg/protocol"
 	"go.graveland.dev/rafiki/pkg/server"
 	"go.graveland.dev/rafiki/pkg/store"
@@ -809,4 +810,101 @@ func TestForkInheritsSourceAppendSystemPrompt(t *testing.T) {
 
 	ck.Eq("You are Zoe. Reply in haiku.", spawn(""), "a fork with no prompt of its own inherits the source's")
 	ck.Eq("Be terse.", spawn("Be terse."), "an explicit prompt wins over the inherited one")
+}
+
+// TestForkCarriesTheOperatorsToolSelection pins the fork copy: a person's fork
+// (a fork, a model switch and a compacting fork are all this spawn) carries
+// the source's edited tool, MCP server and skill lists onto the new row; an
+// agent's own fork copies none of them; and a choice the request states itself
+// wins over the source's edit.
+func TestForkCarriesTheOperatorsToolSelection(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newForkFixture(t)
+	owner := users.Identity{UserID: f.owner}
+
+	src := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:  uniqueForkName("edited"),
+		Model: "openrouter/~deepseek/deepseek-flash-latest",
+	})
+	ck.Require().NoError(f.ctrl.st.Update(src.ChildID, func(s *childstore.Session) {
+		s.ToolSet = []string{"read"}
+		s.MCPServerSet = []string{"linear/get_issue"}
+		s.SkillSet = []string{"all"}
+	}), "edit the source")
+	forkSrc, ok, err := f.store.ForkSource(context.Background(), src.ChildID)
+	ck.Require().NoError(err, "read the source child row")
+	ck.Require().True(ok, "the source child row exists")
+	appendNode(t, f.pool, forkSrc.ConversationID, anthropic.NewUserMessage(anthropic.NewTextBlock("prompt")), nil)
+	appendNode(t, f.pool, forkSrc.ConversationID, anthropic.NewAssistantMessage(anthropic.NewTextBlock("reply")), nil)
+
+	fork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:     uniqueForkName("fork"),
+		Model:    "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: src.ChildID},
+	})
+	snap := mustSnapshot(t, f.ctrl, fork.ChildID)
+	ck.EqDeep([]string{"read"}, snap.ToolSet, "a person's fork copies the source's tools")
+	ck.EqDeep([]string{"linear/get_issue"}, snap.MCPServerSet, "a person's fork copies the source's MCP servers")
+	ck.EqDeep([]string{"all"}, snap.SkillSet, "a person's fork copies the source's skills")
+
+	// An agent's own fork never copies them.
+	agentFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:           uniqueForkName("agentfork"),
+		Model:          "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom:       &protocol.ForkFrom{ChildID: src.ChildID},
+		SpawnedByAgent: true,
+	})
+	asnap := mustSnapshot(t, f.ctrl, agentFork.ChildID)
+	ck.Nil(asnap.ToolSet, "an agent's own fork must not copy tools")
+	ck.Nil(asnap.MCPServerSet, "an agent's own fork must not copy MCP servers")
+	ck.Nil(asnap.SkillSet, "an agent's own fork must not copy skills")
+
+	// A request that names mcp_servers itself keeps its own set; the other two
+	// choices are still copied.
+	named := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:       uniqueForkName("named"),
+		Model:      "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom:   &protocol.ForkFrom{ChildID: src.ChildID},
+		MCPServers: []string{"oth*"},
+	})
+	nsnap := mustSnapshot(t, f.ctrl, named.ChildID)
+	ck.Nil(nsnap.MCPServerSet, "a request naming mcp_servers itself is not overwritten by the source's edit")
+	ck.EqDeep([][]string{{"oth*"}}, nsnap.MCPChain, "the request's own set is the chain")
+	ck.EqDeep([]string{"read"}, nsnap.ToolSet, "the other choices are still copied")
+
+	// A preset's own tools list is not the caller's choice: the source's edit
+	// still rides the fork (a model switch carries the source's preset).
+	f.ctrl.presetStore = newFakePresetStore(f.owner, presets.Record{
+		Name: "worker", Kind: presets.KindFundi, Tools: []string{"bash"},
+	})
+	presetFork := spawnAliasChild(t, f.ctrl, owner, protocol.SpawnRequest{
+		Name:     uniqueForkName("presetfork"),
+		Model:    "openrouter/~deepseek/deepseek-flash-latest",
+		ForkFrom: &protocol.ForkFrom{ChildID: src.ChildID},
+		Preset:   "worker",
+	})
+	psnap := mustSnapshot(t, f.ctrl, presetFork.ChildID)
+	ck.EqDeep([]string{"read"}, psnap.ToolSet, "a fork under a preset still copies the source's tools edit")
+}
+
+// TestForkCopySkipsAForeignOrClaudeSource pins the copy's own guards: only a
+// fundi child of the same owner carries its lists.
+func TestForkCopySkipsAForeignOrClaudeSource(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := secretTestController(nil)
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_src", Kind: protocol.KindFundi, OwnerUserID: "u_other",
+		ToolSet: []string{"read"}, MCPServerSet: []string{"linear"}, SkillSet: []string{"all"},
+	})
+	ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_claude", Kind: protocol.KindClaude, OwnerUserID: "u1",
+		ToolSet: []string{"read"}, MCPServerSet: []string{"linear"}, SkillSet: []string{"all"},
+	})
+	for _, src := range []string{"c_src", "c_claude"} {
+		req := protocol.SpawnRequest{Kind: protocol.KindFundi}
+		ctrl.copyForkToolSelection(&req, src, users.Identity{UserID: "u1"}, forkDeclaredChoice{})
+		ck.Nil(req.ToolSet, "%s: no tools copied", src)
+		ck.Nil(req.MCPServerSet, "%s: no MCP servers copied", src)
+		ck.Nil(req.SkillSet, "%s: no skills copied", src)
+	}
 }

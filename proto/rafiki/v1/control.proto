@@ -888,13 +888,24 @@ message SetSettingsRequest {
   // claude_tools selects which of Claude Code's built-in tools a claude child
   // gets, with the same tri-state as claude_mcp_servers.
   StringList claude_tools = 8;
+  // tools selects which built-in tools a fundi child has. TRI-STATE: absent
+  // leaves it unchanged, present-and-empty means none, a list means those
+  // names, and the single entry "all" means everything. Refused for a claude
+  // or script child.
+  StringList tools = 9;
+  // mcp_servers selects the MCP servers a fundi child reaches. Same tri-state
+  // as tools; each entry is a server pattern or <server>/<tool>.
+  StringList mcp_servers = 10;
+  // skills selects the skills a fundi child has. Same tri-state as tools;
+  // each entry is a qualified skill name.
+  StringList skills = 11;
 }
 // SetSettingsResponse echoes only the fields the request carried, holding
 // the value now stored: executors as ids (or ["all"]), secrets as
 // patterns, notify as "all" or "result", context_warning as "default" or
 // the stored fraction, provider_keys as the selection after the change,
-// claude_mcp_servers and claude_tools as the stored selection, and warnings
-// as any notice about the stored change.
+// claude_mcp_servers, claude_tools, tools, mcp_servers and skills as the
+// stored selection, and warnings as any notice about the stored change.
 message SetSettingsResponse {
   string child_id = 1;
   optional StringList executors = 2;
@@ -908,6 +919,9 @@ message SetSettingsResponse {
   // the operator. Today the only one is a claude tool edit stored while
   // claude's own tasks are still running: the new tools apply when those end.
   repeated string warnings = 9;
+  StringList tools = 10;
+  StringList mcp_servers = 11;
+  StringList skills = 12;
 }
 
 // RenameRequest renames a live child and every conversation linked to it
@@ -1270,6 +1284,50 @@ message ListClaudeToolsResponse {
   string choice_source = 6;
   // machine is the name of the machine asked, or that would be asked.
   string machine = 7;
+}
+
+// ListAgentTools lists what an agent's tools could be: every built-in tool, MCP
+// server with its tools, and skill. No model is called.
+message ListAgentToolsRequest {
+  string child_id = 1;
+  // refresh connects to each server instead of using its saved tool list.
+  bool refresh = 2;
+}
+message AgentTool {
+  string name = 1;
+  string description = 2;
+  // bytes is the length of the compact definition JSON.
+  int64 bytes = 3;
+  bool active = 4;
+}
+message AgentMcpServer {
+  string name = 1;
+  // listed is false when the server's tools are not known: nothing is saved and
+  // no refresh reached it.
+  bool listed = 2;
+  // error says why a refresh could not list the server.
+  string error = 3;
+  google.protobuf.Timestamp listed_at = 4;
+  // tools are named as the server spells them, without a prefix.
+  repeated AgentTool tools = 5;
+  // active is true when the agent has at least one of its tools, or the whole
+  // server while its tools are not known.
+  bool active = 6;
+}
+message AgentSkill {
+  string name = 1;
+  string description = 2;
+  bool active = 3;
+}
+// The chosen lists are always present and reproduce what the agent has now when
+// sent back to SetSettings. An edit stored but not yet applied counts as chosen.
+message ListAgentToolsResponse {
+  repeated AgentTool tools = 1;
+  repeated AgentMcpServer servers = 2;
+  repeated AgentSkill skills = 3;
+  StringList chosen_tools = 4;
+  StringList chosen_mcp_servers = 5;
+  StringList chosen_skills = 6;
 }
 
 // ConversationSearchRequest mirrors insights.SearchFilter. It carries a
@@ -1951,6 +2009,9 @@ service Control {
   // ListBuiltinTools lists the built-in tools a fundi child can have, which are
   // the names a preset's tools list may hold.
   rpc ListBuiltinTools(ListBuiltinToolsRequest) returns (ListBuiltinToolsResponse);
+  // ListAgentTools lists what an agent's tools could be: every built-in tool,
+  // MCP server with its tools, and skill. No model is called.
+  rpc ListAgentTools(ListAgentToolsRequest) returns (ListAgentToolsResponse);
   rpc Spawn(SpawnRequest) returns (SpawnResponse);
   rpc Kill(KillRequest) returns (KillResponse);
   rpc Close(CloseRequest) returns (CloseResponse);

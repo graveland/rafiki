@@ -39,6 +39,11 @@ public protocol Rafiki_V1_ControlClientInterface: Sendable {
     @available(iOS 13, *)
     func `listBuiltinTools`(request: Rafiki_V1_ListBuiltinToolsRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_ListBuiltinToolsResponse>
 
+    /// ListAgentTools lists what an agent's tools could be: every built-in tool,
+    /// MCP server with its tools, and skill. No model is called.
+    @available(iOS 13, *)
+    func `listAgentTools`(request: Rafiki_V1_ListAgentToolsRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_ListAgentToolsResponse>
+
     @available(iOS 13, *)
     func `spawn`(request: Rafiki_V1_SpawnRequest, headers: Connect.Headers) async -> ResponseMessage<Rafiki_V1_SpawnResponse>
 
@@ -673,6 +678,11 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
     @available(iOS 13, *)
     public func `listBuiltinTools`(request: Rafiki_V1_ListBuiltinToolsRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ListBuiltinToolsResponse> {
         return await self.client.unary(path: "/rafiki.v1.Control/ListBuiltinTools", idempotencyLevel: .unknown, request: request, headers: headers)
+    }
+
+    @available(iOS 13, *)
+    public func `listAgentTools`(request: Rafiki_V1_ListAgentToolsRequest, headers: Connect.Headers = [:]) async -> ResponseMessage<Rafiki_V1_ListAgentToolsResponse> {
+        return await self.client.unary(path: "/rafiki.v1.Control/ListAgentTools", idempotencyLevel: .unknown, request: request, headers: headers)
     }
 
     @available(iOS 13, *)
@@ -1475,6 +1485,7 @@ public final class Rafiki_V1_ControlClient: Rafiki_V1_ControlClientInterface, Se
             public static let getContextBreakdown = Connect.MethodSpec(name: "GetContextBreakdown", service: "rafiki.v1.Control", type: .unary)
             public static let listClaudeTools = Connect.MethodSpec(name: "ListClaudeTools", service: "rafiki.v1.Control", type: .unary)
             public static let listBuiltinTools = Connect.MethodSpec(name: "ListBuiltinTools", service: "rafiki.v1.Control", type: .unary)
+            public static let listAgentTools = Connect.MethodSpec(name: "ListAgentTools", service: "rafiki.v1.Control", type: .unary)
             public static let spawn = Connect.MethodSpec(name: "Spawn", service: "rafiki.v1.Control", type: .unary)
             public static let kill = Connect.MethodSpec(name: "Kill", service: "rafiki.v1.Control", type: .unary)
             public static let close = Connect.MethodSpec(name: "Close", service: "rafiki.v1.Control", type: .unary)

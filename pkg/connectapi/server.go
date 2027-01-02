@@ -68,6 +68,7 @@ type Server struct {
 	pymodules       atomic.Pointer[PymoduleManager]
 	breakdown       atomic.Pointer[ContextBreakdowner]
 	claudeTools     atomic.Pointer[ClaudeToolLister]
+	agentTools      atomic.Pointer[AgentToolLister]
 	presets         atomic.Pointer[PresetManager]
 	modelAliases    atomic.Pointer[ModelAliasManager]
 	recall          atomic.Pointer[RecallManager]

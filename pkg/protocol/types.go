@@ -430,12 +430,21 @@ type SpawnRequest struct {
 	// patterns per set (see secrets.ChainAllows). Only the daemon sets it,
 	// when it rebuilds a request from a stored child row; a caller cannot send
 	// it.
-	MCPChain          [][]string `json:"-"`
-	PromptTemplates   []string   `json:"promptTemplates,omitempty"`
-	NoPromptTemplates bool       `json:"noPromptTemplates,omitempty"`
-	Themes            []string   `json:"themes,omitempty"`
-	NoThemes          bool       `json:"noThemes,omitempty"`
-	NoContextFiles    bool       `json:"noContextFiles,omitempty"`
+	MCPChain [][]string `json:"-"`
+	// ToolSet, MCPServerSet and SkillSet are the operator's edited selection
+	// for a fundi child, carried to the launch: a person's fork copies its
+	// source's stored lists here, and a fresh spawn has no stored row to read.
+	// Each is TRI-STATE: nil was never edited, a non-nil empty slice is none,
+	// and the single entry "all" is everything. Daemon-internal: never on the
+	// wire.
+	ToolSet           []string `json:"-"`
+	MCPServerSet      []string `json:"-"`
+	SkillSet          []string `json:"-"`
+	PromptTemplates   []string `json:"promptTemplates,omitempty"`
+	NoPromptTemplates bool     `json:"noPromptTemplates,omitempty"`
+	Themes            []string `json:"themes,omitempty"`
+	NoThemes          bool     `json:"noThemes,omitempty"`
+	NoContextFiles    bool     `json:"noContextFiles,omitempty"`
 
 	// System prompt.
 	SystemPrompt       string `json:"systemPrompt,omitempty"`
@@ -649,7 +658,8 @@ type BudgetChange struct {
 // keeping the others (a partial update, never a whole-selection overwrite).
 // ClaudeMCPServers and ClaudeTools are TRI-STATE like Secrets: nil leaves the
 // stored selection unchanged, a non-nil empty slice is none, and a list is
-// that selection.
+// that selection. ToolSet, MCPServerSet and SkillSet are the operator's edit
+// of a fundi child's tools, MCP servers and skills, with the same tri-state.
 type SettingsChange struct {
 	Executors        *[]string
 	Secrets          *[]string
@@ -658,13 +668,17 @@ type SettingsChange struct {
 	ProviderKeys     *map[string]string
 	ClaudeMCPServers *[]string
 	ClaudeTools      *[]string
+	ToolSet          *[]string
+	MCPServerSet     *[]string
+	SkillSet         *[]string
 }
 
 // SettingsResult echoes what SettingsChange stored, field for field: a nil
 // field was not part of the change. Executors holds ids or "all"; Notify is
 // the normalized "all" or "result"; ContextWarning is "default" or the
 // stored fraction; ProviderKeys is the child's selection after the change;
-// ClaudeMCPServers and ClaudeTools are the stored selection after the change.
+// ClaudeMCPServers and ClaudeTools are the stored selection after the change,
+// as are ToolSet, MCPServerSet and SkillSet.
 type SettingsResult struct {
 	Executors        *[]string
 	Secrets          *[]string
@@ -673,9 +687,12 @@ type SettingsResult struct {
 	ProviderKeys     *map[string]string
 	ClaudeMCPServers *[]string
 	ClaudeTools      *[]string
+	ToolSet          *[]string
+	MCPServerSet     *[]string
+	SkillSet         *[]string
 	// Warnings are notices about the stored change for the client to show the
-	// operator. Today the only one is a claude tool edit stored while claude's
-	// own tasks are still running.
+	// operator. One is a claude tool edit stored while claude's own tasks are
+	// still running, another a fundi tool edit whose frame could not be sent.
 	Warnings []string
 }
 

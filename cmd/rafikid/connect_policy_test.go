@@ -1188,3 +1188,78 @@ func TestMcpServersSpawnWireCarriesTheTriState(t *testing.T) {
 	c.False(got.NoMCP, "a list must not set NoMCP")
 	c.EqDeep(some, got.MCPServers, "the patterns must arrive in order")
 }
+
+// TestListAgentToolsIsUserOnly pins the VALUE of the ListAgentTools policy
+// row: a flip to childScoped would let a child credential list another
+// agent's tools.
+func TestListAgentToolsIsUserOnly(t *testing.T) {
+	c := assert.NewCollecting(t)
+	got := policyFor(controlProcedurePrefix + "ListAgentTools")
+	c.Eq(policyUserOnly, got, "policyFor(Control.ListAgentTools) = %v, want policyUserOnly", got)
+}
+
+// TestListAgentToolsRefusesEveryChildCredential checks the gate and the
+// mounted proxy-face route for the agent tool listing: every child credential
+// shape, a {notify} token and the empty identity are refused, while a user
+// credential reaches the handler (Unavailable, because no lister is wired here).
+func TestListAgentToolsRefusesEveryChildCredential(t *testing.T) {
+	c := assert.NewCollecting(t)
+	procedure := controlProcedurePrefix + "ListAgentTools"
+	for _, id := range []*server.Identity{
+		{UserID: "u1", ChildID: "c_child", Via: server.ProvenanceChildToken},
+		{UserID: "u1", Via: server.ProvenanceChildAttributed},
+		{},
+	} {
+		ctx := server.WithIdentity(context.Background(), id)
+		err := authorizeControlProcedure(ctx, procedure)
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(err), "%s with a %s credential: %v, want", procedure, childCredentialKind(id), err)
+	}
+	notifyCtx := server.WithIdentity(context.Background(),
+		&server.Identity{UserID: "u1", TokenID: "tok-1", Via: server.ProvenanceNotify})
+	c.Eq(connect.CodePermissionDenied, connect.CodeOf(authorizeControlProcedure(notifyCtx, procedure)),
+		"%s with a notify-scoped token must be refused", procedure)
+	c.NoError(authorizeControlProcedure(server.WithIdentity(context.Background(),
+		&server.Identity{UserID: "u1", Username: "brent", Via: server.ProvenanceUser}), procedure),
+		"%s must admit a real user credential", procedure)
+	c.NoError(authorizeControlProcedure(context.Background(), procedure),
+		"%s must admit the unix socket's nil identity", procedure)
+
+	client := proxyFaceConnectRoute(t)
+	call := func(set func(h http.Header)) error {
+		req := connect.NewRequest(&rafikiv1.ListAgentToolsRequest{ChildId: "c_child"})
+		set(req.Header())
+		_, err := client.ListAgentTools(context.Background(), req)
+		return err
+	}
+	for _, cred := range childCredentials() {
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(call(cred.set)),
+			"ListAgentTools over the mounted route with %s", cred.name)
+	}
+	c.Eq(connect.CodeUnauthenticated, connect.CodeOf(call(func(h http.Header) {})),
+		"ListAgentTools over the mounted route with no credential")
+	c.Eq(connect.CodeUnavailable, connect.CodeOf(call(func(h http.Header) { h.Set("Authorization", "Bearer "+proxyUserToken) })),
+		"ListAgentTools over the mounted route with the user token")
+}
+
+// TestSetSettingsRefusesEveryChildCredentialOnTheMountedRoute pins that the
+// tool-selection edit is operator authority on the mounted face: no child
+// credential reaches the handler.
+func TestSetSettingsRefusesEveryChildCredentialOnTheMountedRoute(t *testing.T) {
+	c := assert.NewCollecting(t)
+	client := proxyFaceConnectRoute(t)
+	call := func(set func(h http.Header)) error {
+		req := connect.NewRequest(&rafikiv1.SetSettingsRequest{
+			ChildId: "c_child",
+			Tools:   &rafikiv1.StringList{Items: []string{"bash"}},
+		})
+		set(req.Header())
+		_, err := client.SetSettings(context.Background(), req)
+		return err
+	}
+	for _, cred := range childCredentials() {
+		c.Eq(connect.CodePermissionDenied, connect.CodeOf(call(cred.set)),
+			"SetSettings over the mounted route with %s", cred.name)
+	}
+	c.Eq(connect.CodeUnauthenticated, connect.CodeOf(call(func(h http.Header) {})),
+		"SetSettings over the mounted route with no credential")
+}

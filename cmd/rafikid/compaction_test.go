@@ -60,7 +60,7 @@ func TestCompactionAdmissionLocalSecretPath(t *testing.T) {
 	c := &Controller{}
 	c.secrets.scrubSources = []secrets.ScrubSource{&fakeScrubSource{values: []secrets.ScrubValue{scrubValue()}}}
 	snap := childstore.Snapshot{Kind: protocol.KindClaude, Cwd: filepath.Join(t.TempDir(), scrubSecret), OwnerUserID: "owner"}
-	text, _, ref, err := (compactService{c: c, fileRead: true}).resolve(t.Context(), snap, "", "missing", "")
+	text, _, ref, err := (compactService{c: c, fileRead: fixedCapability(true)}).resolve(t.Context(), snap, "", "missing", "")
 	if err == nil || !strings.Contains(err.Error(), "contains the value of secret") {
 		t.Fatalf("want secret refusal before opening workspace, got %v", err)
 	}
@@ -97,13 +97,13 @@ func TestCompactionAdmissionSources(t *testing.T) {
 		{name: "symlink escape", file: "link/anything", want: "cannot open workspace file", canRead: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, _, err := (compactService{c: c, fileRead: tc.canRead}).resolve(t.Context(), snap, tc.text, tc.file, tc.memory)
+			_, _, _, err := (compactService{c: c, fileRead: fixedCapability(tc.canRead)}).resolve(t.Context(), snap, tc.text, tc.file, tc.memory)
 			if err == nil || !strings.Contains(strings.ToLower(err.Error()), strings.ToLower(tc.want)) {
 				t.Fatalf("want %q, got %v", tc.want, err)
 			}
 		})
 	}
-	text, source, ref, err := (compactService{c: c, fileRead: true}).resolve(t.Context(), snap, "", "good", "")
+	text, source, ref, err := (compactService{c: c, fileRead: fixedCapability(true)}).resolve(t.Context(), snap, "", "good", "")
 	a.NoError(err)
 	a.Eq("valid\n", text)
 	a.Eq("file", source)
@@ -675,7 +675,7 @@ func TestCompactionAdmissionExecutorFile(t *testing.T) {
 				id = ""
 			}
 			snap := childstore.Snapshot{Kind: protocol.KindFundi, Cwd: dir, OwnerUserID: "child-owner", Labels: map[string]string{"rafiki/executor": id}}
-			s := compactService{c: c, fileRead: !tc.denyRead}
+			s := compactService{c: c, fileRead: fixedCapability(!tc.denyRead)}
 			before := readTreeCalls.Load()
 			text, source, ref, err := s.resolve(t.Context(), snap, "", tc.file, "")
 			switch tc.name {
@@ -837,8 +837,8 @@ func TestClaudeCompactServiceCarriesReadCapabilities(t *testing.T) {
 	c := &Controller{recall: &recallRuntime{}}
 	s := claudeCompactService(c, "child")
 	a.Eq("child", s.childID)
-	a.True(s.memoryRead)
-	a.True(s.fileRead)
+	a.True(s.canMemoryRead())
+	a.True(s.canReadFiles())
 	text, source, _, err := s.resolve(t.Context(), snap, "", "handover", "")
 	a.NoError(err)
 	a.Eq("state\n", text)
@@ -855,5 +855,5 @@ func TestClaudeCompactServiceCarriesReadCapabilities(t *testing.T) {
 	a.Eq("projects.x.handover", st.getPath)
 
 	// Without recall wired the memory capability is genuinely absent.
-	a.False(claudeCompactService(&Controller{}, "child").memoryRead)
+	a.False(claudeCompactService(&Controller{}, "child").canMemoryRead())
 }
