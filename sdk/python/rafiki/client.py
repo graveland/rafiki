@@ -743,10 +743,24 @@ class Client:
         PRESENT EMPTY set meaning none (distinct from ``None``, which leaves
         the set unchanged). ``claude_mcp_servers`` names Claude Code's own
         MCP servers a claude child gets (names or ``server/tool``, or
-        ``["all"]``), and ``claude_tools`` its built-in tools. For a fundi
-        child, ``tools`` names the built-in tools, ``mcp_servers`` the MCP
-        servers (a pattern, or ``server/tool``) and ``skills`` the skills,
-        each with the same tri-state and ``["all"]`` for everything.
+        ``["all"]``), and ``claude_tools`` its built-in tools; both are
+        refused for any other kind. ``mcp_servers`` selects which of rafiki's
+        own MCP servers the agent reaches (a pattern, or ``server/tool``) and
+        is accepted for a fundi and a claude agent: a fundi agent runs them
+        itself, a claude agent reaches them through the daemon's gateway.
+        ``tools`` (built-in tools) and ``skills`` apply to a fundi agent
+        alone. All three take the same tri-state, with ``["all"]`` for
+        everything. A fundi agent's edit applies when the current turn ends,
+        or at once when the agent is idle, and never wakes it; the request's
+        tool list does not change, so the prompt cache survives. A claude
+        agent's ``mcp_servers`` edit joins the relaunch its own tool
+        selection already takes: the process is stopped and resumed on the
+        same session once it is idle and its own tasks have ended, so the
+        change costs one uncached read, and an exited claude child only
+        stores it. An edit is refused while ``extra_args`` carries a flag that
+        decides the same list (``--tools``, ``--no-builtin-tools``,
+        ``--skills``, ``--no-skills``, ``--mcp-servers``, ``--no-mcp``,
+        ``--mcp-config``, and ``--strict-mcp-config`` for a claude agent).
         ``provider_keys`` is a dict
         mapping provider name to key name (or ``"central"``), or a generated
         ``ProviderKeys``: a present map replaces the listed providers and keeps
@@ -759,9 +773,7 @@ class Client:
         The write is atomic across the fields given, and the response echoes
         only those fields, holding the values now stored; its ``warnings``
         carry any notice about the stored change (an edit stored while
-        claude's own tasks run applies when they end, and a tool selection
-        takes effect when the current turn ends, or at once when the agent is
-        idle, without waking it)."""
+        claude's own tasks run applies when they end)."""
         if (
             executors is None
             and secrets is None
@@ -2386,18 +2398,26 @@ class Client:
         child_id: str,
         refresh: bool = False,
     ) -> _gen.control_pb.ListAgentToolsResponse:
-        """What a fundi agent's tools could be: every built-in tool of the
+        """What an agent's tools could be, for a fundi or a claude agent.
+        No model is called.
+
+        A fundi agent gets all three sections: every built-in tool of the
         runtime, each MCP server the owner has with its tools, and the skills
         the agent could have, each with its size in bytes and whether it is
-        ``active`` for this agent. No model is called.
+        ``active`` for this agent. A built-in tool the agent cannot use, such
+        as a web tool while those are off, is listed too and choosing it gives
+        a warning. A claude agent gets ``servers`` and ``chosen_mcp_servers``
+        alone: its own tools and skills are Claude Code's, which
+        :meth:`list_claude_tools` answers, so ``tools``, ``skills``,
+        ``chosen_tools`` and ``chosen_skills`` stay empty. A script or native
+        agent is refused, and an exited agent is answered from the row it
+        exited with.
 
-        A built-in tool the agent cannot use, such as a web tool while those
-        are off, is listed too and choosing it gives a warning. A server's
-        tools come from its saved list; one with no saved list is shown with
-        its size unknown unless ``refresh=True``, which connects to each server
-        instead. ``chosen_tools``, ``chosen_mcp_servers`` and ``chosen_skills``
-        are what the agent has now, usable as they are back in
-        :meth:`set_settings`; an edit stored but not yet applied counts as
+        A server's tools come from its saved list; one with no saved list is
+        shown with its size unknown unless ``refresh=True``, which connects to
+        each server instead. ``chosen_tools``, ``chosen_mcp_servers`` and
+        ``chosen_skills`` are what the agent has now, usable as they are back
+        in :meth:`set_settings`; an edit stored but not yet applied counts as
         chosen. Operator credential only; a non-admin user credential sees only
         the agents it owns, and a child credential is refused."""
         req = _gen.control_pb.ListAgentToolsRequest(child_id=child_id, refresh=refresh)

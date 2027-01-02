@@ -227,13 +227,22 @@ the preset's selection, `SetSettingsRequest.claude_mcp_servers` (7) and
 (40) and `claude_tools` (41) report the stored selection with the same
 tri-state.
 
-`SetSettingsRequest.tools` (9), `mcp_servers` (10) and `skills` (11) choose a
-fundi child's built-in tools, MCP servers (a pattern, or `<server>/<tool>`) and
-skills, with the same tri-state: `None` leaves the field unchanged, an empty
-`items` list means none, a list is that selection, and `["all"]` is
-everything. An edit applies when the current turn ends, or at once when the
-agent is idle, and never wakes it; it reaches the model as a message rather
-than a new tool list, so the prompt cache survives.
+`SetSettingsRequest.tools` (9), `mcp_servers` (10) and `skills` (11) carry
+the same tri-state: `None` leaves the field unchanged, an empty `items` list
+means none, a list is that selection, and `["all"]` is everything.
+`mcp_servers` selects which of rafiki's OWN MCP servers the agent reaches (a
+pattern, or `<server>/<tool>`) and is accepted for a fundi and a claude agent:
+a fundi agent runs them itself, a claude agent reaches them through the
+daemon's gateway. `tools` (built-in tools) and `skills` apply to a fundi agent
+alone. A fundi agent's edit applies when the current turn ends, or at once
+when the agent is idle, and never wakes it; the request's tool list does not
+change, so the prompt cache survives. A claude agent's `mcp_servers` edit joins
+the relaunch its own tool selection already takes: the process is stopped and
+resumed on the same session once it is idle and its own tasks have ended, so
+the change costs one uncached read, and an exited claude child only stores it.
+An edit is refused while `extra_args` carries a flag that decides the same list
+(`--tools`, `--no-builtin-tools`, `--skills`, `--no-skills`, `--mcp-servers`,
+`--no-mcp`, `--mcp-config`, and `--strict-mcp-config` for a claude agent).
 
 `list_builtin_tools` lists the built-in tools of the fundi runtime, sorted by
 name with a one-line `summary` each: the names a preset's tools list may hold.
@@ -244,19 +253,25 @@ and `tools` of `name` and `bytes`), `builtins` and `listed_at`. No model is
 called; `refresh` asks the machine again instead of answering from the last
 listing.
 
-`list_agent_tools` answers what an agent's tools could be: `tools` (every
-built-in tool of the runtime, each with `name`, `description`, `bytes` and
-whether it is `active`), `servers` (each MCP server the owner has with its
-`tools`, `listed`, `listed_at`, `error` and `active`) and `skills` (each with
-`name`, `description` and `active`). No model is called, and a built-in tool
-the agent cannot use is listed too, so choosing it gives a warning.
-`child_id` is required (an empty one is `invalid_argument`). A server's tools
-come from its saved tool list; one with no saved list is shown with its size
-unknown unless `refresh` is set, which connects to each server instead.
-`chosen_tools`, `chosen_mcp_servers` and `chosen_skills` are what the agent
-has now, usable as they are back in `set_settings`; an edit stored but not yet
-applied counts as chosen. Operator-only: a child credential is refused, and a
-non-admin user credential sees only the agents it owns.
+`list_agent_tools` answers what an agent's tools could be, for a fundi or a
+claude agent. A fundi agent gets all three sections: `tools` (every built-in
+tool of the runtime, each with `name`, `description`, `bytes` and whether it is
+`active`), `servers` (each MCP server the owner has with its `tools`, `listed`,
+`listed_at`, `error` and `active`) and `skills` (each with `name`,
+`description` and `active`). A built-in tool the agent cannot use is listed
+too, so choosing it gives a warning. A claude agent gets `servers` and
+`chosen_mcp_servers` alone: its own tools and skills are Claude Code's, which
+`list_claude_tools` answers, so `tools`, `skills`, `chosen_tools` and
+`chosen_skills` stay empty. A script or native agent is refused
+`invalid_argument`, and an exited agent is answered from the row it exited
+with. No model is called. `child_id` is required (an empty one is
+`invalid_argument`). A server's tools come from its saved tool list; one with
+no saved list is shown with its size unknown unless `refresh` is set, which
+connects to each server instead. `chosen_tools`, `chosen_mcp_servers` and
+`chosen_skills` are what the agent has now, usable as they are back in
+`set_settings`; an edit stored but not yet applied counts as chosen.
+Operator-only: a child credential is refused, and a non-admin user credential
+sees only the agents it owns.
 
 `ListClaudeToolsRequest.spawn` asks for a claude agent that does not exist
 yet (exactly one of `child_id` and `spawn` is set): the answer is for the
@@ -414,9 +429,12 @@ below the live count kills nothing: the next spawn under it is refused
 `provider_keys`, `notify` and `context_warning`; an
 omitted field is left unchanged, a present-empty `secrets` list means none,
 and `claude_mcp_servers` and `claude_tools` carry the same tri-state for a
-claude child's own MCP servers and built-in tools (`["all"]` keeps everything),
-as `tools`, `mcp_servers` and `skills` do for a fundi child's built-in tools,
-MCP servers and skills.
+claude child's own MCP servers and built-in tools (`["all"]` keeps everything).
+`mcp_servers` is the rafiki-provided servers the agent reaches, accepted for a
+fundi and a claude agent, while `tools` and `skills` are a fundi agent's alone:
+a fundi agent's edit applies when the current turn ends, or at once when it is
+idle, and never wakes it, while a claude agent's `mcp_servers` edit restarts
+the process on the same session (one uncached read).
 A present `provider_keys` map replaces the listed providers and keeps the
 others.
 `context_warning` is `"default"` to clear the setting, or a decimal fraction

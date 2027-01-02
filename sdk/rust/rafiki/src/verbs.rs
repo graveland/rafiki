@@ -405,11 +405,23 @@ impl Client {
     /// unchanged; a present-empty `secrets` list means none, and
     /// `claude_mcp_servers` and `claude_tools` carry the same tri-state for a
     /// claude child's own MCP servers and built-in tools (`all` keeps
-    /// everything). For a fundi child, `tools`, `mcp_servers` and `skills`
-    /// carry that tri-state for its built-in tools, its MCP servers (a pattern
-    /// or `<server>/<tool>`) and its skills, `all` being everything; the
-    /// selection applies when the current turn ends, or at once when the agent
-    /// is idle, and never wakes it. At least one field must be present, and the write is atomic across the present
+    /// everything); both are refused for another kind. `mcp_servers` selects
+    /// which of rafiki's own MCP servers the agent reaches (a pattern, or
+    /// `<server>/<tool>`) and is accepted for a fundi and a claude agent: a
+    /// fundi agent runs them itself, a claude agent reaches them through the
+    /// daemon's gateway. `tools` (built-in tools) and `skills` apply to a fundi
+    /// agent alone. All three take the same tri-state, `all` being everything.
+    /// A fundi agent's edit applies when the current turn ends, or at once
+    /// when the agent is idle, and never wakes it; the request's tool list
+    /// does not change, so the prompt cache survives. A claude agent's
+    /// `mcp_servers` edit joins the relaunch its own tool selection already
+    /// takes: the process is stopped and resumed on the same session once it
+    /// is idle and its own tasks have ended, which costs one uncached read,
+    /// and an exited claude child only stores it. An edit is refused while
+    /// `extra_args` carries a flag that decides the same list (`--tools`,
+    /// `--no-builtin-tools`, `--skills`, `--no-skills`, `--mcp-servers`,
+    /// `--no-mcp`, `--mcp-config`, and `--strict-mcp-config` for a claude
+    /// agent). At least one field must be present, and the write is atomic across the present
     /// fields. `context_warning` is `"default"` (clear the setting) or a
     /// fraction of the model window from 0.3 to 0.9, where the daemon warns
     /// the child to compact; an empty or zero value is refused. The request
@@ -464,11 +476,19 @@ impl Client {
         self.unary("ListClaudeTools", req).await
     }
 
-    /// List what an agent's tools could be: every built-in tool of the
+    /// List what an agent's tools could be, for a fundi or a claude agent.
+    /// No model is called.
+    ///
+    /// A fundi agent gets all three sections: every built-in tool of the
     /// runtime, each MCP server the caller's owner has with its tools, and the
     /// skills the agent could have, each with its size in `bytes` and whether
-    /// it is `active`. No model is called. A built-in tool the agent cannot
-    /// use is listed too, and choosing it gives a warning.
+    /// it is `active`. A built-in tool the agent cannot use is listed too, and
+    /// choosing it gives a warning. A claude agent gets `servers` and
+    /// `chosen_mcp_servers` alone: its own tools and skills are Claude Code's,
+    /// which [`Client::list_claude_tools`] answers, so `tools`, `skills`,
+    /// `chosen_tools` and `chosen_skills` stay empty. A script or native agent
+    /// is refused `invalid_argument`, and an exited agent is answered from the
+    /// row it exited with.
     ///
     /// `child_id` is required: an empty one is `invalid_argument`. A server's
     /// tools come from its saved tool list; one with no saved list is shown

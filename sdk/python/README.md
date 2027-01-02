@@ -62,11 +62,19 @@ unchanged, `executors`, `secrets`, `claude_mcp_servers`, `claude_tools`,
 are lists (`[]` is a present
 empty set meaning none); `claude_mcp_servers` names Claude Code's own MCP
 servers a claude child gets (server names or `server/tool`, or `["all"]`),
-and `claude_tools` its built-in tools. For a fundi child `tools` names its
-built-in tools, `mcp_servers` its MCP servers (a pattern, or `server/tool`)
-and `skills` its skills, each with the same tri-state and `["all"]` for
-everything; an edit applies when the current turn ends, or at once when the
-agent is idle, and never wakes it. `provider_keys` is a dict mapping provider name to key
+and `claude_tools` its built-in tools; both are refused for another kind.
+`mcp_servers` selects which of rafiki's own MCP servers the agent reaches (a
+pattern, or `server/tool`) and is accepted for a fundi and a claude agent: a
+fundi agent runs them itself, a claude agent reaches them through the daemon's
+gateway. `tools` (built-in tools) and `skills` apply to a fundi agent alone.
+All three take the same tri-state, with `["all"]` for everything. A fundi
+agent's edit applies when the current turn ends, or at once when the agent is
+idle, and never wakes it; the request's tool list does not change, so the
+prompt cache survives. A claude agent's `mcp_servers` edit joins the relaunch
+its own tool selection already takes: the process stops and resumes on the
+same session once it is idle and its own tasks have ended, which costs one
+uncached read, and an exited claude child only stores it. `provider_keys` is a
+dict mapping provider name to key
 name (or `"central"`) and a present map replaces the listed providers while
 keeping the others, `notify` is `"all"` or `"result"`, and
 `context_warning` is `"default"` to clear the setting, or a decimal fraction
@@ -188,13 +196,18 @@ tools = c.list_claude_tools(child)       # what Claude Code would load for a cla
                                           # answers the choice without asking the
                                           # machine (no servers, builtins,
                                           # listed_at and no cwd needed).
-agent_tools = c.list_agent_tools(child)  # what a fundi agent's tools could be:
-                                          # every built-in tool, the owner's MCP
+agent_tools = c.list_agent_tools(child)  # what an agent's tools could be, for
+                                          # a fundi or a claude agent: every
+                                          # built-in tool, the owner's MCP
                                           # servers with their tools, and the
-                                          # skills it could have, each with its
-                                          # bytes and whether it is active, plus
+                                          # skills, each with its bytes and
+                                          # whether it is active, plus
                                           # chosen_tools, chosen_mcp_servers,
-                                          # chosen_skills. No model is called;
+                                          # chosen_skills. A claude agent gets
+                                          # servers and chosen_mcp_servers
+                                          # alone (its own tools are Claude
+                                          # Code's; list_claude_tools answers
+                                          # those). No model is called;
                                           # refresh=True connects to each server
                                           # instead of using its saved list.
 transcript = c.export_conversation(conv)  # any readable conversation, by its id
