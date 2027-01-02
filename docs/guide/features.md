@@ -39,8 +39,8 @@
   $0.20/Mtok" itself instead of being handed a flat id list or guessing.
 - **Ships its own coordination skills, used like Superpowers.** A curated
   skill set — brainstorming an idea into a design, writing a wave-based plan,
-  executing it by dispatching concurrent subagents, and the `agent_spawn`/
-  `task_*`/budget mechanics underneath — is synced both to a developer's
+  executing it by dispatching concurrent subagents, debugging by root cause,
+  and the `agent_spawn`/`task_*`/budget mechanics underneath — is synced both to a developer's
   local Claude Code and into the daemon's own skill store, so any `fundi` or
   `claude` agent rafiki spawns can pick up the same brainstorm → plan →
   dispatch-a-fleet workflow using rafiki's own feature set, not just a human
