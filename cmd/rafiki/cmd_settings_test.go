@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,6 +36,15 @@ type settingsStubControl struct {
 	requests []*rafikiv1.SetSettingsRequest
 	gets     int
 	warnings []string
+
+	// childKind and childStatus shape the GetChild answer the liveness note
+	// reads; an empty childStatus is a live idle child.
+	childKind   string
+	childStatus string
+
+	listResp  *rafikiv1.ListAgentToolsResponse
+	listErr   error
+	listCalls []*rafikiv1.ListAgentToolsRequest
 }
 
 func (s *settingsStubControl) GetChild(
@@ -43,10 +53,37 @@ func (s *settingsStubControl) GetChild(
 ) (*connect.Response[rafikiv1.GetChildResponse], error) {
 	s.mu.Lock()
 	s.gets++
+	kind, status := s.childKind, s.childStatus
 	s.mu.Unlock()
+	if status == "" {
+		status = "idle"
+	}
 	return connect.NewResponse(&rafikiv1.GetChildResponse{
-		Child: &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId(), Status: "idle"},
+		Child: &rafikiv1.ChildSummary{ChildId: req.Msg.GetChildId(), Kind: kind, Status: status},
 	}), nil
+}
+
+func (s *settingsStubControl) ListAgentTools(
+	_ context.Context,
+	req *connect.Request[rafikiv1.ListAgentToolsRequest],
+) (*connect.Response[rafikiv1.ListAgentToolsResponse], error) {
+	s.mu.Lock()
+	s.listCalls = append(s.listCalls, req.Msg)
+	resp, err := s.listResp, s.listErr
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		resp = &rafikiv1.ListAgentToolsResponse{}
+	}
+	return connect.NewResponse(resp), nil
+}
+
+func (s *settingsStubControl) listRequests() []*rafikiv1.ListAgentToolsRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]*rafikiv1.ListAgentToolsRequest(nil), s.listCalls...)
 }
 
 func (s *settingsStubControl) SetSettings(
@@ -65,6 +102,9 @@ func (s *settingsStubControl) SetSettings(
 		ProviderKeys:     req.Msg.ProviderKeys,
 		ClaudeMcpServers: req.Msg.ClaudeMcpServers,
 		ClaudeTools:      req.Msg.ClaudeTools,
+		Tools:            req.Msg.Tools,
+		McpServers:       req.Msg.McpServers,
+		Skills:           req.Msg.Skills,
 		Warnings:         append([]string{}, s.warnings...),
 	}), nil
 }
@@ -178,7 +218,7 @@ func TestSettingsRequiresAFlag(t *testing.T) {
 
 	err := runSettingsCmd(t, "c_kid")
 	c.Error(err, "settings with no flags")
-	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --key, --notify, --context-warning, --claude-mcp-servers, --claude-tools", "error")
+	c.StrContains(err.Error(), "pass at least one of --executors, --secrets, --key, --notify, --context-warning, --claude-mcp-servers, --claude-tools, --tools, --mcp-servers, --skills, --list-tools", "error")
 	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
 }
 
@@ -404,4 +444,377 @@ func TestSettingsWarningsGoToStderr(t *testing.T) {
 	c.NoError(json.Unmarshal(out.Bytes(), &pretty), "settings -j printed non-JSON:\n%s", out.String())
 	ws, ok := pretty["warnings"].([]any)
 	c.Require().True(ok && len(ws) == 1, "protojson warnings: %v", pretty["warnings"])
+}
+
+// settingsTestListing is a listing covering every shape the list arithmetic
+// has to handle: built-in tools, two listed MCP servers, one unlisted server
+// whose tools are not known, and skills.
+func settingsTestListing(chosenTools, chosenMCP, chosenSkills []string) *rafikiv1.ListAgentToolsResponse {
+	return &rafikiv1.ListAgentToolsResponse{
+		Tools: []*rafikiv1.AgentTool{
+			{Name: "read", Description: "read a file", Bytes: 400, Active: true},
+			{Name: "bash", Description: "run a command", Bytes: 120},
+			{Name: "Glob", Description: "list files", Bytes: 40},
+		},
+		Servers: []*rafikiv1.AgentMcpServer{
+			{Name: "linear", Listed: true, Active: true, Tools: []*rafikiv1.AgentTool{
+				{Name: "get_issue", Bytes: 200, Active: true},
+				{Name: "list_issues", Bytes: 80},
+				{Name: "create_issue", Bytes: 120, Active: true},
+			}},
+			{Name: "notion", Listed: true, Tools: []*rafikiv1.AgentTool{
+				{Name: "search", Bytes: 400},
+				{Name: "query", Bytes: 100},
+			}},
+			{Name: "ghost"},
+		},
+		Skills: []*rafikiv1.AgentSkill{
+			{Name: "rafiki:companion"},
+			{Name: "rafiki:writing-plans", Active: true},
+		},
+		ChosenTools:      &rafikiv1.StringList{Items: chosenTools},
+		ChosenMcpServers: &rafikiv1.StringList{Items: chosenMCP},
+		ChosenSkills:     &rafikiv1.StringList{Items: chosenSkills},
+	}
+}
+
+// TestSettingsListArithmetic pins every rule of the +name/-name list editing as
+// a table: no daemon, no dial, just the function.
+func TestSettingsListArithmetic(t *testing.T) {
+	c := assert.NewCollecting(t)
+	listing := settingsTestListing(nil, nil, nil)
+	toolsUniverse, _ := settingsUniverseFor(listing, settingsToolsKind)
+	mcpUniverse, _ := settingsUniverseFor(listing, settingsMCPKind)
+	skillsUniverse, _ := settingsUniverseFor(listing, settingsSkillsKind)
+
+	type tc struct {
+		name    string
+		kind    settingsListKind
+		avail   settingsToolUniverse
+		current []string
+		ops     []settingsListOp
+		want    []string
+		wantErr string
+	}
+	add := func(e string) settingsListOp { return settingsListOp{add: true, entry: e} }
+	del := func(e string) settingsListOp { return settingsListOp{add: false, entry: e} }
+	cases := []tc{
+		// Built-in tools and skills: names and globs.
+		{name: "all plus is unchanged", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"all"}, ops: []settingsListOp{add("read")}, want: []string{"all"}},
+		{name: "all minus removes one", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"all"}, ops: []settingsListOp{del("bash")}, want: []string{"read", "Glob"}},
+		{name: "plus adds to an empty list", kind: settingsToolsKind, avail: toolsUniverse, current: nil, ops: []settingsListOp{add("read")}, want: []string{"read"}},
+		{name: "plus appends", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash"}, ops: []settingsListOp{add("read")}, want: []string{"bash", "read"}},
+		{name: "plus an entry already there changes nothing", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash"}, ops: []settingsListOp{add("bash")}, want: []string{"bash"}},
+		{name: "minus removes it", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash", "read"}, ops: []settingsListOp{del("read")}, want: []string{"bash"}},
+		{name: "minus a name not there is an error", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash"}, ops: []settingsListOp{del("nope")}, wantErr: "--tools: nope is not in the list"},
+		{name: "minus from a star glob is replaced by available names", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"*"}, ops: []settingsListOp{del("bash")}, want: []string{"read", "Glob"}},
+		{name: "minus from a glob is replaced by the matches left", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"re*"}, ops: []settingsListOp{del("read")}, want: []string{}},
+		{name: "minus a name a glob does not cover is an error", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash"}, ops: []settingsListOp{del("re*")}, wantErr: "--tools: re* is not in the list"},
+		{name: "plus a glob the list already allows changes nothing", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash", "read"}, ops: []settingsListOp{add("re*")}, want: []string{"bash", "read"}},
+		{name: "plus a glob not yet allowed is added", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash"}, ops: []settingsListOp{add("re*")}, want: []string{"bash", "re*"}},
+		{name: "minus a glob removes the names it matches", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"read", "bash"}, ops: []settingsListOp{del("re*")}, want: []string{"bash"}},
+		{name: "plus and minus apply in order", kind: settingsToolsKind, avail: toolsUniverse, current: []string{"bash", "read"}, ops: []settingsListOp{del("bash"), add("Glob")}, want: []string{"read", "Glob"}},
+
+		// MCP servers: whole servers, patterns and server/tool entries.
+		{name: "mcp all plus is unchanged", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"all"}, ops: []settingsListOp{add("linear")}, want: []string{"all"}},
+		{name: "mcp all minus leaves every other server", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"all"}, ops: []settingsListOp{del("linear")}, want: []string{"notion", "ghost"}},
+		{name: "mcp plus a whole server", kind: settingsMCPKind, avail: mcpUniverse, current: nil, ops: []settingsListOp{add("linear")}, want: []string{"linear"}},
+		{name: "mcp plus a whole server replaces its partial entries", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/get_issue"}, ops: []settingsListOp{add("linear")}, want: []string{"linear"}},
+		{name: "mcp minus whole server removes its partial entries", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/get_issue", "notion"}, ops: []settingsListOp{del("linear")}, want: []string{"notion"}},
+		{name: "mcp plus a tool a whole server already covers changes nothing", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear"}, ops: []settingsListOp{add("linear/get_issue")}, want: []string{"linear"}},
+		{name: "mcp plus a tool beside another tool", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/list_issues"}, ops: []settingsListOp{add("linear/get_issue")}, want: []string{"linear/list_issues", "linear/get_issue"}},
+		{name: "mcp plus a whole server a glob already covers changes nothing", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"lin*"}, ops: []settingsListOp{add("linear")}, want: []string{"lin*"}},
+		{name: "mcp minus a tool from a whole server leaves the other tools", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear"}, ops: []settingsListOp{del("linear/get_issue")}, want: []string{"linear/list_issues", "linear/create_issue"}},
+		{name: "mcp minus a tool from an unknown server needs a listing", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"ghost"}, ops: []settingsListOp{del("ghost/get_issue")}, wantErr: "ghost's tools are not known yet; run: rafiki settings worker --list-tools --refresh"},
+		{name: "mcp minus a whole server that is the only entry", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear"}, ops: []settingsListOp{del("linear")}, want: []string{}},
+		{name: "mcp minus a tool beside a whole server", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/get_issue", "notion"}, ops: []settingsListOp{del("linear/get_issue")}, want: []string{"notion"}},
+		{name: "mcp minus a tool not there is an error", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/get_issue"}, ops: []settingsListOp{del("linear/get_comments")}, wantErr: "--mcp-servers: linear/get_comments is not in the list"},
+		{name: "mcp minus a server not there is an error", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"notion"}, ops: []settingsListOp{del("linear")}, wantErr: "--mcp-servers: linear is not in the list"},
+		{name: "mcp minus a server from a star glob is replaced", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"*"}, ops: []settingsListOp{del("linear")}, want: []string{"notion", "ghost"}},
+		{name: "mcp minus a server from a server glob leaves the others", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"lin*"}, ops: []settingsListOp{del("linear")}, want: []string{}},
+		{name: "mcp minus a tool from a tool glob leaves the other matches", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/*_issue"}, ops: []settingsListOp{del("linear/get_issue")}, want: []string{"linear/create_issue"}},
+		{name: "mcp minus a tool from a server glob tool entry", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"lin*/get_issue"}, ops: []settingsListOp{del("linear/get_issue")}, want: []string{}},
+		{name: "mcp plus a whole server subsumes a covered tool beside other servers", kind: settingsMCPKind, avail: mcpUniverse, current: []string{"linear/get_issue", "notion"}, ops: []settingsListOp{add("linear")}, want: []string{"notion", "linear"}},
+
+		// Skills.
+		{name: "skill all minus removes one", kind: settingsSkillsKind, avail: skillsUniverse, current: []string{"all"}, ops: []settingsListOp{del("rafiki:companion")}, want: []string{"rafiki:writing-plans"}},
+		{name: "skill plus adds", kind: settingsSkillsKind, avail: skillsUniverse, current: []string{"rafiki:companion"}, ops: []settingsListOp{add("rafiki:writing-plans")}, want: []string{"rafiki:companion", "rafiki:writing-plans"}},
+		{name: "skill minus a name not there is an error", kind: settingsSkillsKind, avail: skillsUniverse, current: nil, ops: []settingsListOp{del("nope")}, wantErr: "--skills: nope is not in the list"},
+		{name: "skill minus from a star glob is replaced", kind: settingsSkillsKind, avail: skillsUniverse, current: []string{"*"}, ops: []settingsListOp{del("rafiki:companion")}, want: []string{"rafiki:writing-plans"}},
+	}
+	for _, tcase := range cases {
+		got, err := editSettingsList(tcase.kind, tcase.current, tcase.ops, tcase.avail, "worker")
+		if tcase.wantErr != "" {
+			c.Error(err, "%s: expected error", tcase.name)
+			if err != nil {
+				c.Eq(tcase.wantErr, err.Error(), "%s: error text", tcase.name)
+			}
+			continue
+		}
+		c.NoError(err, "%s: unexpected error", tcase.name)
+		c.EqDeep(tcase.want, got, "%s: result", tcase.name)
+	}
+}
+
+// The replacement form of each flag: none is a present empty list, all is the
+// sentinel entry, a comma list is those entries, and an absent flag sends
+// nothing for its field.
+func TestSettingsToolListFlags(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--tools", "none"), "tools none")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--tools", "all"), "tools all")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--tools", " read , bash "), "tools list")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--mcp-servers", "none"), "mcp none")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--mcp-servers", "linear,linear/get_issue"), "mcp list")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--skills", "all"), "skills all")
+	c.Require().NoError(runSettingsCmd(t, "c_kid", "--skills", "rafiki:writing-plans"), "skills list")
+
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 7, "SetSettings requests")
+	c.Require().NotNil(reqs[0].Tools, "tools none must be present")
+	c.Empty(reqs[0].GetTools().GetItems(), "none is empty")
+	c.Nil(reqs[0].McpServers, "absent --mcp-servers stays unset")
+	c.Nil(reqs[0].Skills, "absent --skills stays unset")
+	c.Require().NotNil(reqs[1].Tools, "tools all")
+	c.EqDeep([]string{"all"}, reqs[1].GetTools().GetItems(), "all is the sentinel")
+	c.Require().NotNil(reqs[2].Tools, "tools list")
+	c.EqDeep([]string{"read", "bash"}, reqs[2].GetTools().GetItems(), "tools list items")
+	c.Require().NotNil(reqs[3].McpServers, "mcp none")
+	c.Empty(reqs[3].GetMcpServers().GetItems(), "mcp none is empty")
+	c.Require().NotNil(reqs[4].McpServers, "mcp list")
+	c.EqDeep([]string{"linear", "linear/get_issue"}, reqs[4].GetMcpServers().GetItems(), "mcp list items")
+	c.Require().NotNil(reqs[5].Skills, "skills all")
+	c.EqDeep([]string{"all"}, reqs[5].GetSkills().GetItems(), "skills all sentinel")
+	c.Require().NotNil(reqs[6].Skills, "skills list")
+	c.EqDeep([]string{"rafiki:writing-plans"}, reqs[6].GetSkills().GetItems(), "skills list items")
+	c.Len(stub.listRequests(), 0, "the replacement form needs no listing")
+}
+
+// A malformed list value is refused locally: blank, "all" beside other names,
+// and the two forms mixed.
+func TestSettingsRejectsBadToolListFlagsBeforeTheRoundTrip(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	for _, tc := range []struct {
+		flag, value, want string
+	}{
+		{"tools", "", `--tools needs a value: pass a name, "all", or "none" for the empty set`},
+		{"tools", "   ", `--tools needs a value: pass a name, "all", or "none" for the empty set`},
+		{"tools", "all,read", `--tools: "all" cannot be combined with other names`},
+		{"tools", "+read,bash", "--tools: start every entry with + or -, or none of them"},
+		{"mcp-servers", "linear,-notion", "--mcp-servers: start every entry with + or -, or none of them"},
+		{"skills", "+", `--skills: "+" names nothing`},
+	} {
+		err := runSettingsCmd(t, "c_kid", "--"+tc.flag, tc.value)
+		c.Error(err, "settings --%s %q", tc.flag, tc.value)
+		if err != nil {
+			c.Eq(tc.want, err.Error(), "settings --%s %q error", tc.flag, tc.value)
+		}
+	}
+	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
+}
+
+// Additive values are resolved against one listing: each list becomes the
+// current choice with its edits applied, and all three ride one SetSettings.
+func TestSettingsAdditiveListsResolveAgainstTheListing(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.listResp = settingsTestListing(
+		[]string{"read"}, []string{"all"}, []string{"rafiki:writing-plans"})
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid",
+		"--tools", "+bash", "--mcp-servers", "-linear", "--skills", "+rafiki:companion")
+	c.NoError(root.Execute(), "settings failed: %s", out.String())
+
+	lists := stub.listRequests()
+	c.Require().Len(lists, 1, "one listing for all three lists")
+	c.Eq("c_kid", lists[0].GetChildId(), "listing child")
+	c.False(lists[0].GetRefresh(), "outside --list-tools the listing is cached")
+
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 1, "SetSettings requests")
+	c.EqDeep([]string{"read", "bash"}, reqs[0].GetTools().GetItems(), "tools")
+	c.EqDeep([]string{"notion", "ghost"}, reqs[0].GetMcpServers().GetItems(), "mcp servers")
+	c.EqDeep([]string{"rafiki:writing-plans", "rafiki:companion"}, reqs[0].GetSkills().GetItems(), "skills")
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	c.Require().Len(lines, 4, "output lines: %q", out.String())
+	c.Eq("c_kid: tools set to read, bash", lines[0], "tools line")
+	c.Eq("c_kid: mcp servers set to notion, ghost", lines[1], "mcp servers line")
+	c.Eq("c_kid: skills set to rafiki:writing-plans, rafiki:companion", lines[2], "skills line")
+	c.Eq("c_kid: applies when its turn ends", lines[3], "the live fundi note")
+}
+
+// An additive result equal to the current list sends nothing for that list and
+// says it is unchanged; with nothing left to send no SetSettings is made.
+func TestSettingsUnchangedListIsNotSent(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.listResp = settingsTestListing([]string{"read"}, []string{"linear"}, nil)
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--tools", "+read")
+	c.NoError(root.Execute(), "settings failed: %s", out.String())
+	c.Eq("c_kid: tools unchanged\n", out.String(), "output")
+	c.Len(stub.setSettingsRequests(), 0, "an unchanged list sends no SetSettings")
+	c.Len(stub.listRequests(), 1, "the listing was read")
+
+	root2, out2 := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--tools", "+read", "--notify", "result")
+	c.NoError(root2.Execute(), "settings failed: %s", out2.String())
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 1, "the notify change is sent alone")
+	c.Nil(reqs[0].Tools, "the unchanged list is absent")
+	c.Require().NotNil(reqs[0].Notify, "notify")
+	lines := strings.Split(strings.TrimSpace(out2.String()), "\n")
+	c.Require().Len(lines, 2, "output lines: %q", out2.String())
+	c.Eq("c_kid: notify set to result", lines[0], "notify line")
+	c.Eq("c_kid: tools unchanged", lines[1], "tools unchanged line")
+}
+
+// `--mcp-servers -linear` is a value, not an unknown flag: a leading minus is
+// how a removal is written.
+func TestSettingsMcpServersMinusParsesAsAValue(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.listResp = settingsTestListing(nil, []string{"linear", "notion"}, nil)
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--mcp-servers", "-linear")
+	c.NoError(root.Execute(), "settings failed: %s", out.String())
+	reqs := stub.setSettingsRequests()
+	c.Require().Len(reqs, 1, "SetSettings requests")
+	c.Require().NotNil(reqs[0].McpServers, "mcp servers")
+	c.EqDeep([]string{"notion"}, reqs[0].GetMcpServers().GetItems(), "linear removed")
+	c.StrContains(out.String(), "c_kid: mcp servers set to notion", "output")
+}
+
+// --list-tools prints a table of what the agent could have, with what is on and
+// the estimated token size of each definition.
+func TestSettingsListToolsTable(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.listResp = settingsTestListing(
+		[]string{"read"}, []string{"linear"}, []string{"rafiki:writing-plans"})
+	stub.listResp.Tools[0].Active = true
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--list-tools", "--refresh")
+	c.NoError(root.Execute(), "settings --list-tools failed: %s", out.String())
+	text := out.String()
+	for _, want := range []string{
+		"KIND", "NAME", "ON", "TOKENS",
+		"tool", "read", "~100",
+		"bash", "~30",
+		"mcp", "linear", "linear/get_issue", "linear/list_issues", "~100",
+		"notion", "?",
+		"ghost", "skill", "rafiki:writing-plans",
+	} {
+		c.StrContains(text, want, "table output")
+	}
+	c.StrContains(text, "yes", "an active row")
+	c.StrContains(text, "no", "an inactive row")
+	lists := stub.listRequests()
+	c.Require().Len(lists, 1, "listing calls")
+	c.True(lists[0].GetRefresh(), "refresh is passed through")
+	c.Len(stub.setSettingsRequests(), 0, "no change was made")
+}
+
+// -j and -J print the listing response through emitProto: pretty protojson and
+// one compact line.
+func TestSettingsListToolsJSONOutput(t *testing.T) {
+	c := assert.NewAborting(t)
+	stub := newSettingsHarness(t)
+	stub.listResp = settingsTestListing([]string{"read"}, []string{"linear"}, nil)
+
+	root, out := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--list-tools", "-j")
+	c.NoError(root.Execute(), "settings --list-tools -j failed: %s", out.String())
+	var pretty map[string]any
+	c.NoError(json.Unmarshal(out.Bytes(), &pretty), "settings -j printed non-JSON:\n%s", out.String())
+	c.NotNil(pretty["tools"], "protojson tools")
+	c.NotNil(pretty["servers"], "protojson servers")
+	c.NotNil(pretty["chosenTools"], "protojson chosenTools")
+	c.NotStrContains(out.String(), "\"chosen_tools\"", "protojson must use camelCase")
+
+	root2, out2 := userTestRoot(t, newSettingsCmd(), "settings", "c_kid", "--list-tools", "-J")
+	c.NoError(root2.Execute(), "settings --list-tools -J failed: %s", out2.String())
+	line := strings.TrimSpace(out2.String())
+	c.NotStrContains(line, "\n", "jsonl is one compact line")
+	var one map[string]any
+	c.NoError(json.Unmarshal([]byte(line), &one), "settings -J printed non-JSON:\n%s", out2.String())
+	c.NotNil(one["chosenMcpServers"], "protojson chosenMcpServers")
+}
+
+// --list-tools cannot be combined with a change, and --refresh needs it.
+func TestSettingsListToolsFlagCombinations(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+
+	err := runSettingsCmd(t, "c_kid", "--list-tools", "--notify", "result")
+	c.Error(err, "list-tools with a change")
+	if err != nil {
+		c.StrContains(err.Error(), "--list-tools cannot be combined with a change", "error")
+	}
+	err = runSettingsCmd(t, "c_kid", "--list-tools", "--tools", "read")
+	c.Error(err, "list-tools with --tools")
+	err = runSettingsCmd(t, "c_kid", "--refresh")
+	c.Error(err, "--refresh alone")
+	if err != nil {
+		c.StrContains(err.Error(), "--refresh needs --list-tools", "error")
+	}
+	c.Eq(0, stub.wireCalls(), "requests reached the daemon")
+}
+
+// An older daemon answers Unimplemented, which the verb turns into an upgrade
+// hint rather than the generic predates-the-control-plane message.
+func TestSettingsListToolsOldDaemon(t *testing.T) {
+	c := assert.NewCollecting(t)
+	stub := newSettingsHarness(t)
+	stub.listErr = connect.NewError(connect.CodeUnimplemented, errors.New("unimplemented"))
+
+	err := runSettingsCmd(t, "c_kid", "--list-tools")
+	c.Error(err, "--list-tools against an old daemon")
+	if err != nil {
+		c.Eq("this daemon cannot list an agent's tools; upgrade it", err.Error(), "error")
+	}
+	err = runSettingsCmd(t, "c_kid", "--tools", "+read")
+	c.Error(err, "an additive edit against an old daemon")
+	if err != nil {
+		c.Eq("this daemon cannot list an agent's tools; upgrade it", err.Error(), "additive error")
+	}
+}
+
+// The turn-ends note is for a live fundi agent alone: an exited child applies
+// the edit on resume, and a claude agent relaunches.
+func TestSettingsTurnEndsNoteOnlyForALiveFundiAgent(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	note := func(t *testing.T, kind, status string, args ...string) string {
+		t.Helper()
+		stub := newSettingsHarness(t)
+		stub.childKind, stub.childStatus = kind, status
+		root, out := userTestRoot(t, newSettingsCmd(), append([]string{"settings", "c_kid"}, args...)...)
+		c.NoError(root.Execute(), "settings failed: %s", out.String())
+		return out.String()
+	}
+
+	cases := []struct {
+		name         string
+		kind, status string
+		args         []string
+		wantNote     bool
+	}{
+		{"live fundi", "fundi", "idle", []string{"--tools", "read"}, true},
+		{"live legacy fundi", "", "working", []string{"--tools", "read"}, true},
+		{"exited fundi", "fundi", "exited", []string{"--tools", "read"}, false},
+		{"claude mcp servers", "claude", "idle", []string{"--mcp-servers", "linear"}, false},
+		{"live fundi untouched lists", "fundi", "idle", []string{"--notify", "result"}, false},
+	}
+	for _, tc := range cases {
+		got := note(t, tc.kind, tc.status, tc.args...)
+		if tc.wantNote {
+			c.StrContains(got, "c_kid: applies when its turn ends", "%s", tc.name)
+		} else {
+			c.NotStrContains(got, "applies when its turn ends", "%s", tc.name)
+		}
+	}
 }

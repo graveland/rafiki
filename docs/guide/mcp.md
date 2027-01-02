@@ -94,9 +94,11 @@ splits at its first slash; name it whole.
 The set is stored on the child as patterns. A child's servers are those matched
 by its own set **and** every ancestor's, and a tool is available only when its
 server is allowed and every set allows that tool, so a child can only narrow
-what it inherited. Definitions are read at spawn and resume; a new definition
-does not appear in a running agent until a prompt rebuild (compaction, `/clear`,
-or a resume).
+what it inherited. Definitions are read at spawn and resume; a new or changed
+definition does not appear in a running agent until a prompt rebuild
+(compaction, `/clear`, or a resume). An operator's edit of an agent's own
+`mcp_servers` selection does reach a running agent without a rebuild; see [When
+an edit reaches a running agent](#when-an-edit-reaches-a-running-agent).
 
 A **literal** name (not a glob) that matches no definition and no central entry
 is refused at spawn; for a `<server>/<tool>` entry the server half is checked.
@@ -143,6 +145,29 @@ Definitions are read at spawn and resume. A new or changed definition does not
 reach a running agent until a prompt rebuild (compaction, `/clear`, or a
 resume). A changed secret applies on the next connection.
 
+An operator's edit of an agent's `mcp_servers` selection (`rafiki settings <id>
+--mcp-servers ...`) reaches a running fundi agent without a rebuild. The daemon
+tells the engine when the current turn ends, or at once when the agent is idle;
+it never wakes the agent. The engine connects the servers the edit adds within
+a short deadline and announces them to the model in a message, so the
+request's tool list (and its prompt cache) does not change: added tools are
+called through `call_tool` by their exact name until the next rebuild. A tool
+the edit removes stays listed and a call to it is refused, and its definition
+keeps using context until the next rebuild (compaction, `/clear` or resume),
+which builds the list from the selection last applied. A server that cannot be
+reached and has no saved tool list is left out with a warning and tried again at
+the next rebuild. The edit is refused while `extra_args` carries
+`--mcp-servers`, `--no-mcp` or `--mcp-config`. See [Changing an agent's
+tools](agents.md#changing-an-agents-tools).
+
+A claude agent reaches your servers through the daemon's gateway, so editing its
+`mcp_servers` restarts Claude Code on the same session once the agent is idle
+and nothing of its own is running, costing one uncached read of the
+conversation. The relaunch resolves the new server set: a server the edit added
+is available then, and one it removed answers the gateway's `404 mcp server not
+found`. `extra_args` carrying `--strict-mcp-config` or `--mcp-config` refuses the
+edit.
+
 ## Claude agents
 
 Claude children reach your servers through the daemon: the daemon connects to
@@ -157,8 +182,10 @@ given to Claude Code lists one entry per server, all pointing at the daemon.
   reaches claude agents too. Claude Code still reads a project's own
   `.mcp.json` itself, on the machine it runs on; rafikid neither sees nor
   changes that.
-- The endpoint serves only names in that child's own set (and its ancestors')
-  and answers one identical `404 mcp server not found` for anything else. A
+- The endpoint serves only names in that child's own set (and its ancestors'),
+  pinned to the server list its launch resolved, and answers one identical
+  `404 mcp server not found` for anything else; an operator's `mcp_servers`
+  edit relaunches the agent to change that list. A
   `<server>/<tool>` restriction narrows the tools listed, and a call to a tool
   outside it answers like an unknown tool without reaching the server.
 - Scrubbing, output limits and the budget check apply as on `/mcp`.

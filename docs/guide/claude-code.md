@@ -185,6 +185,28 @@ listing it needs before stopping the old process, so a cold listing does not
 hold the agent down; a daemon crash between the stop and the resume leaves the
 agent exited and resumable.
 
+## Rafiki's MCP servers for a claude agent
+
+`mcp_servers` selects the MCP servers rafiki itself serves to a claude child:
+your definitions and the daemon host's central entries, reached through the
+daemon's `/mcp/s/<name>` gateway, never Claude Code's own servers (those are
+`claude_mcp_servers` above). `rafiki settings <id> --mcp-servers ...` edits it
+with the same list syntax a fundi agent uses: `all`, `none`, a comma list, or
+`+name`/`-name` over the current list, including `<server>/<tool>` entries.
+
+An edit applies by restarting Claude Code on the same session, once the agent
+is idle and nothing of its own is running: a Task subagent or a background
+command holds the relaunch, as for a `claude_tools` edit, and `rafiki settings`
+prints the same warning on stderr. The restarted process is configured from the
+new server list, so the relaunch costs one uncached read of the conversation.
+The gateway is pinned to the server list the launch resolved: a server the edit
+added is available after the relaunch, and one it removed answers the one
+identical `404 mcp server not found`. A request already in flight keeps the
+old set; nothing is cut off mid-call. `extra_args` carrying `--strict-mcp-config`
+or `--mcp-config` refuses the edit, because that flag would win at the next
+resume; `--mcp-servers`, `--no-mcp` and `--mcp-config` refuse a fundi agent's
+edit instead.
+
 ## Messages between agents
 
 A daemon-managed claude child messages other agents with the MCP `agent_send`

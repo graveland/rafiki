@@ -506,6 +506,69 @@ OAuth](#mcp-servers-and-oauth)), never the ones Claude Code loads itself.
 there replaces the resolved server deny list (the launch warns about it). See
 [Claude Code's own tools](claude-code.md#claude-codes-own-tools).
 
+### Changing an agent's tools
+
+A fundi agent's built-in tools, MCP servers and skills can be changed after it
+started, without restarting it. The operator-only `rafiki settings <id>` flags
+`--tools`, `--mcp-servers` and `--skills` each take a comma list, `all` or
+`none`; when every entry starts with `+` or `-`, the value edits the current
+list instead of replacing it:
+
+```
+rafiki settings worker --mcp-servers +linear
+rafiki settings worker --mcp-servers +linear/get_issue,+linear/list_issues
+rafiki settings worker --mcp-servers -linear
+rafiki settings worker --list-tools --refresh
+```
+
+With additive entries, `+x` adds an entry the current list does not cover yet,
+`-x` removes one (from `all`, the list first becomes every available name), and
+a whole server or tool name reaches its `server/tool` entries: `-linear` also
+removes `linear/...`, while `-linear/get_issue` from a whole `linear` leaves one
+entry per other tool and needs that server's tool list (the error says to run
+`--list-tools --refresh`). A glob in the current list that covers a removed
+name is replaced by the available names it matches, and removing a name that is
+not in the list is an error. A change that leaves the list as it was sends
+nothing for it and prints `unchanged`. `--list-tools` shows every built-in tool,
+MCP server (with its tools) and skill the agent could have, whether each is on,
+and the estimated token size of its definition (`?` for a skill, and for a
+server whose tools are not known yet). `tools` and `skills` are refused
+for claude and script agents; `mcp_servers` also applies to a claude agent, which
+reaches rafiki's servers through the daemon's gateway and restarts on the same
+session once idle to apply the change (one uncached read, see [MCP
+servers](mcp.md#claude-agents)). An edit is refused while `extra_args` carries a
+flag for the same choice (`--tools`/`--no-builtin-tools`,
+`--mcp-servers`/`--no-mcp`/`--mcp-config`, `--skills`/`--no-skills`).
+
+An edit applies when the agent's current turn ends, or at once if it is idle.
+It never wakes the agent, and it never changes the tool list a request is sent
+with: the added tools reach the model as one message (`TOOLS CHANGED by the
+operator.`, a rafiki event of kind `tools`), so the prompt cache survives. Every
+fundi agent that has any tool also has one small tool, `call_tool`: added tools
+are called through it by their exact name with their schema checked, and the
+call is turned into the real tool call before the agent loop sees it. A listed
+tool that was removed and added back is announced as available again, without
+its definition, and is called normally. An agent spawned with no tools at all
+gets no `call_tool`; its first edit changes the request's tool list, which costs
+one uncached read.
+
+A removed tool stops being callable at once: its definition stays listed, and a
+call answers that the operator removed it. Its definition keeps using context
+until the next rebuild, which builds the listed tools from the selection last
+applied: `/clear`, compaction or a resume. A tool call or background job that is
+already running is not stopped. Several edits during one turn become one
+message, and an edit put back before the turn ends does nothing. An added MCP
+server that cannot be reached and has no saved tool list is left out with a
+warning and tried again at the next rebuild.
+
+An operator's `mcp_servers` edit replaces the agent's whole set, including
+limits that came from its preset or parent. Agents it spawns later inherit the
+new set and can only narrow it; agents already spawned keep what they have. A
+person's fork, model switch or compacting fork copies the edited lists to the
+new agent; a fork or spawn an agent makes does not, because an agent may not
+widen its own tools: it gets MCP servers from its parent chain and tools and
+skills from its preset.
+
 ## Context breakdown
 
 `rafiki context <id|name>` prints what the agent's last completed request
