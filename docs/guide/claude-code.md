@@ -122,10 +122,11 @@ also sets `ENABLE_TOOL_SEARCH=false` whenever `--model` isn't an Anthropic id.
 A rafiki-mode claude child on an Anthropic model runs with Claude Code's tool
 search on. What loads up front: the core rafiki tools a child uses on most
 turns (`Bash`, `bash_output`, `bash_kill`, `Read`, `Write`, `Edit`, `Grep`,
-`Glob`, `agent_result`, `agent_report`), plus, for a top-level child or one
-with `max_depth > 0`, the agent and task verbs (`agent_spawn`, `agent_send`,
-`agent_list`, `agent_view`, `agent_kill`, `task_add`, `task_update`,
-`task_list`, `question_create`). The rafiki MCP server entry is marked
+`Glob`, `agent_result`, `agent_report`, `compact`), plus, for a top-level child
+or one with `max_depth > 0`, the agent, task and question verbs (`agent_spawn`,
+`agent_send`, `agent_list`, `agent_view`, `agent_kill`, `preset_list`,
+`task_add`, `task_update`, `task_list`, `question_create`, `question_get`,
+`question_reply`). The rafiki MCP server entry is marked
 `alwaysLoad`, so Claude Code waits for it before the first turn, and the daemon
 marks each tool in `tools/list` (`mcpAlwaysLoad`,
 `cmd/rafikid/mcp_core_tools.go`); every other rafiki tool is listed by name and

@@ -628,8 +628,9 @@ refusals and the values are in
 
 On an Anthropic model this mode runs with Claude Code's tool search on: the
 rafiki MCP server entry is marked `alwaysLoad`, and the daemon marks the core
-tools (the workspace file and shell verbs, `agent_result`, `agent_report`, and
-for a top-level or depth-capable child the agent and task verbs) to stay in
+tools (the workspace file and shell verbs, `agent_result`, `agent_report`,
+`compact`, and for a top-level or depth-capable child the agent, task and
+question verbs) to stay in
 every request, while every other rafiki tool is listed by name and loaded on
 demand. A non-Anthropic model keeps every tool loaded
 (`ENABLE_TOOL_SEARCH=false`), and setting `ENABLE_TOOL_SEARCH=false` in the

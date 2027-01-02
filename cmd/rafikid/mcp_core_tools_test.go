@@ -194,3 +194,30 @@ func TestCoreToolsNamesExist(t *testing.T) {
 		}
 	}
 }
+
+// TestCoreToolsThatCannotWaitForASearch pins the verbs a child is told to call
+// at a moment when a search first is a bad trade: compact when its context is
+// nearly full, and the operator's side of a question it asked. The names are
+// checked against the registry, because a misspelled entry defers the tool
+// silently.
+func TestCoreToolsThatCannotWaitForASearch(t *testing.T) {
+	ck := assert.NewAborting(t)
+	worker, coordinator := mcpAlwaysLoad(false), mcpAlwaysLoad(true)
+	ck.True(worker("compact"), "a worker must always have compact")
+	ck.True(coordinator("compact"), "a coordinator must always have compact")
+	for _, name := range []string{"preset_list", "question_create", "question_get", "question_reply"} {
+		ck.False(worker(name), "a worker's %s must stay deferred", name)
+		ck.True(coordinator(name), "a coordinator must always have %s", name)
+	}
+
+	shaped := map[string]bool{"Bash": true, "Read": true, "Write": true, "Edit": true, "Grep": true, "Glob": true}
+	for _, set := range []map[string]bool{mcpCoreTools, mcpCoordinatorTools} {
+		for name := range set {
+			if shaped[name] {
+				continue
+			}
+			canonical, ok := tools.DefaultBlueprint.CanonicalName(name)
+			ck.True(ok && canonical == name, "%q is not the name of a registered tool", name)
+		}
+	}
+}
