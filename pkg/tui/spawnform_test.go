@@ -1185,12 +1185,15 @@ func TestSpawnFormCarriesTheDeclaredMCPServersSet(t *testing.T) {
 	ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "an absent declaration stays absent")
 }
 
-// The form has no MCP server row, so EVERY way the cockpit opens one without
-// a create prefill -- the `n` key, a fork and a model switch, which is all an
-// attach cockpit can open -- must carry the profile's declared set, or the
+// The form has no MCP server row, so the `n` key -- the one spawn form opened
+// without a create prefill -- must carry the profile's declared set, or the
 // daemon applies its own default (all servers). CreateDefaults is empty here,
 // as it is for `rafiki attach` and a bare `rafiki`.
-func TestSpawnFormsAllCarryTheProfileMCPServersSet(t *testing.T) {
+//
+// A fork and a model switch instead OMIT it: the daemon carries the source's
+// MCP selection onto the fork, and a profile-derived set would count as the
+// caller stating that choice and drop what the source had.
+func TestSpawnFormsCarryTheProfileMCPServersSetOnTheOrdinaryFormOnly(t *testing.T) {
 	check := func(t *testing.T, c *Cockpit) {
 		t.Helper()
 		ck := assert.NewCollecting(t)
@@ -1200,6 +1203,14 @@ func TestSpawnFormsAllCarryTheProfileMCPServersSet(t *testing.T) {
 		wire := c.buildSpawnRequest(p).GetMcpServers()
 		ck.Require().NotNil(wire, "a declared none must ride the form spawn as a present empty list")
 		ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+	}
+	checkOmitted := func(t *testing.T, c *Cockpit) {
+		t.Helper()
+		ck := assert.NewCollecting(t)
+		ck.Require().NotNil(c.form, "the form must be open")
+		p, problem := c.form.params(nil)
+		ck.Require().Eq("", problem, "form params")
+		ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "a fork or switch omits the profile set so the daemon carries the source's")
 	}
 	none := []string{}
 
@@ -1217,7 +1228,7 @@ func TestSpawnFormsAllCarryTheProfileMCPServersSet(t *testing.T) {
 		c.rail.Seed([]*rafikiv1.ChildSummary{sum})
 		c.selected = "c_src"
 		c.forkSelected()
-		check(t, c)
+		checkOmitted(t, c)
 	})
 
 	t.Run("switch", func(t *testing.T) {
@@ -1228,14 +1239,15 @@ func TestSpawnFormsAllCarryTheProfileMCPServersSet(t *testing.T) {
 		c.rail.Seed([]*rafikiv1.ChildSummary{sum})
 		c.selected = "c_src"
 		c.switchModelOf("c_src", "claude-opus-4-1")
-		check(t, c)
+		checkOmitted(t, c)
 	})
 }
 
 // `create -i --preset X` leaves the initial form ABSENT when X states a server
 // set (the daemon applies the preset, and sending the profile's set alongside
-// would intersect the two), while the `n`, fork and switch forms opened from
-// that cockpit carry the profile's own set because they hold no preset.
+// would intersect the two), while the `n` form opened from that cockpit carries
+// the profile's own set because it holds no preset. A fork and a switch omit
+// it: the daemon carries the source's MCP selection.
 func TestCreateFormPresetLeavesTheProfileSetToTheFormsOpenedLater(t *testing.T) {
 	none := []string{}
 	newCockpit := func(name string) *Cockpit {
@@ -1279,9 +1291,7 @@ func TestCreateFormPresetLeavesTheProfileSetToTheFormsOpenedLater(t *testing.T) 
 	ck.Require().NotNil(c.form, "the fork form must be open")
 	p, problem = c.form.params(nil)
 	ck.Require().Eq("", problem, "fork form params")
-	wire = c.buildSpawnRequest(p).GetMcpServers()
-	ck.Require().NotNil(wire, "fork after a preset create must carry the profile none")
-	ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+	ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "fork after a preset create omits the profile set so the daemon carries the source's")
 
 	c = newCockpit("mcp-create-preset-switch")
 	sum = summaryFor("c_src", "source", 0)
@@ -1293,9 +1303,7 @@ func TestCreateFormPresetLeavesTheProfileSetToTheFormsOpenedLater(t *testing.T) 
 	ck.Require().NotNil(c.form, "the switch form must be open")
 	p, problem = c.form.params(nil)
 	ck.Require().Eq("", problem, "switch form params")
-	wire = c.buildSpawnRequest(p).GetMcpServers()
-	ck.Require().NotNil(wire, "switch after a preset create must carry the profile none")
-	ck.Len(wire.GetItems(), 0, "an explicit none carries no items")
+	ck.Nil(c.buildSpawnRequest(p).GetMcpServers(), "switch after a preset create omits the profile set so the daemon carries the source's")
 }
 
 // A remembered choice never outranks a declared one: what the caller passed is
