@@ -153,7 +153,9 @@ func TestClaudeRelaunchIdleEditReusesTheSession(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	ck.Len(relaunchArgvLines(t, argvLog, 2), 2, "a single edit relaunches once")
 	ck.EqDeep(newTools, settingsSnapshot(t, c, id).ClaudeTools, "the stored tools are the edit")
-	ck.EqDeep(newTools, c.launchedClaudeSelection(id).tools, "the launched tools are the edit")
+	launched, recorded := c.launchedClaudeSelection(id)
+	ck.Require().True(recorded, "the launch is recorded")
+	ck.EqDeep(newTools, launched.tools, "the launched tools are the edit")
 }
 
 // An edit that changes nothing starts nothing: the same list re-sent leaves the
@@ -400,7 +402,9 @@ func TestClaudeRelaunchEditDuringRelaunchIsAppliedAfter(t *testing.T) {
 	})
 	ck.StrContains(lastArgvLine(t, argvLog), "--resume fresh", "the relaunch resumes the same session")
 	ck.EqDeep(second, settingsSnapshot(t, ctrl, id).ClaudeTools, "the stored tools are the second edit")
-	ck.EqDeep(second, ctrl.launchedClaudeSelection(id).tools, "the launched tools are the second edit")
+	launched, recorded := ctrl.launchedClaudeSelection(id)
+	ck.Require().True(recorded, "the launch is recorded")
+	ck.EqDeep(second, launched.tools, "the launched tools are the second edit")
 }
 
 // lastArgvLine returns the newest launched argv line the fake claude logged.
@@ -1886,7 +1890,9 @@ func TestClaudeRelaunchPutBackDuringWarmUpSkipsTheStop(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	ck.Eq(f.oldPid, relaunchChildPid(t, f.ctrl, f.id), "a put-back edit must not restart the child")
 	ck.Len(relaunchArgvLines(t, f.argvLog, 1), 1, "a put-back edit launches nothing")
-	ck.EqDeep(original, f.ctrl.launchedClaudeSelection(f.id).tools, "the launch keeps its tools")
+	launched, recorded := f.ctrl.launchedClaudeSelection(f.id)
+	ck.Require().True(recorded, "the launch is recorded")
+	ck.EqDeep(original, launched.tools, "the launch keeps its tools")
 }
 
 // A daemon-pushed row deferred by the hold is delivered once after a
@@ -2090,6 +2096,15 @@ func relaunchGatewayFixture(t *testing.T, script, argvLog string, gateway []stri
 	return ctrl, res.ChildID, argvLog
 }
 
+// relaunchLaunchedGateway reads the gateway server list childID's launch
+// recorded, and fails when no launch recorded one at all.
+func relaunchLaunchedGateway(t *testing.T, c *Controller, id string) []string {
+	t.Helper()
+	sel, ok := c.launchedClaudeSelection(id)
+	assert.NewAborting(t).True(ok, "a launch record exists for %s", id)
+	return sel.gateway
+}
+
 // relaunchMCPConfigEntries reads the server names a launch's --mcp-config
 // lists: rafiki's own entry plus one per gateway server. The element names a
 // staged file, and an inline document is accepted too.
@@ -2140,7 +2155,7 @@ func TestClaudeRelaunchGatewayEditReusesTheSession(t *testing.T) {
 	time.Sleep(300 * time.Millisecond)
 	ck.Len(relaunchArgvLines(t, argvLog, 2), 2, "a single edit relaunches once")
 	ck.EqDeep(added, settingsSnapshot(t, c, id).MCPServerSet, "the stored list is the edit")
-	ck.EqDeep(added, c.launchedClaudeSelection(id).gateway, "the launched list is the edit")
+	ck.EqDeep(added, relaunchLaunchedGateway(t, c, id), "the launched list is the edit")
 }
 
 // A gateway edit made mid-turn waits for the turn to end, and one put back
@@ -2158,7 +2173,7 @@ func TestClaudeRelaunchGatewayEditMidTurnWaitsAndPutBackDoesNothing(t *testing.T
 	ck.Require().NoError(err, "edit mcp_servers mid-turn")
 	ck.Eq(oldPid, relaunchChildPid(t, c, id), "a mid-turn edit must not stop the running turn")
 	ck.EqDeep(added, settingsSnapshot(t, c, id).MCPServerSet, "the edit is stored")
-	ck.Nil(c.launchedClaudeSelection(id).gateway, "the running process keeps the list it launched with")
+	ck.Nil(relaunchLaunchedGateway(t, c, id), "the running process keeps the list it launched with")
 
 	// The turn's own result frame ends it and the relaunch applies the edit.
 	relaunchWaitIdle(t, c, id, oldPid)
@@ -2167,7 +2182,7 @@ func TestClaudeRelaunchGatewayEditMidTurnWaitsAndPutBackDoesNothing(t *testing.T
 		"the relaunch after the turn lists the new server entries")
 	ck.StrContains(lines[1], "--resume fresh", "the relaunch resumes the same session")
 	midPid := relaunchChildPid(t, c, id)
-	ck.EqDeep(added, c.launchedClaudeSelection(id).gateway, "the launched list is the edit")
+	ck.EqDeep(added, relaunchLaunchedGateway(t, c, id), "the launched list is the edit")
 
 	// Put back: a second mid-turn edit reverted before the turn ends relaunches
 	// nothing, because the launched list already matches the stored one.
@@ -2184,7 +2199,7 @@ func TestClaudeRelaunchGatewayEditMidTurnWaitsAndPutBackDoesNothing(t *testing.T
 	})
 	time.Sleep(400 * time.Millisecond)
 	ck.Len(relaunchArgvLines(t, argvLog, 2), 2, "a put-back edit launches nothing")
-	ck.EqDeep(added, c.launchedClaudeSelection(id).gateway, "the launched list is still the edit")
+	ck.EqDeep(added, relaunchLaunchedGateway(t, c, id), "the launched list is still the edit")
 }
 
 // A /model switch on a claude agent with an edited gateway list relaunches it
@@ -2199,6 +2214,9 @@ func TestClaudeRelaunchModelSwitchKeepsTheGatewayList(t *testing.T) {
 	_, err := c.SetChildSettings(t.Context(), id, protocol.SettingsChange{MCPServerSet: &added})
 	ck.Require().NoError(err, "edit mcp_servers")
 	midPid := relaunchWaitIdle(t, c, id, oldPid)
+	// The edit relaunch is idle on process-up, which precedes its fake's argv
+	// write: wait for that line before /model can stop the process.
+	ck.Require().Len(relaunchArgvLines(t, argvLog, 2), 2, "the edit relaunch logs its argv")
 
 	// The relaunch goroutine releases its lifecycle claim just after the
 	// replacement is idle, so a busy refusal is retried.
@@ -2209,9 +2227,9 @@ func TestClaudeRelaunchModelSwitchKeepsTheGatewayList(t *testing.T) {
 		return slashErr == nil && handled
 	})
 	relaunchWaitIdle(t, c, id, midPid)
-	// The child reaches idle on process-up, which can precede the fake's first
-	// argv write; give the third launch a wider window than relaunchArgvLines's
-	// 15 seconds under a loaded -race suite.
+	// The /model relaunch is idle on process-up too, so wait for its argv line
+	// with a wide window. The log holds the spawn, the edit relaunch and this
+	// /model relaunch, in that order.
 	var lines []string
 	awaitWithin(t, 45*time.Second, "the /model relaunch logs its argv", func() bool {
 		raw, readErr := os.ReadFile(argvLog)

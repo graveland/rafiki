@@ -231,19 +231,21 @@ func gatewayAllowed(ctx context.Context, ctrl *Controller, id *server.Identity, 
 
 // gatewayScopeForClaude builds the resolution scope a claude child's gateway
 // answers from: the operator's gateway server list the running process was
-// LAUNCHED with, never the stored one. Between an edit and its relaunch the
-// process still runs the config it started with, so the gateway keeps serving
-// the servers it was launched with; a relaunch closes the gateway and records
-// the new list, which is what makes a removed server answer the ordinary 404
-// and an added one resolve. A launch with no edited list recorded falls back to
-// the stored row's chain.
+// LAUNCHED with, never the stored one. A recorded launch pins that list, nil
+// included, so a process launched before an edit is still served the servers
+// it launched with (a never-edited launch keeps the row's chain, not the edit
+// stored since); the gateway state is closed on the relaunch and then resolved
+// again from the new launch's list, which is what makes a removed server answer
+// the ordinary 404 and an added one resolve. A child with no launch record
+// reads the stored row.
 func (c *Controller) gatewayScopeForClaude(snap childstore.Snapshot) mcpScope {
-	scope := c.mcpScopeForRow(snap)
-	if launched := c.launchedClaudeSelection(snap.ChildID); launched.gateway != nil {
-		scope.Chain = [][]string{copySetList(launched.gateway)}
-		scope.Edited = true
+	if launched, ok := c.launchedClaudeSelection(snap.ChildID); ok {
+		// Setting the field to the launched list (nil included) is how
+		// mcpScopeForLaunch pins a rebuild to the selection it applied: the
+		// row's stored edit must not reach the running process's gateway.
+		snap.MCPServerSet = copySetList(launched.gateway)
 	}
-	return scope
+	return c.mcpScopeForRow(snap)
 }
 
 // gatewayChildFor returns the child's gateway state, resolving its servers on

@@ -161,23 +161,25 @@ func (c *Controller) noteLaunchedClaudeSelection(childID string, sel claudeLaunc
 }
 
 // launchedClaudeSelection returns the selection childID's current launch
-// resolved from. A child with no record launched with no flags, which is the
-// absent/absent selection.
-func (c *Controller) launchedClaudeSelection(childID string) claudeLaunchSelection {
+// resolved from and whether a launch recorded one at all. A live claude child
+// on this daemon has a record, written by noteClaudeLaunch when it launched;
+// the exit path clears it. A caller that must tell a launch recorded with no
+// edited lists from no launch at all (the gateway's scope) reads the flag.
+func (c *Controller) launchedClaudeSelection(childID string) (claudeLaunchSelection, bool) {
 	if c == nil {
-		return claudeLaunchSelection{}
+		return claudeLaunchSelection{}, false
 	}
 	c.claudeLaunchMu.Lock()
 	defer c.claudeLaunchMu.Unlock()
 	rec, ok := c.launchedClaudeSelections[childID]
 	if !ok {
-		return claudeLaunchSelection{}
+		return claudeLaunchSelection{}, false
 	}
 	return claudeLaunchSelection{
 		servers: copyClaudeListValue(rec.servers),
 		tools:   copyClaudeListValue(rec.tools),
 		gateway: copySetList(rec.gateway),
-	}
+	}, true
 }
 
 // holdClaudeRelaunch keeps claude messages for childID in the durable inbox
@@ -496,7 +498,7 @@ func (c *Controller) relaunchClaudeOnce(childID string) bool {
 		c.clearClaudeRelaunchHeldLog(childID)
 		return false
 	}
-	if claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID)) {
+	if sel, _ := c.launchedClaudeSelection(childID); claudeSelectionOfSnapshot(snap).equal(sel) {
 		c.clearClaudeRelaunchHeldLog(childID)
 		return false
 	}
@@ -526,7 +528,7 @@ func (c *Controller) relaunchClaudeOnce(childID string) bool {
 	if !ok {
 		return false
 	}
-	if claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID)) {
+	if sel, _ := c.launchedClaudeSelection(childID); claudeSelectionOfSnapshot(snap).equal(sel) {
 		c.clearClaudeRelaunchHeldLog(childID)
 		return false
 	}
@@ -538,7 +540,7 @@ func (c *Controller) relaunchClaudeOnce(childID string) bool {
 // to resume: the live process's own id, so a first message delivered before
 // the hold can never leave the relaunch resuming nothing.
 func (c *Controller) prepareClaudeToolRelaunch(childID string, snap childstore.Snapshot) (string, error) {
-	if claudeSelectionOfSnapshot(snap).equal(c.launchedClaudeSelection(childID)) {
+	if sel, _ := c.launchedClaudeSelection(childID); claudeSelectionOfSnapshot(snap).equal(sel) {
 		return "", errClaudeRelaunchNotNeeded
 	}
 	ch, live := c.cm.Get(childID)

@@ -407,7 +407,8 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 	// The signature covers the selection the running claude process was
 	// LAUNCHED with, not the stored one: between an operator's edit and its
 	// relaunch the requests still carry the old tools.
-	signature := overheadSignature(snap, c.launchedClaudeSelection(childID))
+	launched, _ := c.launchedClaudeSelection(childID)
+	signature := overheadSignature(snap, launched)
 	var own []ctxoverheaddb.Row
 	if !report.Loading {
 		rows, err := store.InConversation(ctx, convID)
@@ -460,11 +461,13 @@ func (c *Controller) measureOverhead(ctx context.Context, childID string) error 
 // was started with, so a later launch can be compared with it. The claude
 // selection is the one the running process was LAUNCHED with (the lists nil
 // absent distinct from empty none), never the stored one: between an edit and
-// its relaunch the requests still carry the old tools. A launch with an edited
-// gateway server list adds that list as one more element, so an edit raises a
-// new signature while a never-edited row's payload stays byte for byte what it
-// was. A fundi child's tools come from its preset, which the row does not
-// store, so its signature is empty.
+// its relaunch the requests still carry the old tools. The payload carries
+// seven settings elements for a launch with no edited gateway server list, and
+// the launched gateway list is an eighth present only when that list is an
+// edit (nil absent, a non-nil empty list none), so editing the gateway list is
+// a new signature and a launch without one is the seven-element signature. A
+// fundi child's tools come from its preset, which the row does not store, so
+// its signature is empty.
 func overheadSignature(snap childstore.Snapshot, launched claudeLaunchSelection) string {
 	if snap.Kind != protocol.KindClaude {
 		return ""
@@ -482,8 +485,8 @@ func overheadSignature(snap childstore.Snapshot, launched claudeLaunchSelection)
 		overheadSelectionList(launched.servers),
 		overheadSelectionList(launched.tools),
 	}
-	// Only an edited gateway list adds an element: the unedited payload keeps
-	// its seven entries, so no existing claude row's signature changes.
+	// An unedited launch's payload has seven elements; the gateway list is an
+	// eighth, present only when the launched list is an edit.
 	if launched.gateway != nil {
 		payloadItems = append(payloadItems, overheadSelectionList(launched.gateway))
 	}

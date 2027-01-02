@@ -308,11 +308,10 @@ func TestContextOverheadSignatureClaudeOnly(t *testing.T) {
 	ck.Eq("", overheadSignature(fundi, selected), "a fundi child has no signature")
 }
 
-// An unedited claude row's signature is byte for byte what it was before the
-// gateway server list joined the launched selection: every claude agent in
-// existence would otherwise look like a new launch. The payload adds the
-// gateway element only when the launched list is an edit.
-func TestContextOverheadSignatureUneditedIsByteForByteUnchanged(t *testing.T) {
+// An unedited claude row's signature covers exactly the seven settings
+// elements, independent of the gateway server list: the payload's eighth
+// element is present only when the launched gateway list is an edit.
+func TestContextOverheadSignatureUneditedPayloadHasSevenElements(t *testing.T) {
 	ck := assert.NewCollecting(t)
 	base := childstore.Snapshot{
 		ChildID:        "c_sig",
@@ -322,16 +321,16 @@ func TestContextOverheadSignatureUneditedIsByteForByteUnchanged(t *testing.T) {
 		MCPServers:     []string{"zeta", "alpha"},
 		Labels:         map[string]string{"rafiki/executor": "machine-a"},
 	}
-	// The legacy seven-element payload, written out here so a change to the
+	// The seven-element payload, written out here so a change to the
 	// signature's own marshal cannot move it silently.
 	payload, err := json.Marshal([]any{
 		"u1", "machine-a", protocol.WorkspaceToolsRafiki, true,
 		[]string{"alpha", "zeta"}, nil, nil,
 	})
-	ck.Require().NoError(err, "legacy payload")
+	ck.Require().NoError(err, "seven-element payload")
 	sum := sha256.Sum256(payload)
 	want := hex.EncodeToString(sum[:])
-	ck.Eq(want, overheadSignature(base, claudeLaunchSelection{}), "an unedited launch keeps the legacy payload")
+	ck.Eq(want, overheadSignature(base, claudeLaunchSelection{}), "an unedited launch hashes the seven-element payload")
 	claudeLists := claudeLaunchSelection{servers: []string{"linear"}, tools: []string{"Skill"}}
 	listsPayload, err := json.Marshal([]any{
 		"u1", "machine-a", protocol.WorkspaceToolsRafiki, true,
@@ -340,7 +339,7 @@ func TestContextOverheadSignatureUneditedIsByteForByteUnchanged(t *testing.T) {
 	ck.Require().NoError(err, "lists payload")
 	listsSum := sha256.Sum256(listsPayload)
 	ck.Eq(hex.EncodeToString(listsSum[:]), overheadSignature(base, claudeLists),
-		"editing Claude's own lists alone keeps the seven-element payload")
+		"editing Claude's own lists alone hashes the seven-element payload")
 	ck.Eq(want, overheadSignature(base, claudeLaunchSelection{gateway: nil}),
 		"a nil gateway list adds no payload element")
 }

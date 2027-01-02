@@ -946,6 +946,20 @@ func TestGatewayAnswersFromTheLaunchedGatewayList(t *testing.T) {
 	ck.StrContains(string(body), mcpServerNotFoundText, "the ordinary 404 body")
 	f.connect("/mcp/s/c", f.tokens["c_edit"])
 	f.connect("/mcp/s/a", f.tokens["c_edit"])
+
+	// A process launched from a never-edited row recorded no gateway list, so
+	// the row's chain applies and not the edit stored since the launch: the
+	// server that edit removed stays reachable until the relaunch.
+	f.ctrl.st.Insert(&childstore.Session{
+		ChildID: "c_chain", OwnerUserID: "u_owner", Kind: protocol.KindClaude,
+		Status: protocol.StatusIdle, StartedAt: time.Now(),
+		MCPChain:     [][]string{{secrets.LiteralPattern}},
+		MCPServerSet: []string{"a", "c"},
+	})
+	f.registerToken("c_chain")
+	f.ctrl.noteLaunchedClaudeSelection("c_chain", claudeLaunchSelection{})
+	code, body = f.rawPost("/mcp/s/b", f.tokens["c_chain"], "", mcpInitializeBody)
+	ck.Eq(http.StatusOK, code, "a never-edited launch keeps the chain it launched with: %s", body)
 }
 
 // A degraded resolution keeps the live state and retries on the next request;
