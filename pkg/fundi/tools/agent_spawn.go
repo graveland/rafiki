@@ -129,7 +129,7 @@ func (AgentSpawnBlueprint) InputSchema() Schema {
 			{Name: "skills", Type: "array", Items: &Schema{Type: "string"},
 				Description: "Narrow the preset: a subset of what it allows, or [] for none. Cannot widen it."},
 			{Name: "mcp_servers", Type: "array", Items: &Schema{Type: "string"},
-				Description: "Narrow the preset: a subset of what it allows, or [] for none. Cannot widen it."},
+				Description: "Narrow the preset: a subset of what it allows, or [] for none. Cannot widen it. A server name, or server/tool for single tools."},
 			{Name: "claude_mcp_servers", Type: "array", Items: &Schema{Type: "string"},
 				Description: "Claude Code's own MCP servers a claude agent gets, by name (linear, slack, notion, claude_docs) or server/tool for single tools. Omit for none. Name only what the task needs: some are very large. Creating a Claude artifact needs claude_docs. Servers that rafiki provides are mcp_servers."},
 			{Name: "claude_tools", Type: "array", Items: &Schema{Type: "string"},

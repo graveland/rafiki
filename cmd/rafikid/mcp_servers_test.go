@@ -191,6 +191,98 @@ func TestMCPServersForDefinitionsOutageFallsBack(t *testing.T) {
 	ck.True(len(warnings) > 0, "a first outage must warn")
 }
 
+// A <server>/<tool> entry allows the server with only the named tools, and a
+// chain keeps a tool only when every set allows it.
+func TestMCPServersForSingleToolEntries(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	central := writeMCPConfig(t, `{"mcpServers":{
+		"linear":{"command":"echo"},
+		"other":{"command":"echo"}
+	}}`)
+	f.putDefinition(t, mcpdefs.Definition{Name: "notes", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example/mcp"})
+
+	// A whole-server entry keeps every tool of it.
+	scope := allScope(central, f.owner)
+	scope.Chain = [][]string{{"linear"}}
+	servers, _ := f.c.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"linear"}, mcpNames(servers), "whole server")
+	ck.True(servers[0].Allow == nil, "a whole-server entry keeps all tools")
+
+	// One tool of a central entry.
+	scope.Chain = [][]string{{"linear/get_issue"}}
+	servers, _ = f.c.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"linear"}, mcpNames(servers), "one tool of a central entry")
+	ck.Require().True(servers[0].Allow != nil, "a single-tool entry yields a filter")
+	ck.True(servers[0].Allow("get_issue"), "the named tool is kept")
+	ck.False(servers[0].Allow("list_issues"), "another tool of the server is not")
+
+	// One tool of a definition.
+	scope.Chain = [][]string{{"notes/search"}}
+	servers, _ = f.c.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"notes"}, mcpNames(servers), "one tool of a definition")
+	ck.Require().True(servers[0].Allow != nil, "a single-tool entry yields a filter")
+	ck.True(servers[0].Allow("search"), "the named tool is kept")
+	ck.False(servers[0].Allow("create"), "another tool of the definition is not")
+
+	// A child asking for the whole server keeps its parent's single tool.
+	scope.Chain = [][]string{{"linear/get_issue"}, {"linear"}}
+	servers, _ = f.c.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"linear"}, mcpNames(servers), "a child of a single-tool parent")
+	ck.Require().True(servers[0].Allow != nil, "the parent's filter still applies")
+	ck.True(servers[0].Allow("get_issue"), "the parent's tool is kept")
+	ck.False(servers[0].Allow("list_issues"), "the parent's restriction holds")
+
+	// A glob covers the server and the tool.
+	scope.Chain = [][]string{{"lin*/get_*"}}
+	servers, _ = f.c.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"linear"}, mcpNames(servers), "a glob entry")
+	ck.Require().True(servers[0].Allow != nil, "a glob tool pattern yields a filter")
+	ck.True(servers[0].Allow("get_issue"), "a matching tool is kept")
+	ck.False(servers[0].Allow("list_issues"), "a non-matching tool is not")
+
+	// Two sets naming different tools of one server keep neither.
+	scope.Chain = [][]string{{"linear/get_issue"}, {"linear/list_issues"}}
+	servers, _ = f.c.mcpServersFor(ctx, scope, nil)
+	ck.EqDiff([]string{"linear"}, mcpNames(servers), "two disjoint tool sets")
+	ck.Require().True(servers[0].Allow != nil, "an empty intersection is a deny-all filter")
+	ck.False(servers[0].Allow("get_issue"), "neither set's tool is allowed by both")
+	ck.False(servers[0].Allow("list_issues"), "neither set's tool is allowed by both")
+
+	// A chain naming no server allows nothing.
+	scope.Chain = [][]string{{"slack"}}
+	servers, _ = f.c.mcpServersFor(ctx, scope, nil)
+	ck.Eq(0, len(servers), "no server named")
+}
+
+// A cached resolution answered during a definitions-store outage is narrowed by
+// the chain in force now, not the one it was stored with.
+func TestMCPServersForOutageAppliesTheCurrentChain(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newMCPFixture(t)
+	ctx := context.Background()
+	central := writeMCPConfig(t, `{"mcpServers":{"central":{"command":"echo"}}}`)
+	f.putDefinition(t, mcpdefs.Definition{Name: "defone", Method: mcpdefs.MethodHTTP, URL: "https://mcp.example/mcp"})
+
+	scope := allScope(central, f.owner)
+	scope.Identity.ChildID = "c_outage_chain"
+	scope.Chain = [][]string{{secrets.LiteralPattern}}
+	servers, warnings := f.c.mcpServersFor(ctx, scope, nil)
+	ck.Eq(0, len(warnings), "a healthy store resolves without warnings")
+	ck.Eq(2, len(servers), "warm cache over both servers")
+	ck.True(servers[0].Allow == nil && servers[1].Allow == nil, "all keeps every tool")
+
+	f.pool.Close()
+	scope.Chain = [][]string{{"central/ping"}}
+	servers, warnings = f.c.mcpServersFor(ctx, scope, nil)
+	ck.True(len(warnings) > 0, "an outage warns")
+	ck.EqDiff([]string{"central"}, mcpNames(servers), "the cached answer narrowed by the current chain")
+	ck.Require().True(servers[0].Allow != nil, "the cached answer carries the current chain's filter")
+	ck.True(servers[0].Allow("ping"), "the named tool is kept")
+	ck.False(servers[0].Allow("pong"), "another tool is not")
+}
+
 // The chain is the parent chain, then the preset's set, then the request's;
 // a request inside a preset intersects with it, a literal outside the preset
 // gets today's refusal text, and only declared literals are typo-checked.
@@ -270,6 +362,68 @@ func TestResolveSpawnMCPChainSelection(t *testing.T) {
 	}, nil, admin)
 	ck.NoError(err, "child of a parent with none")
 	ck.False(secrets.ChainAllows(chain, "Upper-Case"), "a parent with none allows nothing: %v", chain)
+}
+
+// A preset naming one tool of a server allows a request for that tool or for
+// the whole server, and refuses another tool of the same server; the request's
+// server half is what the literal check names.
+func TestResolveSpawnMCPChainSingleToolPreset(t *testing.T) {
+	ck := assert.NewAborting(t)
+	ctrl := newTestController(t)
+	ctrl.users = &mcpAdminListStore{owners: []users.User{{ID: "u-admin", IsAdmin: true}}}
+	ctx := context.Background()
+	admin := users.Identity{UserID: "u-admin"}
+	central := writeMCPConfig(t, `{"mcpServers":{"linear":{"command":"echo"}}}`)
+	rec := &presets.Record{Name: "p", MCPServers: []string{"linear/get_issue"}}
+
+	// A request for the whole server passes; the preset's set still narrows it.
+	chain, err := ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"linear"},
+	}, rec, admin)
+	ck.NoError(err, "whole server inside a one-tool preset")
+	ck.EqDeep([][]string{{"linear/get_issue"}, {"linear"}}, chain, "the preset narrows the whole-server request")
+
+	// A request for the named tool passes.
+	chain, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"linear/get_issue"},
+	}, rec, admin)
+	ck.NoError(err, "the named tool inside a one-tool preset")
+	ck.EqDeep([][]string{{"linear/get_issue"}, {"linear/get_issue"}}, chain, "the named tool is allowed")
+
+	// Another tool of the same server keeps the existing refusal text.
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"linear/list_issues"},
+	}, rec, admin)
+	ck.Error(err, "another tool of the same server")
+	ce, ok := err.(*connectapi.ControllerError)
+	ck.True(ok, "ControllerError")
+	ck.Eq(protocol.ErrInvalidArgs, ce.Code, "code")
+	ck.Eq(`mcp_servers "linear/list_issues" is not allowed by preset "p" (allows: linear/get_issue)`, ce.Message, "refusal text")
+
+	// A glob request passes the preset check and reaches the chain as a glob.
+	chain, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"lin*/get_*"},
+	}, rec, admin)
+	ck.NoError(err, "a glob request")
+	ck.EqDeep([][]string{{"linear/get_issue"}, {"lin*/get_*"}}, chain, "a glob tool entry")
+
+	// A single-tool request with no preset passes the literal check by its
+	// server half.
+	chain, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"linear/get_issue"},
+	}, nil, admin)
+	ck.NoError(err, "the named tool with no preset")
+	ck.EqDeep([][]string{{"linear/get_issue"}}, chain, "single-tool chain")
+
+	// An unknown server in the server half is refused naming the server.
+	_, err = ctrl.resolveSpawnMCPChain(ctx, protocol.SpawnRequest{
+		Cwd: t.TempDir(), MCPConfig: central, MCPServers: []string{"linaer/get_issue"},
+	}, nil, admin)
+	ck.Error(err, "unknown server in a single-tool entry")
+	ce, ok = err.(*connectapi.ControllerError)
+	ck.True(ok, "ControllerError")
+	ck.Eq(protocol.ErrInvalidArgs, ce.Code, "code")
+	ck.Eq(`no MCP server is named "linaer"; run: rafiki mcp ls`, ce.Message, "the refusal names the server half")
 }
 
 // A non-admin spawn naming mcp_config or passing --mcp-config through

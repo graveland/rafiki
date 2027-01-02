@@ -395,10 +395,28 @@ func (s *mcpGatewayServer) withClient(scrub func(string) string) (*tools.MCPClie
 	return s.client, true
 }
 
-// listTools returns the tool list this child sees for the server. The first
-// non-empty list is kept for the child's life; an empty answer is not kept so a
-// later request can try again.
+// listTools returns the tools this child may see: the server's kept full list
+// narrowed by Allow. A tool Allow refuses is not registered, so a call to it
+// answers like any unknown tool and never reaches the upstream.
 func (s *mcpGatewayServer) listTools(ctx context.Context, scrub func(string) string) []tools.MCPTool {
+	ts := s.listedTools(ctx, scrub)
+	if s.server.Allow == nil || len(ts) == 0 {
+		return ts
+	}
+	kept := make([]tools.MCPTool, 0, len(ts))
+	for _, t := range ts {
+		if s.server.Allow(t.Name) {
+			kept = append(kept, t)
+		}
+	}
+	return kept
+}
+
+// listedTools returns the server's cached tool list, the whole upstream list
+// before Allow filters it, so a later Allow can reach a tool already listed.
+// The first non-empty list is kept for the child's life; an empty answer is
+// not kept so a later request can try again.
+func (s *mcpGatewayServer) listedTools(ctx context.Context, scrub func(string) string) []tools.MCPTool {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()

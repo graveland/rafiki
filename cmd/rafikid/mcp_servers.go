@@ -318,7 +318,7 @@ func (c *Controller) mcpServersFor(ctx context.Context, sc mcpScope, env []strin
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("%s %v", mcpDefinitionsUnavailablePrefix, err))
 			if cached, ok := c.lastMCPServers(sc.Identity.ChildID); ok {
-				return cached, warnings
+				return narrowMCPServers(sc.Chain, cached), warnings
 			}
 		} else {
 			sort.Slice(defs, func(i, j int) bool { return defs[i].Name < defs[j].Name })
@@ -345,7 +345,7 @@ func (c *Controller) mcpServersFor(ctx context.Context, sc mcpScope, env []strin
 
 	allowed := entries[:0]
 	for _, e := range entries {
-		if secrets.ChainAllows(sc.Chain, e.name) {
+		if mcpdefs.ChainAllowsServer(sc.Chain, e.name) {
 			allowed = append(allowed, e)
 		}
 	}
@@ -354,14 +354,32 @@ func (c *Controller) mcpServersFor(ctx context.Context, sc mcpScope, env []strin
 
 	servers = make([]tools.MCPServer, 0, len(entries))
 	for _, e := range entries {
+		var srv tools.MCPServer
 		if e.def != nil {
-			servers = append(servers, c.definitionMCPServer(sc.Identity, *e.def, true))
-			continue
+			srv = c.definitionMCPServer(sc.Identity, *e.def, true)
+		} else {
+			srv = c.centralMCPServer(sc.Identity, e.name, *e.central, env)
 		}
-		servers = append(servers, c.centralMCPServer(sc.Identity, e.name, *e.central, env))
+		srv.Allow = mcpdefs.ChainToolFilter(sc.Chain, e.name)
+		servers = append(servers, srv)
 	}
 	c.rememberMCPServers(sc.Identity.ChildID, servers)
 	return servers, warnings
+}
+
+// narrowMCPServers keeps the servers chain allows and gives each the chain's
+// tool filter. A stored resolution carries the filter it was made with, so a
+// cached answer is narrowed by the chain in force now.
+func narrowMCPServers(chain [][]string, servers []tools.MCPServer) []tools.MCPServer {
+	out := make([]tools.MCPServer, 0, len(servers))
+	for _, srv := range servers {
+		if !mcpdefs.ChainAllowsServer(chain, srv.Name) {
+			continue
+		}
+		srv.Allow = mcpdefs.ChainToolFilter(chain, srv.Name)
+		out = append(out, srv)
+	}
+	return out
 }
 
 // loadCentralMCPConfigLenient reads a central mcp.json and keeps the entries
@@ -994,11 +1012,19 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 		}
 	}
 	if preset != nil && preset.MCPServers != nil {
+		presetChain := [][]string{presetSet}
 		for _, p := range reqSet {
 			if !secrets.IsLiteral(p) {
 				continue
 			}
-			if !secrets.SetMatches(presetSet, p) {
+			server, tool := mcpdefs.SplitPattern(p)
+			allowed := mcpdefs.ChainAllowsServer(presetChain, server)
+			if allowed && tool != "" {
+				if filter := mcpdefs.ChainToolFilter(presetChain, server); filter != nil && !filter(tool) {
+					allowed = false
+				}
+			}
+			if !allowed {
 				allows := "none"
 				if len(presetSet) > 0 {
 					allows = strings.Join(presetSet, ", ")
@@ -1042,8 +1068,10 @@ func (c *Controller) resolveSpawnMCPChain(ctx context.Context, req protocol.Spaw
 }
 
 // checkMCPLiterals refuses a literal pattern in a declared set that names no
-// live definition and no central entry. A glob is never refused, and a
-// definitions-store outage skips the check rather than refusing a spawn. The
+// live definition and no central entry. A <server>/<tool> entry is checked by
+// its server half; a name that matches a server whole is left alone, so a
+// server whose own name holds a slash still resolves. A glob is never refused,
+// and a definitions-store outage skips the check rather than refusing a spawn. The
 // central file consulted is the one the child is actually served from: a claude
 // child reads the global mcp.json or the admin's explicit mcp_config, never
 // <cwd>/.mcp.json (Claude Code reads a project's own file itself).
@@ -1089,10 +1117,16 @@ func (c *Controller) checkMCPLiterals(ctx context.Context, ownerUserID, cwd, exp
 		}
 	}
 	for _, literal := range literals {
-		if !names[literal] {
+		name := literal
+		if !names[name] {
+			if server, tool := mcpdefs.SplitPattern(literal); tool != "" {
+				name = server
+			}
+		}
+		if !names[name] {
 			return &connectapi.ControllerError{
 				Code:    protocol.ErrInvalidArgs,
-				Message: fmt.Sprintf("no MCP server is named %q; run: rafiki mcp ls", literal),
+				Message: fmt.Sprintf("no MCP server is named %q; run: rafiki mcp ls", name),
 			}
 		}
 	}

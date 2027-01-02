@@ -331,6 +331,61 @@ func TestGatewayListsFilteredToolsAndFirstListSticks(t *testing.T) {
 	ck.NotContains(second, "late_tool", "a reconnecting client must not see a re-listed upstream")
 }
 
+// A <server>/<tool> chain lists only the tools it allows, and a call to another
+// tool of the server is answered like an unknown tool without reaching the
+// upstream.
+func TestGatewaySingleToolChainListsAndRefuses(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	f.addChild("c_a_echo", "u_owner", [][]string{{"a/echo"}})
+	cs := f.connect("/mcp/s/a", f.tokens["c_a_echo"])
+	ck.EqDiff([]string{"echo"}, gatewayToolNames(t, cs), "only the tool the chain allows is listed")
+
+	before := f.up.calls.Load()
+	_, refused := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "structured_only"})
+	ck.Error(refused, "a call to a refused tool")
+	_, unknown := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "no_such_tool"})
+	ck.Error(unknown, "a call to an unknown tool")
+	ck.Eq(strings.Replace(unknown.Error(), "no_such_tool", "structured_only", 1), refused.Error(),
+		"a refused tool answers like an unknown tool")
+	ck.Eq(before, f.up.calls.Load(), "the refused call never reached the upstream")
+
+	res, err := cs.CallTool(context.Background(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{"message": "hi"}})
+	ck.NoError(err, "the allowed tool call")
+	ck.False(res.IsError, "the allowed tool is not an error result")
+	ck.Eq("echo: hi", gatewayText(res), "the allowed tool's text")
+	ck.Eq(before+1, f.up.calls.Load(), "the allowed call reached the upstream once")
+}
+
+// The gateway keeps the whole upstream list before Allow narrows it, so a
+// wider Allow reaches a tool the first filter hid without a second listing.
+func TestGatewayListCachesTheFullUpstreamList(t *testing.T) {
+	ck := assert.NewAborting(t)
+	f := newGatewayFixture(t)
+	f.addChild("c_a_echo", "u_owner", [][]string{{"a/echo"}})
+	cs := f.connect("/mcp/s/a", f.tokens["c_a_echo"])
+	ck.EqDiff([]string{"echo"}, gatewayToolNames(t, cs), "narrow view first")
+
+	snap, ok := f.ctrl.st.Get("c_a_echo")
+	ck.Require().True(ok, "stored child")
+	child, err := f.ctrl.gatewayChildFor(context.Background(), snap)
+	ck.NoError(err, "gateway child")
+	gs, ok := child.server("a")
+	ck.Require().True(ok, "gateway server")
+	ck.Require().True(gs.server.Allow != nil, "the resolution carries the chain's filter")
+
+	inits := f.up.initializes.Load()
+	gs.server.Allow = nil
+	full := gs.listTools(context.Background(), nil)
+	names := make([]string, 0, len(full))
+	for _, t := range full {
+		names = append(names, t.Name)
+	}
+	ck.Contains(names, "structured_only", "the cached list kept the hidden tool")
+	ck.Contains(names, "echo", "the cached list keeps the allowed tool")
+	ck.Eq(inits, f.up.initializes.Load(), "the wider filter needs no new upstream listing")
+}
+
 // initialize advertises tools and answers without waiting for the upstream:
 // the configured server points at a dead listener.
 func TestGatewayInitializeAdvertisesToolsWithoutWaitingUpstream(t *testing.T) {

@@ -47,7 +47,7 @@ func (PresetPutBlueprint) InputSchema() Schema {
 			{Name: "skills", Type: "array", Items: &Schema{Type: "string"},
 				Description: "Skill names the preset's children may load. Omit for the kind's default (everything); [] for none."},
 			{Name: "mcp_servers", Type: "array", Items: &Schema{Type: "string"},
-				Description: "MCP server names the preset's children may call. Omit for the kind's default (everything); [] for none."},
+				Description: "MCP servers the preset's children may call, by name or server/tool for single tools. Omit for the kind's default (everything); [] for none."},
 			{Name: "claude_mcp_servers", Type: "array", Items: &Schema{Type: "string"},
 				Description: "Claude Code's own MCP servers the preset's claude children get, by name (linear, slack, notion, claude_docs) or server/tool for single tools. Omit to leave the spawn default (claude_docs for a top-level child and none for a subagent); [] for none. Name only what the task needs: some are very large. Creating a Claude artifact needs claude_docs. Servers that rafiki provides are mcp_servers."},
 			{Name: "claude_tools", Type: "array", Items: &Schema{Type: "string"},

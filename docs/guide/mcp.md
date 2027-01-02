@@ -82,15 +82,22 @@ In the cockpit, a create form prefilled from `--preset` keeps that preset, and
 every form opened afterwards (`n`, fork, switch, or any form opened from
 `rafiki attach`) carries the profile's set.
 
+An entry naming a whole server allows every tool of it. An entry
+`<server>/<tool>` allows one tool, so `linear/get_issue` gives an agent only
+that tool of `linear`; the tool half may be a glob too (`linear/get_*`). A
+server name that itself holds a slash cannot take a `<server>/<tool>` entry,
+because the entry splits at its first slash; name it whole.
+
 The set is stored on the child as patterns. A child's servers are those matched
-by its own set **and** every ancestor's, so a child can only narrow what it
-inherited. Definitions are read at spawn and resume; a new definition does not
-appear in a running agent until a prompt rebuild (compaction, `/clear`, or a
-resume).
+by its own set **and** every ancestor's, and a tool is available only when its
+server is allowed and every set allows that tool, so a child can only narrow
+what it inherited. Definitions are read at spawn and resume; a new definition
+does not appear in a running agent until a prompt rebuild (compaction, `/clear`,
+or a resume).
 
 A **literal** name (not a glob) that matches no definition and no central entry
-is refused at spawn. That is a typo, not an outage. Nothing else about MCP
-refuses a spawn.
+is refused at spawn; for a `<server>/<tool>` entry the server half is checked.
+That is a typo, not an outage. Nothing else about MCP refuses a spawn.
 
 ## When a server is offline
 
@@ -148,7 +155,9 @@ given to Claude Code lists one entry per server, all pointing at the daemon.
   `.mcp.json` itself, on the machine it runs on; rafikid neither sees nor
   changes that.
 - The endpoint serves only names in that child's own set (and its ancestors')
-  and answers one identical `404 mcp server not found` for anything else.
+  and answers one identical `404 mcp server not found` for anything else. A
+  `<server>/<tool>` restriction narrows the tools listed, and a call to a tool
+  outside it answers like an unknown tool without reaching the server.
 - Scrubbing, output limits and the budget check apply as on `/mcp`.
 
 ## The executor side
