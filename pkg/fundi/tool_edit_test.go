@@ -20,8 +20,8 @@ import (
 	"github.com/multigres/testkit/assert"
 
 	"go.graveland.dev/rafiki/pkg/conv"
-	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/fundi/tools"
+	rafikiv1 "go.graveland.dev/rafiki/pkg/gen/rafiki/v1"
 	"go.graveland.dev/rafiki/pkg/inject"
 	"go.graveland.dev/rafiki/pkg/llm"
 	"go.graveland.dev/rafiki/pkg/msg"
@@ -1488,7 +1488,6 @@ func TestFailedRetryIsRearmedForEachLaterPromptUntilItApplies(t *testing.T) {
 
 // strPtr returns a pointer to s.
 func strPtr(s string) *string { return &s }
-
 
 // writeEditSkill creates <dir>/<name>/SKILL.md for the skills-dir discovery.
 func writeEditSkill(t *testing.T, dir, name, description, body string) {
