@@ -795,7 +795,7 @@ type editFailAppendBackend struct {
 }
 
 func (b *editFailAppendBackend) State(ctx context.Context, convID string) (conv.State, error) {
-	b.MemBackend.Ensure(convID)
+	b.Ensure(convID)
 	return b.MemBackend.State(ctx, convID)
 }
 
@@ -803,7 +803,7 @@ func (b *editFailAppendBackend) Commit(ctx context.Context, c conv.Commit) (time
 	if b.fail.Load() {
 		return time.Time{}, errors.New("append refused for test")
 	}
-	b.MemBackend.Ensure(c.ConversationID)
+	b.Ensure(c.ConversationID)
 	return b.MemBackend.Commit(ctx, c)
 }
 
